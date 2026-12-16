@@ -85,6 +85,7 @@ import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
+import { CopyButton } from './CopyButton';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
 const PERSONAL_CONFIRMATION_TEXT = '待你确认';
@@ -866,25 +867,6 @@ function editRequestId(): string {
 }
 
 /** The history the page last read; an edit sent against a stale one is refused by the daemon. */
-function CopyButton({ text, label, size = 15 }: { text: string; label: string; size?: number }) {  const [state, setState] = useState<'idle' | 'done' | 'failed'>('idle');
-  useEffect(() => {
-    if (state === 'idle') return;
-    const timer = setTimeout(() => setState('idle'), 1600);
-    return () => clearTimeout(timer);
-  }, [state]);
-  return (
-    <button
-      type="button"
-      className="quiet-btn"
-      aria-label={label}
-      title={state === 'failed' ? t('view.copyFailed') : state === 'done' ? t('common.copied') : label}
-      onClick={async () => setState((await copyText(text)) ? 'done' : 'failed')}
-    >
-      {state === 'done' ? <IconCheck size={size} /> : <IconCopy size={size} />}
-    </button>
-  );
-}
-
 function plainText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(plainText).join('');

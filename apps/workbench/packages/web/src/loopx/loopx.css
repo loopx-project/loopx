@@ -1251,6 +1251,9 @@
 .original-selection small { overflow-wrap: anywhere; }
 .original-messages { list-style: none; padding: 0; margin: 16px 0; display: grid; gap: 16px; }
 .original-messages .message-time { margin: 4px 0 0; }
+/* Under an answer, as in any conversation: copy beside the time. */
+.original-messages .row.message-actions { margin-top: 0; }
+.original-messages .row.message-actions .message-time { margin: 0 0 0 6px; }
 .original-messages .goal-failure { margin: 0; }
 .original-fail-card {
   display: grid; gap: 6px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--border));
@@ -1311,9 +1314,22 @@
 .goal-files-reader:has(> .original-composer) > .original-selection { margin-top: 12px; }
 .goal-files-reader:has(> .original-composer) > .original-composer { margin-bottom: calc(14px + var(--safe-bottom)); }
 /* A conversation without messages yet says so where the first one will appear. */
-.goal-files-reader:has(> .original-composer) > .original-transcript:has(> .goal-empty:last-child) { display: flex; flex-direction: column; }
-.goal-files-reader:has(> .original-composer) > .original-transcript:has(> .goal-empty:last-child) > :not(.goal-empty) { flex: none; }
-.goal-files-reader:has(> .original-composer) > .original-transcript:has(> .goal-empty:last-child) > .goal-empty { margin: auto; text-align: center; }
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> :is(.goal-empty, .original-empty):last-child) { display: flex; flex-direction: column; }
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> :is(.goal-empty, .original-empty):last-child) > :not(.goal-empty, .original-empty) { flex: none; }
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> :is(.goal-empty, .original-empty):last-child) > :is(.goal-empty, .original-empty) { margin: auto; text-align: center; }
+/* An empty conversation says what this place is for, and starts a first message in one step. */
+.original-empty { display: grid; justify-items: center; gap: 4px; padding: 28px 16px; text-align: center; }
+.original-empty-mark {
+  display: grid; place-items: center; width: 40px; height: 40px; margin-bottom: 8px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); color: var(--muted);
+}
+.original-empty h2 { margin: 0; color: var(--text); font-size: 15px; font-weight: 600; }
+.original-empty p { margin: 0; max-width: 46ch; color: var(--faint); font-size: 12px; }
+.original-empty-starters { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-width: 520px; margin-top: 14px; }
+.original-empty-starters .ghost {
+  min-height: 28px; padding: 3px 12px; border-color: var(--border); background: var(--surface);
+  font-size: 12px; font-weight: 500; white-space: nowrap;
+}
 .goal-files-reader:has(> .original-composer) .original-tech-fold[open] { max-height: 45dvh; overflow-y: auto; }
 
 /* Managed LoopX turn control bar, route tags, launcher, and live SSE turn surface */

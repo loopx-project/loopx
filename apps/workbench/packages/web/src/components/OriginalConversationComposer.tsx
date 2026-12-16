@@ -3,6 +3,7 @@ import { t } from '../i18n';
 import { prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
 import { IconClose, IconImage, IconRefresh, IconSend, IconTarget } from './icons';
+import { isImeComposing } from './Composer';
 import {
   originalHistory,
   OriginalSteerRefused,
@@ -21,6 +22,8 @@ import { dispatchInlineTask, inlineDispatchErrorMessage } from '../loopx/inline-
 
 type Attempt = { message: string; id: string; turnId?: string; steerTarget?: string; imageKey?: string };
 export type SteeringUpdate = { id: string; messageId?: string; message: string; images?: ChatImage[] };
+/** A first message picked for an empty conversation: its words, or a switch to dispatching a task. */
+export type ConversationStarter = { text?: string; dispatch?: boolean };
 
 export function ConversationImages({ images, remove }: {
   images?: ChatImage[]; remove?: (index: number) => void;
@@ -61,6 +64,7 @@ export function OriginalConversationComposer({
   activeTurn = null,
   messageReadOnly = false,
   imagesEnabled = false,
+  starter = null,
   onHistory,
   onTurnStarted,
   onSteered,
@@ -71,6 +75,7 @@ export function OriginalConversationComposer({
   activeTurn?: ManagerActiveTurn | null;
   messageReadOnly?: boolean;
   imagesEnabled?: boolean;
+  starter?: ConversationStarter | null;
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
   onSteered?: (turnId: string, update: SteeringUpdate) => void;
@@ -89,7 +94,17 @@ export function OriginalConversationComposer({
   const [images, setImages] = useState<ChatImage[]>([]);
   const [preparing, setPreparing] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
   const [storageFailed, setStorageFailed] = useState(false);
+
+  // A picked starter fills the composer, or switches it to dispatching; a pending attempt keeps its own words.
+  useEffect(() => {
+    if (!starter || busy || accepted || storageFailed || retry) return;
+    setError(null);
+    if (starter.dispatch && !messageReadOnly && !steeringActive) setDispatchActive(true);
+    if (starter.text) setDraft(starter.text);
+    input.current?.focus();
+  }, [starter]);
 
   useEffect(() => {
     try {
@@ -261,7 +276,16 @@ export function OriginalConversationComposer({
         the left, Send at the lower right. A state that changes what the button does keeps its word. */}
     <div className="composer-box original-composer-box">
       <textarea
+        ref={input}
         rows={1}
+        onKeyDown={event => {
+          // As in every conversation: Enter sends from a keyboard, Shift+Enter starts a new line.
+          const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
+          if (fine && event.key === 'Enter' && !event.shiftKey && !isImeComposing(event)) {
+            event.preventDefault();
+            void submit();
+          }
+        }}
         onPaste={event => {
           const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
           if (!files.length) return;

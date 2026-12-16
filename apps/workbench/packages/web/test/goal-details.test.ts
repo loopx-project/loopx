@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { CopyButton } from '../src/components/CopyButton';
 import { titledConversationMember } from '../src/components/OriginalConversations';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel';
 import { RenameGoalDialog } from '../src/components/RenameGoalDialog';
@@ -1018,6 +1019,94 @@ test('a conversation page keeps the Goal conversation and technical details in i
     assert.deepEqual(items(), ['rename'], 'other sections keep their menu');
   } finally {
     globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('an empty member conversation says what it is for and starts its first message; an answer can be copied', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  const session = { session_id: 'writer-session', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: null,
+    channel_id: 'agent.writer', session_mode: 'managed_runtime', status: 'idle', agent_id: 'codex' };
+  let messages: unknown[] = [];
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/chat/sessions?')) return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
+      goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: null, sessions: [session] });
+    if (path.includes('/api/chat/sessions/writer-session')) return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const original = { goalId: 'g', agentId: 'writer', instance: null, sessionId: 'writer-session', updatedAt: null };
+  const render = async (props: Record<string, unknown>) => {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, { goalId: 'g', goal: { ...goal, registeredAgents: ['writer'] }, threads: [], directReader: true,
+        onBrowseFiles() {}, section: 'conversations', original, ...props }));
+    });
+    const settled = async (ready: () => boolean) => {
+      for (let i = 0; i < 60 && !ready(); i++) await act(async () => { await tick(); });
+      assert.ok(ready(), 'the conversation settled');
+    };
+    return settled;
+  };
+  const starter = (kind: string) => renderer!.root.findByProps({ 'data-original-starter': kind });
+  const starters = () => renderer!.root.findAll(node => typeof node.props['data-original-starter'] === 'string')
+    .map(node => [node.props['data-original-starter'], node.children.join('')] as const);
+  const emptyState = () => renderer!.root.findByProps({ 'data-original-empty': 'true' });
+  const box = () => renderer!.root.findByType('textarea');
+  // The composer's only pressed-or-not button is the dispatch switch.
+  const dispatching = () => renderer!.root.findAll(node => node.type === 'button' && node.props['aria-pressed'] !== undefined
+    && [t('composerMenu.dispatchHint'), t('composerMenu.dispatchExit')].includes(node.props.title))[0]!.props['aria-pressed'];
+  const clipboardDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.assign(globalThis, { sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} } });
+  const copied: string[] = [];
+  try {
+    let settled = await render({});
+    await settled(() => renderer!.root.findAllByProps({ 'data-original-empty': 'true' }).length > 0);
+    assert.equal(emptyState().findByType('h2').children.join(''), t('loopx.original.startTitle', 'writer'));
+    assert.equal(emptyState().findByType('p').children.join(''), t('loopx.original.startHint'));
+    assert.deepEqual(starters(), [['dispatch', t('loopx.original.starterDispatch')], ['progress', t('loopx.original.starterProgress')],
+      ['acceptance', t('loopx.original.starterAcceptance')]]);
+    await act(async () => { starter('progress').props.onClick(); });
+    assert.equal(box().props.value, t('loopx.original.starterProgress'), 'a picked question waits in the composer for a send');
+    assert.equal(dispatching(), false);
+    await act(async () => { starter('dispatch').props.onClick(); });
+    assert.equal(dispatching(), true, 'picking dispatch switches the composer');
+    assert.equal(box().props.value, t('loopx.original.starterProgress'), 'and keeps the words already there');
+    await act(async () => renderer?.unmount());
+
+    messages = [
+      { role: 'user', text: 'Please verify section 3', message_id: 'm1', created_at: '2026-12-16T09:00:00.000Z' },
+      { role: 'agent', text: 'Section 3 matches the build.', message_id: 'm2', created_at: '2026-12-16T09:01:00.000Z' },
+    ];
+    settled = await render({});
+    const answers = () => renderer!.root.findAllByType(CopyButton);
+    await settled(() => answers().length > 0);
+    assert.deepEqual(answers().map(node => node.props.text), ['Section 3 matches the build.'], 'each answer is copied by its own button, not a request');
+    assert.equal(answers()[0]!.props.label, t('view.copyAnswer'));
+    assert.equal(renderer!.root.findAllByProps({ 'data-original-empty': 'true' }).length, 0);
+    Object.assign(globalThis, { window: { isSecureContext: true } });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text: string) => { copied.push(text); } }, configurable: true });
+    const button = () => answers()[0]!.findByType('button');
+    await act(async () => { button().props.onClick(); });
+    assert.deepEqual(copied, ['Section 3 matches the build.']);
+    assert.equal(button().props.title, t('common.copied'), 'the button says so');
+    Reflect.deleteProperty(globalThis, 'window');
+    await act(async () => renderer?.unmount());
+
+    messages = [];
+    settled = await render({ goal: { ...goal, registeredAgents: ['writer'], activationState: 'stopped' } });
+    await settled(() => renderer!.root.findAllByProps({ 'data-original-empty': 'true' }).length > 0);
+    assert.equal(emptyState().findByType('h2').children.join(''), t('loopx.original.startTitle', 'writer'));
+    assert.deepEqual(starters(), [], 'a stopped Goal takes no first message');
+    assert.equal(emptyState().findAllByType('p').length, 0, 'so nothing offers dispatching');
+  } finally {
+    globalThis.fetch = saved;
+    if (clipboardDescriptor) Object.defineProperty(globalThis, 'navigator', clipboardDescriptor);
+    if (storageDescriptor) Object.defineProperty(globalThis, 'sessionStorage', storageDescriptor); else Reflect.deleteProperty(globalThis, 'sessionStorage');
+    Reflect.deleteProperty(globalThis, 'window');
     await act(async () => renderer?.unmount());
   }
 });

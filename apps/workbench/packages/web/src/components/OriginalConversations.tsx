@@ -46,10 +46,11 @@ import {
 import { getLoopxHostId } from '../loopx/host-url';
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
-import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
+import { ConversationImages, OriginalConversationComposer, type ConversationStarter, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
 import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { IconChevron, IconCheck } from './icons';
+import { IconChevron, IconCheck, IconSideChat } from './icons';
+import { CopyButton } from './CopyButton';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
@@ -412,9 +413,11 @@ function AgentConversations({
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
   const [techOpen, setTechOpen] = useState(false);
+  const [starter, setStarter] = useState<ConversationStarter | null>(null);
   const [observed, setObserved] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   useEffect(() => setTechOpen(false), [selected?.sessionId]);
+  useEffect(() => setStarter(null), [selected?.sessionId]);
   useEffect(() => { if (techSignal) setTechOpen(true); }, [techSignal]);
   const conversationOpen = Boolean(selected);
   useEffect(() => { onTechAvailable?.(conversationOpen); }, [conversationOpen, onTechAvailable]);
@@ -1147,6 +1150,7 @@ function AgentConversations({
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
         messageReadOnly={control?.messageReadOnly}
+        starter={starter}
         onHistory={messages => {
           setRefreshError(false);
           setView({ ...view, messages, historyPage: null, gap: null, expandedOlder: false });
@@ -1170,6 +1174,28 @@ function AgentConversations({
     trackScroll(event.currentTarget);
     reading.current = captureReadingAnchor(event.currentTarget);
   };
+  // A conversation without messages says what this place is for and starts the first message.
+  const canDispatch = view.kind === 'history' && canManage && !control?.messageReadOnly && !activeTurn;
+  const startWith = (kind: 'dispatch' | 'progress' | 'acceptance') => setStarter(kind === 'dispatch' ? { dispatch: true }
+    : { text: t(kind === 'progress' ? 'loopx.original.starterProgress' : 'loopx.original.starterAcceptance') });
+  const empty = selected && view.kind === 'history' && !view.messages.length && !liveBubble && (
+    <div className="original-empty" data-original-empty="true">
+      <span className="original-empty-mark" aria-hidden="true"><IconSideChat size={18} /></span>
+      <h2>{t('loopx.original.startTitle', selected.agentId)}</h2>
+      {canDispatch && <p>{t('loopx.original.startHint')}</p>}
+      {canReply && <div className="original-empty-starters">
+        {canDispatch && <button type="button" className="ghost" data-original-starter="dispatch" onClick={() => startWith('dispatch')}>
+          {t('loopx.original.starterDispatch')}
+        </button>}
+        <button type="button" className="ghost" data-original-starter="progress" onClick={() => startWith('progress')}>
+          {t('loopx.original.starterProgress')}
+        </button>
+        <button type="button" className="ghost" data-original-starter="acceptance" onClick={() => startWith('acceptance')}>
+          {t('loopx.original.starterAcceptance')}
+        </button>
+      </div>}
+    </div>
+  );
   return <div className="goal-files-reader">
     {/* The transcript scrolls on its own where the composer is pinned below it; see loopx.css. */}
     <div className="original-transcript" ref={transcript} onScroll={followScroll}>
@@ -1243,8 +1269,14 @@ function AgentConversations({
         </button>
         {earlierError && <p className="steward-history-more-error" role="alert">{t('loopx.stewardHistory.loadEarlierFailed')}</p>}
       </div>}
-      {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{view.messages.map((message, index) =>
-        <li key={message.id} data-message-key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
+      {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{view.messages.map((message, index) => {
+        // A completed handoff keeps its receipt marker out of what is read and copied.
+        const answer = handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
+          ? message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '') : message.text;
+        const time = message.createdAt && Number.isFinite(Date.parse(message.createdAt))
+          ? <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>
+          : null;
+        return <li key={message.id} data-message-key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
           {active && message.turnId && !preparationIds.has(message.turnId) && processFor(message)}
           {message.role === 'user' ? <div className="bubble">
             <ConversationImages images={message.images} />
@@ -1258,12 +1290,15 @@ function AgentConversations({
               canRetryLatestError && message === latestError && !isPriorError(message)
                 ? () => void handleAdvanceTurn() : undefined)
             : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
-              ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
+              ? <EntityMarkdown className="markdown original-answer" text={answer} />
             : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
-          {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
-            <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
-        </li>)}</ol>
-        : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
+          {/* As under any answer: copy beside the time. */}
+          {message.role === 'agent'
+            ? <div className="row message-actions"><CopyButton text={answer} label={t('view.copyAnswer')} />{time}</div>
+            : time}
+        </li>;
+      })}</ol>
+        : !liveBubble && empty)}
       {liveBubble}
     </div>
     {selected && <div className={techInMenu ? 'original-selection original-selection-from-menu' : 'original-selection'}>
