@@ -77,6 +77,10 @@ function managedLaunch(input: any): boolean {
   return managed;
 }
 
+function inactiveGoal(activation: string) {
+  return new HttpError(409, `这个 Goal 当前不是活跃状态（${activation}）`, { code: 'goal_not_active' });
+}
+
 function launchSelection(input: any) {
   return {
     ...(input.model ? { model: asText(input.model, 'model', 200) } : {}),
@@ -914,8 +918,11 @@ export class LoopxService implements LoopxHooks {
     const resolvePermission = this.prepareGoalPermission(goalId, input.agent, input.permission);
     let state: GoalState;
     try { state = await this.states.get(goalId, true); }
-    catch (err) { throw new HttpError(404, err instanceof Error && err.message === 'goal_not_found' ? 'LoopX 核心里没有这个 Goal' : `读不到这个 Goal：${err instanceof Error ? err.message : err}`, { code: 'goal_not_found' }); }
-    if (state.activation && state.activation !== 'active') throw new HttpError(409, `这个 Goal 当前不是活跃状态（${state.activation}）`, { code: 'goal_not_active' });
+    catch (err) {
+      if (err instanceof GoalStatusUnavailable && err.stopped) throw inactiveGoal('stopped');
+      throw new HttpError(404, err instanceof Error && err.message === 'goal_not_found' ? 'LoopX 核心里没有这个 Goal' : `读不到这个 Goal：${err instanceof Error ? err.message : err}`, { code: 'goal_not_found' });
+    }
+    if (state.activation && state.activation !== 'active') throw inactiveGoal(state.activation);
     const workspace = await this.resolveGoalWorkspace(goalId, [input.cwd]);
     const { adapter, goalAgentId, permission, earlier } = resolvePermission(workspace);
     try {
@@ -1023,7 +1030,7 @@ export class LoopxService implements LoopxHooks {
     const activation = typeof found.activation_state === 'string' ? found.activation_state.trim().toLowerCase() : '';
     const goalStatus = typeof found.status === 'string' ? found.status.trim().toLowerCase() : '';
     if ((activation && activation !== 'active') || goalStatus === 'stopped' || goalStatus === 'deleted') {
-      throw new HttpError(409, `这个 Goal 当前不是活跃状态（${activation || goalStatus}）`, { code: 'goal_not_active' });
+      throw inactiveGoal(activation || goalStatus);
     }
     const goalTitle = String(found.display_name ?? found.title ?? goalId).trim() || goalId;
 
