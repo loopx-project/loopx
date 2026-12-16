@@ -188,6 +188,7 @@ export function StewardConversation({
   token,
   failure,
   deferSessionOpen = false,
+  onOpened,
   api,
   ledger,
   ledgerCapture = true,
@@ -210,6 +211,7 @@ export function StewardConversation({
   onDelegationsObserved?: (delegations: ManagerDelegation[]) => void;
   goalScope?: { goalId: string; registeredAgents?: readonly string[] };
   deferSessionOpen?: boolean;
+  onOpened?: () => void;
   api?: Api;
   ledger?: StewardLedgerSnapshot | null;
   ledgerCapture?: boolean;
@@ -495,6 +497,7 @@ export function StewardConversation({
     return null;
   };
 
+  const [openRetry, setOpenRetry] = useState(0);
   const openedFor = useRef<string | undefined | null>(null);
   const sessionOwner = useRef(token);
   const coreDown = failure !== null;
@@ -552,12 +555,13 @@ export function StewardConversation({
       })
       .catch(cause => {
         if (!alive || controller.signal.aborted) return;
-        recordOpenFailure(cause, controller.signal);
-      });
+        void recordOpenFailure(cause, controller.signal);
+      })
+      .finally(() => { if (alive) onOpened?.(); });
     return () => { alive = false; controller.abort(); };
     // A core outage after the session opened surfaces in the send path.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, coreDown, deferSessionOpen]);
+  }, [token, coreDown, deferSessionOpen, openRetry]);
 
   const composerUnavailable = coreDown || Boolean(error && !sessionId);
   const measureComposerClearance = () => {
@@ -1119,21 +1123,7 @@ export function StewardConversation({
       )}
       <div className="steward-chat-failure-actions">
         <button type="button" disabled={switchingAgent !== null} onClick={() => {
-          setError(null); setMessages(null); setCapabilities(null);
-          openSession()
-            .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
-              sessionRef.current = id;
-              rememberTail(id, managerTail);
-              openedFor.current = token;
-              expandedOlderRef.current = false;
-              historyGapRef.current = null;
-              setSessionId(id);
-              setMessages(history);
-              updateHistoryPage(page);
-              setLoadOlderError(null);
-              if (activeTurn) attachActiveTurn(id, activeTurn);
-            })
-            .catch(cause => recordOpenFailure(cause));
+          setOpenRetry(previous => previous + 1);
         }}>{t('common.retry')}</button>
         {isRestricted && (
           <button type="button" disabled={switchingAgent !== null} onClick={() => {
