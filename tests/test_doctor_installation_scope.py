@@ -593,6 +593,9 @@ def test_installed_companion_with_invalid_version_is_disabled(
     companion_info = tmp_path / "loopx_capability_issue_fix-2.4.1.dist-info"
     companion_info.mkdir()
     (companion_info / "METADATA").write_bytes(b"Name: loopx-capability-issue-fix\n" + version_header)
+    # Keep the mandatory Core pin intact when isolating a damaged version header.
+    with (companion_info / "METADATA").open("ab") as metadata:
+        metadata.write(b"Requires-Dist: loopx-core==2.4.1\n")
     member = tmp_path / "loopx/capabilities/issue_fix/workflow_plan.py"
     member.parent.mkdir(parents=True)
     member.touch()
