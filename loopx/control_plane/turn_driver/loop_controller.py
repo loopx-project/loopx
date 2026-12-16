@@ -289,6 +289,10 @@ class ScheduledTurnCheck(NamedTuple):
             for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
                 if optional_key in self.execution:
                     result[optional_key] = self.execution[optional_key]
+        if "error_code" in self.execution:
+            result["error_code"] = self.execution.get("error_code")
+        if self.execution.get("status") == "failed" and "host_failure" in self.execution and "host_failure" not in result:
+            result["host_failure"] = self.execution["host_failure"]
         if self.watch_observation:
             check["watch_observation"] = self.watch_observation
         if self.review_observation:
