@@ -188,6 +188,34 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
                 "results": [{"hook_id": "noop", "local_private_state_mutated": False}],
             },
         }),
+        original._replace(execution={
+            **failed,
+            "effects": {**failed["effects"], "state_written": True},
+            "turn_start_capability_hook_dispatch": {
+                "schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
+                "phase": "turn_start",
+                "registered_count": 2,
+                "invoked_count": 2,
+                "results": [
+                    {"hook_id": "mutated", "local_private_state_mutated": True},
+                    {"hook_id": "unknown", "local_private_state_mutated": None},
+                ],
+            },
+        }),
+        original._replace(execution={
+            **failed,
+            "effects": {**failed["effects"], "state_written": True},
+            "turn_start_capability_hook_dispatch": {
+                "schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
+                "phase": "turn_start",
+                "registered_count": 2,
+                "invoked_count": 2,
+                "results": [
+                    {"hook_id": "unknown", "local_private_state_mutated": None},
+                    {"hook_id": "mutated", "local_private_state_mutated": True},
+                ],
+            },
+        }),
         change(delivered_obligation="other"), change(context="invented"),
         original._replace(execution={**failed, "quota_slot_spend_count": 1}),
         original._replace(execution={**failed, "effects": {**failed["effects"], "quota_spent": True}}),

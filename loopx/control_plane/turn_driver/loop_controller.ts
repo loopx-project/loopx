@@ -532,8 +532,15 @@ function turnStartHookExplainsStateWritten(result: JsonObject): boolean {
   if (dispatch.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
       || dispatch.phase !== "turn_start"
       || dispatch.uncertain_local_effects === true) return false;
-  const rows = Array.isArray(dispatch.results) ? dispatch.results : [];
-  return rows.some(row => object(row).local_private_state_mutated === true);
+  if (!Array.isArray(dispatch.results) || dispatch.results.length === 0) return false;
+  let mutated = false;
+  for (const row of dispatch.results) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+    const flag = (row as JsonObject).local_private_state_mutated;
+    if (typeof flag !== "boolean") return false;
+    if (flag) mutated = true;
+  }
+  return mutated;
 }
 
 function unspentStateWritten(result: JsonObject): boolean {

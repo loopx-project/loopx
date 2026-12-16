@@ -273,15 +273,20 @@ def _turn_start_hook_facts(execution: Mapping[str, Any]) -> dict[str, Any] | Non
     hook_dispatch = execution.get("turn_start_capability_hook_dispatch")
     if not isinstance(hook_dispatch, Mapping):
         return None
+    raw_results = hook_dispatch.get("results")
+    results = (
+        [
+            {"local_private_state_mutated": row.get("local_private_state_mutated") if isinstance(row, Mapping) else None}
+            for row in raw_results
+        ]
+        if isinstance(raw_results, list)
+        else []
+    )
     return {
         "schema_version": hook_dispatch.get("schema_version"),
         "phase": hook_dispatch.get("phase"),
         "uncertain_local_effects": bool(hook_dispatch.get("uncertain_local_effects")),
-        "results": [
-            {"local_private_state_mutated": row.get("local_private_state_mutated")}
-            for row in (hook_dispatch.get("results") or [])
-            if isinstance(row, Mapping)
-        ],
+        "results": results,
     }
 
 

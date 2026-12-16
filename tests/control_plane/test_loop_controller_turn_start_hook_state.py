@@ -9,26 +9,31 @@ from loopx.control_plane.turn_driver.loop_controller import (
 )
 
 
-def _hook_dispatch(*, mutated: bool = True, uncertain: bool = False) -> dict[str, Any]:
+def _hook_dispatch_rows(flags: list[Any], *, uncertain: bool = False) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
         "phase": "turn_start",
-        "registered_count": 1,
-        "invoked_count": 1,
+        "registered_count": len(flags),
+        "invoked_count": len(flags),
         "results": [
             {
                 "schema_version": "loopx_turn_start_capability_hook_result_v0",
-                "hook_id": "lark.turn_start_inbox_sync",
-                "capability_id": "lark-event-inbox",
+                "hook_id": f"test.turn_start_hook_{idx}",
+                "capability_id": f"test-capability-{idx}",
                 "phase": "turn_start",
-                "status": "ok",
-                "local_private_state_mutated": mutated,
+                "status": "error" if flag is None else "ok",
+                "local_private_state_mutated": flag,
             }
+            for idx, flag in enumerate(flags)
         ],
     }
     if uncertain:
         payload["uncertain_local_effects"] = True
     return payload
+
+
+def _hook_dispatch(*, mutated: bool = True, uncertain: bool = False) -> dict[str, Any]:
+    return _hook_dispatch_rows([mutated], uncertain=uncertain)
 
 
 def _replan_guard(goal_id: str, agent_id: str, obligation_id: str, context_id: str) -> dict[str, Any]:
@@ -169,12 +174,23 @@ def test_replan_wait_stop_allows_turn_start_hook_local_state_only_with_unspent_j
         obligation=obligation_id,
         wait_count=1,
     ) == [{"recheck_after_seconds": 60}]
+    for flags in ([True, False], [False, True]):
+        assert scheduled_turn_followups(
+            guard,
+            [ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows(flags)}, stop_observation=stop_obs)],
+            actor=actor,
+            obligation=obligation_id,
+            wait_count=1,
+        ) == [{"recheck_after_seconds": 60}]
 
-    # Fail closed: missing journal proof, uncertain hook, unmutated hook, or journal state_written=True.
+    # Fail closed: missing journal proof, uncertain hook, unmutated hook, any unknown/null row, or journal state_written=True.
     refused = [
         ScheduledTurnCheck(execution, stop_observation=None),
         ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch(mutated=False)}, stop_observation=stop_obs),
         ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch(mutated=True, uncertain=True)}, stop_observation=stop_obs),
+        ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows([True, None])}, stop_observation=stop_obs),
+        ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows([None, True])}, stop_observation=stop_obs),
+        ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows([None])}, stop_observation=stop_obs),
         ScheduledTurnCheck(
             execution,
             stop_observation={
@@ -323,10 +339,19 @@ def test_registered_watch_wait_allows_turn_start_hook_local_state_only_with_unsp
     assert scheduled_turn_followups(
         guard, [ScheduledTurnCheck(execution, watch_observation=watch_obs)], actor=actor
     ) == [{"next_window": True}]
+    for flags in ([True, False], [False, True]):
+        assert scheduled_turn_followups(
+            guard,
+            [ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows(flags)}, watch_observation=watch_obs)],
+            actor=actor,
+        ) == [{"next_window": True}]
 
     refused = [
         ScheduledTurnCheck(execution, watch_observation={"source": watch_source, "host": "ark-managed-agent"}),
         ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch(mutated=False)}, watch_observation=watch_obs),
+        ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows([True, None])}, watch_observation=watch_obs),
+        ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows([None, True])}, watch_observation=watch_obs),
+        ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows([None])}, watch_observation=watch_obs),
         ScheduledTurnCheck(
             execution,
             watch_observation={
