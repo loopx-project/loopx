@@ -121,21 +121,16 @@ def inspect_cli_compatibility_distribution(
 
     version = state["core_version"]
     names = ("loopx-core", *CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
-    expected = {f"{name}=={version}" for name in names}
-    try:
-        declared = set(distribution(CLI_COMPAT_DISTRIBUTION).requires or ())
-    except (PackageNotFoundError, OSError, UnicodeError):
-        declared = set()
-    if declared != expected:
-        state.update(ready=False, reason="invalid_companion_metadata", reasons=["invalid_companion_metadata"])
-        return state
-
     unavailable = []
     for name in names:
         try:
-            if distribution(name).version == version:
+            dependency = distribution(name)
+            if name == "loopx-core":
+                if dependency.version == version:
+                    continue
+            elif _companion_metadata_matches(dependency, name, version):
                 continue
-        except (PackageNotFoundError, OSError, UnicodeError):
+        except (PackageNotFoundError, KeyError, OSError, ValueError):
             pass
         unavailable.append(f"{name}=={version}")
     if unavailable:
@@ -338,7 +333,10 @@ def inspect_builtin_capability_distribution(
         except (OSError, UnicodeError):
             pass
     editable_flag = read_editable_direct_url(implementation)
-    invalid_metadata = version is None or editable_flag is None
+    invalid_metadata = version is None or editable_flag is None or (
+        (distribution_name == CLI_COMPAT_DISTRIBUTION or distribution_name in CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+        and not _companion_metadata_matches(implementation, distribution_name, version)
+    )
     editable = bool(editable_flag)
     entries = distribution_recorded_files(implementation)
     package_parent = Path(__file__).resolve().parent.parent
@@ -462,6 +460,31 @@ def core_upgrade_requires_matched_release() -> bool:
     except (OSError, ValueError, csv.Error):
         # Unreadable peer metadata may contain a constraint on Core.
         return True
+
+
+def _companion_metadata_matches(installed: Distribution, name: str, version: str) -> bool:
+    """Match the split builder's exact, unconditional release pins before dispatch."""
+    expected = {"loopx-core"}
+    if name == CLI_COMPAT_DISTRIBUTION:
+        expected.update(CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+    try:
+        metadata = installed.metadata
+        names = metadata.get_all("Name") or []
+        if len(names) != 1 or re.sub(r"[-_.]+", "-", names[0]).lower() != name:
+            return False
+        if metadata.get_all("Version") != [version]:
+            return False
+        for requirement in metadata.get_all("Requires-Dist") or ():
+            match = re.fullmatch(r"([A-Za-z0-9_.-]+)\s*==\s*" + re.escape(version), requirement.strip())
+            if not match:
+                return False
+            dependency = re.sub(r"[-_.]+", "-", match[1]).lower()
+            if dependency not in expected:
+                return False
+            expected.remove(dependency)
+        return not expected and _recorded_metadata_matches(installed)
+    except (KeyError, OSError, ValueError, csv.Error):
+        return False
 
 
 def _recorded_metadata_matches(installed: Distribution) -> bool:

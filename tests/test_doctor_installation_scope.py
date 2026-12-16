@@ -593,6 +593,9 @@ def test_installed_companion_with_invalid_version_is_disabled(
     companion_info = tmp_path / "loopx_capability_issue_fix-2.4.1.dist-info"
     companion_info.mkdir()
     (companion_info / "METADATA").write_bytes(b"Name: loopx-capability-issue-fix\n" + version_header)
+    # Keep the mandatory Core pin intact when isolating a damaged version header.
+    with (companion_info / "METADATA").open("ab") as metadata:
+        metadata.write(b"Requires-Dist: loopx-core==2.4.1\n")
     member = tmp_path / "loopx/capabilities/issue_fix/workflow_plan.py"
     member.parent.mkdir(parents=True)
     member.touch()
@@ -1052,13 +1055,22 @@ def test_cli_install_mode_follows_the_loaded_core(
     ("assembly", "reason"),
     [
         ("complete", None),
+        ("normalized-pins", None),
         ("missing-pin", "invalid_companion_metadata"),
+        ("duplicate-pin", "invalid_companion_metadata"),
+        ("wrong-cli-name", "invalid_companion_metadata"),
+        ("wrong-cli-digest", "invalid_companion_metadata"),
+        ("missing-dependency", "release_dependency_unavailable"),
+        ("unreadable-dependency-metadata", "release_dependency_unavailable"),
+        ("wrong-companion-name", "release_dependency_unavailable"),
+        ("missing-core-pin", "release_dependency_unavailable"),
+        ("duplicate-core-pin", "release_dependency_unavailable"),
+        ("wrong-core-pin", "release_dependency_unavailable"),
+        ("truncated-description", "release_dependency_unavailable"),
+        ("different-version", "release_dependency_unavailable"),
         ("unowned-handler", "unowned_files"),
         ("missing-helper", "missing_files"),
         ("missing-catalog", "missing_files"),
-        ("missing-dependency", "release_dependency_unavailable"),
-        ("unreadable-dependency-metadata", "release_dependency_unavailable"),
-        ("different-version", "release_dependency_unavailable"),
     ],
 )
 def test_split_cli_compatibility_requires_exact_release_metadata(
@@ -1111,14 +1123,45 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
         if name == "loopx-workspace" and assembly == "missing-dependency":
             continue
         release = "1.9.0" if name == "loopx-workspace" and assembly == "different-version" else version
-        installed[name] = write_distribution(name, release)
-        if name == "loopx-workspace" and assembly == "unreadable-dependency-metadata":
-            (tmp_path / f"loopx_workspace-{release}.dist-info" / "METADATA").write_bytes(b"\xff")
+        pins = () if name == "loopx-core" else (f"loopx-core=={release}",)
+        if name == "loopx-workspace":
+            if assembly == "missing-core-pin":
+                pins = ()
+            elif assembly == "wrong-core-pin":
+                pins = ("loopx-core==1.9.0",)
+            elif assembly == "duplicate-core-pin":
+                pins = pins * 2
+            elif assembly == "normalized-pins":
+                pins = (f"LoopX_Core == {version}",)
+        installed[name] = write_distribution(name, release, pins=pins)
+        if name != "loopx-workspace":
+            continue
+        info = tmp_path / f"loopx_workspace-{release}.dist-info"
+        metadata = info / "METADATA"
+        if assembly == "unreadable-dependency-metadata":
+            metadata.write_bytes(b"\xff")
+        elif assembly == "wrong-companion-name":
+            metadata.write_bytes(metadata.read_bytes().replace(b"loopx-workspace", b"loopx-unrelated"))
+        elif assembly == "truncated-description":
+            full = metadata.read_bytes() + b"\nWorkspace description\n"
+            (info / "RECORD").write_text(f"{info.name}/METADATA,,{len(full)}\n", encoding="utf-8")
     pins = tuple(f"{name}=={version}" for name in packages)
+    if assembly == "duplicate-pin":
+        pins += pins[:1]
+    elif assembly == "normalized-pins":
+        pins = tuple(pin.replace("==", " == ") for pin in pins)
     installed["loopx-cli-compat"] = write_distribution(
         "loopx-cli-compat", version,
         pins=pins[:-1] if assembly == "missing-pin" else pins, assets=compatibility_assets,
     )
+
+    cli_info = tmp_path / f"loopx_cli_compat-{version}.dist-info"
+    if assembly == "wrong-cli-name":
+        metadata = cli_info / "METADATA"
+        metadata.write_bytes(metadata.read_bytes().replace(b"loopx-cli-compat", b"loopx-unrelated"))
+    elif assembly == "wrong-cli-digest":
+        with (cli_info / "RECORD").open("a", encoding="utf-8") as record:
+            record.write(f"{cli_info.name}/METADATA,sha256=wrong,\n")
 
     def lookup(name: str) -> PathDistribution:
         if name not in installed:
@@ -1145,3 +1188,12 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     assert state.get("unavailable_dependencies", []) == (
         [f"loopx-workspace=={version}"] if reason == "release_dependency_unavailable" else []
     )
+
+    if assembly in {
+        "wrong-companion-name", "missing-core-pin", "wrong-core-pin", "duplicate-core-pin", "truncated-description",
+    }:
+        companion = python_install_owner.inspect_builtin_capability_distribution(
+            "loopx-workspace", (), builtin_cli_present=False,
+        )
+        assert not companion["ready"]
+        assert "invalid_companion_metadata" in companion["reasons"]
