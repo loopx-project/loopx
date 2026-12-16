@@ -113,7 +113,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     assert (staged / skill).read_bytes() == (REPOSITORY / skill).read_bytes()
     assert not (staged / "skills/loopx-pr-merge").exists()
     recall = staged / "loopx/capabilities/agent_turn_recall"
-    for name in ("core.py", "cli.py"):
+    for name in ("core.py", "cli.py", "turn_memory.py"):
         assert not (recall / name).exists()
     for name in ("catalog_entry.py", "runtime.py"):
         assert (recall / name).is_file()

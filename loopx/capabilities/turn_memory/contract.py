@@ -1,144 +1,105 @@
-"""Provider-neutral Domain Capability contract for automatic Turn memory."""
+"""Machine-local consent. Extension installation alone grants no turn access."""
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-import threading
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
+
+from ..machine_configuration.contract import MachineConfigurationNamespace
 
 TURN_MEMORY_CAPABILITY_ID = "turn-memory"
 TURN_MEMORY_PROVIDER_PROTOCOL = "turn_memory_provider_v1"
 TURN_MEMORY_RECALL_SCHEMA = "turn_memory_recall_v1"
 TURN_MEMORY_SYNC_SCHEMA = "turn_memory_sync_v1"
-TURN_MEMORY_CONTEXT_MAX_BYTES = 24_576
+_SETTINGS = "turn_memory_defaults_v1"
 
 
-@dataclass(frozen=True)
-class TurnMemoryScope:
-    """Authoritative identity scope for one advisory recall or post-turn capture."""
+def _normalize(raw: Mapping[str, Any]) -> dict[str, Any]:
+    if set(raw) != {"schema_version", "bindings"} or raw["schema_version"] != _SETTINGS:
+        raise ValueError("turn_memory requires a versioned list of bindings")
+    entries = raw["bindings"]
+    if not isinstance(entries, list) or len(entries) > 128:
+        raise ValueError("turn_memory supports up to 128 bindings")
+    if not entries:
+        return {"schema_version": _SETTINGS, "bindings": []}
+    from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ...extensions.manifest import validate_extension_id
 
-    runtime_root: Path
-    goal_id: str
-    agent_id: str
-    goal_shared: bool = True
-
-
-@dataclass(frozen=True)
-class TurnMemoryInteraction:
-    """Normalized public-safe interaction payload captured after a Turn."""
-
-    turn_key: str
-    epoch: str
-    surface: str
-    inbound_text: str
-    outbound_text: str
-    compacted: bool = False
-    feedback_detected: bool = False
-    commit_immediately: bool = False
-    share_to_goal_scope: bool = False
-
-
-@runtime_checkable
-class TurnMemoryProvider(Protocol):
-    """Pluggable provider interface for automatic pre-turn recall and post-turn capture."""
-
-    provider_id: str
-    readback_slot: str
-
-    def is_recall_enabled(self, runtime_root: Path) -> bool:
-        ...
-
-    def is_capture_enabled(self, runtime_root: Path) -> bool:
-        ...
-
-    def recall(
-        self,
-        scope: TurnMemoryScope,
-        *,
-        epoch: str,
-        query: str,
-    ) -> Mapping[str, Any] | None:
-        ...
-
-    def capture(
-        self,
-        scope: TurnMemoryScope,
-        interaction: TurnMemoryInteraction,
-    ) -> Mapping[str, Any]:
-        ...
-
-
-_REGISTRY_LOCK = threading.Lock()
-_PROVIDERS: dict[str, TurnMemoryProvider] = {}
-_BUILTIN_BOOTSTRAPPED = False
-
-
-def register_turn_memory_provider(provider: TurnMemoryProvider) -> None:
-    """Register a pluggable TurnMemoryProvider by its stable provider_id."""
-    pid = str(getattr(provider, "provider_id", "") or "").strip()
-    if not pid:
-        raise ValueError("TurnMemoryProvider requires a non-empty provider_id")
-    with _REGISTRY_LOCK:
-        _PROVIDERS[pid] = provider
-
-
-def unregister_turn_memory_provider(provider_id: str) -> None:
-    """Remove a registered provider (primarily for isolated tests and reloads)."""
-    with _REGISTRY_LOCK:
-        _PROVIDERS.pop(str(provider_id or "").strip(), None)
-
-
-def _ensure_builtin_providers_loaded() -> None:
-    global _BUILTIN_BOOTSTRAPPED
-    with _REGISTRY_LOCK:
-        if _BUILTIN_BOOTSTRAPPED:
-            return
-        _BUILTIN_BOOTSTRAPPED = True
     try:
-        from ...extensions.openviking_managed_turn.provider_adapter import (
-            OpenVikingTurnMemoryProvider,
-        )
-    except ImportError:
-        return
-    with _REGISTRY_LOCK:
-        _PROVIDERS.setdefault("openviking", OpenVikingTurnMemoryProvider())
+        normalized = effect_runtime_result("turn.memory", {"action": "configure", "bindings": entries})
+    except EffectRuntimeRejected as exc:
+        raise ValueError("invalid turn_memory bindings") from exc
+    if not isinstance(normalized, dict) or not isinstance(normalized.get("bindings"), list):
+        raise ValueError("invalid turn_memory bindings")
+    for entry in normalized["bindings"]:
+        validate_extension_id(entry["extension_id"])
+    return {"schema_version": _SETTINGS, "bindings": normalized["bindings"]}
 
 
-def list_turn_memory_providers() -> tuple[str, ...]:
-    """Return registered TurnMemoryProvider identifiers."""
-    _ensure_builtin_providers_loaded()
-    with _REGISTRY_LOCK:
-        return tuple(_PROVIDERS.keys())
+def _public_update(current: Mapping[str, Any] | None, update: Mapping[str, Any]) -> dict[str, Any]:
+    if set(update) != {"schema_version"} or update["schema_version"] != _SETTINGS:
+        raise ValueError("turn_memory bindings require local machine-config")
+    return _normalize(current or {"schema_version": _SETTINGS, "bindings": []})
 
 
-def resolve_turn_memory_provider(
-    runtime_root: Path | None,
-    *,
-    provider_id: str | None = None,
-    for_capture: bool = False,
-) -> TurnMemoryProvider | None:
-    """Resolve the active TurnMemoryProvider for this runtime without hardcoding backends."""
-    if runtime_root is None:
+def turn_memory_machine_configuration_namespace() -> MachineConfigurationNamespace:
+    return MachineConfigurationNamespace(
+        namespace="turn_memory",
+        schema_versions=frozenset({_SETTINGS}),
+        normalize=_normalize,
+        project_public=lambda value: {"schema_version": _SETTINGS, "binding_count": len(value["bindings"])},
+        apply_public_update=_public_update,
+        local_only_fields=frozenset({"bindings"}),
+        apply_local_update=lambda current, update: _normalize(
+            {"schema_version": _SETTINGS, **(current or {}), **update}
+        ),
+        title="Turn memory",
+        description="Local operator bindings for optional agent-scoped recall and capture.",
+        documentation={"path": "loopx/capabilities/turn_memory/README.md"},
+        default_configuration={"schema_version": _SETTINGS, "bindings": []},
+    )
+
+
+@dataclass(frozen=True)
+class Binding:
+    root: Path
+    goal_id: str
+    goal_instance_id: str | None
+    agent_id: str
+    extension_id: str
+    source: str
+
+
+def configured_binding(
+    root: Path, goal_id: str, agent_id: str, source: str, *,
+    registry_path: Path | None = None, goal_instance_id: str | None = None,
+) -> Binding | None:
+    """Read only the selected namespace. A legacy binding never follows a recreated Goal."""
+    from ..machine_configuration.builtins import build_builtin_machine_configuration_registry
+    from ..machine_configuration.store import read_machine_configuration
+
+    if not goal_id or not agent_id:
         return None
-    _ensure_builtin_providers_loaded()
-    with _REGISTRY_LOCK:
-        if provider_id:
-            candidates = [p for pid, p in _PROVIDERS.items() if pid == provider_id]
-        else:
-            # Prefer custom registered providers ahead of built-in defaults.
-            custom = [p for pid, p in _PROVIDERS.items() if pid != "openviking"]
-            builtin = [p for pid, p in _PROVIDERS.items() if pid == "openviking"]
-            candidates = [*custom, *builtin]
-    for provider in candidates:
-        try:
-            enabled = (
-                provider.is_capture_enabled(runtime_root)
-                if for_capture
-                else provider.is_recall_enabled(runtime_root)
-            )
-        except Exception:  # noqa: BLE001 - provider readiness checks fail open.
-            continue
-        if enabled:
-            return provider
+    try:
+        stored = read_machine_configuration(
+            root, registry=build_builtin_machine_configuration_registry(), namespace_ids=("turn_memory",),
+        )
+        settings = (stored or {}).get("namespaces", {}).get("turn_memory", {})
+        for entry in settings.get("bindings", []):
+            if (entry["goal_id"], entry["agent_id"]) != (goal_id, agent_id):
+                continue
+            if not (entry["recall"] if source == "recall" else source in entry["capture"]):
+                return None
+            if registry_path is not None:
+                from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+
+                goal = load_goal_from_registry(registry_path, goal_id)
+                if not goal or agent_id not in registered_agent_ids_for_goal(goal):
+                    return None
+                goal_instance_id = goal.get("goal_instance_id")
+            if goal_instance_id == entry["goal_instance_id"]:
+                return Binding(root, goal_id, goal_instance_id, agent_id, entry["extension_id"], source)
+    except Exception:  # Unreadable consent disables only this optional observation.
+        return None
     return None

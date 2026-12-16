@@ -124,7 +124,10 @@ def _register_declared_implementation_providers(
     dict with no `provider_state` and never reaches the provider list.
     """
 
-    for implementation in record.get("implementation_providers") or []:
+    implementations = record.get("implementation_providers") or []
+    if not isinstance(implementations, Iterable):
+        raise ValueError("implementation_providers must be iterable")
+    for implementation in implementations:
         if not isinstance(implementation, Mapping):
             continue
         origin = str(implementation.get("origin") or "")
@@ -182,9 +185,11 @@ def _record_for_installed_capability(
     record: Mapping[str, object],
     *,
     builtin_cli_present: bool,
+    recall_state: Mapping[str, Any] | None,
 ) -> Mapping[str, object]:
     if builtin_cli_present:
         return record
+    state: Mapping[str, Any]
     if record is BENCHMARK_TOOLKIT_CATALOG_ENTRY:
         state = inspect_benchmark_toolkit_distribution(builtin_cli_present=False)
         provider_id = _register_companion_provider(registry, state)
@@ -192,8 +197,9 @@ def _record_for_installed_capability(
         if not state["ready"]:
             updated["next_real_step"] = BENCHMARK_TOOLKIT_INSTALL_HINT
         return updated
-    if record is AGENT_TURN_RECALL_CATALOG_ENTRY:
-        state = inspect_agent_turn_recall_distribution(builtin_cli_present=False)
+    if record is AGENT_TURN_RECALL_CATALOG_ENTRY or record is TURN_MEMORY_CATALOG_ENTRY:
+        assert recall_state is not None
+        state = recall_state
         hint = RECALL_INSTALL_HINT
     elif record is PR_REVIEW_CATALOG_ENTRY:
         state = inspect_pull_request_review_distribution(builtin_cli_present=False)
@@ -207,7 +213,9 @@ def _record_for_installed_capability(
     if state["ready"]:
         return record
     if state["installed"]:
-        provider_id = _register_companion_provider(registry, state)
+        provider_id = state["distribution"]
+        if not any(provider["id"] == provider_id for provider in registry.providers()):
+            _register_companion_provider(registry, state)
         return dict(record) | {"provider_id": provider_id, "next_real_step": hint}
     if not any(provider["id"] == "loopx" for provider in registry.providers()):
         registry.register_provider({"id": "loopx", "origin": "builtin", "installed": False})
@@ -231,6 +239,7 @@ def build_capability_registry(
         }
     )
     builtin_cli_present = monolithic_cli_available()
+    recall_state = None if builtin_cli_present else inspect_agent_turn_recall_distribution(builtin_cli_present=False)
     research_state = (
         inspect_research_workflow_distribution(builtin_cli_present=False)
         if not builtin_cli_present
@@ -249,7 +258,7 @@ def build_capability_registry(
             registry.register_capability(adapted)
         else:
             registry.register_capability(_record_for_installed_capability(
-                registry, record, builtin_cli_present=builtin_cli_present,
+                registry, record, builtin_cli_present=builtin_cli_present, recall_state=recall_state,
             ))
     for record in BUILTIN_CAPABILITIES:
         _register_declared_implementation_providers(registry, record)

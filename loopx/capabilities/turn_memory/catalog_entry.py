@@ -19,15 +19,15 @@ TURN_MEMORY_CATALOG_ENTRY: dict[str, Any] = {
         "site_root": "capabilities/turn-memory",
         "canonical": "README.md",
     },
-    "title": "Automatic Turn memory",
+    "title": "Scoped turn memory",
     "status": "active-preview",
     "default_enabled": False,
     "real_world_anchor": (
-        "automatic cross-turn preference and episodic memory across both quota plugin turns and managed turns"
+        "previous outcomes for the same Goal instance and Agent on Quota and managed Turns"
     ),
     "user_value": (
-        "Automatically recall standing preferences and relevant prior turn context before work starts, "
-        "and automatically archive and distill completed turns and group feedback into pluggable memory providers."
+        "Recall relevant observations before work and optionally send completed exchanges to an installed provider. "
+        "Choose which Agents and channels participate."
     ),
     "entry_command": "loopx capability show turn-memory --format json",
     "commands": [
@@ -37,8 +37,8 @@ TURN_MEMORY_CATALOG_ENTRY: dict[str, Any] = {
             "write_boundary": "read-only capability catalog inspection",
         },
         {
-            "command": "loopx machine-config show --namespace openviking_managed_turn --format json",
-            "purpose": "Inspect effective machine-level settings for the built-in OpenViking provider.",
+            "command": "loopx machine-config inspect --format json",
+            "purpose": "Inspect the machine configuration and turn memory binding count.",
             "write_boundary": "read-only machine configuration readback",
         },
     ],
@@ -65,13 +65,10 @@ TURN_MEMORY_CATALOG_ENTRY: dict[str, Any] = {
     ],
     "docs": ["loopx/capabilities/turn_memory/README.md"],
     "boundaries": [
-        "Disabled by default until a memory provider is explicitly enabled in machine configuration.",
-        "Core capabilities and CLI commands depend only on TurnMemoryProvider, never on a hardcoded external backend.",
-        "Recalled context is strictly advisory and grants no Goal, Todo, write-scope, or approval authority.",
-        "Provider timeouts and failures fail open within bounded monotonic deadlines without blocking Turn completion.",
-        "Agent private tenants and Goal-shared convention scopes remain strictly tenant-isolated and never leak across Goals.",
+        "Off by default. Local bindings choose one installed extension per exact Goal instance and Agent.",
+        "Recall and each capture source require separate consent and verified runtime permissions.",
+        "Only bounded advisory items enter context. They grant no action, approval or preference authority.",
+        "Failed delivery preserves the underlying settlement. Spending quota never triggers delivery.",
     ],
-    "next_real_step": (
-        "Qualify automatic preference distillation and Goal-shared recall latency across multi-agent workloads."
-    ),
+    "next_real_step": "Compare accepted outcomes, stale suggestions and memory costs against a matched disabled run.",
 }

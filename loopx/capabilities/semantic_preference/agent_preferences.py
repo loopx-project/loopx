@@ -29,59 +29,7 @@ def agent_preferences(*, registry_path: Path, runtime_root: Path, goal_id: str,
     })
     if not isinstance(result, dict):
         raise TypeError("invalid agent preferences response")
-    if (
-        action in ("remember", "retire")
-        and bool(fields.get("execute"))
-        and result.get("ok") is True
-        and result.get("status") == "applied"
-    ):
-        _sync_agent_preference_to_openviking(
-            runtime_root=runtime_root,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            action=action,
-            fields=fields,
-            result=result,
-        )
     return result
-
-
-def _sync_agent_preference_to_openviking(
-    *,
-    runtime_root: Path,
-    goal_id: str,
-    agent_id: str,
-    action: str,
-    fields: dict[str, Any],
-    result: dict[str, Any],
-) -> None:
-    """Fail-open immediate Turn Memory mirror when explicit user preferences are applied."""
-    pref_key = str(fields.get("key") or "").strip()
-    statement = str(fields.get("statement") or "").strip()
-    source_quote = str(fields.get("source_quote") or "").strip()
-    if not pref_key and not statement:
-        return
-    current = result.get("current") if isinstance(result.get("current"), dict) else {}
-    revision = str(
-        result.get("revision")
-        or current.get("revision")
-        or fields.get("operation_id")
-        or ""
-    ).strip()
-    try:
-        from ..turn_memory.hooks import capture_explicit_preference_memory
-    except ImportError:
-        return
-    capture_explicit_preference_memory(
-        runtime_root=runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        action=action,
-        pref_key=pref_key,
-        statement=statement,
-        source_quote=source_quote,
-        revision=revision,
-    )
 
 
 def extend_turn_start_dispatch(

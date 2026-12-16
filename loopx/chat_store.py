@@ -1692,7 +1692,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             self.release_active_turn(session_id, turn_id, last_activity_at=completed_at, last_error_code=None)
             turn["status"] = "completed"
             _atomic_write_json(path, turn, preserve_mode=True)
-            return turn
+        if coordination_runtime_root is not None and turn.get("origin") == "web" and not turn.get("loopx_execution"):
+            # Observe committed transcript rows only, after releasing the turn lock.
+            with suppress(Exception):
+                from .capabilities.turn_memory.hooks import capture_direct_chat
+
+                capture_direct_chat(
+                    coordination_runtime_root, self.load_session(session_id) or {}, turn,
+                    lambda: self._paged_history_messages(session_id, copy_cached=False),
+                )
+        return turn
 
     def finalize_turn_completion(
         self,

@@ -10,27 +10,6 @@ if TYPE_CHECKING:
     from ..control_plane.quota.settlement import QuotaSettlementReadback
 
 
-def _external_delivery_authorized_for_spend(
-    payload: Mapping[str, Any],
-    *,
-    readback: QuotaSettlementReadback,
-) -> bool:
-    """Reuse the authoritative TypeScript settlement external_delivery decision; fail closed if paused or missing."""
-    if payload.get("external_sink_delivery_authorized") is False:
-        return False
-    payload_delivery = payload.get("external_delivery")
-    if isinstance(payload_delivery, Mapping) and payload_delivery.get("authorized") is not True:
-        return False
-    readback_delivery = getattr(readback, "external_delivery", None)
-    if not isinstance(readback_delivery, Mapping):
-        return False
-    return (
-        readback_delivery.get("schema_version") == "refresh_external_delivery_v0"
-        and readback_delivery.get("authorized") is True
-        and not readback_delivery.get("error_code")
-    )
-
-
 def stage_reward_memory_outcome_candidate(
     payload: dict[str, Any],
     *,
@@ -103,32 +82,6 @@ def attach_reward_memory_ingest_after_spend(
     if (identity is None or not identity.todo_id
             or readback.writeback.failure is not None or readback.spend.failure is not None):
         return
-    from ..capabilities.turn_memory.hooks import (
-        capture_quota_spend_memory,
-        resolve_turn_memory_provider,
-    )
-
-    active_provider = resolve_turn_memory_provider(runtime_root, for_capture=True)
-    if active_provider is not None and _external_delivery_authorized_for_spend(
-        payload,
-        readback=readback,
-    ):
-        tm_sync = capture_quota_spend_memory(
-            runtime_root=runtime_root,
-            goal_id=identity.goal_id,
-            agent_id=identity.agent_id,
-            turn_key=str(identity.effect_id or identity.turn_instance_id or ""),
-            inbound_summary=str(identity.todo_id or ""),
-            outbound_summary=str(
-                (writeback_event.get("summary") if isinstance(writeback_event, Mapping) else "")
-                or details.get("summary")
-                or details.get("classification")
-                or ""
-            ),
-            provider=active_provider,
-        )
-        if tm_sync is not None:
-            payload["openviking_memory_sync"] = tm_sync
     if not candidate_id:
         from ..capabilities.reward_memory.sidecar_paths import (
             codex_app_outcome_directory_missing,

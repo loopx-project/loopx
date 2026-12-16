@@ -892,26 +892,7 @@ def _reconcile_cleanup_pending_binding(
                 write_private_json_atomic(path, binding)
             except OSError:
                 pass
-    return results
-
-
-def _sync_steering_turn_to_openviking(
-    *,
-    runtime_root: Path,
-    session: Mapping[str, Any],
-    turn: Mapping[str, Any],
-    answer_text: str,
-) -> None:
-    """Fail-open post-closeout capture of completed Lark steering turns via Turn Memory capability."""
-    from ...capabilities.turn_memory.hooks import capture_channel_turn_memory
-
-    capture_channel_turn_memory(
-        runtime_root=runtime_root,
-        session=session,
-        turn=turn,
-        outbound_text=answer_text,
-        surface="lark_steering",
-    )
+        return results
 
 
 def _extract_turn_response_markdown(response: object) -> str:
@@ -943,6 +924,30 @@ def _extract_turn_response_markdown(response: object) -> str:
             message = parsed.get("message")
             return str(message).strip() if isinstance(message, str) else ""
     return text
+
+
+def _capture_delivered_mentions(
+    root: Path, session: Mapping[str, Any], delivery: Mapping[str, Any],
+    mentions: list[tuple[Path, str]], answer: str,
+) -> None:
+    """Read only verified, delivered mentions. A live steer may belong to an unrelated host turn."""
+    from ...capabilities.turn_memory.hooks import capture, chat_binding
+    from .event_inbox import MESSAGE_ID_PATTERN, read_captured_material_review_event
+
+    if delivery.get("goal_id") != session.get("goal_id") or delivery.get("agent_id") != session.get("managed_agent_id"):
+        return
+    binding = chat_binding(root, session, "lark_mention")
+    if not binding:
+        return
+    for inbox, message_id in mentions:
+        if not MESSAGE_ID_PATTERN.fullmatch(message_id):
+            continue
+        _, event = read_captured_material_review_event(inbox / f"{message_id}.json", message_id)
+        if event and event.get("content") and not event.get("historical_context_only"):
+            capture(
+                binding, turn=message_id, session=str(session["session_id"]),
+                inbound=event["content"], outbound=answer,
+            )
 
 
 def finalize_managed_inbox_mention_turn(
@@ -983,6 +988,7 @@ def finalize_managed_inbox_mention_turn(
         results: list[dict[str, Any]] = []
         mutated = False
         answer_text = _extract_turn_response_markdown(response)
+        mentions: list[tuple[Path, str]] = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
@@ -1081,6 +1087,8 @@ def finalize_managed_inbox_mention_turn(
                 fail_open=True,
             )
             reply_verified = bool(delivery.get("reply_verified") is True)
+            if reply_verified and isinstance(config.get("inbox_path"), Path):
+                mentions.append((config["inbox_path"], message_id))
             cleanup_ok = bool(
                 delivery.get("ok") is True
                 and delivery.get("reaction_cleanup_verified", True) is True
@@ -1113,13 +1121,11 @@ def finalize_managed_inbox_mention_turn(
                 write_private_json_atomic(path, binding)
             except OSError:
                 pass
-    if results:
-        _sync_steering_turn_to_openviking(
-            runtime_root=runtime_root,
-            session=session,
-            turn=turn,
-            answer_text=answer_text,
-        )
+    if mentions:
+        try:
+            _capture_delivered_mentions(runtime_root, session, binding, mentions, answer_text)
+        except Exception:  # Optional memory cannot revoke a delivered reply.
+            pass
     return results
 
 

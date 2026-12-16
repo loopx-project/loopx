@@ -83,13 +83,14 @@ def attach_turn_context(
         from .turn_memory.hooks import turn_memory_context_registration
 
         tm_hook = turn_memory_context_registration(
-            payload,
+            registry_path=registry_path,
+            turn_instance_id=turn_instance_id,
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,
             decision=decision,
         )
-        if tm_hook.readback_slots:
+        if tm_hook is not None:
             registrations.append(tm_hook)
     resolved_runtime_root: Path | None = None
     if resolved_strategy.get("mode") == "auto" or (
@@ -174,7 +175,7 @@ def configured_post_settlement(
         from .turn_memory.hooks import turn_memory_settlement_registration
 
         tm_reg = turn_memory_settlement_registration(
-            payload,
+            registry_path=registry_path,
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,

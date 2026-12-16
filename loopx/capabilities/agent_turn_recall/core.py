@@ -272,7 +272,7 @@ def build_agent_turn_situation(
     return situation
 
 
-def _turn_query(situation: Mapping[str, Any]) -> dict[str, str]:
+def build_agent_turn_query(situation: Mapping[str, Any]) -> dict[str, str]:
     selected = _mapping(situation.get("selected_todo"))
     fields = [
         f"agent={situation.get('agent_id')}",
@@ -303,7 +303,7 @@ def _turn_query(situation: Mapping[str, Any]) -> dict[str, str]:
 def build_agent_turn_recall_preview(
     situation: Mapping[str, Any],
 ) -> dict[str, Any]:
-    query = _turn_query(situation)
+    query = build_agent_turn_query(situation)
     return {
         "ok": True,
         "schema_version": AGENT_TURN_RECALL_SCHEMA_VERSION,
@@ -342,7 +342,7 @@ def run_agent_turn_recall(
 
     from ..reward_memory.runtime_hooks import run_reward_memory_automatic_recall_hook
 
-    query = _turn_query(situation)
+    query = build_agent_turn_query(situation)
     context = {
         "schema_version": AGENT_TURN_RECALL_CONTEXT_SCHEMA_VERSION,
         "situation": dict(situation),

@@ -27,6 +27,7 @@ from tests.test_core_distribution import (
 RECALL_MODULES = {
     "loopx/capabilities/agent_turn_recall/cli.py",
     "loopx/capabilities/agent_turn_recall/core.py",
+    "loopx/capabilities/agent_turn_recall/turn_memory.py",
 }
 
 
@@ -86,6 +87,34 @@ else:
     return trace, guidance
 
 
+@pytest.mark.skipif(os.environ.get("LOOPX_RECALL_TEST_ENABLED") not in {"0", "1"},
+                    reason="set LOOPX_RECALL_TEST_ENABLED=0 for Core only or 1 for the matching recall wheel")
+def test_installed_turn_memory_respects_companion_boundary(core_python, task):
+    from tests.capabilities.test_turn_memory_capability import _consent, _events, _install
+
+    workspace, root, registry, arguments = task
+    ready = os.environ["LOOPX_RECALL_TEST_ENABLED"] == "1"
+    # Seed identical local grants and a standalone JSON executable in both
+    # environments. The isolated CLI must never import the checkout.
+    log = _install(root)
+    _consent(root, GOAL, AGENT, capture=["managed_turn"])
+    prefix = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json"]
+    record = json.loads(_run(core_python, [*prefix, "capability", "show", "turn-memory"], workspace).stdout)
+    assert record["capability"]["provider_state"]["ready"] is ready
+    result = json.loads(_run(core_python, arguments, workspace).stdout)
+    _assert_committed(core_python, workspace, root, result)
+    sync = result["post_settlement"]["results"]["turn-memory.settlement"]
+    if ready:
+        assert sync["status"] == "captured"
+        before, after = _events(log)
+        assert (before["operation"], after["operation"]) == ("recall", "capture")
+        assert "squares" in before["content"]["query"]
+        assert after["content"]["outbound"] == "Produced squared integers zero through seven."
+    else:
+        assert sync["status"] == "runtime_unavailable" and sync["external_writes_performed"] is False
+        assert not log.exists()
+
+
 @pytest.mark.skipif(os.environ.get("LOOPX_RECALL_TEST_ENABLED") != "1",
                     reason="requires a disposable Core environment with the matching recall wheel")
 def test_installed_core_with_recall_wheel(core_python, task, tmp_path):
@@ -98,11 +127,12 @@ core=m.distribution("loopx-core")
 assert recall.version==core.version
 assert f"loopx-core=={core.version}" in recall.requires
 members={str(path) for path in recall.files if str(path).startswith("loopx/")}
-assert members=={"loopx/capabilities/agent_turn_recall/cli.py","loopx/capabilities/agent_turn_recall/core.py"}
+assert members=={f"loopx/capabilities/agent_turn_recall/{name}.py" for name in ("cli","core","turn_memory")}
 assert members.isdisjoint(str(path) for path in core.files)
 assert main(["capability","show","agent-turn-recall","--format","json"])==0
 assert "loopx.capabilities.agent_turn_recall.cli" not in sys.modules
 assert "loopx.capabilities.agent_turn_recall.core" not in sys.modules
+assert "loopx.capabilities.agent_turn_recall.turn_memory" not in sys.modules
 '''
     discovered = subprocess.run([core_python, "-I", "-c", probe], cwd=workspace, env=_environment(core_python),
         capture_output=True, text=True, timeout=45)

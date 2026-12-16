@@ -1292,17 +1292,6 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     )
                 except Exception:  # noqa: BLE001 - Lark delivery must fail open without breaking Turn completion.
                     pass
-            if not native_loopx:
-                if completed_turn.get("origin") != "lark" and current_session.get("managed_agent_id"):
-                    from .capabilities.turn_memory.hooks import capture_channel_turn_memory
-
-                    capture_channel_turn_memory(
-                        runtime_root=self.coordination_runtime_root,
-                        session=current_session,
-                        turn=completed_turn,
-                        outbound_text=str(response.get("message") or ""),
-                        surface="direct_chat",
-                    )
         except CodexChatTimeoutError as exc:
             event_buffer.close()
             try:

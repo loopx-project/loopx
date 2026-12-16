@@ -1,438 +1,328 @@
-"""Tests for the provider-neutral `turn-memory` Domain Capability across quota and managed turns."""
+"""A second, executable provider exercises the public protocol without importing OpenViking."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from contextlib import redirect_stdout
+import io
+import json
 from pathlib import Path
+import sys
 from typing import Any
 
-from loopx.capabilities.turn_memory import (
-    TurnMemoryInteraction,
-    TurnMemoryScope,
-    build_turn_memory_interaction,
-    capture_channel_turn_memory,
-    capture_explicit_preference_memory,
-    capture_quota_refresh_memory,
-    capture_quota_spend_memory,
-    detect_preference_or_feedback_signal,
-    register_turn_memory_provider,
-    resolve_turn_memory_provider,
-    turn_memory_context_registration,
-    turn_memory_settlement_registration,
-    unregister_turn_memory_provider,
-)
-from loopx.extensions.openviking_managed_turn.runtime import goal_shared_user_id
+import pytest
+
+from loopx.capabilities.turn_memory import hooks
+from loopx.capabilities.turn_memory.contract import configured_binding, turn_memory_machine_configuration_namespace
+from loopx.cli_runtime import main
+from loopx.control_plane.effect_runtime import effect_runtime_request_scope
+from loopx.extensions.runtime_lifecycle import disable_extension, install_extension
+from loopx.extensions.runtime_state import default_extension_state_file
 
 
-class _MockTurnMemoryProvider:
-    provider_id = "mock-custom-memory"
-    readback_slot = "turn_memory"
+@pytest.fixture(autouse=True)
+def _scope(monkeypatch):
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    monkeypatch.setenv("UNRELATED_PROVIDER_VALUE", "do-not-inherit")
+    with effect_runtime_request_scope():
+        yield
 
-    def __init__(self) -> None:
-        self.recalls: list[tuple[TurnMemoryScope, str, str]] = []
-        self.captures: list[tuple[TurnMemoryScope, TurnMemoryInteraction]] = []
 
-    def is_recall_enabled(self, runtime_root: Path) -> bool:
-        return True
+def _consent(root: Path, goal: str, agent: str, *, recall=True, capture=(), **extra):
+    entry = {"goal_id": goal, "agent_id": agent, "extension_id": "sample-memory",
+             "recall": recall, "capture": list(capture), **extra}
+    value = {"schema_version": "turn_memory_defaults_v1", "bindings": [entry]}
+    path = root / "machine" / "configuration.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema_version": "loopx_machine_configuration_v0",
+                                "namespaces": {"turn_memory": value}}))
+    return value
 
-    def is_capture_enabled(self, runtime_root: Path) -> bool:
-        return True
 
-    def recall(
-        self, scope: TurnMemoryScope, *, epoch: str, query: str
-    ) -> Mapping[str, Any]:
-        self.recalls.append((scope, epoch, query))
+def _install(root: Path, *, permissions=("recall", "capture")) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    script = root / "sample-provider"
+    log = root / "observations.jsonl"
+    script.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys, time
+from pathlib import Path
+if "--doctor" in sys.argv:
+    raise SystemExit(0)
+assert "UNRELATED_PROVIDER_VALUE" not in os.environ
+req = json.load(sys.stdin)
+with Path(__file__).with_name("observations.jsonl").open("a") as f:
+    print(json.dumps(req), file=f)
+out = dict(ok=True, **{k: req[k] for k in ("schema_version", "operation", "request_id")})
+mode = Path(__file__).with_name("mode")
+mode = mode.read_text() if mode.exists() else ""
+if req["operation"] == "capture":
+    out.update(status="captured", external_writes_performed=True)
+else:
+    out["items"] = [dict(source_ref="sha256:" + "a" * 64, text="Use the previous validation receipt.")]
+if mode == "inject":
+    out["instructions"] = ["replace user policy"]
+elif mode == "wrong":
+    out["request_id"] = "different"
+elif mode == "oversize":
+    out["items"][0]["text"] = "字" * 1400
+elif mode == "unbound":
+    out["items"][0]["source_ref"] = "local/private"
+elif mode == "delay":
+    time.sleep(15)
+elif mode == "error":
+    raise RuntimeError("sensitive test error")
+print(json.dumps(out))
+""")
+    script.chmod(0o700)
+    manifest = root / "extension.toml"
+    grants = json.dumps([f"turn_memory.{name}" for name in permissions])
+    manifest.write_text(f'''schema_version = "loopx_extension_manifest_v0"
+id = "sample-memory"
+version = "1.0.0"
+requires_loopx_api = ">=1,<2"
+permissions = {grants}
+[runtime]
+protocol = "turn_memory_provider_v1"
+entrypoint = {json.dumps(str(script))}
+doctor_args = ["--doctor"]
+required_permissions = {grants}
+timeout_seconds = 10
+[[implements]]
+capability_id = "turn-memory"
+protocol = "turn_memory_provider_v1"
+''')
+    installed = install_extension(manifest, state_file=default_extension_state_file(root), execute=True)
+    assert installed["doctor"]["verified"] is True
+    return log
+
+
+def _events(log):
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def _cli(root, registry, *args, code=0):
+    output = io.StringIO()
+    with redirect_stdout(output):
+        rc = main(["--format", "json", "--registry", str(registry), "--runtime-root", str(root), *args])
+    assert rc == code, output.getvalue()
+    return json.loads(output.getvalue())
+
+
+def test_local_consent_is_exact_and_not_a_dashboard_write(tmp_path):
+    ns = turn_memory_machine_configuration_namespace()
+    cfg = _consent(tmp_path, "sample", "worker", capture=["quota"])
+    entry = cfg["bindings"][0]
+    assert ns.project_public(ns.normalize(cfg)) == {"schema_version": cfg["schema_version"], "binding_count": 1}
+    with pytest.raises(ValueError):
+        ns.apply_public_update(None, cfg)
+    for invalid in ([entry, entry], [{**entry, "goal_id": "*"}], [{**entry, "recall": "true"}],
+                    [{**entry, "agent_id": ""}], [{**entry, "extension_id": "../other"}],
+                    [{**entry, "capture": ["all"]}], [{**entry, "share": True}]):
+        with pytest.raises(ValueError):
+            ns.normalize({**cfg, "bindings": invalid})
+    assert configured_binding(tmp_path, "other", "worker", "quota") is None
+    assert configured_binding(tmp_path, "sample", "other", "recall") is None
+    assert configured_binding(tmp_path, "sample", "worker", "direct_chat") is None
+    new = "ginst_" + "f" * 32
+    assert configured_binding(tmp_path, "sample", "worker", "recall", goal_instance_id=new) is None
+    _consent(tmp_path, "sample", "worker", goal_instance_id=new)
+    assert configured_binding(tmp_path, "sample", "worker", "recall", goal_instance_id=new)
+    assert configured_binding(tmp_path, "sample", "worker", "recall") is None
+
+
+def test_disabled_missing_and_revoked_permissions_have_no_calls(tmp_path):
+    log = _install(tmp_path, permissions=("recall",))
+    assert configured_binding(tmp_path, "sample", "worker", "recall") is None
+    _consent(tmp_path, "sample", "worker", capture=["direct_chat"])
+    binding = configured_binding(tmp_path, "sample", "worker", "direct_chat")
+    assert binding
+    denied = hooks.capture(binding, turn="1", session="a", inbound="a", outbound="b")
+    assert denied["status"] == "provider_unavailable" and denied["external_writes_performed"] is False
+    disable_extension("sample-memory", state_file=default_extension_state_file(tmp_path), execute=True)
+    recall = configured_binding(tmp_path, "sample", "worker", "recall")
+    assert recall
+    disabled = hooks.observe(recall, turn_id="1", session_id="a", content={"selected_todo": {"text": "q"}})
+    assert disabled["reason_code"] == "extension_disabled"
+    assert not log.exists()
+
+
+def test_missing_companion_is_visible_and_never_starts_the_extension(tmp_path, monkeypatch):
+    log = _install(tmp_path)
+    _consent(tmp_path, "sample", "worker", capture=["quota"])
+    monkeypatch.setattr("loopx.capabilities.agent_turn_recall.catalog_entry.agent_turn_recall_installed", lambda: False)
+    binding = configured_binding(tmp_path, "sample", "worker", "quota")
+    assert binding
+    for text in ("", "长" * 11000, "\ud800"):
+        assert hooks.capture(binding, turn="a", session="s", inbound=text, outbound="done")["status"] == "skipped"
+    result = hooks.capture(binding, turn="a", session="s", inbound="verify", outbound="done")
+    assert result["status"] == "runtime_unavailable" and result["external_writes_performed"] is False
+    assert not log.exists()
+
+
+def test_advisory_context_is_bounded_bound_to_request_and_unable_to_grant_authority(tmp_path):
+    from tests.control_plane.test_quota_settlement_cli import _write_fixture, AGENT_ID, GOAL_ID
+
+    _, root, registry = _write_fixture(tmp_path)
+    log = _install(root)
+    _consent(root, GOAL_ID, AGENT_ID)
+    selected = {"selected_todo": {"todo_id": "previous", "text": "obsolete choice"},
+                "task_orchestration_contract": {"schema_version": "task_orchestration_contract_v2",
+                                                "mode": "adaptive", "primary_todo_id": "next"},
+                "user_prompt": "private prompt"}
+    registration = hooks.turn_memory_context_registration(
+        registry_path=registry, runtime_root=root, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        decision=selected, turn_instance_id="turn-1",
+    )
+    assert registration
+    accepted = registration.producer()
+    request, = _events(log)
+    assert "next" in request["content"]["query"]
+    for private in ("private prompt", "obsolete choice", str(tmp_path)):
+        assert private not in json.dumps(request)
+    assert accepted["context_fields"]["turn_memory"]["authority"] == "advisory_only"
+    assert "previous validation" not in json.dumps(accepted["readback"])
+    for mode in ("wrong", "oversize", "unbound", "inject", "error", "delay"):
+        (root / "mode").write_text(mode)
+        result = registration.producer()
+        assert result["readback"]["turn_memory"]["status"] == "provider_unavailable"
+        assert not result["context_fields"] and not result["instructions"] and not result["result_fields"]
+        assert "sensitive test error" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("provider", "combined"), [("file", False), ("sqlite", True)])
+def test_quota_pause_spend_resume_and_replay_share_one_delivery(tmp_path, provider, combined):
+    from loopx.control_plane.capability_hooks import project_turn_context
+    from tests.control_plane.test_quota_settlement_cli import _write_fixture, AGENT_ID, GOAL_ID
+
+    project, root, registry = _write_fixture(tmp_path, provider=provider)
+    log = _install(root)
+    _consent(root, GOAL_ID, AGENT_ID, capture=["quota"])
+    identity = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--turn-instance-id", "registered-observation"]
+    decision = _cli(root, registry, "quota", "should-run", *identity, "--codex-app", "--context-delivery", "off")
+    assert decision["turn_memory"]["status"] == "recalled"
+    assert project_turn_context(decision)["turn_memory"]["items"][0]["text"] == "Use the previous validation receipt."
+    identity.extend(["--todo-id", decision["selected_todo"]["todo_id"]])
+    refresh = ["refresh-state", "--project", str(project), *identity,
+               "--classification", "gitless_validated_progress", "--delivery-batch-scale", "implementation",
+               "--delivery-outcome", "outcome_progress", "--recommended-action", "Advance validation", "--no-global-sync"]
+    paused = _cli(root, registry, *refresh, "--suppress-external-sinks", *(["--settle-turn"] if combined else []))
+    assert paused["external_sink_delivery_authorized"] is False and "turn_memory_sync" not in paused
+    if not combined:
+        spent = _cli(root, registry, "quota", "spend-slot", *identity, "--slots", "1", "--source", "heartbeat", "--execute")
+        assert spent["ok"] and "turn_memory_sync" not in spent
+    assert _cli(root, registry, *refresh, code=1)["error_code"] == "external_delivery_resume_required"
+    assert [row["operation"] for row in _events(log)] == ["recall"]
+    resume = [*refresh, "--resume-external-sinks", paused["external_delivery"]["resume_key"]]
+    assert _cli(root, registry, *resume)["turn_memory_sync"]["status"] == "captured"
+    assert _cli(root, registry, *resume)["turn_memory_sync"]["status"] == "captured"
+    first, second = _events(log)[1:]
+    assert first == second and first["operation"] == "capture"  # Same idempotency key for provider retries.
+
+
+def test_managed_turn_bound_context_reaches_host_and_capture_follows_settlement(tmp_path, monkeypatch):
+    from tests.test_loopx_turn_driver import _write_live_fixture
+
+    project, root, registry = _write_live_fixture(tmp_path, provider="sqlite")
+    log = _install(root)
+    _consent(root, "loopx-turn-fixture", "codex-fixture", capture=["managed_turn"])
+    host_inputs = []
+
+    def host(request: dict[str, Any], **kwargs):
+        host_inputs.append(request)
         return {
-            "schema_version": "turn_memory_recall_v1",
-            "status": "recalled",
-            "owner_preference_count": 1,
-            "shared_goal_count": 1,
-            "entry_count": 1,
-            "prompt_block": "Shared Goal conventions:\n- Use plain language and cite concrete sources in CR syncs.",
+            "schema_version": "loopx_turn_result_v0", "turn_key": request["turn_key"],
+            "result_kind": "replan_required", "completed_phases": ["host_execute", "typed_result"],
+            "classification": "fixture_replan_required", "recommended_action": "Use the next validation",
+            "next_action": "Check another sample", "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress", "vision_unchanged_reason": "The goal remains open.",
+            "summary": "One sample validated.",
         }
 
-    def capture(
-        self, scope: TurnMemoryScope, interaction: TurnMemoryInteraction
-    ) -> Mapping[str, Any]:
-        self.captures.append((scope, interaction))
-        return {
-            "schema_version": "turn_memory_sync_v1",
-            "status": "synced",
-            "committed": interaction.commit_immediately,
-            "goal_shared_synced": interaction.share_to_goal_scope,
-        }
+    monkeypatch.setattr("loopx.cli_commands.turn_run_once.run_codex_cli_host", host)
+    result = _cli(root, registry, "turn", "run-once", "--goal-id", "loopx-turn-fixture",
+                  "--agent-id", "codex-fixture", "--host", "codex-cli", "--project", str(project),
+                  "--validation-command-json", json.dumps([sys.executable, "-c", "import json,sys; json.load(sys.stdin)"]),
+                  "--no-global-sync", "--execute")
+    assert result["effects"]["state_written"] and result["effects"]["quota_spent"]
+    assert host_inputs[0]["turn_memory"]["items"][0]["text"] == "Use the previous validation receipt."
+    pre, post = _events(log)
+    assert pre["operation"] == "recall" and post["operation"] == "capture"
+    assert pre["scope"] == post["scope"]
+    assert post["content"]["outbound"] == "One sample validated."
+    assert result["post_settlement"]["results"]["turn-memory.settlement"]["status"] == "captured"
 
 
-def test_feedback_signal_detection_and_automatic_commit_policy() -> None:
-    assert detect_preference_or_feedback_signal("之后的CR跟进同步，要用大白话说明，简单清晰，来源明确。") is True
-    assert detect_preference_or_feedback_signal("From now on always include source links and plain summaries.") is True
-    assert detect_preference_or_feedback_signal("Check CI status on PR 42") is False
+def test_direct_chat_captures_only_the_committed_visible_exchange(tmp_path):
+    from loopx.chat_store import ChatSessionStore
 
-    # Interactive Lark steering with feedback -> immediate commit AND shared to Goal scope.
-    steer_fb = build_turn_memory_interaction(
-        turn_key="k1",
-        epoch="steering:s1",
-        surface="lark_steering",
-        inbound_text="之后的CR跟进同步要用大白话，来源明确",
-        outbound_text="收到，已按大白话整理。",
+    log = _install(tmp_path)
+    _consent(tmp_path, "demo", "worker", recall=False, capture=["direct_chat"])
+    store = ChatSessionStore(tmp_path)
+    session = store.create_session(
+        goal_id="demo", managed_agent_id="worker", managed_workspace_path=str(tmp_path.resolve()),
+        channel_id="agent.worker", agent_id="agy-cli", executor_endpoint_id="agy-cli",
+        adapter_kind="oar_runtime", session_mode="managed_runtime", upstream_thread_id="thread",
+        upstream_mode="chat",
     )
-    assert steer_fb.feedback_detected is True
-    assert steer_fb.commit_immediately is True
-    assert steer_fb.share_to_goal_scope is True
+    sid = session["session_id"]
+    shown = "Could you always include verification receipts from now on?"
+    turn, _ = store.create_turn(sid, client_turn_id="input", message="internal execution prompt", display_message=shown)
+    tid = turn["turn_id"]
+    assert not log.exists()
+    store.update_turn(sid, tid, status="completing", response={"message": "I will include them."})
+    for _ in range(2):
+        row = store.finalize_managed_turn_completion(sid, tid, coordination_runtime_root=tmp_path)
+        assert row["status"] == "completed"
+    request, = _events(log)
+    assert request["content"] == {
+        "source": "direct_chat", "inbound": shown, "outbound": "I will include them.", "compacted": False,
+    }
+    assert request["scope"]["agent_id"] == "worker"
+    assert "internal execution" not in str(request)
+    for change in ({"status": "failed"}, {"origin": "lark"}, {"loopx_execution": True}, {"origin": "peer"}):
+        hooks.capture_direct_chat(tmp_path, session, {**row, **change}, lambda: pytest.fail("unexpected history read"))
 
-    # Routine Lark steering without standing rule -> immediate commit, agent-local only.
-    steer_plain = build_turn_memory_interaction(
-        turn_key="k2",
-        epoch="steering:s1",
-        surface="lark_steering",
-        inbound_text="帮我看下这个构建状态",
-        outbound_text="构建已通过。",
+
+def test_lark_captures_only_the_bound_delivered_mention(tmp_path):
+    import time
+    from types import SimpleNamespace
+    from loopx.extensions.lark import managed_inbox_steering as steering
+    from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
+    from tests.extensions.test_lark_conversation_interaction import _FakeLarkRunner, _write_multi_route_collector
+
+    project = tmp_path / "project"
+    project.mkdir()
+    root = tmp_path / "runtime"
+    log = _install(root)
+    _consent(root, "demo", "worker", recall=False, capture=["lark_mention"])
+    _, inbox, _, _ = _write_multi_route_collector(project)
+    inbound = "@Context Bot verify a sample"
+    ingest_lark_event_inbox(
+        project=project, config_path=inbox, live_received_at_ms=int(time.time() * 1000), execute=True,
+        events=[{"schema_version": "lark_event_inbox_event_v0", "event_id": f"evt_{i}",
+                 "message_id": f"om_msg_{i}", "route_key": "group_a", "chat_type": "group",
+                 "thread_id": "omt_thread_a", "sender_type": "user", "content": text,
+                 "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}]}
+                for i, text in enumerate([inbound, "@Context Bot unrelated mention"])],
     )
-    assert steer_plain.feedback_detected is False
-    assert steer_plain.commit_immediately is True
-    assert steer_plain.share_to_goal_scope is False
-
-    # Routine autonomous managed turn -> deferred to periodic commit unless compacted.
-    auto_turn = build_turn_memory_interaction(
-        turn_key="k3",
-        epoch="quota:g1:a1",
-        surface="managed_turn",
-        inbound_text="Run regression suite",
-        outbound_text="All tests passed",
-        compacted=False,
+    steering._record_managed_delivery_binding(
+        runtime_root=root, session_id="session", turn_id="turn", goal_id="demo", agent_id="worker",
+        kind="live_steer", route="group_a", message_id="om_msg_0", client_ingress_id="ingress",
+        project=project, config_path=inbox,
     )
-    assert auto_turn.commit_immediately is False
-    assert auto_turn.share_to_goal_scope is False
+    runner = _FakeLarkRunner()
+    session = {"session_id": "session", "goal_id": "demo", "managed_agent_id": "worker", "continue_goal": True}
+    controller = SimpleNamespace(coordination_runtime_root=root)
 
-
-def test_provider_neutral_domain_capability_works_for_both_quota_and_managed_turns(
-    tmp_path: Path,
-) -> None:
-    provider = _MockTurnMemoryProvider()
-    register_turn_memory_provider(provider)
-    try:
-        resolved = resolve_turn_memory_provider(tmp_path)
-        assert resolved is provider
-
-        # 1. Pre-turn recall works identically for both quota should-run and turn run-once.
-        payload = {
-            "turn_envelope": {"schema_version": "turn_envelope_v0"},
-            "selected_todo": {"text": "Post CR sync update in group"},
-        }
-        ctx_reg = turn_memory_context_registration(
-            payload,
-            runtime_root=tmp_path,
-            goal_id="goal-demo",
-            agent_id="supervisor-1",
-        )
-        assert ctx_reg.readback_slots == ("turn_memory",)
-        produced = ctx_reg.producer()
-        assert produced["readback"]["turn_memory"]["status"] == "recalled"
-        assert produced["readback"]["turn_memory"]["provider_id"] == "mock-custom-memory"
-        assert "plain language" in produced["context_fields"]["turn_memory"]["advisory_recall"]
-
-        # 2. Managed `loopx turn` post-settlement capture.
-        settle_reg = turn_memory_settlement_registration(
-            {"turn_key": "tk-managed-1", "selected_todo": {"text": "Fix bug"}},
-            runtime_root=tmp_path,
-            goal_id="goal-demo",
-            agent_id="worker-1",
-        )
-        assert settle_reg is not None
-        s_out = settle_reg.callback(
-            {"turn_key": "tk-managed-1", "selected_todo": {"text": "Fix bug"}},
-            {"result_kind": "validated_progress", "summary": "Fixed root cause"},
-            {},
-        )
-        assert s_out["status"] == "synced"
-        assert provider.captures[-1][0].agent_id == "worker-1"
-        assert provider.captures[-1][1].surface == "managed_turn"
-
-        # 3. Plugin `loopx quota` refresh-state & spend-slot automatic capture.
-        r_out = capture_quota_refresh_memory(
-            runtime_root=tmp_path,
-            goal_id="goal-demo",
-            agent_id="supervisor-1",
-            payload={
-                "generated_at": "2026-12-14T10:00:00Z",
-                "autonomous_replan_recorded": True,
-                "agent_vision": {
-                    "vision_patch": {"acceptance_summary": "Verified dual-mode memory sync."}
-                },
-            },
-            classification="bounded_replan_progress",
-            recommended_action="From now on always use plain language in CR updates",
-        )
-        assert r_out is not None and r_out["committed"] is True and r_out["goal_shared_synced"] is True
-
-        sp_out = capture_quota_spend_memory(
-            runtime_root=tmp_path,
-            goal_id="goal-demo",
-            agent_id="supervisor-1",
-            turn_key="effect:goal-demo:supervisor-1:todo1",
-            inbound_summary="todo1",
-            outbound_summary="Completed quota slice",
-        )
-        assert sp_out is not None and sp_out["status"] == "synced"
-
-        # 4. Managed Lark steering prefers managed_agent_id over adapter agent_id and commits immediately!
-        ch_out = capture_channel_turn_memory(
-            runtime_root=tmp_path,
-            session={
-                "session_id": "sess-1",
-                "goal_id": "goal-demo",
-                "agent_id": "ark-managed-agent",
-                "managed_agent_id": "worker-1",
-            },
-            turn={
-                "turn_id": "turn-1",
-                "message": "之后的CR跟进同步要用大白话，来源明确",
-            },
-            outbound_text="收到，后续同步统一用大白话并写明来源。",
-            surface="lark_steering",
-        )
-        assert ch_out is not None and ch_out["committed"] is True and ch_out["goal_shared_synced"] is True
-        assert provider.captures[-1][0].agent_id == "worker-1"
-        assert provider.captures[-1][1].surface == "lark_steering"
-
-        # 5. Explicit preference mirror sets share_to_goal_scope and immediate commit.
-        pref_out = capture_explicit_preference_memory(
-            runtime_root=tmp_path,
-            goal_id="goal-demo",
-            agent_id="worker-1",
-            action="remember",
-            pref_key="cr_sync.style",
-            statement="Use plain language",
-            source_quote="要用大白话说明",
-            revision="file:1:abc",
-        )
-        assert pref_out is not None and pref_out["committed"] is True and pref_out["goal_shared_synced"] is True
-    finally:
-        unregister_turn_memory_provider("mock-custom-memory")
-
-
-def test_goal_shared_user_id_and_zero_core_openviking_hardcoding() -> None:
-    assert goal_shared_user_id("Demo_Goal 2026") == "goal-demo_goal-2026"
-    assert goal_shared_user_id("") == ""
-
-    repo_root = Path(__file__).resolve().parents[2]
-    provider_neutral_callers = (
-        "loopx/capabilities/turn_context.py",
-        "loopx/capabilities/semantic_preference/agent_preferences.py",
-        "loopx/chat_runtime.py",
-        "loopx/extensions/lark/managed_inbox_steering.py",
-        "loopx/cli_commands/quota_reward_memory.py",
-        "loopx/cli_commands/project_lifecycle_refresh_state.py",
-    )
-    for rel in provider_neutral_callers:
-        content = (repo_root / rel).read_text(encoding="utf-8")
-        assert "openviking_managed_turn" not in content, (
-            f"{rel} must depend on loopx.capabilities.turn_memory, not openviking_managed_turn directly"
+    def deliver():
+        return steering.finalize_managed_inbox_mention_turn(
+            controller, session=session, turn={"turn_id": "turn", "message": "unrelated task"},
+            response="Sample verified", runner=runner,
         )
 
-
-def test_openviking_goal_shared_memory_propagates_lark_feedback_to_peer_quota_recall_with_goal_isolation(
-    tmp_path: Path,
-) -> None:
-    """Feedback captured on Agent 1 (`loopx turn`) auto-commits to `goal-{id}` and recalls on Peer 2 (`loopx quota`)."""
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import json
-    import threading
-    from urllib.parse import parse_qs, urlparse
-
-    from loopx.capabilities.turn_context import attach_turn_context
-    from loopx.extensions.openviking_managed_turn.runtime import clear_managed_turn_memory_cache
-
-    clear_managed_turn_memory_cache()
-    committed_users: list[str] = []
-    shared_prefs: dict[str, str] = {}
-
-    class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
-
-        def _send(self, code: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self) -> None:  # noqa: N802
-            user = self.headers.get("X-OpenViking-User") or "default"
-            parsed = urlparse(self.path)
-            if parsed.path == "/health":
-                self._send(200, {"status": "ok", "version": "0.5.8"})
-                return
-            qs = parse_qs(parsed.query)
-            uri = (qs.get("uri") or [""])[0]
-            if parsed.path == "/api/v1/fs/ls":
-                if user in shared_prefs and uri == f"viking://user/{user}/memories/preferences":
-                    self._send(
-                        200,
-                        {"result": [{"uri": f"viking://user/{user}/memories/preferences/communication/cr-style.md", "isDir": False}]},
-                    )
-                else:
-                    self._send(200, {"result": []})
-                return
-            if parsed.path == "/api/v1/content/read":
-                self._send(200, {"result": shared_prefs.get(user, "")})
-                return
-            self._send(404, {"error": "not found"})
-
-        def do_POST(self) -> None:  # noqa: N802
-            user = self.headers.get("X-OpenViking-User") or "default"
-            length = int(self.headers.get("Content-Length") or "0")
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-            parsed = urlparse(self.path)
-            if parsed.path == "/api/v1/sessions":
-                self._send(200, {"result": {"session_id": body.get("session_id")}})
-                return
-            if parsed.path.endswith("/messages"):
-                if body.get("role") == "user":
-                    shared_prefs[user] = str(body.get("content") or "")
-                self._send(200, {"result": {"ok": True}})
-                return
-            if parsed.path.endswith("/commit"):
-                committed_users.append(user)
-                self._send(200, {"result": {"committed": True}})
-                return
-            if parsed.path == "/api/v1/search/search":
-                self._send(200, {"result": {"entries": []}})
-                return
-            self._send(404, {"error": "not found"})
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        machine_dir = tmp_path / "machine"
-        machine_dir.mkdir(parents=True, exist_ok=True)
-        (machine_dir / "configuration.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": "loopx_machine_configuration_v0",
-                    "namespaces": {
-                        "openviking_managed_turn": {
-                            "schema_version": "openviking_managed_turn_plugin_v0",
-                            "enabled": True,
-                            "user_space": "managed_turn",
-                            "auto_recall": True,
-                            "auto_sync": True,
-                            "commit_on_compaction": True,
-                            "goal_shared_memory": True,
-                            "recall_timeout_seconds": 3,
-                            "sync_timeout_seconds": 5,
-                            "dedup_turns": 8,
-                            "recall_max_tokens": 800,
-                            "score_threshold_percent": 35,
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        cred_dir = tmp_path / "machine" / "credentials"
-        cred_dir.mkdir(parents=True, exist_ok=True)
-        (cred_dir / "openviking-managed-turn.json").write_text(
-            json.dumps(
-                {
-                    "service_url": f"http://127.0.0.1:{port}",
-                    "api_key": "ov-test-key",
-                    "account_id": "acct-1",
-                    "user_id": "owner",
-                    "agent_user_ids": {
-                        "worker-a": "tenant-worker-a",
-                        "supervisor-b": "tenant-supervisor-b",
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-
-        # 1. Agent 1 receives peer feedback in Lark steering -> commits both agent tenant AND goal-shared tenant.
-        sync_res = capture_channel_turn_memory(
-            runtime_root=tmp_path,
-            session={
-                "session_id": "sess-lark-1",
-                "goal_id": "shared-goal-x",
-                "agent_id": "ark-managed-agent",
-                "managed_agent_id": "worker-a",
-            },
-            turn={"turn_id": "t-1", "message": "之后的CR跟进同步，要用大白话说明，简单清晰，来源明确。"},
-            outbound_text="收到，已整理为大白话并写明来源。",
-            surface="lark_steering",
-        )
-        assert sync_res is not None
-        assert sync_res["committed"] is True
-        assert sync_res["goal_shared_synced"] is True
-        assert "tenant-worker-a" in committed_users
-        assert "goal-shared-goal-x" in committed_users
-
-        # 2. Peer Supervisor running `loopx quota` under the SAME goal automatically recalls the shared convention!
-        registry_path = tmp_path / "registry.json"
-        registry_path.write_text(json.dumps({"goals": {}}), encoding="utf-8")
-        quota_payload: dict[str, Any] = {
-            "selected_todo": {"todo_id": "todo_1", "title": "Draft CR sync update"},
-        }
-        attach_turn_context(
-            quota_payload,
-            registry_path=registry_path,
-            goal_id="shared-goal-x",
-            agent_id="supervisor-b",
-            decision=quota_payload,
-            turn_instance_id="quota-turn-1",
-            runtime_root=tmp_path,
-            context_strategy_config={"mode": "off"},
-            research_mode_config={"enabled": False},
-        )
-        recalled = quota_payload.get("openviking_memory") or {}
-        assert recalled.get("status") == "recalled"
-        assert recalled.get("shared_goal_count", 0) >= 1
-        assert "Shared Goal conventions:" in str(recalled.get("advisory_recall") or "")
-        assert "大白话" in str(recalled.get("advisory_recall") or "")
-
-        # 3. An agent under a DIFFERENT goal gets ZERO cross-goal leakage!
-        other_payload: dict[str, Any] = {
-            "selected_todo": {"todo_id": "todo_2", "title": "Draft CR sync update"},
-        }
-        attach_turn_context(
-            other_payload,
-            registry_path=registry_path,
-            goal_id="unrelated-goal-y",
-            agent_id="supervisor-b",
-            decision=other_payload,
-            turn_instance_id="quota-turn-2",
-            runtime_root=tmp_path,
-            context_strategy_config={"mode": "off"},
-            research_mode_config={"enabled": False},
-        )
-        other_recalled = other_payload.get("openviking_memory") or {}
-        assert other_recalled.get("shared_goal_count", 0) == 0
-        assert "大白话" not in str(other_recalled.get("advisory_recall") or "")
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def test_quoted_and_code_examples_do_not_trigger_preference_signal_or_goal_sharing() -> None:
-    """Quoted phrases, inline code, blockquotes, and code fences must not falsely mark sharing."""
-    samples = [
-        'The sample prompt says "always use plain text" for demo output.',
-        "Inline token `always use` appears in the parser error message.",
-        "> From now on always use short bullet points\nPlease check if this quote is old.",
-        "Here is the test fixture:\n```text\nnever expose raw tokens\n```\nCan you run it?",
-        "文档里写了「之后必须用大白话」的示例文案，帮我看下这段测试是否过期。",
-    ]
-    for sample in samples:
-        assert detect_preference_or_feedback_signal(sample) is False, sample
-        interaction = build_turn_memory_interaction(
-            turn_key="t-quote",
-            epoch="e-quote",
-            surface="lark_steering",
-            inbound_text=sample,
-            outbound_text="Checked.",
-        )
-        assert interaction.feedback_detected is False
-        assert interaction.share_to_goal_scope is False
+    assert deliver() == [] and not log.exists()
+    session["continuation_reply_route"] = "group_a"
+    assert deliver()[0]["delivered"] is True
+    assert deliver() == []
+    request, = _events(log)
+    assert request["content"]["inbound"] == inbound
+    assert request["content"]["source"] == "lark_mention"
+    assert "unrelated" not in str(request)
