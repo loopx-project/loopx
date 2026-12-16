@@ -37,10 +37,13 @@ on `PATH` and use one isolated runtime directory as `ROOT` throughout.
 uv pip install ./packages/loopx-openviking-turn-memory
 loopx --runtime-root "$ROOT" extension install --manifest packages/loopx-openviking-turn-memory/extension.toml --execute
 loopx --runtime-root "$ROOT" extension enable openviking-turn-memory --execute
-loopx --runtime-root "$ROOT" extension doctor openviking-turn-memory --execute
+loopx --runtime-root "$ROOT" extension doctor openviking-turn-memory --execute --format json
 ```
 
-Doctor verifies the local executable only. Create an owner-only file (mode
+Look for `"verified": true` and `"status": "ready"` in the doctor result.
+A successful command can still report an unavailable provider. Check the
+executable and run doctor again after fixing it. This probe verifies the local
+executable only. Create an owner-only file (mode
 `0600` on POSIX) at `$ROOT/extensions/data/openviking-turn-memory/configuration.json`.
 For a local OpenViking 0.5.8 development service, use e.g.
 

@@ -30,10 +30,12 @@
 uv pip install ./packages/loopx-openviking-turn-memory
 loopx --runtime-root "$ROOT" extension install --manifest packages/loopx-openviking-turn-memory/extension.toml --execute
 loopx --runtime-root "$ROOT" extension enable openviking-turn-memory --execute
-loopx --runtime-root "$ROOT" extension doctor openviking-turn-memory --execute
+loopx --runtime-root "$ROOT" extension doctor openviking-turn-memory --execute --format json
 ```
 
-Doctor 只检查本机程序。在 `$ROOT/extensions/data/openviking-turn-memory/configuration.json`
+确认检查结果包含 `"verified": true` 和 `"status": "ready"`。命令执行成功时，扩展仍可能不可用。
+请检查扩展程序，修复后重新运行检查。Doctor 只检查本机程序。
+在 `$ROOT/extensions/data/openviking-turn-memory/configuration.json`
 创建仅本人可读写的配置文件（POSIX 权限 `0600`）。本机 OpenViking 0.5.8 开发服务示例如下。
 
 ```json
