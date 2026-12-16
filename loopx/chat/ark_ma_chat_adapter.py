@@ -340,6 +340,7 @@ class ArkMaChatAdapter:
         *,
         raw_prompt: bool = False,
         read_only_tools: bool = False,
+        disable_tools: bool = False,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
@@ -373,14 +374,24 @@ class ArkMaChatAdapter:
         try:
             assert self.client is not None
             if isinstance(self.client, ArkMaHttpClient):
-                executor = (
-                    build_workspace_self_hosted_tool_executor(
+                if self.self_hosted_tools and disable_tools:
+                    def _disabled_tool_executor(
+                        tool_use: Mapping[str, Any], _timeout: float | None
+                    ) -> tuple[str, bool]:
+                        tool_name = str(tool_use.get("name") or "tool")
+                        return (
+                            f"Tool execution ({tool_name}) is disabled during contract reformatting. "
+                            "Return ONLY the reformatted JSON object using already-verified evidence.",
+                            True,
+                        )
+                    executor = _disabled_tool_executor
+                elif self.self_hosted_tools:
+                    executor = build_workspace_self_hosted_tool_executor(
                         work_dir=self.work_dir,
                         read_only=read_only_tools,
                     )
-                    if self.self_hosted_tools
-                    else None
-                )
+                else:
+                    executor = None
                 events = self.client.send_turn_events(
                     session_id=session_id,
                     text=prompt,
@@ -481,6 +492,7 @@ class ArkMaChatAdapter:
         event_sink: EventSink | None,
         policy: Mapping[str, object],
         *,
+        disable_tools: bool = False,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
         on_usage_observed: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -493,6 +505,7 @@ class ArkMaChatAdapter:
             event_sink,
             raw_prompt=True,
             read_only_tools=disclosure.get("admittedWriteScope") == "read_only_advisory",
+            disable_tools=disable_tools,
             on_usage=on_usage or on_usage_observed,
         )
 

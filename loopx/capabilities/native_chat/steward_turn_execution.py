@@ -89,6 +89,17 @@ def _resolve_turn_selection_recovery(
     return original, selection_recovery
 
 
+def _remediation_raw_reply_matches_turn(raw_message: str, *, expected_turn_key: str) -> bool:
+    from ...control_plane.turn_driver.host_candidate import parse_model_json
+
+    raw_candidate = parse_model_json(raw_message)
+    if raw_candidate is None:
+        return False
+    if "turn_key" in raw_candidate and raw_candidate.get("turn_key") != expected_turn_key:
+        return False
+    return True
+
+
 def _finalize_candidate_and_build_result(
     host: StewardTurnHostProtocol,
     *,
@@ -1147,12 +1158,18 @@ def execute_steward_turn(
                     reformat_prompt,
                     cast(Callable[[str, dict[str, object]], None] | None, invocation_sink),
                     observation_policy(),
+                    disable_tools=True,
                     **usage_callback,
                 )
             )
         finally:
             guard_owner._launch_guard = previous_guard
         current(None, allow_settled_self_release=True)
+        if not _remediation_raw_reply_matches_turn(
+            str(response.get("message") or ""),
+            expected_turn_key=str(native_request.get("turn_key") or ""),
+        ):
+            return None
         built = _finalize_candidate_and_build_result(
             host,
             native_request=native_request,

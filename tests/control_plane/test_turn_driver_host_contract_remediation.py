@@ -392,3 +392,240 @@ def test_autonomous_replan_remediation_includes_private_evidence_scrubbing_guida
     assert "Todo-less autonomous_replan Turn" in guidance
     assert "Do not replay the rejected JSON unchanged" in guidance
     assert "Replace absolute local paths or private identifiers in evidence" in guidance
+
+
+def test_remediation_rejects_raw_mismatched_turn_key_and_plain_text_while_allowing_omitted_key(
+    tmp_path: Path,
+) -> None:
+    from loopx.capabilities.native_chat.steward_turn_execution import (
+        _finalize_candidate_and_build_result,
+        _remediation_raw_reply_matches_turn,
+    )
+    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaHttpClient
+
+    class _StubHost:
+        store = None
+
+    def _make_adapter(reply_text: str) -> tuple[ArkMaChatAdapter, list[str]]:
+        posted: list[str] = []
+
+        class _StubHttp(ArkMaHttpClient):
+            def _request_json(
+                self,
+                method: str,
+                path: str,
+                *,
+                body: Any = None,
+                deadline: float | None = None,
+                **_kwargs: Any,
+            ) -> dict[str, Any]:
+                if method == "POST" and path.endswith("/events"):
+                    posted.append(path)
+                    return {"data": [{"id": f"evt-u-{len(posted)}"}]}
+                if method == "GET" and path.split("?", 1)[0].endswith("/events"):
+                    if not posted:
+                        return {"data": [], "has_more": False}
+                    return {
+                        "data": [
+                            {"id": f"evt-u-{len(posted)}", "type": "user.message", "content": [{"type": "text", "text": "repair"}]},
+                            {"id": f"evt-m-{len(posted)}", "type": "agent.message", "content": [{"type": "text", "text": reply_text}]},
+                            {"id": f"evt-i-{len(posted)}", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                        ],
+                        "has_more": False,
+                    }
+                return {"id": "sesn-remed", "status": "idle"}
+
+        client = _StubHttp(
+            base_url="http://127.0.0.1:1/api/v3",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.01,
+            environ={"ARK_API_KEY": "test-key"},
+        )
+        adapter = ArkMaChatAdapter(
+            work_dir=tmp_path,
+            client=client,
+            ark_agent_id="agent-1",
+            environment_id="env-1",
+            session_id="sesn-remed",
+            self_hosted_tools=True,
+        )
+        adapter._launch_guard = nullcontext
+        return adapter, posted
+
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    mismatched_json = json.dumps({**_valid_result(turn_key), "turn_key": "sha256:" + "b" * 64})
+    omitted_key_payload = {k: v for k, v in _valid_result(turn_key).items() if k != "turn_key"}
+
+    for bad_reply in (mismatched_json, "not JSON at all"):
+        adapter, posted = _make_adapter(bad_reply)
+        remediation_calls: list[str] = []
+
+        def _remediate(native_req: dict[str, Any], _rejected: dict[str, Any], guidance: str) -> dict[str, Any] | None:
+            remediation_calls.append(guidance)
+            resp = adapter.start_native_task_turn(
+                guidance,
+                None,
+                {"type": "remote_managed_sandbox", "sandboxEnforced": True, "readOnlyEnforced": True, "admittedWriteScope": "read_only_advisory", "workspacePath": str(tmp_path)},
+                disable_tools=True,
+            )
+            if not _remediation_raw_reply_matches_turn(str(resp.get("message") or ""), expected_turn_key=str(native_req["turn_key"])):
+                return None
+            return _finalize_candidate_and_build_result(
+                _StubHost(),  # type: ignore[arg-type]
+                native_request=native_req,
+                response=resp,
+                actor={"goal_id": "goal-alpha", "agent_id": "agent-alpha"},
+                request={},
+                context={},
+                adapter=adapter,
+                reports=None,
+                governance_work=False,
+                report_work=False,
+                managed_turn_active=True,
+                steward_advancement=False,
+                steward_actions_state={},
+                current_fn=lambda _val: None,
+                normalize_advancement=lambda val: dict(val),
+                normalize_report=lambda val: dict(val),
+            )
+
+        runner = LocalChatHostRunner(
+            run=lambda req: _invalid_enum_result(req["turn_key"]),
+            remediate_contract=_remediate,
+        )
+        validated, _phases, failure = _run_stage(tmp_path, runner)
+        assert validated is None
+        assert failure is not None
+        assert failure["result_kind"] == "validation_failed"
+        assert failure["validation_stage"] == "host_result_contract"
+        assert len(remediation_calls) == 1
+        assert len(posted) == 1
+
+    # Omitting turn_key in raw repair JSON remains supported and populates the request turn_key.
+    adapter_ok, posted_ok = _make_adapter(json.dumps(omitted_key_payload))
+
+    def _remediate_ok(native_req: dict[str, Any], _rejected: dict[str, Any], guidance: str) -> dict[str, Any] | None:
+        resp = adapter_ok.start_native_task_turn(
+            guidance,
+            None,
+            {"type": "remote_managed_sandbox", "sandboxEnforced": True, "readOnlyEnforced": True, "admittedWriteScope": "read_only_advisory", "workspacePath": str(tmp_path)},
+            disable_tools=True,
+        )
+        if not _remediation_raw_reply_matches_turn(str(resp.get("message") or ""), expected_turn_key=str(native_req["turn_key"])):
+            return None
+        return _finalize_candidate_and_build_result(
+            _StubHost(),  # type: ignore[arg-type]
+            native_request=native_req,
+            response=resp,
+            actor={"goal_id": "goal-alpha", "agent_id": "agent-alpha"},
+            request={},
+            context={},
+            adapter=adapter_ok,
+            reports=None,
+            governance_work=False,
+            report_work=False,
+            managed_turn_active=True,
+            steward_advancement=False,
+            steward_actions_state={},
+            current_fn=lambda _val: None,
+            normalize_advancement=lambda val: dict(val),
+            normalize_report=lambda val: dict(val),
+        )
+
+    validated_ok, _phases_ok, failure_ok = _run_stage(
+        tmp_path,
+        LocalChatHostRunner(
+            run=lambda req: _invalid_enum_result(req["turn_key"]),
+            remediate_contract=_remediate_ok,
+        ),
+    )
+    assert failure_ok is None and validated_ok is not None
+    assert validated_ok["turn_key"] == turn_key
+    assert len(posted_ok) == 1
+
+
+def test_ark_ma_start_native_task_turn_disable_tools_blocks_reads_while_observation_retains_read_only(
+    tmp_path: Path,
+) -> None:
+    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaHttpClient
+
+    secret_file = tmp_path / "note.txt"
+    secret_file.write_text("SYNTHETIC_WORKSPACE_CONTENT", encoding="utf-8")
+
+    def _make_tool_adapter() -> tuple[ArkMaChatAdapter, list[dict[str, Any]]]:
+        tool_results: list[dict[str, Any]] = []
+        events_log: list[dict[str, Any]] = []
+
+        class _ToolStubHttp(ArkMaHttpClient):
+            def _request_json(
+                self,
+                method: str,
+                path: str,
+                *,
+                body: Any = None,
+                deadline: float | None = None,
+                **_kwargs: Any,
+            ) -> dict[str, Any]:
+                if method == "POST" and path.endswith("/events"):
+                    ev = (body.get("events") or [{}])[0]
+                    if ev.get("type") == "user.message":
+                        events_log[:] = [
+                            {"id": "evt-u1", "type": "user.message", "content": ev.get("content")},
+                            {"id": "evt-tu1", "type": "agent.tool_use", "name": "read", "input": {"path": "note.txt"}},
+                            {"id": "evt-ra1", "type": "session.status_idle", "stop_reason": {"type": "requires_action", "event_ids": ["evt-tu1"]}},
+                        ]
+                        return {"data": [{"id": "evt-u1"}]}
+                    if ev.get("type") == "user.tool_result":
+                        tool_results.append(ev)
+                        events_log.extend([
+                            {"id": "evt-tr1", **ev},
+                            {"id": "evt-m1", "type": "agent.message", "content": [{"type": "text", "text": "read completed"}]},
+                            {"id": "evt-i1", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}},
+                        ])
+                        return {"data": [{"id": "evt-tr1"}]}
+                if method == "GET" and path.split("?", 1)[0].endswith("/events"):
+                    return {"data": list(events_log), "has_more": False}
+                return {"id": "sesn-tools", "status": "idle"}
+
+        client = _ToolStubHttp(
+            base_url="http://127.0.0.1:1/api/v3",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.01,
+            environ={"ARK_API_KEY": "test-key"},
+        )
+        adapter = ArkMaChatAdapter(
+            work_dir=tmp_path,
+            client=client,
+            ark_agent_id="agent-1",
+            environment_id="env-1",
+            session_id="sesn-tools",
+            self_hosted_tools=True,
+        )
+        adapter._launch_guard = nullcontext
+        return adapter, tool_results
+
+    policy = {
+        "type": "remote_managed_sandbox",
+        "sandboxEnforced": True,
+        "readOnlyEnforced": True,
+        "admittedWriteScope": "read_only_advisory",
+        "workspacePath": str(tmp_path),
+    }
+    # Normal observation turn keeps read-only workspace access.
+    obs_adapter, obs_results = _make_tool_adapter()
+    obs_resp = obs_adapter.start_native_task_turn("inspect note", None, policy)
+    assert obs_resp["message"] == "read completed"
+    assert len(obs_results) == 1 and obs_results[0]["is_error"] is False
+    assert "SYNTHETIC_WORKSPACE_CONTENT" in json.dumps(obs_results[0])
+
+    # Repair pass (disable_tools=True) must not execute even read-only tools.
+    repair_adapter, repair_results = _make_tool_adapter()
+    repair_resp = repair_adapter.start_native_task_turn("reformat json", None, policy, disable_tools=True)
+    assert repair_resp["message"] == "read completed"
+    assert len(repair_results) == 1
+    assert repair_results[0]["is_error"] is True
+    assert "disabled" in json.dumps(repair_results[0]).lower()
+    assert "SYNTHETIC_WORKSPACE_CONTENT" not in json.dumps(repair_results[0])
