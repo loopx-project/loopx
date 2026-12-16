@@ -33,6 +33,7 @@ from ..attached_session import (
 )
 from ..capabilities.manager_runtime import manager_runtime_session_fields
 from ..capabilities.native_chat import codex_context, managed_subscription, project_context as project_context_policy
+from ..capabilities.native_chat.conversation_binding_contracts import ProjectStewardPage
 from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter,
     NativeHistoryRestoration,
@@ -278,6 +279,7 @@ def open_chat_session(
     subscription_slot: str | None = None,
     if_no_managed_session: Mapping[str, Any] | None = None,
     host_container: str | None = None,
+    project_steward: ProjectStewardPage | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Return ``(session, resumed)`` for one entry-point request."""
 
@@ -296,7 +298,8 @@ def open_chat_session(
         project_contexts = getattr(controller, "project_contexts", None)
         bindings = project_contexts.conversation_bindings if project_contexts is not None else None
         if bindings is not None:
-            session = bindings.app_steward_session()
+            session = (bindings.app_steward_session(project=project_steward)
+                       if project_steward and mode == "resume_latest" else bindings.app_steward_session())
             if session is not None:
                 if mode != "resume_latest":
                     raise ValueError("Continue the selected original steward conversation; start a new conversation from its original source.")

@@ -2208,3 +2208,34 @@ test('a stale retry cannot replace another reader or release its first-page prio
   assert.match(JSON.stringify(ui.toJSON()), /Current answer/);
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Stale answer/);
 });
+
+test('an opted-in private open adopts one verified page, cursor and stream without a second fetch', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'private', goal_id: 'loopx-manager', status: 'ready' };
+  const marker = 'a'.repeat(64);
+  const page = {
+    ok: true, manager_tail: marker, session, messages: [{ role: 'agent', text: 'Check the appendix' }],
+    active_turn: { turn_id: 'review', status: 'running' },
+    message_page: { offset: 1, total: 2, prev_cursor: 'older', next_cursor: null, order: 'tail' },
+  };
+  let history: unknown = page;
+  const requests: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    assert.equal(init?.method, 'POST');
+    assert.equal(new Headers(init?.headers).get('X-LoopX-Manager-Tail'), '30');
+    requests.push(url);
+    return json({ ok: true, session_id: 'lobby', session, history });
+  });
+  const opened = await openManagerSession('reader');
+  assert.equal(opened.sessionId, 'lobby');
+  assert.equal(opened.messages[0].text, 'Check the appendix');
+  assert.equal(opened.activeTurn?.turnId, 'review');
+  assert.equal(opened.historyPage?.prevCursor, 'older');
+  assert.equal(opened.managerTail, marker);
+  assert.equal(requests.length, 1);
+  for (history of [
+    null, { ...page, manager_tail: undefined }, { ...page, session: { ...session, channel_id: 'other' } },
+    { ...page, session: { ...session, session_id: 'other' } },
+    { ...page, messages: Array(31).fill(page.messages[0]) },
+    { ...page, active_turn: { turn_id: 'review', events_path: '/api/chat/sessions/other/turns/review/events' } },
+  ]) await assert.rejects(openManagerSession('reader'), ManagerError);
+});
