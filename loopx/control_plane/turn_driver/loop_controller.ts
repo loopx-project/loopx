@@ -699,7 +699,18 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   }
   const rejected = fresh.route === "replan_required"
     && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed");
-  if (!originalScheduledExecution(result, actor, !rejected)) return {};
+  const failedChoice = fresh.route !== "replan_required"
+    && result.status === "failed"
+    && result.ok === false
+    && (result.result_kind === "host_failure" || result.result_kind === "validation_failed")
+    && object(result.agent_selection).host_invoked === true
+    && object(result.effects).host_invoked === true
+    && object(result.effects).quota_spent === false
+    && object(receipt.commit_eligibility).writeback === false
+    && object(receipt.commit_eligibility).quota_spend === false
+    && object(receipt.commit_eligibility).scheduler_ack === false
+    && result.quota_slot_spend_count === 0;
+  if (!originalScheduledExecution(result, actor, !rejected && !failedChoice)) return {};
   const stopped = unspentStop(result, params.stop_observation);
   if (fresh.route === "replan_required") {
     const obligation = object(decision.replan_action_packet).obligation_id;
@@ -721,7 +732,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     || (result.result_kind === "user_action_required"
       && object(result.agent_selection).host_invoked === true
       && object(receipt.commit_eligibility).scheduler_ack === false));
-  if (heldChoice || (params.exhausted === true && result.result_kind === "validated_progress"
+  if (heldChoice || failedChoice || (params.exhausted === true && result.result_kind === "validated_progress"
       && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
   return {};
 }
