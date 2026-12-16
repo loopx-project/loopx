@@ -134,6 +134,18 @@ related source, note and evidence fields without replaying the outcome's inline
 requirements. An unmet or stale review stays visible before its explanation
 is opened. Agent review still does not establish independent acceptance.
 
+The local managed opening can move an acceptance list over 64,000 UTF-8
+bytes to a mandatory `read_before_work_command` against the same pinned
+request. Follow `next_command` through EOF before work. Keep the objective,
+gaps and revision in view. A file delta alone cannot establish that the
+model retained a prior read. Recover missing requirements from this Turn
+or hold dependent work. Remote sandboxes keep their existing delivery path.
+
+本机托管会话可把超过 64,000 字节的验收列表移至同一份快照的必读命令。
+工作前须按 `next_command` 读完，目标、缺口和修订仍在首包中。文件差分
+不能证明模型记住了上轮内容。缺项从本轮快照恢复，恢复失败时暂停依赖它的工作。
+远程沙箱沿用原读取方式。
+
 In the first read, an unexpanded outcome can use the parent of its selected
 `id` JSON pointer to locate supporting material. The planner omits a separate
 address only when it exactly matches that parent and the pinned instructions
