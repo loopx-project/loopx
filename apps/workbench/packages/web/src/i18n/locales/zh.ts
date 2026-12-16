@@ -3949,6 +3949,8 @@ export const zh = {
   'loopx.newChat.promptPlaceholder': '留空将直接打开该 Goal 下的空白对话',
   'loopx.newChat.submit': '新建对话',
   'loopx.newChat.creating': '正在创建…',
+  'loopx.newChat.joinTimeout': '等待创建超时，会话可能已创建。请先查看会话列表。',
+  'loopx.newChat.readTimeout': '会话已创建，读取超时。请重试打开。',
   'loopx.newChat.noAgent': '当前主机没有可用于 Goal 的 Agent。',
   'loopx.newChat.notRegistered': '对话已创建。该 Agent 尚未在 Core 中登记到此 Goal。',
   'loopx.newChat.unavailable': '对话已创建。Core 暂时无法确认与此 Goal 的关联。',

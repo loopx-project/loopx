@@ -3947,6 +3947,8 @@ export const ja: Messages = {
   'loopx.newChat.promptPlaceholder': '空欄のままにすると、この Goal 配下に空のチャットを開きます',
   'loopx.newChat.submit': 'チャットを作成',
   'loopx.newChat.creating': '作成中…',
+  'loopx.newChat.joinTimeout': '作成がタイムアウトしました。作成済みの可能性があるため、まずチャット一覧を確認してください。',
+  'loopx.newChat.readTimeout': 'チャットは作成済みです。読み込みがタイムアウトしました。もう一度開いてください。',
   'loopx.newChat.noAgent': 'このホストには Goal で利用可能なエージェントがありません。',
   'loopx.newChat.notRegistered': 'チャットを作成しました。このエージェントは Core の対象 Goal に未登録です。',
   'loopx.newChat.unavailable': 'チャットを作成しました。Core でこの Goal との関連付けを確認できませんでした。',

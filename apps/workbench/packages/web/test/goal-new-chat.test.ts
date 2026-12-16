@@ -171,6 +171,57 @@ test('manual retry after an unknown POST result reuses only the unchanged dialog
 });
 
 for (const stage of ['join', 'readback']) {
+  test(`stalled ${stage} releases the editor without automatically repeating a write`, async context => {
+    const keys: string[] = [], opened: string[] = [];
+    const timeout = new AbortController();
+    let stalled = false;
+    context.mock.method(AbortSignal, 'timeout', (ms: number) => {
+      assert.ok(ms > 0 && ms <= 60_000);
+      return stalled ? new AbortController().signal : timeout.signal;
+    });
+    context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      const posting = init.method === 'POST';
+      if (posting) keys.push(JSON.parse(String(init.body)).clientRequestId);
+      else assert.equal(url, '/api/threads/joined');
+      if (!stalled && posting === (stage === 'join')) {
+        stalled = true;
+        assert.equal(init.signal, timeout.signal);
+        return new Response(new ReadableStream({
+          start(controller) {
+            init.signal!.addEventListener('abort', () => controller.error(init.signal!.reason), { once: true });
+          },
+        }));
+      }
+      return Response.json(posting ? { goalId: 'g', threadId: 'joined' } : { ...recent, id: 'joined' });
+    });
+    let ui!: ReactTestRenderer;
+    await act(async () => {
+      ui = create(h(NewGoalChatDialog, {
+        goal, recent, agents, capabilities, api: new Api('test'),
+        onCreated: thread => opened.push(thread.id), onClose() {},
+      }));
+    });
+    context.after(() => act(async () => ui.unmount()));
+    const editor = () => ui.root.findByType('textarea');
+    const submit = () => ui.root.findByProps({ className: 'primary' });
+    await act(async () => editor().props.onChange({ target: { value: 'Check status' } }));
+    let flight!: Promise<void>;
+    await act(async () => { flight = submit().props.onClick(); });
+    assert.equal(stalled, true);
+    assert.equal(submit().props.disabled, true);
+    await act(async () => { timeout.abort(); await flight; });
+    assert.deepEqual(opened, []);
+    assert.equal(keys.length, 1);
+    assert.equal(editor().props.value, 'Check status');
+    assert.equal(editor().props.disabled, stage === 'readback');
+    assert.equal(submit().props.disabled, false);
+    assert.equal(ui.root.findByProps({ role: 'alert' }).children[0],
+      t(stage === 'join' ? 'loopx.newChat.joinTimeout' : 'loopx.newChat.readTimeout'));
+    await act(async () => submit().props.onClick());
+    assert.deepEqual(opened, ['joined']);
+    assert.deepEqual(keys, stage === 'join' ? [keys[0], keys[0]] : [keys[0]]);
+  });
+
   for (const outage of ['closed', 'paused', 'recovered']) {
     test(`late ${stage} cannot navigate after the editor was ${outage}`, async context => {
       let release!: () => void;

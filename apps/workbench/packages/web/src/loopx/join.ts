@@ -37,8 +37,8 @@ function readBinding(raw: unknown, threadId: string): JoinCoreBindingResult | nu
   return { status, hostSurface, threadId, agentId, ...(typeof reason === 'string' ? { reason } : {}) };
 }
 
-export async function readJoinedThread(api: Pick<Api, 'thread'>, goalId: string, joined: JoinGoalResult): Promise<Thread> {
-  const thread = await api.thread(joined.threadId);
+export async function readJoinedThread(api: Pick<Api, 'thread'>, goalId: string, joined: JoinGoalResult, signal?: AbortSignal): Promise<Thread> {
+  const thread = await api.thread(joined.threadId, signal);
   if (joined.goalId !== goalId || goalConversation(goalId, [thread], joined.threadId) !== thread) {
     throw new Error(t('loopx.goal.stateUnavailable'));
   }

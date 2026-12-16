@@ -2536,8 +2536,8 @@ export class Api {
     return this.request('POST', '/api/schedules/preview', { cron, ...(timezone ? { timezone } : {}) });
   }
 
-  thread(id: string): Promise<Thread> {
-    return this.request('GET', `/api/threads/${id}`);
+  thread(id: string, signal?: AbortSignal): Promise<Thread> {
+    return this.request('GET', `/api/threads/${id}`, undefined, { signal });
   }
 
   events(id: string, after = 0): Promise<StoredEvent[]> {

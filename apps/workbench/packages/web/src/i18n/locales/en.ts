@@ -3951,6 +3951,8 @@ export const en: Messages = {
   'loopx.newChat.promptPlaceholder': 'Leave blank to open an empty conversation under this Goal',
   'loopx.newChat.submit': 'Create chat',
   'loopx.newChat.creating': 'Creating…',
+  'loopx.newChat.joinTimeout': 'The request timed out. The chat may already exist. Check the chat list first.',
+  'loopx.newChat.readTimeout': 'Chat created. Loading timed out. Retry to open it.',
   'loopx.newChat.noAgent': 'No Goal-capable agent is available on this host.',
   'loopx.newChat.notRegistered': 'Chat created. This agent is not registered for the Goal in Core.',
   'loopx.newChat.unavailable': 'Chat created. Core could not confirm the link to this Goal.',

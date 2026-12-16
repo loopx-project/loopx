@@ -44,19 +44,27 @@ export function NewGoalChatDialog({ api, token, goal, recent, agents, capabiliti
     opening.current = true;
     setBusy(true);
     setError('');
+    let signal: AbortSignal | undefined;
+    let joined = created;
     try {
       const prompt = text.trim();
       if (!attempt.current || attempt.current.goalId !== goalId || attempt.current.agent !== agent.id || attempt.current.text !== prompt) {
         const clientRequestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
         attempt.current = { goalId, agent: agent.id, text: prompt, clientRequestId };
       }
-      const joined = created ?? await joinGoalConversation(token, attempt.current);
-      setCreated(joined);
+      // Bound each fetch through body consumption. Giving up the wait cannot undo a submitted join.
+      if (!joined) {
+        signal = AbortSignal.timeout(60_000);
+        joined = await joinGoalConversation(token, attempt.current, signal);
+        setCreated(joined);
+      }
       if (!opening.current) return;
-      const thread = await readJoinedThread(api, goalId, joined);
+      signal = AbortSignal.timeout(20_000);
+      const thread = await readJoinedThread(api, goalId, joined, signal);
       if (opening.current) onCreated(thread, joined);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (signal?.aborted) setError(t(joined ? 'loopx.newChat.readTimeout' : 'loopx.newChat.joinTimeout'));
+      else setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       opening.current = false;
       setBusy(false);
