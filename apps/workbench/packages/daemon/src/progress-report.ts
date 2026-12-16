@@ -37,6 +37,18 @@ export function parseProgress(answer: string): { stage: ProgressStage; note: str
   return found;
 }
 
+/** Whole-message words that accept delivered work; a phrase inside a longer sentence never counts. */
+const ACCEPTANCE = /^(?:验收完了?|验收通过|通过验收|确认验收|确认结项|结项吧|可以结项|验收ok|验收 ok|accept it|accepted|approved|lgtm|looks? good(?: to me)?|ship it)[!！。．,，~～\s]*$/i;
+
+/**
+ * Whether the person's whole message explicitly accepts work an agent placed in `review`. Read
+ * only while a thread sits in 待验收, so the same words elsewhere mean nothing special.
+ */
+export function acceptanceConfirmation(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.length <= 40 && ACCEPTANCE.test(trimmed);
+}
+
 /** Appended to what the person sent, the way collaboration appends its own; never shown to them. */
 const BLOCK = `${MARK}\n本轮结束时，在回复最后单独写一行进度：\n[进度] 进行中|待验收|需要你：一句话说明\n进行中：还有工作要做；待验收：你认为已经做完，请用户检查；需要你：没有用户就无法继续。是否完成由用户确认，不要说已完成。\n</loopx-context>`;
 

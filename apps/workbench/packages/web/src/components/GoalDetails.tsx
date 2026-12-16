@@ -20,6 +20,7 @@ import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
+import { GoalCloseout } from './GoalCloseout';
 import { GoalProgressHero } from './GoalProgressHero';
 import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
 import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
@@ -190,7 +191,10 @@ function GoalOverviewRead({
     goal={goal?.goalId === goalId ? goal : undefined} tree={overviewTree} failed={!!error}
     choice={choice} draftEdits={draftEdits} onChoose={onChoose} onOpen={onOpen} onDraft={onDraft} />;
   const agentsStrip = <GoalDispatchOverview {...dispatch} goalId={goalId} goal={goal} detail={detail} />;
-  if (!detail) return <div className="goal-detail-overview">{home}{agentsStrip}{children}
+  // The acceptance closeout reads the Goal's conversations, not the detail read, so it stays
+  // mounted — same slot in both return paths — while a refresh briefly drops the detail.
+  const closeout = writable && <GoalCloseout token={token} goalId={goalId} goalTitle={goal?.title ?? goalId} threads={dispatch.threads} onChanged={onMutated} />;
+  if (!detail) return <div className="goal-detail-overview">{closeout}{home}{agentsStrip}{children}
     {error ? <div className="goal-failure goal-home-failure" role="alert">
       <IconAlertTriangle size={19} />
       <div><strong>{t('loopx.home.readFailed')}</strong><p>{error}</p></div>
@@ -293,6 +297,7 @@ function GoalOverviewRead({
   };
   const statusText = !compactOverview?.hideStatus ? statusWord(detail.status ?? goal?.status ?? 'unknown') : null;
   return <div className="goal-detail-overview">
+    {closeout}
     {home}
     {agentsStrip}
     {overviewTree && (

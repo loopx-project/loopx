@@ -24,7 +24,7 @@ import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './
 import { Injections, type InjectionGate } from './injections.js';
 import { goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, permissionAvailable, type GoalAdapter, type LoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxHooks } from './adapters/loopx/service.js';
-import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
+import { acceptanceConfirmation, parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
@@ -3665,6 +3665,12 @@ export class ThreadManager {
     // With the board's consent, the agent is asked to say where the work stands; read back at the end.
     // Writing mode's way of working for its stage; an edit the person made is mentioned once.
     const writing = !slashCommand && rawText ? thread.writing : null;
+    // The person's whole-message acceptance of work sitting in 待验收 is their own done word,
+    // the same as placing the thread in done by hand. It closes the review loop: the
+    // acknowledgment turn is not asked for a progress line and cannot reopen the thread.
+    const personAccepted = !bare && !slashCommand && input.fromUser === true && !delivery && !input.scheduled && !input.review
+      && !input.proactive && !input.autoContinuation && !input.channel && !input.childTaskReport
+      && thread.report?.stage === 'review' && acceptanceConfirmation(rawText);
     const written = writing ? writingInstructions(discoverable, writing) : discoverable;
     const hasUserContent = Boolean(rawText || rawImages.length);
     const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread) : null;
@@ -3686,7 +3692,7 @@ export class ThreadManager {
     const followupContextText = interruptedContext
       ? [interruptedContext, displayText].filter(Boolean).join('\n\n').slice(-FOLLOWUP_CONTEXT_LIMIT)
       : null;
-    const askProgress = !bare && !slashCommand && !input.childTaskReport && Boolean(rawText) && this.progressWanted();
+    const askProgress = !bare && !slashCommand && !input.childTaskReport && Boolean(rawText) && this.progressWanted() && !personAccepted;
     const text = askProgress ? progressInstructions(withAnchor, gate) : withAnchor;
 
     if (rawImages.length > 0) {
@@ -3723,8 +3729,10 @@ export class ThreadManager {
         beforeStart?.(turnId);
         acceptSignal('started');
         context?.commit();
-        // New work reopens a thread the person had marked done.
-        if (thread.doneAt && !slashCommand) this.store.setThreadProgress(threadId, { doneAt: null });
+        // New work reopens a thread the person had marked done. Their explicit acceptance of
+        // delivered work is not new work: the done word stands through its own acknowledgment.
+        if (thread.doneAt && !slashCommand && !personAccepted) this.store.setThreadProgress(threadId, { doneAt: null });
+        if (personAccepted && !thread.doneAt) this.store.setThreadProgress(threadId, { doneAt: new Date().toISOString(), report: null });
         if (writing?.edited) {
           const now = this.store.getThread(threadId)?.writing;
           if (now) this.store.setThreadWriting(threadId, { stage: now.stage, file: now.file });
@@ -4468,9 +4476,11 @@ export class ThreadManager {
 
   /**
    * Reads the turn's `[进度]` line. A turn that was asked and said nothing withdraws the last
-   * report, so an old one never outlives the work.
+   * report, so an old one never outlives the work. The person's done word outranks it: an agent's
+   * protocol line never regresses a thread the person closed.
    */
   private recordProgress(threadId: string, turnId: string): void {
+    if (this.store.getThread(threadId)?.doneAt) return;
     const said = parseProgress(turnAnswer(this.store.listTurnEvents(threadId, turnId), turnId));
     this.store.setThreadProgress(threadId, { report: said ? { ...said, at: new Date().toISOString() } : null });
   }

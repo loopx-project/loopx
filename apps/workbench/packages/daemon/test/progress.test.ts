@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net';
 import type { AgentAdapter } from '../src/adapters/types.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
-import { parseProgress, progressInstructions } from '../src/progress-report.js';
+import { acceptanceConfirmation, parseProgress, progressInstructions } from '../src/progress-report.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 
@@ -129,5 +129,48 @@ test('with consent agents are asked, their answers move the thread, and the pers
   // New work reopens it.
   await turn('还有一处', '[进度] 进行中：等 CI');
   assert.deepEqual([read().doneAt, read().report?.stage], [null, 'doing']);
+  wanted = false;
+});
+
+test('only a whole-message acceptance word counts, never a phrase inside a sentence', () => {
+  assert.equal(acceptanceConfirmation('验收完了'), true);
+  assert.equal(acceptanceConfirmation(' 验收通过！'), true);
+  assert.equal(acceptanceConfirmation('确认结项。'), true);
+  assert.equal(acceptanceConfirmation('lgtm'), true);
+  assert.equal(acceptanceConfirmation('Looks good to me'), true);
+  assert.equal(acceptanceConfirmation('验收完了，辛苦了'), false, 'a longer sentence is not the acceptance word');
+  assert.equal(acceptanceConfirmation('还没验收完'), false);
+  assert.equal(acceptanceConfirmation('验收没通过'), false);
+  assert.equal(acceptanceConfirmation('什么时候验收'), false);
+  assert.equal(acceptanceConfirmation(''), false);
+});
+
+test('the person\'s acceptance in chat is the done word: no progress line is asked, and the agent cannot reopen it', async () => {
+  const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'echo', cwd: workdir, title: '验收' }) })).json()) as { id: string };
+  const read = () => store.getThread(thread.id)!;
+  const turn = async (text: string, reply: string) => {
+    replies.push(reply);
+    const before = prompts.length;
+    assert.equal((await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text }) })).status, 202);
+    for (let i = 0; i < 200 && (prompts.length === before || read().status === 'running'); i++) await new Promise((r) => setTimeout(r, 10));
+    return prompts.at(-1)!;
+  };
+
+  wanted = true;
+  const delivered = await turn('跑完了吗', '做完了\n[进度] 待验收：请看 diff');
+  assert.ok(delivered.includes('<loopx-context kind="progress">'));
+  assert.equal(read().report?.stage, 'review');
+
+  // The person accepts in chat: no progress line is solicited for the acknowledgment, the
+  // thread lands in done, and the agent's protocol line cannot regress the person's word.
+  const ack = await turn('验收完了', '收到！均已归档\n[进度] 待验收：用户已确认');
+  assert.ok(!ack.includes('<loopx-context kind="progress">'), 'an accepted thread asks for no progress line');
+  assert.ok(read().doneAt, 'the acceptance word closed the thread');
+  assert.equal(read().report, null, 'the agent line never overrode the done word');
+
+  // New work reopens it again, exactly like the board's done.
+  await turn('还有一处', '[进度] 进行中：等 CI');
+  assert.equal(read().doneAt, null);
+  assert.equal(read().report?.stage, 'doing');
   wanted = false;
 });

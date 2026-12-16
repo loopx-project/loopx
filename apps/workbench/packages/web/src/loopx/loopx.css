@@ -4408,3 +4408,8 @@ button.goal-distance-chip:hover {
   .bridge-model-fields { grid-template-columns: 1fr; }
   .bridge-model-choice { min-height: 44px; }
 }
+
+.goal-closeout { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 0; }
+.goal-closeout .primary { min-height: 38px; }
+.goal-closeout-note { margin: 4px 0; color: var(--positive); font-size: 13px; }
+.goal-closeout-todos { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
