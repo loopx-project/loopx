@@ -43,7 +43,7 @@ from .chat.goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
-from .chat.ingress_common import ChatTurnAcceptanceReadError, ChatTurnPreconditionFailed
+from .chat.ingress_common import ChatTurnAcceptanceReadError, ChatTurnPreconditionFailed, local_turn_input
 from .chat.result_files_api import ChatResultFilesRequestMixin
 from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
@@ -627,21 +627,8 @@ class ChatRequestHandler(
             return
         try:
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
-            if set(body) - {"message", "client_turn_id", "attachments", "delivery", "if_session_updated_at"}:
-                raise ValueError("unknown turn field")
-            version = body.get("if_session_updated_at")
-            if "if_session_updated_at" in body and (
-                not isinstance(version, str) or not version.strip() or body.get("delivery") is not None
-                or session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
-                or session.get("steward_context") is not None or session.get("project_context") is not None
-            ):
-                raise ValueError("a turn precondition requires a direct managed member message")
-            if body.get("delivery") not in (None, "queue"):
-                raise ValueError("delivery must be queue when supplied")
             validate_chat_turn_envelope(body)
-            message = str(body.get("message") or "").strip()
-            if not message:
-                raise ValueError("message is required")
+            message, version = local_turn_input(session, body)
             attachments = normalize_local_chat_attachments(session, body.get("attachments"))
             client_turn_id = _compact_text(body.get("client_turn_id"), limit=160) or uuid.uuid4().hex
         except (ValueError, TypeError, OverflowError) as exc:
