@@ -456,6 +456,8 @@ def execute_steward_turn(
         raise ValueError("native Ark Managed Agent work requires the ark-managed-agent host")
     if not local_session and not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError("native steward work requires the original Codex app-server or Antigravity adapter")
+    # Only an admitted local member can recover the selector's private Quota capture.
+    local_reader = managed_native and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
     registry_path, runtime_root = native_goal_source(host.controller, str(actor["goal_id"]))
 
     original_thread = getattr(adapter, "upstream_thread_id", None)
@@ -802,11 +804,8 @@ def execute_steward_turn(
                     allow_local_capture_reader=False,
                 )
             )
-        local_inbox = managed_native and (
-            isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend
-            or isinstance(adapter, OarChatAdapter) and adapter.permission_mode == "unrestricted_explicit"
-                and not remote_only_ma
-        )
+        local_inbox = local_reader and not (
+            isinstance(adapter, CodexAppServerAdapter) and adapter.uses_oar_backend)
         # A read-only review can separate two work Turns on the same thread.
         # Bind its Inbox to the actual review policy, never the last task grant.
         delivery_policy = observation_policy() if local_inbox and dispatch_governance else managed_policy
@@ -1278,6 +1277,7 @@ def execute_steward_turn(
                 (lambda tid, fresh: current_advancement_choice(
                     host.store, host.controller, dict(actor), revisions, tid, fresh,
                 )) if revisions is not None else None,
+                local_reader=local_reader,
             )
 
         def run_primary_turn() -> None:
