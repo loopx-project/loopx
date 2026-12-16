@@ -19,6 +19,7 @@ from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_
 from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
+from ...turn_identity import MANAGED_OPERATION_ID_RE
 from .managed_worktree import observed_worktree, renew_binding, verified_worktree
 
 
@@ -544,7 +545,7 @@ class ManagedSessionTurn:
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
-        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
+        if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("operation_id must be a bounded public token")
         session = self.store.load_session(session_id)
         if not session:
@@ -751,7 +752,7 @@ class ManagedSessionTurn:
                 result.update(continuation=continuation_status(self.controller, session),
                               reply_route=routes[0] if routes else None, reply_routes=routes)
         if operation_id is not None:
-            if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
+            if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
                 raise ValueError("invalid operation identity")
             # Readback of an accepted/unknown request is not another execution.
             result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id))
@@ -833,11 +834,12 @@ class ManagedSessionTurn:
 
     def _completed_task_turn(self, actor: dict[str, Any], source: dict[str, Any]) -> dict[str, Any] | None:
         completion_key = source.get("completion_turn_key")
-        operation = re.fullmatch(r"managed-session\.([A-Za-z0-9._:-]{1,100})",
-            completion_key if isinstance(completion_key, str) else "")
-        if operation is None:
+        if not isinstance(completion_key, str) or not completion_key.startswith("managed-session."):
             return None
-        turn = self.store.turn_for_client(actor["session_id"], "managed." + operation[1])
+        operation = completion_key.removeprefix("managed-session.")
+        if not MANAGED_OPERATION_ID_RE.fullmatch(operation):
+            return None
+        turn = self.store.turn_for_client(actor["session_id"], "managed." + operation)
         if not isinstance(turn, dict):
             return None
         saved = turn.get("loopx_request")

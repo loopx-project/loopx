@@ -16,6 +16,7 @@ from ...control_plane.turn_driver.loop_controller import (
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
 from ...hosts.codex_rollout_file import codex_thread_idle_during
+from ...turn_identity import MANAGED_OPERATION_ID_RE
 from .steward_commands import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
@@ -57,6 +58,16 @@ def _retry_across_executors(
                for source, target in zip(hosts, hosts[1:]))
 
 
+def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
+    if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
+        return False
+    native = completed_native_execution(turn) or {}
+    return (turn.get("status") == "interrupted" or (
+        native.get("ok") is False and native.get("error_code") in (None, "action_selection_required")
+        and isinstance(native.get("agent_selection"), Mapping)
+        and native["agent_selection"].get("todo_id") is None))
+
+
 def retry_candidate(
     store: Any, actor: Mapping[str, Any], operation: str, prior: Mapping[str, Any],
     recover: Recover | None,
@@ -64,12 +75,7 @@ def retry_candidate(
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
     preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
-    selecting = (operation.startswith("advancement.choice.") and prior.get("_automatic_continuation") is True
-                 and (prior.get("status") == "interrupted" or (
-                     prior.get("status") == "completed" and native.get("ok") is False
-                     and native.get("error_code") in (None, "action_selection_required")
-                     and isinstance(native.get("agent_selection"), Mapping)
-                     and native["agent_selection"].get("todo_id") is None)))
+    selecting = _unbound_choice(operation, prior)
     if not preparing and not selecting and (prior.get("status") != "completed" or native.get("ok") is not False
             or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
                                                  "stale_goal_authority")
@@ -88,7 +94,7 @@ def retry_candidate(
         retry = operation + suffix
         existing = store.turn_for_client(actor["session_id"], "managed." + retry)
         if existing is None:
-            if recover and len(retry) <= 100 and all(recover(key, turn) for key, turn in attempts):
+            if recover and MANAGED_OPERATION_ID_RE.fullmatch(retry) and all(recover(key, turn) for key, turn in attempts):
                 return retry, previous
             return None, previous
         expected = {**previous["loopx_request"], "turn_instance_id": "managed-session." + retry}
@@ -102,15 +108,20 @@ def retry_candidate(
             if original != actor and expected.get("actor") == original:
                 expected["actor"] = actor
         actual = existing.get("loopx_request")
-        if (actual != expected and isinstance(actual, Mapping) and operation.startswith("advancement.")
+        receiver_choice = selecting and existing.get("status") == "completed" and _unbound_choice(retry, existing)
+        across = ((actual != expected or receiver_choice) and isinstance(actual, Mapping) and operation.startswith("advancement.")
                 and previous.get("_automatic_continuation") is True and existing.get("_automatic_continuation") is True
-                and _retry_across_executors(store, actor, expected, actual)):
+                and _retry_across_executors(store, actor, expected, actual))
+        if across and isinstance(actual, Mapping):
             expected["host"] = actual["host"]
         if (existing.get("session_id") != actor["session_id"] or existing.get("origin") != "native_loopx"
                 or existing.get("client_turn_id") != "managed." + retry or existing.get("loopx_request") != expected):
             raise ValueError("the prior managed retry has a different original request")
-        if (suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX and existing.get("status") == "failed"
-                and existing.get("error_code") == "model_auth_unavailable"):
+        # A handoff can consume the first retry before the receiver has
+        # picked a Todo. Both attempts must independently pass admission.
+        auth_failed = existing.get("status") == "failed" and existing.get("error_code") == "model_auth_unavailable"
+        if suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX and (
+                (receiver_choice and across) or auth_failed):
             attempts.append((retry, existing))
             continue
         existing_native = completed_native_execution(existing) or {}
@@ -383,7 +394,16 @@ def recovery_probe(
             "selection_required", "turn_instance_id",
         ) if k in native}
         observed["response"] = None if preparing or interrupted else {"native_loopx": projected}
+        source = None
+        if selection_only and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
+            source_operation = operation.removesuffix(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+            first = service.store.turn_for_client(sid, "managed." + source_operation)
+            if not first or not _unbound_choice(source_operation, first):
+                return False
+            source = {k: first.get(k) for k in (
+                "session_id", "client_turn_id", "origin", "loopx_request", "completed_at")}
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
+            **({"selection_source": source} if source else {}),
             **({"selection_event": projected} if selection_only else {}),
             **({"refused_launch": launch, "observation": native.get("journal_observation")} if launch else {}),
             "before_start": True, "journal": journal, "inspection": inspection, "obligation": obligation,
