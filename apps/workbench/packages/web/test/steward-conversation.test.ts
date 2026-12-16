@@ -17,6 +17,7 @@ const {
   detectStewardHostContainer,
   openManagerSession,
   readManagerSessionSnapshot,
+  refreshManagerTail,
   selectUnconfiguredStewardAutoRecovery,
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
@@ -1978,7 +1979,8 @@ test('a live steward answer follows the tail without pulling a reader out of an 
   assert.equal(resize, undefined);
 });
 
-test('settled board refreshes follow only the visible manager tail, retaining drafts and leaving older reading alone', async ctx => {
+for (const channel of ['manager', 'manager.external.native.owner.lobby'])
+test(`settled board refreshes follow only the visible manager tail, retaining drafts and leaving older reading alone (${channel})`, async ctx => {
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'document');
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
@@ -1998,7 +2000,7 @@ test('settled board refreshes follow only the visible manager tail, retaining dr
     else Reflect.deleteProperty(globalThis, 'document');
   });
   const marker = 'a'.repeat(64);
-  const session = { session_id: 'main', channel_id: 'manager', status: 'ready' };
+  const session = { session_id: 'main', channel_id: channel, goal_id: 'loopx-manager', status: 'ready' };
   const record = (n: number) => ({ role: 'agent', message_id: 'm' + n, text: 'Report ' + n });
   const initial = Array.from({ length: 30 }, (_, i) => record(i + 1));
   const page = (n: number) => ({ ok: true, session, manager_tail: marker,
@@ -2126,4 +2128,25 @@ test('settlement never follows an external turn from a different session or mism
       (error: unknown) => error instanceof ManagerError && error.status === 409);
     request.mock.restore();
   }
+});
+
+test('bound steward refreshes require a current Core marker for this session', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'manager.external.native.owner.lobby', goal_id: 'loopx-manager' };
+  const marker = 'b'.repeat(64);
+  const page = { session, ok: true, manager_tail: marker, messages: [] };
+  const signal = new AbortController().signal;
+  let body: unknown;
+  ctx.mock.method(globalThis, 'fetch', async () => json(body));
+  for (body of [
+    { ...page, manager_tail: undefined },
+    { ...page, manager_tail: 'invalid' },
+    { ...page, session: { ...session, session_id: 'other' } },
+    { ...page, session: { ...session, goal_id: 'project' } },
+    { ...page, session: { ...session, managed_agent_id: 'member' } },
+    { ...page, session: { ...session, status: 'closed' } },
+  ]) assert.equal(await refreshManagerTail(undefined, 'lobby', signal, marker), null);
+  body = page;
+  assert.equal((await refreshManagerTail(undefined, 'lobby', signal))?.managerTail, marker);
+  body = { ...page, manager_tail: undefined, session: { ...session, channel_id: 'manager' } };
+  assert.ok(await refreshManagerTail(undefined, 'lobby', signal), 'legacy local managers stay compatible');
 });
