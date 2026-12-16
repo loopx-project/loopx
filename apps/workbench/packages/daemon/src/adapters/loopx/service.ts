@@ -1033,6 +1033,9 @@ export class LoopxService implements LoopxHooks {
 
     if (thread && this.manager) {
       this.requireLocalOwner(thread.id);
+      if (this.bindings.get(thread.id)) {
+        throw new HttpError(409, 'task_not_promotable:thread_already_bound', { code: 'task_not_promotable' });
+      }
       const explicitManagedAgentId = typeof input.managedAgentId === 'string' && input.managedAgentId.trim()
         ? input.managedAgentId.trim()
         : (typeof thread.loopxInfo?.agentId === 'string' && thread.loopxInfo.agentId.trim()
@@ -1068,9 +1071,18 @@ export class LoopxService implements LoopxHooks {
       proposalId: string;
       goalTitle: string;
     },
-  ): void {
+  ): LoopxBinding | undefined {
     if (!threadId || !this.manager) return;
     this.requireLocalOwner(threadId);
+    const current = this.bindings.get(threadId);
+    if (current) {
+      // A crash may leave this exact binding on disk. Keep any later permission changes.
+      if (current.basis === 'workbench' && current.source === 'promote_create' &&
+          current.proposalId === binding.proposalId && current.goalId === binding.goalId &&
+          current.goalInstanceId === binding.goalInstanceId && current.workspace === binding.workspace &&
+          current.goalAgentId === binding.goalAgentId && current.managedAgentId === binding.managedAgentId) return current;
+      throw new HttpError(409, 'task_promotion_reconcile_uncertain', { code: 'task_promotion_reconcile_uncertain' });
+    }
     try {
       this.manager.threadView(threadId);
     } catch {
@@ -1101,7 +1113,7 @@ export class LoopxService implements LoopxHooks {
     const params = done?.normalized_parameters ?? {};
     const goalId = String(ids.goal_id ?? params.goal_id ?? pending.goalId).trim() || pending.goalId;
     const goalTitle = String(params.title ?? pending.goalTitle).trim() || goalId;
-    this.bindPromotedThread(threadId, {
+    const retained = this.bindPromotedThread(threadId, {
       goalId,
       goalAgentId: pending.goalAgentId,
       managedAgentId: typeof ids.managed_agent_id === 'string' ? ids.managed_agent_id : null,
@@ -1113,10 +1125,10 @@ export class LoopxService implements LoopxHooks {
     });
     return {
       goalId,
-      goalTitle,
+      goalTitle: retained?.goalTitle ?? goalTitle,
       proposalId: pending.proposalId,
       workspace: pending.workspace,
-      permission: pending.permission,
+      permission: retained?.permission ?? pending.permission,
     };
   }
 
@@ -1189,7 +1201,11 @@ export class LoopxService implements LoopxHooks {
 
     const status = typeof reviewed?.status === 'string' ? reviewed.status.trim().toLowerCase() : '';
     if (status === 'applied') {
-      return { outcome: 'applied', ...this.finalizeAppliedGoalCreate(reviewed, pending, threadId) };
+      try {
+        return { outcome: 'applied', ...this.finalizeAppliedGoalCreate(reviewed, pending, threadId) };
+      } catch (error) {
+        return { outcome: 'uncertain', status, error };
+      }
     }
     if (status === 'rejected' || status === 'cancelled' || status === 'stale' || status === 'expired') {
       return { outcome: 'not_applied', status };
@@ -1202,6 +1218,9 @@ export class LoopxService implements LoopxHooks {
 
     const isRetryable = status === 'preview_ready' || status === 'gated' || status === 'deferred' || (status === 'failed' && hasPartialGoalId);
     if (isRetryable) {
+      if (threadId && this.bindings.get(threadId)) {
+        return { outcome: 'uncertain', status, error: new HttpError(409, 'task_promotion_reconcile_uncertain') };
+      }
       if (!opts.applyIfRetryable) {
         return hasPartialGoalId
           ? {
@@ -1345,6 +1364,9 @@ export class LoopxService implements LoopxHooks {
         startedAt: new Date().toISOString(),
         coreOrigin: this.core.origin,
       };
+      if (input.threadId && this.bindings.get(input.threadId)) {
+        throw new HttpError(409, 'task_not_promotable:thread_already_bound', { code: 'task_not_promotable' });
+      }
       // Persist the task <-> Core proposal correlation BEFORE applying so crashes or lost replies can reconcile.
       input.onProposalReady?.(pending);
 
