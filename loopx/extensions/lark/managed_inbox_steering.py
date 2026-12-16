@@ -514,7 +514,7 @@ def steer_running_inbox(
             if request is not None:
                 service.admit(request, turn=turn)
             else:
-                service.admit(service._request(sid, str(actor["agent_id"]), "inbox-steer"))
+                service.admit(service._request(sid, str(actor["agent_id"]), "inbox-steer"), turn=turn)
             message_id = str(item["message_id"])
             ingress = _mention_ingress_id(route, message_id)
             existing_turn = service.store.turn_for_client(sid, ingress)
