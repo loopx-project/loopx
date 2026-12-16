@@ -13,6 +13,7 @@ import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
 import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
@@ -589,7 +590,32 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
       || result.ok !== false || (result.replayed != null && result.replayed !== false)
-      || !effects || effects.state_written !== false
+      || !effects) return false;
+  if (result.error_code === "stale_goal_authority") {
+    // The journal still blocks replay. Only a refused launch corroborated by
+    // the original idle thread and Quota can offer a fresh admission once.
+    const launch = jsonObject(basis.refused_launch), original = jsonObject(basis.observation);
+    const current = jsonObject(basis.inspection);
+    return codex && sameRequest && prior.automatic_advancement === true && basis.obligation == null
+      && (session.upstream_context_history == null || isDeepStrictEqual(session.upstream_context_history, []))
+      && /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/.test(operation)
+      && request.registered_watch === undefined && request.advancement_choices === undefined
+      && typeof request.todo_id === "string" && !!request.todo_id && result.agent_selection == null
+      && result.effects_scope === "current_invocation" && result.receipt == null && result.result_kind == null
+      && result.status == null && result.quota_slot_spend_count == null && basis.journal === "unknown"
+      && isDeepStrictEqual(effects, {host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null})
+      && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+      && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
+      && launch?.source_thread_id === basis.idle_thread && launch.turn_key === result.resume_turn_key
+      && launch.attempts === 1 && launch.result_present === false
+      && launch.settlement_phase === "open" && launch.recorded === false
+      && original?.scope === "original_turn" && original.status === "observed" && unresolvedHostStart(original)
+      && current?.schema_version === "loopx_turn_journal_inspection_v1" && current.ok === true
+      && current.goal_matches === true && current.owner_matches === true && current.turn_key_matches === true
+      && isDeepStrictEqual(current.host_attempt_usage, {recorded_attempts: 1, measurements: [], unobserved_attempts: 1})
+      && unresolvedHostStart(current);
+  }
+  if (effects.state_written !== false
       || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
   // Admission already bound the host to this session. A refusal before any
   // model started has the same evidence on all hosts. Only legacy Codex

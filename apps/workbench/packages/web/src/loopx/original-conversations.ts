@@ -1,3 +1,5 @@
+import { handoffDestinations, knownPermission, modelValue, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
+export type { HandoffDestination } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import {
   buildManagerTurnEventsPath,
   parseManagerActiveTurn,
@@ -28,6 +30,7 @@ export interface OriginalConversation {
   effort?: string;
   subscriptionSlot?: string;
   unrestricted?: { confirmed: boolean };
+  requiredMode?: PermissionMode | null;
   continueGoal?: boolean;
 }
 
@@ -160,8 +163,12 @@ function normalizeRouteList(single: unknown, multi: unknown): string[] {
   return routes;
 }
 
-function modelValue(value: unknown): value is string {
-  return typeof value === 'string' && !!value.trim() && [...value].length <= 160 && !/[\x00-\x1f]/.test(value);
+function observedPermission(row: Row) {
+  const data = row.managed_permission;
+  if (data == null) return undefined;
+  if (!object(data) || !knownPermission(data.required_mode)
+    || (data.adapter_mode != null && data.adapter_mode !== data.required_mode)) return null;
+  return data.required_mode;
 }
 
 function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: string | null): OriginalConversation {
@@ -177,6 +184,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     ...(typeof row.created_at === 'string' && Number.isFinite(Date.parse(row.created_at)) ? { createdAt: row.created_at } : {}),
     updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
     transcriptRevision: parseTranscriptRevision(row.transcript_revision),
+    ...(row.managed_permission != null && { requiredMode: observedPermission(row) }),
     activeTurnId: typeof row.active_turn_id === 'string' && row.active_turn_id.trim() ? row.active_turn_id.trim() : null,
     status: typeof row.status === 'string' ? row.status : null,
     ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
@@ -378,6 +386,10 @@ export async function readOriginalHistory(
     throw new OriginalSessionUnavailableError('Conversation binding changed');
   }
   if (row.unrestricted) observed.unrestricted = row.unrestricted;
+  if (row.requiredMode !== undefined) {
+    observed.requiredMode = observed.requiredMode !== undefined && observed.requiredMode !== row.requiredMode
+      ? null : row.requiredMode;
+  }
   if (!signal.aborted) onSession?.(observed);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
@@ -496,9 +508,7 @@ export async function registerGoalAgent(params: {
 export interface ManagedLaunchOption { value: string; label: string; effort?: string }
 
 /** Only the local owner sees the reviewed link between a native account and a Core executor. */
-export async function fetchReviewedModels(
-  executorId: string, token: string | undefined, signal: AbortSignal,
-): Promise<ManagedLaunchOption[] | null> {
+async function reviewedModelRows(executorId: string, token: string | undefined, signal: AbortSignal): Promise<unknown[] | null> {
   if (getLoopxHostId()) return null;
   const agents = await fetchGoalCapabilities(token, signal);
   const matches = agents.filter(a => a.available && a.goalAgentId === executorId && a.reviewedLaunch?.executorId === executorId);
@@ -509,6 +519,14 @@ export async function fetchReviewedModels(
   const models: unknown = await response.json();
   signal.throwIfAborted();
   if (getLoopxHostId() || !Array.isArray(models)) throw new ManagedDirectoryChanged();
+  return models;
+}
+
+export async function fetchReviewedModels(
+  executorId: string, token: string | undefined, signal: AbortSignal,
+): Promise<ManagedLaunchOption[] | null> {
+  const models = await reviewedModelRows(executorId, token, signal);
+  if (!models) return null;
   const choices: ManagedLaunchOption[] = [];
   for (const model of models) {
     if (!object(model) || !modelValue(model.id)) continue;
@@ -522,57 +540,81 @@ export async function fetchReviewedModels(
   return choices;
 }
 
-/** Only a reviewed native destination can replace an existing managed executor. */
-export async function managedHandoffDestination(token: string, signal: AbortSignal) {
-  if (getLoopxHostId()) return null;
+export async function managedHandoffDestinations(from: string, token: string, signal: AbortSignal, current?: PermissionMode | null) {
+  if (getLoopxHostId()) return [];
   const result = await get(capabilitiesPath, token, signal, null);
-  const rows = Array.isArray(result.adapters)
-    ? result.adapters.filter((row): row is Row => object(row) && row.agent_id === 'agy-cli') : [];
-  const row = rows[0];
-  if (getLoopxHostId() || rows.length !== 1 || row.managed_handoff_supported !== true
-    || row.source !== 'builtin_oar' || row.adapter_kind !== 'oar_runtime' || row.trust_scope !== 'unrestricted_native') return null;
-  const supported = row.managed_session_supported === true && row.tool_calls === true;
-  const available = supported && row.managed_unrestricted_available === true
-    && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable'));
-  return { id: 'agy-cli', label: modelValue(row.display_name) ? row.display_name : 'agy-cli', available, supported };
+  return getLoopxHostId() ? [] : handoffDestinations(from, result.adapters, current);
 }
 
 export function managedHandoffSource(row: OriginalConversation) {
-  return !getLoopxHostId() && row.executorId === 'codex' && row.status === 'ready' && !row.activeTurnId
+  return !getLoopxHostId() && modelValue(row.executorId) && row.status === 'ready' && !row.activeTurnId
     && !!row.updatedAt && Number.isFinite(Date.parse(row.updatedAt));
 }
 
 export async function handoffManagedSession(
-  row: OriginalConversation, choice: ManagedLaunchOption, token: string, signal: AbortSignal,
+  row: OriginalConversation, target: HandoffDestination, choice: ManagedLaunchOption,
+  token: string, signal: AbortSignal, slot?: string,
 ): Promise<OriginalConversation> {
   signal.throwIfAborted();
-  if (!managedHandoffSource(row) || !modelValue(choice.value) || !modelValue(choice.effort)) throw new ManagedDirectoryChanged();
+  if (!managedHandoffSource(row) || row.executorId !== target.from || row.executorId === target.id
+    || (row.requiredMode !== undefined && row.requiredMode !== target.currentPermission)
+    || !knownPermission(target.permissionMode) || target.unrestricted !== (target.permissionMode === 'unrestricted_explicit')
+    || !target.available || !target.supported || !modelValue(target.id)
+    || !modelValue(choice.value) || (choice.effort !== undefined && !modelValue(choice.effort))
+    || (slot !== undefined && (!target.subscriptions || target.unrestricted || !validSubscriptionSlot(slot)))) {
+    throw new ManagedDirectoryChanged();
+  }
   const response = await fetch(`${base}/${encodeURIComponent(row.sessionId)}/managed-handoff`, {
     method: 'POST', signal, redirect: 'error',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      goal_id: row.goalId, goal_instance_id: row.instance, managed_agent_id: row.agentId,
-      if_session_updated_at: row.updatedAt, from_executor: row.executorId, executor: 'agy-cli',
-      agent_model_id: choice.value, agent_reasoning_effort: choice.effort, confirm_unrestricted: true,
-    }),
+    body: JSON.stringify(transferRequest(row.goalId, row.instance, row.agentId, target.from, row.updatedAt!, {
+      executor: target.id, model: choice.value, effort: choice.effort ?? null,
+      permissionMode: target.permissionMode, confirmUnrestricted: target.unrestricted,
+    }, slot)),
   });
   if (!response.ok) throw new OriginalConversationReadError(response.status);
   const result: unknown = await response.json();
   signal.throwIfAborted();
   if (getLoopxHostId() || !object(result) || result.ok !== true
     || !matches(result.session, row.goalId, row.agentId, row.instance)
-    || result.session.session_id !== row.sessionId || result.session.agent_id !== 'agy-cli'
-    || result.session.executor_endpoint_id !== 'agy-cli' || result.session.subscription_slot != null
-    || result.session.agent_model_id !== choice.value || result.session.agent_reasoning_effort !== choice.effort) {
+    || (result.session.managed_permission != null && observedPermission(result.session) !== target.permissionMode)
+    || result.session.session_id !== row.sessionId || result.session.agent_id !== target.id
+    || result.session.executor_endpoint_id !== target.id || (result.session.subscription_slot ?? undefined) !== slot
+    || result.session.agent_model_id !== choice.value
+    || (choice.effort !== undefined && result.session.agent_reasoning_effort !== choice.effort)) {
     throw new ManagedDirectoryChanged();
   }
   return parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);
 }
 
+export async function handoffModels(goalId: string, destination: HandoffDestination, token: string, signal: AbortSignal) {
+  if (getLoopxHostId() || !destination.available) throw new ManagedDirectoryChanged();
+  const rows = destination.reviewed
+    ? await reviewedModelRows(destination.id, token, signal)
+    : await managedModelRows(goalId, destination.id, token, signal);
+  signal.throwIfAborted();
+  if (getLoopxHostId()) throw new ManagedDirectoryChanged();
+  if (!rows) return null;
+  const models = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!object(row)) throw new ManagedDirectoryChanged();
+    const id = destination.reviewed ? row.id : row.value;
+    const levels = destination.reviewed ? row.efforts : row.reasoning_efforts;
+    if (!modelValue(id) || seen.has(id) || (levels !== undefined && (!Array.isArray(levels) || !levels.every(modelValue)))) {
+      throw new ManagedDirectoryChanged();
+    }
+    seen.add(id);
+    const efforts = [...new Set<string>(levels ?? [])];
+    models.push({ id, label: modelValue(row.label) ? row.label : id, efforts });
+  }
+  return models;
+}
+
 /** Discovery may open a temporary adapter. Only request it for an explicit picker action. */
-export async function fetchManagedModels(
+async function managedModelRows(
   goalId: string, executorId: string, token: string | undefined, signal: AbortSignal,
-): Promise<ManagedLaunchOption[] | null> {
+): Promise<unknown[] | null> {
   const res = await fetch(loopxApiPath('/api/loopx/api/chat/agent-model-options'), {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
@@ -585,8 +627,16 @@ export async function fetchManagedModels(
   if (data.supported !== true || !object(data.model) || !Array.isArray(data.model.options)) {
     throw new Error('Invalid model catalogue');
   }
+  return data.model.options;
+}
+
+export async function fetchManagedModels(
+  goalId: string, executorId: string, token: string | undefined, signal: AbortSignal,
+): Promise<ManagedLaunchOption[] | null> {
+  const rows = await managedModelRows(goalId, executorId, token, signal);
+  if (!rows) return null;
   const choices = new Map<string, ManagedLaunchOption>();
-  for (const option of data.model.options) {
+  for (const option of rows) {
     if (!object(option) || !modelValue(option.value) || choices.has(option.value)) continue;
     choices.set(option.value, { value: option.value, label: modelValue(option.label) ? option.label : option.value });
   }

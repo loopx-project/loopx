@@ -879,3 +879,19 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   assert.equal(bridgeBound?.goalAgentId, 'pi');
   assert.equal(bridgeBound?.managedAgentId, 'bench-seat-bridge');
 });
+
+test('an imported conversation only inherits defaults from the registered project', async () => {
+  for (const workspace of [root, goalRoot]) {
+    const { local, service } = world([{ id: 's-text', text: bootstrap('g-text') }]);
+    service.bindings.set('earlier', {
+      goalId: 'g-text', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'one',
+      workspace, permission: 'workspace_auto', basis: 'workbench', source: 'join',
+    });
+    await local.scan();
+    const imported = service.bindings.get('thread-s-text')!;
+    assert.equal(imported.workspace, goalRoot);
+    assert.equal(imported.permission, workspace === goalRoot ? 'workspace_auto' : 'read_only');
+    assert.equal(imported.goalInstanceId, workspace === goalRoot ? 'one' : null);
+    assert.equal(imported.managedAgentId, workspace === goalRoot ? 'writer' : null);
+  }
+});

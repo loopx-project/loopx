@@ -46,6 +46,10 @@ for (const action of ['managed-handoff', 'loopx']) test(action + ' requires a lo
   assert.equal(await post(node + path), 403);
   assert.equal(await post(node + path, token), 403);
   assert.equal(await post(hub + '/api/hosts/other/proxy' + path.slice(4), token), 403);
+  const attached = '/api/loopx/agent-handoff/thread/managed-handoff';
+  assert.equal(await post(node + attached, token), 403);
+  assert.equal(await post(hub + attached, operator), 403);
+  assert.equal(await post(hub + '/api/hosts/other/proxy' + attached.slice(4), token), 403);
   assert.equal(remote.mock.callCount(), 0);
   const bare = await run(createServer((req, res) => void proxyToCore(req, res, handoff, '', coreUrl)));
   assert.equal(await post(bare), 403);
