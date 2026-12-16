@@ -562,7 +562,7 @@ function matchesReplanAttempt(prior: JsonObject, request: JsonObject, operation:
 
 /** The immediately preceding executor may differ. Never change the
  * revision set, checkout or actor and never authorize a task replay. */
-function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject): boolean {
+function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
   const history = session.upstream_context_history;
   const previous = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
   const source = managedEndpoint(previous?.agent_id);
@@ -573,10 +573,12 @@ function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: J
       || !isDeepStrictEqual(prior.loopx_request, {...request, host: source.host})) return false;
   // Original cutovers recorded only the endpoint. Within one transport
   // we must know the interruption preceded this particular handoff.
-  if (previous.handoff_at === undefined) return source.host !== request.host;
+  if (previous.handoff_at === undefined) return source.host !== request.host
+    && (receiverStart === undefined || Array.isArray(history) && history.length === 1);
   const end = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
   const cutover = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
-  return end !== null && cutover !== null && end <= cutover;
+  return end !== null && cutover !== null && end <= cutover
+    && (receiverStart === undefined || cutover <= receiverStart);
 }
 
 /** The read-only selector reserves cadence before proposing a Todo.
@@ -600,7 +602,22 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
         && event.turn_instance_id === request.turn_instance_id);
 }
 
-/** Only one pre-commit retry. Recheck all current work constraints. */
+/** The first selection on a new executor can itself fail before
+ * binding. Only that completed attempt can use the remaining admission
+ * retry. The source attempt is independently checked in the same chain. */
+function receiverSelection(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject): boolean {
+  const source = jsonObject(basis.selection_source);
+  const instance = String(request.turn_instance_id).slice(0, -".precommit-retry".length);
+  const end = typeof source?.completed_at === "string" ? parseTodoTimestampMicros(source.completed_at) : null;
+  const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
+  return !!source && prior.status === "completed"
+    && source.session_id === session.session_id && source.origin === "native_loopx"
+    && source.client_turn_id === "managed." + instance.slice("managed-session.".length)
+    && end !== null && start !== null && end < start
+    && sameWorkAfterHandoff(session, {...request, turn_instance_id: instance}, source, start);
+}
+
+/** Recheck all current work constraints for each bounded retry. */
 function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonObject): boolean {
   const prior = jsonObject(basis.prior);
   const response = jsonObject(prior?.response);
@@ -624,8 +641,10 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && session.status === "ready" && session.active_turn_id == null;
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
   if (basis.selection_event !== undefined) {
+    const receiver = operation.endsWith(".precommit-retry");
     return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
-      && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/u.test(operation)
+      && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
+      && (receiver ? sameRequest && receiverSelection(session, request, prior, basis) : basis.selection_source === undefined)
       && unboundSelection(prior, request, basis, moved);
   }
   if (!sameRequest && !moved) {

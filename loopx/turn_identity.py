@@ -7,6 +7,10 @@ import secrets
 
 
 TURN_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+# Reserve the managed prefix and the longest derived suffix (also used
+# for a selection cadence start). A two-stage retry at step 10 needs 103.
+_MANAGED_OPERATION_LIMIT = 128 - len("managed-session.") - len(".replan")
+MANAGED_OPERATION_ID_RE = re.compile(rf"[A-Za-z0-9._:-]{{1,{_MANAGED_OPERATION_LIMIT}}}")
 
 
 def normalize_turn_instance_id(value: str | None) -> str | None:
