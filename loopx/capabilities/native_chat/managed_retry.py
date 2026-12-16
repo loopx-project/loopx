@@ -910,6 +910,8 @@ def held_choice_ids(
         if execution.get("status") == "stopped":
             proof = stopped_turn_observation(controller, owner, turn, execution)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
+        elif execution.get("status") == "failed":
+            stopped.append(ScheduledTurnCheck(execution))
     return {
         item["exclude_todo_id"] for item in scheduled_turn_followups(guard, stopped, actor=actor)
         if "exclude_todo_id" in item

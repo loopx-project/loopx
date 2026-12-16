@@ -446,6 +446,7 @@ def build_live_quota_should_run_decision(
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,
         receipt_bound_replay_phase=receipt_bound_replay_phase,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
+        receipt_event=settlement_readback.heartbeat_receipt if settlement_readback else None,
         **guard_kwargs,
         turn_instance_id=turn_instance_id, runtime_root=runtime_root,
         app_scheduler_state_observer=observe_app_scheduler_state,
