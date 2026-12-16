@@ -402,8 +402,10 @@ function turnPrimaryAction(payload: JsonObject, reads: JsonObject | null) {
   const replanPacket = capabilityIntent || turnBindingRequired ? null : replanActionPacket(payload, reads);
   const replanSettlementOnly = object(payload.replan_action_packet).settlement_only === true;
   const primaryAction = scalarString(agentChannel.primary_action, "agent_channel.primary_action").trim();
+  const combined = payload.effective_action === EffectiveAction.NORMAL_RUN
+    && interaction.mode === "autonomous_replan" && agentChannel.delivery_allowed === true;
   return {capabilityIntent, turnBindingRequired, replanPacket, replanSettlementOnly,
-    primaryAction: replanPacket && !replanSettlementOnly
+    primaryAction: replanPacket && !replanSettlementOnly && !combined
       ? reads?.review ?? "produce one required semantic outcome"
       : primaryAction || null};
 }
