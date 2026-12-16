@@ -181,3 +181,109 @@ def test_change_executor_again_without_another_conversation(steward, tmp_path, m
     restored = runtime._ensure_adapter(second, work_dir=checkout, objective="Continue inspection")
     assert restored.upstream_thread_id == second["upstream_thread_id"]
     assert store.load_session(sid)["agent_id"] == executor
+
+
+@pytest.mark.parametrize(("provider", "failure"), [
+    ("file", "lock_acquire_timeout"), ("sqlite", "quota_canonical_source_changed"),
+    ("file", "interrupted"), ("sqlite", "interrupted"), ("sqlite", "unbound"),
+])
+def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, provider, failure):
+    from threading import Event
+    import time
+
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.capabilities.native_chat.steward_monitor_pump import (
+        clear_steward_monitor_check_hints, pump_managed_session_monitors,
+    )
+    from loopx.cli_commands import turn, turn_cadence
+    from loopx.hosts.errors import CodexChatAgentError
+
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
+    session = store.load_session(sid)
+    agent = session["managed_agent_id"]
+    actor = service._request(sid, agent, "preview")["actor"]
+    cli(runtime, "automation-cadence", "--goal-id", actor["goal_id"], "--agent-id", agent,
+        "--min-interval-minutes", "720", "--expected-revision", "0", "--owner-reference", "fixture", "--execute")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+
+    def denied(*args, print_payload, **kwargs):
+        print_payload({"ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+            "error_code": failure, "effects_scope": "current_invocation",
+            "effects": {"host_invoked": False, "state_written": False,
+                        "scheduler_acknowledged": False, "quota_spent": False}})
+        return 1
+
+    choosing = Event()
+
+    def select(adapter, prompt, sink, policy, **kwargs):
+        with adapter.session._launch_guard():
+            assert policy["type"] == "readOnly"
+            if failure == "interrupted":
+                active = store.load_session(sid)["active_turn_id"]
+                choosing.set()
+                deadline = time.monotonic() + 10
+                while (sid, active) not in runtime.cancelled_turns and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                raise CodexChatAgentError("choice interrupted", error_code="interrupted", gate=None)
+            return {"message": "{}"}
+
+    with monkeypatch.context() as start:
+        if failure in {"interrupted", "unbound"}:
+            start.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
+            start.setattr(turn_cadence, "time", SimpleNamespace(time_ns=lambda: time.time_ns() - 721 * 60 * 10**9))
+        else:
+            start.setattr(turn, "handle_turn_command", denied)
+        first, = pump_managed_session_monitors(runtime)
+        if failure == "interrupted":
+            assert choosing.wait(10)
+            runtime.interrupt_turn(session_id=sid, turn_id=first["turn_id"])
+        finish(runtime, first)
+    prior = store.load_turn(sid, first["turn_id"])
+    assert prior["_automatic_continuation"]
+    assert prior["status"] == ("interrupted" if failure == "interrupted" else "completed")
+    choices = prior["loopx_request"]["advancement_choices"]
+    operation = prior["client_turn_id"].removeprefix("managed.")
+    check = managed_retry.recovery_probe(service, actor, choices=choices)
+    monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
+    if failure == "interrupted":
+        assert prior["response"] is None and not check(operation, prior)
+    assert post()[0] == 200
+    assert store.load_session(sid)["upstream_context_history"][-1]["agent_id"] == "codex"
+    assert check(operation, prior)
+    for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
+                   {"loopx_request": {**prior["loopx_request"], "host": "other"}}):
+        assert not check(operation, {**prior, **change})
+    if failure == "interrupted":
+        events = store.recovery_events(sid, prior["turn_id"])
+        event = events[-2]["payload"]
+        with monkeypatch.context() as corrupt:
+            corrupt.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
+            assert not check(operation, prior)
+            for change in ({"agent_selection": {"host_invoked": True, "todo_id": todo}},
+                           {"effects": {**event["effects"], "quota_spent": True}}, {"receipt": {}}):
+                mutated = [*events[:-2], {**events[-2], "payload": {**event, **change}}, events[-1]]
+                corrupt.setattr(store, "recovery_events", lambda *a, **kw: mutated)
+                assert not check(operation, prior)
+
+    # The original Goal file differs from the file in the accepted checkout.
+    # Both independent validation and lifecycle writeback must see the latter.
+    client.responses[:] = [json.dumps({"todo_id": todo}), json.dumps({"result_kind": "validated_completion", "classification": "implementation",
+        "summary": "Checked the readiness source.", "next_action": "Verify the remaining cases.",
+        "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+        "vision_unchanged_reason": "The goal still needs the remaining cases.",
+        "work_evidence": ["Read managed-source.txt"],
+        "validation_evidence": ["The checkout contains the original readiness signal"]})]
+    clear_steward_monitor_check_hints(runtime, sid)
+    accepted, = pump_managed_session_monitors(runtime)
+    final = finish(runtime, accepted)
+    assert final["client_turn_id"] == prior["client_turn_id"] + ".precommit-retry"
+    native = final["response"]["native_loopx"]
+    assert native["status"] == "committed" and native["quota_slot_spend_count"] == 1
+    assert native["receipt"]["lineage"]["todo_id"] == todo and len(client.prompts) == 2
+    assert store.load_turn(sid, prior["turn_id"]) == prior
+    retry, retained = managed_retry.retry_candidate(store, actor, operation, prior, None)
+    assert retry is None and retained["turn_id"] == final["turn_id"]
+    clear_steward_monitor_check_hints(runtime, sid)
+    assert not pump_managed_session_monitors(runtime) and len(client.prompts) == 2

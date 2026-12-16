@@ -611,7 +611,9 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 previous = payload.get("upstream_context_history") or []
                 if not isinstance(history, list) or history[:len(previous)] != previous:
                     raise ValueError("native context provenance must preserve its prior prefix")
-                for item in history:
+                # Only handoff_managed_session may publish a cutover. The
+                # immutable prefix can include earlier executor generations.
+                for item in history[len(previous):]:
                     if (not isinstance(item, dict) or set(item) not in (
                             {"thread_id", "manager_context_version"},
                             {"thread_id", "manager_context_version", "agent_id", "agent_model_id"})
@@ -620,7 +622,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                         raise ValueError("invalid native context provenance")
                     _opaque_id(item["thread_id"], field="upstream_thread_id")
                     if "agent_id" in item and (not isinstance(item["agent_model_id"], str)
-                            or item["agent_id"] not in {"codex", "antigravity"} and item not in previous):
+                            or item["agent_id"] not in {"codex", "antigravity"}):
                         raise ValueError("invalid historical executor provenance")
             if "external_conversation_binding_id" in changes:
                 identity = _opaque_id(changes["external_conversation_binding_id"], field="external_conversation_binding_id")

@@ -442,30 +442,19 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
 const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
 const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
 
-function managedSessionHostForSession(session: JsonObject): "codex-app-server" | "oar" | "ark-managed-agent" | null {
-  if (
-    session.agent_id === "codex"
-    && session.executor_endpoint_id === "codex"
-    && session.adapter_kind === "codex_app_server"
-  ) {
-    return "codex-app-server";
+function managedEndpoint(agent: unknown) {
+  if (agent === "codex") return {host: "codex-app-server", adapter: "codex_app_server"} as const;
+  if (typeof agent === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(agent)) {
+    return {host: "oar", adapter: "oar_runtime"} as const;
   }
-  if (
-    typeof session.agent_id === "string"
-    && OAR_MANAGED_AGENT_ENDPOINTS.has(session.agent_id)
-    && session.executor_endpoint_id === session.agent_id
-    && session.adapter_kind === "oar_runtime"
-  ) {
-    return "oar";
-  }
-  if (
-    session.agent_id === "ark-managed-agent"
-    && session.executor_endpoint_id === "ark-managed-agent"
-    && session.adapter_kind === "ark_managed_agent"
-  ) {
-    return "ark-managed-agent";
-  }
+  if (agent === "ark-managed-agent") return {host: agent, adapter: "ark_managed_agent"} as const;
   return null;
+}
+
+function managedSessionHostForSession(session: JsonObject) {
+  const endpoint = managedEndpoint(session.agent_id);
+  return endpoint && session.executor_endpoint_id === session.agent_id && session.adapter_kind === endpoint.adapter
+    ? endpoint.host : null;
 }
 
 function requireDeliveryWorktree(params: JsonObject, agentId: unknown): void {
@@ -571,9 +560,47 @@ function matchesReplanAttempt(prior: JsonObject, request: JsonObject, operation:
     && /^[1-9][0-9]*$/u.test(index) && Number.isSafeInteger(Number(index));
 }
 
-/** A fresh automatic check can offer one bounded pre-commit retry. Only
- * failures before a model turn started qualify. The normal worker still
- * rechecks the complete current request, budget, lease and cadence. */
+/** The immediately preceding executor may differ. Never change the
+ * revision set, checkout or actor and never authorize a task replay. */
+function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject): boolean {
+  const history = session.upstream_context_history;
+  const previous = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
+  const source = managedEndpoint(previous?.agent_id);
+  if (!previous || !source || previous.agent_id === session.agent_id
+      || typeof previous.thread_id !== "string" || !previous.thread_id
+      || typeof session.upstream_thread_id !== "string" || !session.upstream_thread_id
+      || previous.thread_id === session.upstream_thread_id
+      || !isDeepStrictEqual(prior.loopx_request, {...request, host: source.host})) return false;
+  // Original cutovers recorded only the endpoint. Within one transport
+  // we must know the interruption preceded this particular handoff.
+  if (previous.handoff_at === undefined) return source.host !== request.host;
+  const end = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
+  const cutover = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
+  return end !== null && cutover !== null && end <= cutover;
+}
+
+/** The read-only selector reserves cadence before proposing a Todo.
+ * Preserve that start. Quota, leases and cadence are checked afresh. */
+function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean): boolean {
+  const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
+  const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
+  const interrupted = moved && prior.status === "interrupted" && prior.response === null;
+  return !!event && (completed || interrupted) && prior.has_error === false && prior.error_code === null
+    && typeof prior.started_at === "string" && typeof prior.first_event_at === "string"
+    && event.ok === false && event.schema_version === "loopx_turn_execution_v0" && event.mode === "run_once"
+    && event.effects_scope === "current_invocation" && choice?.host_invoked === true && choice.todo_id === null
+    && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
+    && isDeepStrictEqual(event.effects, {
+      host_invoked: true, state_written: true, scheduler_acknowledged: false, quota_spent: false,
+    })
+    && Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
+      "agent_selection", "error_code", "selection_required", "turn_instance_id"].includes(k))
+    && (event.error_code === undefined && event.selection_required === undefined && event.turn_instance_id === undefined
+      || event.error_code === "action_selection_required" && event.selection_required === true
+        && event.turn_instance_id === request.turn_instance_id);
+}
+
+/** Only one pre-commit retry. Recheck all current work constraints. */
 function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonObject): boolean {
   const prior = jsonObject(basis.prior);
   const response = jsonObject(prior?.response);
@@ -591,7 +618,17 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || !matchesReplanAttempt(prior, request, operation, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
-  if (!sameRequest) {
+  const automatic = prior.automatic_advancement === true && basis.journal === "absent" && basis.obligation == null
+    && request.registered_watch === undefined && request.idle_delegation === undefined
+    && operation.startsWith("advancement.") && (request.advancement_choices !== undefined || request.todo_id != null)
+    && session.status === "ready" && session.active_turn_id == null;
+  const moved = automatic && sameWorkAfterHandoff(session, request, prior);
+  if (basis.selection_event !== undefined) {
+    return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
+      && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/u.test(operation)
+      && unboundSelection(prior, request, basis, moved);
+  }
+  if (!sameRequest && !moved) {
     // The current checkout and Goal lifetime have already been admitted.
     // An automatic attempt that never started may predate checkout isolation.
     // Only that one directory change is allowed, never a different revision.
@@ -607,6 +644,9 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
           ...request, actor: {...actor, workspace_path: session.managed_workspace_path},
         })) return false;
   }
+  const changed = result?.error_code === "quota_canonical_source_changed";
+  const refused = changed || result?.error_code === "lock_acquire_timeout";
+  if (!sameRequest && moved && !refused) return false;
   if (prior.status === "failed") {
     return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
       && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
@@ -645,9 +685,8 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   // Admission already bound the host to this session. A refusal before any
   // model started has the same evidence on all hosts. Only legacy Codex
   // lock failures may use the original checkout migration above.
-  const changed = result.error_code === "quota_canonical_source_changed";
-  if (changed || result.error_code === "lock_acquire_timeout") {
-    if ((changed || !codex) && (!sameRequest || prior.automatic_advancement !== true)) return false;
+  if (refused) {
+    if ((changed || !codex) && ((!sameRequest && !moved) || prior.automatic_advancement !== true)) return false;
     const selection = jsonObject(result.agent_selection);
     return result.effects_scope === "current_invocation" && effects.host_invoked === false
       && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))

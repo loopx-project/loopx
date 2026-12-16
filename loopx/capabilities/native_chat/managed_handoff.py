@@ -149,16 +149,17 @@ def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]
             or row["agent_id"] == binding["agent_id"] or row["upstream_thread_id"] == thread
             or any(entry["thread_id"] == thread for entry in history)):
         raise ValueError("expected a new thread for the same managed member")
+    # A default model can be unknown. Preserve the actual executor and
+    # cutover even then, including moves between endpoints on one host.
+    now = utc_now()
     previous = {"thread_id": _opaque_id(row["upstream_thread_id"], field="upstream_thread_id"),
-                "manager_context_version": row.get("manager_context_version")}
-    if isinstance(row.get("agent_model_id"), str):
-        previous.update(agent_id=row["agent_id"], agent_model_id=row["agent_model_id"])
+                "manager_context_version": row.get("manager_context_version"), "handoff_at": now,
+                "agent_id": row["agent_id"], "agent_model_id": row.get("agent_model_id")}
     settings = normalize_session_model_settings(
         model=binding["agent_model_id"], effort=binding.get("agent_reasoning_effort"),
         tier=binding.get("agent_service_tier"), requested_model=binding["requested_agent_model_id"],
         requested_effort=binding["requested_agent_reasoning_effort"],
     )
-    now = utc_now()
     updated = {**row, **binding, **settings, "upstream_context_history": [*history, previous],
                "last_error_code": None, "last_activity_at": now, "updated_at": now}
     for key in ("managed_subscription", "codex_chat_configuration"):
