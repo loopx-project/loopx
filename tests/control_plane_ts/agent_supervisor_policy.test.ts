@@ -400,9 +400,12 @@ test("buildSupervisorObservationPacket preserves observed peers and separates of
   assert.ok(warnings.includes("projection_page_truncated:26:after=agent-24"));
   assert.ok(!warnings.includes("missing_agent_status:agent-25"));
   const compaction = packet.payload_compaction as Record<string, unknown>;
+  const digest0 = compaction.peer_order_digest as string;
+  assert.equal(typeof digest0, "string");
+  assert.equal(digest0.length, 16);
   assert.equal(
     compaction.full_detail_cold_path,
-    "supervisor-observe --goal-id goal-paginated --agent-id agent-00 --peer-offset 8",
+    `supervisor-observe --goal-id goal-paginated --agent-id agent-00 --peer-offset 8 --peer-order-digest ${digest0}`,
   );
   assert.equal(compaction.peer_offset, 0);
   assert.equal(compaction.next_peer_offset, 8);
@@ -417,14 +420,40 @@ test("buildSupervisorObservationPacket preserves observed peers and separates of
       source_summary: {registered_agent_count: 51, projected_agent_count: 24},
       agents: loadedAgents,
     },
-  }, evidenceLogs, 8);
+  }, evidenceLogs, 8, digest0);
   assert.equal((page2.peers as unknown[]).length, MAX_SUPERVISOR_OBSERVATION_PEERS);
   const page2Compaction = page2.payload_compaction as Record<string, unknown>;
   assert.equal(page2Compaction.peer_offset, 8);
   assert.equal(page2Compaction.next_peer_offset, 16);
   assert.equal(
     page2Compaction.full_detail_cold_path,
-    "supervisor-observe --goal-id goal-paginated --agent-id agent-00 --peer-offset 16",
+    `supervisor-observe --goal-id goal-paginated --agent-id agent-00 --peer-offset 16 --peer-order-digest ${digest0}`,
+  );
+
+  // Missing or mismatched peer_order_digest when peer_offset > 0 must fail closed and require restart from offset 0.
+  assert.throws(
+    () => buildSupervisorObservationPacket("goal-paginated", supervisor, {
+      ok: true,
+      attention_queue: {items: [{goal_id: "goal-paginated", status: "active", waiting_on: "none"}]},
+      agent_management_projection: {
+        generated_at: "2026-12-13T00:00:00Z",
+        source_summary: {registered_agent_count: 51, projected_agent_count: 24},
+        agents: loadedAgents,
+      },
+    }, evidenceLogs, 8),
+    /peer_order_digest is required/,
+  );
+  assert.throws(
+    () => buildSupervisorObservationPacket("goal-paginated", supervisor, {
+      ok: true,
+      attention_queue: {items: [{goal_id: "goal-paginated", status: "active", waiting_on: "none"}]},
+      agent_management_projection: {
+        generated_at: "2026-12-13T00:00:00Z",
+        source_summary: {registered_agent_count: 51, projected_agent_count: 24},
+        agents: loadedAgents,
+      },
+    }, evidenceLogs, 8, "0000000000000000"),
+    /peer_order_changed/,
   );
 });
 

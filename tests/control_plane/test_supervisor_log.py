@@ -173,7 +173,9 @@ def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_re
     assert visible[0]["agent_id"] == "agent-42"
     assert visible[0]["current_todo"] is not None
     cold_path = observed["payload_compaction"]["full_detail_cold_path"]
-    assert cold_path == "supervisor-observe --goal-id goal-fifty --agent-id agent-00 --peer-offset 8"
+    digest = observed["payload_compaction"]["peer_order_digest"]
+    assert isinstance(digest, str) and len(digest) == 16
+    assert cold_path == f"supervisor-observe --goal-id goal-fifty --agent-id agent-00 --peer-offset 8 --peer-order-digest {digest}"
 
     # Verify omitted peers beyond page 1 are genuinely retrievable via agent-directory pagination.
     page1 = _run_json(
@@ -503,3 +505,104 @@ def test_supervisor_observe_cold_path_pagination_preserves_omitted_peer_validati
             "supervisor-observe", "--goal-id", goal_id, "--agent-id", "agent-00", "--peer-offset", "-1",
         ])
     assert bad_rc == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_supervisor_observe_pagination_detects_mid_traversal_ranking_shift_and_restarts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """If peer 09 moves ahead between page 0 and page 1, page 1 must reject with peer_order_changed instead of repeating peer 08."""
+    import io
+    import shlex
+    from contextlib import redirect_stdout
+    from loopx.cli_runtime import main as loopx_main
+    from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
+    from tests.control_plane.canonical_authority_fixture import (
+        isolate_sqlite_runtime,
+        promoted_create_fixture,
+    )
+
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    peers = [f"agent-{index:02d}" for index in range(1, 10)]
+    goal_id = f"goal-shift-{provider}"
+    registry_path, runtime_root, _ = promoted_create_fixture(
+        tmp_path,
+        provider=provider,
+        goal_id=goal_id,
+        registered_agents=["agent-00", *peers],
+    )
+    registry_doc = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry_doc["goals"][0]["coordination"]["supervisor"] = {
+        "agent_id": "agent-00",
+        "supervised_agents": peers,
+    }
+    registry_path.write_text(json.dumps(registry_doc, indent=2) + "\n", encoding="utf-8")
+
+    def _run(sub_argv: list[str], *, expect_rc: int = 0) -> dict:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = loopx_main([
+                "--format", "json",
+                "--registry", str(registry_path),
+                "--runtime-root", str(runtime_root),
+                *sub_argv,
+            ])
+        assert rc == expect_rc, buf.getvalue()
+        return json.loads(buf.getvalue())
+
+    # Give agent-01 a P0 todo and record a validation event for idle agent-09.
+    _run([
+        "todo", "add",
+        "--goal-id", goal_id,
+        "--role", "agent",
+        "--claimed-by", "agent-01",
+        "--priority", "P0",
+        "--text", "Active P0 task for agent-01",
+        "--execute",
+    ])
+    ev09 = build_rollout_event(
+        goal_id=goal_id,
+        agent_id="agent-09",
+        run_id=f"run-shift-{provider}-09",
+        event_kind="validation",
+        status="passed",
+        summary=f"peer09-validation-{provider}",
+    )
+    append_rollout_event(rollout_event_log_path(runtime_root, goal_id), ev09)
+
+    page0 = _run(["supervisor-observe", "--goal-id", goal_id, "--agent-id", "agent-00"])
+    page0_ids = [row["agent_id"] for row in page0["peers"]]
+    assert len(page0_ids) == 8 and "agent-09" not in page0_ids
+    cold_argv = shlex.split(str(page0["payload_compaction"]["full_detail_cold_path"]))
+    assert "--peer-order-digest" in cold_argv
+
+    # Promote agent-09 between page 0 and page 1 by assigning it a P0 todo.
+    _run([
+        "todo", "add",
+        "--goal-id", goal_id,
+        "--role", "agent",
+        "--claimed-by", "agent-09",
+        "--priority", "P0",
+        "--text", "Urgent P0 task for agent-09",
+        "--execute",
+    ])
+
+    # Following the stale page-1 command must fail closed rather than repeating agent-08 and silently skipping agent-09.
+    stale_resp = _run(cold_argv, expect_rc=1)
+    assert stale_resp["ok"] is False
+    assert "peer_order_changed" in str(stale_resp.get("error") or "")
+    assert "--peer-offset 0" in str(stale_resp.get("error") or "")
+
+    # Restarting pagination from offset 0 immediately surfaces agent-09 and its validation evidence.
+    restarted = _run(["supervisor-observe", "--goal-id", goal_id, "--agent-id", "agent-00"])
+    restarted_by_id = {row["agent_id"]: row for row in restarted["peers"]}
+    assert "agent-09" in restarted_by_id
+    ev_rows = restarted_by_id["agent-09"]["evidence"]["latest_rows"]
+    assert any(
+        row.get("event_id") == ev09["event_id"] and row.get("summary") == ev09["summary"]
+        for row in ev_rows
+    ), restarted_by_id["agent-09"]["evidence"]

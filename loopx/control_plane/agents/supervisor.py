@@ -106,6 +106,7 @@ def build_supervisor_observation_packet(
     status_payload: Mapping[str, Any],
     evidence_logs: Mapping[str, Mapping[str, Any]],
     peer_offset: int = 0,
+    peer_order_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build one read-only public-safe supervisor input over existing projections."""
 
@@ -119,6 +120,7 @@ def build_supervisor_observation_packet(
             status_payload=_status_slice(status_payload),
             evidence_logs={str(k): dict(v) for k, v in evidence_logs.items()},
             peer_offset=peer_offset,
+            peer_order_digest=peer_order_digest,
         )["result"]
     )
 

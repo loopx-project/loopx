@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import type {JsonObject, JsonValue} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
@@ -376,9 +377,13 @@ export function buildSupervisorObservationPacket(
   statusPayload: JsonObject,
   evidenceLogs: JsonObject,
   peerOffset = 0,
+  expectedPeerOrderDigest: string | null = null,
 ): JsonObject {
   if (typeof peerOffset !== "number" || !Number.isInteger(peerOffset) || peerOffset < 0) {
     throw new EffectRuntimeRequestError("peer_offset must be a non-negative integer");
+  }
+  if (expectedPeerOrderDigest !== null && typeof expectedPeerOrderDigest !== "string") {
+    throw new EffectRuntimeRequestError("peer_order_digest must be a string or null");
   }
   const contract = buildPeerSupervisorContract(goalId, supervisor);
   const attention = goalAttentionItem(statusPayload, goalId);
@@ -512,6 +517,27 @@ export function buildSupervisorObservationPacket(
   const orderedRanked = rankedPeers.length > MAX_SUPERVISOR_OBSERVATION_PEERS
     ? [...rankedPeers].sort((left, right) => left.tier - right.tier || left.index - right.index)
     : rankedPeers;
+  const supervisorAgentId = pythonStrOrEmpty(contract.supervisor_agent_id);
+  const peerOrderDigest = createHash("sha256")
+    .update(JSON.stringify(orderedRanked.map((entry) => entry.row.agent_id)))
+    .digest("hex")
+    .slice(0, 16);
+  const normalizedExpectedDigest = expectedPeerOrderDigest === null
+    ? ""
+    : expectedPeerOrderDigest.trim();
+  if (peerOffset > 0 && !normalizedExpectedDigest) {
+    throw new EffectRuntimeRequestError(
+      `peer_order_digest is required when peer_offset > 0; restart pagination from --peer-offset 0: `
+      + `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId}`,
+    );
+  }
+  if (normalizedExpectedDigest && normalizedExpectedDigest !== peerOrderDigest) {
+    throw new EffectRuntimeRequestError(
+      `peer_order_changed: supervised peer ranking changed since page 0 `
+      + `(${normalizedExpectedDigest} != ${peerOrderDigest}); restart pagination from --peer-offset 0: `
+      + `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId}`,
+    );
+  }
   const selectedRanked = orderedRanked.slice(peerOffset, peerOffset + MAX_SUPERVISOR_OBSERVATION_PEERS);
   const peerRows = selectedRanked.map((entry) => entry.row);
   const omittedPeerCount = Math.max(0, orderedRanked.length - peerRows.length);
@@ -566,9 +592,9 @@ export function buildSupervisorObservationPacket(
     ? intOrZero(userTodos.open)
     : intOrZero(userTodos.open_count);
 
-  const supervisorAgentId = pythonStrOrEmpty(contract.supervisor_agent_id);
   const coldPath = nextPeerOffset !== null
-    ? `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId} --peer-offset ${nextPeerOffset}`
+    ? `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId} `
+      + `--peer-offset ${nextPeerOffset} --peer-order-digest ${peerOrderDigest}`
     : `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId}`;
   return {
     ok: true,
@@ -599,6 +625,7 @@ export function buildSupervisorObservationPacket(
           schema_version: SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION,
           max_visible_peers: MAX_SUPERVISOR_OBSERVATION_PEERS,
           peer_offset: peerOffset,
+          peer_order_digest: peerOrderDigest,
           has_more_peers: hasMorePeers,
           ...(nextPeerOffset !== null ? {next_peer_offset: nextPeerOffset} : {}),
           omitted_peer_count: omittedPeerCount,
@@ -1023,6 +1050,9 @@ export function evaluateSupervisorPolicy(value: unknown): JsonObject {
           request.peer_offset === undefined || request.peer_offset === null
             ? 0
             : (request.peer_offset as number),
+          request.peer_order_digest === undefined || request.peer_order_digest === null
+            ? null
+            : (request.peer_order_digest as string),
         ),
       };
     case "project_supervised_peer_alerts":

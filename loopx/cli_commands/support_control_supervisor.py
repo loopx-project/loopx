@@ -170,6 +170,11 @@ def register_supervisor_control_commands(
         default=0,
         help="Zero-based offset into the ranked supervised peer list for bounded pagination.",
     )
+    observe_parser.add_argument(
+        "--peer-order-digest",
+        default=None,
+        help="Ranked peer-order digest from page 0 required when paginating with --peer-offset > 0.",
+    )
 
     event_parser = subparsers.add_parser(
         "supervisor-event",
@@ -326,12 +331,14 @@ def handle_supervisor_control_command(
             peer_offset = int(getattr(args, "peer_offset", 0) or 0)
             if peer_offset < 0:
                 raise ValueError("peer_offset must be a non-negative integer")
+            peer_order_digest = getattr(args, "peer_order_digest", None)
             payload = build_supervisor_observation_packet(
                 goal_id=args.goal_id,
                 supervisor=supervisor,
                 status_payload=status_payload,
                 evidence_logs=evidence_logs,
                 peer_offset=peer_offset,
+                peer_order_digest=peer_order_digest,
             )
             renderer = render_supervisor_observation_markdown
         else:
