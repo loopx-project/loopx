@@ -1607,36 +1607,6 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             _atomic_write_json(path, payload, preserve_mode=True)
             return payload
 
-    def append_completed_response_events(
-        self,
-        session_id: str,
-        turn_id: str,
-        *,
-        response: dict[str, Any],
-        terminal_metadata: dict[str, Any] | None = None,
-        idempotent: bool = False,
-    ) -> None:
-        """Emit the canonical structured-response events for a completed Turn."""
-
-        events: list[tuple[str, dict[str, Any]]] = []
-        for proposal in response.get("proposals") or []:
-            events.append(("proposal.ready", {"proposal": proposal}))
-        if response.get("gate"):
-            events.append(("gate.ready", {"gate": response["gate"]}))
-        events.append(("turn.completed", {**(terminal_metadata or {}), "response": response}))
-        if idempotent:
-            kinds = {kind for kind, _payload in events}
-            existing = [
-                (str(event.get("kind") or ""), event.get("payload"))
-                for event in self.events_after(session_id, turn_id, None)
-                if event.get("kind") in kinds
-            ]
-            if existing != events[: len(existing)]:
-                raise ValueError("chat completion event history conflicts with response")
-            events = events[len(existing) :]
-        for kind, payload in events:
-            self.append_event(session_id, turn_id, kind=kind, payload=payload)
-
     def finalize_managed_turn_completion(
         self,
         session_id: str,
@@ -1687,7 +1657,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             self.release_active_turn(session_id, turn_id, last_activity_at=completed_at, last_error_code=None)
             turn["status"] = "completed"
             _atomic_write_json(path, turn, preserve_mode=True)
-            return turn
+        if coordination_runtime_root is not None and turn.get("origin") == "web" and not turn.get("loopx_execution"):
+            # Observe committed transcript rows only, after releasing the turn lock.
+            with suppress(Exception):
+                from .capabilities.turn_memory.hooks import capture_direct_chat
+
+                capture_direct_chat(
+                    coordination_runtime_root, self.load_session(session_id) or {}, turn,
+                    lambda: self._paged_history_messages(session_id, copy_cached=False),
+                )
+        return turn
 
     def finalize_turn_completion(
         self,

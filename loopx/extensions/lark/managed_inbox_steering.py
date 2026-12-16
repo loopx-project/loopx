@@ -43,9 +43,11 @@ from .event_inbox import (
     inspect_lark_event_inbox,
     is_lark_event_inbox_processed,
     load_lark_event_inbox_config,
+    read_captured_material_review_event,
 )
+from .identity_shapes import LARK_MESSAGE_ID_PATTERN
 from .inbox_reply import CommandRunner, _default_runner
-from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_images
+from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_caption, private_message_images
 from .private_json import write_private_json_atomic
 from .routed_inbox import resolve_routed_lark_inbox_route
 
@@ -60,7 +62,7 @@ def _extract_group_mention_image_attachments(
     item: Mapping[str, Any],
     *,
     project: Path,
-    config_path: Path,
+    config_path: str | Path,
     session: Mapping[str, Any],
     live_adapter: object | None = None,
     runner: CommandRunner | None = None,
@@ -407,7 +409,7 @@ def _resolve_route_inbox(
     service: Any,
     actor: Mapping[str, Any],
     route: str,
-) -> tuple[Path, Path, Mapping[str, Any], Path, Path] | None:
+) -> tuple[Path, Path, Mapping[str, Any], Path, str] | None:
     registry, runtime = native_goal_source(service.controller, actor["goal_id"])
     goal, project, _ = resolve_goal_project_route(
         registry_path=registry, goal_id=actor["goal_id"]
@@ -546,7 +548,7 @@ def steer_running_inbox(
     prev_snapshot = previous[2] if previous and previous[0] == tid else None
     observations[sid] = (tid, tick + 5, prev_snapshot)
 
-    route_targets: list[tuple[str, Path, Path, Mapping[str, Any], Path, Path, Path, int]] = []
+    route_targets: list[tuple[str, Path, Path, Mapping[str, Any], Path, str, Path, int]] = []
     for route in routes:
         try:
             resolved = _resolve_route_inbox(service, actor, route)
@@ -869,9 +871,8 @@ def deliver_idle_mention(
             }
             if mention_attachments:
                 enqueue_kwargs["attachments"] = mention_attachments
-            turn, created = service.controller.enqueue_turn(
-                **enqueue_kwargs,
-            )
+            turn: dict[str, Any]
+            turn, created = service.controller.enqueue_turn(**enqueue_kwargs)
         except Exception:
             finalize_feedback(
                 project=project,
@@ -1026,6 +1027,31 @@ def _extract_turn_response_markdown(response: object) -> str:
     return text
 
 
+def _capture_delivered_mentions(
+    root: Path, session: Mapping[str, Any], delivery: Mapping[str, Any],
+    mentions: list[tuple[Path, str]], answer: str,
+) -> None:
+    """Read only verified, delivered mentions. A live steer may belong to an unrelated host turn."""
+    from ...capabilities.turn_memory.hooks import capture, chat_binding
+
+    if delivery.get("goal_id") != session.get("goal_id") or delivery.get("agent_id") != session.get("managed_agent_id"):
+        return
+    binding = chat_binding(root, session, "lark_mention")
+    if not binding:
+        return
+    # The inbox keeps transport image keys even after the host receives the attachments.
+    reply = private_message_caption(answer)
+    for inbox, message_id in mentions:
+        if not LARK_MESSAGE_ID_PATTERN.fullmatch(message_id):
+            continue
+        _, event = read_captured_material_review_event(inbox / f"{message_id}.json", message_id)
+        if event and event.get("content") and not event.get("historical_context_only"):
+            capture(
+                binding, turn=message_id, session=str(session["session_id"]),
+                inbound=private_message_caption(event["content"]), outbound=reply,
+            )
+
+
 def finalize_managed_inbox_mention_turn(
     controller: Any,
     *,
@@ -1064,6 +1090,7 @@ def finalize_managed_inbox_mention_turn(
         results: list[dict[str, Any]] = []
         mutated = False
         answer_text = _extract_turn_response_markdown(response)
+        mentions: list[tuple[Path, str]] = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
@@ -1162,6 +1189,8 @@ def finalize_managed_inbox_mention_turn(
                 fail_open=True,
             )
             reply_verified = bool(delivery.get("reply_verified") is True)
+            if reply_verified and isinstance(config.get("inbox_path"), Path):
+                mentions.append((config["inbox_path"], message_id))
             cleanup_ok = bool(
                 delivery.get("ok") is True
                 and delivery.get("reaction_cleanup_verified", True) is True
@@ -1194,7 +1223,12 @@ def finalize_managed_inbox_mention_turn(
                 write_private_json_atomic(path, binding)
             except OSError:
                 pass
-        return results
+    if mentions:
+        try:
+            _capture_delivered_mentions(runtime_root, session, binding, mentions, answer_text)
+        except Exception:  # Optional memory cannot revoke a delivered reply.
+            pass
+    return results
 
 
 def cleanup_failed_managed_inbox_mention_turn(

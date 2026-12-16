@@ -923,6 +923,16 @@ def handle_refresh_state_command(
             attach_refresh_settlement_recovery(payload, args, registry_path, goal_ref)
             print_payload(compact_refresh_state_cli_payload(payload) if fmt == "json" else payload, fmt, render_state_refresh_markdown)
             return 0 if payload.get("ok") else 1
+        if payload.get("external_sink_delivery_authorized") is True and payload.get("settlement_identity"):
+            from ..capabilities.turn_memory.hooks import capture_quota_refresh
+
+            capture_quota_refresh(
+                payload, root=effective_runtime_root(registry_path, args.runtime_root), registry_path=registry_path,
+                goal_id=args.goal_id, agent_id=str(args.agent_id or ""),
+                todo_id=str(getattr(args, "todo_id", "") or ""),
+                classification=str(args.classification or ""),
+                recommended_action=str(getattr(args, "recommended_action", "") or ""),
+            )
         from .project_lifecycle_sinks import (
             apply_external_sink_postcondition,
             lark_explore_graph_syncer,
