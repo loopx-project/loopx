@@ -399,6 +399,43 @@ test('a missing registry blocks workspace verification, but losing Core after cr
   }
 });
 
+test('a moved Goal cannot lend its previous workspace, member or permission to a new join', async () => {
+  const { service, cli, threads, turns } = harness();
+  const original = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
+  service.bindings.update(original.threadId, { permission: 'workspace_auto', goalInstanceId: 'old' });
+  const registry = JSON.parse(readFileSync(cli.registry, 'utf8'));
+  registry.goals[0].repo = other;
+  writeFileSync(cli.registry, JSON.stringify(registry));
+
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'moved-goal-attempt' };
+  await rejects(service.join({ ...input, permission: 'workspace_auto', text: 'Review' }), 409, 'permission_mismatch');
+  assert.deepEqual(turns, []);
+  assert.equal(threads.length, 1);
+  const opened = await service.join(input);
+  const binding = service.binding(opened.threadId)!;
+  assert.equal(opened.workspace, other);
+  assert.equal(opened.permission, 'read_only');
+  assert.equal(binding.managedAgentId, null);
+  assert.equal(binding.goalInstanceId, null);
+  assert.equal(service.binding(original.threadId)?.permission, 'workspace_auto');
+});
+
+test('a permission reduction during Core lookup takes effect before a join reserves its request', async () => {
+  const { service, threads, turns } = harness();
+  const original = await service.join({ goalId: 'g-a', agent: 'codex' });
+  service.bindings.update(original.threadId, { permission: 'workspace_auto' });
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'permission-race-1', text: 'Review' };
+  const pending = service.join({ ...input, permission: 'workspace_auto' });
+  await service.setGoalPermission('g-a', { permission: 'read_only', threadId: original.threadId,
+    expectedPermission: 'workspace_auto', goalInstanceId: null });
+  await rejects(pending, 409, 'permission_mismatch');
+  assert.deepEqual(turns, []);
+  assert.equal(threads.length, 1);
+  const joined = await service.join(input);
+  assert.equal(joined.permission, 'read_only');
+  assert.deepEqual(turns, [joined.threadId]);
+});
+
 test('a permission update remains pinned to an earlier joined conversation after a newer session opens', async () => {
   const { service } = harness('none', { global: true });
   const sessionA = await service.join({ goalId: 'g-a', agent: 'codex' });

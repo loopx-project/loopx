@@ -92,6 +92,33 @@ def test_join_registry_encodings_preserve_root_and_read_only(authority, tmp_path
     assert result["bindings"][0][1]["workspace"] == str(project.resolve())
 
 
+def test_join_after_restart_does_not_inherit_from_an_old_root(authority, tmp_path):
+    registry, payload = authority
+    write_registry(registry, payload, "v1")
+    project = Path(payload["goals"][0]["repo"]).resolve()
+    previous = {
+        "goalId": "goal-a", "goalAgentId": "codex", "goalInstanceId": "old",
+        "managedAgentId": "previous", "workspace": str(tmp_path), "permission": "workspace_auto",
+    }
+    daemon = tmp_path / "daemon"
+    daemon.mkdir()
+    (daemon / "loopx-threads.json").write_text(json.dumps({"prior": previous}))
+    intent = {"goalId": "goal-a", "agent": "codex", "clientRequestId": "join-after-move-1"}
+    result = join_http(tmp_path, registry, [project, tmp_path], [
+        {**intent, "permission": "workspace_auto"}, intent, intent,
+    ])
+    denied, joined, replay = result["responses"]
+    assert (denied["status"], denied["body"]["code"]) == (409, "permission_mismatch")
+    assert joined["status"] == 200 and replay == joined
+    assert len(result["threads"]) == 1
+    bindings = dict(result["bindings"])
+    assert bindings["prior"] == previous
+    current = bindings[joined["body"]["threadId"]]
+    assert current["workspace"] == str(project)
+    assert current["permission"] == "read_only"
+    assert current["managedAgentId"] is None and current["goalInstanceId"] is None
+
+
 @pytest.mark.parametrize("encoding", ["object", "v1"])
 def test_join_rejects_root_outside_allowed_directories(authority, tmp_path, encoding):
     registry, payload = authority
