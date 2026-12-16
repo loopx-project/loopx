@@ -767,7 +767,7 @@ def _resolve_quota_should_run_route(
             if prepared.receipt_bound_todo_id is None
             else None
         ),
-        periodic_work=prepared.periodic_work,
+        periodic_replan_work=prepared.periodic_replan_work,
         vision_initialization_context=prepared.vision_initialization_context,
     )
     if prepared.receipt_bound_replay_phase is ReceiptBoundReplayPhase.SETTLED:

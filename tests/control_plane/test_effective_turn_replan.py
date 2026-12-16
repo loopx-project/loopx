@@ -315,7 +315,7 @@ def test_open_todo_settled_turn_cadence_and_evidence_linked_review(tmp_path: Pat
             "$.planning_horizon.core_goal.acceptance_contract"
         )
         assert next_guard["planning_horizon"]["core_goal"]["acceptance_contract"]["outcome_requirements"] == original_outcomes
-        assert original_outcomes["acceptance_gaps"] == [], "periodic review must include requirements covered by open work"
+        assert original_outcomes["acceptance_gaps"] == [], "periodic replanning must include requirements covered by open work"
     else:
         assert obligation["replan_context"]["core_goal"]["acceptance_contract"] is None
     assert any("even with open Todos" in line for line in next_guard["replan_action_packet"]["planning_guidance"])
@@ -356,7 +356,7 @@ def test_open_todo_settled_turn_cadence_and_evidence_linked_review(tmp_path: Pat
     finally:
         log.write_bytes(original)
 
-    # A cadence checkpoint is a review, not an obligation to invent a new route.
+    # A periodic replan can retain the current route.
     # Execute the projected vision path against the real isolated File runtime.
     selected_rc, selected = _run_cli(
         registry, runtime, "quota", "should-run", "--codex-app",
@@ -416,7 +416,7 @@ def test_open_todo_settled_turn_cadence_and_evidence_linked_review(tmp_path: Pat
     rc, following = _run_cli(
         registry, runtime, "quota", "should-run", "--codex-app",
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID,
-        "--turn-instance-id", "after-periodic-review",
+        "--turn-instance-id", "after-periodic-replan",
     )
     assert rc == 0 and following["decision"] == "run", following
     assert following["selected_todo"]["status"] == "open"
@@ -448,7 +448,7 @@ def test_open_todo_settled_turn_cadence_and_evidence_linked_review(tmp_path: Pat
         ("file", False, "verify", 2),
     ],
 )
-def test_due_stride_review_survives_successor_transition_until_decision(
+def test_due_stride_replan_survives_successor_transition_until_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, changed_context: bool,
     stride_action: str, followthrough_count: int,
 ) -> None:
@@ -482,7 +482,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
              "--slots", "1", "--source", "heartbeat", "--execute")
 
     guard = call("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
-                 "--agent-id", AGENT_ID, "--turn-instance-id", "stride-due-review",
+                 "--agent-id", AGENT_ID, "--turn-instance-id", "stride-due-replan",
                  )
     obligation = guard["autonomous_replan_obligation"]
     assert "periodic_review_due" in {trigger["kind"] for trigger in obligation["triggers"]}
@@ -509,7 +509,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     assert guard["agent_lane_next_action"]["todo_id"] == TODO_ID
     reread = call("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
                   "--agent-id", AGENT_ID, "--todo-id", successor["todo_id"],
-                  "--turn-instance-id", "stride-due-review",
+                  "--turn-instance-id", "stride-due-replan",
                   )
     assert reread["normal_delivery_allowed"] is True
     assert reread["heartbeat_receipt"]["settlement_identity"]["todo_id"] == successor["todo_id"]
@@ -518,7 +518,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     assert reread["replan_action_packet"]["stride_control"]["required_on_periodic_review"] is True
     assert reread["replan_action_packet"]["stride_control"]["decision_value_review"] == value_review
     replan_identity = reread["heartbeat_receipt"]["settlement_identity"]
-    receipt_count = _heartbeat_receipt_count(runtime, "stride-due-review")
+    receipt_count = _heartbeat_receipt_count(runtime, "stride-due-replan")
     spend_count = _spend_run_count(runtime)
     refresh = ("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
                "--no-global-sync", "--suppress-external-sinks")
@@ -538,11 +538,11 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     assert surface["replan_transition"]["next_cli_actions"] == pending["next_cli_actions"]
     assert pending["settlement_identity"] == replan_identity
     assert pending["settlement_progress"]["next_step"] == "durable_writeback"
-    assert _heartbeat_receipt_count(runtime, "stride-due-review") == receipt_count
+    assert _heartbeat_receipt_count(runtime, "stride-due-replan") == receipt_count
     assert _spend_run_count(runtime) == spend_count
     rejected = call("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", successor["todo_id"],
-        "--turn-instance-id", "stride-due-review",
+        "--turn-instance-id", "stride-due-replan",
         "--classification", "typed_blocker_writeback", "--delivery-batch-scale", "single_surface",
         "--delivery-outcome", "outcome_gap", "--progress-result-class", "blocked",
         "--progress-blocker-id", "fixture:blocked-source",
@@ -550,7 +550,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
         "--no-global-sync", "--suppress-external-sinks", expected_code=1)
     assert rejected.get("appended") is not True
     assert "stride_decision" in rejected["error"]
-    decision_path = tmp_path / "stride-review.json"
+    decision_path = tmp_path / "stride-replan.json"
     control = reread["replan_action_packet"]["stride_control"]
     decision = {
         "schema_version": "stride_decision_v2", "strategy_version": "evidence_conditioned_v1",
@@ -599,7 +599,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
         "stride_decision": {**decision, "reference_context_id": rejected_reference}}))
     foreign = call("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", successor["todo_id"],
-        "--turn-instance-id", "stride-due-review", "--agent-vision-json", str(decision_path),
+        "--turn-instance-id", "stride-due-replan", "--agent-vision-json", str(decision_path),
         "--classification", "bounded_replan_progress", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--no-global-sync", "--suppress-external-sinks",
         expected_code=1)
@@ -615,7 +615,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
         registry_path=registry, cwd=project)
     assert recovered_code == 0, json.dumps(recovered_turn, indent=2)
     assert recovered_turn["heartbeat_receipt"]["settlement_identity"] == owed_recovery["settlement_identity"]
-    assert _heartbeat_receipt_count(runtime, "stride-due-review") == receipt_count
+    assert _heartbeat_receipt_count(runtime, "stride-due-replan") == receipt_count
     assert _spend_run_count(runtime) == spend_count
     reference = transition["context_recovery"]
     # A rejected write must not eagerly import historical acceptance/evidence
@@ -649,13 +649,13 @@ def test_due_stride_review_survives_successor_transition_until_decision(
         decision["axes"]["validation_scope"]["plan"] = "Verify the newly required source and a contrary case."
     else:
         assert current["context_id"] == control["reference_context_id"]
-    assert _heartbeat_receipt_count(runtime, "stride-due-review") == receipt_count
+    assert _heartbeat_receipt_count(runtime, "stride-due-replan") == receipt_count
     assert _spend_run_count(runtime) == spend_count
     decision["reference_context_id"] = current["context_id"]
     decision_path.write_text(json.dumps(vision_packet))
     accepted = call("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", successor["todo_id"],
-        "--turn-instance-id", "stride-due-review", "--agent-vision-json", str(decision_path),
+        "--turn-instance-id", "stride-due-replan", "--agent-vision-json", str(decision_path),
         "--classification", "bounded_replan_progress", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--no-global-sync", "--suppress-external-sinks")
     assert accepted["autonomous_replan_ack"]["semantic_delta"]["accepted"] is True
@@ -672,11 +672,11 @@ def test_due_stride_review_survives_successor_transition_until_decision(
         rc, spent = _run_generated_cli(spend["command"], registry_path=registry, cwd=project)
         assert rc == 0 and spent["settlement_result"]["ok"], spent
     assert _spend_run_count(runtime) == spend_count + 1
-    assert _heartbeat_receipt_count(runtime, "stride-due-review") == receipt_count
+    assert _heartbeat_receipt_count(runtime, "stride-due-replan") == receipt_count
     assert "settlement_recovery" not in call(*maintenance)
 
     # Continue through real authority/history, rather than injecting a crafted
-    # context. The next periodic review must see the accepted autonomous decision.
+    # context. The next periodic replan must see the accepted autonomous decision.
     for index in range(followthrough_count):
         turn = f"stride-followthrough-{index}"
         call("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
@@ -704,7 +704,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
          "--todo-id", successor["todo_id"])
     next_guard = call("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
         "--agent-id", AGENT_ID,
-        "--turn-instance-id", "stride-next-review", )
+        "--turn-instance-id", "stride-next-replan", )
     next_obligation = next_guard["autonomous_replan_obligation"]
     periodic_trigger = next(row for row in next_obligation["triggers"] if row["kind"] == "periodic_review_due")
     assert periodic_trigger["threshold"] == periodic_trigger["run_count"] == followthrough_count
@@ -712,7 +712,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     observed_result = call("history", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
                           "--evidence-ref", delivered_result["evidence_ref"])["evidence"]
     assert "regressed (error 5 versus reference 2)" in observed_result["recommended_action"]
-    # The actor can now discover the actual ordinary result from the review,
+    # The actor can now discover the actual ordinary result from the replan,
     # retain the reference, and choose a successor through the existing owner.
     result_path = project / f"candidate-result-{followthrough_count - 1}.json"
     measurement = json.loads(result_path.read_text())
@@ -723,7 +723,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
         "--target-key", "source-uncertainty", "--replan-obligation-id", next_obligation["obligation_id"])
     next_guard = call("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
         "--agent-id", AGENT_ID, "--todo-id", next_successor["todo_id"],
-        "--turn-instance-id", "stride-next-review", )
+        "--turn-instance-id", "stride-next-replan", )
     next_obligation = next_guard["autonomous_replan_obligation"]
     next_control = next_guard["replan_action_packet"]["stride_control"]
     follow = next_obligation["replan_context"]["decision_followthrough"]
@@ -745,7 +745,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     assert "progress_observation" not in last_work
     ordinary_ref = delivered_result["evidence_ref"]
     # The optional typed-progress attachment is not required for the Agent to
-    # discover a declared experiment's ordinary result in its next review.
+    # discover a declared experiment's ordinary result in its next replan.
     ordinary = follow["ordinary_work"]
     # Switch's first Turn has typed progress; every other settled Turn is an
     # ordinary result. Fixed cadence must retain both verify/grow results.
@@ -771,7 +771,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
                      "reference_obligation_id": next_obligation["obligation_id"], "action": "switch"}
     vision_packet = {**vision_packet, "todo_delta": [f"create:{next_successor['todo_id']}"]}
     refresh_args = ("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-        "--todo-id", next_successor["todo_id"], "--turn-instance-id", "stride-next-review",
+        "--todo-id", next_successor["todo_id"], "--turn-instance-id", "stride-next-replan",
         "--agent-vision-json", str(decision_path), "--classification", "bounded_replan_progress",
         "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
         "--no-global-sync", "--suppress-external-sinks")
@@ -796,7 +796,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     # A review/citation alone leaves this result pending. Actual subsequent
     # work under the declared next Todo supplies the recorded association.
     call("quota", "spend-slot", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-         "--todo-id", next_successor["todo_id"], "--turn-instance-id", "stride-next-review",
+         "--todo-id", next_successor["todo_id"], "--turn-instance-id", "stride-next-replan",
          "--slots", "1", "--source", "heartbeat", "--execute")
     # An unbound observation may name the declared work without claiming a Turn
     # settlement. The public CLI rejects surface-only Turn settlement, but this
@@ -858,7 +858,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
             for classification in ("replan_noop", "repair_noop", "quota_slot_spent"):
                 alias = {**({"goal_ref": persisted["goal_ref"]} if "goal_ref" in persisted else {}),
                          "agent_id": AGENT_ID,
-                         "turn_instance_id": "stride-due-review",
+                         "turn_instance_id": "stride-due-replan",
                          "generated_at": datetime.now(timezone.utc).isoformat(),
                          "classification": classification}
                 assert project_replan_history(

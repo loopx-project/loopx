@@ -870,7 +870,7 @@ def build_quota_should_run(
         if prepared.replan_obligation:
             candidate = prepared.receipt_bound_agent_next_action or prepared.requested_action_candidate or {}
             details = (receipt_event or {}).get("details") or {}
-            prepared.periodic_work = {
+            prepared.periodic_replan_work = {
                 "requested": prepared.requested_action_todo_id,
                 "bound": receipt_bound_todo_id,
                 "phase": receipt_bound_replay_phase,
@@ -878,7 +878,7 @@ def build_quota_should_run(
                 "receipt_delivery": details.get("delivery_allowed"),
                 "lease_required": details.get("prepared_lease_required"),
                 "claim_epoch": details.get("claim_lease_epoch"),
-                "receipt_review": details.get("semantic_replan_obligation_id"),
+                "receipt_replan_obligation_id": details.get("semantic_replan_obligation_id"),
                 "candidate": {key: candidate.get(key) for key in ("todo_id", "task_class", "status")},
                 "lane": (prepared.work_lane_contract or {}).get("lane"),
                 "monitor_only": prepared.agent_monitor_only,

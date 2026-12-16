@@ -334,27 +334,27 @@ def test_legacy_guard_reason_codec_preserves_caller_text(value: Any, expected: s
     {"state": "waiting"}, {"quota": {"allowed_slots": 1, "spent_slots": 1}},
     {"automation_prompt_upgrade_required": True}, {"goal_frontier_projection": _terminal_projection()},
 ])
-def test_periodic_selection_cannot_open_closed_delivery(changes: dict[str, Any]) -> None:
+def test_periodic_replan_selection_cannot_open_closed_delivery(changes: dict[str, Any]) -> None:
     work = {"requested": "chosen", "bound": None, "phase": None, "receipt_action": None,
             "monitor_only": False, "lane": "advancement_task",
             "candidate": {"todo_id": "chosen", "status": "open", "task_class": "advancement_task"}}
-    review = {"agent_id": "agent-a", "required": True, "obligation_id": "replan-fixture",
+    replan = {"agent_id": "agent-a", "required": True, "obligation_id": "replan-fixture",
               "triggers": [{"kind": "periodic_review_due"}]}
-    assert _resolve(replan_obligation=review, periodic_work=work).normal_delivery_allowed
-    assert not _resolve(replan_obligation=review, periodic_work=work, **changes).normal_delivery_allowed
+    assert _resolve(replan_obligation=replan, periodic_replan_work=work).normal_delivery_allowed
+    assert not _resolve(replan_obligation=replan, periodic_replan_work=work, **changes).normal_delivery_allowed
 
 
-def test_periodic_delivery_never_upgrades_planning_receipts_or_mixed_reviews() -> None:
+def test_periodic_replan_never_upgrades_planning_receipts_or_mixed_triggers() -> None:
     work = {"requested": None, "bound": "chosen", "phase": "open", "receipt_action": "normal_run",
-            "receipt_delivery": True, "receipt_review": "replan-fixture",
+            "receipt_delivery": True, "receipt_replan_obligation_id": "replan-fixture",
             "monitor_only": False, "lane": "advancement_task",
             "candidate": {"todo_id": "chosen", "status": "open", "task_class": "advancement_task"}}
-    review = {"agent_id": "agent-a", "required": True, "obligation_id": "replan-fixture",
+    replan = {"agent_id": "agent-a", "required": True, "obligation_id": "replan-fixture",
               "selection_binding": "heartbeat_receipt", "triggers": [{"kind": "periodic_review_due"}]}
-    assert _resolve(replan_obligation=review, periodic_work=work).normal_delivery_allowed
+    assert _resolve(replan_obligation=replan, periodic_replan_work=work).normal_delivery_allowed
     for patch in ({"receipt_delivery": False}, {"bound": "other"}, {"phase": "settlement_pending"},
-                  {"receipt_action": "autonomous_replan_required"}, {"receipt_review": "replan-other"},
+                  {"receipt_action": "autonomous_replan_required"}, {"receipt_replan_obligation_id": "replan-other"},
                   {"monitor_only": True}, {"candidate": None}):
-        assert not _resolve(replan_obligation=review, periodic_work={**work, **patch}).normal_delivery_allowed
-    mixed = {**review, "triggers": [{"kind": "periodic_review_due"}, {"kind": "workspace_guard_stall"}]}
-    assert not _resolve(replan_obligation=mixed, periodic_work=work).normal_delivery_allowed
+        assert not _resolve(replan_obligation=replan, periodic_replan_work={**work, **patch}).normal_delivery_allowed
+    mixed = {**replan, "triggers": [{"kind": "periodic_review_due"}, {"kind": "workspace_guard_stall"}]}
+    assert not _resolve(replan_obligation=mixed, periodic_replan_work=work).normal_delivery_allowed

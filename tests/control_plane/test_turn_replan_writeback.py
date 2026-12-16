@@ -41,7 +41,7 @@ def _fixture(tmp_path, monkeypatch, provider):
     _initialize_fixture_authority(project, runtime, provider=provider)
     rc, updated = _run_cli(registry, runtime, "todo", "update", "--goal-id", GOAL_ID,
         "--todo-id", SELECTED_REPLAN_TODO_ID, "--agent-id", AGENT_ID,
-        "--note", "Retain the original review context.",
+        "--note", "Retain the original replan context.",
         "--evidence", "fixture:original-task-evidence")
     assert rc == 0, updated
     turn = "replan-writeback-fixture"
@@ -52,7 +52,7 @@ def _fixture(tmp_path, monkeypatch, provider):
     return project, runtime, registry, state, turn
 
 
-def _runner(root, candidate, *, follow=False, reviewed=False):
+def _runner(root, candidate, *, follow=False, with_stride_decision=False):
     # Exercise semantic writeback after the existing execution-profile evidence
     # gate; the independent command below checks these actual Host artifacts.
     candidate = {**candidate, "work_evidence": ["artifact:answer.txt" if follow else "artifact:plan.json"],
@@ -83,7 +83,7 @@ def _runner(root, candidate, *, follow=False, reviewed=False):
             "            'adoption_criterion': 'The original expected result is correct.', 'cost_bound': 'Two bounded fixture operations.'}}\n"
             "    vision['stride_decision'] = decision\n"
             "    candidate['agent_vision_json'] = json.dumps(vision)\n"
-            if reviewed else ""
+            if with_stride_decision else ""
         )
         + (
             "    plan = json.loads((root / 'plan.json').read_text())\n"
@@ -143,8 +143,8 @@ def test_semantic_refusal_preserves_task_context(tmp_path, monkeypatch, provider
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("reviewed", [False, True])
-def test_replan_retains_context_and_requires_shared_authoring(tmp_path, monkeypatch, provider, reviewed):
+@pytest.mark.parametrize("with_stride_decision", [False, True])
+def test_replan_retains_context_and_requires_shared_authoring(tmp_path, monkeypatch, provider, with_stride_decision):
     project, runtime, registry, _state, turn = _fixture(tmp_path, monkeypatch, provider)
     before = _todo(registry, runtime)
     vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
@@ -157,9 +157,9 @@ def test_replan_retains_context_and_requires_shared_authoring(tmp_path, monkeypa
     candidate = {"result_kind": "replan_required", "classification": "fixture_verified_plan",
         "summary": "A verified plan is ready.", "next_action": "Execute the verified plan.",
         "path_delta_mode": "material_replan", "agent_vision_json": json.dumps(vision)}
-    runner = _runner(tmp_path, candidate, reviewed=reviewed)
+    runner = _runner(tmp_path, candidate, with_stride_decision=with_stride_decision)
     rc, accepted = _run_turn(project, runtime, registry, runner, turn=turn)
-    if not reviewed:
+    if not with_stride_decision:
         assert rc == 1 and "stride_decision" in accepted["error"], accepted
         assert _todo(registry, runtime) == before
         assert _classification_count(runtime, "quota_slot_spent") == 0
@@ -191,7 +191,7 @@ def test_replan_retains_context_and_requires_shared_authoring(tmp_path, monkeypa
     assert _todo(registry, runtime) == before
 
 
-def _periodic_fixture(tmp_path, monkeypatch, provider, *, hard=False):
+def _periodic_replan_fixture(tmp_path, monkeypatch, provider, *, hard=False):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_git_checkout(project)
@@ -231,8 +231,8 @@ def _periodic_fixture(tmp_path, monkeypatch, provider, *, hard=False):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("entry", ["quota", "turn", "new"])
-def test_periodic_review_and_selected_work_share_one_effect(tmp_path, monkeypatch, provider, entry):
-    project, runtime, registry = _periodic_fixture(tmp_path, monkeypatch, provider)
+def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatch, provider, entry):
+    project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider)
     turn = "cadence-delivery"
     scope = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
     rc, preview = _run_cli(registry, runtime, "quota", "should-run", *scope, cwd=project)
@@ -270,7 +270,7 @@ def test_periodic_review_and_selected_work_share_one_effect(tmp_path, monkeypatc
         assert managed["replan_action_packet"]["obligation_id"] == packet["obligation_id"]
         runner = _runner(tmp_path, {"result_kind": "validated_progress", "classification": "fixture_sum",
             "summary": "The retained task computed the sum.", "next_action": "Check remaining acceptance.",
-            "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision)}, follow=True, reviewed=True)
+            "path_delta_mode": "unchanged", "agent_vision_json": json.dumps(vision)}, follow=True, with_stride_decision=True)
         rc, result = _run_turn(project, runtime, registry, runner, turn=turn, follow_todo_id=chosen)
         assert rc == 0 and result["status"] == "committed", result
         assert result["validation"]["status"] == "passed" and result["result_kind"] == "validated_progress"
@@ -289,7 +289,7 @@ def test_periodic_review_and_selected_work_share_one_effect(tmp_path, monkeypatc
         rc, retry = _run_cli(registry, runtime, *guard, cwd=project)
         assert rc == 0 and retry["normal_delivery_allowed"] is True, retry
         assert retry["heartbeat_receipt"]["settlement_identity"] == identity
-        path = tmp_path / "review.json"
+        path = tmp_path / "replan.json"
         path.write_text(json.dumps(vision))
         refresh = ("refresh-state", *binding, "--classification", "fixture_sum",
             "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
@@ -318,10 +318,10 @@ def test_periodic_review_and_selected_work_share_one_effect(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_periodic_work_requires_live_claim_on_original_binding(tmp_path, monkeypatch, provider):
-    project, runtime, registry = _periodic_fixture(tmp_path, monkeypatch, provider, hard=True)
+def test_periodic_replan_work_requires_live_claim_on_original_binding(tmp_path, monkeypatch, provider):
+    project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider, hard=True)
     binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID)
-    guard = ("quota", "should-run", "--codex-app", *binding, "--turn-instance-id", "claim-review")
+    guard = ("quota", "should-run", "--codex-app", *binding, "--turn-instance-id", "claim-replan")
     rc, pending = _run_cli(registry, runtime, *guard, cwd=project)
     assert rc == 0 and not pending["normal_delivery_allowed"], pending
     assert pending["execution_preparation"]["state"] == "claim_required"

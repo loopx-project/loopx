@@ -189,7 +189,7 @@ class _QuotaDecisionPreparation:
     delivery_continuity_anchor: dict[str, Any] | None
     delivery_continuity_todo: dict[str, Any] | None
     prioritize_initial_replan_todo: Callable[[dict[str, Any], Mapping[str, object] | None], dict[str, Any]]
-    periodic_work: dict[str, Any] | None = None
+    periodic_replan_work: dict[str, Any] | None = None
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
     workspace_guard_stall: dict[str, Any] | None = None
