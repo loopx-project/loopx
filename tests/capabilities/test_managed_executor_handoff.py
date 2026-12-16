@@ -94,15 +94,21 @@ def test_move_preserves_identity_history_and_checkout(steward, tmp_path, monkeyp
     assert service.inspect(sid, agent_id=saved["managed_agent_id"])["available"] is True
     incoming = _deliver(runtime, {"goal_id": saved["goal_id"], "agent_id": saved["managed_agent_id"]},
                         allow_workspace=True)
-    client.responses[:] = [json.dumps({"result_kind": "wait", "classification": "observation",
+    client.responses[:] = [json.dumps({"todo_id": todo}),
+                           json.dumps({"result_kind": "wait", "classification": "observation",
                                       "summary": "Checked the source.", "next_action": "Validate the source."})]
     accepted, created = service.submit(sid, agent_id=saved["managed_agent_id"],
-                                       operation_id="resume-after-handoff", todo_id=todo)
+                                       operation_id="resume-after-handoff")
     assert created
     final = finish(runtime, accepted)
     assert final["status"] == "completed", final.get("error")
     assert final["response"]["native_loopx"]["effects"]["host_invoked"]
-    prompt, = client.prompts
+    selection, prompt = client.prompts
+    facts = json.loads(selection["input"].split("\n", 1)[1])
+    assert facts["incoming_delegations"]["items"][0]["step"] == "assess_request"
+    assert incoming["request_id"] in selection["input"]
+    assert "Compare both readings against the independent receipt" not in selection["input"]
+    assert final["response"]["native_loopx"]["agent_selection"]["todo_id"] == todo
     content = prompt["input"]
     assert isinstance(content, str)
     assert str(store._session_dir(sid) / "messages.jsonl") in content
