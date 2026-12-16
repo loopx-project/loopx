@@ -187,8 +187,10 @@ def test_macos_launchagent_passes_discovered_lark_cli_without_login_shell() -> N
     assert 'codex_home_export=" export CODEX_HOME=' in script
 
 
-def test_dashboard_command_runs_the_dashboard_launcher(
+def test_dashboard_command_defaults_to_deprecation_guidance_and_legacy_flag_runs_launcher(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
     calls: list[dict[str, object]] = []
 
@@ -202,8 +204,67 @@ def test_dashboard_command_runs_the_dashboard_launcher(
         fake_launch_dashboard,
         raising=False,
     )
+    monkeypatch.setattr(support_control, "_standalone_core", lambda: False)
+    monkeypatch.setattr(support_control, "_workbench_bundle_installed", lambda: True)
 
-    assert main(["dashboard"]) == 23
+    assert main(["dashboard"]) == 1
+    assert calls == []
+    markdown_out = capsys.readouterr().out
+    assert "# LoopX dashboard is deprecated" in markdown_out
+    assert "loopx workbench start --with-core" in markdown_out
+    assert "loopx dashboard --legacy" in markdown_out
+
+    proj_dir = tmp_path / "demo-proj"
+    assert (
+        main(
+            [
+                "dashboard",
+                "--format",
+                "json",
+                "--goal-id",
+                "demo-goal",
+                "--scan-path",
+                str(proj_dir),
+                "--no-open",
+            ]
+        )
+        == 1
+    )
+    assert calls == []
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["deprecated"] is True
+    assert payload["started"] is False
+    assert payload["error_code"] == "dashboard_deprecated"
+    assert payload["workbench_cli_available"] is True
+    assert payload["workbench_installed"] is True
+    assert f"loopx workbench start --with-core --workdir {proj_dir}" in str(
+        payload["recommended_command"]
+    )
+    assert "--legacy" in str(payload["legacy_fallback_command"])
+    assert "--goal-id demo-goal" in str(payload["legacy_fallback_command"])
+
+    # Missing Workbench bundle still refuses legacy auto-launch and guides installation / --workbench-dir.
+    monkeypatch.setattr(support_control, "_workbench_bundle_installed", lambda: False)
+    assert main(["--format", "json", "dashboard"]) == 1
+    missing_wb = json.loads(capsys.readouterr().out)
+    assert missing_wb["workbench_cli_available"] is True
+    assert missing_wb["workbench_installed"] is False
+    assert "--workbench-dir" in str(missing_wb["next_action"])
+
+    # Split standalone loopx-core + loopx-workspace guides to `loopx chat`.
+    monkeypatch.setattr(support_control, "_standalone_core", lambda: True)
+    monkeypatch.setattr(
+        "loopx.python_install_owner.split_cli_compatibility_ready", lambda: False
+    )
+    assert main(["dashboard", "--format", "json", "--goal-id", "split-goal"]) == 1
+    split_payload = json.loads(capsys.readouterr().out)
+    assert split_payload["workbench_cli_available"] is False
+    assert split_payload["recommended_command"] == "loopx chat --goal-id split-goal"
+    assert calls == []
+
+    # Explicit `--legacy` runs the legacy launcher emergency fallback.
+    assert main(["dashboard", "--legacy"]) == 23
     assert len(calls) == 1
 
 
@@ -217,13 +278,14 @@ def test_dashboard_goal_subagent_configuration_is_default_off_and_explicitly_ena
         lambda **kwargs: calls.append(kwargs) or 0,
     )
 
-    assert main(["dashboard", "--no-open"]) == 0
+    assert main(["dashboard", "--legacy", "--no-open"]) == 0
     assert calls[-1]["enable_goal_subagent_configuration"] is False
 
     assert (
         main(
             [
                 "dashboard",
+                "--legacy",
                 "--enable-goal-subagent-configuration",
                 "--no-open",
             ]
@@ -1049,7 +1111,7 @@ def test_dashboard_command_in_installed_mode_resolves_packaged_web_bundle(
         lambda **kwargs: served.append(kwargs),
     )
 
-    exit_code = main(["dashboard", "--host", "127.0.0.1", "--port", "8791", "--no-open"])
+    exit_code = main(["dashboard", "--legacy", "--host", "127.0.0.1", "--port", "8791", "--no-open"])
     assert exit_code == 0
     assert len(served) == 1
     assert served[0]["host"] == "127.0.0.1"
@@ -1062,7 +1124,7 @@ def test_dashboard_command_in_installed_mode_resolves_packaged_web_bundle(
     ("command", "target", "argv"),
     [
         ("chat", "serve_chat", ["chat", "--no-open"]),
-        ("dashboard", "launch_dashboard", ["dashboard"]),
+        ("dashboard", "launch_dashboard", ["dashboard", "--legacy"]),
         ("serve-status", "serve_status", ["serve-status"]),
     ],
 )

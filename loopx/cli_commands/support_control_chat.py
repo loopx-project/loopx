@@ -177,7 +177,16 @@ def register_chat_and_dashboard_commands(
 
     dashboard_parser = subparsers.add_parser(
         "dashboard",
-        help="Start the local LoopX dashboard, status service, and Chat service.",
+        help=(
+            "Deprecated legacy browser workspace; use `loopx workbench start --with-core` "
+            "(pass --legacy for emergency fallback)."
+        ),
+    )
+    add_subcommand_format(dashboard_parser)
+    dashboard_parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Explicitly start the deprecated legacy browser dashboard fallback.",
     )
     dashboard_parser.add_argument(
         "--goal-id", help="Restrict this workspace to one Goal. Omit to browse the registered Goal hierarchy."

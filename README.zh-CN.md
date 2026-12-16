@@ -218,7 +218,7 @@ LoopX 将这些长程控制状态汇入 Personal Workspace。你可以在一个�
 用 `loopx workbench start --autostart` 开启登录自启，用
 `loopx workbench stop --disable-autostart` 取消。
 
-如需旧版浏览器 / PWA 工作区，运行 `loopx dashboard`。也可从
+`loopx dashboard` 已弃用并默认引导使用 `loopx workbench start --with-core`（仅在临时应急回退时显式传入 `--legacy`）。也可从
 [最新 Release](https://github.com/loopx-project/loopx/releases/latest) 下载桌面预览版，
 复用同一组 loopback 服务与 Goal 状态。Apple Silicon macOS 支持签名 App 更新，
 将桌面壳与内置运行时配套升级，并提供修复与恢复入口；需要 Python 3.11+，
@@ -518,7 +518,8 @@ Capability 仍须应用自己的 policy 和 authority check，再提出 typed tr
 | Goal state 与 status | 跟踪 active state、todo、claim、gate、evidence、run history 和首屏关注点。 | `loopx status`、`loopx diagnose`、`loopx review-packet` |
 | Quota 与 interaction contract | 决定一轮应该执行、提问、等待、自修复还是静默。 | `loopx quota should-run`、[Quota Allocation](docs/quota-allocation.md) |
 | Agent runtime bridge | 让 Codex App、Codex CLI、Claude Code 和 generic worker 服从同一 guard。 | `loopx heartbeat-prompt`、`loopx codex-cli-bootstrap-message`、`loopx worker-bridge` |
-| Operator surface | 呈现紧凑状态，但不让浏览器成为状态事实源。 | `loopx serve-status`、[Dashboard](deprecated/dashboard/README.md) |
+| Operator surface | 呈现紧凑状态，但不让浏览器成为状态事实源。 | `loopx workbench start --with-core`、`loopx serve-status`、[旧版 Dashboard](deprecated/dashboard/README.md) |
+| Session dash 静态快照 | 从 Core 状态投影导出一次性自包含 HTML 或 JSON 进度快照（实时轮询 `loopx dash` 已收敛至 Workbench）。 | `loopx dash generate`、[Session Dash 设计](docs/product/surfaces/session-dash-panel-design.md) |
 | External projection | 把 todo / gate 投影到协作表面，同时保持 LoopX 权威。 | `loopx lark-kanban`、[Lark Kanban adapter](docs/integrations/lark-kanban-control-plane-adapter.md) |
 | Domain capability | 打包 Issue Fix、内容运营、value connector、ML 实验、benchmark 与 Explore 等可重复泳道。 | `loopx issue-fix`、`loopx content-ops`、`loopx value-connectors`、`loopx ml-experiment`、`loopx benchmark`、[Explore](loopx/capabilities/explore/README.md) |
 | 实验性上下文学习 | 通过 ignored、默认关闭的项目配置，为明确注册的 agent 试用 provider-neutral Reward Memory；OpenViking 是 provider 之一。 | `loopx reward-memory experiment-status`、[Reward Memory 中文架构](loopx/capabilities/reward_memory/README.zh-CN.md) |

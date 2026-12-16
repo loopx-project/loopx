@@ -1,9 +1,9 @@
-"""`loopx dash` — start the live single-page session dash panel.
+"""`loopx dash` — offline static session dash snapshot (live server deprecated).
 
-Run ``loopx dash`` inside a project directory to open one single-page panel
-that tracks agent session task progress/status from public-safe projections and
-auto-refreshes in place. ``loopx dash generate`` remains available for a
-one-shot static HTML snapshot.
+``loopx dash generate`` renders a one-shot static HTML or JSON snapshot from
+Core status projections. Live ``loopx dash`` / ``loopx dash serve`` polling is
+deprecated in favor of ``loopx workbench start --with-core`` (pass ``--legacy``
+for temporary fallback).
 """
 
 from __future__ import annotations
@@ -43,7 +43,12 @@ def _render_markdown(payload: dict[str, object]) -> str:
     for key in (
         "ok",
         "mode",
+        "deprecated",
+        "started",
         "focus_goal_id",
+        "recommended_command",
+        "static_export_command",
+        "legacy_fallback_command",
         "url",
         "refresh_seconds",
         "html_path",
@@ -80,25 +85,43 @@ def register_dash_commands(
 ) -> None:
     parser = subparsers.add_parser(
         DASH_COMMAND,
-        help="Start the live single-page session dash panel (or generate a static snapshot).",
+        help=(
+            "Generate a static session dash snapshot (`loopx dash generate`); "
+            "live `loopx dash [serve]` polling is deprecated for `loopx workbench start --with-core`."
+        ),
     )
+    add_subcommand_format(parser)
     parser.add_argument(
         "--goal-id",
         default=None,
-        help="Narrow the panel to one goal. Defaults to the whole fleet.",
+        help="Narrow the panel or snapshot to one goal. Defaults to the whole fleet.",
     )
     parser.add_argument("--host", default=DEFAULT_DASH_HOST, help="Loopback bind host.")
     parser.add_argument("--port", type=int, default=DEFAULT_DASH_PORT)
     parser.add_argument("--refresh-seconds", type=int, default=DEFAULT_DASH_REFRESH_SECONDS)
     parser.add_argument("--verbose", action="store_true", help="Print HTTP request logs.")
+    parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Explicitly start the deprecated live loopback session dash server.",
+    )
     sub = parser.add_subparsers(dest="dash_command")
 
     serve = sub.add_parser(
         "serve",
-        help="Start the loopback single-page panel; auto-refreshes in place.",
+        help=(
+            "Deprecated live loopback panel; prefer `loopx workbench start --with-core` "
+            "or `loopx dash generate` (pass --legacy to start)."
+        ),
     )
-    add_subcommand_format(serve)
     # Inherit options parsed by `dash`; only explicit child options override them.
+    serve.add_argument(
+        "--format",
+        dest="subcommand_format",
+        choices=["markdown", "json"],
+        default=argparse.SUPPRESS,
+        help="Output format for this subcommand. Equivalent to global --format before the command.",
+    )
     serve.add_argument(
         "--goal-id",
         default=argparse.SUPPRESS,
@@ -108,12 +131,24 @@ def register_dash_commands(
     serve.add_argument("--port", type=int, default=argparse.SUPPRESS)
     serve.add_argument("--refresh-seconds", type=int, default=argparse.SUPPRESS)
     serve.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS, help="Print HTTP request logs.")
+    serve.add_argument(
+        "--legacy",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Explicitly start the deprecated live loopback session dash server.",
+    )
 
     generate = sub.add_parser(
         "generate",
         help="Render one self-contained HTML snapshot from public-safe projections.",
     )
-    add_subcommand_format(generate)
+    generate.add_argument(
+        "--format",
+        dest="subcommand_format",
+        choices=["markdown", "json"],
+        default=argparse.SUPPRESS,
+        help="Output format for this subcommand. Equivalent to global --format before the command.",
+    )
     generate.add_argument(
         "--goal-id",
         default=argparse.SUPPRESS,
@@ -168,6 +203,40 @@ def _handle_serve(
                 "registry": str(registry_path),
                 "error_code": "invalid_goal_id",
                 "error": str(exc),
+            },
+            output_format(args),
+            _render_markdown,
+        )
+        return 1
+    if not bool(getattr(args, "legacy", False)):
+        import shlex
+
+        recommended_command = "loopx workbench start --with-core"
+        export_parts = ["loopx", "dash", "generate"]
+        legacy_parts = ["loopx", "dash", "serve", "--legacy"]
+        if focus_goal_id:
+            export_parts.extend(["--goal-id", focus_goal_id])
+            legacy_parts.extend(["--goal-id", focus_goal_id])
+        static_export_command = shlex.join(export_parts)
+        legacy_fallback_command = shlex.join(legacy_parts)
+        print_payload(
+            {
+                "ok": False,
+                "mode": "serve",
+                "deprecated": True,
+                "started": False,
+                "focus_goal_id": focus_goal_id,
+                "registry": str(registry_path),
+                "error_code": "dash_serve_deprecated",
+                "recommended_command": recommended_command,
+                "static_export_command": static_export_command,
+                "legacy_fallback_command": legacy_fallback_command,
+                "error": (
+                    "`loopx dash` live polling panel is deprecated and does not start by default. "
+                    f"Use `{recommended_command}` for live fleet and single-Goal progress, "
+                    f"`{static_export_command}` for a one-shot offline snapshot, "
+                    f"or `{legacy_fallback_command}` as an explicit temporary fallback."
+                ),
             },
             output_format(args),
             _render_markdown,

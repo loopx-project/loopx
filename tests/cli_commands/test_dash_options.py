@@ -71,15 +71,55 @@ def test_generate_preserves_goal_selection(options):
     assert args.goal_id == "sample-goal"
 
 
-def test_cli_dispatches_parent_options_to_server(tmp_path: Path, monkeypatch):
+def test_cli_serve_defaults_to_deprecation_and_legacy_dispatches_to_server(
+    tmp_path: Path, monkeypatch, capsys
+):
     captured = {}
     monkeypatch.setattr(dash, "serve_dash", lambda **kwargs: captured.update(kwargs))
 
+    # Default `loopx dash` and `loopx dash serve` refuse polling startup and emit migration guidance.
+    for argv in (
+        ["dash", "--format", "json"],
+        ["dash", "--goal-id", "sample-goal", "serve", "--format", "json"],
+    ):
+        result = main(
+            [
+                "--registry", str(tmp_path / "registry.json"),
+                "--runtime-root", str(tmp_path / "runtime"),
+                *argv,
+            ]
+        )
+        assert result == 1
+        assert captured == {}
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert payload["mode"] == "serve"
+        assert payload["deprecated"] is True
+        assert payload["started"] is False
+        assert payload["error_code"] == "dash_serve_deprecated"
+        assert payload["recommended_command"] == "loopx workbench start --with-core"
+        assert "loopx dash generate" in payload["static_export_command"]
+        assert "loopx dash serve --legacy" in payload["legacy_fallback_command"]
+
+    md_rc = main(
+        [
+            "--registry", str(tmp_path / "registry.json"),
+            "--runtime-root", str(tmp_path / "runtime"),
+            "dash",
+        ]
+    )
+    assert md_rc == 1
+    md_out = capsys.readouterr().out
+    assert "loopx workbench start --with-core" in md_out
+    assert "loopx dash generate" in md_out
+    assert captured == {}
+
+    # Explicit `--legacy` (on parent or subcommand) dispatches options to `serve_dash`.
     result = main(
         [
             "--registry", str(tmp_path / "registry.json"),
             "--runtime-root", str(tmp_path / "runtime"),
-            "dash", "--goal-id", "sample-goal", "--host", "localhost",
+            "dash", "--legacy", "--goal-id", "sample-goal", "--host", "localhost",
             "--port", "19001", "--refresh-seconds", "5", "--verbose", "serve",
         ]
     )

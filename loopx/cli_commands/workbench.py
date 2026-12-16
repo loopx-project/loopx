@@ -1,4 +1,4 @@
-"""CLI transport for the optional Workbench's TypeScript lifecycle owner."""
+"""CLI transport for the LoopX Workbench TypeScript lifecycle owner."""
 from __future__ import annotations
 
 import argparse
@@ -19,7 +19,7 @@ def _workdir_path(value: str) -> str:
 
 
 def register_workbench_command(subparsers, add_format) -> None:
-    parser = subparsers.add_parser("workbench", help="Start, inspect or stop the optional LoopX Workbench.")
+    parser = subparsers.add_parser("workbench", help="Start, inspect or stop the LoopX Workbench.")
     actions = parser.add_subparsers(dest="workbench_action", required=True)
     for action in ("start", "status", "stop"):
         child = actions.add_parser(action)
