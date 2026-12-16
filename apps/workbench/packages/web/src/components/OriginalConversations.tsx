@@ -383,6 +383,7 @@ const isLinked = (access?: ReceiverAccess) => Boolean(access?.readOnly || access
 
 function AgentConversations({
   handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null,
+  techInMenu = false, techSignal = 0, onTechAvailable,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
@@ -399,6 +400,12 @@ function AgentConversations({
   token?: string;
   externalThreads?: HostTurnThread[];
   initialLaunch?: InitialAgentLaunch | null;
+  /** The page menu opens the technical details, so closed they leave no row above the composer. */
+  techInMenu?: boolean;
+  /** Counts the page menu's requests to open the technical details. */
+  techSignal?: number;
+  /** Reports whether a conversation is open, so the menu offers the details only then. */
+  onTechAvailable?: (available: boolean) => void;
 }) {
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
@@ -408,6 +415,9 @@ function AgentConversations({
   const [observed, setObserved] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
   useEffect(() => setTechOpen(false), [selected?.sessionId]);
+  useEffect(() => { if (techSignal) setTechOpen(true); }, [techSignal]);
+  const conversationOpen = Boolean(selected);
+  useEffect(() => { onTechAvailable?.(conversationOpen); }, [conversationOpen, onTechAvailable]);
   useEffect(() => {
     if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
   }, [active, view.kind, onOpened]);
@@ -1256,8 +1266,8 @@ function AgentConversations({
         : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
       {liveBubble}
     </div>
-    {selected && <div className="original-selection">
-      <details className="original-tech-fold" onToggle={event => setTechOpen(event.currentTarget.open)}>
+    {selected && <div className={techInMenu ? 'original-selection original-selection-from-menu' : 'original-selection'}>
+      <details className="original-tech-fold" open={techOpen || undefined} onToggle={event => setTechOpen(event.currentTarget.open)}>
         <summary>{t('loopx.original.techDetails')}</summary>
         <div className="original-tech-grid">
           <div><span>{t('loopx.original.agent')}</span>{selected.agentId}</div>
@@ -1333,13 +1343,19 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   </section>;
 }
 
-export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, memberTitled = false, registerSignal = 0 }: {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, memberTitled = false, registerSignal = 0, techInMenu = false, techSignal = 0, onTechAvailable }: {
   original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null;
   goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void;
   /** The page title already names this member, so the reader does not repeat the line. */
   memberTitled?: boolean;
   /** Counts the page menu's requests to register a member. */
   registerSignal?: number;
+  /** The page menu opens the technical details, so closed they leave no row above the composer. */
+  techInMenu?: boolean;
+  /** Counts the page menu's requests to open the technical details. */
+  techSignal?: number;
+  /** Reports whether a conversation is open, so the menu offers the details only then. */
+  onTechAvailable?: (available: boolean) => void;
 }) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
   const navigation = useContext(VisibleOriginal);
@@ -1637,6 +1653,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
       restoreKey={!selection && !original ? restore?.key : undefined}
       key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
-      goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
+      goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch}
+      techInMenu={techInMenu} techSignal={techSignal} onTechAvailable={onTechAvailable} />}
   </>;
 }

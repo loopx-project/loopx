@@ -1301,6 +1301,8 @@
   flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
 }
+/* Technical details open from the page menu; closed, they leave no row above the composer. */
+.original-selection-from-menu:not(:has(.original-tech-fold[open])) { display: none; }
 /* Earlier turns fade out under the member line instead of being cut off. */
 .goal-files-reader:has(> .original-composer) > .original-transcript.is-scrolled::before {
   content: ''; position: sticky; top: 0; z-index: 1; display: block; height: 16px; margin-bottom: -16px;
@@ -1308,6 +1310,10 @@
 }
 .goal-files-reader:has(> .original-composer) > .original-selection { margin-top: 12px; }
 .goal-files-reader:has(> .original-composer) > .original-composer { margin-bottom: calc(14px + var(--safe-bottom)); }
+/* A conversation without messages yet says so where the first one will appear. */
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> .goal-empty:last-child) { display: flex; flex-direction: column; }
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> .goal-empty:last-child) > :not(.goal-empty) { flex: none; }
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> .goal-empty:last-child) > .goal-empty { margin: auto; text-align: center; }
 .goal-files-reader:has(> .original-composer) .original-tech-fold[open] { max-height: 45dvh; overflow-y: auto; }
 
 /* Managed LoopX turn control bar, route tags, launcher, and live SSE turn surface */
@@ -1425,13 +1431,14 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
 }
 
 .original-register-trigger {
   font-size: 12px;
+  /* Members sit beside the line that names them; adding one stays at the row's end. */
+  margin-inline-start: auto;
 }
 
 .original-register-panel {

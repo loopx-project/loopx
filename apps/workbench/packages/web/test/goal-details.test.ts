@@ -965,6 +965,63 @@ test('the Goal reader names one member in its title and moves registering to its
   }
 });
 
+test('a conversation page keeps the Goal conversation and technical details in its menu', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  Object.assign(globalThis, { document: { addEventListener() {}, removeEventListener() {} } });
+  const headerSlot = { nodeType: 1, children: [], createNodeMock: () => null } as unknown as HTMLElement;
+  globalThis.fetch = async input => {
+    const path = String(input);
+    if (path.includes('status.json')) return Response.json(tasks);
+    if (path.includes('/api/chat/sessions?')) return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: null, sessions: [] });
+    return Response.json({ ok: true, items: [], total: 0, next_cursor: null });
+  };
+  const original = { goalId: 'g', agentId: 'writer', instance: null, sessionId: 'writer-session', updatedAt: null };
+  const render = async (props: Record<string, unknown>) => {
+    await act(async () => {
+      renderer = create(React.createElement(GoalDetails, { goalId: 'g', goal: { ...goal, registeredAgents: ['writer'] }, threads: [], directReader: true,
+        headerSlot, onBrowseFiles() {}, ...props }));
+      await tick(); await tick(); await tick();
+    });
+  };
+  const open = async () => { await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-reader-menu' }).props.onClick(); await tick(); }); };
+  const item = (name: string) => renderer!.root.findByProps({ 'data-testid': `goal-reader-${name}` });
+  const items = () => renderer!.root
+    .findAll(node => typeof node.props['data-testid'] === 'string' && /^goal-reader-(?!menu)/.test(node.props['data-testid']))
+    .map(node => node.props['data-testid'].replace('goal-reader-', ''));
+  try {
+    const opened: string[] = [];
+    await render({ section: 'conversations', original, onOpenMainChat: () => opened.push('main'), onNewConversation: () => opened.push('new') });
+    await open();
+    assert.deepEqual(items(), ['open-main', 'new-chat', 'register-agent', 'tech-details', 'rename'], 'the page actions come first and renaming last');
+    await act(async () => { item('open-main').props.onClick(); await tick(); });
+    assert.deepEqual(opened, ['main']);
+    assert.equal(renderer!.root.findAllByProps({ className: 'original-tech-fold' })[0]!.props.open, undefined, 'closed, the technical details are only opened on request');
+    await open();
+    await act(async () => { item('tech-details').props.onClick(); await tick(); });
+    assert.equal(renderer!.root.findAllByProps({ className: 'original-tech-fold' })[0]!.props.open, true, 'the menu opens them');
+    assert.equal(renderer!.root.findAllByProps({ className: 'original-selection original-selection-from-menu' }).length, 1, 'and closed they leave the page to the conversation');
+    await act(async () => renderer?.unmount());
+
+    await render({ section: 'conversations', original, onNewConversation() {} });
+    await open();
+    assert.ok(!items().includes('open-main'), 'without a Goal conversation to open, the item is not listed');
+    await act(async () => renderer?.unmount());
+
+    await render({ section: 'conversations' });
+    await open();
+    assert.ok(!items().includes('tech-details'), 'with no conversation open there are no technical details to open');
+    await act(async () => renderer?.unmount());
+
+    await render({ section: 'overview', onOpenMainChat() {} });
+    await open();
+    assert.deepEqual(items(), ['rename'], 'other sections keep their menu');
+  } finally {
+    globalThis.fetch = saved;
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test('the Core bootstrap coordination record has no registered_agents until the first registration', () => {
   const roster = (coordination: unknown) => parseLoopxStatus({
     run_history: { goals: [{ id: 'new', activation_state: 'active', coordination }] },

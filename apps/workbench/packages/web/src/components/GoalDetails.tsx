@@ -27,7 +27,7 @@ import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
-import { IconAlertTriangle, IconCheck, IconChevron, IconPlus, IconSurface } from './icons';
+import { IconAlertTriangle, IconArrowRight, IconCheck, IconChevron, IconInfo, IconPlus, IconSurface } from './icons';
 
 // A tab surviving an upgrade may request a module the new build no longer serves.
 // Keep the already-loaded details reader reachable without reloading the user's workspace.
@@ -348,12 +348,14 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSteward, onOpenMainChat, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
   goalTurns?: GoalTurns;
   headerSlot?: HTMLElement | null;
+  /** Opens the Goal's own conversation from the page menu, where a conversation page gives up its header button. */
+  onOpenMainChat?: () => void;
   onRenameGoal?: (goalId: string, title: string) => void;
   surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
@@ -437,6 +439,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
   const [registerSignal, setRegisterSignal] = useState(0);
+  const [techSignal, setTechSignal] = useState(0);
+  const [techAvailable, setTechAvailable] = useState(false);
   const userSelectedRef = useRef(false);
   const autoFocusAllowedRef = useRef(true);
   const prevGoalIdRef = useRef(goalId);
@@ -639,6 +643,20 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       <IconPlus size={15} />{t('loopx.original.registerAgent')}
     </button>
   );
+  // A conversation page keeps its header to the title and this menu: the Goal's own conversation, registering,
+  // diagnostics and renaming stay one step away.
+  const openMainChat = (close?: () => void) => conversationsActive && onOpenMainChat && (
+    <button type="button" className="managed-goal-more-item" data-testid="goal-reader-open-main"
+      onClick={() => { close?.(); onOpenMainChat(); }}>
+      <IconArrowRight size={15} />{t('loopx.home.chat')}
+    </button>
+  );
+  const techDetails = (close?: () => void) => conversationsActive && headerSlot && techAvailable && (
+    <button type="button" className="managed-goal-more-item" data-testid="goal-reader-tech-details"
+      onClick={() => { close?.(); setTechSignal(nonce => nonce + 1); }}>
+      <IconInfo size={15} />{t('loopx.original.techDetails')}
+    </button>
+  );
   const newChat = (close?: () => void, menuItem?: boolean) => onNewConversation && (
     <button type="button" className={menuItem ? 'managed-goal-more-item' : undefined} data-testid="goal-reader-new-chat"
       onClick={() => { close?.(); onNewConversation(); }}>
@@ -672,8 +690,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     </Suspense>;
 
   return <div className="goal-details" data-goal-detail={goalId}>
-    {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename}>
-      {close => <>{newChat(close)}{registerMember(close)}</>}
+    {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename} renameLast={conversationsActive}>
+      {close => <>{openMainChat(close)}{newChat(close)}{registerMember(close)}{techDetails(close)}</>}
     </GoalReaderMenu>}
     {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
       onClose={edit => {
@@ -754,6 +772,9 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
             onAgentsChanged={handleMutated}
             memberTitled={Boolean(titledMember)}
             registerSignal={registerSignal}
+            techInMenu={Boolean(headerSlot && conversationsActive)}
+            techSignal={techSignal}
+            onTechAvailable={setTechAvailable}
           />
         </div>
       )}

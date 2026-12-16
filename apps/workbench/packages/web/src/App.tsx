@@ -1269,6 +1269,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const readerGoalTitle = readerGoalId && !inGoalSteward ? viewTitle : undefined;
   const readerMember = readerGoalId && view === 'goals' && goalRequest?.section === 'conversations'
     ? titledConversationMember(goalRequest.original, readerGoal?.registeredAgents) : undefined;
+  // A conversation page carries its composer, so the header keeps to the title: the page menu holds the Goal's
+  // own conversation, and the steward stays in the section menu.
+  const readerConversation = Boolean(readerGoalId && goalRequest?.section === 'conversations');
   const onPage = viewTitle !== null;
   useEffect(() => { if (handoffTarget && (onPage || selectedId !== handoffTarget.thread.id)) setHandoffTarget(null); }, [handoffTarget, onPage, selectedId]);
   // What an extension view is handed: the summaries of the threads the page holds, and how fresh they are.
@@ -4647,18 +4650,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           {readerGoalId && !inGoalSteward && <div className="goal-reader-tools" ref={setGoalTools} />}
           {readerGoalId && (readerGoal || readerGoalBoundThread || joinAgent) && (
             <div className="topbar-actions">
-              {!inGoalSteward && (readerGoalBoundThread || joinAgent) && (
+              {!inGoalSteward && !readerConversation && (readerGoalBoundThread || joinAgent) && (
                 <button
                   type="button"
-                  // On the compact managed-session view the single primary CTA is "advance a turn" inside the reader.
-                  className={`${compact && goalRequest?.section === 'conversations' ? 'ghost' : 'primary'} goals-action-btn goal-reader-chat`}
+                  className="primary goals-action-btn goal-reader-chat"
                   data-testid="managed-goal-open-main"
                   onClick={() => void openReaderChat()}
                 >
                   {t('loopx.home.chat')}
                 </button>
               )}
-              {readerGoal && !(compact && goalRequest?.section === 'conversations') && (
+              {readerGoal && !readerConversation && (
                 <button
                   type="button"
                   className="ghost goals-action-btn"
@@ -5045,6 +5047,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                     delegations={delegationsByGoal?.get(readerGoalId)} threadEvents={dispatchEventsByGoal.get(readerGoalId)}
                     hostSubagents={hostSubagentsByGoal.get(readerGoalId)}
                     onOpenThread={pick} onOpenSteward={readOnlySession ? undefined : () => openGoalDetailReader(readerGoalId, 'steward')}
+                    onOpenMainChat={readerConversation && !inGoalSteward && (readerGoalBoundThread || joinAgent)
+                      ? () => void openReaderChat() : undefined}
                     attention={loopxStatus?.attention.find(item => item.goalId === readerGoalId)}
                     original={ownerView && goalRequest?.section === 'conversations' ? goalRequest.original : undefined}
                     section={goalRequest?.section ?? null}

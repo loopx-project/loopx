@@ -3809,7 +3809,7 @@ export const en: Messages = {
   'loopx.original.memberUnavailable': 'The selected member is no longer available in this goal.',
   'loopx.original.noAgents': 'No registered agents',
   'loopx.original.empty': 'No external runs',
-  'loopx.original.noMessages': 'No text messages',
+  'loopx.original.noMessages': 'No messages yet',
   'loopx.original.error': 'External runs could not be verified. Refresh and try again.',
   'loopx.original.choose': 'Choose an agent',
   'loopx.goal.moreSections': 'More',

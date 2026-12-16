@@ -10,12 +10,16 @@ const goal = {
   id: 'release', display_name: 'Verify the release notes', goal_objective: 'Check every section of the release notes.',
   status: 'connected_without_run', activation_state: 'active', coordination: { registered_agents: ['writer'] },
 };
+// A second Goal whose member has not written anything yet.
+const quiet = { ...goal, id: 'quiet', display_name: 'Draft the handoff note', goal_objective: 'Write the handoff note.' };
 const counts = items => ({ items, total_count: items.length, open_count: items.length, done_count: 0 });
-const attention = { goal_id: goal.id, status: goal.status, activation_state: goal.activation_state, user_todos: counts([]), agent_todos: counts([]) };
+const attention = item => ({ goal_id: item.id, status: item.status, activation_state: item.activation_state, user_todos: counts([]), agent_todos: counts([]) });
 const session = {
   session_id: 'writer-session', goal_id: goal.id, managed_agent_id: 'writer', goal_instance_id: null, channel_id: 'agent.writer',
   session_mode: 'managed_runtime', status: 'idle', agent_id: 'pi', executor_endpoint_id: 'pi', updated_at: '2026-12-16T09:00:00.000Z',
 };
+const quietSession = { ...session, session_id: 'quiet-session', goal_id: quiet.id };
+const sessions = { [goal.id]: [session], [quiet.id]: [quietSession] };
 const messages = Array.from({ length: 30 }, (_, index) => ({
   message_id: `m-${index}`, role: index % 2 ? 'agent' : 'user', turn_id: `turn-${index >> 1}`,
   text: index % 2
@@ -32,13 +36,16 @@ before(async () => {
       const scoped = url.searchParams.get('goal_id');
       res.end(JSON.stringify({
         served_at: new Date().toISOString(), ...(scoped ? { goal_filter: scoped } : {}),
-        run_history: { goals: [goal] }, attention_queue: { items: [attention] },
+        run_history: { goals: [goal, quiet] }, attention_queue: { items: [attention(goal), attention(quiet)] },
       }));
     } else if (url.pathname === '/api/chat/sessions') {
-      res.end(JSON.stringify({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: goal.id, managed_agent_id: 'writer',
-        goal_instance_id: null, sessions: [session] }));
+      const goalId = url.searchParams.get('goal_id');
+      res.end(JSON.stringify({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: goalId, managed_agent_id: 'writer',
+        goal_instance_id: null, sessions: sessions[goalId] ?? [] }));
     } else if (url.pathname === `/api/chat/sessions/${session.session_id}`) {
       res.end(JSON.stringify({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages }));
+    } else if (url.pathname === `/api/chat/sessions/${quietSession.session_id}`) {
+      res.end(JSON.stringify({ ok: true, schema_version: 'loopx_chat_store_v1', session: quietSession, messages: [] }));
     } else {
       res.statusCode = 502;
       res.end(JSON.stringify({ error: 'Synthetic Core temporarily unavailable' }));
@@ -64,21 +71,29 @@ async function layout(page) {
     if (!transcript || !composer) return null;
     const box = transcript.getBoundingClientRect();
     const rows = [...document.querySelectorAll('.original-messages > li')];
-    if (!rows.length) return null;
-    const newest = rows.at(-1).getBoundingClientRect();
+    const newest = rows.at(-1)?.getBoundingClientRect();
     const times = rows.map(row => Date.parse(row.querySelector('time').dateTime));
     return {
       rows: rows.length,
       oldestFirst: times.every((time, index) => index === 0 || times[index - 1] <= time),
       atBottom: transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 2,
-      newestVisible: newest.bottom <= box.bottom + 1 && newest.top >= box.top - 1,
+      newestVisible: newest ? newest.bottom <= box.bottom + 1 && newest.top >= box.top - 1 : null,
       overflowY: getComputedStyle(transcript).overflowY,
       transcriptHeight: Math.round(box.height),
       composerGap: Math.round(innerHeight - composer.getBoundingClientRect().bottom),
       pageOverflowX: document.documentElement.scrollWidth > innerWidth,
+      columnWidth: Math.round(document.querySelector('.goal-details').getBoundingClientRect().width),
+      note: (() => {
+        const note = document.querySelector('.original-transcript > .goal-empty:last-child');
+        if (!note) return null;
+        const box = note.getBoundingClientRect();
+        return { text: note.textContent, middle: Math.round((box.top + box.bottom) / 2) };
+      })(),
+      techRowHeight: Math.round(document.querySelector('.original-selection')?.getBoundingClientRect().height ?? 0),
     };
   });
 }
+const columnWidths = {};
 
 for (const [device, viewport] of [['desktop', { width: 1280, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
   test(`a member conversation in the Goal reader reads like any conversation (${device})`, async t => {
@@ -101,6 +116,19 @@ for (const [device, viewport] of [['desktop', { width: 1280, height: 900 }], ['p
     assert.ok(opened.transcriptHeight >= 150, `the transcript keeps room to read (${opened.transcriptHeight}px)`);
     assert.ok(opened.composerGap >= 8 && opened.composerGap <= 24, `the composer rests at the bottom (${opened.composerGap}px)`);
     assert.equal(opened.pageOverflowX, false);
+    columnWidths[device] = opened.columnWidth;
+    // The header keeps to the title and the menu; technical details leave no row above the composer until asked for.
+    assert.equal(await page.getByTestId('managed-goal-open-main').count(), 0, 'the Goal conversation is not a header button here');
+    assert.equal(await page.getByTestId('managed-goal-steward-switch').count(), 0, 'the steward is not a header button here');
+    assert.equal(opened.techRowHeight, 0, 'technical details leave no row above the composer');
+    await page.getByTestId('goal-reader-menu').click();
+    await page.getByTestId('goal-reader-tech-details').click();
+    await page.locator('.original-tech-fold[open]').waitFor({ timeout: 5_000 });
+    assert.ok((await layout(page)).techRowHeight > 0, 'the menu opens the technical details');
+    await page.locator('.original-tech-fold > summary').click();
+    await page.waitForTimeout(150);
+    assert.equal((await layout(page)).techRowHeight, 0, 'closing them restores the conversation');
+    assert.equal((await layout(page)).composerGap, opened.composerGap);
 
     // The page names the member and says which Goal it belongs to; the reader does not repeat the member line.
     const heading = await page.evaluate(() => ({
@@ -127,6 +155,31 @@ for (const [device, viewport] of [['desktop', { width: 1280, height: 900 }], ['p
     assert.equal(reading.atBottom, false);
     assert.equal(reading.newestVisible, false);
     assert.equal(reading.composerGap, opened.composerGap);
+    assert.deepEqual(errors, []);
+  });
+
+  test(`a conversation without messages keeps the page's width (${device})`, async t => {
+    const context = await browser.newContext({ viewport });
+    t.after(() => context.close());
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await openUi(page, daemon);
+    await page.goto(daemon.base + '/#/goals/' + quiet.id + '/conversations');
+    await page.locator('form.original-composer').waitFor({ timeout: 15_000 });
+    await page.locator('.original-transcript > .goal-empty').waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(500);
+
+    const empty = await layout(page);
+    assert.equal(empty.columnWidth, columnWidths[device], 'the page is as wide as with a long conversation');
+    assert.ok(empty.transcriptHeight >= 150, `the transcript keeps room (${empty.transcriptHeight}px)`);
+    assert.ok(empty.composerGap >= 8 && empty.composerGap <= 24, `the composer rests at the bottom (${empty.composerGap}px)`);
+    assert.equal(empty.pageOverflowX, false);
+    assert.equal(empty.techRowHeight, 0);
+    // The note sits where the first message will appear, not pinned to the top of the transcript.
+    const transcript = await page.locator('.original-transcript').boundingBox();
+    assert.ok(empty.note.middle > transcript.y + transcript.height * 0.3 && empty.note.middle < transcript.y + transcript.height * 0.8,
+      `the note sits mid-page (${empty.note.middle} in ${Math.round(transcript.y)}–${Math.round(transcript.y + transcript.height)})`);
     assert.deepEqual(errors, []);
   });
 }
