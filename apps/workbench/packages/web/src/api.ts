@@ -675,6 +675,8 @@ import type { HistoryPage, HistoryDetail, HistoryWork } from './history';
 import { cachedQuota, clearQuotaCache, rememberQuota } from './quota-cache';
 import { clearThreadCache } from './thread-cache';
 import { clearHostCache } from './host-cache';
+import { clearHistoryCache } from './history-cache';
+import { loadToken, storeLogin } from './login-storage';
 import { localeTag, t } from './i18n';
 import { isSupportedVideo } from './videos';
 import type { PathKind } from './path-presence';
@@ -1832,25 +1834,13 @@ export function hostPath(host: string, path: string): string {
   return path.startsWith('/api/') ? `/api/hosts/${encodeURIComponent(host)}/proxy/${path.slice('/api/'.length)}` : path;
 }
 
-const TOKEN_KEY = 'calli.token';
+export { loadToken };
 
-/** Token lives in localStorage on this device only. Storage can be blocked, so every access is guarded. */
-export function loadToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_KEY) ?? '';
-  } catch {
-    return '';
+export function saveToken(token: string, rejected = false): void {
+  if (!token || token !== loadToken()) {
+    clearQuotaCache(); clearThreadCache(); clearHostCache(); clearHistoryCache();
   }
-}
-
-export function saveToken(token: string): void {
-  if (!token || token !== loadToken()) { clearQuotaCache(); clearThreadCache(); clearHostCache(); }
-  try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Storage unavailable: the token is kept in memory for this page only.
-  }
+  storeLogin(token, rejected);
 }
 
 /** The hub turned the credential down. `code` says which way a login link died, when it did. */

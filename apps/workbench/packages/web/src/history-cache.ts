@@ -1,8 +1,9 @@
 import type { HistoryPage } from './history';
 import type { StoredEvent } from './timeline';
+import { containsLogin as containsToken, loginCacheStorage } from './login-storage';
 
 /**
- * Cold-start conversation cache persisted in localStorage:
+ * Cold-start conversation cache scoped to the active login:
  * - The assistant's current router thread id per machine (so opening Assistant never waits on
  *   `/api/personal/router` or flashes the empty welcome screen).
  * - The assistant's pinned first page (last 2 turns) plus an LRU of the 8 most recently opened
@@ -11,7 +12,6 @@ import type { StoredEvent } from './timeline';
 
 const ROUTER_KEY = 'calli.router.v1';
 const HISTORY_KEY = 'calli.history.v1';
-const TOKEN_KEY = 'calli.token';
 
 const MAX_HOSTS = 8;
 const MAX_NORMAL_ENTRIES = 8;
@@ -45,24 +45,9 @@ const hostKey = (hostId: string | null | undefined) => hostId ?? '';
 const entryKey = (hostId: string | null | undefined, threadId: string, chain: boolean) =>
   `${hostKey(hostId)}\u0000${threadId}\u0000${chain ? 1 : 0}`;
 
-function safeToken(): string {
-  try {
-    return typeof localStorage !== 'undefined' ? (localStorage.getItem(TOKEN_KEY) ?? '') : '';
-  } catch {
-    return '';
-  }
-}
-
-function containsToken(raw: string): boolean {
-  const token = safeToken();
-  if (!token || token.length < 8) return false;
-  return raw.includes(token) || raw.includes(encodeURIComponent(token));
-}
-
 function readJson(key: string): unknown {
   try {
-    if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(key);
+    const raw = loginCacheStorage().getItem(key);
     if (!raw) return null;
     return JSON.parse(raw);
   } catch {
@@ -101,7 +86,7 @@ function isValidPage(value: unknown): value is HistoryPage {
   return page.events.every(isValidEvent);
 }
 
-/** Strip bulky inline base64 payloads before writing to localStorage. */
+/** Strip bulky inline base64 payloads before persisting a page. */
 function stripForStorage(key: string, value: unknown): unknown {
   if (typeof value === 'string' && value.length > 2048 && value.startsWith('data:image/')) {
     return undefined;
@@ -137,7 +122,6 @@ export function rememberRouterThreadId(hostId: string | null | undefined, thread
   const key = hostKey(hostId);
   routerMemory.set(key, threadId);
   try {
-    if (typeof localStorage === 'undefined') return;
     const all = loadRouters();
     if ((all[key]?.threadId ?? null) === threadId) return;
     if (threadId) {
@@ -148,8 +132,8 @@ export function rememberRouterThreadId(hostId: string | null | undefined, thread
     const entries = Object.entries(all)
       .sort((a, b) => b[1].at - a[1].at)
       .slice(0, MAX_HOSTS);
-    if (entries.length) localStorage.setItem(ROUTER_KEY, JSON.stringify(Object.fromEntries(entries)));
-    else localStorage.removeItem(ROUTER_KEY);
+    if (entries.length) loginCacheStorage().setItem(ROUTER_KEY, JSON.stringify(Object.fromEntries(entries)));
+    else loginCacheStorage().removeItem(ROUTER_KEY);
   } catch {
     // Storage unavailable or full: in-memory copy still works for this tab.
   }
@@ -213,15 +197,14 @@ function trimEntries(map: Map<string, StoredPageEntry>): StoredPageEntry[] {
 function flushHistoryMap(map: Map<string, StoredPageEntry>): void {
   const entries = trimEntries(map);
   try {
-    if (typeof localStorage === 'undefined') return;
     if (!entries.length) {
-      localStorage.removeItem(HISTORY_KEY);
+      loginCacheStorage().removeItem(HISTORY_KEY);
       return;
     }
     const list = [...entries];
     while (list.length) {
       try {
-        localStorage.setItem(HISTORY_KEY, JSON.stringify(list));
+        loginCacheStorage().setItem(HISTORY_KEY, JSON.stringify(list));
         return;
       } catch {
         // Quota exceeded: drop oldest non-pinned entry and retry.
@@ -233,7 +216,7 @@ function flushHistoryMap(map: Map<string, StoredPageEntry>): void {
         if (removed) map.delete(removed.key);
       }
     }
-    localStorage.removeItem(HISTORY_KEY);
+    loginCacheStorage().removeItem(HISTORY_KEY);
   } catch {
     // Storage disabled: memory mirror still works.
   }
@@ -316,10 +299,8 @@ export function clearHistoryCache(): void {
   routerMemory.clear();
   historyMemory = new Map();
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(ROUTER_KEY);
-      localStorage.removeItem(HISTORY_KEY);
-    }
+    loginCacheStorage().removeItem(ROUTER_KEY);
+    loginCacheStorage().removeItem(HISTORY_KEY);
   } catch {
     // Storage may be disabled.
   }

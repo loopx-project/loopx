@@ -4451,7 +4451,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           notice={demo && compact ? showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact onConnect={askToConnect} /> : undefined}
           footerNotice={!showcase ? <>
             <PwaInstallPromotion onHelp={() => openSettings('install')} />
-            {authKind?.kind === 'link' && <LinkLoginNotice auth={authKind} onOpenAccess={() => openSettings('access')} />}
+            {authKind?.kind === 'link' && <LinkLoginNotice auth={authKind} onOpenAccess={() => openSettings('access')}
+              localToken={localView ? token : undefined} onReplaced={next => onToken(next)} />}
           </> : undefined}
         />
       </aside>

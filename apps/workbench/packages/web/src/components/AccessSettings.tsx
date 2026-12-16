@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { copyText } from '../clipboard';
 import { t } from '../i18n';
 import { SettingsSection } from './PageNavigation';
+import { ResumeLocalLogin } from './LinkLoginNotice';
 import {
-  canImportLocalLogin, localLoginCandidate, createLoginLink, fetchAuthKind, listLoginLinks, loginLinkUrl, revokeLoginLink,
+  canImportLocalLogin, localLoginCandidate, savedLocalLogin, createLoginLink, fetchAuthKind, listLoginLinks, loginLinkUrl, revokeLoginLink,
   AuthKindError, type AuthKind, type IssuedLink,
 } from '../link-auth';
 
-const defaultFile = '~/.local/state/loopx-workbench/.env';
+const loginFiles = ['~/.local/state/loopx-workbench/.env', '~/.local/state/loochat-workbench/.env'];
 
 /** What the daemon said about the login links, or why it said nothing. */
 type LinksState = { links: IssuedLink[]; error: string | null; busy: boolean };
@@ -38,13 +39,16 @@ export function AccessSettings({ token, auth, localView, onReplaced }: {
   const [issued, setIssued] = useState<{ url: string; record: IssuedLink } | null>(null);
   const [copied, setCopied] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
-  const [pathCopied, setPathCopied] = useState<boolean | null>(null);
+  const [pathCopied, setPathCopied] = useState<{ file: string; ok: boolean } | null>(null);
+  const [manual, setManual] = useState(false);
   const pending = useRef<AbortController | null>(null);
   const local = localView && typeof location !== 'undefined' && canImportLocalLogin(location.origin);
+  const canResume = local && auth?.kind === 'link' && !manual && Boolean(savedLocalLogin(token));
 
   useEffect(() => {
     setChecking(false);
     setPathCopied(null);
+    setManual(false);
     setError(null);
     setValue('');
     setIssued(null);
@@ -148,7 +152,11 @@ export function AccessSettings({ token, auth, localView, onReplaced }: {
       {ok && auth?.kind === 'permanent' && <p role="status" className="access-ok">{t('access.replaced')}</p>}
     </div>
 
-    {auth?.kind === 'link' ? <div className="access-block">
+    {canResume ? <div className="access-block">
+      <ResumeLocalLogin token={token} className="primary" onReplaced={onReplaced}
+        onFailure={() => { setManual(true); setError(t('access.savedUnavailable')); }} />
+      <p><button type="button" className="text-btn" onClick={() => setManual(true)}>{t('access.otherLogin')}</button></p>
+    </div> : auth?.kind === 'link' ? <div className="access-block">
       {local && <div className="access-local">
         <h3>{t('access.localTitle')}</h3>
         <input hidden type="file" ref={picker} disabled={checking} onChange={event => {
@@ -160,14 +168,16 @@ export function AccessSettings({ token, auth, localView, onReplaced }: {
           {t('access.selectFile')}
         </button>
         <p className="access-quiet">{t('access.localHint')}</p>
-        <p className="access-quiet access-location">{t('access.defaultPath')}</p>
-        <div className="access-file-path">
-          <code>{defaultFile}</code>
-          <button type="button" className="text-btn" onClick={async () => setPathCopied(await copyText(defaultFile))}>
-            {pathCopied === null ? t('access.copyPath') : pathCopied ? t('access.copied') : t('plan.copyFailed')}
-          </button>
-        </div>
-        <p className="access-quiet">{t('access.findFile')}</p>
+        <details className="access-location">
+          <summary>{t('access.defaultPath')}</summary>
+          {loginFiles.map(file => <div key={file} className="access-file-path">
+            <code>{file}</code>
+            <button type="button" className="text-btn" onClick={async () => setPathCopied({ file, ok: await copyText(file) })}>
+              {pathCopied?.file !== file ? t('access.copyPath') : pathCopied.ok ? t('access.copied') : t('plan.copyFailed')}
+            </button>
+          </div>)}
+          <p className="access-quiet">{t('access.findFile')}</p>
+        </details>
       </div>}
       <h3>{t('access.fillPermanent')}</h3>
       <form className="access-token-form" onSubmit={event => { event.preventDefault(); void check(); }}>
