@@ -17,6 +17,23 @@ from ...extensions.process_runtime import no_console_creationflags
 from ...repository_identity import workspace_git_environment
 
 
+def bind_initial_worktree(store: Any, row: dict[str, Any], reserved_session: str | None,
+                          checkout: tuple[Path, str, str]) -> None:
+    """Bind the verified directory to its reserved member before the first record is published."""
+    from ...chat.endpoint_catalog import OAR_CHAT_ADAPTER_KIND, OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+
+    if (not reserved_session or row["session_id"] != reserved_session or not row.get("managed_agent_id")
+            or row["session_mode"] != CHAT_SESSION_MODE_MANAGED
+            or row["agent_id"] not in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+            or row["executor_endpoint_id"] != row["agent_id"] or row["adapter_kind"] != OAR_CHAT_ADAPTER_KIND):
+        raise ValueError("the initial checkout requires a new managed native CLI Session")
+    target, registration, source = checkout
+    row.update(managed_worktree=str(target), managed_worktree_registration=registration,
+               managed_worktree_source=source)
+    observed_worktree(store, row)
+
+
 def _location(store: Any, row: Mapping[str, Any]) -> tuple[Path, Path, str]:
     session = row["session_id"]
     if not re.fullmatch("[a-f0-9]{32}", session):

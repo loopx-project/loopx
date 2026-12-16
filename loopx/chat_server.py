@@ -662,7 +662,7 @@ class ChatRequestHandler(
                     session_id=session_id, client_turn_id=client_turn_id,
                     message=message, attachments=attachments,
                     work_dir=cast(Path, context["project"]), objective=runtime_objective,
-                    **({"if_session_updated_at": version} if version is not None else {}),
+                    if_session_updated_at=version,
                 )
             if body.get("client_turn_id"):
                 turn_id = str(turn["turn_id"])
