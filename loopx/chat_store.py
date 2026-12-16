@@ -34,6 +34,7 @@ from .chat.ingress import (
 )
 from .chat.ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    ChatTurnPreconditionFailed,
     QueuedTurnAttachmentRecoveryError,
 )
 from .chat.ingress_discovery import admission_turn_rows
@@ -626,8 +627,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                                 type(item["manager_context_version"]) is not int or item["manager_context_version"] < 0)):
                         raise ValueError("invalid native context provenance")
                     _opaque_id(item["thread_id"], field="upstream_thread_id")
-                    if "agent_id" in item and (item["agent_id"] not in {"codex", "antigravity"}
-                            or not isinstance(item["agent_model_id"], str)):
+                    if "agent_id" in item and (not isinstance(item["agent_model_id"], str)
+                            or item["agent_id"] not in {"codex", "antigravity"} and item not in previous):
                         raise ValueError("invalid historical executor provenance")
             if "external_conversation_binding_id" in changes:
                 identity = _opaque_id(changes["external_conversation_binding_id"], field="external_conversation_binding_id")
@@ -1208,7 +1209,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 not session or session.get("updated_at") != expected_updated_at
                 or any(turn.get("status") == "queued" for turn in turns)
             ):
-                raise ValueError("chat session changed before launch")
+                raise ChatTurnPreconditionFailed("chat session changed before launch")
             if plan.writes.prepare_turn:
                 if plan.turn_id != candidate_turn_id:
                     raise ValueError("chat turn acceptance selected an invalid candidate")
@@ -1807,6 +1808,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             active_error="attached_session_turn_active",
             queue_error="attached_session_queue_pending",
         )
+
+    def handoff_managed_session(self, expected: dict[str, Any], receiver: dict[str, Any]) -> dict[str, Any]:
+        """Publish only the idle snapshot checked before opening the receiver."""
+        from .capabilities.native_chat.managed_handoff import replacement_session
+
+        sid = expected["session_id"]
+        with self._locked_session_path(sid, "handoff_managed_session") as path:
+            row = self.load_session(sid)
+            if (not row or row != expected or row.get("status") != "ready" or row.get("active_turn_id") is not None
+                    or self._settle_expired_queued_turns(sid, now=datetime.now(timezone.utc))):
+                raise RuntimeError("managed_session_changed")
+            updated = replacement_session(self, row, receiver)
+            _atomic_write_json(path, updated, preserve_mode=True)
+            return updated
 
     def close_managed_session(self, session_id: str) -> bool:
         """Close an idle managed Session without stranding background work."""

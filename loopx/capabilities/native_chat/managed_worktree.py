@@ -22,7 +22,9 @@ def _location(store: Any, row: Mapping[str, Any]) -> tuple[Path, Path, str]:
     if not re.fullmatch("[a-f0-9]{32}", session):
         raise ValueError("invalid managed Session identity")
     project = Path(row["managed_workspace_path"])
-    home = Path(row.get("codex_home") or store.root).resolve()
+    # A provider switch keeps the original checkout namespace independently
+    # of any credentials. The registration below still pins the directories.
+    home = Path(row.get("managed_worktree_home") or row.get("codex_home") or store.root).resolve()
     if not project.is_absolute() or not project.name or not home.is_absolute():
         raise ValueError("the managed project is unavailable")
     name = "loopx-" + session
@@ -236,7 +238,7 @@ def _repair_evidence(project: Path, guard: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def initial_agy_worktree(controller: Any, scope: Mapping[str, Any]) -> tuple[str, Path, str, str] | None:
+def initial_executor_worktree(controller: Any, scope: Mapping[str, Any], executor: str) -> tuple[str, Path, str, str] | None:
     """Resolve an admitted peer checkout before opening a directory-bound thread.
 
     Called under the member creation lock only for a conditional new Session.
@@ -261,7 +263,7 @@ def initial_agy_worktree(controller: Any, scope: Mapping[str, Any]) -> tuple[str
     repair = workspace_repair_decision(
         ManagedSessionTurn(controller),
         {"session_id": sid, "goal_id": gid, "agent_id": agent, "workspace_path": str(project)},
-        {**scope, "agent_id": "agy-cli", "executor_endpoint_id": "agy-cli", "adapter_kind": "oar_runtime"},
+        {**scope, "agent_id": executor, "executor_endpoint_id": executor, "adapter_kind": "oar_runtime"},
         guard, (), first=True,
     )
     if not repair:
@@ -273,7 +275,7 @@ def initial_agy_worktree(controller: Any, scope: Mapping[str, Any]) -> tuple[str
             raise ValueError("the new managed Session is unavailable")
         result = registered_managed_session_identity(
             registry_path=registry, goal_id=gid, agent_id=agent, workspace=project,
-            opening_worktree={"executor": "agy-cli", "session_id": sid,
+            opening_worktree={"executor": executor, "session_id": sid,
                               "goal_instance_id": scope["goal_instance_id"], **_repair_evidence(project, repair)},
         )
         if result.get("prepare_worktree") is not True or result.get("channel_id") != scope["channel_id"]:

@@ -5,6 +5,42 @@ import {planStewardReport} from "../../loopx/control_plane/collaboration/steward
 import {admitManagedSessionIdentity, admitManagedSessionTurn, admitStewardManagedTurn, bindStewardManagedActor, observeManagedWork} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
 import {resolveConversationScope} from "../../loopx/control_plane/collaboration/conversation_scope.ts";
 
+test("an executor handoff keeps the same registered conversation and requires the receiving access", () => {
+  const goal = {goal_id: "project", goal_instance_id: "original", registered_agents: ["writer", "peer"], workspace_path: "/workspace"};
+  const input = {goal, goal_active: true, workspace_path: goal.workspace_path, managed_agent_id: "writer"};
+  const identity = admitManagedSessionIdentity(input);
+  const endpoints = ["codex", "agy-cli", "pi", "opencode"];
+  for (const from of endpoints) for (const to of endpoints) {
+    const session = {...identity, goal_id: goal.goal_id, session_id: "a".repeat(32), session_mode: "managed_runtime",
+      agent_id: from, executor_endpoint_id: from, adapter_kind: from === "codex" ? "codex_app_server" : "oar_runtime",
+      managed_workspace_path: goal.workspace_path, managed_worktree: "/worktrees/project",
+      managed_worktree_registration: "b".repeat(64), status: "ready", updated_at: "revision",
+      upstream_mode: from === "codex" ? "chat" : "default"};
+    const handoff = {managed_agent_id: "writer", goal_id: goal.goal_id, goal_instance_id: goal.goal_instance_id,
+      session_id: session.session_id, from_executor: from, executor: to, confirm_unrestricted: to !== "codex",
+      if_permission_mode: to === "codex" ? "workspace_write" : "unrestricted_explicit",
+      if_session_updated_at: session.updated_at};
+    const request = {...input, session, handoff};
+    if (from === to) {
+      assert.throws(() => admitManagedSessionIdentity(request));
+      continue;
+    }
+    assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
+    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
+      {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"}, {executor: "ark-managed-agent"},
+      {if_permission_mode: "read_only"}, {if_permission_mode: undefined},
+      {confirm_unrestricted: !handoff.confirm_unrestricted}, ...(to === "codex" ? [] : [{subscription_slot: "a"}])]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, handoff: {...handoff, ...change}}));
+    }
+    for (const change of [{status: "busy"}, {active_turn_id: "busy"}, {session_mode: "attached_host"},
+      {managed_worktree_registration: undefined}, {executor_endpoint_id: "other"}, {parked_native_working: {}},
+      {managed_workspace_path: "/other"}, {upstream_mode: "goal"}, {channel_id: "agent.peer"}]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, session: {...session, ...change}}));
+    }
+    assert.throws(() => admitManagedSessionIdentity({...request, goal_active: false}));
+  }
+});
+
 test("a managed work identity is registration-bound and never chosen from the executor or legacy history", () => {
   const goal = {goal_id: "project", goal_instance_id: "original", registered_agents: ["writer", "reviewer"], workspace_path: "/workspace"};
   const input = {goal, goal_active: true, workspace_path: "/workspace", managed_agent_id: "writer"};

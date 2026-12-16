@@ -29,6 +29,10 @@ class ChatTurnAcceptanceReadError(ValueError):
     """An existing Turn could not be verified for admission or replay."""
 
 
+class ChatTurnPreconditionFailed(ValueError):
+    """A different revision won admission before this message was sent."""
+
+
 def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:
     """Return valid recoverable attachments or raise ``QueuedTurnAttachmentRecoveryError``."""
     if value is None:

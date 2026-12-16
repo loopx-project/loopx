@@ -43,9 +43,9 @@ from .chat.goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
-from .chat.ingress_common import ChatTurnAcceptanceReadError
+from .chat.ingress_common import ChatTurnAcceptanceReadError, ChatTurnPreconditionFailed
 from .chat.result_files_api import ChatResultFilesRequestMixin
-from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
+from .capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from .capabilities.native_chat.queue_api import ChatQueueRequestMixin
 from .chat.status_api import ChatStatusRequestMixin
 from .chat.todo_source import review_todo_create
@@ -627,8 +627,15 @@ class ChatRequestHandler(
             return
         try:
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
-            if set(body) - {"message", "client_turn_id", "attachments", "delivery"}:
+            if set(body) - {"message", "client_turn_id", "attachments", "delivery", "if_session_updated_at"}:
                 raise ValueError("unknown turn field")
+            version = body.get("if_session_updated_at")
+            if "if_session_updated_at" in body and (
+                not isinstance(version, str) or not version.strip() or body.get("delivery") is not None
+                or session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
+                or session.get("steward_context") is not None or session.get("project_context") is not None
+            ):
+                raise ValueError("a turn precondition requires a direct managed member message")
             if body.get("delivery") not in (None, "queue"):
                 raise ValueError("delivery must be queue when supplied")
             validate_chat_turn_envelope(body)
@@ -668,6 +675,7 @@ class ChatRequestHandler(
                     session_id=session_id, client_turn_id=client_turn_id,
                     message=message, attachments=attachments,
                     work_dir=cast(Path, context["project"]), objective=runtime_objective,
+                    **({"if_session_updated_at": version} if version is not None else {}),
                 )
             if body.get("client_turn_id"):
                 turn_id = str(turn["turn_id"])
@@ -700,6 +708,10 @@ class ChatRequestHandler(
                 )
                 return
             response = completed.get("response")
+        except ChatTurnPreconditionFailed as exc:
+            self._send_error(str(exc), status=409, error_code="managed_session_conflict",
+                             delivery_state="not_delivered", turn_replay_safe=True)
+            return
         except ChatSessionConfigurationRejectedError as exc:
             self._send_error(str(exc), status=424,
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
@@ -1746,6 +1758,8 @@ class ChatRequestHandler(
             return handle_loopx_request(self, parts[3], apply=True)
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "resume":
             return self._resume_session(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "managed-handoff":
+            return handle_managed_handoff(self, parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "model-settings":
             return self._configure_session_model(parts[3])
         if len(parts) == 4 and parts[:2] == ["api", "actions"] and parts[3] in {"apply", "cancel", "regenerate", "reject", "defer"}:

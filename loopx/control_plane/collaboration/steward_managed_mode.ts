@@ -502,8 +502,9 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
   // native thread exists. Only the normal workspace repair decision permits it.
   if (params.opening_worktree !== undefined) {
     const opening = requireJsonObject(params.opening_worktree, "managed opening");
-    if (params.session != null || params.request != null || params.turn != null
-        || opening.executor !== "agy-cli" || goal.registered_agents.length < 2
+    if (params.session != null || params.request != null || params.turn != null || params.handoff !== undefined
+        || typeof opening.executor !== "string" || !OAR_MANAGED_AGENT_ENDPOINTS.has(opening.executor)
+        || goal.registered_agents.length < 2
         || opening.goal_instance_id !== (goal.goal_instance_id ?? null)
         || typeof opening.session_id !== "string" || !/^[a-f0-9]{32}$/.test(opening.session_id)) {
       throw new EffectRuntimeRequestError("the initial managed workspace requires the original new member Session");
@@ -524,6 +525,30 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         || session.managed_workspace_path !== goal.workspace_path || session.channel_id !== identity.channel_id) {
       throw new EffectRuntimeRequestError("the original managed Agent Session identity is unavailable");
     }
+  }
+  if (params.handoff !== undefined) {
+    const source = requireJsonObject(params.session, "original managed Session");
+    const move = requireJsonObject(params.handoff, "managed executor handoff");
+    const host = managedSessionHostForSession(source);
+    const target = typeof move.executor === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(move.executor);
+    const checkout = source.managed_worktree == null
+      ? goal.registered_agents.length === 1 && source.managed_worktree_registration == null
+      : typeof source.managed_worktree === "string" && hasWorktreeRegistration(source);
+    if (move.goal_id !== goal.goal_id || move.goal_instance_id !== (goal.goal_instance_id ?? null)
+        || move.managed_agent_id !== identity.managed_agent_id
+        || typeof move.session_id !== "string" || !/^[a-f0-9]{32}$/.test(move.session_id)
+        || source.session_id !== move.session_id || source.status !== "ready" || source.active_turn_id != null
+        || typeof move.if_session_updated_at !== "string" || !move.if_session_updated_at
+        || source.updated_at !== move.if_session_updated_at || !checkout || source.parked_native_working != null
+        || (host !== "codex-app-server" && host !== "oar")
+        || source.upstream_mode !== (host === "oar" ? "default" : "chat")
+        || move.from_executor !== source.agent_id || move.executor === source.agent_id
+        || (!target && move.executor !== "codex") || move.confirm_unrestricted !== target
+        || move.if_permission_mode !== (target ? "unrestricted_explicit" : "workspace_write")
+        || (target && move.subscription_slot !== undefined) || params.request != null || params.turn != null) {
+      throw new EffectRuntimeRequestError("handoff requires the unchanged idle managed member and a confirmed local executor");
+    }
+    return {...identity, goal_instance_id: goal.goal_instance_id ?? null, executor: move.executor};
   }
   return {...identity, goal_instance_id: goal.goal_instance_id ?? null};
 }
