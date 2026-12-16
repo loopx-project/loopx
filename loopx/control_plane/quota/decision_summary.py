@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, TypedDict, cast
 
 from dataclasses import dataclass
@@ -281,6 +282,7 @@ def resolve_quota_run_decision(
     task_orchestration_contract: dict[str, Any] | None,
     receipt_bound_replan_phase: ReceiptBoundReplayPhase | None = None,
     receipt_bound_replan_execution_pending: bool = False,
+    periodic_work: dict[str, Any] | None = None,
     vision_initialization_context: dict[str, Any] | None = None,
 ) -> QuotaRunDecision:
     """Apply the ordered final guards for one quota run decision."""
@@ -327,6 +329,13 @@ def resolve_quota_run_decision(
             and settlement_packet.get("settlement_only") is True
             and settlement_packet.get("decision") == receipt_bound_replan_phase.value
         ),
+        "periodic_work": {
+            **periodic_work,
+            "obligation": replan_obligation.get("obligation_id"),
+            "binding": replan_obligation.get("selection_binding"),
+            "triggers": [row.get("kind") if isinstance(row, Mapping) else None
+                         for row in replan_obligation.get("triggers") or ()],
+        } if periodic_work and replan_obligation else None,
         "vision_initialization_context": vision_initialization_context,
         "goal_health_ok": goal_health_ok,
         "inbox_reply_due": inbox_reply_due,

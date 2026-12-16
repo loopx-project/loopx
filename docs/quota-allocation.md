@@ -124,6 +124,20 @@ can occur while a long Todo remains open; it does not count completed Todos.
 TurnEnvelope is not required. These are deterministic thresholds, not random
 averages or counts of model messages, tool calls, or heartbeat wakeups.
 
+When cadence is the only review trigger, review the evidence before executing.
+An explicit, eligible advancement choice in `quota should-run` or `turn run-once`
+can carry both the review and the work in one Turn. This includes a runnable
+Todo created before binding. Follow the projected workspace and claim checks.
+If the route remains appropriate, validate the work and use one Todo-bound
+semantic closeout with the actual delivery classification, evidence and current
+stride decision. Retry the original effect on interruption. A recommendation,
+a planning-only receipt or an outstanding settlement cannot authorize delivery.
+
+仅因周期到期而复盘时，先检查证据。通过上述入口明确选中可执行的推进任务后，
+可以在同一轮复盘并交付，包括绑定前合法新增的任务。仍需通过工作区和认领检查。
+若路线仍然适用，验证成果后，按实际交付类别、证据和本次步幅决策，绑定该任务
+做一次语义结算。中断时按原效果恢复。推荐项、纯规划回执或待结算记录均不授权交付。
+
 When a replan retains an open Todo, managed sessions continue on its existing
 revision. The eighth Turn has no special meaning. Quota sets the cadence and
 admits each new Turn. The Turn controller qualifies execution and settlement

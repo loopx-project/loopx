@@ -511,7 +511,8 @@ def test_due_stride_review_survives_successor_transition_until_decision(
                   "--agent-id", AGENT_ID, "--todo-id", successor["todo_id"],
                   "--turn-instance-id", "stride-due-review",
                   )
-    assert reread["heartbeat_receipt"]["settlement_identity"]["replan_obligation_id"] == obligation["obligation_id"]
+    assert reread["normal_delivery_allowed"] is True
+    assert reread["heartbeat_receipt"]["settlement_identity"]["todo_id"] == successor["todo_id"]
     assert reread["autonomous_replan_obligation"]["obligation_id"] == obligation["obligation_id"]
     assert reread["autonomous_replan_obligation"].get("resolution_mode") != "receipt_bound_replan_settlement"
     assert reread["replan_action_packet"]["stride_control"]["required_on_periodic_review"] is True
@@ -523,7 +524,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
                "--no-global-sync", "--suppress-external-sinks")
     maintenance = (*refresh, "--classification", "local_upgrade_status_updated",
                    "--delivery-outcome", "surface_only")
-    missing_turn = call(*refresh, "--replan-obligation-id", obligation["obligation_id"],
+    missing_turn = call(*refresh, "--todo-id", successor["todo_id"],
         "--classification", "bounded_replan_progress", "--delivery-outcome", "outcome_progress",
         expected_code=1)
     assert "turn_instance_id" in missing_turn["error"]
@@ -540,7 +541,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     assert _heartbeat_receipt_count(runtime, "stride-due-review") == receipt_count
     assert _spend_run_count(runtime) == spend_count
     rejected = call("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-        "--replan-obligation-id", obligation["obligation_id"],
+        "--todo-id", successor["todo_id"],
         "--turn-instance-id", "stride-due-review",
         "--classification", "typed_blocker_writeback", "--delivery-batch-scale", "single_surface",
         "--delivery-outcome", "outcome_gap", "--progress-result-class", "blocked",
@@ -597,7 +598,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     decision_path.write_text(json.dumps({**vision_packet,
         "stride_decision": {**decision, "reference_context_id": rejected_reference}}))
     foreign = call("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-        "--replan-obligation-id", obligation["obligation_id"],
+        "--todo-id", successor["todo_id"],
         "--turn-instance-id", "stride-due-review", "--agent-vision-json", str(decision_path),
         "--classification", "bounded_replan_progress", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--no-global-sync", "--suppress-external-sinks",
@@ -653,15 +654,15 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     decision["reference_context_id"] = current["context_id"]
     decision_path.write_text(json.dumps(vision_packet))
     accepted = call("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-        "--replan-obligation-id", obligation["obligation_id"],
+        "--todo-id", successor["todo_id"],
         "--turn-instance-id", "stride-due-review", "--agent-vision-json", str(decision_path),
         "--classification", "bounded_replan_progress", "--delivery-batch-scale", "implementation",
         "--delivery-outcome", "outcome_progress", "--no-global-sync", "--suppress-external-sinks")
     assert accepted["autonomous_replan_ack"]["semantic_delta"]["accepted"] is True
     persisted = json.loads(Path(accepted["json_path"]).read_text())
     assert persisted["agent_vision"]["stride_decision"] == decision
-    assert persisted["settlement_identity"]["schema_version"] == "quota_settlement_identity_v1"
-    assert persisted["replan_obligation_id"] == obligation["obligation_id"]
+    assert persisted["settlement_identity"]["schema_version"] == "quota_settlement_identity_v0"
+    assert persisted["autonomous_replan_ack"]["semantic_delta"]["obligation_id"] == obligation["obligation_id"]
     assert persisted["settlement_identity"] == replan_identity
     after_write = call(*maintenance)["settlement_recovery"]
     spend = after_write["settlement_owed"]
@@ -727,8 +728,8 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     next_control = next_guard["replan_action_packet"]["stride_control"]
     follow = next_obligation["replan_context"]["decision_followthrough"]
     previous = follow["previous_decision"]
-    assert previous["todo_id"] is None
-    assert previous["replan_obligation_id"] == obligation["obligation_id"]
+    assert previous["todo_id"] == successor["todo_id"]
+    assert previous["stride_decision"]["reference_obligation_id"] == obligation["obligation_id"]
     assert previous["stride_decision"] == decision
     assert follow["execution_and_goal_gain"] == "unknown"
     assert next_control["previous_decision_ref"] == previous["evidence_ref"]
@@ -770,7 +771,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
                      "reference_obligation_id": next_obligation["obligation_id"], "action": "switch"}
     vision_packet = {**vision_packet, "todo_delta": [f"create:{next_successor['todo_id']}"]}
     refresh_args = ("refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-        "--replan-obligation-id", next_obligation["obligation_id"], "--turn-instance-id", "stride-next-review",
+        "--todo-id", next_successor["todo_id"], "--turn-instance-id", "stride-next-review",
         "--agent-vision-json", str(decision_path), "--classification", "bounded_replan_progress",
         "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
         "--no-global-sync", "--suppress-external-sinks")
@@ -795,7 +796,7 @@ def test_due_stride_review_survives_successor_transition_until_decision(
     # A review/citation alone leaves this result pending. Actual subsequent
     # work under the declared next Todo supplies the recorded association.
     call("quota", "spend-slot", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-         "--replan-obligation-id", next_obligation["obligation_id"], "--turn-instance-id", "stride-next-review",
+         "--todo-id", next_successor["todo_id"], "--turn-instance-id", "stride-next-review",
          "--slots", "1", "--source", "heartbeat", "--execute")
     # An unbound observation may name the declared work without claiming a Turn
     # settlement. The public CLI rejects surface-only Turn settlement, but this
