@@ -6,10 +6,13 @@ import {
   useRef,
   useState,
   type RefObject,
+  useContext,
 } from 'react';
 import { pictureUrl } from '../images';
 import { relativePath } from '../paths';
 import { t } from '../i18n';
+import { noteImageKey, type NoteImage } from '../timeline';
+import { ImageQuoteOverlay, PictureQuotes } from './NoteImageThumb';
 import type { LightboxImage } from './Lightbox';
 
 export interface ImageStripProps {
@@ -224,6 +227,7 @@ function FoldImageStrip({
   onOpenGallery: (images: LightboxImage[], index: number) => void;
 }) {
   const [ratios, setRatios] = useState<Record<string, number>>({});
+  const quotedImageNumbers = useContext(PictureQuotes)?.quotedImageNumbers;
   const trackRef = useRef<HTMLDivElement>(null);
   const isSingle = entries.length === 1;
   const tileHeight = isSingle ? FOLD_SINGLE_HEIGHT : FOLD_TILE_HEIGHT;
@@ -279,7 +283,7 @@ function FoldImageStrip({
         <figure className="file-image-tile is-fold-single">
           <button
             type="button"
-            className="file-image-tile-btn"
+            className={`file-image-tile-btn${isQuoted(entry.path, quotedImageNumbers)}`}
             data-testid="image-strip-tile"
             data-image-index={0}
             title={entry.label}
@@ -322,7 +326,7 @@ function FoldImageStrip({
           <figure key={entry.path} className="file-image-tile" data-strip-tile="" role="listitem">
             <button
               type="button"
-              className="file-image-tile-btn"
+              className={`file-image-tile-btn${isQuoted(entry.path, quotedImageNumbers)}`}
               data-testid="image-strip-tile"
               data-image-index={idx}
               title={entry.label}
@@ -369,6 +373,60 @@ function FoldImageStrip({
   );
 }
 
+/** What a tile's class names say while the draft quotes the picture in it. */
+function isQuoted(path: string, quotedImageNumbers?: Map<string, number>): string {
+  return quotedImageNumbers?.has(noteImageKey({ kind: 'file', path })) ? ' img-open is-quoted' : '';
+}
+
+/** One of an answer's pictures on its own: opened at full size, and quoted from its corner. */
+function AnswerPicture({ entry, index, galleryImages, onOpenGallery }: {
+  entry: ReadyEntry;
+  index: number;
+  galleryImages: LightboxImage[];
+  onOpenGallery: (images: LightboxImage[], index: number) => void;
+}) {
+  const quotes = useContext(PictureQuotes);
+  const quoteImage = quotes?.quoteImage;
+  const quotedImageNumbers = quotes?.quotedImageNumbers;
+  const [canOverlay, setCanOverlay] = useState(false);
+  const ref: NoteImage = { kind: 'file', path: entry.path };
+  const quotedNumber = quotedImageNumbers?.get(noteImageKey(ref));
+  const open = (
+    <figure className="file-image">
+      <button
+        type="button"
+        className={`img-open${quotedNumber !== undefined ? ' is-quoted' : ''}`}
+        data-testid="image-single-btn"
+        onClick={() => onOpenGallery(galleryImages, index)}
+        aria-label={t('view.enlargePath', entry.path)}
+        title={entry.label}
+      >
+        <img
+          src={entry.url}
+          alt={entry.shortName}
+          loading="lazy"
+          decoding="async"
+          onLoad={(e) => setCanOverlay(e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56)}
+        />
+      </button>
+    </figure>
+  );
+  if (!quoteImage) return open;
+  return (
+    <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
+      {open}
+      {(canOverlay || quotedNumber !== undefined) && (
+        <ImageQuoteOverlay
+          quotedNumber={quotedNumber}
+          downloadUrl={entry.url}
+          downloadName={entry.path}
+          onQuote={() => quoteImage(ref)}
+        />
+      )}
+    </span>
+  );
+}
+
 function AnswerImageGroup({
   entries,
   missingPaths,
@@ -383,6 +441,7 @@ function AnswerImageGroup({
   onOpenGallery: (images: LightboxImage[], index: number) => void;
 }) {
   const isGrid = entries.length >= 2;
+  const quotedImageNumbers = useContext(PictureQuotes)?.quotedImageNumbers;
 
   if (!isGrid) {
     return (
@@ -392,17 +451,7 @@ function AnswerImageGroup({
         data-image-count={entries.length}
       >
         {entries.map((entry, idx) => (
-          <figure key={entry.path} className="file-image">
-            <button
-              type="button"
-              data-testid="image-single-btn"
-              onClick={() => onOpenGallery(galleryImages, idx)}
-              aria-label={t('view.enlargePath', entry.path)}
-              title={entry.label}
-            >
-              <img src={entry.url} alt={entry.shortName} loading="lazy" decoding="async" />
-            </button>
-          </figure>
+          <AnswerPicture key={entry.path} entry={entry} index={idx} galleryImages={galleryImages} onOpenGallery={onOpenGallery} />
         ))}
         {missingPaths.map((p) => (
           <figure key={p} className="file-image missing">
@@ -440,7 +489,7 @@ function AnswerImageGroup({
             <figure key={entry.path} className="file-image-grid-tile" role="listitem">
               <button
                 type="button"
-                className="file-image-grid-btn"
+                className={`file-image-grid-btn${isQuoted(entry.path, quotedImageNumbers)}`}
                 data-testid="image-grid-tile"
                 data-image-index={idx}
                 title={entry.label}
@@ -562,7 +611,7 @@ export function ImageStrip({ paths, roots, load, onOpenGallery, variant = 'answe
   );
 
   const galleryImages = useMemo<LightboxImage[]>(
-    () => readyEntries.map((item) => ({ url: item.url, name: item.path, label: item.shortName })),
+    () => readyEntries.map((item) => ({ url: item.url, name: item.path, label: item.shortName, quoteImage: { kind: 'file', path: item.path } })),
     [readyEntries],
   );
 

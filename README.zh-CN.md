@@ -13,7 +13,7 @@
 
 [![Local first](https://img.shields.io/badge/control--plane-local--first-brightgreen.svg)](docs/public-private-boundary.md) [![Loop Agents](https://img.shields.io/badge/status-loop%20agents%20supported-brightgreen.svg)](docs/product/release-readiness.md) [![GitHub contributors](https://img.shields.io/github/contributors-anon/loopx-project/loopx?color=blue)](https://github.com/loopx-project/loopx/graphs/contributors) [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/XmGgQyCFZd) [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/loopx-project/loopx)
 
-[快速上手](#快速开始) · [为什么需要 LoopX](#为什么需要-loopx) · [7×24 常驻架构](#always-on-agents) · [看看实际使用](#看看-loopx-如何工作) · [证据与案例](#证据) · [参与贡献](#贡献) · [文档](https://loopx-project.github.io/loopx/docs/) · [English](README.md) · [日本語](README.ja.md)
+[快速上手](#快速开始) · [为什么需要 LoopX](#为什么需要-loopx) · [7×24 常驻架构](#always-on-agents) · [看看实际使用](#看看-loopx-如何工作) · [证据与案例](#证据) · [参与贡献](#贡献) · [官网](https://loopx-project.github.io/loopx/) · [文档](https://loopx-project.github.io/loopx/docs/) · [博客](https://loopx-project.github.io/loopx/blog/) · [English](README.md) · [日本語](README.ja.md)
 
 </div>
 
@@ -64,7 +64,7 @@ LoopX 会按需把它变成可见的任务、决策门和证据。Claude Code �
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
-- **2026-12-15 · [在 Workbench 跟进交接](https://github.com/loopx-project/loopx/pull/11386)** — 打开托管会话就能看到最新消息，向上翻看此前的工作。[切换执行器](https://github.com/loopx-project/loopx/pull/11383)时保留输入框里的草稿。
+- **2026-12-15 · [LoopX 2.4.3 与 Workbench 一起发布](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)** — [打开托管会话](https://github.com/loopx-project/loopx/pull/11386)就能看到最新消息，[切换执行器](https://github.com/loopx-project/loopx/pull/11383)时保留草稿。桌面版已包含 Workbench。只装了 CLI 的用户可[单独安装 Workbench](docs/product/releases/v2.4.3.md#安装与升级)。
 - **2026-12-07 · 🌳 [用 Verify Tree 把用户目标和验收测试连起来](docs/architecture/rfcs/ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.zh-CN.md)** — 如果额度已扣，但回执丢了，重试会再扣一次吗？[看这条测试](https://github.com/loopx-project/loopx/blob/c995763a0876e1a33d8169069a21b89535b38a7c/tests/verify_tree/test_nextgen_quota_settlement_tree.py#L631-L650)如何重发同一请求，验证同一轮只扣一次额度。
 - **2026-12-06 · 🖥️ [LoopX 2.4.2 发布，Workbench 接入目标主对话](https://github.com/loopx-project/loopx/releases/tag/v2.4.2)** — 在目标主对话里审阅 Agent 提交的操作，跟进同一条待办，查看交付报告。[启动 Workbench](apps/workbench/README.md#统一启动命令)。
 - **2026-11-01 · 📘 [面向 7×24 Agent 的渐进式上下文交付](https://loopx-project.github.io/loopx/blog/zh/context-delivery/)** — 受 Compaction 周期约束的结构化差分与按需视图在 213 次模型唤醒中将单层渐进载荷降至原文 `32.5%`，112 次同周期续跑的叠加首读入口降至 `3.0%` 正文 / `5.0%` 含封装，同时保留压缩失配时原子回切完整基线的能力。

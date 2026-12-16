@@ -98,6 +98,7 @@ export interface ManagerHistoryPage {
 }
 
 export interface ManagerSessionSnapshot {
+  managerTail?: string;
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
   historyPage: ManagerHistoryPage | null;
@@ -239,7 +240,7 @@ export async function openManagerSession(
   signal?: AbortSignal,
   agentId?: string,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
+): Promise<ManagerSessionSnapshot & { sessionId: string }> {
   const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST',
     headers: !agentId && hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
@@ -250,9 +251,7 @@ export async function openManagerSession(
   const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
   return {
     sessionId: created.session_id,
-    messages: snapshot.messages,
-    activeTurn: snapshot.activeTurn,
-    historyPage: snapshot.historyPage,
+    ...snapshot,
   };
 }
 
@@ -379,7 +378,7 @@ export async function switchManagerAgent(
   agentId: string,
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
+): Promise<ManagerSessionSnapshot & { sessionId: string }> {
   const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
 
@@ -752,7 +751,7 @@ export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
-  options: { limit?: number; cursor?: string | null; goalId?: string } = {},
+  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
   const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
   const params = managerHistoryQuery(options);
@@ -768,9 +767,50 @@ export async function readManagerSessionSnapshot(
     }
   }
   if (options.goalId) requireGoalCoordinator(snapshot.session, sessionId, options.goalId);
+  const active = parseManagerActiveTurn(sessionId, snapshot);
+  if (options.afterTurnId && !options.goalId && active && active.turnId !== options.afterTurnId
+    && !isManagerTail(sessionId, snapshot, active)) {
+    throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+  }
+  return parseSessionPage(snapshot, active, options.goalId);
+}
+
+/** Passive reads must never negotiate an older Core down to unbounded history. */
+export async function refreshManagerTail(
+  token: string | undefined, sessionId: string, signal: AbortSignal, known?: string,
+): Promise<ManagerSessionSnapshot | null> {
+  const path = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}?${managerHistoryQuery({})}`;
+  const snapshot = await call<Record<string, unknown>>(token, path, {
+    signal, cache: 'no-store', headers: known ? { 'X-LoopX-If-Manager-Tail': known } : {},
+  });
+  if (known && snapshot.ok === true && snapshot.session_id === sessionId && snapshot.unchanged_manager_tail === known) return null;
+  const active = parseManagerActiveTurn(sessionId, snapshot);
+  return isManagerTail(sessionId, snapshot, active) ? parseSessionPage(snapshot, active) : null;
+}
+
+function isManagerTail(sessionId: string, snapshot: Record<string, unknown>, active: ManagerActiveTurn | null): boolean {
+  const session = snapshot.session as Record<string, unknown> | null;
+  if (snapshot.ok !== true || session?.session_id !== sessionId
+    || session.managed_agent_id != null || session.status === 'closed' || !Array.isArray(snapshot.messages)
+    || snapshot.messages.length > DEFAULT_MANAGER_HISTORY_LIMIT) return false;
+  // Only Core can identify the selected private steward. The literal local
+  // channel is also available on older paged services without read hints.
+  if (session.channel_id !== 'manager' && (session.goal_id !== 'loopx-manager' || !tailMarker(snapshot))) return false;
+  return !active || ((session.active_turn_id == null || session.active_turn_id === active.turnId)
+    && active.eventsPath === buildManagerTurnEventsPath(sessionId, active.turnId));
+}
+
+function tailMarker(snapshot: Record<string, unknown>): string | undefined {
+  const marker = snapshot.manager_tail;
+  return typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) ? marker : undefined;
+}
+
+function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
+  const marker = tailMarker(snapshot);
   return {
-    messages: parseManagerHistory(snapshot.messages, { goalId: options.goalId }),
-    activeTurn: parseManagerActiveTurn(sessionId, snapshot),
+    ...(marker && { managerTail: marker }),
+    messages: parseManagerHistory(snapshot.messages, { goalId }),
+    activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
   };
 }

@@ -1065,6 +1065,7 @@ class ArkMaHttpClient:
         text: str,
         session_thread_id: str | None,
         deadline: float | None,
+        content_blocks: Sequence[Mapping[str, Any]] | None = None,
     ) -> str | None:
         request_id = f"loopx_{uuid.uuid4().hex[:16]}"
         extra_headers: dict[str, str] = {
@@ -1072,9 +1073,13 @@ class ArkMaHttpClient:
             "X-Request-Id": request_id,
             **self._model_auth_headers(),
         }
+        content: list[dict[str, Any]] = [
+            dict(block) for block in (content_blocks or ()) if isinstance(block, Mapping)
+        ]
+        content.append({"type": "text", "text": text})
         event_item: dict[str, Any] = {
             "type": "user.message",
-            "content": [{"type": "text", "text": text}],
+            "content": content,
         }
         if session_thread_id and session_thread_id.strip():
             event_item["session_thread_id"] = session_thread_id.strip()
@@ -1163,6 +1168,7 @@ class ArkMaHttpClient:
         max_tool_rounds: int | None = None,
         launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
         tool_receipt_dir: Path | None = None,
+        content_blocks: Sequence[Mapping[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ArkMaClientError(
@@ -1189,6 +1195,7 @@ class ArkMaHttpClient:
                 text=text,
                 session_thread_id=session_thread_id,
                 deadline=deadline,
+                content_blocks=content_blocks,
             )
         if anchor_event_id and on_anchor is not None:
             on_anchor(anchor_event_id)

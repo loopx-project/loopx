@@ -617,10 +617,10 @@ def _check_captured_turn_sources(run, tmp_path, expected, archived, plan, naviga
     check_opening(render("third", "after-compaction"))
 
 
-def _choice_fixture():
+def _choice_fixture(count=10):
     decision = payload()
     rows = decision["planning_horizon"]["core_goal"]["acceptance_contract"]["outcome_requirements"]["outcomes"]
-    for index in range(1, 10):
+    for index in range(1, count):
         row = copy.deepcopy(rows[0])
         rows.append({**row, "id": f"outcome-{index}", "todo_ids": [f"todo_{index}"]})
     decision["planning_horizon"]["core_goal"]["objective"] = "Complete the repairs."
@@ -632,35 +632,40 @@ def _choice_fixture():
     return decision
 
 
-def _choice_payload(root, decision, host="codex-app-server"):
+def _choice_payload(root, decision, host="codex-app-server", *, local_member=None):
     from loopx.cli_commands.turn_action_selection import _choice_prompt
 
     args = argparse.Namespace(goal_id=decision["goal_id"], agent_id="agent", turn_instance_id="choice", host=host)
     ids = ("todo_work", "todo_8") if host != "codex-cli" else ()
-    prompt = _choice_prompt(args, decision, root / "registry.json", root, None, automatic_ids=ids)
+    if local_member is None:
+        local_member = host == "codex-app-server"
+    prompt = _choice_prompt(args, decision, root / "registry.json", root, None, automatic_ids=ids,
+                            local_member=local_member)
     return json.loads(prompt.split("\n", 1)[1])
 
 
-@pytest.mark.parametrize("host", ["codex-app-server", "codex-cli"])
+@pytest.mark.parametrize("host", ["codex-app-server", "codex-cli", "oar"])
 def test_turn_choice_shares_progressive_requirements_and_exact_filtered_readback(tmp_path, monkeypatch, host):
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
-    decision = _choice_fixture()
+    decision = _choice_fixture(count=40)
     before = copy.deepcopy(decision)
-    inline = _choice_payload(tmp_path, decision, host)
+    inline = _choice_payload(tmp_path, decision, host, local_member=host != "codex-cli")
     assert not (tmp_path / "context-delivery").exists()
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
-    view = _choice_payload(tmp_path, decision, host)
+    view = _choice_payload(tmp_path, decision, host, local_member=host != "codex-cli")
     assert decision == before
+    assert len(json.dumps(inline, separators=(",", ":")).encode()) > 185000
+    assert len(json.dumps(view).encode()) < 64000
     assert len(json.dumps(view)) < len(json.dumps(inline)) // 2
     assert {k: view[k] for k in inline if k != "planning_horizon"} == {
         k: v for k, v in inline.items() if k != "planning_horizon"}
     assert view["planning_horizon"]["core_goal"]["objective"] == "Complete the repairs."
     rows = view["planning_horizon"]["core_goal"]["acceptance_contract"]["outcome_requirements"]["outcomes"]
-    if host == "codex-app-server":
+    if host != "codex-cli":
         assert view["automatic_todo_ids"] == ["todo_work", "todo_8"]
         assert [row["todo_id"] for row in view["action_portfolio"]["suggested_actions"]] == ["todo_work"]
         assert "requirements" not in rows[9]
-    for index in (0, 8 if host == "codex-app-server" else 9):
+    for index in (0, 8 if host != "codex-cli" else 9):
         requirement = rows[index]["requirements"][0]
         assert requirement["description"] == "Preserve this final requirement."
         assert requirement["agent_review"]["conclusion"] == "unmet"
@@ -690,7 +695,7 @@ def test_choice_keeps_full_view_when_transport_is_unavailable_or_unnecessary(tmp
     assert _choice_payload(tmp_path, small)["planning_horizon"] == small["planning_horizon"]
     large = _choice_fixture()
     assert _choice_payload(tmp_path, large, "oar")["planning_horizon"] == large["planning_horizon"]
-    assert _choice_payload(tmp_path, large, "ark-managed-agent")["planning_horizon"] == {
+    assert _choice_payload(tmp_path, large, "ark-managed-agent", local_member=True)["planning_horizon"] == {
         "objective": "Complete the repairs.", "work_items": None}
     assert not (tmp_path / "context-delivery").exists()
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")

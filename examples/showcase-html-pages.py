@@ -963,16 +963,57 @@ def css(*, shared_asset: bool = False) -> str:
     ).replace("__SOURCE_WRAP__", source_wrap)
 
 
-def html_head(title: str, *, current: Path | None = None, shared_asset: bool = False) -> str:
+SITE_URL = "https://loopx-project.github.io/loopx/"
+SOCIAL_PREVIEW_URL = f"{SITE_URL}social-preview.png"
+
+
+def showcase_public_url(path: Path) -> str:
+    return f"{SITE_URL}{path.relative_to(REPO_ROOT).as_posix()}"
+
+
+def html_head(
+    title: str,
+    *,
+    description: str,
+    lang: str,
+    current: Path,
+    en_path: Path,
+    zh_path: Path,
+    og_type: str = "website",
+    shared_asset: bool = False,
+) -> str:
+    canonical = showcase_public_url(current)
+    en_url = showcase_public_url(en_path)
+    zh_url = showcase_public_url(zh_path)
+    og_locale = "zh_CN" if lang == "zh" else "en_US"
     stylesheet = (
         f'  <link rel="stylesheet" href="{esc(rel_href(current, SHARED_STYLESHEET))}">'
-        if shared_asset and current is not None
+        if shared_asset
         else f"  <style>{css()}</style>"
     )
     return f"""<head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{esc(title)}</title>
+  <meta name="description" content="{esc(description)}">
+  <link rel="canonical" href="{esc(canonical)}">
+  <link rel="alternate" hreflang="en" href="{esc(en_url)}">
+  <link rel="alternate" hreflang="zh-CN" href="{esc(zh_url)}">
+  <link rel="alternate" hreflang="x-default" href="{esc(en_url)}">
+  <meta property="og:type" content="{esc(og_type)}">
+  <meta property="og:site_name" content="LoopX">
+  <meta property="og:locale" content="{esc(og_locale)}">
+  <meta property="og:title" content="{esc(title)}">
+  <meta property="og:description" content="{esc(description)}">
+  <meta property="og:url" content="{esc(canonical)}">
+  <meta property="og:image" content="{esc(SOCIAL_PREVIEW_URL)}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="{esc(title)}">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{esc(title)}">
+  <meta name="twitter:description" content="{esc(description)}">
+  <meta name="twitter:image" content="{esc(SOCIAL_PREVIEW_URL)}">
   <link rel="icon" href="data:,">
 {stylesheet}
 </head>"""
@@ -1110,9 +1151,12 @@ def render_case_page(case: dict[str, Any], lang: str, primary: bool) -> str:
     diagram = control_diagram(case, lang) if frontend.get("show_control_diagram", True) else ""
     if shared_assets:
         diagram = " ".join(line.strip() for line in diagram.splitlines() if line.strip())
+    en_case_path = case_html_path(case, "en")
+    zh_case_path = case_html_path(case, "zh")
+    description = f"{headline} {table['proof_point']}".strip()
     return f"""<!doctype html>
 <html lang="{esc(ui(lang, "html_lang"))}">
-{html_head("LoopX Showcase: " + title, current=output, shared_asset=shared_assets)}
+{html_head("LoopX Showcase: " + title, description=description, lang=lang, current=output, en_path=en_case_path, zh_path=zh_case_path, og_type="article", shared_asset=shared_assets)}
 <body>
 <div class="gh">
   <div class="grain"></div>
@@ -1208,9 +1252,19 @@ def render_index(cases: list[dict[str, Any]], lang: str) -> str:
     alternate = index_path("en" if lang == "zh" else "zh")
     primary_cards = "\n".join(index_card(case, current, lang) for case in primary)
     appendix_cards = "\n".join(index_card(case, current, lang) for case in appendix)
+    page_title = (
+        "LoopX 案例集与工程实践 · Showcase & Good Case"
+        if lang == "zh"
+        else "LoopX " + ui(lang, "index_title")
+    )
+    description = (
+        f"{ui(lang, 'index_subtitle')} LoopX 跨会话保留目标、决策门、待办、认领、配额、运行历史与验证证据。"
+        if lang == "zh"
+        else f"{ui(lang, 'index_subtitle')} LoopX preserves goals, gates, todos, claims, quota, run history, and evidence outside any single agent session."
+    )
     return f"""<!doctype html>
 <html lang="{esc(ui(lang, "html_lang"))}">
-{html_head("LoopX " + ui(lang, "index_title"))}
+{html_head(page_title, description=description, lang=lang, current=current, en_path=index_path("en"), zh_path=index_path("zh"))}
 <body>
 <div class="gh">
   <div class="grain"></div>

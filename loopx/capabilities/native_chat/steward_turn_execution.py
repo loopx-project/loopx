@@ -456,6 +456,8 @@ def execute_steward_turn(
         raise ValueError("native Ark Managed Agent work requires the ark-managed-agent host")
     if not local_session and not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError("native steward work requires the original Codex app-server or Antigravity adapter")
+    # Only an admitted local member can recover the selector's private Quota capture.
+    local_reader = managed_native and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
     registry_path, runtime_root = native_goal_source(host.controller, str(actor["goal_id"]))
 
     original_thread = getattr(adapter, "upstream_thread_id", None)
@@ -802,14 +804,15 @@ def execute_steward_turn(
                     allow_local_capture_reader=False,
                 )
             )
-        local_inbox = managed_native and isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend
+        local_inbox = local_reader and not (
+            isinstance(adapter, CodexAppServerAdapter) and adapter.uses_oar_backend)
         # A read-only review can separate two work Turns on the same thread.
         # Bind its Inbox to the actual review policy, never the last task grant.
         delivery_policy = observation_policy() if local_inbox and dispatch_governance else managed_policy
         deliver_model_input = None
         prepare_inbox = None
         progressive = compare = False
-        local_session = managed_turn and local_inbox and not remote_only_ma
+        local_session = bool(managed_turn and local_inbox and not remote_only_ma)
         file_session = (managed_turn and delivery_policy is not None and isinstance(original_thread, str)
                         and bool(original_thread)
                         and isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)))
@@ -869,7 +872,7 @@ def execute_steward_turn(
             try:
                 prompt += managed_inbox_read(actor=actor, authority=authority, registry_path=registry_path,
                                              runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
-                                             bulk_context_reader=local_session and
+                                             bulk_context_reader=local_session and isinstance(adapter, CodexAppServerAdapter) and
                                                  getattr(adapter.session, "bulk_context_reader", False) is True,
                                              prepare_context=prepare_inbox, receiver=receiver,
                                              work_turn_key=(native_request.get("turn_key")
@@ -979,6 +982,10 @@ def execute_steward_turn(
                 if filter_answer and sink_fn is not None
                 else sink_fn
             )
+            if managed_native:
+                from .managed_handoff import delivered_context, previous_context
+
+                prompt = previous_context(host.store, host.store.load_session(session_id) or {}, adapter, prompt)
             if managed_native and dispatch_governance:
                 response = as_mapping(typed_adapter.start_native_task_turn(
                     prompt, invocation_sink, observation_policy(),
@@ -1016,6 +1023,8 @@ def execute_steward_turn(
                     )
                 else:
                     response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
+            if managed_native:
+                delivered_context(adapter)
         finally:
             guard_owner._launch_guard = previous_guard
         current(None, allow_settled_self_release=not report_work)
@@ -1276,6 +1285,7 @@ def execute_steward_turn(
                 (lambda tid, fresh: current_advancement_choice(
                     host.store, host.controller, dict(actor), revisions, tid, fresh,
                 )) if revisions is not None else None,
+                local_reader=local_reader,
             )
 
         def run_primary_turn() -> None:

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import run_json_cli_inprocess
 from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors, pump_steward_monitors
 from test_original_task_entry import (
     cart_host as cart_host,
@@ -57,37 +58,13 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert not pump_managed_session_monitors(controller)
     assert f"session.{sid}" in controller._steward_monitor_next_check
     assert request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": "codex", "continue_goal": True})[0] == 200
-    import subprocess
-    import sys
-
-    approved = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.entrypoint",
-            "--registry",
-            str(controller.registry_path),
-            "--runtime-root",
-            str(runtime),
-            "configure-goal",
-            "--goal-id",
-            "cart-repair",
-            "--write-scope",
-            "**",
-            "--boundary-authority-scope",
-            "**",
-            "--boundary-authority-source",
-            "owner-approved-exercise",
-            "--boundary-authority-decision-id",
-            "cart-workspace",
-            "--execute",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
+    code, approved = run_json_cli_inprocess(
+        "configure-goal", "--goal-id", "cart-repair", "--write-scope", "**",
+        "--boundary-authority-scope", "**", "--boundary-authority-source", "owner-approved-exercise",
+        "--boundary-authority-decision-id", "cart-workspace", "--execute",
+        registry_path=controller.registry_path, runtime_root=runtime,
     )
-    assert approved.returncode == 0, approved.stdout + approved.stderr
+    assert code == 0 and approved["ok"], approved
 
     todo_id = ids["todo_ids"][0]
     cart_path = project / "cart.py"
