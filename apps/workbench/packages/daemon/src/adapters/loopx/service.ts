@@ -348,10 +348,10 @@ export class LoopxService implements LoopxHooks {
       const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
       if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
     }
+    const reserved = (sessionId: string) => this.managedUpstream.has(sessionId) || this.bindings.get(sessionId) !== null;
     for (const session of sessions) {
-      if (this.managedUpstream.has(session.sessionId)) continue;
       const info = session.loopx;
-      if (!info || info.missing || info.source === 'workbench' || this.bindings.get(session.sessionId) !== null) continue;
+      if (!info || info.missing || info.source === 'workbench' || reserved(session.sessionId)) continue;
       let thread = manager.threadOfSession(session.agent, session.sessionId);
       if (!thread) {
         // An incomplete Core scan cannot establish that this upstream is free to import.
@@ -375,6 +375,10 @@ export class LoopxService implements LoopxHooks {
       if (!adapter || !goalAgentId) continue;
       let registered: string | undefined;
       const root = await registeredGoalRoot(info.goalId, this.cli).catch(() => null);
+      // Import and registry reads can yield to a promotion, a Core takeover or a new session owner.
+      // Leave a changed mapping for the next scan instead of applying this scan to either thread.
+      if (reserved(session.sessionId) || this.bindings.get(thread.id)
+        || manager.threadOfSession(session.agent, session.sessionId)?.id !== thread.id) continue;
       try { if (root) registered = realpathSync(root); } catch { /* no verified project */ }
       if (registered && !isWithinWorkdirs(registered, this.deps.dirs.all())) registered = undefined;
       const workspace = registered ?? thread.cwd;
