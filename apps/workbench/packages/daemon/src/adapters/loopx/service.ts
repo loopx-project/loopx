@@ -10,7 +10,7 @@ import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, workspaceRef, type GoalDraft } from './core.js';
 import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
@@ -871,10 +871,12 @@ export class LoopxService implements LoopxHooks {
   /**
    * Shared Goal workspace boundary verification:
    * - Any caller- or thread-supplied `cwd` must exist and lie inside `allowedWorkdirs` (`allowedDir`).
+   * - New bindings honor a Stop observed here. Existing controller profiles use this for path
+   *   validation only and retain Core's launch checks.
    * - The Goal's registered project root must be readable from the configured registry, exist, and lie
    *   inside `allowedWorkdirs` (`isWithinWorkdirs`), and every supplied `cwd` must match that exact root.
    */
-  private async resolveGoalWorkspace(goalId: string, candidateCwds: unknown[] = []): Promise<string> {
+  private async resolveGoalWorkspace(goalId: string, candidateCwds: unknown[], { requireActive = true } = {}): Promise<string> {
     const checkedCwds: string[] = [];
     for (const cwd of candidateCwds) {
       if (cwd !== undefined && cwd !== null && cwd !== '') {
@@ -884,10 +886,16 @@ export class LoopxService implements LoopxHooks {
     if (!this.cli.registry) {
       throw new HttpError(503, '没有配置 LoopX registry，读不到这个 Goal 的工作目录', { code: 'goal_root_unknown' });
     }
-    const root = await registeredGoalRoot(goalId, this.cli).catch(() => null);
-    if (!root) {
+    const project = await registeredGoalWorkspace(goalId, this.cli).catch(() => null);
+    if (!project) {
       throw new HttpError(409, 'registry 里读不到这个 Goal 的工作目录', { code: 'goal_root_unknown' });
     }
+    // Stop can complete after status and before this lookup. Older Core versions
+    // omit activation here, so the original status check still applies.
+    if (requireActive && project.activation !== undefined && project.activation !== 'active') {
+      throw new HttpError(409, '这个 Goal 当前不是活跃状态', { code: 'goal_not_active' });
+    }
+    const { root } = project;
     let workspace: string;
     try {
       workspace = realpathSync(root);
@@ -1472,7 +1480,7 @@ export class LoopxService implements LoopxHooks {
         || (contextStrategy !== undefined && contextStrategy !== 'off')) {
       throw new HttpError(400, 'controller_profile_invalid', { code: 'controller_profile_invalid' });
     }
-    const project = await this.resolveGoalWorkspace(binding.goalId, [binding.workspace]);
+    const project = await this.resolveGoalWorkspace(binding.goalId, [binding.workspace], { requireActive: false });
     let workspace: string;
     let validator: string | undefined;
     try {
@@ -1533,7 +1541,7 @@ export class LoopxService implements LoopxHooks {
       const adapter = this.deps.adapters.get(thread.agent);
       const configDir = (await adapter?.sessionLocation?.(null, thread.cwd))?.configDir;
       if (adapter?.id !== 'codex' || configDir !== reviewed.configDir
-        || await this.resolveGoalWorkspace(binding.goalId, [binding.workspace]) !== reviewed.profile.project
+        || await this.resolveGoalWorkspace(binding.goalId, [binding.workspace], { requireActive: false }) !== reviewed.profile.project
         || this.bindings.get(threadId) !== binding) throw new HttpError(409, 'The reviewed Goal conversation changed');
       try {
         writeFileSync(started, '', { flag: 'wx', mode: 0o600, flush: true });
