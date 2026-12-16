@@ -15,6 +15,7 @@ import re
 from typing import Any, cast
 
 from ..quota.execution_prompt_rules import (
+    DELIVERY_APPROVAL_RULE,
     CHECKPOINTED_WRITE_APPROVAL_RULE as CHECKPOINTED_WRITE_APPROVAL_RULE,
     GOAL_ACCEPTANCE_READ_RULE as GOAL_ACCEPTANCE_READ_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE as HOST_RESULT_VISION_DELTA_GUIDANCE,
@@ -528,7 +529,7 @@ def render_prompt(
             "when its contract allows it. Obey every supplied write scope, workspace "
             "restriction, approval boundary and stop condition. Checkpointed approval "
             "covers only active_write_scope; other approval gates remain.\n"
-            f"{TURN_EXECUTION_BOUNDARY_RULE}\n"
+            f"{TURN_EXECUTION_BOUNDARY_RULE} {DELIVERY_APPROVAL_RULE}\n"
             f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
             f"{WORKFLOW_SKILLS_ROUTING_RULE}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
@@ -597,7 +598,7 @@ def render_prompt(
         "Do not repeat reads already fulfilled in work_context. Write only inside write_scope, "
         "and obey workspace_guard and all supplied boundary restrictions and stop conditions. "
         "Checkpointed approval covers only its active_write_scope; other approval gates remain. "
-        "Do not infer authority from other prose. "
+        f"Do not infer authority from other prose. {DELIVERY_APPROVAL_RULE} "
         "User notification policy does not grant or cancel execution authority. "
         "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
         "when present; alternatives and capability intents do not override admission or scope. "

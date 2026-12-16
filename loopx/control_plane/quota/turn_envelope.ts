@@ -222,12 +222,11 @@ export function projectTurnBoundary(payload: JsonObject): JsonObject {
   if (Object.keys(adapter).length > 0) result.adapter = pickNonNull(adapter, ["kind", "status"]);
   // These are resolved restrictions, not display summaries. Preserve literal
   // paths, every clause and explicit empty lists; budget warnings cannot trim
-  // an approval requirement or turn a path into a different glob.
-  for (const field of ["write_scope", "available_capabilities", "requires_parent_approval", "guards"]) {
+  // a restriction or turn a path into a different glob.
+  for (const field of ["write_scope", "available_capabilities", "guards"]) {
     if (Array.isArray(source[field])) result[field] = structuredClone(source[field]);
   }
-  // Carry the already resolved approval from quota; dropping it leaves only
-  // the bootstrap approval requirement and strands authorized execution.
+  // Only active, scoped write approvals are carried forward.
   const approved = checkpointedBoundaryAuthority(source);
   if (approved) result.checkpointed_boundary_authority = approved;
   // Effective automation is already resolved for this Goal/Agent. Keep the
@@ -853,8 +852,16 @@ export function completeHostSource(request: JsonObject): {decision: JsonObject; 
   // admitted decision. Reuse the producer's projection, including writeback
   // and execution conditions, rather than maintaining a second field list.
   const projection = turnActionProjection(decision);
-  if (signature.source_hash !== canonicalHash(turnEnvelopeActionSignatureDocument(projection))) {
-    throw new EffectRuntimeRequestError("complete Turn executor projection differs from admitted source");
+  const expected = turnEnvelopeActionSignatureDocument(projection);
+  if (signature.source_hash !== canonicalHash(expected)) {
+    // Verify an already signed pre-upgrade envelope against the original
+    // decision. The retired field never enters the returned projection.
+    const legacy = object(decision.goal_boundary).requires_parent_approval;
+    if (!Array.isArray(legacy) || signature.source_hash !== canonicalHash({
+      ...expected, boundary: {...object(expected.boundary), requires_parent_approval: legacy},
+    })) {
+      throw new EffectRuntimeRequestError("complete Turn executor projection differs from admitted source");
+    }
   }
   return {decision, projection};
 }

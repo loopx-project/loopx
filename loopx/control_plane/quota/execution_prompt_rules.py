@@ -46,6 +46,12 @@ TURN_EXECUTION_BOUNDARY_RULE = (
     "Obey execution_policy and task_orchestration_contract when supplied. "
 )
 
+DELIVERY_APPROVAL_RULE = (
+    "Do not ask again when current approval covers the exact public-safe branch push or PR creation/update. "
+    "Honor current denials and revocations. Local write access grants no publication. "
+    "Keep separate gates for merge, release, deployment and production."
+)
+
 CHECKPOINTED_WRITE_APPROVAL_RULE = (
     "The boundary's checkpointed_boundary_authority records existing write approval "
     "only within its active_write_scope. It satisfies the write approval requirement "
