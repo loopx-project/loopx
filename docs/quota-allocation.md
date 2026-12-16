@@ -117,12 +117,31 @@ automatic execution.
 写回沿原结算计划收尾，仍支持符合条件的免扣额收尾。扣额责任方因窗口已满拒绝扣额时，
 等额度恢复后重试同一笔结算。Owner Stop 和零算力暂停自动执行。
 
-The product and benchmark runners default to review after **6 settled effective
+The product and benchmark runners default to autonomous replanning after **6 settled effective
 work Turns** in both standard and fine-grained modes. This changes the previous
-product threshold of five Turns and benchmark threshold of three Turns. Review
+product threshold of five Turns and benchmark threshold of three Turns. Replanning
 can occur while a long Todo remains open; it does not count completed Todos.
 TurnEnvelope is not required. These are deterministic thresholds, not random
 averages or counts of model messages, tool calls, or heartbeat wakeups.
+
+When a replan retains an open Todo, managed sessions continue on its existing
+revision. The eighth Turn has no special meaning. Quota sets the cadence and
+admits each new Turn. The Turn controller qualifies execution and settlement
+evidence. The managed host wakes the session and dispatches one admitted step.
+If a later attempt on the same revision survives a missing chat receipt,
+dispatch waits for the missing evidence. Restoring the receipt lets the
+controller check the next step without replaying the earlier work.
+Explicit budgets, stops, leases and retry limits still apply. Persisted
+`periodic_review_due` and `.review.N` identifiers remain readable. Here they
+refer to autonomous replanning, separate from PR and inbox material reviews.
+
+自主重规划保留当前 Todo 时，托管会话沿用原修订继续推进。第八轮没有额外的
+等待或重规划。Quota 决定周期与每轮准入，Turn Controller 核验执行和结算证据，
+托管宿主唤醒会话并调度获准的一步。显式预算、停止、租约和重试限制仍然有效。
+若同一修订仍有后续尝试记录，但中间的聊天回执缺失，托管会话暂停派发。
+恢复原回执后，控制器重新核验下一步，避免重放已完成的工作。
+历史标识 `periodic_review_due` 和 `.review.N` 保持可读，此处指自主重规划，
+与 PR 评审、收件箱材料审阅相互独立。
 
 The shared TypeScript history owner counts distinct, settled work Turns for the
 same Agent after its latest accepted replan acknowledgement. An accepted negative
@@ -255,6 +274,19 @@ invoke this controller or maintain that counter. `run-once` executes one Turn;
 an outer caller still owns repeated execution. A completed-Todo threshold, a
 per-Turn path declaration, and a same-Todo continuation budget are different
 controls.
+
+For a rejected autonomous replan, the Turn controller first verifies the
+original execution, journal and absence of committed effects. Quota compares
+the delivered context with the current context for the same obligation.
+An unchanged basis or an uncertain outcome blocks a new attempt. On the first
+confirmed rejection with changed evidence, the managed host honors a fresh
+`run_now` without adding a minute. Quiet waits and repeated attempts retain
+their backoff. The configured minimum interval and compute window still apply.
+
+自主重规划被拒后，Turn Controller 先核对原执行记录和日志，确认没有已提交的效果。
+Quota 比较同一义务下已交付的依据和当前依据。依据未变或执行结果未知时，不能
+重新派发。首次明确被拒且依据变化时，托管宿主按新的 `run_now` 执行，不再额外
+等待一分钟。普通等待与连续尝试仍保留退避，最小执行间隔和算力窗口继续生效。
 
 ### Receipt-backed settlement progress
 

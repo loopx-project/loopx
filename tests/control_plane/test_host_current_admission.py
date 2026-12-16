@@ -125,7 +125,7 @@ def test_native_launch_rechecks_same_todo_after_planning(
     original_input = host_module.prepare_codex_cli_input
     readbacks = []
 
-    def edit_after_planning(request):
+    def edit_after_planning(request, **options):
         code, result = _cli([
             "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
             "todo", "update", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
@@ -136,7 +136,7 @@ def test_native_launch_rechecks_same_todo_after_planning(
         assert current["should_run"] is True and current["effective_action"] == old["effective_action"], current
         assert current["selected_todo"]["todo_id"] == todo_id
         readbacks.append((result, _bindings(runtime)))
-        return original_input(request)
+        return original_input(request, **options)
 
     monkeypatch.setattr(host_module, "prepare_codex_cli_input", edit_after_planning)
     code, payload = _cli([*arguments, "--execute"])

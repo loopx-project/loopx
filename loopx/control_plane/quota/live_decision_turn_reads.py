@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from ..effect_runtime import EffectRuntimeRejected
+from ..todos.quota_selection import StaleCanonicalQuotaSourceError
 from .live_decision_contracts import (
     OperatorInboxUrgencyProjector,
     mapping_or_empty,
@@ -213,3 +215,22 @@ def merge_turn_start_required_reads(
         required_reads.append(required_read)
         seen_commands.add(command)
     return required_reads
+
+
+def read_live_quota_snapshot(
+    status: dict[str, object],
+    decide: Callable[[dict[str, object]], dict[str, object]],
+    reload_status: Callable[[], dict[str, object]] | None,
+    *,
+    repair: Callable[[Exception], bool] | None = None,
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Refresh a rejected snapshot once. Keep all execution and ACKs outside the read."""
+    try:
+        return status, decide(status)
+    except (ValueError, EffectRuntimeRejected) as exc:
+        if reload_status is None or not (
+            isinstance(exc, StaleCanonicalQuotaSourceError) or (repair is not None and repair(exc))
+        ):
+            raise
+    fresh = reload_status()
+    return fresh, decide(fresh)

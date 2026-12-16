@@ -377,6 +377,11 @@ PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE = (
     r"\bpypi-[a-z0-9_-]{20,}|"
     r"\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b"
 )
+# Local host diagnostics also mask short provider fragments and assignments
+# before truncating the error. This does not classify a message for publication.
+HOST_DIAGNOSTIC_CREDENTIAL_PATTERN = re.compile(
+    r"(?i)(?:\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|ghp|gho|ghu|ghs|ghr|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\b(?:api[_-]?key|token|csrf[_-]?token|secret|password)\s*[=:]\s*[^\s,;\"']+)"
+)
 # Anchor each candidate scan at the start of a maximal `[a-z0-9+.-]` run so
 # long hyphen/dot/plus runs without `://` cannot retry `\b[a-z]` at every
 # separator boundary (O(N) instead of O(N^2)), while preserving full

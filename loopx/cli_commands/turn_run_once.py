@@ -294,34 +294,18 @@ def execute_turn_run_once(
             else None
         )
 
-        def require_effect_ref(
-            effect_ref: str,
-            step_kind: SettlementStepKind,
-        ) -> None:
-            require_settlement_effect_ref(
-                effect_ref, step_kind, settlement_identity=settlement_identity
-            )
-
-        def append_settlement_event(
-            effect_payload: Mapping[str, object],
-            *,
-            event_kind: str,
-            status: str,
-            details: Mapping[str, object],
-        ) -> None:
-            append_turn_settlement_event(
-                effect_payload,
-                event_kind=event_kind,
-                status=status,
-                details=details,
-                goal_id=args.goal_id,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                runtime_root_arg=runtime_root_arg,
-                goal_ref=goal_ref,
-                settlement_identity=settlement_identity,
-                append_cli_rollout_event=append_cli_rollout_event,
-            )
+        require_effect_ref = partial(require_settlement_effect_ref, settlement_identity=settlement_identity)
+        append_settlement_event = partial(
+            append_turn_settlement_event,
+            goal_id=args.goal_id, registry_path=registry_path,
+            runtime_root=runtime_root, runtime_root_arg=runtime_root_arg,
+            goal_ref=goal_ref, settlement_identity=settlement_identity,
+            append_cli_rollout_event=append_cli_rollout_event,
+        )
+        finish_explore_delivery = partial(
+            finish_turn_explore_delivery, registry_path=registry_path,
+            runtime_root=runtime_root, settlement_identity=settlement_identity,
+        )
 
         writeback_contract = execution_context["writeback"]
         selected_todo_workspace_causality = (
@@ -372,14 +356,6 @@ def execute_turn_run_once(
                 return validate_delivery(plan, result)
 
             task_validator = validate_delivered_revision
-
-        def finish_explore_delivery(refresh: dict[str, object]) -> dict[str, object]:
-            return finish_turn_explore_delivery(
-                refresh,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                settlement_identity=settlement_identity,
-            )
 
         def split_candidate_vision(
             result: dict[str, object],
