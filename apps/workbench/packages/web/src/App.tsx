@@ -4593,14 +4593,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               {!inGoalSteward && (readerGoalBoundThread || joinAgent) && (
                 <button
                   type="button"
-                  className="primary goals-action-btn goal-reader-chat"
+                  // On the compact managed-session view the single primary CTA is "advance a turn" inside the reader.
+                  className={`${compact && goalRequest?.section === 'conversations' ? 'ghost' : 'primary'} goals-action-btn goal-reader-chat`}
                   data-testid="managed-goal-open-main"
                   onClick={() => void openReaderChat()}
                 >
                   {t('loopx.home.chat')}
                 </button>
               )}
-              {readerGoal && (
+              {readerGoal && !(compact && goalRequest?.section === 'conversations') && (
                 <button
                   type="button"
                   className="ghost goals-action-btn"
@@ -5214,6 +5215,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             thread={selected}
             goalId={selectedMainGoalId}
             goal={loopxStatus?.goals.find(item => item.goalId === selectedMainGoalId)}
+            originals={originals?.get(selectedMainGoalId)}
             localThreads={threadsByGoal.get(selectedMainGoalId)}
             threadEvents={dispatchEventsByGoal.get(selectedMainGoalId)}
             hostSubagents={hostSubagentsByGoal.get(selectedMainGoalId)}
@@ -5226,6 +5228,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             onOpenTabChange={setMainDockTab}
             inlineGateIds={goalTurns.turns.flatMap(item => item.status === 'needs_user' && item.gate ? [item.gate.gateId] : [])}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
+            onOpenOriginal={ownerView && goalReaderAvailable && !merging
+              ? original => openGoalDetailReader(original.goalId, 'conversations', { original })
+              : undefined}
             onOpenThread={openReference}
             onFocusCurrentThread={focusCurrentThread}
             onOpenGoal={(gid) => openGoal(gid)}

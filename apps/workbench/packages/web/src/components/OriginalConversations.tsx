@@ -120,12 +120,12 @@ type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps
   steered: SteeringUpdate[];
 };
 
-export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff }: {
-  checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean;
+export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff, compact }: {
+  checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean; compact?: boolean;
 }) {
   const label = t(handoff ? 'loopx.handoff.managedContinue' : 'loopx.original.autoContinue');
   return <label className="original-continue-toggle">
-    {t('loopx.original.autoContinue')}
+    {!compact && t('loopx.original.autoContinue')}
     <button type="button" role="switch" className="personal-switch" aria-label={label} aria-checked={checked}
       data-managed-continue={launching ? undefined : 'true'} data-managed-start-continue={launching ? 'true' : undefined}
       disabled={disabled} onClick={onChange}><span /></button>
@@ -156,23 +156,20 @@ function formatExternalThreadTime(row: HostTurnThread): string | null {
   return row.lastEventAt && Number.isFinite(Date.parse(row.lastEventAt)) ? formatDateTime(row.lastEventAt) : null;
 }
 
-function lastReplyIndex(messages?: readonly ManagerMessage[]): number {
-  if (messages) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.role === 'agent') return i;
-    }
-  }
-  return -1;
-}
-
-function turnError(message: ManagerMessage, later?: ManagerMessage) {
-  if (message.turnId && later?.turnId && message.turnId !== later.turnId) {
+function turnError(message: ManagerMessage, prior: boolean, onRetry?: () => void) {
+  if (prior) {
     return <details className="original-prior-error">
       <summary>{t('loopx.handoff.priorError')}</summary>
       <p className="goal-failure">{message.text}</p>
     </details>;
   }
-  return <p className="goal-failure"><strong>{t('status.error')}</strong> · {message.text}</p>;
+  return <div className="original-fail-card">
+    <div className="original-fail-head">
+      <strong>{t('status.error')}</strong>
+      {onRetry && <button type="button" className="ghost" onClick={onRetry}>{t('common.retry')}</button>}
+    </div>
+    <p className="goal-failure">{message.text}</p>
+  </div>;
 }
 
 const CHECK_TTL_MS = 180_000;
@@ -442,8 +439,10 @@ function AgentConversations({
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [techOpen, setTechOpen] = useState(false);
   const [observed, setObserved] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
+  useEffect(() => setTechOpen(false), [selected?.sessionId]);
   useEffect(() => {
     if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
   }, [active, view.kind, onOpened]);
@@ -1033,15 +1032,24 @@ function AgentConversations({
   const notice = !activeTurn && control?.continueGoal
     ? continuationNotice(control.continuation, Date.now(), history) : null;
   const lastMessageAt = history?.at(-1)?.createdAt;
-  const lastAnswer = initial ? lastReplyIndex(history) : -1;
+  const latestError = history?.reduce<ManagerMessage | undefined>((latest, message) =>
+    message.role === 'error' ? message : latest, undefined);
+  const isPriorError = (message: ManagerMessage) => {
+    if (message !== latestError) return true;
+    const index = history?.findIndex(item => item.id === message.id) ?? -1;
+    const laterAnswer = index >= 0 ? history?.slice(index + 1).reduce<ManagerMessage | undefined>(
+      (latest, item) => item.role === 'agent' ? item : latest, undefined) : undefined;
+    return Boolean(message.turnId && laterAnswer?.turnId && message.turnId !== laterAnswer.turnId);
+  };
+  const canRetryLatestError = Boolean(canManage && control?.available && !activeTurn && !controlBusy);
   const runAction = control && (activeTurn ? (
-    <button type="button" className="ghost" disabled={controlBusy} onClick={() => void handleInterrupt()}>
+    <button type="button" className="ghost original-managed-stop" disabled={controlBusy} onClick={() => void handleInterrupt()}>
       {t('composer.stop')}
     </button>
   ) : (
     <button
       type="button"
-      className="ghost"
+      className="primary original-managed-advance"
       data-managed-advance="true"
       disabled={controlBusy || !control.available}
       onClick={() => void handleAdvanceTurn()}
@@ -1050,7 +1058,7 @@ function AgentConversations({
     </button>
   ));
   const continuationSwitch = control && (
-    <ContinuationSwitch handoff={!!handoff} checked={control.continueGoal} disabled={controlBusy}
+    <ContinuationSwitch compact handoff={!!handoff} checked={control.continueGoal} disabled={controlBusy}
       onChange={() => void handleToggleContinue()} />
   );
   // The live continuation owns its next eligible time. Older Cores may only report a cadence.
@@ -1076,17 +1084,35 @@ function AgentConversations({
   );
   const controls = linked && initial ? (
     <div className="original-managed-bar">
-      <div className="original-managed-actions">
-        {activeTurn ? <span role="status">{t('status.running')}</span>
-          : statusNote ?? (control && <span>{t(control.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}</span>)}
+      <div className="original-managed-summary">
+        <span className="wb-managed-chip" aria-hidden="true">∞</span>
+        <div className="original-managed-copy">
+          <strong>{activeTurn ? t('status.running') : control
+            ? t(control.continueGoal ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')
+            : t('loopx.handoff.managed')}</strong>
+          {statusNote}
+          {sourceTools}
+        </div>
       </div>
     </div>
   ) : view.kind === 'history' && selected && canManage && control && (
     <div className="original-managed-bar" data-managed-controls="true">
+      <div className="original-managed-summary">
+        <span className="wb-managed-chip" aria-hidden="true">∞</span>
+        <div className="original-managed-copy">
+          <strong>{activeTurn ? t('status.running')
+            : t(control.continueGoal ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')}</strong>
+          {statusNote ?? (control.replyRoutes.length > 0 ? <span className="original-route-tags" data-managed-routes="true">
+            {control.replyRoutes.map(route => (
+              <span key={route} className="original-route-tag">{route}</span>
+            ))}
+          </span> : !activeTurn && !control.available && control.reason
+            ? <span className="original-control-reason">{control.reason}</span> : null)}
+          {sourceTools}
+        </div>
+      </div>
       <div className="original-managed-actions">
         {initial && continuationSwitch}
-        {(initial || handoff) && activeTurn && <span role="status">{t('status.running')}</span>}
-        {initial && statusNote}
         {runAction}
         {active && token && currentRoute && <ManagedExecutorHandoff key={currentRoute.sessionId}
           token={token} source={currentRoute} onPending={setHandoffPending}
@@ -1098,16 +1124,7 @@ function AgentConversations({
             setControl(null);
           }} />}
         {!initial && continuationSwitch}
-        {control.replyRoutes.length > 0 && (
-          <span className="original-route-tags" data-managed-routes="true">
-            {control.replyRoutes.map(route => (
-              <span key={route} className="original-route-tag">{route}</span>
-            ))}
-          </span>
-        )}
       </div>
-      {!initial && statusNote}
-      {!activeTurn && !control.available && control.reason && <p className="original-control-reason">{control.reason}</p>}
       {activeStartContinueError && (
         <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
       )}
@@ -1164,31 +1181,22 @@ function AgentConversations({
     </ul>}
     {initial && (sourceTools || controls) && (
       <div className="attached-tools managed-session-tools" role="group" aria-label={t('loopx.handoff.managed')}>
-        {sourceTools}
-        {controls}
+        {controls || sourceTools}
       </div>
     )}
-    {selected && <div className="original-selection">
-      {initial ? <strong>{agentId}</strong> :
-        <button type="button" className="text-btn" onClick={() => choose(null)}>{t('references.tab.threads')}</button>}
-      {selected.createdAt && <span>{t('loopx.original.created')} <time dateTime={selected.createdAt} title={formatDateTime(selected.createdAt)}>{clockLabel(selected.createdAt)}</time></span>}
-      {lastMessageAt && Number.isFinite(Date.parse(lastMessageAt)) &&
-        <span>{t('loopx.original.lastMessage')} <time dateTime={lastMessageAt} title={formatDateTime(lastMessageAt)}>{clockLabel(lastMessageAt)}</time></span>}
-      {view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted &&
-        <span role="status" data-managed-permission="true">
-          {observed.unrestricted.confirmed && !refreshError
-            ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
-        </span>}
-      <details><summary>{t('statusPanel.sessionId')}</summary><small>{selected.sessionId}</small>
-        {view.kind === 'history' && observed?.sessionId === selected.sessionId && !refreshError && <>
-          <div>{t('loopx.original.executor')} · {observed.executorId ?? t('common.unknown')}</div>
-          <div>{t('loopx.goal.model')} · {observed.modelId ?? t('common.unknown')}{observed.effort && <> · {observed.effort}</>}</div>
-          {!observed.unrestricted && <div>{t('statusPanel.permission')} · {t('common.unknown')}</div>}
-          {canManage && <div>{t('loopx.original.subscription')} · {observed.subscriptionSlot ?? t('common.unknown')}</div>}
-        </>}
-      </details>
-    </div>}
     {!initial && controls}
+    {/* Back navigation and the unrestricted-execution notice stay above a long transcript. */}
+    {selected && (!initial || (view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted)) &&
+      <div className="original-session-nav">
+        {!initial && <button type="button" className="text-btn original-back-btn" onClick={() => choose(null)}>
+          {t('references.tab.threads')}
+        </button>}
+        {view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted &&
+          <span role="status" className="original-permission-badge" data-managed-permission="true">
+            {observed.unrestricted.confirmed && !refreshError
+              ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
+          </span>}
+      </div>}
     {view.kind === 'history' && selected && canManage && !control && activeStartContinueError && (
       <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
     )}
@@ -1241,7 +1249,9 @@ function AgentConversations({
                 <pre>{message.text}</pre></details>
             : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
         </div> : message.role === 'error'
-          ? turnError(message, index < lastAnswer ? view.messages[lastAnswer] : undefined)
+          ? turnError(message, isPriorError(message),
+            canRetryLatestError && message === latestError && !isPriorError(message)
+              ? () => void handleAdvanceTurn() : undefined)
           : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
             ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
@@ -1250,9 +1260,35 @@ function AgentConversations({
       </li>)}</ol>
       : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {(!directReader || initial) && liveBubble}
-    {!linked && view.kind === 'history' && selected && <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
+    {selected && <div className="original-selection">
+      <details className="original-tech-fold" onToggle={event => setTechOpen(event.currentTarget.open)}>
+        <summary>{t('loopx.original.techDetails')}</summary>
+        <div className="original-tech-grid">
+          <div><span>{t('loopx.original.agent')}</span>{selected.agentId}</div>
+          <div><span>{t('loopx.original.executor')}</span>{observed?.executorId ?? selected.executorId ?? t('common.unknown')}</div>
+          <div><span>{t('loopx.original.created')}</span>{selected.createdAt && Number.isFinite(Date.parse(selected.createdAt))
+            ? <time dateTime={selected.createdAt} title={formatDateTime(selected.createdAt)}>{clockLabel(selected.createdAt)}</time>
+            : <span>{t('common.unknown')}</span>}</div>
+          <div><span>{t('loopx.original.lastMessage')}</span>{lastMessageAt && Number.isFinite(Date.parse(lastMessageAt))
+            ? <time dateTime={lastMessageAt} title={formatDateTime(lastMessageAt)}>{clockLabel(lastMessageAt)}</time>
+            : <span>{t('common.unknown')}</span>}</div>
+          <div><span>{t('statusPanel.sessionId')}</span><small>{selected.sessionId}</small></div>
+          <div><span>{t('loopx.goal.model')}</span>{observed?.modelId ?? selected.modelId ?? t('common.unknown')}</div>
+          <div><span>{t('loopx.goal.effort')}</span>{observed?.effort ?? selected.effort ?? t('common.unknown')}</div>
+          <div><span>{t('statusPanel.permission')}</span>{observed?.unrestricted
+            ? observed.unrestricted.confirmed && !refreshError ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')
+            : t('common.unknown')}</div>
+          {canManage && <div><span>{t('loopx.original.subscription')}</span>
+            {observed?.subscriptionSlot ?? selected.subscriptionSlot ?? t('common.unknown')}
+          </div>}
+        </div>
+        {techOpen && !linked && view.kind === 'history' && selected &&
+          <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
+        {techOpen && view.kind === 'history' && selected && canManage &&
+          <OriginalConversationTask target={selected} token={token} />}
+      </details>
+    </div>}
     {access?.replySlot ? createPortal(reply, access.replySlot) : reply}
-    {view.kind === 'history' && selected && canManage && <OriginalConversationTask target={selected} token={token} />}
   </div>;
 }
 
