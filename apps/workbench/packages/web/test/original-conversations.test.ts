@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   OriginalSessionUnavailableError,
   OriginalTaskDeclined,
+  formatManagedOriginalLabel,
   originalConversations, managedSidebarSessions,
   originalHistory,
   probeOriginalConversations,
@@ -11,6 +12,7 @@ import {
   originalTaskTurn,
 } from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
+import { t } from '../src/i18n/index.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
   goal_instance_id: 'lifetime', channel_id: 'agent.writer', session_mode: 'managed_runtime', status: 'active' };
@@ -20,6 +22,16 @@ const snapshot = { ok: true, schema_version: 'loopx_chat_store_v1', session,
   messages: [{ role: 'user', text: 'Only the selected history', message_id: 'm' }] };
 const target = { goalId: 'goal', agentId: 'writer', instance: 'lifetime', sessionId: 'second', updatedAt: null };
 const signal = new AbortController().signal;
+
+test('managed session labels use friendly executor names and preserve custom member roles', () => {
+  assert.equal(formatManagedOriginalLabel({ agentId: 'antigravity', executorId: 'codex' }),
+    t('loopx.original.managedSessionNamed', 'Codex'));
+  assert.equal(formatManagedOriginalLabel({ agentId: 'release-reviewer', executorId: 'codex' }),
+    'release-reviewer · Codex');
+  assert.equal(formatManagedOriginalLabel({ agentId: 'writer', executorId: 'claude-code' }, [
+    { id: 'claude-code', label: 'Claude Enterprise' },
+  ]), 'writer · Claude Enterprise');
+});
 
 test('original conversations use registered identities independent of host eligibility', () => {
   const row = { id: 'goal', zcode_goal_eligible_agent_ids: ['host'], coordination: { registered_agents: ['writer'] } };
@@ -1296,6 +1308,15 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(listButtons.length, 2);
   await act(async () => { listButtons[0]!.props.onClick(); await flush(); await flush(); });
 
+  // Back navigation stays above the transcript; the collapsed technical drawer stays below it.
+  const reader = ui.root.findByProps({ className: 'goal-files-reader' });
+  const childIndex = (className: string) => reader.children
+    .findIndex(child => typeof child !== 'string' && child.props?.className === className);
+  assert.ok(childIndex('original-session-nav') >= 0);
+  assert.ok(childIndex('original-session-nav') < childIndex('original-messages'));
+  assert.ok(childIndex('original-messages') < childIndex('original-selection'));
+  assert.equal(reader.findByProps({ className: 'original-selection' }).findByType('details').props.open, undefined);
+
   // 2. Trigger delayed advance on sess-one -> controls become busy while in-flight.
   await act(async () => {
     ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
@@ -1305,7 +1326,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, true);
 
   // 3. Click Back and switch to sess-two while sess-one's advance is still pending.
-  const backButton = ui.root.findByProps({ className: 'original-selection' }).findByType('button');
+  const backButton = ui.root.findByProps({ className: 'original-session-nav' }).findByType('button');
   await act(async () => { backButton.props.onClick(); await flush(); await flush(); });
   assert.equal(abortedFirstAdvance, true, 'switching back must abort in-flight sess-one request');
 

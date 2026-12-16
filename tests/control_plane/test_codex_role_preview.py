@@ -114,7 +114,8 @@ elif prompt.startswith(("Worker return:", "Correct the original Turn receipt."))
         packet = json.loads(prompt.rsplit("\n", 1)[1])
         assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
         Path(__CONTROLLER_SCHEMA_DIR__, "assessment.json").write_text(json.dumps(schema))
-        assert "Use validated_completion when" in prompt
+        assert "validated_completion requires all selected Todo requirements met" in prompt
+        assert "validated_progress with remaining check or iteration in next_action" in prompt
         assert "prior_assumption" in prompt and "observed_reality" in prompt
         fields = fields["anyOf"][0]
     final = {key: "" for key in fields["properties"]}
@@ -146,7 +147,7 @@ else:
     Path(__TURN_KEY__).write_text(turn_key)
     assert "You are the Controller" in prompt
     assert "Execute exactly one bounded LoopX Turn" not in prompt
-    assert "Use validated_completion when" not in prompt
+    assert "validated_completion requires" not in prompt
     schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
     Path(__CONTROLLER_SCHEMA_DIR__, "initial.json").write_text(json.dumps(schema))
     result = {"instruction": "Prepare the artifact in the shared workspace.", "result": None}

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { registerHooks } from 'node:module';
 import * as React from 'react';
 import { createElement } from 'react';
-import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 
@@ -19,6 +19,7 @@ registerHooks({
 const { filterThreadsByKind, isLoopxRow, partitionSidebarStatusGroups } = await import('../src/sidebar.js');
 const { Sidebar } = await import('../src/components/Sidebar.js');
 const { MainConversationDock, filterMainDockApprovalCards } = await import('../src/components/MainConversationDock.js');
+const { t } = await import('../src/i18n/index.js');
 const { LoopInlineTaskCards } = await import('../src/components/LoopInlineTaskCards.js');
 const {
   classifyLoopTask,
@@ -27,6 +28,8 @@ const {
   stripInlineMarkdown,
   useLoopMatterState,
 } = await import('../src/loopx/supervision.js');
+const rendererText = (node: ReactTestInstance | string): string =>
+  typeof node === 'string' ? node : node.children.map(rendererText).join('');
 import type {
   Api,
   AgentInfo,
@@ -1136,29 +1139,40 @@ test('dispatch dock separates host calls from Core, discloses gaps, and opens on
   const click = (id: string) => act(() => byId(id).props.onClick());
   await act(async () => view.update(createElement(MainConversationDock, { ...props, goal, delegations, threadEvents })));
   assert.equal(rows().length, 0);
-  click('wb-pill-dispatched');
-  assert.equal(byId('wb-sup-dispatched-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.partial'));
-  assert.equal(rows().length, 4);
+  assert.equal(view.root.findAllByProps({ 'data-testid': 'wb-pill-dispatched' }).length, 0);
+  click('wb-pill-in-progress');
+  assert.equal(byId('wb-sup-progress-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.partial'));
+  assert.ok(rows().length > 0, 'Core work and host subagents share the active panel');
   const sources = rows().map(row => row.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join('')).sort();
-  assert.deepEqual(sources, ['Core', 'Core', t('loopx.dispatch.host'), t('loopx.dispatch.host')].sort());
+  assert.ok(sources.includes('Core'));
+  // Each dock item is one horizontal line: no stacked title/status rows.
+  assert.equal(view.root.findAllByProps({ className: 'wb-dock-item-top' }).length, 0);
+  assert.equal(view.root.findAllByProps({ className: 'wb-dock-item-sub' }).length, 0);
+  assert.ok(rows().every(row => row.findAll(node => node.props.className === 'wb-dock-item-main').length === 1));
   const row = (state: string) => rows().find(item => item.props['data-dispatch-state'] === state)!;
   assert.equal(row('read').findAllByProps({ className: 'sidebar-ws-dot is-running is-live' }).length, 0);
   assert.equal(rows().find(item => item.props['data-dispatch-source'] === 'host_subagent' &&
     item.props['data-dispatch-state'] === 'running')!.findAllByType('button').length, 0);
   assert.doesNotMatch(JSON.stringify(view.toJSON()), /\/home\//);
   row('dispatched').findByType('button').props.onClick();
+  click('wb-pill-in-progress');
   row('read').findByType('button').props.onClick();
+  click('wb-pill-in-progress');
   rows().find(item => item.props['data-dispatch-source'] === 'core_turn')!.findByType('button').props.onClick();
   assert.deepEqual(jumps, ['child', goalId, 'overview']);
   await act(async () => view.update(createElement(MainConversationDock, { ...props, threadEvents, coreFailure: 'offline' })));
-  assert.equal(byId('wb-sup-dispatched-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.unavailable'));
-  assert.equal(rows().length, 2);
+  click('wb-pill-in-progress');
+  assert.equal(byId('wb-sup-progress-card').findByProps({ role: 'status' }).children.join(''), t('loopx.dispatch.unavailable'));
+  assert.equal(view.root.findAllByProps({ 'data-testid': 'wb-sup-dispatched-card' }).length, 0);
   click('wb-sup-close');
   assert.equal(rows().length, 0);
   await act(async () => view.update(createElement(MainConversationDock, { ...props, delegations })));
-  assert.equal(byId('wb-pill-dispatched').findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
+  assert.equal(byId('wb-pill-in-progress').findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
+  assert.equal(byId('wb-pill-in-progress').props.className.includes('is-live'), false);
   await act(async () => view.update(createElement(MainConversationDock, { ...props,
     threadEvents: [...threadEvents, { ...threadEvents[0], seq: 2, type: 'turn.done' }] })));
+  assert.equal(view.root.findAllByProps({ 'data-testid': 'wb-pill-in-progress' }).length, 0);
+  await act(async () => view.update(createElement(MainConversationDock, props)));
   assert.equal(view.toJSON(), null);
   view.unmount();
 });
@@ -1191,7 +1205,9 @@ test('AGY observer keeps a post-turn async child visible in the dock and dispatc
   let dock!: ReactTestRenderer;
   await act(async () => { dock = create(createElement(MainConversationDock, props)); });
   const byId = (id: string) => dock.root.findByProps({ 'data-testid': id });
-  await act(async () => { byId('wb-pill-dispatched').props.onClick(); });
+  assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-pill-dispatched' }).length, 0);
+  await act(async () => { byId('wb-pill-in-progress').props.onClick(); });
+  assert.ok(byId('wb-sup-progress-card'));
   const row = byId('wb-sup-dispatched-row');
   assert.equal(row.props['data-dispatch-source'], 'host_subagent');
   assert.equal(row.props['data-dispatch-state'], 'running');
@@ -1206,7 +1222,11 @@ test('AGY observer keeps a post-turn async child visible in the dock and dispatc
 
   const completed = hostSubagents.map(item => ({ ...item, state: 'completed' as const, active: false, live: false }));
   await act(async () => { dock.update(createElement(MainConversationDock, { ...props, hostSubagents: completed })); });
-  assert.equal(dock.toJSON(), null, 'a terminal native observation clears active dock rows');
+  assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-pill-in-progress' }).length, 0);
+  assert.equal(byId('wb-pill-done').findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 0);
+  assert.equal(rendererText(byId('wb-pill-done')), t('mainConv.sup.pillDone', 1));
+  await act(async () => { byId('wb-pill-done').props.onClick(); });
+  assert.equal(byId('wb-sup-dispatched-row').props['data-dispatch-state'], 'completed');
   strip.unmount();
   dock.unmount();
 });
@@ -1242,12 +1262,14 @@ test('Codex native subagent remains visible in the idle Goal dock and strip unti
   };
   let dock!: ReactTestRenderer;
   await act(async () => { dock = create(createElement(MainConversationDock, props)); });
-  await act(async () => { dock.root.findByProps({ 'data-testid': 'wb-pill-dispatched' }).props.onClick(); });
+  assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-pill-dispatched' }).length, 0);
+  await act(async () => { dock.root.findByProps({ 'data-testid': 'wb-pill-in-progress' }).props.onClick(); });
   const dockRow = dock.root.findByProps({ 'data-testid': 'wb-sup-dispatched-row' });
   assert.equal(dockRow.props['data-dispatch-source'], 'host_subagent');
   assert.equal(dockRow.props['data-dispatch-state'], 'running');
   assert.equal(dockRow.findByProps({ 'data-testid': 'wb-dispatch-source-badge' }).children.join(''), '子 Agent');
-  assert.equal(dockRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+  assert.ok(dockRow.findAll(node => typeof node.props.className === 'string' && node.props.className.startsWith('wb-dispatch-state'))
+    .some(node => rendererText(node) === t('status.running')));
 
   let strip!: ReactTestRenderer;
   await act(async () => { strip = create(createElement(GoalDispatchedAgentsStrip, {
@@ -1263,9 +1285,79 @@ test('Codex native subagent remains visible in the idle Goal dock and strip unti
       dock.update(createElement(MainConversationDock, { ...props, hostSubagents: terminal }));
       strip.update(createElement(GoalDispatchedAgentsStrip, { summary: deriveGoalDispatchedAgents({ goalId, hostSubagents: terminal }) }));
     });
-    assert.equal(dock.toJSON(), null, `${status} clears the active conversation dock`);
+    assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-pill-in-progress' }).length, 0,
+      `${status} clears the In Progress pill`);
+    assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-pill-done' }).length, 1,
+      `${status} moves the host subagent into Completed`);
+    if (!dock.root.findAllByProps({ 'data-testid': 'wb-sup-done-card' }).length) {
+      await act(async () => { dock.root.findByProps({ 'data-testid': 'wb-pill-done' }).props.onClick(); });
+    }
+    assert.equal(dock.root.findByProps({ 'data-testid': 'wb-sup-dispatched-row' }).props['data-dispatch-state'], status);
     assert.equal(strip.toJSON(), null, `${status} clears the Goal dispatched strip`);
   }
   strip.unmount();
+  dock.unmount();
+});
+
+test('Core managed sessions join the In Progress and Completed dock pills and open their exact session', async () => {
+  const goalId = 'managed-session-dock';
+  const parent = makeThread({ id: 'managed-parent', title: 'Managed session owner' });
+  const originals = [
+    { goalId, agentId: 'antigravity', executorId: 'codex', sessionId: 'active-session', instance: 'current',
+      activeTurnId: 'turn-active', updatedAt: '2026-12-15T10:00:00Z', status: 'active' },
+    { goalId, agentId: 'antigravity', executorId: 'codex', sessionId: 'settled-session', instance: 'current',
+      activeTurnId: null, updatedAt: '2026-12-15T09:00:00Z', status: 'completed' },
+  ];
+  const opened: string[] = [];
+  const props = {
+    api: {} as Api, token: undefined, thread: parent, goalId, agents: makeAgents(), originals,
+    sharedState: { scopeKey: goalId, surface: null, tasks: [], approvalCards: [], approvalThreadIds: new Set<string>(),
+      classifiedTasks: [], reloadNow() {} }, onOpenThread() {},
+    onOpenOriginal: (row: import('../src/loopx/use-managed-sidebar.js').SidebarOriginal) => { opened.push(row.sessionId); }, onChanged() {},
+  };
+  let dock!: ReactTestRenderer;
+  await act(async () => { dock = create(createElement(MainConversationDock, props)); });
+  const byId = (id: string) => dock.root.findByProps({ 'data-testid': id });
+  assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-pill-in-progress' }).length, 1);
+  assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-pill-done' }).length, 1);
+  assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-pill-dispatched' }).length, 0);
+  assert.equal(rendererText(byId('wb-pill-in-progress')), t('mainConv.sup.pillInProgress', 1));
+  assert.equal(rendererText(byId('wb-pill-done')), t('mainConv.sup.pillDone', 1));
+
+  await act(async () => { byId('wb-pill-in-progress').props.onClick(); });
+  const activeRow = dock.root.findByProps({ 'data-original-session-id': 'active-session' });
+  assert.equal(activeRow.findByProps({ className: 'wb-dispatch-name' }).children.join(''), t('loopx.original.managedSessionNamed', 'Codex'));
+  assert.ok(activeRow.findByProps({ className: 'wb-dispatch-state is-live' }).children.join('').startsWith(t('status.running')));
+  const detail = activeRow.findByType('button');
+  await act(async () => { detail.props.onClick(); });
+  assert.deepEqual(opened, ['active-session']);
+  assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-sup-progress-card' }).length, 0);
+
+  await act(async () => { byId('wb-pill-done').props.onClick(); });
+  const settledRow = dock.root.findByProps({ 'data-original-session-id': 'settled-session' });
+  // The friendly title already says "managed session", so the row carries no redundant Core tag.
+  assert.equal(settledRow.findAllByProps({ 'data-testid': 'wb-dispatch-source-badge' }).length, 0);
+  assert.equal(settledRow.findByProps({ className: 'wb-dispatch-state' }).children[0], t('loopx.handoff.managed'));
+  const history = settledRow.findByType('button');
+  assert.equal(history.props['aria-label'], t('loopx.original.viewHistory'));
+  await act(async () => { history.props.onClick(); });
+  assert.deepEqual(opened, ['active-session', 'settled-session']);
+  assert.equal(dock.root.findAllByProps({ 'data-testid': 'wb-sup-done-card' }).length, 0);
+
+  // A failed settled session must surface on the closed pill instead of hiding inside "Completed".
+  const failing = [
+    originals[0],
+    { ...originals[1]!, status: 'failed' },
+  ];
+  await act(async () => { dock.update(createElement(MainConversationDock, { ...props, originals: failing })); });
+  const failPill = byId('wb-pill-done');
+  assert.ok(failPill.props.className.includes('has-failure'));
+  assert.ok(failPill.findByProps({ className: 'wb-sup-fail-dot' }));
+  assert.equal(failPill.findByProps({ className: 'wb-sup-pill-fail' }).children.join(''), t('mainConv.sup.pillFailed', 1));
+  assert.equal(rendererText(failPill), `${t('mainConv.sup.pillDone', 1)}${t('mainConv.sup.pillFailed', 1)}`);
+  await act(async () => { failPill.props.onClick(); });
+  const failedRow = dock.root.findByProps({ 'data-original-session-id': 'settled-session' });
+  assert.equal(failedRow.findByProps({ className: 'wb-dispatch-state is-error' }).children[0], t('mainConv.dock.status.failed'));
+  assert.equal(failedRow.findByProps({ className: 'wb-managed-chip is-error' }).children.join(''), '∞');
   dock.unmount();
 });

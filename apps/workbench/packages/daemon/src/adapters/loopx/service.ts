@@ -16,7 +16,7 @@ import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessi
 import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
 import { attachedHandoff, coreUrl } from './proxy.js';
-import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
+import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -81,6 +81,13 @@ function launchSelection(input: any) {
     ...(input.model ? { model: asText(input.model, 'model', 200) } : {}),
     ...(input.effort ? { effort: asText(input.effort, 'effort', 80) } : {}),
   };
+}
+
+function reviewedAgentForGoalAgent(goalAgentId: string): string | undefined {
+  for (const agent of Object.keys(OAR_MANAGED_WORKBENCH_RUNTIMES)) {
+    if (goalAgentFor(agent) === goalAgentId) return agent;
+  }
+  return undefined;
 }
 
 function checkManagedReceipt(ids: Record<string, unknown>, expectedGoal: string, agentId: string, proposalId: string) {
@@ -446,7 +453,10 @@ export class LoopxService implements LoopxHooks {
 
   private reviewedExecutor(agent: unknown, goalAgent: string | null) {
     // The reviewed local default account is distinct from named Workbench accounts.
-    return agent === 'agy' && goalAgent === 'agy-cli' && localCore(this.core) ? goalAgent : undefined;
+    return typeof agent === 'string' && oarRuntimeForAdapter(agent) !== null
+      && goalAgent !== null && goalAgent === goalAgentFor(agent) && localCore(this.core)
+      ? goalAgent
+      : undefined;
   }
 
   /** Which of this daemon's agents can hold a Goal conversation, and under which permissions. */
@@ -672,10 +682,11 @@ export class LoopxService implements LoopxHooks {
     const managed = managedLaunch(input);
     const known = this.bindings.byProposal(proposalId);
     const bound = known ? this.bindings.get(known) : undefined;
-    const needsOwner = this.previews.get(proposalId)?.reviewed || (bound?.managedLaunch && bound.goalAgentId === 'agy-cli');
+    const boundReviewedAgent = bound?.managedLaunch ? reviewedAgentForGoalAgent(bound.goalAgentId) : undefined;
+    const needsOwner = Boolean(this.previews.get(proposalId)?.reviewed || boundReviewedAgent);
     if (!owner && (needsOwner || input.unrestrictedExecutor !== undefined)) throw new HttpError(403, 'Owner access required');
     if (known && bound) {
-      const replayAgent = needsOwner ? 'agy' : bound.goalAgentId;
+      const replayAgent = boundReviewedAgent ?? bound.goalAgentId;
       if (input.unrestrictedExecutor !== (needsOwner ? bound.goalAgentId : undefined)
           || (managed && (needsOwner || input.agent !== undefined) && input.agent !== replayAgent)
           || (managed && (needsOwner || input.permission !== undefined) && input.permission !== bound.permission)) {

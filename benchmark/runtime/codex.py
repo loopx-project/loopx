@@ -91,6 +91,22 @@ def format_frontier_allowlist_env(models: Sequence[str]) -> str:
     return json.dumps(deduped) if deduped else ""
 
 
+_NATIVE_MODEL_ROUTE = "native-model-route.json"
+
+
+def write_native_model_route(directory: Path, env: Mapping[str, str]) -> Path:
+    """Pin only the host-qualified route in the minimal native source bundle."""
+    receipt = enforce_benchmark_model_routing_guard(
+        env["MODEL_NAME"], effort=env["REASONING_EFFORT"], env=env,
+    )
+    target = directory / _NATIVE_MODEL_ROUTE
+    target.write_text(json.dumps({
+        "receipt": receipt,
+        "allowlist": resolve_benchmark_frontier_allowlist(env=env),
+    }), encoding="utf-8")
+    return target
+
+
 def enforce_benchmark_model_routing_guard(
     model: str,
     *,
@@ -108,15 +124,37 @@ def enforce_benchmark_model_routing_guard(
     ``autonomous_acceptance_evolution``), enforces full frontier model and effort
     qualification.
     """
-    from loopx.capabilities.benchmark_toolkit.frontier_qualification import (
-        require_qualified_frontier_model_route,
-    )
-
     effective_workload = resolve_benchmark_workload_class(workload_class, env=env)
     effective_allowlist = resolve_benchmark_frontier_allowlist(
         explicit_frontier_allowlist,
         env=env,
     )
+    try:
+        from loopx.capabilities.benchmark_toolkit.frontier_qualification import (
+            require_qualified_frontier_model_route,
+        )
+    except ModuleNotFoundError as exc:
+        # Only a deliberately partial native archive can consume this file.
+        # Never mask a broken import inside the policy or trust task env as proof.
+        if exc.name != "loopx.capabilities.benchmark_toolkit.frontier_qualification":
+            raise
+        route = Path(__file__).with_name(_NATIVE_MODEL_ROUTE)
+        if not route.is_file():
+            raise ValueError("missing staged native model route") from exc
+        record = json.loads(route.read_text(encoding="utf-8"))
+        receipt = record.get("receipt") if isinstance(record, dict) else None
+        if not (
+            isinstance(receipt, dict)
+            and receipt.get("schema_version") == "loopx_frontier_model_qualification_v0"
+            and receipt.get("qualified") is True
+            and receipt.get("model_id") == model.strip()
+            and receipt.get("model_source") == model_source
+            and receipt.get("effort") == (effort.strip().lower() if effort else None)
+            and receipt.get("workload_class") == effective_workload
+            and record.get("allowlist") == list(effective_allowlist)
+        ):
+            raise ValueError("unqualified or mismatched staged native model route") from exc
+        return receipt
     return require_qualified_frontier_model_route(
         model,
         workload_class=effective_workload,

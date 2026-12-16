@@ -23,7 +23,6 @@ from .turn_contract_generated import LoopDisposition as LoopDisposition
 LOOP_CONTROLLER_DISPOSITION_SCHEMA_VERSION = "loop_turn_loop_disposition_v0"
 BOUNDED_TURN_BUDGET_SCHEMA_VERSION = "loop_bounded_turn_budget_v0"
 VALIDATED_TURN_RECEIPT_SCHEMA_VERSION = "loop_validated_turn_receipt_v0"
-DEFAULT_BOUNDED_PROGRESS_MAX_TURNS = 8
 
 
 def _controller_result(operation: str, **facts: Any) -> dict[str, Any]:
@@ -338,11 +337,38 @@ def decide_loop_disposition(
 _DecisionBuilder = Callable[[], Mapping[str, Any] | None]
 
 
+def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+    facts = _execution_facts(execution)
+    # Even null host failure metadata invalidates a progress receipt.
+    if "host_failure" in execution:
+        facts["host_failure"] = None
+    if "todo_completion" in execution:
+        facts["todo_completion"] = execution["todo_completion"]
+    return facts
+
+
+def progress_identity(execution: Mapping[str, Any]) -> tuple[str, str, str, str, str] | None:
+    """Project only immutable identities for a single TS-qualified progress receipt."""
+    try:
+        budget = BoundedTurnBudget(lineage=execution["receipt"]["lineage"], max_turns=1, completed_turns=1)
+        history = _controller_result("progress_history", executions=[_progress_facts(execution)],
+                                     budget=budget._transport())
+        record, = history["latest"]
+        receipt = ValidatedTurnReceipt._from_qualified(record)
+        if (receipt.result_kind is LoopXTurnResultKind.VALIDATED_PROGRESS
+                and receipt.turn_key and receipt.settlement_effect_id):
+            return (receipt.lineage["goal_id"], receipt.lineage["agent_id"], receipt.lineage["todo_id"],
+                    receipt.turn_key, receipt.settlement_effect_id)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def resolve_validated_progress_continuation_step(
     *,
     prior_executions: Sequence[Mapping[str, Any]],
     lineage: Mapping[str, str],
-    max_turns: int = DEFAULT_BOUNDED_PROGRESS_MAX_TURNS,
+    max_turns: int | None = None,
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
     allow_host_execution_preparation: bool = False,
@@ -359,6 +385,12 @@ def resolve_validated_progress_continuation_step(
     per Todo and use the final Todo's lineage. No builder runs until every
     receipt and the shared budget have been checked.
     """
+    # A managed wake requests exactly one successor. The budget object
+    # scopes this controller invocation; the live Quota owner must still
+    # admit each selected Todo. Explicit finite budgets keep their semantics.
+    quota_bound = max_turns is None
+    if max_turns is None:
+        max_turns = len(prior_executions) + 1
     if not prior_executions or type(max_turns) is not int or max_turns <= 0:
         return None
     expected_goal = str(lineage.get("goal_id") or "")
@@ -375,17 +407,9 @@ def resolve_validated_progress_continuation_step(
     }
     budget = BoundedTurnBudget(lineage=expected_lineage, max_turns=max_turns, completed_turns=len(prior_executions))
     with effect_runtime_request_scope():
-        runs = []
-        for execution in prior_executions:
-            if not isinstance(execution, Mapping):
-                return None
-            facts = _execution_facts(execution)
-            # Even null host failure metadata invalidates a progress receipt.
-            if "host_failure" in execution:
-                facts["host_failure"] = None
-            if "todo_completion" in execution:
-                facts["todo_completion"] = execution["todo_completion"]
-            runs.append(facts)
+        if any(not isinstance(execution, Mapping) for execution in prior_executions):
+            return None
+        runs = [_progress_facts(execution) for execution in prior_executions]
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
         if stop_observation is not None:
@@ -416,6 +440,8 @@ def resolve_validated_progress_continuation_step(
         for tid, receipt in receipts.items():
             builder = builders[tid]
             decision = builder() if builder is not None else quota_decision
+            if quota_bound and decision is None:
+                return None
             if not _allows_progress_continuation(
                 receipt, decision, budget=BoundedTurnBudget(
                     lineage=receipt.lineage, max_turns=max_turns, completed_turns=len(prior_executions),
