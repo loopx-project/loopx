@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { startDaemon, launchBrowser, openUi } from '../harness.mjs';
 
 // The packaged web and daemon are real; the Core Goal record and the member transcript are synthetic.
+// A conversation opened in the Goal reader is laid out and titled like any conversation.
 let daemon, browser, core;
 const goal = {
   id: 'release', display_name: 'Verify the release notes', goal_objective: 'Check every section of the release notes.',
@@ -100,6 +101,24 @@ for (const [device, viewport] of [['desktop', { width: 1280, height: 900 }], ['p
     assert.ok(opened.transcriptHeight >= 150, `the transcript keeps room to read (${opened.transcriptHeight}px)`);
     assert.ok(opened.composerGap >= 8 && opened.composerGap <= 24, `the composer rests at the bottom (${opened.composerGap}px)`);
     assert.equal(opened.pageOverflowX, false);
+
+    // The page names the member and says which Goal it belongs to; the reader does not repeat the member line.
+    const heading = await page.evaluate(() => ({
+      title: document.querySelector('.topbar-title')?.innerText ?? null,
+      place: (document.querySelector('.topbar-title-place .topbar-sub, .topbar-breadcrumb-ws')?.innerText ?? '').trim() || null,
+      memberLine: document.querySelector('.managed-goal-page .original-agent-header')?.innerText ?? null,
+    }));
+    assert.equal(heading.title, 'writer');
+    assert.equal(heading.place, goal.display_name);
+    assert.equal(heading.memberLine, null, 'the member line is not repeated under the Goal tabs');
+    // Registering another member stays one menu step away.
+    await page.getByTestId('goal-reader-menu').click();
+    const register = page.getByTestId('goal-reader-register-agent');
+    await register.waitFor({ timeout: 5_000 });
+    assert.equal((await register.innerText()).trim(), '新增成员');
+    await register.click();
+    await page.locator('[data-register-agent-form]').waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByTestId('goal-reader-register-agent').count(), 0, 'choosing it closes the menu');
 
     // Reading an older turn scrolls the transcript alone; the composer stays where it is.
     await page.evaluate(() => { document.querySelector('.original-transcript').scrollTop = 0; });

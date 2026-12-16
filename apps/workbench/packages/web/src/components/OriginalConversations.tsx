@@ -69,6 +69,12 @@ export function originalPollDelayMs(consecutiveFailures: number): number {
   return Math.min(ORIGINAL_POLL_MAX_MS, ORIGINAL_POLL_BASE_MS * (2 ** Math.min(consecutiveFailures, 4)));
 }
 
+/** The member whose conversation a page names in its title: the one it was opened on, or the only member. */
+export function titledConversationMember(original: { agentId: string } | undefined, agents: readonly string[] | undefined): string | undefined {
+  if (original) return agents?.includes(original.agentId) ? original.agentId : undefined;
+  return agents?.length === 1 ? agents[0] : undefined;
+}
+
 type View =
   | { kind: 'loading' }
   | { kind: 'error'; status?: number }
@@ -1327,7 +1333,14 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   </section>;
 }
 
-export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, memberTitled = false, registerSignal = 0 }: {
+  original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null;
+  goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void;
+  /** The page title already names this member, so the reader does not repeat the line. */
+  memberTitled?: boolean;
+  /** Counts the page menu's requests to register a member. */
+  registerSignal?: number;
+}) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
   const navigation = useContext(VisibleOriginal);
   const [restore, setRestore] = useState(() => directReader && active && !original && navigation?.pending.current
@@ -1358,6 +1371,8 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
   const [registerContinue, setRegisterContinue] = useState(true);
   const [registerBusy, setRegisterBusy] = useState<'launch' | 'register' | null>(null);
   const [registerError, setRegisterError] = useState<string | null>(null);
+  // With the member line gone, registering lives in the page menu.
+  useEffect(() => { if (registerSignal) { setRegisterError(null); setRegisterOpen(true); } }, [registerSignal]);
   const [initialLaunch, setInitialLaunch] = useState<InitialAgentLaunch | null>(null);
   const registerCtrlRef = useRef<AbortController | null>(null);
 
@@ -1595,13 +1610,17 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
   // Mount its conversation once the launch receipt can seed the session or retry.
   const registering = registerBusy !== null && agent === normalizeAgentIdDraft(draftAgentId);
   const externalThreads = agent ? (hostTurns?.threads ?? []).filter(row => row.agent === agent) : [];
+  // The page title names the only member, so the reader does not repeat the line.
+  const namedByTitle = memberTitled && Boolean(agent) && mergedAgents.length === 1;
+  const showMemberLine = directReader && !missingOriginal && (mergedAgents.length === 1 || !agent) && !namedByTitle;
+  const showRegister = canRegister && !registerOpen && !namedByTitle;
   return <>
-    <div className="original-agent-header">
+    {unavailable || showMemberLine || mergedAgents.length > 1 || showRegister ? <div className="original-agent-header">
       {unavailable}
-      {directReader && !missingOriginal && (mergedAgents.length === 1 || !agent) && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
+      {showMemberLine && <p className="managed-goal-agent">{agent ?? t('loopx.original.choose')}</p>}
       {(mergedAgents.length > 1 || missingOriginal) && <div className="original-agent-choices" role="group" aria-label={t('loopx.original.choose')}>{mergedAgents.map(id =>
         <button type="button" key={id} className="ghost" aria-pressed={id === agent} onClick={() => { setInitialLaunch(null); choose(id); }}>{id === agent && <IconCheck size={14} />}{id}</button>)}</div>}
-      {canRegister && !registerOpen && (
+      {showRegister && (
         <button
           type="button"
           className="ghost original-register-trigger"
@@ -1611,7 +1630,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
           + {t('loopx.original.registerAgent')}
         </button>
       )}
-    </div>
+    </div> : null}
     {registerPanel}
     {agent && !registering && <AgentConversations
       initial={original?.goalId === goalId && original.agentId === agent ? original : undefined}

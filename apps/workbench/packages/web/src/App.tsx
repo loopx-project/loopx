@@ -141,7 +141,7 @@ import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnap
 import { ActivityPage } from './components/ActivityPage';
 import { useManagedSidebar } from './loopx/use-managed-sidebar';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
-import { LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
+import { LaunchedConversation, ManagedConversation, OriginalConversations, titledConversationMember } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { RenameGoalDialog } from './components/RenameGoalDialog';
@@ -1265,6 +1265,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               : onExt
                 ? (extOpen?.view.title[locale()] ?? '')
                 : null;
+  // A member's conversation names the member; the Goal is where it runs, as a thread's workspace is.
+  const readerGoalTitle = readerGoalId && !inGoalSteward ? viewTitle : undefined;
+  const readerMember = readerGoalId && view === 'goals' && goalRequest?.section === 'conversations'
+    ? titledConversationMember(goalRequest.original, readerGoal?.registeredAgents) : undefined;
   const onPage = viewTitle !== null;
   useEffect(() => { if (handoffTarget && (onPage || selectedId !== handoffTarget.thread.id)) setHandoffTarget(null); }, [handoffTarget, onPage, selectedId]);
   // What an extension view is handed: the summaries of the threads the page holds, and how fresh they are.
@@ -4581,7 +4585,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           <div className="topbar-heading">
             {/* Every page names itself here, the way a thread does: the bar is never left blank. */}
             {/* On a phone there is no room for the tag: the title itself opens where the thread runs. */}
-            <div className="topbar-title-pill" title={readerGoalId ? viewTitle ?? undefined : undefined} data-goal-title={Boolean(readerGoalId && hostUp) || undefined}>
+            <div className="topbar-title-pill" title={readerMember ? `${readerGoalTitle} / ${readerMember}` : readerGoalId ? viewTitle ?? undefined : undefined} data-goal-title={Boolean(readerGoalId && hostUp) || undefined}>
               {placeShown && !compact && selected?.cwd && (
                 <span className="topbar-breadcrumb-wrap">
                   <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={<span className="topbar-breadcrumb-ws">{threadProjectName(selected)}</span>} />
@@ -4589,7 +4593,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 </span>
               )}
               {threadPending && !viewTitle && !compact && <div className="pop" aria-hidden="true"><span className="icon-btn place-icon"><IconFolder size={16} /></span></div>}
-              {compact && placeShown ? (
+              {readerMember ? <>
+                {!compact && <span className="topbar-breadcrumb-wrap">
+                  <span className="topbar-breadcrumb-ws">{readerGoalTitle}</span>
+                  <span className="topbar-breadcrumb-sep" aria-hidden="true">/</span>
+                </span>}
+                <span className="topbar-title-place">
+                  <span className="topbar-title">{readerMember}</span>
+                  {compact && <span className="topbar-sub">{readerGoalTitle}</span>}
+                </span>
+              </> : compact && placeShown ? (
                 <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={onRouterThread ? routerTitle : selected!.title} />
               ) : (
                 <div className="topbar-title">{host && !hostUp ? host.label : viewTitle ?? (selected ? (onRouterThread ? routerTitle : selected.title) : threadPending ? '' : draftMain ? t('mainConv.newTitle') : t('sidebar.newThread'))}</div>

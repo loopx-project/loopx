@@ -17,7 +17,7 @@ import { goalDisplayTitle } from '../loopx/goal-summary';
 import { GoalConversationsList, type GoalConversationActions } from './GoalConversationsList';
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
-import { OriginalConversations } from './OriginalConversations';
+import { OriginalConversations, titledConversationMember } from './OriginalConversations';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalProgressHero } from './GoalProgressHero';
@@ -436,6 +436,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   );
   const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
+  const [registerSignal, setRegisterSignal] = useState(0);
   const userSelectedRef = useRef(false);
   const autoFocusAllowedRef = useRef(true);
   const prevGoalIdRef = useRef(goalId);
@@ -629,6 +630,15 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   const tree = goal?.acceptance?.goalId === goalId ? resolveAcceptanceTreeView(goal.acceptance.contract) : null;
   const rename = machineAvailable && token && !hostId && goal?.goalId === goalId && onRenameGoal
     ? () => onRenameGoal(goalId, goalDisplayTitle(goal.title || goalId)) : undefined;
+  // With a page header, its title names the member, so the reader drops its member line; registering stays
+  // one menu step away. Without one there is no title to carry the name.
+  const titledMember = headerSlot && conversationsActive ? titledConversationMember(original, goal?.registeredAgents) : undefined;
+  const registerMember = (close?: () => void) => titledMember && goal?.registeredAgents && !goalStopped && (
+    <button type="button" className="managed-goal-more-item" data-register-agent-open="true" data-testid="goal-reader-register-agent"
+      onClick={() => { close?.(); setRegisterSignal(nonce => nonce + 1); }}>
+      <IconPlus size={15} />{t('loopx.original.registerAgent')}
+    </button>
+  );
   const newChat = (close?: () => void, menuItem?: boolean) => onNewConversation && (
     <button type="button" className={menuItem ? 'managed-goal-more-item' : undefined} data-testid="goal-reader-new-chat"
       onClick={() => { close?.(); onNewConversation(); }}>
@@ -663,7 +673,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
 
   return <div className="goal-details" data-goal-detail={goalId}>
     {!showSurface && headerSlot && <GoalReaderMenu headerSlot={headerSlot} onRenameGoal={rename}>
-      {close => newChat(close)}
+      {close => <>{newChat(close)}{registerMember(close)}</>}
     </GoalReaderMenu>}
     {draft && <ExplorationDraft direction={draft} objective={goal?.objective} initialEdit={draftEdits[draft.id]}
       onClose={edit => {
@@ -742,6 +752,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
             hostTurns={goal?.hostTurns}
             goalStopped={goalStopped}
             onAgentsChanged={handleMutated}
+            memberTitled={Boolean(titledMember)}
+            registerSignal={registerSignal}
           />
         </div>
       )}
