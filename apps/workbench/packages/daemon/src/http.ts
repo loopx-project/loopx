@@ -42,7 +42,7 @@ import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
-import { corePath, coreUrl, isManagedHandoff, proxyToCore } from './adapters/loopx/proxy.js';
+import { corePath, coreUrl, isOwnerSessionAction, proxyToCore } from './adapters/loopx/proxy.js';
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
@@ -718,7 +718,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     // LoopX core (goals, todos, steward, status): forwarded behind this hub's auth and workdir guard.
     if ((path.startsWith('/api/loopx/agent-handoff/') || path.startsWith('/api/loopx/session-reader/')) && !authCtx.isPermanentToken) {
-      return sendJson(res, 403, { error: 'Owner access required', code: 'handoff_owner' });
+      return sendJson(res, 403, { error: 'Owner access required', code: path.includes('/managed-handoff') ? 'handoff_owner' : 'loopx_owner' });
     }
     const core = corePath(path);
     if (core !== null) {
@@ -952,7 +952,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (parts[4] === 'hosts') throw new HttpError(400, 'a machine does not pass requests on to others');
         const rest = path.slice(`/api/hosts/${parts[2]}/proxy/`.length);
         const target = `/api/${rest}`;
-        if (isManagedHandoff(corePath(target))) throw new HttpError(403, 'Local owner access required');
+        if (isOwnerSessionAction(corePath(target))) throw new HttpError(403, 'Local owner access required');
         return hosts.proxy(decodeURIComponent(parts[2]), target + url.search, req, res);
       }
     }

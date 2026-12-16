@@ -4967,6 +4967,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               token={token}
               failure={null}
               goalScope={readerGoal}
+              localLead={ownerView}
               unavailable={loopxRead.failure
                 ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
                 : !readerGoal && <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>}

@@ -63,8 +63,8 @@ function proxiedWorkspaceRef(root: string): string {
 }
 
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
-export function isManagedHandoff(path: string | null): boolean {
-  return path !== null && /^\/api\/chat\/sessions\/[^/]+\/managed-handoff\/*(?:;[^/]*)?$/.test(path);
+export function isOwnerSessionAction(path: string | null): boolean {
+  return path !== null && /^\/api\/chat\/sessions\/[^/]+\/(?:managed-handoff|loopx)\/*(?:;[^/]*)?$/.test(path);
 }
 
 export interface ProxyToCoreOptions {
@@ -192,9 +192,9 @@ export function proxyToCore(
   options?: ProxyToCoreOptions,
 ): Promise<void> {
   return new Promise<void>((resolve) => {
-    if (isManagedHandoff(path) && options?.localOwner !== true) {
+    if (isOwnerSessionAction(path) && options?.localOwner !== true) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: 'handoff_owner' }));
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: path.includes('/managed-handoff') ? 'handoff_owner' : 'loopx_owner' }));
       resolve();
       return;
     }

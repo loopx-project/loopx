@@ -1,0 +1,169 @@
+import { useEffect, useRef, useState } from 'react';
+import { t } from '../i18n';
+import { redactRawPathsInText } from '../loopx/scope-paths';
+import { readLeadResult, goalLeadMode, type LeadAction, type LeadMode } from '../loopx/manager';
+import { IconArrowRight, IconChevron, IconRefresh } from './icons';
+import { LoopCycleIcon } from './LoopCycleIcon';
+
+function stateLabel(state: string) {
+  switch (state) {
+    case 'active': case 'running': return t('loopx.delivery.inProgress');
+    case 'paused': return t('settings.paused');
+    case 'complete': return t('loopx.lead.finished');
+    case 'accepted': return t('loopx.lead.verified');
+    case 'rejected': return t('loopx.delegation.rejected');
+    case 'prepared': return t('loopx.lead.prepared');
+    case 'blocked': return t('loopx.lead.blocked');
+    case 'usageLimited': case 'budgetLimited': return t('loopx.lead.limited');
+    default: return t('loopx.delegation.unknown');
+  }
+}
+
+function Delivery({token, session, row}: {
+  token?: string; session: string; row: LeadMode['deliveries'][number];
+}) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState<Awaited<ReturnType<typeof readLeadResult>>>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setData(undefined);
+    setFailed(false);
+    void readLeadResult(token, session, row.operation_id, row.agent_id, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setData(result); })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [open, session, token, row.operation_id, row.agent_id, row.status]);
+  const status = open && data ? data.status : row.status;
+  return <div className="gt-delivery" data-status={status}>
+    <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <i aria-hidden="true"/><strong>{row.agent_id}</strong><span>{row.operation_id}</span>
+      <b>{stateLabel(status)}</b><IconChevron size={16} open={open}/>
+    </button>
+    {open && <div className="gt-outcome">
+      {failed ? <p role="alert">{t('loopx.lead.error')}</p> : !data ? t('common.loading')
+        : data.error ? <p role="alert">{redactRawPathsInText(data.error)}</p>
+        : data.artifacts.length ? data.artifacts.map(item => <div key={item.ref}>
+            <strong>{redactRawPathsInText(item.ref)}</strong><pre>{redactRawPathsInText(item.text)}</pre>
+          </div>) : t('loopx.team.noReport')}
+    </div>}
+  </div>;
+}
+
+export function GoalLead({token, session, sync}: {
+  token?: string; session: string; sync: () => void;
+}) {
+  const [mode, setMode] = useState<LeadMode>();
+  const [agent, setAgent] = useState('');
+  const [budget, setBudget] = useState('');
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const flight = useRef<AbortController | null>(null);
+  const retry = useRef<{key: string; id: string} | null>(null);
+  const read = async (action?: LeadAction, background = false) => {
+    // A periodic status read must never swallow a user pause.
+    if (flight.current) {
+      if (background || pending) return;
+      flight.current.abort();
+    }
+    const controller = new AbortController();
+    flight.current = controller;
+    if (!background) setPending(true);
+    try {
+      const data = await goalLeadMode(token, session, controller.signal, action);
+      if (controller.signal.aborted) return;
+      if (!mode || action) {
+        setAgent(data.coordinator ?? '');
+        setBudget(data.budget ? String(data.budget) : '');
+      }
+      // Core moves each latest observation to the tail. Preserve the user's
+      // reading position across polling and keep new operations at the end.
+      const order = new Map(mode?.deliveries.map((row, i) => [row.operation_id, i]));
+      const index = (id: string) => order.get(id) ?? order.size;
+      data.deliveries.sort((a, b) => index(a.operation_id) - index(b.operation_id));
+      setMode(data);
+      setError('');
+      if (action || mode?.busy !== data.busy) sync();
+      if (action || data.executing) retry.current = null;
+    } catch (cause) {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : t('loopx.lead.error'));
+    } finally {
+      if (flight.current === controller) { flight.current = null; setPending(false); }
+    }
+  };
+  useEffect(() => {
+    void read();
+    return () => { flight.current?.abort(); flight.current = null; };
+  }, [session, token]);
+  useEffect(() => {
+    if (!mode?.enabled || error) return;
+    const inFlight = mode.deliveries.some(row => ['prepared', 'running'].includes(row.status));
+    if (!mode.executing && !inFlight && mode.status !== 'active') return;
+    const timer = window.setInterval(() => { if (!document.hidden) void read(undefined, true); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [mode, error]);
+
+  const amount = Number(budget);
+  const valid = mode?.agents.includes(agent) && Number.isSafeInteger(amount) && amount > 0 && amount <= 2147483647;
+  const finished = mode?.status === 'complete';
+  const active = mode?.enabled && !mode.paused && (mode.executing || mode.status === 'active');
+  const resume = !!mode && !['absent','complete'].includes(mode.status);
+  const prepared = mode && mode.coordinator === agent && mode.members.length > 0;
+  const [configureAgain, setConfigureAgain] = useState(false);
+  const setup = !active && (!finished || configureAgain);
+  const start = () => {
+    if (!mode || !valid || mode.busy || pending || error) return;
+    const settings = {agent_id:agent, token_budget:amount};
+    if (!prepared) { void read({operation:'configure',settings}); return; }
+    setConfigureAgain(false);
+    const operation = resume ? 'resume' : 'start';
+    const key = JSON.stringify([session,operation,settings]);
+    if (retry.current?.key !== key) retry.current = {key,id:crypto.randomUUID()};
+    void read({operation,operation_id:retry.current.id,settings});
+  };
+  return <div className="gt-run">
+    <div className="gt-title"><h3><LoopCycleIcon size={32} state={mode?.executing ? 'running' : 'idle'}/>
+      {t('loopx.lead.title')}</h3>
+      <button type="button" className="gt-toggle" disabled={pending} onClick={() => void read()}>
+        <IconRefresh size={15}/>{t('loopx.lead.refresh')}</button>
+    </div>
+    {error && <p role="alert">{error}</p>}
+    {!mode && !error && <p role="status">{t('common.loading')}</p>}
+    {mode && (!mode.configured ? <p role="status">{t('loopx.lead.missing')}</p> : <>
+      {mode.enabled && mode.status !== 'absent' && <div className="gt-progress" role="status">
+        <div><strong>{mode.coordinator} · {stateLabel(mode.status)}</strong>
+          <span>{mode.used.toLocaleString()} / {mode.budget?.toLocaleString()} tokens</span></div>
+        <progress max={mode.budget || 1} value={mode.used}/>
+      </div>}
+      {mode.recovery && <p role="alert">{t('loopx.lead.recovery')}</p>}
+      {setup && <>
+      <p>{t('loopx.lead.hint')}</p>
+      <div className="gt-targets">
+        {mode.agents.map(id => <button type="button" key={id} aria-pressed={agent===id}
+          disabled={pending || mode.busy || resume} onClick={() => setAgent(id)}>{id}</button>)}
+      </div>
+      <label>{t('loopx.lead.budget')}
+        <input type="number" min="1" max="2147483647" placeholder="100000" value={budget}
+          disabled={pending || mode.busy} onChange={e => setBudget(e.target.value)}/>
+      </label>
+      {prepared && <div className="gt-roles">
+        {mode.members.map(m => <span key={m.id}>{m.agent_id} · {m.todo_id || m.id}</span>)}
+      </div>}
+      </>}
+      {mode.deliveries.length > 0 && <section className="gt-operations">
+        <h4>{t('loopx.lead.operations')} · {mode.deliveries.length}</h4>
+        {mode.deliveries.map(row => <Delivery key={row.operation_id} row={row} session={session} token={token}/>)}
+      </section>}
+      {active
+        ? <div className="gt-stop"><span>{t('loopx.lead.stopHint')}</span>
+            <button type="button" className="gt-toggle" disabled={pending} onClick={() => void read({operation:'pause'})}>{t('loopx.lead.pause')}</button></div>
+        : !setup ? <div className="gt-stop"><span>{t('loopx.lead.doneHint')}</span>
+            <button type="button" className="gt-toggle" onClick={() => setConfigureAgain(true)}>{t('loopx.lead.new')}</button></div>
+        : <button type="button" className="gt-primary" onClick={start}
+            disabled={!valid || !!error || pending || mode.busy || (resume && amount <= mode.used)}>
+            {t(!prepared ? 'loopx.lead.configure' : resume ? 'loopx.lead.resume' : 'loopx.lead.start')}<IconArrowRight size={16}/>
+          </button>}
+    </>)}
+  </div>;
+}

@@ -1,8 +1,8 @@
-import { delegationState } from '../loopx/goal-dispatch-activity';
+import { GoalTeam, sameReturn, teamLabel, type TeamRequest } from './GoalTeam';
 import React, { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { useIsNarrow, useIsTouch } from '../hooks';
-import { copyText } from '../clipboard';
+import { copyText, quoteMarkdown } from '../clipboard';
 import { clockLabel, splitNotes, splitUserQuote, withNotes } from '../timeline';
 import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
@@ -12,7 +12,7 @@ import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type 
 import { SentNotes } from './NoteMarks';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { editMemberMention, memberMentions, mentionAt } from '../mentions';
-import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconStop } from './icons';
+import { IconAgents, IconCheck, IconClose, IconCopy, IconCornerUpLeft, IconQuote, IconRead, IconSend, IconStop } from './icons';
 import {
   EscalationReceiptBar,
   groupStewardMessages,
@@ -59,14 +59,29 @@ const FOREGROUND_SYNC_THROTTLE_MS = 1000;
 const SUPPORTS_FIELD_SIZING =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
-function Delegations({ message, inGoal }: { message: ManagerMessage; inGoal: boolean }) {
+function delegationKey(item: ManagerDelegation) {
+  return JSON.stringify([item.goalId, item.requestId]);
+}
+
+function evidenceQuote(item: ManagerDelegation) {
+  const purpose = redactRawPathsInText(item.purpose).replace(/@/g, '＠').trim().slice(0, 1000);
+  const ref = item.requestId.replace(/[@\s]/g, '_');
+  return [item.agentId + ' · ' + purpose, ref + ' · r' + item.returnedRevision + ' · ' + (item.resultKey ?? '').replace(/[@\s]/g, '_')].filter(Boolean).join('\n');
+}
+
+function Delegations({ message, inGoal, action }: {
+  message: ManagerMessage; inGoal: boolean; action: (item: ManagerDelegation) => React.ReactNode;
+}) {
   if (!message.delegations?.length) return null;
   return <ul className="steward-delegations" aria-label={t('loopx.delegation.title')}>
     {message.delegations.map(item => (
       <li key={item.requestId}>
         <div><strong>{!inGoal && <span>{item.goalId} / </span>}{item.agentId}</strong>
           {item.purpose && <span>{redactRawPathsInText(item.purpose)}</span>}</div>
-        <span className="steward-delegation-status">{t(`loopx.delegation.${delegationState(item)}`)}</span>
+        <span className="steward-delegation-status">
+          <span>{teamLabel(item)}</span>
+          {action(item)}
+        </span>
       </li>
     ))}
   </ul>;
@@ -81,6 +96,7 @@ function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly Ma
       left.id !== right.id ||
       left.role !== right.role ||
       left.text !== right.text ||
+      JSON.stringify(left.returnedResult) !== JSON.stringify(right.returnedResult) ||
       left.turnId !== right.turnId ||
       left.createdAt !== right.createdAt ||
       JSON.stringify(left.delegations) !== JSON.stringify(right.delegations)
@@ -158,6 +174,9 @@ function StewardMessageActions({
 /** Keep unsent text, references and retry identity together when a directory read hides the sender. */
 export function useStewardDraft(token: string | undefined, initialDraft = '') {
   const [draft, setDraft] = useState(initialDraft);
+  const [evidence, setEvidence] = useState<{
+    request: TeamRequest; savedDraft: string; savedNotes: DraftNote[];
+  } | null>(null);
   const [notes, setNotes] = useState<DraftNote[]>([]);
   const noteSeqRef = useRef(0);
   const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string } | null>(null);
@@ -166,10 +185,11 @@ export function useStewardDraft(token: string | undefined, initialDraft = '') {
     if (owner.current === token) return;
     owner.current = token;
     unconfirmedPost.current = null;
+    setEvidence(null);
     setDraft('');
     setNotes([]);
   }, [token]);
-  return { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost };
+  return { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost, evidence, setEvidence };
 }
 
 /**
@@ -180,8 +200,9 @@ export function useStewardDraft(token: string | undefined, initialDraft = '') {
  */
 export function StewardConversation({
   goalScope,
+  localLead,
   onDelegationsObserved,
-  editor: { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost },
+  editor: { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost, evidence, setEvidence },
   token,
   failure,
   deferSessionOpen = false,
@@ -205,7 +226,8 @@ export function StewardConversation({
   failure: LoopxStatusFailure | null;
   editor: ReturnType<typeof useStewardDraft>;
   onDelegationsObserved?: (delegations: ManagerDelegation[]) => void;
-  goalScope?: { goalId: string; registeredAgents?: readonly string[] };
+  localLead?: boolean;
+  goalScope?: { goalId: string; title?: string; registeredAgents?: readonly string[] };
   deferSessionOpen?: boolean;
   api?: Api;
   ledger?: StewardLedgerSnapshot | null;
@@ -235,14 +257,16 @@ export function StewardConversation({
   const [messages, setMessages] = useState<ManagerMessage[] | null>(() => deferSessionOpen ? [] : null);
   const relay = useRef(onDelegationsObserved);
   relay.current = onDelegationsObserved;
-  useEffect(() => {
-    if (!relay.current || !messages) return;
+  const latest = useMemo(() => {
     const seen = new Map<string, ManagerDelegation>();
-    for (const message of messages) {
-      for (const item of message.delegations ?? []) seen.set(JSON.stringify([item.goalId, item.requestId]), item);
+    for (const message of messages ?? []) {
+      for (const item of message.delegations ?? []) seen.set(delegationKey(item), item);
     }
-    if (seen.size) relay.current([...seen.values()]);
+    return seen;
   }, [messages]);
+  useEffect(() => {
+    if (latest.size) relay.current?.([...latest.values()]);
+  }, [latest]);
   const [error, setError] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<ManagerCapabilities | null>(null);
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
@@ -702,6 +726,68 @@ export function StewardConversation({
 
   // The Goal uses its registered members in place. Session search belongs to the global steward.
   const members = goalScope?.registeredAgents ?? [];
+  const [showTeam, setShowTeam] = useState(false);
+  const roster = [...new Set(members.filter(agent => agent && !/[@\s]/.test(agent)))];
+  const receipts = useMemo(() => [...latest.values()].filter(item => item.goalId === goalId), [latest, goalId]);
+  const teamAvailable = Boolean(goalScope && messages && (receipts.length || roster.length > 1 || showTeam));
+  const teamOpen = teamAvailable && showTeam && !evidence;
+  const [teamVisited, setTeamVisited] = useState(false);
+  useLayoutEffect(() => {
+    setShowTeam(false);
+    setTeamVisited(false);
+  }, [goalId, token]);
+  useLayoutEffect(() => {
+    if (!teamOpen) measureComposerClearance();
+  }, [teamOpen]);
+  const canAsk = (item: ManagerDelegation) => item.returnedRevision !== undefined
+    && item.goalId === goalId && members.includes(item.agentId) && !/[@\s]/.test(item.agentId);
+  const request = evidence?.request;
+  const focusDraft = useRef(false);
+  useLayoutEffect(() => {
+    if (!request || !focusDraft.current) return;
+    focusDraft.current = false;
+    textareaRef.current?.focus();
+    textareaRef.current?.select();
+  }, [request]);
+  const stale = request && (request.kind === 'plan'
+    ? request.assignments.some(row => !roster.includes(row.agent))
+    : !roster.includes(request.recipient) || request.sources.some(item =>
+      !sameReturn(item, latest.get(delegationKey(item)))));
+  // The first line follows a recipient, so a leading > there cannot hide a mention.
+  const reply = request && (notes.length ? withNotes(notes, draft.trim()) : draft.trim());
+  const evidenceError = stale ? t('loopx.delegation.changed')
+    : reply && memberMentions('· ' + reply).size
+      ? t('loopx.team.noMentions') : null;
+  const beginRequest = (next: TeamRequest) => {
+    if (busy || evidence || unconfirmedPost.current) return;
+    focusDraft.current = true;
+    setEvidence({request: next, savedDraft: draft, savedNotes: notes});
+    setMentionRange(null);
+    updateNotes([]);
+    setDraft(t(next.kind === 'evidence' ? 'loopx.delegation.prompt'
+      : next.kind === 'plan' ? 'loopx.team.planPrompt' : 'loopx.team.reviewPrompt'));
+  };
+  const restoreDraft = () => {
+    if (!evidence) return;
+    unconfirmedPost.current = null;
+    setDraft(evidence.savedDraft);
+    updateNotes(evidence.savedNotes);
+    setEvidence(null);
+    setMentionRange(null);
+  };
+  const evidenceAction = (item: ManagerDelegation) => {
+    if (!canAsk(item) || latest.get(delegationKey(item)) !== item) return null;
+    const selected = request?.kind === 'evidence' && request.sources[0].requestId === item.requestId;
+    return <button type="button" className="text-btn steward-ask-evidence"
+      aria-label={t('loopx.delegation.askMember', item.agentId)} aria-pressed={selected}
+      disabled={busy || Boolean(evidence && !selected) || Boolean(unconfirmedPost.current)}
+      onClick={() => {
+        if (selected) textareaRef.current?.focus();
+        else beginRequest({kind: 'evidence', recipient: item.agentId, sources: [item]});
+      }}>
+      <IconCornerUpLeft size={14} />{t('loopx.delegation.ask')}
+    </button>;
+  };
   const selectedMembers = goalScope ? memberMentions(draft) : null;
   const matches = mentionRange ? members.filter(id => id.toLowerCase().startsWith(mentionRange.query.toLowerCase())) : [];
   const chooseMember = (agent: string) => {
@@ -927,7 +1013,18 @@ export function StewardConversation({
   const sendInSession = async (text: string) => {
     const trimmed = text.trim();
     const pendingNotes = notesRef.current;
-    const body = pendingNotes.length > 0 ? withNotes(pendingNotes, trimmed) : trimmed;
+    const content = pendingNotes.length > 0 ? withNotes(pendingNotes, trimmed) : trimmed;
+    if (request && (evidenceError || !trimmed)) return;
+    let body = content;
+    if (request?.kind === 'plan') {
+      body = request.assignments.map(({agent, task}) => '@' + agent + ' ' + task).join('\n') + '\n\n' + content;
+    } else if (request) {
+      body = quoteMarkdown(request.sources.map((row, i) => {
+        const excerpt = request.kind === 'review' && request.excerpts[i];
+        return evidenceQuote(row) + (excerpt ? '\n' + excerpt : '');
+      }).join('\n\n'))
+        + '\n\n@' + request.recipient + ' ' + content;
+    }
     const active = turnRef.current;
     const activeBusy = active !== null && active.state !== 'idle';
     const id = sessionRef.current ?? sessionId;
@@ -965,8 +1062,11 @@ export function StewardConversation({
       const { turnId, eventsPath } = await sendManagerTurn(token, id, body, clientTurnId, postController.signal);
       if (!ownsAttempt()) return;
       unconfirmedPost.current = null;
-      setDraft('');
-      updateNotes([]);
+      if (evidence) { setTeamVisited(false); setShowTeam(false); restoreDraft(); }
+      else {
+        setDraft('');
+        updateNotes([]);
+      }
       showTurn({ turnId, eventsPath, state: 'streaming', startedAt, steps: [], answer: '', error: null });
       await runStream(id, turnId, eventsPath, attempt);
     } catch (cause) {
@@ -1189,7 +1289,18 @@ export function StewardConversation({
     setContextMenu({ text: match.text, x, y, nonce: Date.now() });
   });
   return <div className="steward-chat">
-    {empty ? <div className="steward-greeting">
+    {teamAvailable && !request && <div className="gt-nav" role="group" aria-label={t('loopx.goalSteward.title')}>
+      <button type="button" aria-pressed={!teamOpen} onClick={() => setShowTeam(false)}>{t('loopx.team.chat')}</button>
+      <button type="button" aria-pressed={teamOpen} disabled={busy && !localLead} onClick={() => {setTeamVisited(true); setShowTeam(true);}}>
+        <IconAgents size={16}/>{t('loopx.team.title')}<span>{receipts.length || roster.length}</span>
+      </button>
+    </div>}
+    {teamVisited && teamAvailable && messages && <GoalTeam hidden={!teamOpen} goal={goalScope?.title || goalId || ''} rows={receipts}
+      lead={localLead && sessionId ? {token,session:sessionId,sync:syncOnForeground} : undefined}
+      members={roster} messages={messages} disabled={busy || Boolean(unconfirmedPost.current)}
+      partialHistory={!!historyPage?.prevCursor} onLoad={() => void loadEarlierHistory()}
+      loading={loadingOlder} loadError={loadOlderError} onDraft={beginRequest}/>}
+    {empty && !teamOpen ? <div className="steward-greeting">
       <span className="steward-greeting-mark" aria-hidden="true">
         <LoopCycleIcon state="idle" size={44} />
       </span>
@@ -1200,7 +1311,7 @@ export function StewardConversation({
         ))}
       </div>}
     </div> : null}
-    <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty} {...gestures} onScroll={recordScrollEnd}>
+    <div className="steward-messages" ref={messagesRef} data-note-target={noteTargetKey} hidden={empty || teamOpen} {...gestures} onScroll={recordScrollEnd}>
       {groupedMessages !== null && historyPage?.prevCursor ? (
         <div className="steward-history-more">
           <button
@@ -1232,7 +1343,7 @@ export function StewardConversation({
                       onOpenThread={onOpenThread}
                       className="markdown"
                     />
-                    <Delegations message={m} inGoal={Boolean(goalScope)} />
+                    <Delegations message={m} inGoal={Boolean(goalScope)} action={evidenceAction} />
                   </div>
                 ))}
               </div>
@@ -1252,7 +1363,7 @@ export function StewardConversation({
                     {noted.notes.length > 0 ? <SentNotes notes={noted.notes} /> : null}
                     {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
                     {body ? <div className="bubble">{body}</div> : null}
-                    <Delegations message={entry.message} inGoal={Boolean(goalScope)} />
+                    <Delegations message={entry.message} inGoal={Boolean(goalScope)} action={evidenceAction} />
                     {entry.message.text.trim() ? (
                       <div className="user-message-actions">
                         <MessageMore actions={messageActionsFor(entry.message.text)} />
@@ -1272,7 +1383,7 @@ export function StewardConversation({
                     className="markdown"
                   />
                 </div>
-                <Delegations message={entry.message} inGoal={Boolean(goalScope)} />
+                <Delegations message={entry.message} inGoal={Boolean(goalScope)} action={evidenceAction} />
                 <StewardMessageActions
                   text={entry.message.text}
                   createdAt={entry.message.createdAt}
@@ -1339,9 +1450,25 @@ export function StewardConversation({
       <div ref={scrollAnchor} />
     </div>
     {/* Unified composer shell matching regular chat (collapses to single-line pill on narrow screens). */}
-    <div className="steward-composer-slot" ref={composerSlotRef}>
+    <div className="steward-composer-slot" ref={composerSlotRef} hidden={teamOpen}>
       <div className="steward-composer-inner">
-        {members.length ? (
+        {request ? (
+          <div className="steward-evidence">
+            <IconCornerUpLeft size={16} />
+            <div className="note-body">
+              <strong className="note-comment">{request.kind === 'plan' ? t('loopx.team.planDraft', request.assignments.length)
+                : t(request.kind === 'review' ? 'loopx.team.reviewMember' : 'loopx.delegation.askMember', request.recipient)}</strong>
+              {request.kind === 'plan'
+                ? request.assignments.map(row => <span className="note-quote" key={row.agent}>@{row.agent} · {row.task}</span>)
+                : request.sources.map((row, i) => <span className="note-quote" key={row.requestId} title={evidenceQuote(row)}>
+                    {request.kind === 'review' ? row.agentId + ' · ' : ''}{(request.kind === 'review' && request.excerpts[i]) || redactRawPathsInText(row.purpose || row.requestId)}
+                  </span>)}
+            </div>
+            <button type="button" className="quote-remove" disabled={busy}
+              aria-label={t('loopx.team.cancel')} title={t('loopx.team.cancel')}
+              onClick={() => { restoreDraft(); textareaRef.current?.focus(); }}><IconClose size={16} /></button>
+          </div>
+        ) : members.length ? (
           <div className="goal-steward-members" role="group" aria-label={t('loopx.delegation.to')}>
             <span>{t('loopx.delegation.to')}</span>
             {(matches.length ? matches : members).map(agent => (
@@ -1351,6 +1478,7 @@ export function StewardConversation({
             ))}
           </div>
         ) : null}
+        {evidenceError && <div role="alert" className="steward-evidence-error">{evidenceError}</div>}
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
           <div className="composer-anchor" ref={composerAnchorRef}>
             {mentionActive ? (
@@ -1485,7 +1613,7 @@ export function StewardConversation({
                 ref={textareaRef}
                 rows={1}
                 value={draft}
-                placeholder={goalScope ? t('loopx.goalSteward.ask') : t('loopx.stewardAskInput')}
+                placeholder={request?.kind === 'evidence' ? t('loopx.delegation.placeholder') : goalScope ? t('loopx.goalSteward.ask') : t('loopx.stewardAskInput')}
                 disabled={busy || messages === null}
                 aria-label={t('composer.message')}
                 aria-controls={mentionActive ? mentionId : undefined}
@@ -1494,7 +1622,7 @@ export function StewardConversation({
                   const nextValue = event.target.value;
                   unconfirmedPost.current = null;
                   setDraft(nextValue);
-                  if (canLookupSessions || members.length) {
+                  if (!request && (canLookupSessions || members.length)) {
                     const start = typeof event.target.selectionStart === 'number' ? event.target.selectionStart : nextValue.length;
                     const end = typeof event.target.selectionEnd === 'number' ? event.target.selectionEnd : start;
                     const quoting = goalScope && nextValue.slice(nextValue.lastIndexOf('\n', start - 1) + 1, start).trimStart().startsWith('>');
@@ -1508,6 +1636,11 @@ export function StewardConversation({
                   if (goalScope && mentionRange && event.currentTarget.selectionStart !== mentionRange.end) setMentionRange(null);
                 }}
                 onKeyDown={event => {
+                  if (request && event.key === 'Escape' && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    restoreDraft();
+                    return;
+                  }
                   if ((mentionActive || matches.length) && !event.nativeEvent.isComposing) {
                     const count = mentionActive ? mentionHits.length : matches.length;
                     if (event.key === 'Escape') { event.preventDefault(); closeMention(); return; }
@@ -1553,7 +1686,7 @@ export function StewardConversation({
                 ) : null}
                 <div className="spacer" />
                 {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
-                {!stoppable ? <button type="submit" className="send-btn" disabled={busy || (!draft.trim() && notes.length === 0) || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}
+                {!stoppable ? <button type="submit" className="send-btn" disabled={busy || !!evidenceError || (!draft.trim() && (!!request || notes.length === 0)) || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}
               </div>
             </div>
           </div>
