@@ -4033,6 +4033,9 @@ def test_quoted_and_tilde_fenced_examples_stay_personal_while_explicit_rules_sha
         cases = [
             ("tilde_fence", "~~~text\nalways use plain text\n~~~", False),
             ("curly_single", "The example says \u2018always use plain text\u2019 for demo output.", False),
+            ("cjk_adjacent_ascii_single_en", "示例'always use plain text'供参考", False),
+            ("cjk_adjacent_ascii_single_zh", "请检查'以后都要用大白话'这个示例", False),
+            ("cjk_adjacent_ascii_single_contraction", "示例'please don't leak internal ids'供参考", False),
             ("backtick_fence", "```text\nalways use plain text\n```", False),
             ("curly_double", "The example says \u201calways use plain text\u201d for demo output.", False),
             ("ordinary_question", "Can you inspect the demo prompt format?", False),

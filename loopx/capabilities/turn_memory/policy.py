@@ -25,7 +25,8 @@ _PREFERENCE_OR_FEEDBACK_PATTERNS: tuple[re.Pattern[str], ...] = (
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _INLINE_CODE_RE = re.compile(r"(`+)[^\n]+?\1")
 _QUOTED_SEGMENT_RE = re.compile(
-    r'(?:"[^"\n]+"|(?<!\w)\'[^\'\n]+\'(?!\w)|“[^”\n]+”|‘[^’\n]+’|「[^」\n]+」|『[^』\n]+』|《[^》\n]+》|«[^»\n]+»)'
+    r'(?:"[^"\n]+"|(?<![A-Za-z0-9_])\'(?:[^\'\n]|(?<=[A-Za-z])\'(?=[A-Za-z]))+\'(?![A-Za-z0-9_])|'
+    r'“[^”\n]+”|‘[^’\n]+’|「[^」\n]+」|『[^』\n]+』|《[^》\n]+》|«[^»\n]+»)'
 )
 
 
