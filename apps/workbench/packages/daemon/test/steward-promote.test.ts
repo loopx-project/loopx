@@ -571,6 +571,36 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     assert.equal(ledger.dispatch.getTask(task2.id)?.supervisionFenced, false);
     loopx.bindings.delete(task2.threadId!);
 
+    // A local write can fail after the binding is durable. The handoff must
+    // stay fenced and retryable until the task and grant agree.
+    for (const recoverOnStartup of [false, true]) {
+      const plan = await ledger.dispatch.taskPlan({
+        tasks: [{ title: 'Review', objective: 'Check the plan', cwd: workdir, doneWhen: ['Reviewed'] }],
+      });
+      const { id, threadId } = plan.tasks[0]!;
+      await waitFor(() => ledger.dispatch.getTask(id)?.status === 'idle');
+      const grant = ledger.supervision.grantTaskSupervision(id);
+      const attach = () => ledger.dispatch.promoteTaskToGoal(id, { mode: 'attach', goalId: 'goal-existing-2' });
+      store.db.exec(`CREATE TEMP TRIGGER interrupt_revoke BEFORE UPDATE OF revoked_at ON steward_supervision_grants
+        BEGIN SELECT RAISE(ABORT, 'grant write interrupted'); END`);
+      try {
+        await assert.rejects(attach(), /grant write interrupted/);
+        assert.equal(loopx.binding(threadId!)?.goalId, 'goal-existing-2');
+        assert.equal(ledger.dispatch.getTask(id)?.promotedGoalId, null);
+        assert.equal(ledger.dispatch.getTask(id)?.supervisionFenced, true);
+        assert.deepEqual(ledger.supervision.getTaskGrant(id), grant);
+      } finally {
+        store.db.exec('DROP TRIGGER interrupt_revoke');
+      }
+      if (recoverOnStartup) await ledger.dispatch.reconcilePendingPromotions();
+      else await attach();
+      const recovered = ledger.dispatch.getTask(id)!;
+      assert.equal(recovered.promotedGoalId, 'goal-existing-2');
+      assert.equal(ledger.supervision.getTaskGrant(id)?.revokedReason, 'promoted_to_goal');
+      assert.equal(ledger.supervision.getTaskGrant(id)?.revokedAt, recovered.promotedAt);
+      assert.equal((await attach()).promotedAt, recovered.promotedAt);
+    }
+
     // 6. Mode 'create' via Workbench HTTP endpoint (human confirmation path): invalid permission -> 400; Core apply fail -> rollback; success -> bound!
     const badPermRes = await fetch(`http://127.0.0.1:${httpPort}/api/steward/tasks/${encodeURIComponent(task2.id)}/promote-goal`, {
       method: 'POST',
