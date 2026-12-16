@@ -65,20 +65,24 @@ def test_legacy_dashboard_package_scripts_target_existing_files() -> None:
 
 def test_legacy_dashboard_doc_referenced_smoke_assets_exist() -> None:
     dashboard_dir = legacy_dashboard_dir(REPO_ROOT)
+    guide = (REPO_ROOT / "docs/reference/canonical-lease-renew.md").read_text(encoding="utf-8")
     for rel in (
         "smoke/assets/todo-lifecycle/before-deferred.png",
         "smoke/assets/todo-lifecycle/after-deferred.png",
     ):
+        assert rel in guide
         assert (dashboard_dir / rel).is_file(), f"missing doc-referenced asset: {rel}"
 
 
-def test_legacy_dashboard_shipped_chat_client_recovery_smoke_retained() -> None:
+def test_legacy_dashboard_recovery_commands_retained() -> None:
     dashboard_dir = legacy_dashboard_dir(REPO_ROOT)
-    chat_client = dashboard_dir / "src/data/chat.ts"
-    if not chat_client.is_file() or "resumeChatTurnStreaming" not in chat_client.read_text(encoding="utf-8"):
-        return
-    package_json = json.loads((dashboard_dir / "package.json").read_text(encoding="utf-8"))
-    scripts = package_json.get("scripts", {})
-    assert "smoke:chat-stream-stall" in scripts
-    assert "smoke/chat-stream-stall-smoke.ts" in scripts["smoke:chat-stream-stall"]
-    assert (dashboard_dir / "smoke/chat-stream-stall-smoke.ts").is_file()
+    scripts = json.loads((dashboard_dir / "package.json").read_text(encoding="utf-8"))["scripts"]
+    # Keep the behavior checks reachable even if both a script and its file disappear.
+    for name, source in (
+        ("goal-created-session", "goal-created-session-smoke.ts"),
+        ("queue-input-recovery", "queue-input-recovery-smoke.mjs"),
+        ("conversation-input", "conversation-input-smoke.ts"),
+        ("chat-route", "chat-route-smoke.ts"),
+        ("chat-stream-stall", "chat-stream-stall-smoke.ts"),
+    ):
+        assert f"smoke/{source}" in _SMOKE_SOURCE_RE.findall(scripts[f"smoke:{name}"])
