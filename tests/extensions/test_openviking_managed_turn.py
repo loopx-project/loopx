@@ -19,10 +19,16 @@ from loopx.capabilities.turn_memory.contract import Binding
 from loopx.capabilities.turn_memory.hooks import capture, observe
 from loopx.extensions.runtime_lifecycle import install_extension
 from loopx.extensions.runtime_state import default_extension_state_file
+from tests.capabilities.test_turn_memory_capability import _consent
 
 
 EXTENSION = "openviking-turn-memory"
 PACKAGE = Path(__file__).resolve().parents[2] / "packages" / "loopx-openviking-turn-memory"
+
+
+def _allow(binding):
+    _consent(binding.root, binding.goal_id, binding.agent_id, goal_instance_id=binding.goal_instance_id,
+             extension_id=binding.extension_id, capture=["managed_turn", "direct_chat"])
 
 
 @pytest.fixture(autouse=True)
@@ -111,7 +117,9 @@ def provider(tmp_path):
             install = install_extension(PACKAGE / "extension.toml",
                                         state_file=default_extension_state_file(tmp_path), execute=True)
             assert install["doctor"]["verified"] is True and not requests
-            yield Binding(tmp_path, "sample", None, "worker", EXTENSION, "managed_turn"), requests, faults
+            binding = Binding(tmp_path, "sample", None, "worker", EXTENSION, "managed_turn")
+            _allow(binding)
+            yield binding, requests, faults
         finally:
             server.shutdown()
             thread.join()
@@ -139,7 +147,10 @@ def test_scoped_search_filters_before_hydration_and_rejects_identity_changes(pro
     assert parse_qs(urlsplit(hydrate[0]).query) == {"uri": [prefix + "events/c.md"]}
     for other in (replace(recall, agent_id="another"), replace(recall, goal_id="another"),
                   replace(recall, goal_instance_id="ginst_" + "a" * 32)):
+        assert query(other)["status"] == "skipped"
+        _allow(other)
         assert query(other)["status"] == "recalled"
+    _allow(binding)
     assert len({user for path, user, _ in requests if path == "/health"}) == 4
     faults["user"] = "elsewhere"
     requests.clear()

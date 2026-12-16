@@ -69,6 +69,14 @@ class Binding:
     agent_id: str
     extension_id: str
     source: str
+    registry_path: Path | None = None
+
+    def is_current(self) -> bool:
+        """A pending observation cannot follow a changed grant or a recreated Goal."""
+        return self == configured_binding(
+            self.root, self.goal_id, self.agent_id, self.source,
+            registry_path=self.registry_path, goal_instance_id=self.goal_instance_id,
+        )
 
 
 def configured_binding(
@@ -92,14 +100,14 @@ def configured_binding(
             if not (entry["recall"] if source == "recall" else source in entry["capture"]):
                 return None
             if registry_path is not None:
-                from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
+                from ...agent_registry import load_current_goal_from_registry, registered_agent_ids_for_goal
 
-                goal = load_goal_from_registry(registry_path, goal_id)
+                goal = load_current_goal_from_registry(registry_path, goal_id)
                 if not goal or agent_id not in registered_agent_ids_for_goal(goal):
                     return None
                 goal_instance_id = goal.get("goal_instance_id")
             if goal_instance_id == entry["goal_instance_id"]:
-                return Binding(root, goal_id, goal_instance_id, agent_id, entry["extension_id"], source)
+                return Binding(root, goal_id, goal_instance_id, agent_id, entry["extension_id"], source, registry_path)
     except Exception:  # Unreadable consent disables only this optional observation.
         return None
     return None

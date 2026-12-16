@@ -109,8 +109,6 @@ def turn_memory_settlement_registration(
         from ...control_plane.quota.turn_envelope import read_turn_plan_work, selected_turn_todo
 
         skipped = {"status": "skipped", "external_writes_performed": False}
-        if binding != configured_binding(runtime_root, goal_id, agent_id, "managed_turn", registry_path=registry_path):
-            return skipped
         for receipt in (evidence.get("writeback"), evidence.get("quota_spend")):
             if _fields(receipt).get("ok") is not True or _fields(receipt).get("external_sink_delivery_authorized") is False:
                 return skipped

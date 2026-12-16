@@ -37,6 +37,13 @@ def _consent(root: Path, goal: str, agent: str, *, recall=True, capture=(), **ex
     return value
 
 
+def _revoke(root):
+    path = root / "machine" / "configuration.json"
+    settings = json.loads(path.read_text())
+    settings["namespaces"]["turn_memory"]["bindings"] = []
+    path.write_text(json.dumps(settings))
+
+
 def _install(root: Path, *, permissions=("recall", "capture")) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     script = root / "sample-provider"
@@ -144,6 +151,44 @@ def test_disabled_missing_and_revoked_permissions_have_no_calls(tmp_path):
     assert not log.exists()
 
 
+def test_registration_snapshot_cannot_outlive_agent_membership(tmp_path):
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.control_plane.hook_runtime.request_scope import capability_hook_request_scope
+    from tests.control_plane.test_quota_settlement_cli import _write_fixture, AGENT_ID, GOAL_ID
+
+    _, root, registry = _write_fixture(tmp_path)
+    log = _install(root)
+    _consent(root, GOAL_ID, AGENT_ID, capture=["quota"])
+    with capability_hook_request_scope():
+        snapshot = load_goal_from_registry(registry, GOAL_ID)
+        assert snapshot
+        pending = configured_binding(root, GOAL_ID, AGENT_ID, "quota", registry_path=registry)
+        assert pending
+        changed = json.loads(registry.read_text())
+        changed["goals"][0]["coordination"]["registered_agents"] = []
+        registry.write_text(json.dumps(changed))
+        result = hooks.capture(pending, turn="one", session="a", inbound="sample", outbound="done")
+        assert not log.exists() and result["external_writes_performed"] is False
+        assert load_goal_from_registry(registry, GOAL_ID) == snapshot
+
+
+def test_pending_capture_cannot_follow_a_new_or_unreadable_grant(tmp_path):
+    log = _install(tmp_path)
+    _consent(tmp_path, "sample", "worker", capture=["direct_chat"])
+    pending = configured_binding(tmp_path, "sample", "worker", "direct_chat")
+    assert pending
+
+    def check():
+        result = hooks.capture(pending, turn="pending", session="one", inbound="a", outbound="b")
+        assert result["status"] == "skipped" and result["external_writes_performed"] is False
+        assert not log.exists()
+
+    _consent(tmp_path, "sample", "worker", capture=["direct_chat"], extension_id="other")
+    check()
+    (tmp_path / "machine" / "configuration.json").write_text("{")
+    check()
+
+
 def test_missing_companion_is_visible_and_never_starts_the_extension(tmp_path, monkeypatch):
     log = _install(tmp_path)
     _consent(tmp_path, "sample", "worker", capture=["quota"])
@@ -185,6 +230,29 @@ def test_advisory_context_is_bounded_bound_to_request_and_unable_to_grant_author
         assert result["readback"]["turn_memory"]["status"] == "provider_unavailable"
         assert not result["context_fields"] and not result["instructions"] and not result["result_fields"]
         assert "sensitive test error" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_quota_rechecks_consent_between_registration_and_dispatch(tmp_path, monkeypatch, provider):
+    from loopx.capabilities import turn_context
+    from tests.control_plane.test_quota_settlement_cli import _write_fixture, AGENT_ID, GOAL_ID
+
+    _, root, registry = _write_fixture(tmp_path, provider=provider)
+    log = _install(root)
+    _consent(root, GOAL_ID, AGENT_ID)
+    dispatch = turn_context.dispatch_turn_context_hooks
+
+    def revoke_then_dispatch(payload, registrations):
+        assert any(r.hook_id == "turn-memory.context" for r in registrations)
+        _revoke(root)
+        return dispatch(payload, registrations)
+
+    monkeypatch.setattr(turn_context, "dispatch_turn_context_hooks", revoke_then_dispatch)
+    decision = _cli(root, registry, "quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+                    "--turn-instance-id", "revoked", "--codex-app", "--context-delivery", "off")
+    assert decision["decision"] == "run" and decision["selected_todo"]
+    assert not log.exists()
+    assert decision["turn_memory"]["status"] == "skipped"
 
 
 @pytest.mark.parametrize(("provider", "combined"), [("file", False), ("sqlite", True)])
@@ -250,7 +318,8 @@ def test_managed_turn_bound_context_reaches_host_and_capture_follows_settlement(
     assert result["post_settlement"]["results"]["turn-memory.settlement"]["status"] == "captured"
 
 
-def test_direct_chat_captures_only_the_committed_visible_exchange(tmp_path):
+@pytest.mark.parametrize("revoke_during_read", [False, True])
+def test_direct_chat_captures_only_the_committed_visible_exchange(tmp_path, monkeypatch, revoke_during_read):
     from loopx.chat_store import ChatSessionStore
 
     log = _install(tmp_path)
@@ -268,9 +337,21 @@ def test_direct_chat_captures_only_the_committed_visible_exchange(tmp_path):
     tid = turn["turn_id"]
     assert not log.exists()
     store.update_turn(sid, tid, status="completing", response={"message": "I will include them."})
+    if revoke_during_read:
+        read = store._paged_history_messages
+
+        def revoke_after_read(*args, **kwargs):
+            messages = read(*args, **kwargs)
+            _revoke(tmp_path)
+            return messages
+
+        monkeypatch.setattr(store, "_paged_history_messages", revoke_after_read)
     for _ in range(2):
         row = store.finalize_managed_turn_completion(sid, tid, coordination_runtime_root=tmp_path)
         assert row["status"] == "completed"
+    if revoke_during_read:
+        assert not log.exists() and not configured_binding(tmp_path, "demo", "worker", "direct_chat")
+        return
     request, = _events(log)
     assert request["content"] == {
         "source": "direct_chat", "inbound": shown, "outbound": "I will include them.", "compacted": False,
@@ -281,7 +362,8 @@ def test_direct_chat_captures_only_the_committed_visible_exchange(tmp_path):
         hooks.capture_direct_chat(tmp_path, session, {**row, **change}, lambda: pytest.fail("unexpected history read"))
 
 
-def test_lark_captures_only_the_bound_delivered_mention(tmp_path):
+@pytest.mark.parametrize("revoke_after_first", [False, True])
+def test_lark_captures_only_the_bound_delivered_mention(tmp_path, monkeypatch, revoke_after_first):
     import time
     from types import SimpleNamespace
     from loopx.extensions.lark import managed_inbox_steering as steering
@@ -301,13 +383,23 @@ def test_lark_captures_only_the_bound_delivered_mention(tmp_path):
                  "message_id": f"om_msg_{i}", "route_key": "group_a", "chat_type": "group",
                  "thread_id": "omt_thread_a", "sender_type": "user", "content": text,
                  "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}]}
-                for i, text in enumerate([inbound, "@Context Bot unrelated mention"])],
+                for i, text in enumerate([inbound, "@Context Bot second sample", "@Context Bot unrelated mention"])],
     )
-    steering._record_managed_delivery_binding(
-        runtime_root=root, session_id="session", turn_id="turn", goal_id="demo", agent_id="worker",
-        kind="live_steer", route="group_a", message_id="om_msg_0", client_ingress_id="ingress",
-        project=project, config_path=inbox,
-    )
+    for i in range(2):
+        steering._record_managed_delivery_binding(
+            runtime_root=root, session_id="session", turn_id="turn", goal_id="demo", agent_id="worker",
+            kind="live_steer", route="group_a", message_id=f"om_msg_{i}", client_ingress_id=f"ingress_{i}",
+            project=project, config_path=inbox,
+        )
+    if revoke_after_first:
+        capture = hooks.capture
+
+        def revoke_after_capture(*args, **kwargs):
+            result = capture(*args, **kwargs)
+            _revoke(root)
+            return result
+
+        monkeypatch.setattr(hooks, "capture", revoke_after_capture)
     runner = _FakeLarkRunner()
     session = {"session_id": "session", "goal_id": "demo", "managed_agent_id": "worker", "continue_goal": True}
     controller = SimpleNamespace(coordination_runtime_root=root)
@@ -320,9 +412,10 @@ def test_lark_captures_only_the_bound_delivered_mention(tmp_path):
 
     assert deliver() == [] and not log.exists()
     session["continuation_reply_route"] = "group_a"
-    assert deliver()[0]["delivered"] is True
+    assert [reply["delivered"] for reply in deliver()] == [True, True]
     assert deliver() == []
-    request, = _events(log)
-    assert request["content"]["inbound"] == inbound
-    assert request["content"]["source"] == "lark_mention"
-    assert "unrelated" not in str(request)
+    requests = _events(log)
+    expected = [inbound] if revoke_after_first else [inbound, "@Context Bot second sample"]
+    assert [r["content"]["inbound"] for r in requests] == expected
+    assert all(r["content"]["source"] == "lark_mention" for r in requests)
+    assert "unrelated" not in str(requests)

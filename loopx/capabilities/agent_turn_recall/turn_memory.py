@@ -76,6 +76,10 @@ def dispatch(
     # No inherited model credentials, unrelated provider settings or credentials in JSON.
     environment = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG") if key in os.environ}
     environment["LOOPX_EXTENSION_DATA"] = str(binding.root.resolve() / "extensions" / "data" / binding.extension_id)
+    # Registration, history reads and earlier items in a batch can outlive consent.
+    # Recheck the original scope for every invocation, never reroute a pending request.
+    if not binding.is_current():
+        return {"status": "skipped"} if recall else {"status": "skipped", "external_writes_performed": False}
     response = execute_extension_runtime_binding(runtime, request=request, environment=environment)
     projected = effect_runtime_result("turn.memory", {
         "action": "project", "request_id": request["request_id"],
