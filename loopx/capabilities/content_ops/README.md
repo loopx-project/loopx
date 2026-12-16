@@ -323,3 +323,30 @@ user's provider, and another Agent's private corpus is not a shared seed store.
 No frontend/Lark configuration changes are introduced: these commands only
 read packaged public guidance and retain existing memory settings and gates.
 There are no new background imports, browser operations or external writes.
+
+### Queue Directory Inventory & Legacy Intake Normalization / 队列目录盘点与历史记录兼容归一化
+
+When a caller-owned queue directory mixes canonical `content_ops_item_v0` JSON
+files with ad-hoc intake JSON records (for example missing `schema_version` or
+carrying local draft paths/prompts), audit and normalize without mutating the
+original files in place:
+
+```bash
+# Read-only audit of canonical, legacy-compatible, and invalid JSON files:
+loopx content-ops queue-inventory --items-dir ./queue/items --format json
+
+# Preview merged queue projection in memory without modifying files on disk:
+loopx content-ops queue-inventory --items-dir ./queue/items --allow-legacy-compat --format json
+
+# Normalize one legacy intake file into mode-0600 canonical item + private sidecar:
+loopx content-ops item-normalize \
+  --input-json ./queue/items/legacy.json \
+  --output-item-json ./queue/normalized/legacy.json \
+  --sidecar-json ./queue/sidecars/legacy.private.json \
+  --format json
+```
+
+`item-normalize` keeps raw draft prose and local filesystem paths out of
+canonical `content_ops_item_v0` state, preserves unpromoted fields in the
+optional `0600` sidecar, refuses to overwrite existing files, and never grants
+publication or external write authority.
