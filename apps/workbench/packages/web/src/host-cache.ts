@@ -1,3 +1,4 @@
+import { loginCacheStorage } from './login-storage';
 import type { AgentInfo, ModelOption, PetStatus } from './api';
 import type { PetBust } from './pet';
 
@@ -34,7 +35,7 @@ const hostKey = (hostId: string | null) => hostId ?? '';
 
 function readStore(key: string): Record<string, unknown> {
   try {
-    const data = JSON.parse(localStorage.getItem(key) ?? '{}');
+    const data = JSON.parse(loginCacheStorage().getItem(key) ?? '{}');
     if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
     return data as Record<string, unknown>;
   } catch {
@@ -45,7 +46,7 @@ function readStore(key: string): Record<string, unknown> {
 function writeStore(key: string, entries: Record<string, unknown>): void {
   try {
     const recent = Object.entries(entries).filter((e): e is [string, { at: number }] => typeof (e[1] as { at?: unknown } | null)?.at === 'number').sort((a, b) => b[1].at - a[1].at).slice(0, MAX_HOSTS);
-    localStorage.setItem(key, JSON.stringify(Object.fromEntries(recent)));
+    loginCacheStorage().setItem(key, JSON.stringify(Object.fromEntries(recent)));
   } catch {
     // Storage full or disabled: this page still keeps its copy in memory.
   }
@@ -182,7 +183,7 @@ function putPetKept(hostId: string | null, patch: Partial<PetKept>, drop = false
     petMemory.delete(key);
     const rest = readStore(PET_KEY);
     delete rest[key];
-    try { localStorage.setItem(PET_KEY, JSON.stringify(rest)); } catch { /* Storage may be full or disabled. */ }
+    try { loginCacheStorage().setItem(PET_KEY, JSON.stringify(rest)); } catch { /* Storage may be full or disabled. */ }
     return;
   }
   petMemory.set(key, next);
@@ -206,5 +207,5 @@ export function rememberPetBust(hostId: string | null, bust: PetBust): void {
 export function clearHostCache(): void {
   memory.clear();
   petMemory.clear();
-  try { localStorage.removeItem(KEY); localStorage.removeItem(PET_KEY); } catch { /* Storage may be disabled. */ }
+  try { loginCacheStorage().removeItem(KEY); loginCacheStorage().removeItem(PET_KEY); } catch { /* Storage may be disabled. */ }
 }
