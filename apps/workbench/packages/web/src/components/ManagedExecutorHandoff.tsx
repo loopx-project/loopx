@@ -29,14 +29,15 @@ export function ManagedExecutorHandoff(props: Props) {
   useLayoutEffect(() => {
     setDestinations([]);
     setReview(undefined);
-    if (!eligible) return;
+    if (!eligible || source.requiredMode === null) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
-    void managedHandoffDestinations(source.executorId!, token, signal).then(option => {
+    void managedHandoffDestinations(source.executorId!, token, signal, source.requiredMode).then(option => {
       if (!signal.aborted) setDestinations(option);
     }).catch(() => {});
     return () => controller.abort();
-  }, [eligible, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId]);
+  }, [eligible, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId, source.requiredMode]);
+  if (eligible && source.requiredMode === null) return <span role="alert">{t('loopx.switch.permissionChanged')}</span>;
   if (!eligible || !destinations.length) return null;
   const available = destinations.some(option => option.available);
   return <>
@@ -85,7 +86,8 @@ export function ManagedHandoffReview({ source, destinations, token, blocked, clo
   const problem = error || (blocked ? t('loopx.switch.changed') : '');
   return <Dialog className="agent-handoff" title={title(destinations)}
     confirmDisabled={!destination?.available || !choice || busy || !!problem} cancelDisabled={busy} danger={destination?.unrestricted}
-    confirmLabel={busy ? t('loopx.switch.sending') : t(destination?.unrestricted ? 'loopx.switch.confirm' : 'loopx.handoff.confirm')}
+    confirmLabel={busy ? t('loopx.switch.sending') : t(destination?.unrestricted ? 'loopx.switch.confirm'
+      : destination?.lowersPermission ? 'loopx.switch.reduce' : 'loopx.handoff.confirm')}
     onCancel={close} onConfirm={confirm}>
     <div className="agent-handoff-content">
       <div className="agent-handoff-row"><span>{t('loopx.handoff.identity')}</span><strong>{source.agentId}</strong></div>

@@ -1,4 +1,4 @@
-import { handoffDestinations, modelValue, transferRequest, type HandoffDestination } from '../../../daemon/src/adapters/loopx/handoff-destination';
+import { handoffDestinations, knownPermission, modelValue, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 export type { HandoffDestination } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import {
   buildManagerTurnEventsPath,
@@ -30,6 +30,7 @@ export interface OriginalConversation {
   effort?: string;
   subscriptionSlot?: string;
   unrestricted?: { confirmed: boolean };
+  requiredMode?: PermissionMode | null;
   continueGoal?: boolean;
 }
 
@@ -162,6 +163,14 @@ function normalizeRouteList(single: unknown, multi: unknown): string[] {
   return routes;
 }
 
+function observedPermission(row: Row) {
+  const data = row.managed_permission;
+  if (data == null) return undefined;
+  if (!object(data) || !knownPermission(data.required_mode)
+    || (data.adapter_mode != null && data.adapter_mode !== data.required_mode)) return null;
+  return data.required_mode;
+}
+
 function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: string | null): OriginalConversation {
   if (typeof row.session_id !== 'string' || !row.session_id) throw new Error('Invalid session identity');
   if (row.executor_endpoint_id != null && row.agent_id != null && row.executor_endpoint_id !== row.agent_id) {
@@ -175,6 +184,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     ...(typeof row.created_at === 'string' && Number.isFinite(Date.parse(row.created_at)) ? { createdAt: row.created_at } : {}),
     updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
     transcriptRevision: parseTranscriptRevision(row.transcript_revision),
+    ...(row.managed_permission != null && { requiredMode: observedPermission(row) }),
     activeTurnId: typeof row.active_turn_id === 'string' && row.active_turn_id.trim() ? row.active_turn_id.trim() : null,
     status: typeof row.status === 'string' ? row.status : null,
     ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
@@ -376,6 +386,10 @@ export async function readOriginalHistory(
     throw new OriginalSessionUnavailableError('Conversation binding changed');
   }
   if (row.unrestricted) observed.unrestricted = row.unrestricted;
+  if (row.requiredMode !== undefined) {
+    observed.requiredMode = observed.requiredMode !== undefined && observed.requiredMode !== row.requiredMode
+      ? null : row.requiredMode;
+  }
   if (!signal.aborted) onSession?.(observed);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
   return {
@@ -526,10 +540,10 @@ export async function fetchReviewedModels(
   return choices;
 }
 
-export async function managedHandoffDestinations(from: string, token: string, signal: AbortSignal) {
+export async function managedHandoffDestinations(from: string, token: string, signal: AbortSignal, current?: PermissionMode | null) {
   if (getLoopxHostId()) return [];
   const result = await get(capabilitiesPath, token, signal, null);
-  return getLoopxHostId() ? [] : handoffDestinations(from, result.adapters);
+  return getLoopxHostId() ? [] : handoffDestinations(from, result.adapters, current);
 }
 
 export function managedHandoffSource(row: OriginalConversation) {
@@ -543,8 +557,10 @@ export async function handoffManagedSession(
 ): Promise<OriginalConversation> {
   signal.throwIfAborted();
   if (!managedHandoffSource(row) || row.executorId !== target.from || row.executorId === target.id
+    || (row.requiredMode !== undefined && row.requiredMode !== target.currentPermission)
+    || !knownPermission(target.permissionMode) || target.unrestricted !== (target.permissionMode === 'unrestricted_explicit')
     || !target.available || !target.supported || !modelValue(target.id)
-    || !modelValue(choice.value) || ((target.legacy || choice.effort !== undefined) && !modelValue(choice.effort))
+    || !modelValue(choice.value) || (choice.effort !== undefined && !modelValue(choice.effort))
     || (slot !== undefined && (!target.subscriptions || target.unrestricted || !validSubscriptionSlot(slot)))) {
     throw new ManagedDirectoryChanged();
   }
@@ -552,7 +568,8 @@ export async function handoffManagedSession(
     method: 'POST', signal, redirect: 'error',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(transferRequest(row.goalId, row.instance, row.agentId, target.from, row.updatedAt!, {
-      executor: target.id, model: choice.value, effort: choice.effort ?? null, confirmUnrestricted: target.unrestricted,
+      executor: target.id, model: choice.value, effort: choice.effort ?? null,
+      permissionMode: target.permissionMode, confirmUnrestricted: target.unrestricted,
     }, slot)),
   });
   if (!response.ok) throw new OriginalConversationReadError(response.status);
@@ -560,6 +577,7 @@ export async function handoffManagedSession(
   signal.throwIfAborted();
   if (getLoopxHostId() || !object(result) || result.ok !== true
     || !matches(result.session, row.goalId, row.agentId, row.instance)
+    || (result.session.managed_permission != null && observedPermission(result.session) !== target.permissionMode)
     || result.session.session_id !== row.sessionId || result.session.agent_id !== target.id
     || result.session.executor_endpoint_id !== target.id || (result.session.subscription_slot ?? undefined) !== slot
     || result.session.agent_model_id !== choice.value
@@ -571,7 +589,7 @@ export async function handoffManagedSession(
 
 export async function handoffModels(goalId: string, destination: HandoffDestination, token: string, signal: AbortSignal) {
   if (getLoopxHostId() || !destination.available) throw new ManagedDirectoryChanged();
-  const rows = destination.unrestricted
+  const rows = destination.reviewed
     ? await reviewedModelRows(destination.id, token, signal)
     : await managedModelRows(goalId, destination.id, token, signal);
   signal.throwIfAborted();
@@ -581,14 +599,14 @@ export async function handoffModels(goalId: string, destination: HandoffDestinat
   const seen = new Set<string>();
   for (const row of rows) {
     if (!object(row)) throw new ManagedDirectoryChanged();
-    const id = destination.unrestricted ? row.id : row.value;
-    const levels = destination.unrestricted ? row.efforts : row.reasoning_efforts;
+    const id = destination.reviewed ? row.id : row.value;
+    const levels = destination.reviewed ? row.efforts : row.reasoning_efforts;
     if (!modelValue(id) || seen.has(id) || (levels !== undefined && (!Array.isArray(levels) || !levels.every(modelValue)))) {
       throw new ManagedDirectoryChanged();
     }
     seen.add(id);
     const efforts = [...new Set<string>(levels ?? [])];
-    if (!destination.legacy || efforts.length) models.push({ id, label: modelValue(row.label) ? row.label : id, efforts });
+    models.push({ id, label: modelValue(row.label) ? row.label : id, efforts });
   }
   return models;
 }

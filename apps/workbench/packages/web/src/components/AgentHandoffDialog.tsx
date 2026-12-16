@@ -3,7 +3,7 @@ import type { Thread } from '../api';
 import { localeTag, t } from '../i18n';
 import { applyAgentHandoff, LoopxError, previewAgentHandoff, type AgentHandoff, type AgentHandoffPreview, type HandoffCadence } from '../loopx/launch';
 import { Dialog } from './Dialog';
-import { HandoffChoice, HandoffPicker, type HandoffSelection } from './HandoffPicker';
+import { HandoffChoice, HandoffPermission, HandoffPicker, type HandoffSelection } from './HandoffPicker';
 
 function failure(err: unknown) {
   switch (err instanceof LoopxError ? err.code : '') {
@@ -82,8 +82,10 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
   const options = preview?.models.find(item => item.id === model)?.efforts ?? [];
   const reader = preview?.destinations?.[0]?.from;
   const external = !!preview?.handoff?.destination || (!!reader && selection.id !== reader);
-  const destination = preview?.handoff?.destination ?? (external && selection.choice ? {
-    executor: selection.id, model: selection.choice.value, effort: selection.choice.effort ?? null, confirmUnrestricted: true,
+  const target = preview?.destinations?.find(d => d.id === selection.id);
+  const destination = preview?.handoff?.destination ?? (external && target?.available && selection.choice ? {
+    executor: selection.id, model: selection.choice.value, effort: selection.choice.effort ?? null,
+    permissionMode: target.permissionMode, confirmUnrestricted: target.unrestricted,
   } : undefined);
   const submit = async () => {
     if (error) { setAttempt(n => n + 1); return; }
@@ -115,7 +117,8 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
         {preview.handoff?.destination ? <>
           <div className="agent-handoff-row"><span>{t('loopx.switch.target')}</span>
             <strong>{[destination?.executor, destination?.model, destination?.effort].filter(Boolean).join(' · ')}</strong></div>
-          <p className="agent-handoff-note">{t('loopx.switch.permission', selection.id)}</p>
+          <HandoffPermission currentPermission="read_only" permissionMode={preview.handoff.destination.permissionMode}
+            lowersPermission={false} label={selection.id} subscriptions={false} />
         </> : !preview.handoff && !!preview.destinations?.length && <HandoffPicker token={token}
           reader={reader} goalId={preview.goalId} destinations={preview.destinations} locked={locked}
           selection={selection} change={setSelection} />}

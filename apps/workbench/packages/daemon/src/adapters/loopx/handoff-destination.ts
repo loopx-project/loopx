@@ -5,6 +5,29 @@ export function modelValue(value: unknown): value is string {
   return typeof value === 'string' && !!value.trim() && [...value].length <= 160 && !/[\x00-\x1f]/.test(value);
 }
 
+// Ordered Core permission vocabulary, shared by the attached reader and managed session.
+const modes = ['read_only', 'workspace_write', 'unrestricted_explicit'] as const;
+export type PermissionMode = typeof modes[number];
+
+export function knownPermission(mode: unknown): mode is PermissionMode {
+  return modes.some(value => value === mode);
+}
+
+function permissions(row: Row) {
+  const supported = row.managed_handoff_permissions;
+  if (!Array.isArray(supported) || !supported.length || !supported.every(knownPermission)) return;
+  const ordered = modes.filter(value => supported.includes(value));
+  if (ordered.length === supported.length && ordered[0] === row.managed_handoff_permission) return ordered;
+}
+
+function choose(current: PermissionMode, supported: PermissionMode[]) {
+  if (supported.includes(current)) return current;
+  if (modes.indexOf(current) < modes.indexOf(supported[0])) return supported[0];
+  const highest = supported[supported.length - 1];
+  if (modes.indexOf(current) > modes.indexOf(highest)) return highest;
+  // A gap between two supported levels is not permission to upgrade.
+}
+
 export interface HandoffDestination {
   from: string;
   id: string;
@@ -13,7 +36,10 @@ export interface HandoffDestination {
   available: boolean;
   unrestricted: boolean;
   subscriptions: boolean;
-  legacy: boolean;
+  currentPermission: PermissionMode;
+  permissionMode: PermissionMode;
+  reviewed: boolean;
+  lowersPermission: boolean;
 }
 
 function nativeDestination(row: Row) {
@@ -29,29 +55,35 @@ export function supportsTurnPrecondition(adapters?: Row[]): boolean {
 }
 
 /** A registered endpoint must never inherit the authority of a similarly named built-in. */
-export function handoffDestinations(from: string, adapters: unknown): HandoffDestination[] {
+export function handoffDestinations(from: string, adapters: unknown, requiredMode?: unknown): HandoffDestination[] {
   if (!Array.isArray(adapters)) return [];
   const rows = adapters.filter((row): row is Row => !!row && typeof row === 'object');
   const sources = rows.filter(row => row.agent_id === from);
   const source = sources[0];
   if (sources.length !== 1 || !nativeDestination(source) || source.managed_session_supported !== true) return [];
-  const enabled = rows.filter(row => row.managed_handoff_supported === true);
-  // The first capability version signalled one edge only on its destination.
-  const legacy = from === 'codex' && !('managed_handoff_supported' in source)
-    && enabled.length === 1 && enabled[0].agent_id === 'agy-cli';
-  if (!legacy && source.managed_handoff_supported !== true) return [];
+  const sourceModes = permissions(source);
+  if (!sourceModes || source.managed_handoff_supported !== true) return [];
+  const currentPermission = requiredMode === undefined && sourceModes.length === 1 ? sourceModes[0] : requiredMode;
+  if (!knownPermission(currentPermission)) return [];
   const destinations: HandoffDestination[] = [];
-  for (const row of enabled) {
+  for (const row of rows) {
     const id = row.agent_id;
-    if (id === from || !modelValue(id) || !nativeDestination(row)
+    if (row.managed_handoff_supported !== true || id === from || !modelValue(id) || !nativeDestination(row)
       || rows.filter(other => other.agent_id === id).length !== 1) continue;
+    const levels = permissions(row);
+    const permissionMode = levels && choose(currentPermission, levels);
+    if (!permissionMode) continue;
+    const reviewed = row.source === 'builtin_oar';
+    const unrestricted = permissionMode === 'unrestricted_explicit';
+    if (unrestricted && !reviewed) continue;
     const supported = row.managed_session_supported === true && row.tool_calls === true;
-    const unrestricted = row.source === 'builtin_oar';
     const available = supported && (unrestricted ? row.managed_unrestricted_available === true
       && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable'))
       : row.available === true);
     destinations.push({ from, id, label: modelValue(row.display_name) ? row.display_name : id,
-      available, supported, unrestricted, subscriptions: !unrestricted && row.managed_subscription_supported === true, legacy });
+      available, supported, currentPermission, permissionMode, unrestricted, reviewed,
+      lowersPermission: modes.indexOf(currentPermission) > modes.indexOf(permissionMode),
+      subscriptions: !reviewed && row.managed_subscription_supported === true });
   }
   return destinations;
 }
@@ -60,6 +92,7 @@ export interface TransferSelection {
   executor: string;
   model: string;
   effort: string | null;
+  permissionMode: PermissionMode;
   confirmUnrestricted: boolean;
 }
 
@@ -71,6 +104,6 @@ export function transferRequest(
     goal_id: goalId, goal_instance_id: instance, managed_agent_id: member,
     if_session_updated_at: updatedAt, from_executor: from, executor: destination.executor,
     agent_model_id: destination.model, agent_reasoning_effort: destination.effort,
-    confirm_unrestricted: destination.confirmUnrestricted, ...(subscriptionSlot && { subscription_slot: subscriptionSlot }),
+    if_permission_mode: destination.permissionMode, confirm_unrestricted: destination.confirmUnrestricted, ...(subscriptionSlot && { subscription_slot: subscriptionSlot }),
   };
 }

@@ -84,11 +84,11 @@ export class AgentHandoff {
   private async preflight(manager: ThreadManager, destinations: HandoffDestination[], choice: TransferSelection) {
     const target = destinations.find(d => d.id === choice.executor);
     const agent = this.reviewedAgent(choice.executor);
-    requireHandoff(choice.confirmUnrestricted === true && target?.available && target.unrestricted && agent, 'destination');
+    requireHandoff(choice.confirmUnrestricted === true && target?.available && target.unrestricted && target.permissionMode === choice.permissionMode && agent, 'destination');
     const models = (await manager.listModels(agent, true)).filter(m => m.id === choice.model);
     const efforts: string[] = models[0]?.efforts ?? [];
     requireHandoff(models.length === 1 && this.reviewedAgent(choice.executor) === agent
-      && (choice.effort === null ? !target.legacy && !efforts.length : efforts.includes(choice.effort)), 'destination');
+      && (choice.effort === null ? !efforts.length : efforts.includes(choice.effort)), 'destination');
   }
 
   async preview(manager: ThreadManager, id: string) {
@@ -122,9 +122,10 @@ export class AgentHandoff {
       && Object.keys(input).every(k => ['revision', 'model', 'effort', 'autoContinue', 'subscriptionSlot', 'destination'].includes(k)), 'selection');
     const { destination } = input;
     requireHandoff(destination === undefined || (destination && destination.confirmUnrestricted === true
+      && destination.permissionMode === 'unrestricted_explicit'
       && modelValue(destination.executor) && modelValue(destination.model)
       && (destination.effort === null || modelValue(destination.effort))
-      && Object.keys(destination).every(k => ['executor', 'model', 'effort', 'confirmUnrestricted'].includes(k))), 'destination');
+      && Object.keys(destination).every(k => ['executor', 'model', 'effort', 'permissionMode', 'confirmUnrestricted'].includes(k))), 'destination');
     requireHandoff(!this.running.has(id), 'busy');
     this.running.add(id);
     const save = (handoff: HandoffCheckpoint) => {
@@ -138,6 +139,7 @@ export class AgentHandoff {
       const { model, effort, revision, subscriptionSlot } = input;
       requireHandoff(!checkpoint || checkpoint.subscriptionSlot === subscriptionSlot, 'subscription');
       requireHandoff(!checkpoint || checkpoint.destination?.executor === destination?.executor
+        && checkpoint.destination?.permissionMode === destination?.permissionMode
         && checkpoint.destination?.model === destination?.model && checkpoint.destination?.effort === destination?.effort
         && checkpoint.model === model && checkpoint.effort === effort, 'selection');
       if (checkpoint?.phase === 'completed') return { handoff: checkpoint };

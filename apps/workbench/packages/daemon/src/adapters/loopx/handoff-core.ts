@@ -77,7 +77,9 @@ export class HandoffCore extends ManagedSessions {
       return typeof o.value === 'string' && o.value.trim() && efforts.length ? [{ id: o.value, label: o.label || o.value, efforts }] : [];
     });
     requireHandoff(options.length, 'executor');
-    return { models: options, destinations: handoffDestinations('codex', adapters),
+    // The attached two-stage path requires a receiver we can verify before activation.
+    const destinations = handoffDestinations('codex', adapters).filter(target => target.unrestricted);
+    return { models: options, destinations,
       guardReading: supportsTurnPrecondition(adapters) };
   }
 

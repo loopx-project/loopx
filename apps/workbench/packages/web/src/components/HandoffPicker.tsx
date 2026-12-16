@@ -36,6 +36,22 @@ type PickerProps = {
 };
 
 /** The initial reader stays selected until an attached source explicitly opts into a second step. */
+export function HandoffPermission({ currentPermission, permissionMode, lowersPermission, label, subscriptions }:
+  Pick<HandoffDestination, 'currentPermission' | 'permissionMode' | 'lowersPermission' | 'label' | 'subscriptions'>) {
+  const mode = (id: HandoffDestination['permissionMode']) => t(id === 'read_only' ? 'loopx.switch.read'
+    : id === 'workspace_write' ? 'loopx.switch.workspace' : 'loopx.switch.full');
+  const unchanged = currentPermission === permissionMode;
+  return <>
+    <div className="agent-handoff-row">
+      <span>{t(unchanged ? 'loopx.switch.keep' : lowersPermission ? 'loopx.switch.lower' : 'loopx.switch.minimum')}</span>
+      <strong>{unchanged ? mode(permissionMode) : mode(currentPermission) + ' → ' + mode(permissionMode)}</strong>
+    </div>
+    {permissionMode === 'unrestricted_explicit' && <p className="agent-handoff-note">{t('loopx.switch.permission', label)}</p>}
+    {permissionMode === 'workspace_write' && <p className="agent-handoff-note">{t('loopx.switch.native')}</p>}
+    {subscriptions && <p className="agent-handoff-note">{t('loopx.switch.subscription')}</p>}
+  </>;
+}
+
 export function HandoffPicker({ destinations, reader, ...props }: PickerProps & {
   destinations: HandoffDestination[];
   reader?: string;
@@ -49,8 +65,7 @@ export function HandoffPicker({ destinations, reader, ...props }: PickerProps & 
     {target && <>
       {target.available ? <TargetModels key={target.id} target={target} {...props} /> :
         <p role="alert">{t(target.supported ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')}</p>}
-      {target.unrestricted ? <p className="agent-handoff-note">{t('loopx.switch.permission', target.label)}</p>
-        : <p className="agent-handoff-note">{t('loopx.switch.native')}</p>}
+      <HandoffPermission {...target} currentPermission={reader ? 'read_only' : target.currentPermission} />
     </>}
   </>;
 }
