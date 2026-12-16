@@ -924,28 +924,7 @@ export class StewardDispatchService {
     }
 
     // Reconcile any S4 Goal promotions interrupted by a daemon crash or lost Core apply reply.
-    const unfinishedPromotions = this.deps.store.db
-      .prepare(
-        `SELECT * FROM steward_tasks
-         WHERE promoted_goal_id IS NULL AND (pending_promotion_json IS NOT NULL OR supervision_fenced = 1)`,
-      )
-      .all() as unknown as StewardTaskRow[];
-    for (const row of unfinishedPromotions) {
-      const existingBinding = row.thread_id ? this.deps.loopx?.binding(row.thread_id) ?? null : null;
-      if (existingBinding?.goalId) {
-        this.completePromotedTask(row.id, existingBinding.goalId);
-        continue;
-      }
-      const pending = parsePendingPromotionJson(row.pending_promotion_json);
-      if (pending) {
-        if (this.deps.loopx) {
-          void this.reconcilePendingPromotion(row.id, { applyIfRetryable: false }).catch(() => undefined);
-        }
-        continue;
-      }
-      // Fenced before any Core proposal was persisted (no Core mutation could have started): safely clear stale fence.
-      this.clearPendingPromotionAndUnfence(row.id);
-    }
+    void this.reconcilePendingPromotions();
   }
 
   private withDirMutex<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
@@ -1242,25 +1221,25 @@ export class StewardDispatchService {
       const task = this.getTask(taskId);
       if (!task || task.promotedGoalId) return null;
 
-      const existingBinding = task.threadId ? this.deps.loopx?.binding(task.threadId) ?? null : null;
-      if (existingBinding?.goalId) {
-        this.completePromotedTask(task.id, existingBinding.goalId);
-        return {
-          outcome: 'applied',
-          goalId: existingBinding.goalId,
-          goalTitle: existingBinding.goalTitle || existingBinding.goalId,
-          proposalId: existingBinding.proposalId ?? '',
-          workspace: existingBinding.workspace,
-          permission: existingBinding.permission,
-        };
-      }
-
       const pending = this.getPendingPromotion(task.id);
       if (!pending) {
-        if (!this.activePromotions.has(task.id) && task.supervisionFenced) {
+        if (this.activePromotions.has(task.id) || !task.supervisionFenced) return null;
+        // Only attach can finish between writing the binding and recording the
+        // promotion without a create journal. Discovery is not a handoff.
+        const binding = task.threadId ? this.deps.loopx?.binding(task.threadId) : null;
+        if (binding?.basis !== 'workbench' || binding.source !== 'promote_attach') {
           this.clearPendingPromotionAndUnfence(task.id);
+          return null;
         }
-        return null;
+        this.completePromotedTask(task.id, binding.goalId);
+        return {
+          outcome: 'applied',
+          goalId: binding.goalId,
+          goalTitle: binding.goalTitle || binding.goalId,
+          proposalId: binding.proposalId ?? '',
+          workspace: binding.workspace,
+          permission: binding.permission,
+        };
       }
 
       const loopx = this.deps.loopx;
@@ -1297,14 +1276,16 @@ export class StewardDispatchService {
   }
 
   /** Wait for any in-flight or pending S4 promotion reconciliations to settle. */
-  async reconcilePendingPromotions(): Promise<void> {
+  reconcilePendingPromotions(): Promise<void> {
     const rows = this.deps.store.db
       .prepare(
         `SELECT id FROM steward_tasks
          WHERE promoted_goal_id IS NULL AND (pending_promotion_json IS NOT NULL OR supervision_fenced = 1)`,
       )
       .all() as Array<{ id: string }>;
-    await Promise.all(rows.map((row) => this.reconcilePendingPromotion(row.id, { applyIfRetryable: false }).catch(() => null)));
+    return Promise.all(rows.map((row) =>
+      this.reconcilePendingPromotion(row.id, { applyIfRetryable: false }).catch(() => null),
+    )).then(() => undefined);
   }
 
   /**
@@ -1341,13 +1322,13 @@ export class StewardDispatchService {
 
     const resolveAlreadyPromoted = (promoted: StewardTaskRecord): StewardPromoteTaskResult => {
       const currentGoalId = promoted.promotedGoalId!;
-      if (mode === 'attach' && requestedGoalId !== currentGoalId) {
+      const binding = promoted.threadId ? this.deps.loopx?.binding(promoted.threadId) ?? null : null;
+      if ((mode === 'attach' && requestedGoalId !== currentGoalId) || (binding && binding.goalId !== currentGoalId)) {
         throw new HttpError(409, 'task_already_promoted_to_different_goal', {
           code: 'task_already_promoted',
           promotedGoalId: currentGoalId,
         });
       }
-      const binding = promoted.threadId ? this.deps.loopx?.binding(promoted.threadId) ?? null : null;
       return {
         task: promoted,
         mode,
@@ -1390,12 +1371,6 @@ export class StewardDispatchService {
     this.activePromotions.add(existing.id);
     try {
       // Recover any persisted pending promotion (e.g. after daemon crash or lost Core reply) before fencing anew.
-      const existingBinding = existing.threadId ? loopx.binding(existing.threadId) : null;
-      if (existingBinding?.goalId) {
-        this.completePromotedTask(existing.id, existingBinding.goalId);
-        return resolveAlreadyPromoted(this.getTask(existing.id)!);
-      }
-
       const persistedPending = this.getPendingPromotion(existing.id);
       if (persistedPending) {
         const reconciled = await this.reconcilePendingPromotion(existing.id, {
@@ -1433,6 +1408,17 @@ export class StewardDispatchService {
           this.clearPendingPromotionAndUnfence(existing.id);
         }
         // `not_applied` already cleared `pending_promotion_json` and reset `supervision_fenced = 0`; proceed cleanly.
+      }
+
+      const binding = existing.threadId ? loopx.binding(existing.threadId) : null;
+      if (binding) {
+        // Reject before completing the task: completion also revokes its supervision grant.
+        if (mode !== 'attach' || binding.goalId !== requestedGoalId ||
+            binding.basis !== 'workbench' || binding.source !== 'promote_attach') {
+          throw new HttpError(409, 'task_not_promotable:thread_already_bound', { code: 'task_not_promotable' });
+        }
+        this.completePromotedTask(existing.id, binding.goalId);
+        return resolveAlreadyPromoted(this.getTask(existing.id)!);
       }
 
       // Step 1: Atomic SQLite fence BEFORE touching Core so the 30s supervision loop cannot race.
