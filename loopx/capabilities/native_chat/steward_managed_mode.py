@@ -452,7 +452,8 @@ def managed_session_identity(controller: Any, *, goal_id: str, agent_id: str, wo
 def registered_managed_session_identity(*, registry_path: Path, goal_id: str, agent_id: str,
                                        session: dict[str, Any] | None = None,
                                        workspace: Path | None = None,
-                                       opening_worktree: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                                       opening_worktree: Mapping[str, Any] | None = None,
+                                       handoff: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Observe existing registration; the typed owner admits the exact binding."""
     from .conversation_bindings import ChatConversationBindings
     native_goal = load_goal_from_registry(registry_path, goal_id)
@@ -462,6 +463,7 @@ def registered_managed_session_identity(*, registry_path: Path, goal_id: str, ag
         "goal_active": bool(native_goal and native_goal.get("status") == "active" and not goal_is_stopped(native_goal)),
         "managed_agent_id": agent_id, "workspace_path": str(workspace.resolve()) if workspace else (goal or {}).get("workspace_path"),
         **({"opening_worktree": opening_worktree} if opening_worktree is not None else {}),
+        **({"handoff": handoff} if handoff is not None else {}),
         **({"session": session} if session is not None else {})})
 
 
