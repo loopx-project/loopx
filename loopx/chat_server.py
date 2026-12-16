@@ -67,12 +67,9 @@ from .extensions.lark.conversation_identity import observe_lark_conversation_ide
 from .extensions.lark.private_conversations import (LarkPrivateConversations, PrivateUnsupportedMediaHistory,
     project_private_reply_history)
 from .chat.loopx_mode import DelegationWakeService, handle_loopx_request
-from .capabilities.manager_context.roundtrip import (
-    ReturnService,
-    parse_chat_history_selection,
-    prepare_chat_history_session,
-    read_chat_history_selection,
-)
+from .capabilities.manager_context.chat_history import manager_tail_marker
+from .capabilities.manager_context.roundtrip import (ReturnService, parse_chat_history_selection,
+    prepare_chat_history_session, read_chat_history_selection)
 from .control_plane.goals.active_state_metadata import active_state_section_text
 from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
@@ -765,6 +762,9 @@ class ChatRequestHandler(
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)
+            marker = manager_tail_marker(store, session_id, session, selection) if directory is None else None
+            if marker and marker == self.headers.get("X-LoopX-If-Manager-Tail"):
+                return self._send_json({"ok": True, "session_id": session_id, "unchanged_manager_tail": marker})
             media = self.server.private_media_history
             contexts = getattr(self.server.runtime_controller, "project_contexts", None)
             scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
@@ -798,6 +798,8 @@ class ChatRequestHandler(
                 if identity["goal_instance_id"] != directory["goal_instance_id"]:
                     return self._send_error("Managed conversation changed.", status=409)
                 payload = {**directory, "history": payload}
+            elif marker:
+                payload["manager_tail"] = marker
             self._send_json(payload)
         except KeyError:
             self._send_error("chat session was not found", status=404)
