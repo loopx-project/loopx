@@ -148,7 +148,11 @@ test('one dispatch creates and assigns a Todo, then submits its managed task tur
   });
 
   const result = await dispatchInlineTask({ token: undefined, binding: binding(), text: '补齐截图', signal: new AbortController().signal });
-  assert.deepEqual(result, { todoId: 'todo-1', sessionId: 'core-1', turnId: 'turn-1', status: 'queued' });
+  const { target, ...receipt } = result;
+  assert.deepEqual(receipt, { todoId: 'todo-1', turnId: 'turn-1', status: 'queued' });
+  assert.equal(target.goalId, 'goal-1', 'the receipt can open the conversation the task went to');
+  assert.equal(target.agentId, 'member-1');
+  assert.equal(target.sessionId, 'core-1');
   const apply = calls.find(call => call.url.endsWith('/api/chat/todo/apply'));
   assert.equal(apply?.body?.claimed_by, 'member-1');
   const turn = calls.find(call => call.url.includes('/native-turn') && call.method === 'POST');

@@ -6529,6 +6529,15 @@ div.file-card:hover { background: var(--surface); }
   color: var(--text);
 }
 
+.dispatch-receipt-banner > .dispatch-receipt-open {
+  width: auto;
+  padding: 0 8px;
+  color: var(--text);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .pop > .pop-panel.composer-add-menu {
   display: flex;
   flex-direction: column;

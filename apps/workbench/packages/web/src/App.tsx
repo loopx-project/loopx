@@ -691,7 +691,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [todosKey, setTodosKey] = useState(0);
   const [dispatchActive, setDispatchActive] = useState(false);
   const [dispatchPending, setDispatchPending] = useState(false);
-  const [dispatchReceipt, setDispatchReceipt] = useState<{ todoId: string } | null>(null);
+  const [dispatchReceipt, setDispatchReceipt] = useState<{ todoId: string; target: NonNullable<GoalRequest['original']> } | null>(null);
   /** The same, for the open scheduled-task page. */
   const [schedulesKey, setSchedulesKey] = useState(0);
   // Explicit navigation wins even when the startup preference or thread list arrives late.
@@ -4005,7 +4005,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     setError(null);
     try {
       const result = await dispatchInlineTask({ token, binding, text, signal: abort.signal });
-      if (selectedIdRef.current === selectedId) setDispatchReceipt({ todoId: result.todoId });
+      if (selectedIdRef.current === selectedId) setDispatchReceipt({ todoId: result.todoId, target: result.target });
       goalsChanged();
     } catch (cause) {
       const error = new Error(inlineDispatchErrorMessage(cause));
@@ -5355,7 +5355,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           writingMode={draftTeam || controller.turn ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
           takeover={!controller.turn && outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
           banner={controller.turn || controller.unavailable ? <ControllerTurnNotice token={token} {...controller} /> : <>{dispatchReceipt && <div className="dispatch-receipt-banner" role="status">
-            <span>{t('dispatch.receiptStarted', dispatchReceipt.todoId)}</span>
+            <span>{t('dispatch.receiptSubmitted', dispatchReceipt.todoId)}</span>
+            <button type="button" className="dispatch-receipt-open" data-testid="dispatch-receipt-open"
+              onClick={() => openGoalDetailReader(dispatchReceipt.target.goalId, 'conversations', { original: dispatchReceipt.target })}>
+              {t('dispatch.receiptOpen')}
+            </button>
             <button type="button" className="icon-btn" aria-label={t('dispatch.receiptClose')} title={t('dispatch.receiptClose')} onClick={() => setDispatchReceipt(null)}><IconClose size={14} /></button>
           </div>}{!selected && draftMain && goalCap && !goalCap.available && <p className="main-draft-hint" role="status">{t('mainConv.agentHint', goalCap.reason ?? '')}</p>}{selected && !api.demo && drivenByApp(selected.loopxInfo, selected.origin) && <p className="loopx-driven" role="status">{t('loopx.driven')}</p>}{writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
             onOpen={file => void openFileLink(file).catch(handleError)}

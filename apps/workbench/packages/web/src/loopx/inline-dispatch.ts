@@ -123,9 +123,10 @@ function newOperationId(): string {
 
 export interface InlineDispatchResult {
   todoId: string;
-  sessionId: string;
   turnId: string;
   status: string;
+  /** The verified member conversation the task turn went to, so a caller can open it. */
+  target: OriginalConversation;
 }
 
 /**
@@ -175,9 +176,9 @@ export async function dispatchInlineTask(input: {
     writePending(key, null);
     return {
       todoId: attempt.todo,
-      sessionId: target.sessionId,
       turnId: receipt.turnId,
       status: receipt.status,
+      target,
     };
   } catch (error) {
     if (error instanceof InlineDispatchError) throw error;
