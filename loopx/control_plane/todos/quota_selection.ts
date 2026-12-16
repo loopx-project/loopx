@@ -201,6 +201,9 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     current_agent_user_action_open_count: actions.length, other_agent_bound_user_action_open_count: otherActions.length,
   } : null;
   const displayed = userMode ? [...open, ...actions] : open;
+  const periodicReportReviewCount = userMode
+    ? actions.filter(row => String(row.payload.action_kind || "").trim() === "review_periodic_report").length
+    : 0;
   const sourceComplete = request.source_open_count === source.length &&
     (request.source_complete === undefined || requireBoolean(request.source_complete, "source_complete"));
   const countOpen = !agent && !userMode && Number.isSafeInteger(request.source_open_count)
@@ -229,6 +232,7 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     active_next_action_items: active.filter(activeVisible).map(row => row.display),
     active_next_action_executable_items: activeExecutable.filter(row => activeVisible(row) && availableToStart(row)).map(row => row.display),
     open_count: userMode ? open.length + actions.length : scope ? open.length : request.source_open_count,
+    ...(periodicReportReviewCount > 0 ? {periodic_report_review_open_count: periodicReportReviewCount} : {}),
   }, claim_visibility: claimVisibility};
 }
 
@@ -811,6 +815,9 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
   if (scoped && lane("user_action_open_items").length) {
     summary.user_action_open_count = lane("user_action_open_items").length;
     summary.user_action_items = display(lane("user_action_open_items").slice(0, 16));
+  }
+  if (typeof lanes.periodic_report_review_open_count === "number" && lanes.periodic_report_review_open_count > 0) {
+    summary.periodic_report_review_open_count = lanes.periodic_report_review_open_count;
   }
   if (truth(lanes.user_action_agent_scope_filter)) {
     summary.user_action_agent_scope_filter = lanes.user_action_agent_scope_filter;

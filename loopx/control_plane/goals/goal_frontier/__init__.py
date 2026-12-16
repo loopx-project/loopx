@@ -275,6 +275,9 @@ def autonomous_replan_scope_decision(
     }
 
 
+_PASSIVE_USER_READING_QUEUE_ACTION_KINDS = frozenset({"review_periodic_report"})
+
+
 def _blocking_user_open_count(summary: Payload | None) -> int:
     if not isinstance(summary, dict):
         return 0
@@ -283,6 +286,32 @@ def _blocking_user_open_count(summary: Payload | None) -> int:
         return sum(1 for item in gate_items if isinstance(item, dict) and _todo_item_is_actionable_open(item))
     # Legacy or partial summaries without typed gate projection fail closed.
     return _open_todo_count(summary)
+
+
+def _frontier_owning_user_open_count(summary: Payload | None) -> int:
+    """Exclude passive periodic-report reading-queue items from owning an empty frontier."""
+    open_count = _open_todo_count(summary)
+    if not isinstance(summary, dict) or open_count <= 0:
+        return open_count
+    passive_count = summary.get("periodic_report_review_open_count")
+    if isinstance(passive_count, int) and not isinstance(passive_count, bool) and passive_count > 0:
+        return max(0, open_count - passive_count)
+    gate_items = summary.get("gate_open_items")
+    action_items = summary.get("user_action_items")
+    if isinstance(gate_items, list) and isinstance(action_items, list):
+        actionable_gates = [
+            item for item in gate_items if isinstance(item, dict) and _todo_item_is_actionable_open(item)
+        ]
+        actionable_actions = [
+            item for item in action_items if isinstance(item, dict) and _todo_item_is_actionable_open(item)
+        ]
+        if len(actionable_gates) + len(actionable_actions) == open_count:
+            return len(actionable_gates) + sum(
+                1
+                for item in actionable_actions
+                if str(item.get("action_kind") or "").strip() not in _PASSIVE_USER_READING_QUEUE_ACTION_KINDS
+            )
+    return open_count
 
 
 def _todo_item_is_actionable_open(item: PayloadView) -> bool:
@@ -527,7 +556,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             ready_deferred_successor_count=_ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id),
             successor_vision_required=successor_vision_required,
             blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
-            user_open_count=_open_todo_count(user_todo_summary),
+            user_open_count=_frontier_owning_user_open_count(user_todo_summary),
             succession_gap_count=len(succession_gap_items),
             succession_gap_acknowledged=_succession_gap_acknowledged(succession_gap_items, latest_replan_ack),
             vision_gap_acknowledged=(
