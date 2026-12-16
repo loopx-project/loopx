@@ -395,7 +395,7 @@ test('contradictory observed permissions require a new read instead of enabling 
   const probe = ctx.mock.method(globalThis, 'fetch');
   const ui = create(React.createElement(ManagedHandoffOwner.Provider, { value: true },
     React.createElement(ManagedExecutorHandoff, { source: { ...source, requiredMode: null }, token: 'test',
-      blocked: false, onPending() {}, onRead: assert.fail })));
+      blocked: false, onPending() {}, onRead() { assert.fail('unexpected handoff'); } })));
   assert.equal(probe.mock.callCount(), 0);
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.permissionChanged')));
   assert.equal(ui.root.findAllByType('button').length, 0);
