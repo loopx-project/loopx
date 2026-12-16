@@ -88,7 +88,7 @@ after(() => server.close());
 interface Fixture { id: string; text: string; ageMs?: number; originator?: string; cwd?: string }
 
 /** Four kinds of conversation, as session files the fake agent reads back. */
-function world(fixtures: Fixture[]) {
+function world(fixtures: Fixture[], duringImport?: () => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'loopx-sessions-files-'));
   const files = new Map<string, string>();
   for (const f of fixtures) {
@@ -117,6 +117,7 @@ function world(fixtures: Fixture[]) {
     threadOfSession: (agent: string, id: string) => threads.get(`${agent}/${id}`) ?? null,
     importSession: async ({ agent, sessionId }: { agent: string; sessionId: string }) => {
       imports.push(sessionId);
+      if (duringImport) await duringImport();
       const thread = { id: `thread-${sessionId}`, agent, cwd: fixtures.find((f) => f.id === sessionId)?.cwd ?? goalRoot };
       threads.set(`${agent}/${sessionId}`, thread);
       return thread;
@@ -159,6 +160,64 @@ test('Workbench thread ids stay out of the native lookup and cannot be re-import
     assert.deepEqual(imports, []);
     assert.deepEqual(service.bindings.threadsOf(goalId), ['local']);
   } finally { coreBindings.pop(); }
+});
+
+const discoveredSession = {
+  agent: 'codex', sessionId: 's-late', updatedAt: null,
+  loopx: { goalId: 'g-text', goalTitle: 'Discovered', basis: 'content' as const, source: 'bootstrap' },
+};
+
+test('a delayed session scan preserves an explicit Goal attachment made during registry lookup', async () => {
+  const { service, threads } = world([]);
+  threads.set('codex/s-late', { id: 'local', agent: 'codex', cwd: goalRoot });
+  const scan = service.syncSessions([discoveredSession]);
+  const attached = {
+    goalId: 'g-core', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'ginst_' + 'a'.repeat(32),
+    workspace: goalRoot, permission: 'read_only' as const, basis: 'workbench' as const, source: 'promote_attach',
+  };
+  service.bindings.set('local', attached);
+  await scan;
+  assert.deepEqual(service.bindings.get('local'), attached);
+  assert.deepEqual(service.bindings.threadsOf('g-text'), []);
+});
+
+test('a Workbench id claimed during discovery cannot also identify a native session', async () => {
+  const { service, threads } = world([]);
+  threads.set('codex/s-late', { id: 'local', agent: 'codex', cwd: goalRoot });
+  const scan = service.syncSessions([discoveredSession]);
+  service.bindings.set('s-late', {
+    goalId: 'g-core', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null,
+    workspace: goalRoot, permission: 'read_only', basis: 'workbench', source: 'join',
+  });
+  await scan;
+  assert.equal(service.bindings.get('local'), null);
+});
+
+test('a delayed session scan skips a replaced thread until a new scan observes the owner', async () => {
+  const { service, threads } = world([]);
+  threads.set('codex/s-late', { id: 'old', agent: 'codex', cwd: goalRoot });
+  const scan = service.syncSessions([discoveredSession]);
+  threads.set('codex/s-late', { id: 'new', agent: 'codex', cwd: goalRoot });
+  await scan;
+  assert.deepEqual(service.bindings.entries(), []);
+  await service.syncSessions([discoveredSession]);
+  assert.deepEqual(service.bindings.threadsOf('g-text'), ['new']);
+});
+
+test('session discovery respects Core ownership learned while importing history', async () => {
+  const { service, imports } = world([], async () => {
+    coreManagedUpstreams.push({ session_id: 's-late' });
+    await service.lookup().bindings();
+  });
+  try {
+    await service.lookup().bindings();
+    await service.syncSessions([discoveredSession]);
+    assert.deepEqual(imports, ['s-late']);
+    assert.ok(service.coreManagedUpstreamIds().has('s-late'));
+    assert.deepEqual(service.bindings.entries(), []);
+  } finally {
+    coreManagedUpstreams.pop();
+  }
 });
 
 test('a scan recognises core-bound, heartbeat-text, deleted-Goal and ordinary sessions', async () => {
