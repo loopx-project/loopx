@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { fetchLatestDesktopDownload } from "./desktop-download.ts";
+import { pageHead, pageMetadata, siteUrl, socialPreviewImageUrl } from "../src/page-metadata.ts";
 import {
   enrichBlogAndWriteFeeds,
   escapeXml as escape,
@@ -39,32 +40,21 @@ try {
   await build({ ...options, publicDir: false, build: {
     ssr: resolve(root, "src/render-static.tsx"), outDir: serverDir, emptyOutDir: true,
   } });
-  const {
-    chinesePagePath,
-    pageMetadata,
-    render,
-    siteUrl,
-    socialPreviewImageUrl,
-  } = await import(pathToFileURL(resolve(serverDir, "render-static.js")));
+  const { render } = await import(pathToFileURL(resolve(serverDir, "render-static.js")));
   const template = await readFile(resolve(outDir, "index.html"), "utf8");
   const headDate = resolveHeadDate(repoRoot);
 
-  for (const [key, page] of Object.entries(pageMetadata)) {
-    const enPath = page.path;
-    const zhPath = chinesePagePath(page.path);
-    const enUrl = new URL(enPath, siteUrl).href;
-    const zhUrl = new URL(zhPath, siteUrl).href;
+  for (const key of Object.keys(pageMetadata)) {
+    const editions = { en: pageHead(key, "en"), zh: pageHead(key, "zh") };
+    const enUrl = editions.en.canonical;
+    const zhUrl = editions.zh.canonical;
 
-    for (const locale of ["en", "zh"]) {
-      const routePath = locale === "en" ? enPath : zhPath;
-      const canonical = locale === "en" ? enUrl : zhUrl;
-      const htmlLang = locale === "en" ? "en" : "zh-CN";
-      const ogLocale = locale === "en" ? "en_US" : "zh_CN";
-      const isResearchBrief = key === "sweMarathon" || key === "lhtb";
+    for (const [locale, edition] of Object.entries(editions)) {
+      const { routePath, canonical, htmlLang, feedUrl, feedTitle, title, isResearchBrief, meta, schema } = edition;
       const ogType = isResearchBrief ? "article" : "website";
-      const feedUrl = locale === "en" ? `${siteUrl}blog/feed.xml` : `${siteUrl}blog/zh/feed.xml`;
-      const feedTitle = locale === "en" ? "LoopX Blog (English)" : "LoopX 博客 (简体中文)";
-      const { title, description } = page[locale];
+      const localizedTags = Object.entries(meta).flatMap(([attribute, fields]) =>
+        Object.entries(fields).map(([name, content]) => `<meta ${attribute}="${name}" content="${escape(content)}">`),
+      );
 
       let structuredData = null;
       if (key === "home") {
@@ -73,9 +63,7 @@ try {
           "@type": "SoftwareSourceCode",
           name: "LoopX",
           version: loopxVersion,
-          description,
-          inLanguage: htmlLang,
-          url: canonical,
+          ...schema,
           image: socialPreviewImageUrl,
           codeRepository: "https://github.com/loopx-project/loopx",
           license: "https://www.apache.org/licenses/LICENSE-2.0",
@@ -95,11 +83,9 @@ try {
         structuredData = {
           "@context": "https://schema.org",
           "@type": "TechArticle",
-          headline: title,
-          description,
+          ...schema,
           datePublished,
           dateModified,
-          inLanguage: htmlLang,
           author: {
             "@type": "Organization",
             name: "LoopX Project",
@@ -111,14 +97,12 @@ try {
             url: siteUrl,
           },
           image: socialPreviewImageUrl,
-          url: canonical,
-          mainEntityOfPage: canonical,
         };
       }
 
       const head = `
     <title>${escape(title)}</title>
-    <meta name="description" content="${escape(description)}">
+    ${localizedTags.join("\n    ")}
     <link rel="canonical" href="${canonical}">
     <link rel="alternate" hreflang="en" href="${enUrl}">
     <link rel="alternate" hreflang="zh-CN" href="${zhUrl}">
@@ -126,19 +110,12 @@ try {
     <link rel="alternate" type="application/atom+xml" title="${escape(feedTitle)}" href="${feedUrl}">
     <meta property="og:type" content="${ogType}">
     <meta property="og:site_name" content="LoopX">
-    <meta property="og:locale" content="${ogLocale}">
-    <meta property="og:title" content="${escape(title)}">
-    <meta property="og:description" content="${escape(description)}">
-    <meta property="og:url" content="${canonical}">
     <meta property="og:image" content="${socialPreviewImageUrl}">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
-    <meta property="og:image:alt" content="${escape(title)}">
     <meta name="twitter:card" content="summary_large_image">
-    <meta name="twitter:title" content="${escape(title)}">
-    <meta name="twitter:description" content="${escape(description)}">
     <meta name="twitter:image" content="${socialPreviewImageUrl}">
-    ${structuredData ? `<script type="application/ld+json">${JSON.stringify(structuredData)}</script>` : ""}
+    ${structuredData ? `<script id="loopx-page-schema" type="application/ld+json">${JSON.stringify(structuredData)}</script>` : ""}
 `;
       const html = template
         .replace('<html lang="en">', `<html lang="${htmlLang}">`)
@@ -152,8 +129,8 @@ try {
     }
   }
 
-  await enrichBlogAndWriteFeeds(outDir, { siteUrl, socialPreviewImageUrl });
-  await writePagesSitemap(outDir, { repoRoot, siteUrl });
+  await enrichBlogAndWriteFeeds(outDir);
+  await writePagesSitemap(outDir, { repoRoot });
 } finally {
   await rm(serverDir, { recursive: true, force: true });
 }

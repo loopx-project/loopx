@@ -119,18 +119,24 @@ for (const route of prerenderedRoutes) {
   assert(html.includes(`rel="alternate" hreflang="en" href="${enUrl}"`), `${path}: hreflang=en`);
   assert(html.includes(`rel="alternate" hreflang="zh-CN" href="${zhUrl}"`), `${path}: hreflang=zh-CN`);
   assert(html.includes(`rel="alternate" hreflang="x-default" href="${enUrl}"`), `${path}: hreflang=x-default`);
-  assert(html.includes('type="application/atom+xml"'), `${path}: discovers blog Atom feed`);
+  const feed = locale === "en" ? "blog/feed.xml" : "blog/zh/feed.xml";
+  assert.deepEqual(Array.from(html.matchAll(/<link [^>]*type="application\/atom\+xml"[^>]*href="([^"]+)"/g), m => m[1]),
+    [origin + feed], `${path}: discovers only its own language's Atom feed`);
+  assert(html.includes(`property="og:locale" content="${locale === "en" ? "en_US" : "zh_CN"}"`));
+  assert(html.includes(`property="og:image:alt" content="${title}"`));
   assert(html.includes(`property="og:image" content="${expectedSocialPreviewUrl}"`), `${path}: og:image`);
   assert(html.includes(`name="twitter:image" content="${expectedSocialPreviewUrl}"`), `${path}: twitter:image`);
   assert(html.includes('name="twitter:card" content="summary_large_image"'), `${path}: summary_large_image`);
 
+  const structured = JSON.parse(html.match(/<script id="loopx-page-schema" type="application\/ld\+json">(.*?)<\/script>/s)?.[1] ?? "null");
   if (path === "" || path === "zh/") {
     const footer = html.match(/<footer class="site-footer">(.*?)<\/footer>/s)?.[1] ?? "";
     const basePath = html.match(/<script\b[^>]*\bsrc="([^"]*)site-assets\/[^"]+"/)?.[1];
     assert(basePath !== undefined, "homepage contains the built application script");
     assert(footer.includes(`href="${basePath}skill.md"`), "homepage footer discovers the skill under the built base");
-    const structured = JSON.parse(html.match(/<script type="application\/ld\+json">(.*?)<\/script>/s)?.[1] ?? "null");
     assert.equal(structured?.["@type"], "SoftwareSourceCode");
+    assert.equal(structured?.inLanguage, locale);
+    assert.equal(structured?.url, expectedCanonical);
     assert.equal(structured?.codeRepository, "https://github.com/loopx-project/loopx");
     assert.equal(structured?.version, expectedVersion);
     assert(Array.isArray(structured?.programmingLanguage) && structured.programmingLanguage.includes("TypeScript"));
@@ -141,8 +147,8 @@ for (const route of prerenderedRoutes) {
   }
 
   if (path.endsWith("benchmarks/swe-marathon/") || path.endsWith("benchmarks/lhtb/")) {
-    const structured = JSON.parse(html.match(/<script type="application\/ld\+json">(.*?)<\/script>/s)?.[1] ?? "null");
     assert.equal(structured?.["@type"], "TechArticle", `${path}: TechArticle JSON-LD`);
+    assert.equal(structured?.mainEntityOfPage, expectedCanonical);
     assert.equal(structured?.url, expectedCanonical);
     assert.equal(structured?.inLanguage, locale);
     assert.match(structured?.datePublished ?? "", /^\d{4}-\d{2}-\d{2}$/);

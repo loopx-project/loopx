@@ -167,12 +167,17 @@ routes (homepage, SWE-Marathon brief, LHTB brief, Time Machine, and Delegation
 Lab) in both English (`/…`) and static Chinese (`/zh/…`) from the same React
 components. Each route ships its own localized HTML body, title, description,
 self-referencing canonical URL, reciprocal `hreflang` (`en`, `zh-CN`,
-`x-default`), `1200×630` social preview card (`public/social-preview.png` via
-`og:image`, `twitter:image`, and `summary_large_image`), and `SoftwareSourceCode`
-or `TechArticle` JSON-LD before any JavaScript executes. `?lang=zh` remains
-supported on the English routes for client-side locale switching and existing
-deep links, while static `/zh/…` routes and Blog translations (`/blog/zh/…`)
-provide crawlable Chinese URLs. During the build, bilingual Blog articles also
+`x-default`), and a `1200×630` social preview card (`public/social-preview.png`
+via `og:image` and `twitter:image`) before any JavaScript runs.
+The homepage includes `SoftwareSourceCode` JSON-LD and the two research
+briefs include `TechArticle` JSON-LD.
+
+Switching languages in place or following a `?lang=zh` or `?lang=en` link
+selects the same canonical URL, localized Atom feed, social metadata and
+structured data as the corresponding static edition. The current section
+and other query parameters stay in the browser URL. Static `/zh/…` routes
+and Blog translations (`/blog/zh/…`) provide crawlable Chinese URLs.
+During the build, bilingual Blog articles also
 receive `BlogPosting` JSON-LD, normalized social preview metadata, and generated
 Atom feeds at `/blog/feed.xml` (English) and `/blog/zh/feed.xml` (Chinese).
 

@@ -2,8 +2,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
+import { blogFeeds, siteUrl, socialPreviewImageUrl } from "../src/page-metadata.ts";
 
-const DEFAULT_SITE_URL = "https://loopx-project.github.io/loopx/";
 const ENGLISH_MONTHS = {
   january: "01",
   february: "02",
@@ -220,31 +220,21 @@ ${entryXml}
 `;
 }
 
-export async function enrichBlogAndWriteFeeds(
-  outDir,
-  {
-    siteUrl = DEFAULT_SITE_URL,
-    socialPreviewImageUrl = `${siteUrl}social-preview.png`,
-  } = {},
-) {
+export async function enrichBlogAndWriteFeeds(outDir) {
   const blogRoot = resolve(outDir, "blog");
   if (!existsSync(blogRoot)) return;
 
   const locales = [
     {
       dir: blogRoot,
-      htmlLang: "en",
+      ...blogFeeds.en,
       blogUrl: `${siteUrl}blog/`,
-      feedUrl: `${siteUrl}blog/feed.xml`,
-      feedTitle: "LoopX Blog (English)",
       feedSubtitle: "Design, engineering, and field notes on long-horizon agents.",
     },
     {
       dir: resolve(blogRoot, "zh"),
-      htmlLang: "zh-CN",
+      ...blogFeeds.zh,
       blogUrl: `${siteUrl}blog/zh/`,
-      feedUrl: `${siteUrl}blog/zh/feed.xml`,
-      feedTitle: "LoopX 博客 (简体中文)",
       feedSubtitle: "关于长程 Agent 的设计、工程与实践。",
     },
   ];
@@ -428,13 +418,7 @@ function extractContentLastmod(html) {
   return timeAttr;
 }
 
-export async function writePagesSitemap(
-  siteDir,
-  {
-    repoRoot,
-    siteUrl = DEFAULT_SITE_URL,
-  },
-) {
+export async function writePagesSitemap(siteDir, { repoRoot }) {
   const headDate = resolveHeadDate(repoRoot);
   const urlToLastmod = new Map();
 

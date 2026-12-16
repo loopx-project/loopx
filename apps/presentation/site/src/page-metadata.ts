@@ -1,7 +1,11 @@
 // Public URLs are independent of the local preview's deployment base.
 export const siteUrl = "https://loopx-project.github.io/loopx/";
 export const socialPreviewImageUrl = `${siteUrl}social-preview.png`;
-export const chinesePagePath = (path: string) => `zh/${path}`;
+export const blogFeeds = {
+  en: { htmlLang: "en", feedUrl: `${siteUrl}blog/feed.xml`, feedTitle: "LoopX Blog (English)" },
+  zh: { htmlLang: "zh-CN", feedUrl: `${siteUrl}blog/zh/feed.xml`, feedTitle: "LoopX 博客 (简体中文)" },
+};
+export type Language = keyof typeof blogFeeds;
 export const pageMetadata = {
   delegationLab: {
     path: "lab/delegation/",
@@ -60,3 +64,28 @@ export const pageMetadata = {
   },
 } as const;
 export type PublicPage = keyof typeof pageMetadata;
+
+// Static HTML and in-page navigation must describe the same language edition.
+// Version, publication dates and other build-only facts stay in the document.
+export function pageHead(key: PublicPage, language: Language) {
+  const page = pageMetadata[key];
+  const { title, description } = page[language];
+  const { htmlLang, feedUrl, feedTitle } = blogFeeds[language];
+  const routePath = language === "zh" ? `zh/${page.path}` : page.path;
+  const canonical = new URL(routePath, siteUrl).href;
+  const isResearchBrief = key === "sweMarathon" || key === "lhtb";
+  return {
+    title, routePath, canonical, htmlLang, feedUrl, feedTitle, isResearchBrief,
+    meta: {
+      name: { description, "twitter:title": title, "twitter:description": description },
+      property: {
+        "og:locale": language === "zh" ? "zh_CN" : "en_US",
+        "og:title": title, "og:description": description, "og:url": canonical, "og:image:alt": title,
+      },
+    },
+    schema: {
+      description, inLanguage: htmlLang, url: canonical,
+      ...(isResearchBrief ? { headline: title, mainEntityOfPage: canonical } : {}),
+    },
+  };
+}

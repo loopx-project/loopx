@@ -9,8 +9,7 @@ import { fileURLToPath } from "node:url";
 import { resolveTestPython } from "../scripts/test-python.mjs";
 import { legacyDashboardDir, legacyDashboardRelpath } from "./legacy-dashboard-paths.mjs";
 import { writePagesSitemap } from "../apps/presentation/site/scripts/seo-build-utils.mjs";
-
-const publicSiteUrl = "https://loopx-project.github.io/loopx/";
+import { siteUrl } from "../apps/presentation/site/src/page-metadata.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const dashboardRelpath = legacyDashboardRelpath(repoRoot);
@@ -117,7 +116,7 @@ async function writeRetiredFrontstageRoutes(siteDir) {
     const routeDir = resolve(siteDir, route);
     await mkdir(routeDir, { recursive: true });
     const target = "../".repeat(route.split("/").length) + destination;
-    const canonical = new URL(destination, publicSiteUrl).href;
+    const canonical = new URL(destination, siteUrl).href;
     await writeFile(resolve(routeDir, "index.html"), `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
@@ -479,7 +478,7 @@ async function main() {
 
   if (args.restoreCasePages) {
     await copyInteractiveCasePages(siteDir);
-    await writePagesSitemap(siteDir, { repoRoot, siteUrl: publicSiteUrl });
+    await writePagesSitemap(siteDir, { repoRoot });
     return;
   }
 
@@ -507,7 +506,7 @@ async function main() {
   await copyHomepage(siteDir, args.base);
   await copyPublicSiteRoutes(siteDir);
   const interactivePages = await copyInteractiveCasePages(siteDir);
-  await writePagesSitemap(siteDir, { repoRoot, siteUrl: publicSiteUrl });
+  await writePagesSitemap(siteDir, { repoRoot });
 
   const projectionOutput = run(resolveTestPython(), [resolve(repoRoot, "examples/goal-channel-frontstage-fixture.py"), "--format", "json"], {
     capture: true,
