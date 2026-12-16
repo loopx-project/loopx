@@ -4,12 +4,13 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { loadToken, saveToken } from '../src/api';
+import { Api, loadToken, saveToken } from '../src/api';
 import { ResumeLocalLogin } from '../src/components/LinkLoginNotice';
 import { captureLinkToken, savedLocalLogin, takeInitialLogin } from '../src/link-auth';
 import { containsLogin } from '../src/login-storage';
 import { cachedQuota, rememberQuota } from '../src/quota-cache';
-import { rememberRouterThreadId } from '../src/history-cache';
+import { cachedRouterThreadId, rememberRouterThreadId } from '../src/history-cache';
+import { peekCachedPage, refreshHistoryPage, watchHistory, type HistoryPage } from '../src/history';
 
 function browser(ctx: TestContext, host = 'localhost') {
   const storage = () => {
@@ -122,6 +123,70 @@ test('a temporary tab cannot reuse or overwrite the device cache when another ta
   saveToken(savedLocalLogin('wl_temporary'));
   assert.deepEqual(cachedQuota(url), owner);
   assert.deepEqual(tab.values(), []);
+});
+
+for (const entry of ['watch', 'refresh']) {
+  for (const destination of ['local', 'link']) {
+    test(`late ${entry} cannot populate history after switching to ${destination}`, async ctx => {
+      const { normal, tab, location } = browser(ctx);
+      saveToken('profile-example');
+      const openLink = () => {
+        location.hash = 'token=wl_temporary';
+        assert.equal(captureLinkToken(), 'wl_temporary');
+      };
+      if (destination === 'local') openLink();
+      const source = new Api(loadToken());
+      const id = 'example-thread';
+      let finish!: (page: HistoryPage) => void;
+      source.historyPage = async () => new Promise<HistoryPage>(resolve => { finish = resolve; });
+      const abort = new AbortController();
+      const pending = entry === 'watch' ? watchHistory(source, id, abort.signal, {
+        page() { assert.fail('aborted subscription dispatched'); }, events() {}, error() {},
+      }) : refreshHistoryPage(source, id);
+      abort.abort();
+      if (destination === 'local') saveToken(savedLocalLogin('wl_temporary'));
+      else openLink();
+      const current = new Api(loadToken());
+      assert.equal(current.ownsLoginCache, true);
+      assert.equal(source.ownsLoginCache, false);
+      finish({
+        events: [{ threadId: id, turnId: 'one', type: 'turn.started', seq: 1,
+          ts: '2026-01-01T12:00:00Z', data: { text: 'late-record' } }],
+        snapshotSeq: 1, nextCursor: null, hasOlder: false,
+      });
+      await pending;
+      assert.equal(peekCachedPage(current, id), null);
+      for (const store of [normal, tab]) assert.doesNotMatch(store.getItem('calli.history.v1') ?? '', /late-record/);
+    });
+  }
+}
+
+test('opening and closing a tab link preserves existing device caches', ctx => {
+  const { location, start } = browser(ctx);
+  saveToken('profile-example');
+  const quota = { windows: [], checkedAt: '2026-10-15T10:00:00Z' };
+  rememberQuota('/example', quota);
+  rememberRouterThreadId('local', 'profile-thread');
+  location.hash = 'token=wl_temporary';
+  assert.equal(start(), 'wl_temporary');
+  assert.equal(cachedRouterThreadId('local'), null);
+  assert.equal(cachedQuota('/example'), null);
+  saveToken(savedLocalLogin('wl_temporary'));
+  assert.equal(cachedRouterThreadId('local'), 'profile-thread');
+  assert.deepEqual(cachedQuota('/example'), quota);
+});
+
+test('when a link cannot be saved, its reads never use the device cache', ctx => {
+  const { normal, tab, location, start } = browser(ctx);
+  saveToken('profile-example');
+  tab.setItem = () => { throw new Error('storage full'); };
+  location.hash = 'token=wl_temporary';
+  assert.equal(start(), 'wl_temporary');
+  assert.equal(loadToken(), 'wl_temporary');
+  rememberRouterThreadId('local', 'temporary-thread');
+  assert.equal(normal.getItem('calli.router.v1'), null);
+  assert.equal(normal.getItem('calli.token'), 'profile-example');
+  saveToken('');
 });
 
 test('a single click resumes only the revalidated local account while both logins still match', async ctx => {

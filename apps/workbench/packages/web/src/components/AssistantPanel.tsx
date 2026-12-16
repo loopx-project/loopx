@@ -269,7 +269,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         stick.current = true;
         const started = await api.petSay(text);
         optimistic.migrateThread(tempId, started.threadId);
-        rememberRouterThreadId(api.host, started.threadId);
+        if (api.ownsLoginCache) rememberRouterThreadId(api.host, started.threadId);
         setThreadId(started.threadId);
         return;
       }

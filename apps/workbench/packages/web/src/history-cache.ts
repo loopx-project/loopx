@@ -297,7 +297,7 @@ export function forgetStoredHistoryPage(hostId: string | null | undefined, threa
 /** Signed out or switched hub: drop every cached router id and persisted conversation page. */
 export function clearHistoryCache(): void {
   routerMemory.clear();
-  historyMemory = new Map();
+  historyMemory = null;
   try {
     loginCacheStorage().removeItem(ROUTER_KEY);
     loginCacheStorage().removeItem(HISTORY_KEY);

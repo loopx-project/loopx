@@ -2,6 +2,7 @@
 // belongs to that tab only, including on reload. Never persist a second owner key.
 const TOKEN_KEY = 'calli.token';
 const TAB_KEY = 'calli.link';
+let memoryLogin: string | undefined;
 
 export function canImportLocalLogin(origin: string): boolean {
   try {
@@ -16,17 +17,26 @@ function saved(): string {
 }
 
 /** An empty tab marker keeps a rejected link signed out, including after F5. */
-export function loadToken(): string {
+function tabLogin(): string | null {
+  if (memoryLogin !== undefined) return memoryLogin;
   try {
-    return (typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem(TAB_KEY)) ?? saved();
+    return typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem(TAB_KEY);
   } catch { return ''; }
+}
+
+export function hasTabLogin(): boolean {
+  return tabLogin() !== null;
+}
+
+export function loadToken(): string {
+  return tabLogin() ?? saved();
 }
 
 /** A link opened over a device account must never load a profile cache on
  * reload or publish its own reads to another tab. Callers handle blocked storage. */
 export function loginCacheStorage(): Storage {
-  return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(TAB_KEY) !== null
-    ? sessionStorage : localStorage;
+  if (memoryLogin !== undefined) throw new Error('Session storage unavailable');
+  return hasTabLogin() ? sessionStorage : localStorage;
 }
 
 export function savedLocalLogin(link: string): string {
@@ -37,22 +47,21 @@ export function savedLocalLogin(link: string): string {
 }
 
 export function storeLogin(token: string, rejected = false): void {
+  const keepTab = !token && rejected && hasTabLogin();
+  memoryLogin = undefined;
   try {
     const device = saved();
-    if (token.startsWith('wl_') && device && !device.startsWith('wl_')
-        && typeof location !== 'undefined' && canImportLocalLogin(location.origin)) {
+    if (keepTab || (token.startsWith('wl_') && device && !device.startsWith('wl_')
+        && typeof location !== 'undefined' && canImportLocalLogin(location.origin))) {
       sessionStorage.setItem(TAB_KEY, token);
-      return;
-    }
-    if (!token && rejected && typeof sessionStorage !== 'undefined' && sessionStorage.getItem(TAB_KEY) !== null) {
-      sessionStorage.setItem(TAB_KEY, '');
       return;
     }
     if (token) localStorage.setItem(TOKEN_KEY, token);
     else localStorage.removeItem(TOKEN_KEY);
     if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(TAB_KEY);
   } catch {
-    // The page keeps the incoming login in memory when storage is unavailable.
+    // A full tab store must not send incoming reads to the saved account.
+    memoryLogin = token;
   }
 }
 
