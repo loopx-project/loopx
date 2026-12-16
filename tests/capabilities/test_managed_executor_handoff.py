@@ -192,6 +192,7 @@ def test_change_executor_again_without_another_conversation(steward, tmp_path, m
 @pytest.mark.parametrize(("provider", "failure"), [
     ("file", "lock_acquire_timeout"), ("sqlite", "quota_canonical_source_changed"),
     ("file", "interrupted"), ("sqlite", "interrupted"), ("sqlite", "unbound"),
+    ("file", "receiver"), ("sqlite", "receiver"),
 ])
 def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, provider, failure):
     from threading import Event
@@ -235,10 +236,14 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
                 raise CodexChatAgentError("choice interrupted", error_code="interrupted", gate=None)
             return {"message": "{}"}
 
+    retry_receiver = failure == "receiver"
+    if retry_receiver:
+        failure = "interrupted"
     with monkeypatch.context() as start:
         if failure in {"interrupted", "unbound"}:
             start.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
-            start.setattr(turn_cadence, "time", SimpleNamespace(time_ns=lambda: time.time_ns() - 721 * 60 * 10**9))
+            minutes = 1442 if retry_receiver else 721
+            start.setattr(turn_cadence, "time", SimpleNamespace(time_ns=lambda: time.time_ns() - minutes * 60 * 10**9))
         else:
             start.setattr(turn, "handle_turn_command", denied)
         first, = pump_managed_session_monitors(runtime)
@@ -273,6 +278,32 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
                 corrupt.setattr(store, "recovery_events", lambda *a, **kw: mutated)
                 assert not check(operation, prior)
 
+    suffix = ".precommit-retry"
+    if retry_receiver:
+        # An unbound observation on the new executor uses a real start.
+        # Advance only the fixture clock, retaining the 12h interval.
+        client.responses[:] = ["{}"]
+        with monkeypatch.context() as second:
+            second.setattr(turn_cadence, "time", SimpleNamespace(time_ns=lambda: time.time_ns() - 721 * 60 * 10**9))
+            clear_steward_monitor_check_hints(runtime, sid)
+            intermediate, = pump_managed_session_monitors(runtime)
+            failed = finish(runtime, intermediate)
+        assert failed["client_turn_id"] == prior["client_turn_id"] + suffix
+        assert failed["response"]["native_loopx"]["agent_selection"]["todo_id"] is None
+        assert check(operation + suffix, failed)
+        assert not check(operation + suffix, {**failed, "_automatic_continuation": False})
+        suffix += ".admission-retry"
+        from loopx.turn_identity import normalize_turn_instance_id
+
+        for step, length in [(10, 103), (1000, 105)]:
+            token = f"{operation}.progress.{step}{suffix}"
+            assert len(token) == length
+            instance = service._request(sid, agent, token)["turn_instance_id"]
+            for derived in (instance + ".replan", "choice:" + instance):
+                assert normalize_turn_instance_id(derived) == derived
+        with pytest.raises(ValueError, match="operation_id"):
+            service._request(sid, agent, f"{operation}.progress.10000{suffix}")
+
     # The original Goal file differs from the file in the accepted checkout.
     # Both independent validation and lifecycle writeback must see the latter.
     client.responses[:] = [json.dumps({"todo_id": todo}), json.dumps({"result_kind": "validated_completion", "classification": "implementation",
@@ -284,12 +315,12 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     clear_steward_monitor_check_hints(runtime, sid)
     accepted, = pump_managed_session_monitors(runtime)
     final = finish(runtime, accepted)
-    assert final["client_turn_id"] == prior["client_turn_id"] + ".precommit-retry"
+    assert final["client_turn_id"] == prior["client_turn_id"] + suffix
     native = final["response"]["native_loopx"]
     assert native["status"] == "committed" and native["quota_slot_spend_count"] == 1
-    assert native["receipt"]["lineage"]["todo_id"] == todo and len(client.prompts) == 2
+    assert native["receipt"]["lineage"]["todo_id"] == todo and len(client.prompts) == 2 + retry_receiver
     assert store.load_turn(sid, prior["turn_id"]) == prior
     retry, retained = managed_retry.retry_candidate(store, actor, operation, prior, None)
     assert retry is None and retained["turn_id"] == final["turn_id"]
     clear_steward_monitor_check_hints(runtime, sid)
-    assert not pump_managed_session_monitors(runtime) and len(client.prompts) == 2
+    assert not pump_managed_session_monitors(runtime) and len(client.prompts) == 2 + retry_receiver

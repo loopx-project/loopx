@@ -1097,6 +1097,37 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   assert.equal(resume({upstream_context_history: [fromPeer]}, oar), true);
   assert.equal(resume({upstream_context_history: [{...fromPeer, handoff_at: undefined}]}, oar), false);
   assert.equal(resume({}, oar), false);
+  // Both selectors failed. The second start must be on the receiving side of this cutover.
+  const firstReceiver = {...original, host: "oar", turn_instance_id: original.turn_instance_id + ".precommit-retry"};
+  const nextStart = "2026-01-01T01:30:00Z";
+  const second = {...cut, status: "completed", client_turn_id: cut.client_turn_id + ".precommit-retry",
+    loopx_request: firstReceiver, started_at: nextStart, first_event_at: nextStart, completed_at: "2026-01-01T01:31:00Z",
+    response: {native_loopx: selection}};
+  const retryReceiver = (change = {}, sessionChange = {}, priorChange = {}) => admitManagedSessionTurn({
+    goal, session: {...receiver, ...sessionChange}, goal_active: true, queued_turn_count: 0, request: firstReceiver,
+    continuation_retry: {prior: {...second, ...priorChange}, cooled: true, before_start: true, journal: "absent",
+      selection_event: selection, selection_source: cut, ...change},
+  }).retry_allowed;
+  assert.equal(retryReceiver(), true);
+  const legacy = {...predecessor, handoff_at: undefined};
+  assert.equal(retryReceiver({}, {upstream_context_history: [legacy]}), true);
+  assert.equal(retryReceiver({selection_source: {...cut, ...oar}}, {upstream_context_history: [fromPeer]}), true);
+  for (const history of [[], [legacy, legacy], [fromPeer], [{...predecessor, handoff_at: started}],
+    [{...predecessor, handoff_at: "2026-01-01T02:00:00Z"}]]) {
+    assert.equal(retryReceiver({}, {upstream_context_history: history}), false);
+  }
+  for (const source of [undefined, {...cut, ...oar}, {...cut, origin: "operator"}, {...cut, session_id: "other"},
+      {...cut, client_turn_id: second.client_turn_id}, {...cut, completed_at: nextStart},
+      {...cut, loopx_request: {...original, advancement_choices: {}}}]) {
+    assert.equal(retryReceiver({selection_source: source}), false);
+  }
+  for (const patch of [{cooled: false}, {journal: "unknown"}, {selection_event: {...selection, receipt: {}}}]) {
+    assert.equal(retryReceiver(patch), false);
+  }
+  for (const patch of [{status: "interrupted", response: null}, {automatic_advancement: false},
+      {delta_count: 1}, {started_at: started}, {client_turn_id: second.client_turn_id + ".admission-retry"}]) {
+    assert.equal(retryReceiver({}, {}, patch), false);
+  }
   const migrated = (priorChange = {}, change = {}, sessionChange = {}) => admitManagedSessionTurn({
     goal, session: {...moved, ...sessionChange}, goal_active: true, queued_turn_count: 0, observed_worktree: path,
     request: {...original, actor: {...actor, workspace_path: path}},
