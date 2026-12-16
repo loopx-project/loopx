@@ -14,7 +14,7 @@ import {PROGRESS_RESULT_CLASSES} from "../work_items/replan_history.ts";
 import {HANDOFF_MODES} from "../coordination/handoff_mode_vocabulary.ts";
 import {decodeTaskLeaseProof} from "../coordination/task_lease_proof.ts";
 import {normalizeIdempotencyKey} from "../work_items/task_lease_acquire.ts";
-import {EXECUTION_PREPARATION_SCHEMA_VERSION} from "../work_items/execution_preparation.ts";
+import {EXECUTION_PREPARATION_SCHEMA_VERSION} from "../work_items/execution_preparation_schema.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 
 export const COMPOSED_CLI_SETTLEMENT_PLAN_SCHEMA_VERSION = "quota_settlement_plan_v2";

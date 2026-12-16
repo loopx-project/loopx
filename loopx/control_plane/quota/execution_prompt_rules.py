@@ -53,18 +53,15 @@ CHECKPOINTED_WRITE_APPROVAL_RULE = (
 )
 
 PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
-    "Keep summary, recommended_action, next_action, vision_unchanged_reason, work_evidence and "
-    "validation_evidence public-safe. Replace absolute local paths with workspace-relative paths "
-    "or logical artifact labels. Omit raw transcripts, credentials, private network addresses, "
+    "Keep every field public-safe. Use workspace-relative paths or labels, never local absolute paths. Omit raw transcripts, credentials, private network addresses, "
     "raw SSH targets and file:// URLs. Verified ordinary public URLs required by the task are allowed."
 )
 
 ORDINARY_WORK_SEGMENT_RULE = (
     "Check the direction first. one_step means one work segment, not one operation. "
-    "Within the admitted task, execution_profile, permissions and available budget, "
-    "prefer the largest coherent work segment you can reliably complete and verify with your capabilities. "
-    "Keep related steps toward the same verifiable outcome in one Todo. "
-    "Split work at independent outcomes or necessary dependency, approval or validation boundaries."
+    "Within admission, execution_profile, permissions and budget prefer the largest coherent work "
+    "segment you can reliably complete and verify with your capabilities. Keep the same verifiable "
+    "outcome in one Todo; split at independent outcomes or dependency, approval or validation boundaries."
 )
 
 WORK_CONTEXT_UNAVAILABLE_RULE = (
@@ -75,22 +72,19 @@ WORK_CONTEXT_UNAVAILABLE_RULE = (
 
 
 WORKFLOW_SKILLS_ROUTING_RULE = (
-    "Use LoopX workflow skills available in your current session. "
-    "Consult `loopx-project` for Goal lifecycle, registry, or material Goal/acceptance changes, "
-    "`loopx-self-repair` for runtime/projection drift, and other packaged LoopX workflow skills "
-    "(`loopx-doc-registry`, `loopx-pr-review`, `loopx-pr-program`, `loopx-benchmark`, "
-    "`loopx-performance-diagnosis`) when relevant to the admitted work."
+    "Use available skills as relevant: `loopx-project` for lifecycle, registry and material "
+    "Goal/acceptance changes, `loopx-self-repair` for runtime/projection drift, "
+    "`loopx-doc-registry`, `loopx-pr-review`, `loopx-pr-program`, `loopx-benchmark`, "
+    "`loopx-performance-diagnosis`."
 )
 
 
 def outer_executor_effect_boundary_rule(owner: str = "the outer Turn executor") -> str:
     """Align managed Turn LoopX CLI autonomy with `loopx quota` while reconciling outer settlement."""
     return (
-        "Within authorized Goal scope, when the LoopX CLI is available, you may run "
-        "LoopX CLI state commands directly (such as todo add/update/claim/complete, "
-        "lark-inbox, or project refresh-state), aligned with loopx quota mode. "
-        f"Avoid duplicating quota spend or scheduler ack/fail commands when {owner} "
-        "also reconciles Turn settlement after you return."
+        "Within Goal authority, you may use available LoopX CLI state commands directly "
+        "(todo add/update/claim/complete, lark-inbox, project refresh-state), aligned with loopx quota mode. "
+        f"When {owner} reconciles Turn settlement, avoid duplicate spend and scheduler ack/fail."
     )
 
 
@@ -162,15 +156,11 @@ def detail_read_boundary_instruction(
         )
         return (
             "Read the supplied task_context before dependent work. "
-            "The host has validated the complete original observation and derived this task view. "
-            "detail_ref.captured_decision preserves its Goal/Agent/Turn and source hash provenance; "
-            "it is not a prerequisite filesystem read when that observation is present here. "
-            "The private capture may be unreadable from sandboxed tools. "
+            "Host-validated detail_ref.captured_decision records Goal/Agent/Turn and source hash, "
+            "not a prerequisite filesystem read for inline evidence. Sandbox access may fail. "
             + detail_read
-            + "Never rerun admission to recover the original context. "
-            "Other required reads remain mandatory. "
-            "Missing or invalid original evidence still holds dependent work and closure; "
-            "inline delivery grants no new permissions."
+            + "Never rerun admission for context. Keep other required reads. Missing or invalid "
+            "evidence blocks dependent work and closure. Inline data grants no permissions."
         )
     detail_read = override_instruction or captured_context_read_instruction(detail) or (
         "For required additional detail, use detail_ref.full_decision from the "
@@ -241,10 +231,9 @@ _PROGRESS_RESULT_CLASS_CHOICES = " | ".join(
 )
 
 HOST_RESULT_VISION_DELTA_GUIDANCE = (
-    "If the Goal path is unchanged and no Vision update is needed, use vision_unchanged_reason "
-    "and leave agent_vision_json empty. For a nonempty agent_vision_json, include a supported, "
-    "nonempty Vision field such as vision_patch.last_patch_summary. Put path_delta beside "
-    "vision_patch. path_delta must contain outcome, "
+    "Unchanged path without Vision update: vision_unchanged_reason, empty agent_vision_json. "
+    "Otherwise include a supported nonempty field such as vision_patch.last_patch_summary "
+    "and sibling path_delta with outcome, "
     "nonempty prior_assumption and observed_reality, and at least one nonempty item "
     "in retained, changed or stopped. When path_delta_mode is unchanged, "
     "path_delta.outcome must be continue or no_change. "
@@ -265,16 +254,15 @@ MATERIAL_REPLAN_OUTCOME_RULE = (
 )
 
 MATERIAL_PATH_DELTA_MODE_RULE = (
-    "Use path_delta_mode=material_replan only to change an assumption, route, scope or acceptance rule, "
-    "or retire work. Set result_kind=replan_required, supply a complete bounded agent_vision_json "
-    "with goal_path_delta_v0 and leave vision_unchanged_reason empty. "
+    "path_delta_mode=material_replan only for assumption/route/scope/acceptance changes or retirement: "
+    "result_kind=replan_required, complete bounded agent_vision_json with goal_path_delta_v0, "
+    "empty vision_unchanged_reason. "
     f"{MATERIAL_REPLAN_OUTCOME_RULE}"
 )
 
 UNCHANGED_PATH_DELTA_MODE_RULE = (
-    "For continuation, retry, replanning or a successor on the same path, set path_delta_mode=unchanged. "
-    "Reuse the checkpoint with vision_unchanged_reason and empty agent_vision_json, or supply fresh "
-    "agent_vision_json with path_delta.outcome continue or no_change and empty vision_unchanged_reason."
+    "Same-path continuation/retry/replan/successor: path_delta_mode=unchanged. "
+    "Reuse checkpoint or supply fresh agent_vision_json with empty vision_unchanged_reason."
 )
 
 AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
@@ -303,13 +291,10 @@ PROGRESS_OBSERVATION_RULE = (
 )
 
 EXECUTION_PROFILE_EVIDENCE_RULE = (
-    "For those material results, preserve the actual delivery_batch_scale and "
-    "delivery_outcome selected from the signed execution_profile's work and outcome "
-    "requirements. Return work_evidence and validation_evidence as separate non-empty "
-    "arrays of short public-safe strings; name the artifact or observed work in the "
-    "first and the independent command or readback in the second. For legacy requests "
-    "without execution_profile, use null when evidence is not supplied. For stop "
-    "results, set both evidence fields to null."
+    "Material results: preserve actual delivery_batch_scale and delivery_outcome per signed "
+    "execution_profile. Give separate non-empty arrays of short public-safe strings: work_evidence "
+    "(artifact or observed work), validation_evidence (independent command or readback). "
+    "Use null for missing legacy evidence without execution_profile, both null for stops."
 )
 
 STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
@@ -324,8 +309,8 @@ STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
 
 
 SELECTED_TODO_RESULT_RULE = (
-    "Use validated_completion when all selected Todo requirements are met. "
-    "For verified partial work use validated_progress and name the remaining check or iteration in next_action."
+    "validated_completion requires all selected Todo requirements met. "
+    "Verified partial work: validated_progress with remaining check or iteration in next_action."
 )
 
 
@@ -334,10 +319,10 @@ def build_codex_material_result_instructions(
 ) -> tuple[str, ...]:
     """Use Core's dispatch decision. Historical envelopes lack this check."""
     return (
-        f"Return only the schema-constrained result. {SELECTED_TODO_RESULT_RULE} "
-        "For completion the adapter validates and durably closes the Todo before writeback. "
-        "Neither result proves Goal closure. For validated_progress, validated_completion, "
-        "repair_required, or replan_required, fill every material field with public-safe evidence.",
+        f"Schema result only. {SELECTED_TODO_RESULT_RULE} "
+        "Adapter validates and durably closes completed Todos before writeback. "
+        "Fill all material fields with public-safe evidence for validated_progress, "
+        "validated_completion, repair_required and replan_required.",
         EXECUTION_PROFILE_EVIDENCE_RULE,
         PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         MATERIAL_PATH_DELTA_MODE_RULE,

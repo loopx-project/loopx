@@ -758,25 +758,33 @@ def test_managed_spend_rechecks_a_competing_index_without_rerunning_work(
 
         # Admission must consult the current decision on the repaired chain,
         # without inserting a synthetic successful event into the conversation.
-        from loopx.capabilities.native_chat.managed_goal_continuation import _next_advancement
+        from loopx.capabilities.native_chat import managed_goal_continuation as continuation
         base = advancement_turn_id(owner_row)
+        successor = base + ".progress.1"
+        successor_turn_id = "managed-session." + successor
         observed = []
-        candidate = _next_advancement(
-            store, req["actor"], base=base, todo_ids={tid},
-            controller=runtime, decision_for=lambda task, _operation: observed.append(task),
-        )
-        assert observed == ([tid] if checkpoint else [])
-        assert candidate == (base + ".progress.1" if checkpoint else None)
-        from loopx.capabilities.native_chat.managed_goal_continuation import _bound_continuation_decision
-        foreign = _bound_continuation_decision(
-            runtime, actor=req["actor"], session=store.load_session(sid), todo_id="todo_foreign",
-            turn_instance_id="managed-session." + base + ".progress.1", allowed_reply_routes=[],
-        )
+
+        def next_step(decision_for):
+            return continuation._next_advancement(
+                store, req["actor"], base=base, todo_ids={tid}, controller=runtime, decision_for=decision_for,
+            )
+
+        def decision(task, operation):
+            return continuation._bound_continuation_decision(
+                runtime, actor=req["actor"], session=store.load_session(sid), todo_id=task,
+                turn_instance_id=operation, allowed_reply_routes=[],
+            )
+
+        def current(task, operation):
+            observed.append((task, operation))
+            return decision(task, operation)
+
+        assert next_step(lambda *_: None) is None
+        assert next_step(current) == (successor if checkpoint else None)
+        assert observed == ([(tid, successor_turn_id)] if checkpoint else [])
+        foreign = decision("todo_foreign", successor_turn_id)
         assert foreign is not None
-        assert _next_advancement(
-            store, req["actor"], base=base, todo_ids={tid}, controller=runtime,
-            decision_for=lambda *_: foreign,
-        ) is None
+        assert next_step(lambda *_: foreign) is None
         assert not progress.recovered_progress(store, turn)
         assert list(store.events_after(sid, turn["turn_id"], None)) == events
         assert index.read_bytes() == settled and capture.read_bytes() == saved

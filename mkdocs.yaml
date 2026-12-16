@@ -96,6 +96,7 @@ nav:
       - Installation: guides/installing-loopx.md
       - Personal Workspace Guide: guides/personal-workspace-user-guide.md
       - Newcomer Command Path: guides/newcomer-command-path.md
+      - Managed Turn with Codex CLI: product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md
       - Long-Running Coding Agents: guides/long-running-coding-agents.md
       - Minimal Custom Runtime Example: guides/minimal-custom-runtime-example.md
       - Custom Runner Integration: guides/custom-agent-runner-integration.md
@@ -134,6 +135,7 @@ nav:
   - Integrations:
       - integrations/README.md
       - Integration Guide: integration.md
+      - Attached Agent Session Broker: integrations/attached-agent-session-broker.md
       - Worker Bridge: integrations/worker-bridge-install-contract.md
       - Lark Kanban: integrations/lark-kanban-control-plane-adapter.md
       - Botmux Goal Channel Runtime: integrations/botmux-goal-channel-runtime.md
@@ -143,6 +145,7 @@ nav:
       - reference/README.md
       - Extensions: reference/extensions.md
       - Benchmark Research RFC: architecture/rfcs/long-horizon-harness-benchmark-research-program-v0.md
+      - Agent Session Execution Modes: architecture/rfcs/agent-session-execution-modes-v0.md
       - Protocols: reference/protocols/README.md
       - Contracts: reference/contracts/README.md
   - Development:

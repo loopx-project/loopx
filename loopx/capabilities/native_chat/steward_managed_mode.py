@@ -13,12 +13,13 @@ from pathlib import Path
 import re
 from typing import Any
 
+from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
-from .managed_worktree import observed_worktree
+from .managed_worktree import observed_worktree, renew_binding, verified_worktree
 
 
 def _registered_goal_identity(goal: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -562,7 +563,7 @@ class ManagedSessionTurn:
               frozen_contract_recovery: dict[str, Any] | None = None,
               repair: dict[str, Any] | None = None,
               progress_settlement: dict[str, Any] | None = None,
-              continuation_retry: dict[str, Any] | None = None) -> dict[str, Any]:
+              continuation_retry: dict[str, Any] | None = None, maintain_worktree: bool = False) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
         from .steward_commands import native_goal_source
         from .steward_turn import StewardTurnHost
@@ -609,8 +610,8 @@ class ManagedSessionTurn:
                 "current_original_task": facts["current_original_task"]}
         # A missing checkout permits only the typed restore preview, never normal delivery.
         restoring = repair is not None and "missing_worktree" in repair
-        checkout = None if restoring else observed_worktree(self.store, session or {})
-        return ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
+        (checkout, renewal) = (None, None) if restoring else verified_worktree(self.store, session or {})
+        result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
             **(repair or {}),
@@ -627,11 +628,13 @@ class ManagedSessionTurn:
             **StewardTurnHost(self.controller).monitor_restart_basis(request),
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
+        if maintain_worktree and renewal and checkout and session and session.get("continue_goal") is True:
+            renew_binding(self.store, session, checkout, renewal)
+        return result
+
     def prepare_continuation(self, session_id: str, *, agent_id: str) -> dict[str, Any]:
         """Check the receiver before the owner retires an old wake source."""
         from .managed_goal_continuation import check_continuation, continuation_status
-        from ...extensions.lark.conversation_interaction import authorized_continuation_reply_routes
-
         request = self._request(session_id, agent_id, "preview")
         self.admit(request)
         row = self.store.load_session(session_id)
@@ -665,10 +668,6 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
-        from ...extensions.lark.conversation_interaction import (
-            authorized_continuation_reply_routes,
-        )
-
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
         route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
@@ -726,10 +725,6 @@ class ManagedSessionTurn:
     def inspect(self, session_id: str, *, agent_id: str | None = None,
                 operation_id: str | None = None, include_calendar_task_sources: bool = False,
                 include_original_task: bool = False) -> dict[str, Any]:
-        from ...extensions.lark.conversation_interaction import (
-            authorized_continuation_reply_routes,
-        )
-
         session = self.store.load_session(session_id)
         if not session:
             raise KeyError("chat session was not found")
