@@ -1632,4 +1632,227 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     // After verified clear, a fresh OS process loads the session exactly once.
     expect(await runChildColdResume(DRIVER_MODULE_URL)).toEqual([sessionId])
   })
+
+  it('treats pending-clear rmSync as the single commit point across rmSync failure vs post-delete statSync EIO', async () => {
+    const home = await makeTempHome('dsh-pending-clear-commit-')
+    const sessionId = 'sess-pending-clear-commit'
+    const fixture = makeTestAgent(sessionId, {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const pendingClearPath = errorPausePendingClearFile(home, fixture.session)!
+
+    const runChildColdResume = async (): Promise<string[]> => {
+      const script = `
+        import { LoopXContinuationDriver } from ${JSON.stringify(DRIVER_MODULE_URL)};
+        const home = ${JSON.stringify(home)};
+        const sessionId = ${JSON.stringify(sessionId)};
+        const session = {
+          id: sessionId,
+          header: { version: 0, id: sessionId, createdAt: 1, cwd: '/fixture/project', seedLength: 0 },
+          snapshotEvents: () => [
+            { type: 'user/message', seq: 1, time: 1, data: { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Loaded loopx.' }], source: { kind: 'skill-invocation', name: 'loopx', form: 'instructions' } } },
+            { type: 'turn/end', seq: 2, time: 2, data: { turn: 0, reason: { kind: 'completed' } } },
+          ],
+          surface: { nodes: [] },
+        };
+        const resolved = [];
+        const runner = async (_file, args) => {
+          if (args.at(-1) === '--version') return { exitCode: 0, stdout: 'loopx 2.4.0\\n', stderr: '' };
+          if (args.includes('resolve-agent-thread')) {
+            return { exitCode: 0, stdout: JSON.stringify({ schema_version: 'loopx_thread_agent_binding_resolution_v0', ok: true, status: 'bound', host_surface: 'deepseek-harness-native', thread_id: sessionId, goal_id: 'g1', agent_id: 'a1', matches: [{ goal_id: 'g1', agent_id: 'a1' }] }), stderr: '' };
+          }
+          if (args.includes('goal-lifecycle')) {
+            return { exitCode: 0, stdout: JSON.stringify({ schema_version: 'loopx_goal_activation_transition_v1', goal_id: 'g1', ok: true, dry_run: true, execute: false, written: false, partial_write: false, before_state: 'active', after_state: 'stopped', changed: true, readback: { schema_version: 'loopx_goal_activation_readback_v1', status: 'not_executed', verified: false } }), stderr: '' };
+          }
+          throw new Error('unexpected args: ' + args.join(' '));
+        };
+        const driver = new LoopXContinuationDriver({ isLiveAgent: () => false, errorPauseHome: home, diagnosticHome: home, runner, retryDelaysMs: [0, 0] });
+        await driver.resumePersistedSessions(
+          {
+            async listSessions() { return [{ header: session.header, persisted: true }]; },
+            async inspectSession(_id, inspect) { return inspect(session); },
+          },
+          {
+            async resolveAgent(id) { resolved.push(String(id)); return { agent: { id, session } }; },
+          },
+          () => false,
+          new AbortController().signal,
+        );
+        await driver.dispose();
+        process.stdout.write(JSON.stringify(resolved));
+      `
+      const { stdout } = await execFileAsync(process.execPath, [
+        '--no-warnings',
+        '--experimental-transform-types',
+        '--input-type=module',
+        '-e',
+        script,
+      ])
+      return JSON.parse(stdout) as string[]
+    }
+
+    // Pause session durably first.
+    const pauseDriver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: home,
+      diagnosticHome: home,
+      runner: makeRunner({ shouldRun: false }),
+      retryDelaysMs: [0, 0],
+    })
+    pauseDriver.observeAgent(fixture.agent)
+    pauseDriver.onAgentError(fixture.agent)
+    await pauseDriver.dispose()
+
+    // Case 1: rmSync(pendingClear) itself fails -> Start fails closed AND restart loads 0 times.
+    const origRmSync = fs.rmSync
+    const origStatSync = fs.statSync
+    let failedRmCount = 0
+    try {
+      fs.rmSync = ((...args: Parameters<typeof fs.rmSync>) => {
+        if (String(args[0]) === pendingClearPath) {
+          failedRmCount += 1
+          throw Object.assign(new Error('injected EIO removing pending-clear'), { code: 'EIO' })
+        }
+        return (origRmSync as (...a: unknown[]) => unknown)(...args)
+      }) as typeof fs.rmSync
+      syncBuiltinESMExports()
+
+      const failDriver = new LoopXContinuationDriver({
+        isLiveAgent: () => true,
+        errorPauseHome: home,
+        diagnosticHome: home,
+        runner: makeRunner({ shouldRun: true }),
+        retryDelaysMs: [0, 0],
+      })
+      failDriver.observeAgent(fixture.agent)
+      expect(await failDriver.evaluateActivatedSession({
+        agent: fixture.agent,
+        session: fixture.session,
+      })).toEqual({ kind: 'unavailable', reason: 'evaluation_unavailable' })
+      expect(fixture.nextTurn).toHaveLength(0)
+      await failDriver.dispose()
+    } finally {
+      fs.rmSync = origRmSync
+      syncBuiltinESMExports()
+    }
+    expect(failedRmCount).toBe(1)
+    expect((await stat(pendingClearPath)).isFile()).toBe(true)
+    expect(await runChildColdResume()).toEqual([])
+
+    // Case 2: rmSync(pendingClear) succeeds, while any subsequent statSync(pendingClear) would throw EIO.
+    // Because rmSync succeeded, the clear is committed -> Start succeeds AND restart loads 1 time.
+    let removedGuard = false
+    try {
+      fs.rmSync = ((...args: Parameters<typeof fs.rmSync>) => {
+        const res = (origRmSync as (...a: unknown[]) => unknown)(...args)
+        if (String(args[0]) === pendingClearPath) removedGuard = true
+        return res
+      }) as typeof fs.rmSync
+      fs.statSync = ((...args: Parameters<typeof fs.statSync>) => {
+        if (removedGuard && String(args[0]) === pendingClearPath) {
+          throw Object.assign(new Error('injected post-delete statSync EIO'), { code: 'EIO' })
+        }
+        return (origStatSync as (...a: unknown[]) => unknown)(...args)
+      }) as typeof fs.statSync
+      syncBuiltinESMExports()
+
+      const retryFixture = makeTestAgent(sessionId, {
+        events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+      })
+      const okDriver = new LoopXContinuationDriver({
+        isLiveAgent: () => true,
+        errorPauseHome: home,
+        diagnosticHome: home,
+        runner: makeRunner({ shouldRun: false }),
+        retryDelaysMs: [0, 0],
+      })
+      okDriver.observeAgent(retryFixture.agent)
+      expect(await okDriver.evaluateActivatedSession({
+        agent: retryFixture.agent,
+        session: retryFixture.session,
+      })).toEqual({ kind: 'applied' })
+      await okDriver.dispose()
+    } finally {
+      fs.rmSync = origRmSync
+      fs.statSync = origStatSync
+      syncBuiltinESMExports()
+    }
+    expect(removedGuard).toBe(true)
+    await expect(stat(pendingClearPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await runChildColdResume()).toEqual([sessionId])
+  })
+
+  it('performs zero synchronous diagnostic log reads on normal user input for unpaused activated sessions', async () => {
+    const home = await makeTempHome('dsh-zero-log-read-input-')
+    const logsDir = join(home, 'logs')
+    await mkdir(logsDir, { recursive: true })
+    const activeLog = join(logsDir, 'dsh-loopx-driver.jsonl')
+    const archiveLog = `${activeLog}.1`
+    const line = `${JSON.stringify({ time: new Date().toISOString(), sessionId: 'other', kind: 'observe', status: 'idle', pad: 'x'.repeat(1024) })}\n`
+    const chunk = line.repeat(2048) // ~2.2 MB per file
+    await writeFile(activeLog, chunk, 'utf8')
+    await writeFile(archiveLog, chunk, 'utf8')
+
+    const fixture = makeTestAgent('sess-normal-input-zero-log-scan', {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const driver = new LoopXContinuationDriver({
+      isLiveAgent: () => true,
+      errorPauseHome: home,
+      diagnosticHome: home,
+      runner: makeRunner({ shouldRun: false }),
+      retryDelaysMs: [0, 0],
+    })
+    // Activation hydrates persisted pause state once; subsequent user messages must not scan logs.
+    driver.observeAgent(fixture.agent)
+
+    const origReadFileSync = fs.readFileSync
+    let logReadCount = 0
+    let logBytesRead = 0
+    try {
+      fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+        const result = (origReadFileSync as (...a: unknown[]) => unknown)(...args)
+        const target = String(args[0])
+        if (target === activeLog || target === archiveLog) {
+          logReadCount += 1
+          logBytesRead += typeof result === 'string'
+            ? Buffer.byteLength(result, 'utf8')
+            : Buffer.isBuffer(result)
+              ? result.byteLength
+              : 0
+        }
+        return result
+      }) as typeof fs.readFileSync
+      syncBuiltinESMExports()
+
+      for (let i = 0; i < 3; i += 1) {
+        const userMessage: UserMessage = {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: `human follow-up ${i}` }],
+          source: { kind: 'user' },
+        } as unknown as UserMessage
+        driver.onInboxInserted(fixture.agent, userMessage)
+      }
+    } finally {
+      fs.readFileSync = origReadFileSync
+      syncBuiltinESMExports()
+    }
+
+    expect(logReadCount).toBe(0)
+    expect(logBytesRead).toBe(0)
+
+    // Pause protection remains intact when an error occurs, and subsequent user input clears it cleanly.
+    driver.onAgentError(fixture.agent)
+    expect(JSON.parse(await readFile(errorPauseFile(home, fixture.session)!, 'utf8')).paused).toBe(true)
+    const resumeMsg: UserMessage = {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: 'resume after error' }],
+      source: { kind: 'user' },
+    } as unknown as UserMessage
+    driver.onInboxInserted(fixture.agent, resumeMsg)
+    expect(JSON.parse(await readFile(errorPauseFile(home, fixture.session)!, 'utf8')).paused).toBe(false)
+    await driver.dispose()
+  })
 })

@@ -365,8 +365,10 @@ export function writePersistedErrorPause(
   // 2. Remove or clear every secondary marker (`fallback`, `logDirFallback`).
   // 3. Write and readback-verify primary `paused=false` using the same `updatedAt` timestamp
   //    (so while the guard exists, equal-timestamp fail-closed merge preserves `paused=true`).
-  // 4. Remove the pending-clear guard and verify it is absent only after primary verification
-  //    succeeds.
+  // 4. Remove the pending-clear guard only after primary verification succeeds.
+  //    Successful `rmSync(pendingClear)` is the single commit point: once the guard is
+  //    removed from disk, do not run a post-delete `statSync` that could fail transiently
+  //    and contradict an already-committed clear.
   const guardWritten = writeAndVerifyPauseFile(pendingClear, session.id, throughSeq, true, updatedAt)
   if (!guardWritten) {
     return { ok: false, durable: false, throughSeq, updatedAt, fallbackWritten: false }
@@ -385,7 +387,7 @@ export function writePersistedErrorPause(
   let guardRemoved = false
   try {
     rmSync(pendingClear, { force: true })
-    guardRemoved = statSync(pendingClear, { throwIfNoEntry: false }) === undefined
+    guardRemoved = true
   } catch {
     guardRemoved = false
   }
@@ -410,28 +412,32 @@ export function hasPersistedErrorPauseMarker(
   }
 }
 
+export interface SessionErrorPauseInspection {
+  readonly paused: boolean
+  readonly hasPersistedMarker: boolean
+}
+
 /**
- * Determine whether a Session is held by a persisted or history-observed error pause.
- *
- * Fails closed (`true`) when any persisted pause file is corrupt or unreadable, when a
- * pause write previously failed without verified recovery, or when Session history ends
- * on an unrecovered error/abort/max-tokens boundary.
+ * Inspect both the effective error-pause state and whether a persisted/fallback/diagnostic
+ * pause marker is currently active on disk, in a single pass.
  */
-export function sessionErrorPause(
+export function inspectSessionErrorPause(
   session: Agent['session'],
   home: string | undefined,
   isContinuationMessage: (message: UserMessage) => boolean,
-): boolean {
+): SessionErrorPauseInspection {
   let paused = false
+  let hasPersistedMarker = false
   let throughSeq: number | undefined
   let driverTurn = false
   try {
     if (home !== undefined) {
       const state = readPersistedErrorPauseState(home, session)
-      if (state.kind === 'corrupt') return true
+      if (state.kind === 'corrupt') return { paused: true, hasPersistedMarker: true }
       if (state.record !== undefined) {
         throughSeq = state.record.throughSeq
         paused = state.record.paused
+        hasPersistedMarker = state.record.paused
       }
     }
 
@@ -457,7 +463,22 @@ export function sessionErrorPause(
       driverTurn = false
     }
   } catch {
-    return true
+    return { paused: true, hasPersistedMarker: true }
   }
-  return paused
+  return { paused, hasPersistedMarker }
+}
+
+/**
+ * Determine whether a Session is held by a persisted or history-observed error pause.
+ *
+ * Fails closed (`true`) when any persisted pause file is corrupt or unreadable, when a
+ * pause write previously failed without verified recovery, or when Session history ends
+ * on an unrecovered error/abort/max-tokens boundary.
+ */
+export function sessionErrorPause(
+  session: Agent['session'],
+  home: string | undefined,
+  isContinuationMessage: (message: UserMessage) => boolean,
+): boolean {
+  return inspectSessionErrorPause(session, home, isContinuationMessage).paused
 }

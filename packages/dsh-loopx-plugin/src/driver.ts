@@ -25,6 +25,7 @@ import { DriverDiagnosticsWriter, resolveDshHome } from './driver-diagnostics.ts
 import type { DriverDiagnosticsIo } from './driver-diagnostics.ts'
 import {
   hasPersistedErrorPauseMarker,
+  inspectSessionErrorPause,
   sessionErrorPause as readPersistedSessionErrorPause,
   writePersistedErrorPause,
 } from './driver-error-pause.ts'
@@ -169,6 +170,7 @@ interface SessionDriverRetention extends TodoUnitFoldRetentionSlice {
   readonly agent: Agent
   paused: boolean
   persistedPauseHome?: string | undefined
+  persistedPauseMarker?: boolean | undefined
   goalBarPaused?: boolean
   admissionFailure?: GoalBarAdmissionFailureCategoryV1 | undefined
   reservation?: Reservation | undefined
@@ -190,16 +192,32 @@ function retainedState(
 ): SessionDriverRetention {
   let retained = sessionRetention.get(session)
   if (retained?.agent !== agent) {
+    const inspection = inspectSessionErrorPause(
+      session,
+      errorPauseHome,
+      message => continuationSource(message) !== undefined,
+    )
     retained = {
       agent,
-      paused: sessionErrorPause(session, errorPauseHome),
-      ...(errorPauseHome !== undefined ? { persistedPauseHome: errorPauseHome } : {}),
+      paused: inspection.paused,
+      ...(errorPauseHome !== undefined
+        ? {
+            persistedPauseHome: errorPauseHome,
+            persistedPauseMarker: inspection.hasPersistedMarker,
+          }
+        : {}),
     }
     sessionRetention.set(session, retained)
     return retained
   }
   if (errorPauseHome !== undefined && retained.persistedPauseHome !== errorPauseHome) {
-    retained.paused = retained.paused || sessionErrorPause(session, errorPauseHome)
+    const inspection = inspectSessionErrorPause(
+      session,
+      errorPauseHome,
+      message => continuationSource(message) !== undefined,
+    )
+    retained.paused = retained.paused || inspection.paused
+    retained.persistedPauseMarker = retained.persistedPauseMarker === true || inspection.hasPersistedMarker
     retained.persistedPauseHome = errorPauseHome
   }
   return retained
@@ -2240,11 +2258,21 @@ export class LoopXContinuationDriver {
     options: { readonly requireDurableClear?: boolean } = {},
   ): boolean {
     const { session, activated } = state.activation
-    const retained = retainedState(state.agent, session)
+    const retained = retainedState(
+      state.agent,
+      session,
+      activated ? this.errorPauseHome : undefined,
+    )
     const shouldClearPersisted = !paused
       && activated
       && this.errorPauseHome !== undefined
-      && hasPersistedErrorPauseMarker(session, this.errorPauseHome)
+      && (
+        retained.persistedPauseMarker === true
+        || (
+          options.requireDurableClear === true
+          && hasPersistedErrorPauseMarker(session, this.errorPauseHome)
+        )
+      )
     if (retained.paused === paused && !shouldClearPersisted) return true
     if (!activated || this.errorPauseHome === undefined) {
       retained.paused = paused
@@ -2254,6 +2282,7 @@ export class LoopXContinuationDriver {
     const result = writePersistedErrorPause(session, this.errorPauseHome, paused)
     if (paused) {
       retained.paused = true
+      retained.persistedPauseMarker = true
       if (!result.ok) {
         this.diagnostics.log('resume_pause_write_failed', session.id, {
           throughSeq: result.throughSeq,
@@ -2265,12 +2294,14 @@ export class LoopXContinuationDriver {
     }
     if (result.ok) {
       retained.paused = false
+      retained.persistedPauseMarker = false
       this.diagnostics.log('resume_pause_cleared', session.id, {
         throughSeq: result.throughSeq,
         updatedAt: result.updatedAt,
       })
       return true
     }
+    retained.persistedPauseMarker = true
     this.diagnostics.log('resume_pause_clear_failed', session.id, {
       throughSeq: result.throughSeq,
       updatedAt: result.updatedAt,
