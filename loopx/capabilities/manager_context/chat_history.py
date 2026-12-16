@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from dataclasses import dataclass
 import hashlib
 import json
 import re
@@ -16,7 +17,37 @@ _SNAPSHOT_DIGEST_LOCK = Lock()
 _SNAPSHOT_DIGEST_CACHE: OrderedDict[tuple[str, str | None, bytes, bytes, int], str] = OrderedDict()
 
 
-def manager_tail_marker(store, session_id, session, selection, *, bindings=None, known=None) -> str | None:
+@dataclass(frozen=True)
+class ManagerTail:
+    digest: str
+    binding_revision: int | None = None
+
+    def publish(self, payload, session, bindings) -> bool:
+        """Finish the read against the same private grant, after page projection."""
+        if self.binding_revision is not None:
+            rendered = payload.get("session")
+            if not isinstance(rendered, dict) or not self._current(rendered, session, bindings):
+                return False
+        payload["manager_tail"] = self.digest
+        return True
+
+    def _current(self, rendered, session, bindings) -> bool:
+        try:
+            # Manager open already fences the fresh session and rechecks the
+            # grant. Also reject a deselect/reselect during this history read.
+            current = bindings.app_steward_session()
+            identity = ("session_id", "channel_id", "goal_id", "managed_agent_id")
+            if not current or current.get("steward_context") != session.get("steward_context"):
+                return False
+            for row in (rendered, current):
+                if row.get("status") == "closed" or any(row.get(k) != session.get(k) for k in identity):
+                    return False
+            return bindings.read()["revision"] == self.binding_revision
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            return False
+
+
+def manager_tail_marker(store, session_id, session, selection, *, bindings=None) -> ManagerTail | None:
     """Invalidate an open manager tail without reading its messages. Never a history proof."""
     from ...chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CHANNEL_ID
 
@@ -30,27 +61,26 @@ def manager_tail_marker(store, session_id, session, selection, *, bindings=None,
     public = store.public_session(session)
     basis = [session_id, selection["message_limit"], public["transcript_revision"],
              public["active_turn_id"], public["status"], public["updated_at"]]
-    if session.get("channel_id") == MANAGER_CHANNEL_ID:
-        return hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
+    revision = None
+    if session.get("channel_id") != MANAGER_CHANNEL_ID:
+        revision = _selected_steward_revision(session, bindings)
+        if revision is None:
+            return None
+        basis.extend([revision, session["steward_context"]["binding_id"], session["channel_id"]])
+    return ManagerTail(hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest(), revision)
 
+
+def _selected_steward_revision(session, bindings) -> int | None:
     saved = session.get("steward_context")
-    if (not bindings or not isinstance(saved, dict) or saved.get("audience") != "bound_owner"
+    if (not bindings or not session.get("channel_id") or not isinstance(saved, dict) or saved.get("audience") != "bound_owner"
             or saved.get("topic_ref") or not saved.get("binding_id")):
         return None
     try:
         state = bindings.read()
         if state.get("app_steward_binding_id") != saved["binding_id"]:
             return None
-        basis.extend([state["revision"], saved["binding_id"], session["channel_id"]])
-        marker = hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
-        # An unchanged hint only suppresses output. Reuse the manager-open
-        # authority before publishing any new page, including after revocation.
-        if marker != known:
-            current = bindings.app_steward_session()
-            if not current or any(current.get(k) != session.get(k) for k in
-                                  ("session_id", "channel_id", "steward_context")):
-                return None
-        return marker
+        revision = state["revision"]
+        return revision if type(revision) is int else None
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         # An unavailable source cannot opt into passive updates. Preserve the
         # normal explicit history read without exposing provider diagnostics.

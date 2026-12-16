@@ -762,9 +762,9 @@ class ChatRequestHandler(
             bindings = getattr(getattr(self.server.runtime_controller, "project_contexts", None), "conversation_bindings", None)
             known = self.headers.get("X-LoopX-If-Manager-Tail")
             marker = manager_tail_marker(store, session_id, session, selection,
-                bindings=bindings, known=known) if directory is None else None
-            if marker and marker == known:
-                return self._send_json({"ok": True, "session_id": session_id, "unchanged_manager_tail": marker})
+                bindings=bindings) if directory is None else None
+            if marker and marker.digest == known:
+                return self._send_json({"ok": True, "session_id": session_id, "unchanged_manager_tail": marker.digest})
             if known and not marker and directory is None and session.get("steward_context"):
                 return self._send_error("Manager conversation changed.", status=409)
             media = self.server.private_media_history
@@ -798,8 +798,8 @@ class ChatRequestHandler(
                 if identity["goal_instance_id"] != directory["goal_instance_id"]:
                     return self._send_error("Managed conversation changed.", status=409)
                 payload = {**directory, "history": payload}
-            elif marker:
-                payload["manager_tail"] = marker
+            elif marker and not marker.publish(payload, session, bindings) and known:
+                return self._send_error("Manager conversation changed.", status=409)
             self._send_json(payload)
         except KeyError:
             self._send_error("chat session was not found", status=404)
