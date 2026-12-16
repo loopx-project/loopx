@@ -381,11 +381,23 @@ Minimal registry fields for this pattern are:
   "coordination": {
     "agent_model": "peer_v1",
     "registered_agents": ["codex-main-control", "codex-side-bypass"],
-    "write_scope": ["docs/**", "examples/**"],
-    "requires_parent_approval": ["write", "publish", "production-action"]
+    "write_scope": ["docs/**", "examples/**"]
   }
 }
 ```
+
+New root and child Goals omit `coordination.requires_parent_approval`.
+Current admission ignores every value of that retired field in existing
+registries, including custom entries. No registry migration is needed.
+Old records and signed receipts remain intact for replay. If a restriction
+existed only in that list, enforce it through the current scope, guards or
+host policy before upgrading.
+
+Check the acting identity, lease, delegated workspace, current denials and
+revocations. Reuse an existing approval for the specific public-safe branch
+push or pull request creation or update it covers. A write checkpoint grants
+no publication rights. Merge, release, deployment and production actions
+each require separate authority.
 
 When `spawn_policy.mode=multi_subagent`, status exposes
 `project_asset.orchestration` and quota exposes `goal_boundary.orchestration`.
