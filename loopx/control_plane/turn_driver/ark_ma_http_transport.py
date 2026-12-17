@@ -361,7 +361,7 @@ def _segment_order_hint(segment: Sequence[Mapping[str, Any]]) -> bool | None:
     agent_idx: int | None = None
     for idx, item in enumerate(segment):
         ev_type = str(item.get("type") or "")
-        if idle_idx is None and ev_type == "session.status_idle":
+        if idle_idx is None and ev_type in _TERMINAL_TURN_EVENT_TYPES:
             idle_idx = idx
         elif agent_idx is None and (
             ev_type.startswith("agent.") or ev_type == "user.tool_result"
@@ -385,16 +385,16 @@ def _anchor_page_is_descending(
         return ts_desc
     before = events[:idx_a]
     after = events[idx_a + 1 :]
-    after_has_user = any(str(item.get("type") or "") == "user.message" for item in after)
-    before_has_user = any(str(item.get("type") or "") == "user.message" for item in before)
-    if after_has_user != before_has_user:
-        return after_has_user
     before_hint = _segment_order_hint(before)
     if before_hint is not None:
         return before_hint
     after_hint = _segment_order_hint(after)
     if after_hint is not None:
         return after_hint
+    after_has_user = any(str(item.get("type") or "") == "user.message" for item in after)
+    before_has_user = any(str(item.get("type") or "") == "user.message" for item in before)
+    if after_has_user != before_has_user:
+        return after_has_user
     if idx_a == 0 and after and str(after[0].get("type") or "") == "session.status_idle":
         return True
     return idx_a > 0
