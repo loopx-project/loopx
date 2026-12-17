@@ -5243,8 +5243,12 @@ export const ja: Messages = {
   'loopx.research.timeline.proxySignalLabel': 'ローカル/プロキシ指標',
   'loopx.research.timeline.nativeYardstickLabel': 'ネイティブ尺度結果',
   'loopx.research.timeline.budgetShareLabel': '実行時間と予算比率',
-  'loopx.research.timeline.budgetShareValue': (elapsed: number, limit: number, pct: number, method: string, stopReason: string) =>
-    `${elapsed}s / ${limit}s（予算比 ${pct}%）· 手法 ${method} · 終了理由 ${stopReason}`,
+  'loopx.research.timeline.budgetShareValue': (elapsed: string, limit: string, pct: number | null, method: string, stopReason: string) =>
+    `${elapsed} / ${limit}${pct === null ? '' : `（予算比 ${pct}%）`} · 手法 ${method} · 終了理由 ${stopReason}`,
+  'loopx.research.timeline.executionDetails': '実行の詳細',
+  'loopx.research.timeline.plannedMethod': (value: string) => `予定した手法 · ${value}`,
+  'loopx.research.timeline.iterations': (value: string) => `反復回数 · ${value}`,
+  'loopx.research.timeline.resultRef': (value: string) => `結果 · ${value}`,
   'loopx.research.timeline.nextDecisionLabel': '次の計算選択',
   'loopx.research.timeline.nextDecisionValue': (method: string, costBound: string, reason: string) =>
     `${method}（コスト上限 ${costBound}）· ${reason}`,
