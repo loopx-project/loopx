@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable
 
 from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from . import squads
+from . import artifact_recheck, squads
 from .codex_goal import CodexGoalDriver, validate_goal_chat
 from ..control_plane.collaboration.goal_instance_scope import (
     goal_accepts_collaboration,
@@ -46,6 +46,8 @@ TOOL = {
     "responds_to, revises or uses. Copying inputs needs existing workspace authority. "
     "Action=adopt(operation_id,consumer_operation_id) records your decision after both results "
     "are accepted and the consumer has that exact uses input. Reading alone is not adoption. "
+    "For a downstream task, declare accessible inputs with delegation and the accepted sha256. "
+    "Use uses for a dependency and revises for its replacement. Never infer adoption or fabricate a file. "
     "Read/wait/resume use the original operation_id. Running is not failure; do not duplicate it. "
     "After context loss, action=operations recovers this requester's durable work. Follow "
     "next_cursor for more; unavailable means reconcile, not redispatch. Action=inspect with binding_id checks the actual Turn/profile before new dispatch; unknown availability is not readiness. "
@@ -117,6 +119,8 @@ OWNER_OPERATIONS = {"configure", "start", "resume", "pause", "exit", "message"}
 def execution_guidance(turn: dict | None) -> str:
     """GUIDANCE plus the exact reason a host-initiated Turn started."""
     request = (turn or {}).get("loopx_request") or {}
+    if request.get("recheck"):
+        return GUIDANCE + "\n" + artifact_recheck.guidance(request["recheck"])
     if request.get("operation") == "start" and request.get("squad"):
         return (
             GUIDANCE
@@ -292,12 +296,21 @@ class ChatLoopXMode:
         if deliveries and not active:
             try:
                 service, _, _, _ = self._execution(session, settings)
-                deliveries = [
-                    {**row, "status": service.read(row["operation_id"])["status"]}
-                    for row in deliveries
-                ]
             except (ValueError, KeyError, OSError):
                 deliveries = [{**row, "status": "unavailable"} for row in deliveries]
+            else:
+                # A lost input on one branch must not withdraw unrelated results.
+                observed = []
+                for row in deliveries:
+                    try:
+                        result = service.read(row["operation_id"])
+                        state = result["status"]
+                        if result.get("current_use", {}).get("state") == "unavailable":
+                            state = "unavailable"
+                    except (ValueError, KeyError, OSError):
+                        state = "unavailable"
+                    observed.append({**row, "status": state})
+                deliveries = observed
         return {
             "ok": True,
             "session_id": session_id,
@@ -374,6 +387,17 @@ class ChatLoopXMode:
             )
 
     def _apply_scoped(self, session_id, body, *, work_dir, objective):
+        if body.get("operation") == "preview_recheck":
+            if set(body) != {"operation", "selection"}:
+                raise ValueError("invalid recheck preview")
+            session = self._session(session_id)
+            settings = session.get("loopx_mode", {}).get("settings") or {}
+            if not settings.get("agent_id") or session.get("active_turn_id") or (session.get("native_goal") or {}).get("status") not in {"complete", "blocked"}:
+                raise ValueError("finish the active execution before planning another")
+            service, _, _, _ = self._execution(session, settings)
+            plan = artifact_recheck.prepare(service, session, body["selection"])
+            return {"ok": True, "session_id": session_id, "operation_id": plan["operation_id"],
+                    "agent_id": plan["agent_id"], "todo_id": plan["todo_id"]}
         if body == {"operation": "squad_performance"}:
             from .squad_performance import performance
 
@@ -422,8 +446,12 @@ class ChatLoopXMode:
             "delivery_mode",
             "squad_id",
             "paused_agents",
+            "recheck",
         }:
             raise ValueError("unknown LoopX mode input")
+        if "recheck" in body and (body.get("operation") not in {"start", "resume"} or "squad_id" in body
+                                  or not isinstance(body["recheck"], dict)):
+            raise ValueError("a recheck requires an explicit start or resume")
         if "paused_agents" in body and ("squad_id" not in body or not isinstance(body["paused_agents"], list)):
             raise ValueError("invalid squad lesson selection")
         if "squad_id" in body and (body.get("operation") != "start" or not isinstance(body["squad_id"], str)):
@@ -449,6 +477,7 @@ class ChatLoopXMode:
                     if (
                         not isinstance(expected, dict)
                         or prior_request.get("operation") != operation
+                        or prior_request.get("confirmed_recheck") != body.get("recheck")
                         or (prior_request.get("squad") or {}).get("id") != body.get("squad_id")
                         or (prior_request.get("squad") or {}).get("paused_agents", []) != body.get("paused_agents", [])
                         or not existing.get("loopx_execution")
@@ -552,6 +581,21 @@ class ChatLoopXMode:
                     paused_agents=body.get("paused_agents", []),
                 )
             new_mode = {**mode, "settings": settings, "members": directory["bindings"]}
+            if "recheck" in body:
+                required_status = "blocked" if operation == "resume" else "complete"
+                if (session.get("native_goal") or {}).get("status") != required_status:
+                    raise ValueError("review the current execution before rechecking")
+                if prior != settings:
+                    raise ValueError("recheck requires the reviewed coordinator and bindings")
+                plan = artifact_recheck.prepare(service, session, body["recheck"])
+                if operation_id != plan["operation_id"]:
+                    raise ValueError("recheck preview changed; review again")
+                request["confirmed_recheck"] = body["recheck"]
+                request["recheck"] = new_mode["recheck"] = plan
+            elif operation == "start":
+                new_mode.pop("recheck", None)
+            elif operation == "resume" and mode.get("recheck"):
+                request["recheck"] = mode["recheck"]
             if operation == "start":
                 new_mode.pop("squad_name", None)
                 new_mode.pop("squad_id", None)
@@ -567,7 +611,10 @@ class ChatLoopXMode:
             try:
                 command = f"/goal {operation} --tokens {settings['token_budget']}"
                 if operation == "start":
-                    command += " " + objective[:3000]
+                    if request.get("recheck"):
+                        command += " Verify only the approved revised artifact via " + operation_id
+                    else:
+                        command += " " + objective[:3000]
                 turn, _ = self.controller.submit_turn(
                     session_id=session_id,
                     client_turn_id=operation_id,
@@ -703,6 +750,7 @@ class ChatLoopXMode:
             loopx_request = {
                 "operation": "wake",
                 "settings": settings,
+                **({"recheck":mode["recheck"]} if mode.get("recheck") else {}),
                 "wake": {
                     key: intent.get(key)
                     for key in ("intent_id", "operation_id", "request_id")
@@ -953,6 +1001,8 @@ class ChatLoopXMode:
                 "cursor",
             }:
                 raise ValueError("invalid collaboration arguments")
+            if mode.get("recheck"):
+                arguments = artifact_recheck.guard(mode["recheck"], arguments)
             action = arguments.get("action")
             if action not in {"prepare_check", "refine_outcome", "prepare_goal_objective", "adopt_goal_objective"} and "document" in arguments:
                 raise ValueError("document is only valid for check, outcome or objective actions")
