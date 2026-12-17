@@ -256,10 +256,13 @@ def inspect_routed_lark_event_inbox(
                         raise ValueError(
                             "routed Lark inbox item route_key must match its configured route"
                         )
-                    outbound_allowed = is_dynamic_joined_inbox_outbound_allowed(
-                        dyn_inbox_cfg,
-                        source_event=item,
-                        source_message_id=str(item.get("message_id") or ""),
+                    outbound_allowed = (
+                        speak_policy != SPEAK_POLICY_READ_ONLY_ALERT
+                        and is_dynamic_joined_inbox_outbound_allowed(
+                            dyn_inbox_cfg,
+                            source_event=item,
+                            source_message_id=str(item.get("message_id") or ""),
+                        )
                     )
                     item["joined_chat_speak_policy"] = speak_policy
                     item["outbound_reply_allowed"] = outbound_allowed

@@ -611,3 +611,107 @@ def test_noisy_observe_only_joined_chat_cannot_starve_primary_or_other_joined_ch
     assert len(drained["items"]) == 5
     assert "om_primary_new001" in returned_ids
     assert "om_quiet_new0001" in returned_ids
+
+
+def test_drain_applies_effective_read_only_alert_veto_over_prior_full_participant_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a previously full_participant chat is moved to read_only_alert_chat_ids, drain must advertise outbound_reply_allowed=False."""
+    project = _init_project(tmp_path)
+    obs_chat = "oc_demotedalert01"
+    msg_id = "om_demoted_msg001"
+    cfg = _write_collector(project, turn_start_sync_enabled=False)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    goal_id = "g-demoted-alert"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "name": "Demoted Alert Test",
+                        "repo": str(project),
+                        "status": "active",
+                        "control_plane": {
+                            "lark_event_inbox": {
+                                "enabled": True,
+                                "config_path": str(cfg.relative_to(project)),
+                            }
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store_path = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    decide_speak_grant(
+        store_path,
+        chat_id=obs_chat,
+        decision=DECISION_GRANT_FULL_PARTICIPANT,
+        actor_id="ou_owner_def00001",
+        execute=True,
+    )
+    _run_collector_events(
+        tmp_path,
+        project,
+        cfg,
+        [
+            {
+                "event_id": "evt_demoted_0001",
+                "message_id": msg_id,
+                "chat_id": obs_chat,
+                "create_time": "1734006001000",
+                "sender_type": "user",
+                "sender_id": "ou_member_dem01",
+                "content": json.dumps({"text": "Message captured before chat became read-only alert"}),
+                "mentions": [],
+            }
+        ],
+    )
+
+    monkeypatch.setattr(ext_runtime, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(lark_inbox_cli, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+
+    def _run_cli(args: list[str]) -> tuple[int, dict[str, Any]]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = loopx_main(["--format", "json", "--registry", str(registry_path), "--runtime-root", str(runtime_root), *args])
+        return rc, json.loads(buf.getvalue())
+
+    # Positive control while still full_participant: drain allows reply and reply preview succeeds.
+    rc_before, drain_before = _run_cli(["lark-inbox", "drain", "--goal-id", goal_id, "--limit", "20"])
+    assert rc_before == 0 and drain_before["ok"] is True
+    item_before = drain_before["items"][0]
+    assert item_before["joined_chat_speak_policy"] == SPEAK_POLICY_FULL_PARTICIPANT
+    assert item_before["outbound_reply_allowed"] is True
+    assert item_before["reply_guidance"]["outbound_reply_allowed"] is True
+    rc_reply_ok, out_reply_ok = _run_cli(
+        ["lark-inbox", "reply", "--goal-id", goal_id, "--message-id", msg_id, "--text", "Preview while authorized"]
+    )
+    assert rc_reply_ok == 0 and out_reply_ok["ok"] is True
+
+    # Demote chat to read_only_alert_chat_ids in collector config without re-collecting.
+    _write_collector(project, turn_start_sync_enabled=False, read_only_alert_chat_ids=[obs_chat])
+
+    rc_after, drain_after = _run_cli(["lark-inbox", "drain", "--goal-id", goal_id, "--limit", "20"])
+    assert rc_after == 0 and drain_after["ok"] is True
+    item_after = drain_after["items"][0]
+    assert item_after["joined_chat_speak_policy"] == SPEAK_POLICY_READ_ONLY_ALERT
+    assert item_after["outbound_reply_allowed"] is False
+    assert item_after["reply_guidance"]["outbound_reply_allowed"] is False
+    assert item_after["reply_guidance"]["speak_request_allowed"] is False
+
+    rc_reply_blocked, out_reply_blocked = _run_cli(
+        ["lark-inbox", "reply", "--goal-id", goal_id, "--message-id", msg_id, "--text", "Must fail closed"]
+    )
+    assert rc_reply_blocked == 1 and out_reply_blocked["ok"] is False
+
+    # Silent settlement via ACK still works cleanly on the read_only_alert chat.
+    rc_ack, out_ack = _run_cli(["lark-inbox", "ack", "--goal-id", goal_id, "--message-id", msg_id, "--execute"])
+    assert rc_ack == 0 and out_ack["ok"] is True
