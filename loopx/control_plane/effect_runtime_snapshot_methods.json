@@ -24,6 +24,7 @@
   "quota.settlement.read",
   "quota.spend.commit",
   "quota.turn_envelope.evaluate",
+  "quota.cli_projection.evaluate",
   "turn.controller",
   "goal.checkpoint_read_context.resolve",
   "goal.checkpoint_read_context.commit",

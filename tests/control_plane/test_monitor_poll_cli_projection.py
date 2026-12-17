@@ -4,6 +4,11 @@ import json
 
 import pytest
 
+from loopx.control_plane import effect_runtime
+from loopx.control_plane.effect_runtime import (
+    MAX_LOCAL_SNAPSHOT_BYTES,
+    MAX_REQUEST_BYTES,
+)
 from loopx.control_plane.quota.cli_projection import (
     QUOTA_CLI_MONITOR_POLL_DECISION_DETAIL_COMMAND,
     compact_quota_monitor_poll_cli_payload,
@@ -257,3 +262,54 @@ def test_monitor_poll_explicit_cold_path_preserves_full_decisions() -> None:
     assert projected is payload
     assert projected["before"]["work_lane_contract"]["diagnostic"] == "x" * 60_000
     assert projected["after"]["interaction_contract"]["diagnostic"] == "y" * 60_000
+
+
+def test_monitor_poll_projection_oversized_payload_uses_local_snapshot_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = _decision(effective_action="monitor_quiet_skip", should_run=False)
+    after = _decision(effective_action="autonomous_replan_required", should_run=True)
+    before["work_lane_contract"]["diagnostic"] = "b" * 5_500_000
+    after["interaction_contract"]["diagnostic"] = "a" * 5_500_000
+    payload = {
+        "ok": True,
+        "mode": "monitor-poll",
+        "dry_run": False,
+        "replayed": False,
+        "decision_summary": {"before": {}, "after": None},
+        "before": before,
+        "after": after,
+    }
+    payload_bytes = len(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    assert MAX_REQUEST_BYTES < payload_bytes < MAX_LOCAL_SNAPSHOT_BYTES
+
+    snapshot_calls: list[bool] = []
+    original = effect_runtime.effect_runtime_result
+
+    def track(method: str, params: object, **kwargs: object) -> object:
+        if method == "quota.cli_projection.evaluate":
+            snapshot_calls.append(bool(kwargs.get("large_local_snapshot")))
+        return original(method, params, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", track)
+
+    projected = compact_quota_monitor_poll_cli_payload(payload)
+
+    assert snapshot_calls == [False, True]
+    assert projected["before"] == projected["decision_summary"]["before"]
+    assert projected["before"]["effective_action"] == "monitor_quiet_skip"
+    assert "work_lane_contract" not in projected["before"]
+    assert projected["after"]["effective_action"] == "autonomous_replan_required"
+    assert projected["decision_summary"]["after"] == {
+        "should_run": True,
+        "effective_action": "autonomous_replan_required",
+        "state": "active",
+    }
+    projected_bytes = len(
+        json.dumps(projected, ensure_ascii=False, indent=2).encode("utf-8")
+    )
+    assert projected_bytes < 15_000
+    assert len(payload["before"]["work_lane_contract"]["diagnostic"]) == 5_500_000
+    assert len(payload["after"]["interaction_contract"]["diagnostic"]) == 5_500_000
