@@ -78,6 +78,7 @@ def _write_collector(
     turn_start_sync_enabled: bool = False,
     read_only_alert_chat_ids: list[str] | None = None,
     exclude_chat_ids: list[str] | None = None,
+    allow_proactive_speak_requests: bool = True,
 ) -> Path:
     cfg = project / ".loopx" / "inbox" / "collector.json"
     cfg.write_text(
@@ -103,7 +104,7 @@ def _write_collector(
                     "owner_open_ids": ["ou_owner_def00001"],
                     "read_only_alert_chat_ids": list(read_only_alert_chat_ids or ["oc_alertchat00001"]),
                     "exclude_chat_ids": list(exclude_chat_ids or ["oc_excludedchat01"]),
-                    "allow_proactive_speak_requests": True,
+                    "allow_proactive_speak_requests": allow_proactive_speak_requests,
                     "reply_template": {
                         "sender_identity": "bot",
                         "sender_profile": "synthetic-bot",
@@ -714,4 +715,132 @@ def test_drain_applies_effective_read_only_alert_veto_over_prior_full_participan
 
     # Silent settlement via ACK still works cleanly on the read_only_alert chat.
     rc_ack, out_ack = _run_cli(["lark-inbox", "ack", "--goal-id", goal_id, "--message-id", msg_id, "--execute"])
+    assert rc_ack == 0 and out_ack["ok"] is True
+
+
+def test_proactive_speak_request_flag_matches_cli_preview_for_normal_and_mention_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """speak_request_allowed must match speak-request preview across proactive toggle and real mentions."""
+    project = _init_project(tmp_path)
+    obs_chat = "oc_proactchat001"
+    normal_msg_id = "om_proact_norm01"
+    mention_msg_id = "om_proact_ment01"
+    cfg = _write_collector(
+        project,
+        turn_start_sync_enabled=False,
+        allow_proactive_speak_requests=True,
+    )
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    registry_path = tmp_path / "registry.json"
+    goal_id = "goal-proactive-flag-parity"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "name": "Proactive Speak Request Parity Test",
+                        "repo": str(project),
+                        "status": "active",
+                        "control_plane": {
+                            "lark_event_inbox": {
+                                "enabled": True,
+                                "config_path": str(cfg.relative_to(project)),
+                            }
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _run_collector_events(
+        tmp_path,
+        project,
+        cfg,
+        [
+            {
+                "event_id": "evt_proact_norm_01",
+                "message_id": normal_msg_id,
+                "chat_id": obs_chat,
+                "create_time": "1734007001000",
+                "sender_type": "user",
+                "sender_id": "ou_member_pr01",
+                "content": json.dumps({"text": "Ambient group update without bot mention"}),
+                "mentions": [],
+            },
+            {
+                "event_id": "evt_proact_ment_01",
+                "message_id": mention_msg_id,
+                "chat_id": obs_chat,
+                "create_time": "1734007002000",
+                "sender_type": "user",
+                "sender_id": "ou_member_pr02",
+                "content": json.dumps({"text": "@_user_1 please check this issue"}),
+                "mentions": [
+                    {"key": "@_user_1", "name": "SyntheticBot", "id": {"open_id": "ou_syntheticbot01"}}
+                ],
+            },
+        ],
+    )
+
+    monkeypatch.setattr(ext_runtime, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(lark_inbox_cli, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+
+    def _run_cli(args: list[str]) -> tuple[int, dict[str, Any]]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = loopx_main(["--format", "json", "--registry", str(registry_path), "--runtime-root", str(runtime_root), *args])
+        return rc, json.loads(buf.getvalue())
+
+    # 1. Proactive enabled: both normal and mention messages allow speak-request preview.
+    rc_on, drain_on = _run_cli(["lark-inbox", "drain", "--goal-id", goal_id, "--limit", "20"])
+    assert rc_on == 0 and drain_on["ok"] is True
+    by_id_on = {item["message_id"]: item for item in drain_on["items"]}
+    assert by_id_on[normal_msg_id]["joined_chat_speak_policy"] == SPEAK_POLICY_OBSERVE_ONLY
+    assert by_id_on[normal_msg_id]["reply_guidance"]["speak_request_allowed"] is True
+    assert by_id_on[normal_msg_id]["reply_guidance"]["proactive_speak_request_allowed"] is True
+    assert by_id_on[normal_msg_id]["reply_guidance"]["mention_speak_request_allowed"] is False
+    assert by_id_on[mention_msg_id]["reply_guidance"]["speak_request_allowed"] is True
+    assert by_id_on[mention_msg_id]["reply_guidance"]["mention_speak_request_allowed"] is True
+
+    rc_req_norm_on, out_req_norm_on = _run_cli(
+        ["lark-inbox", "speak-request", "--project", str(project), "--config", str(cfg), "--chat-id", obs_chat, "--message-id", normal_msg_id, "--intent", "Share triage context"]
+    )
+    assert rc_req_norm_on == 0 and out_req_norm_on["ok"] is True
+
+    # 2. Disable allow_proactive_speak_requests without conflating with read_only_alert.
+    _write_collector(project, turn_start_sync_enabled=False, allow_proactive_speak_requests=False)
+    rc_off, drain_off = _run_cli(["lark-inbox", "drain", "--goal-id", goal_id, "--limit", "20"])
+    assert rc_off == 0 and drain_off["ok"] is True
+    by_id_off = {item["message_id"]: item for item in drain_off["items"]}
+
+    # Normal message: remains observe_only, speak_request_allowed is False, default preview fails closed.
+    assert by_id_off[normal_msg_id]["joined_chat_speak_policy"] == SPEAK_POLICY_OBSERVE_ONLY
+    assert by_id_off[normal_msg_id]["reply_guidance"]["speak_policy"] == SPEAK_POLICY_OBSERVE_ONLY
+    assert by_id_off[normal_msg_id]["reply_guidance"]["speak_request_allowed"] is False
+    assert by_id_off[normal_msg_id]["reply_guidance"]["proactive_speak_request_allowed"] is False
+    assert by_id_off[normal_msg_id]["reply_guidance"]["mention_speak_request_allowed"] is False
+    rc_req_norm_off, out_req_norm_off = _run_cli(
+        ["lark-inbox", "speak-request", "--project", str(project), "--config", str(cfg), "--chat-id", obs_chat, "--message-id", normal_msg_id, "--intent", "Share triage context"]
+    )
+    assert rc_req_norm_off == 1 and out_req_norm_off["ok"] is False
+
+    # Real mention: still allows mention-triggered speak-request preview even when proactive is disabled.
+    assert by_id_off[mention_msg_id]["joined_chat_speak_policy"] == SPEAK_POLICY_OBSERVE_ONLY
+    assert by_id_off[mention_msg_id]["reply_guidance"]["speak_request_allowed"] is True
+    assert by_id_off[mention_msg_id]["reply_guidance"]["proactive_speak_request_allowed"] is False
+    assert by_id_off[mention_msg_id]["reply_guidance"]["mention_speak_request_allowed"] is True
+    rc_req_ment_off, out_req_ment_off = _run_cli(
+        ["lark-inbox", "speak-request", "--project", str(project), "--config", str(cfg), "--chat-id", obs_chat, "--message-id", mention_msg_id, "--trigger-kind", "mention_in_observe_only_chat", "--intent", "Reply to explicit mention"]
+    )
+    assert rc_req_ment_off == 0 and out_req_ment_off["ok"] is True
+
+    # Silent settlement of the normal message still succeeds cleanly.
+    rc_ack, out_ack = _run_cli(["lark-inbox", "ack", "--goal-id", goal_id, "--message-id", normal_msg_id, "--execute"])
     assert rc_ack == 0 and out_ack["ok"] is True

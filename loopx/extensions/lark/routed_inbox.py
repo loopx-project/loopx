@@ -30,6 +30,7 @@ from .joined_chat_speak_policy import (
     SPEAK_POLICY_READ_ONLY_ALERT,
     consume_dynamic_joined_inbox_ack_pending,
     has_authorized_pending_joined_message,
+    is_dynamic_joined_inbox_mention,
     is_dynamic_joined_inbox_outbound_allowed,
     is_joined_chat_route_key,
     is_route_authorized_by_session,
@@ -237,6 +238,7 @@ def inspect_routed_lark_event_inbox(
             dyn_route_key = str(dyn["route_key"])
             dyn_ref = str(dyn["event_inbox_config_ref"])
             speak_policy = str(dyn.get("speak_policy") or "observe_only")
+            allow_proactive = dyn.get("allow_proactive_speak_requests", True) is True
             try:
                 dyn_inbox_cfg = load_lark_event_inbox_config(project=root, config_path=dyn_ref)
                 status = inspect_lark_event_inbox(
@@ -273,21 +275,44 @@ def inspect_routed_lark_event_inbox(
                             "outbound_reply_allowed": True,
                         }
                     else:
-                        speak_request_allowed = speak_policy != SPEAK_POLICY_READ_ONLY_ALERT
+                        if speak_policy == SPEAK_POLICY_READ_ONLY_ALERT:
+                            proactive_speak_request_allowed = False
+                            mention_speak_request_allowed = False
+                        else:
+                            proactive_speak_request_allowed = allow_proactive
+                            mention_speak_request_allowed = is_dynamic_joined_inbox_mention(
+                                dyn_inbox_cfg, source_event=item
+                            )
+                        speak_request_allowed = (
+                            proactive_speak_request_allowed or mention_speak_request_allowed
+                        )
+                        if speak_policy == SPEAK_POLICY_READ_ONLY_ALERT:
+                            instruction = (
+                                "Read-only alert group: observe for context and settle silently "
+                                "via `loopx lark-inbox material-review` or `ack`; never reply "
+                                "or request speak grant."
+                            )
+                        elif speak_request_allowed:
+                            instruction = (
+                                "Observe-only joined group: review on turn start and settle "
+                                "silently via `loopx lark-inbox material-review` or `ack`; "
+                                "outbound reply requires Owner speak-grant approval."
+                            )
+                        else:
+                            instruction = (
+                                "Observe-only joined group (proactive speak requests disabled): "
+                                "review on turn start and settle silently via "
+                                "`loopx lark-inbox material-review` or `ack`; "
+                                "speak-grant requests require an explicit bot mention."
+                            )
                         item["reply_guidance"] = {
                             "enabled": False,
                             "speak_policy": speak_policy,
                             "outbound_reply_allowed": False,
                             "speak_request_allowed": speak_request_allowed,
-                            "instruction": (
-                                "Read-only alert group: observe for context and settle silently "
-                                "via `loopx lark-inbox material-review` or `ack`; never reply "
-                                "or request speak grant."
-                                if not speak_request_allowed
-                                else "Observe-only joined group: review on turn start and settle "
-                                "silently via `loopx lark-inbox material-review` or `ack`; "
-                                "outbound reply requires Owner speak-grant approval."
-                            ),
+                            "proactive_speak_request_allowed": proactive_speak_request_allowed,
+                            "mention_speak_request_allowed": mention_speak_request_allowed,
+                            "instruction": instruction,
                         }
                     joined_items.append(item)
     all_statuses = [*statuses, *joined_statuses]

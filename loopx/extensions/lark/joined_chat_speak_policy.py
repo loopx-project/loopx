@@ -964,6 +964,27 @@ def is_joined_chat_reply_authorized(
     return False
 
 
+def is_dynamic_joined_inbox_mention(
+    inbox_config: Mapping[str, Any],
+    *,
+    source_event: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when the captured event explicitly mentions or replies to the bot."""
+    if not isinstance(source_event, Mapping):
+        return False
+    reply_config = inbox_config.get("reply") or {}
+    return bool(
+        source_event.get("addressed_to_bot") is True
+        or source_event.get("reply_to_bot") is True
+        or lark_event_mentions_bot(
+            source_event,
+            bot_display_name=str(reply_config.get("bot_display_name") or ""),
+            bot_app_id=str(reply_config.get("bot_app_id") or "") or None,
+            bot_open_id=str(reply_config.get("bot_open_id") or "") or None,
+        )
+    )
+
+
 def is_dynamic_joined_inbox_outbound_allowed(
     inbox_config: Mapping[str, Any],
     *,
@@ -981,18 +1002,7 @@ def is_dynamic_joined_inbox_outbound_allowed(
     policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
     if not policy_store.is_file():
         return False
-    is_mention = False
-    if isinstance(source_event, Mapping):
-        is_mention = bool(
-            source_event.get("addressed_to_bot") is True
-            or source_event.get("reply_to_bot") is True
-            or lark_event_mentions_bot(
-                source_event,
-                bot_display_name=str(reply_config.get("bot_display_name") or ""),
-                bot_app_id=str(reply_config.get("bot_app_id") or "") or None,
-                bot_open_id=str(reply_config.get("bot_open_id") or "") or None,
-            )
-        )
+    is_mention = is_dynamic_joined_inbox_mention(inbox_config, source_event=source_event)
     return is_joined_chat_reply_authorized(
         policy_store,
         chat_id=chat_id,
@@ -1025,6 +1035,7 @@ def list_joined_chat_routes(
     state = _load_store(store_path) if store_path.is_file() else _empty_store()
     excluded = {str(x) for x in (joined.get("exclude_chat_ids") or ())}
     alert_locked = {str(x) for x in (joined.get("read_only_alert_chat_ids") or ())}
+    allow_proactive = joined.get("allow_proactive_speak_requests", True) is True
     static_chat_ids = {str(r["chat_id"]) for r in config.get("routes") or () if r.get("chat_id")}
     static_route_keys = {str(r["route_key"]) for r in config.get("routes") or () if r.get("route_key")}
 
@@ -1066,6 +1077,7 @@ def list_joined_chat_routes(
                 "event_inbox_config_ref": config_rel,
                 "event_inbox_config_path": inbox_cfg_path,
                 "speak_policy": effective_policy,
+                "allow_proactive_speak_requests": allow_proactive,
                 "approved_message_ids": approved_ids,
                 "ack_pending_message_ids": ack_pending_ids,
                 "dynamic_joined": True,
@@ -1115,6 +1127,7 @@ def list_joined_chat_routes(
                     "event_inbox_config_ref": config_rel,
                     "event_inbox_config_path": inbox_cfg_path,
                     "speak_policy": effective_policy,
+                    "allow_proactive_speak_requests": allow_proactive,
                     "approved_message_ids": [],
                     "ack_pending_message_ids": [],
                     "dynamic_joined": True,
