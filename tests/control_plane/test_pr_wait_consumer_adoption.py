@@ -91,7 +91,7 @@ def test_selected_merge_proof_survives_capture_and_actual_host_adoption(
     monkeypatch.setattr(turn, "compose_turn_decision", capture)
     runner = tmp_path / "consumer.py"
     runner.write_text(
-        "import json\nfrom pathlib import Path\n"
+        "import json, shlex, subprocess\nfrom pathlib import Path\n"
         "def run_dsh_turn(**kwargs):\n"
         "    root = Path(kwargs['workspace'])\n"
         "    prompt = kwargs['prompt']\n"
@@ -109,9 +109,16 @@ def test_selected_merge_proof_survives_capture_and_actual_host_adoption(
         "    assert condition['matched_pr_ref'] == 'owner/repo#42'\n"
         "    assert condition['matched_event_at'] == '2026-10-01T00:00:00Z'\n"
         "    context = authority['interaction_contract']['agent_channel']['work_context']\n"
-        "    task = next(s['content']['todo'] for s in context['sources']\n"
-        "                if s.get('source') == 'selected_todo')\n"
-        f"    assert task['text'] == {before['text']!r}\n"
+        "    entry = next(s for s in context['source_index'] if s['source'] == 'selected_todo')\n"
+        "    pointer = entry['pointer'] + '/content/todo/text'\n"
+        "    ref = request['detail_ref']\n"
+        "    command = shlex.split(ref['context_read_command'].replace('<pointer>', pointer))\n"
+        "    page = json.loads(subprocess.check_output(command, text=True))\n"
+        "    assert page['ok'] and page['eof'] and page['sha256'] == ref['captured_decision']['sha256']\n"
+        "    item, = json.loads(page['content'])['selections']\n"
+        "    assert item['pointer'] == pointer\n"
+        f"    assert item['value'] == {before['text']!r}\n"
+        "    (root / 'consumer-requirement.txt').write_text(item['value'])\n"
         "    counter = root / 'consumer-count'\n"
         "    counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))\n"
         "    (root / 'validated-artifact').write_text('terminal independent artifact marker')\n"
@@ -146,7 +153,9 @@ def test_selected_merge_proof_survives_capture_and_actual_host_adoption(
     model_input = json.JSONDecoder().raw_decode(prompt.split("Turn request:\n", 1)[1])[0]
     consumed = assert_host_task_context(model_input, full)
     assert consumed["selected_todo"]["resume_condition"] == expected["resume_condition"]
-    assert "Require the terminal independent artifact marker." in prompt
+    assert (project / "consumer-requirement.txt").read_text().endswith(
+        "Require the terminal independent artifact marker."
+    )
 
     # A matching signature must cover readiness and the exact event provenance.
     for field, value in (("resume_ready", False), ("resume_condition", {"satisfied": True, "matched_pr_ref": "other/repo#42"})):

@@ -35,6 +35,7 @@ from .control_plane.projects.registry_codec import (
     decode_registry_snapshot as decode_registry_snapshot,
     load_registry as load_registry,
 )
+from .control_plane.runtime.promotion_readiness import PROMOTION_READINESS_CLASSIFICATIONS
 from .control_plane.runtime.run_artifacts import (
     create_exclusive_markdown,
     next_run_artifact_paths,
@@ -60,7 +61,6 @@ from .control_plane.runtime.run_index_rebuild import (
     validate_reviewed_collision_plan,
 )
 from .control_plane.runtime.time import chronology_key, now_local_iso, parse_timestamp
-from .doctor import PROMOTION_READINESS_CLASSIFICATIONS
 from .execution_profile import compact_execution_profile
 from .explore_graph import compact_explore_graph_policy
 from .paths import (
@@ -117,6 +117,12 @@ def _normalized_activation(state: GoalActivationState | str | None) -> str | Non
     return normalize_goal_activation_state(state).value if state is not None else None
 
 
+def _normalize_requested_goal_id(goal_id: str | None) -> str | None:
+    if goal_id is None:
+        return None
+    return validate_goal_id_path_segment(goal_id)
+
+
 def _goal_index_paths(
     registry_path: Path,
     runtime_root_override: str | None,
@@ -124,6 +130,7 @@ def _goal_index_paths(
     *,
     registry: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], Path, list[tuple[str, Path]]]:
+    normalized_goal_id = _normalize_requested_goal_id(goal_id)
     loaded_registry = (
         load_registry(registry_path)
         if registry is None
@@ -132,7 +139,7 @@ def _goal_index_paths(
     runtime_root = resolve_runtime_root(
         loaded_registry, runtime_root_override, registry_path=registry_path
     )
-    goal_ids = discover_goal_ids(runtime_root, loaded_registry, goal_id)
+    goal_ids = discover_goal_ids(runtime_root, loaded_registry, normalized_goal_id)
     return loaded_registry, runtime_root, [
         (gid, runtime_root / "goals" / gid / "runs" / "index.jsonl") for gid in goal_ids
     ]
@@ -435,8 +442,9 @@ def discover_goal_ids(
     *,
     include_runtime_goals: bool = True,
 ) -> list[str]:
-    if requested_goal:
-        return [requested_goal]
+    normalized_goal = _normalize_requested_goal_id(requested_goal)
+    if normalized_goal is not None:
+        return [normalized_goal]
 
     raw_registry = registry if isinstance(registry, dict) else dict(registry)
     ids = {str(goal.get("id")) for goal in registry_goals(raw_registry)}
@@ -620,6 +628,7 @@ def collect_history(
     )
     from .quota import goal_quota_with_spend_ledger, quota_with_unreadable_index_rows
 
+    normalized_goal_id = _normalize_requested_goal_id(goal_id)
     start, end = parse_timestamp(since), parse_timestamp(until)
     for label, value, parsed in (("since", since, start), ("until", until, end)):
         if value is not None and parsed is None:
@@ -650,7 +659,7 @@ def collect_history(
     recent_limit = max(0, limit)
 
     for current_goal_id in discover_goal_ids(
-        runtime_root, resolved_registry, goal_id,
+        runtime_root, resolved_registry, normalized_goal_id,
         include_runtime_goals=include_runtime_goals and activation_filter is None,
     ):
         registry_member = current_goal_id in goal_meta
@@ -793,7 +802,7 @@ def collect_history(
         "ok": True,
         "registry": str(registry_path),
         "runtime_root": str(runtime_root),
-        "goal_filter": goal_id,
+        "goal_filter": normalized_goal_id,
         **({"time_filter": {
             "since_inclusive": start.isoformat() if start is not None else None,
             "until_exclusive": end.isoformat() if end is not None else None,
@@ -878,8 +887,9 @@ def inspect_index_duplicates(
     limit: int,
     registry: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
+    normalized_goal_id = _normalize_requested_goal_id(goal_id)
     _registry, runtime_root, goal_indexes = _goal_index_paths(
-        registry_path, runtime_root_override, goal_id, registry=registry
+        registry_path, runtime_root_override, normalized_goal_id, registry=registry
     )
     artifact_root = registry_project_root(registry_path)
     groups: list[dict[str, object]] = []
@@ -939,7 +949,7 @@ def inspect_index_duplicates(
     ))
     limited_groups = groups[: max(0, limit)]
     return _index_command_payload(
-        registry_path, runtime_root, goal_id, len(goal_indexes),
+        registry_path, runtime_root, normalized_goal_id, len(goal_indexes),
         raw_index_records=raw_index_records, duplicate_group_count=len(groups),
         duplicate_row_count=duplicate_row_count, groups=limited_groups,
         truncated=len(groups) > len(limited_groups), limit=limit,
@@ -955,8 +965,9 @@ def repair_index_duplicates(
     execute: bool,
     registry: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
+    normalized_goal_id = _normalize_requested_goal_id(goal_id)
     _registry, runtime_root, goal_indexes = _goal_index_paths(
-        registry_path, runtime_root_override, goal_id, registry=registry
+        registry_path, runtime_root_override, normalized_goal_id, registry=registry
     )
     raw_index_records = 0
     removed_row_count = 0
@@ -1015,7 +1026,7 @@ def repair_index_duplicates(
 
     limited_groups = groups[: max(0, limit)]
     return _index_command_payload(
-        registry_path, runtime_root, goal_id, len(goal_indexes),
+        registry_path, runtime_root, normalized_goal_id, len(goal_indexes),
         dry_run=not execute, repaired=bool(execute and removed_row_count),
         raw_index_records=raw_index_records, removed_row_count=removed_row_count,
         preserved_reward_overlay_rows=preserved_reward_overlay_rows,
@@ -1034,8 +1045,9 @@ def rebuild_index_artifact_collisions(
     execute: bool,
     registry: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
+    normalized_goal_id = _normalize_requested_goal_id(goal_id)
     _registry, runtime_root, goal_indexes = _goal_index_paths(
-        registry_path, runtime_root_override, goal_id, registry=registry
+        registry_path, runtime_root_override, normalized_goal_id, registry=registry
     )
     all_groups: list[dict[str, object]] = []
     for current_goal_id, index_path in goal_indexes:
@@ -1045,7 +1057,7 @@ def rebuild_index_artifact_collisions(
     groups = all_groups[: max(0, limit)]
     truncated = len(groups) < len(all_groups)
     current_plan = build_collision_rebuild_plan(
-        groups, goal_filter=goal_id, total_collision_group_count=len(all_groups), truncated=truncated,
+        groups, goal_filter=normalized_goal_id, total_collision_group_count=len(all_groups), truncated=truncated,
     )
     if execute:
         if reviewed_plan is None:
@@ -1061,7 +1073,7 @@ def rebuild_index_artifact_collisions(
         rebuilt_indexes = []
 
     return _index_command_payload(
-        registry_path, runtime_root, goal_id, len(goal_indexes),
+        registry_path, runtime_root, normalized_goal_id, len(goal_indexes),
         dry_run=not execute, rebuilt=bool(execute and rebuilt_indexes),
         collision_group_count=len(groups), total_collision_group_count=len(all_groups),
         truncated=truncated, review_required=not execute and bool(groups),

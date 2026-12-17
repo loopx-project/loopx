@@ -1,6 +1,5 @@
 /** Replan history IO: qualify work through the existing settlement owner. */
-import { settlementIdentity, type JsonObject } from "../effect_program.ts";
-import { isAcceptedProgressWriteback } from "../quota/settlement_phase.ts";
+import type { JsonObject } from "../effect_program.ts";
 import { jsonObject, optionalNonEmptyString, requireJsonObject } from "../runtime_decode.ts";
 import {
   readQuotaSettlementSnapshot,
@@ -69,7 +68,6 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
     throw new Error("settlement_source.tolerate_malformed_history must be a boolean");
   }
   const tolerate = tolerateMalformedHistory === true;
-  const checkpointsOnly = scope.checkpoints_only === true;
   const owner = parseQuotaAccountingOwner({runtimeRoot, goalId,
     goalRefValue: scope.goal_ref, sourceAdmissionValue: scope.source_admission});
   const withOwner = scope.borrow_source_admission === true
@@ -79,19 +77,9 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
     const runs = (Array.isArray(request.runs) ? request.runs : []).filter(
       raw => quotaOwnerOwnsProjection(owner, jsonObject(raw)?.goal_ref));
     const prepared = prepareReplanHistory({...request, runs});
-    // Native continuation can observe a full segment before the periodic
-    // interval. The markers are hints until the original settlement matches.
-    const hints = new Map<string, JsonObject>();
-    if (agentId && Array.isArray(request.bounded_progress)) {
-      for (const value of request.bounded_progress) {
-        const item = jsonObject(value);
-        if (typeof item?.turn_instance_id === "string") hints.set(item.turn_instance_id, item);
-      }
-    }
+    if (scope.checkpoints_only === true) return finishReplanHistory(prepared);
     let periodicCandidates: readonly SettlementCandidate[] = [];
-    const insufficient = (candidates: readonly SettlementCandidate[]) =>
-      (checkpointsOnly || candidates.length < prepared.request.periodic) && !candidates.some(item => hints.has(item.turn));
-    if (tolerate || checkpointsOnly) {
+    if (tolerate) {
       // Non-periodic operations and already-fired progress/monitor triggers do not
       // consult periodic settlement counts. Only tolerant callers skip rollout and
       // run-index snapshot validation; strict callers keep baseline diagnostics.
@@ -99,13 +87,13 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
         return finishReplanHistory(prepared);
       }
       periodicCandidates = periodicCandidateTurns(prepared).filter(
-        candidate => (agentId === null || candidate.agent === agentId) && (!checkpointsOnly || hints.has(candidate.turn)),
+        candidate => (agentId === null || candidate.agent === agentId),
       );
       // Only turns inside the current post-ACK lane window can contribute to
       // periodic_review_due. Tolerant callers skip rollout/index IO whenever the
-      // post-ACK window cannot reach either checkpoint.
-      if (insufficient(periodicCandidates)) {
-        return finishReplanHistory(prepared, checkpointsOnly ? undefined : new Set());
+      // post-ACK window cannot reach the configured threshold.
+      if (periodicCandidates.length < prepared.request.periodic) {
+        return finishReplanHistory(prepared, new Set());
       }
     }
     const rolloutSnapshot = await readGoalRolloutEventSnapshot(runtimeRoot, goalId);
@@ -135,14 +123,14 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
     // Under strict mode, preserve full scoped per-turn settlement readback across
     // all matching rows before finishReplanHistory narrows periodic counting to
     // the current post-ACK window.
-    const admittedCandidates = tolerate || checkpointsOnly
+    const admittedCandidates = tolerate
       ? periodicCandidates.filter(item => receiptKeys.has(item.key))
       : scopedSettlementCandidates(runs, agentId, receiptKeys);
     if (
       admittedCandidates.length === 0 ||
-      (tolerate && insufficient(admittedCandidates))
+      (tolerate && admittedCandidates.length < prepared.request.periodic)
     ) {
-      return finishReplanHistory(prepared, checkpointsOnly ? undefined : new Set());
+      return finishReplanHistory(prepared, new Set());
     }
     const snapshot = await readQuotaSettlementSnapshot(
       runtimeRoot,
@@ -151,7 +139,6 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       tolerate,
     );
     const qualified = new Set<string>();
-    const checkpoints = new Map<string, string>();
     for (const candidate of admittedCandidates) {
       const settlement = readQuotaSettlementForAdmittedOwnerFromSnapshot({
         schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
@@ -171,22 +158,11 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
           settlement.replay_phase === "settled" && writebackRun !== null &&
           settlement.monitor_phase !== "settled" && !isSideEffectFreeArchival) {
         qualified.add(candidate.key);
-        const item = hints.get(candidate.turn);
-        if (item && candidate.agent === agentId
-            && writebackRun.turn_instance_id === candidate.turn && typeof item.todo_id === "string" && item.todo_id
-            && item.todo_id === writebackRun.todo_id && typeof item.effect_id === "string" && item.effect_id
-            && item.effect_id === jsonObject(writebackRun.settlement_identity)?.effect_id
-            && jsonObject(settlement.spend_run) !== null
-            && isAcceptedProgressWriteback(writebackRun, settlementIdentity({
-              goal_id: goalId, agent_id: candidate.agent, todo_id: item.todo_id, turn_instance_id: candidate.turn,
-            }))) {
-          checkpoints.set(candidate.turn, item.todo_id);
-        }
         if (tolerate && qualified.size >= prepared.request.periodic) {
           break;
         }
       }
     }
-    return finishReplanHistory(prepared, checkpointsOnly ? undefined : qualified, checkpoints);
+    return finishReplanHistory(prepared, qualified);
   });
 }

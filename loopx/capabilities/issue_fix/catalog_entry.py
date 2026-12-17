@@ -8,8 +8,45 @@ from .command_templates import build_issue_fix_pr_lifecycle_command
 
 ISSUE_FIX_DISTRIBUTION = "loopx-capability-issue-fix"
 ISSUE_FIX_INSTALL_HINT = f"Install the matching {ISSUE_FIX_DISTRIBUTION} wheel in this Core environment."
+# Check against Core's independent inventory even when a partial installation
+# has lost both a workflow module and its RECORD entry.
 ISSUE_FIX_MODULES = tuple(
-    f"{__package__}.{name}" for name in ("cli", "candidate_preflight", "workflow_plan", "acceptance_loop")
+    f"{__package__}.{name}"
+    for name in (
+        "acceptance_loop",
+        "candidate_evidence",
+        "candidate_preflight",
+        "cli",
+        "cli_input",
+        "content_ops_cli",
+        "discovered_issue_promotion",
+        "explore_projection",
+        "feasibility",
+        "intake_surface",
+        "metrics_projection",
+        "metrics_supplement",
+        "metrics_supplement_cli",
+        "outcome_case",
+        "outcome_collection",
+        "outcome_projection",
+        "periodic_report",
+        "pr_description",
+        "pr_gate_reconcile_cli",
+        "pr_monitor_materialization",
+        "provider_hooks",
+        "repository_commit_evidence",
+        "repository_context",
+        "repository_memory",
+        "repository_memory_provider",
+        "repository_snapshot",
+        "reviewer_cli",
+        "reviewer_notification",
+        "reviewer_notification_drain",
+        "reviewer_recommendation",
+        "reviewer_request",
+        "reward_memory",
+        "workflow_plan",
+    )
 )
 
 

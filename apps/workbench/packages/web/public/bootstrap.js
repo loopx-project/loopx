@@ -12,9 +12,8 @@ try {
 } catch (e) {}
 
 // A login link carries its token in the query, in the fragment's own query (this app routes
-// by hash), or bare in the fragment (which never reaches a server). Keep it where the app
-// keeps its credential and scrub the address bar before anything renders, so the token stays
-// out of history, bookmarks and copied links. An empty token changes nothing.
+// by hash), or bare in the fragment (which never reaches a server). Scrub it immediately.
+// Pass the initial login to the same policy that handles a link opened while the app runs.
 try {
   (function () {
     var u = new URL(location.href);
@@ -27,9 +26,15 @@ try {
     var params = new URLSearchParams(bare ? rawHash : at === -1 ? '' : rawHash.slice(at + 1));
     if (params.has('token')) { token = token || params.get('token') || ''; params.delete('token'); }
     var kept = bare ? params.toString() : route + (params.toString() ? '?' + params.toString() : '');
-    if (!token) return;
-    localStorage.setItem('calli.token', token);
+    if (!token.trim()) return;
     var rest = u.pathname + u.search + (kept ? '#' + kept : '');
     history.replaceState(null, '', rest || location.pathname);
+    Object.defineProperty(window, 'takeWorkbenchLogin', {
+      configurable: true,
+      value: function () {
+        delete window.takeWorkbenchLogin;
+        return token.trim();
+      },
+    });
   })();
 } catch (e) {}

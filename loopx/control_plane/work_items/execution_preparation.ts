@@ -14,11 +14,11 @@ import {
   requireNonEmptyString,
   requireStringLiteral,
 } from "../runtime_decode.ts";
+import {
+  EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION, EXECUTION_PREPARATION_SCHEMA_VERSION,
+} from "./execution_preparation_schema.ts";
 
-export const EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION =
-  "execution_preparation_facts_v0";
-export const EXECUTION_PREPARATION_SCHEMA_VERSION =
-  "execution_preparation_v0";
+export {EXECUTION_PREPARATION_FACTS_SCHEMA_VERSION, EXECUTION_PREPARATION_SCHEMA_VERSION};
 
 const LEASE_STATUSES = ["active", "released", "unknown"] as const;
 
@@ -190,6 +190,20 @@ export function projectExecutionPreparation(value: unknown): JsonObject {
     if (active[0].workspace_matches === false) {
       return {...base, state: "blocked_by_conflict", delivery_allowed: false,
         reason_code: LEASE_WORKSPACE_DIVERGENCE.code, reason: LEASE_WORKSPACE_DIVERGENCE.reason};
+    }
+    // A preparatory claim is transferable. A different running Turn retains
+    // its execution lease even if both wake-ups have the same Agent identity.
+    if (request.unbound_turn_instance_id !== undefined) {
+      // An unbound preview has no execution identity to match. Omission still
+      // preserves ordinary lease inspection and bound recovery.
+      const turn = request.unbound_turn_instance_id === null
+        ? null : requireNonEmptyString(request.unbound_turn_instance_id, "unbound_turn_instance_id");
+      const key = jsonObject(active[0].lease_proof)?.idempotency_key;
+      if ((turn === null || key !== turn) && !(typeof key === "string" && /^claim-[0-9a-f]{64}$/.test(key))) {
+        return {...base, state: "blocked_by_conflict", delivery_allowed: false,
+          reason_code: "todo_lease_conflict",
+          reason: "Another execution holds this task lease. Wait for release or expiry before starting new work."};
+      }
     }
     return readyLeasePreparation(base, active[0].lease_proof, active[0].lease_epoch);
   }

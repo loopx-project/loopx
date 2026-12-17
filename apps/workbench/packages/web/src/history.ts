@@ -73,7 +73,7 @@ const MILESTONE_EVENTS = new Set([
 export function peekCachedPage(api: Api, id: string, before?: number, after?: number, chain = false): CachedPageHit | null {
   const mem = readCachedPage(api, id, before, after, chain);
   if (mem) return { page: mem, source: 'memory' };
-  if (!api.demo && before === undefined && after === undefined) {
+  if (api.ownsLoginCache && before === undefined && after === undefined) {
     const stored = cachedHistoryPage(api.host, id, chain);
     if (stored) return { page: stored, source: 'storage' };
   }
@@ -81,7 +81,7 @@ export function peekCachedPage(api: Api, id: string, before?: number, after?: nu
 }
 
 function rememberPage(api: Api, id: string, page: HistoryPage, before?: number, after?: number, chain = false, pinned = false) {
-  if (!api.demo && before === undefined && after === undefined) {
+  if (api.ownsLoginCache && before === undefined && after === undefined) {
     if (page.events.length) rememberHistoryPage(api.host, id, page, { chain, pinned });
     else forgetStoredHistoryPage(api.host, id);
   }
@@ -96,7 +96,7 @@ function rememberPage(api: Api, id: string, page: HistoryPage, before?: number, 
 }
 
 function forgetThreadPages(api: Api, id: string) {
-  if (!api.demo) forgetStoredHistoryPage(api.host, id);
+  if (api.ownsLoginCache) forgetStoredHistoryPage(api.host, id);
   const cache = pageCaches.get(api);
   if (!cache) return;
   for (const [key, entry] of cache.pages) {
@@ -133,7 +133,7 @@ function updateCachedLivePage(api: Api, id: string, batch: StoredEvent[], after?
   cache.pages.set(key, { page, bytes, at: Date.now() });
   cache.bytes += bytes;
   trimPageCache(cache);
-  if (!api.demo && after === undefined && batch.some(ev => MILESTONE_EVENTS.has(ev.type))) {
+  if (api.ownsLoginCache && after === undefined && batch.some(ev => MILESTONE_EVENTS.has(ev.type))) {
     rememberHistoryPage(api.host, id, page, { chain, pinned });
   }
 }
@@ -243,7 +243,7 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
     while (!signal.aborted) {
       try {
         if (!loaded) {
-          if (!shownStored && callbacks.maximumSeq === undefined && !readCachedPage(api, id, undefined, callbacks.minimumSeq) && !api.demo && callbacks.minimumSeq === undefined) {
+          if (!shownStored && callbacks.maximumSeq === undefined && !readCachedPage(api, id, undefined, callbacks.minimumSeq) && api.ownsLoginCache && callbacks.minimumSeq === undefined) {
             const stored = cachedHistoryPage(api.host, id);
             if (stored && !signal.aborted) {
               shownStored = true;
@@ -263,7 +263,7 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
         }, signal);
       } catch (error) {
         if (signal.aborted) return;
-        if (error instanceof ApiError && error.status === 404 && !api.demo) forgetStoredHistoryPage(api.host, id);
+        if (error instanceof ApiError && error.status === 404 && api.ownsLoginCache) forgetStoredHistoryPage(api.host, id);
         if (!loaded || error instanceof AuthError) callbacks.error(error);
         if (error instanceof AuthError) return;
       }

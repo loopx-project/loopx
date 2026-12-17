@@ -11,24 +11,14 @@ from typing import Any, Mapping
 from .request_control_source import _execute, execute_request_control, request_amendment_snapshot
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result
 from ..goals.goal_amendment_runtime import _execute_goal_amendment
-from ..projects.registry_codec import load_project_registry
-
-
-def _root(registry: Path, supplied: Path | None) -> Path:
-    configured = load_project_registry(registry).get("common_runtime_root")
-    if not isinstance(configured, str) or not configured:
-        raise ValueError("request effect requires its registered runtime root")
-    root = Path(configured).expanduser().resolve()
-    if supplied is not None and supplied.expanduser().resolve() != root:
-        raise ValueError("request effect runtime differs from its source")
-    return root
+from .goal_instance_scope import registered_request_root
 
 
 def request_proposal_context(*, registry_path: Path, runtime_root: Path | None, goal_ref: Mapping[str, str],
                              receiver_agent_id: str, reference: Any) -> tuple[Path, dict[str, Any]]:
     if not isinstance(reference, dict) or set(reference) != {"request_id", "request_revision", "request_digest"}:
         raise ValueError("an exact source request reference is required")
-    root = _root(registry_path, runtime_root)
+    root = registered_request_root(registry_path, runtime_root)
     snapshot = request_amendment_snapshot(registry_path=registry_path, runtime_root=root, goal_ref=goal_ref,
         receiver_agent_id=receiver_agent_id, request_id=reference["request_id"], actor_agent_id=receiver_agent_id,
         requested_basis=reference)
@@ -99,7 +89,7 @@ def execute_request_amendment(*, registry_path: Path, runtime_root: Path | None,
     reference = parameters["source_request"]
     if not isinstance(reference, dict) or set(reference) != {"request_id", "request_revision", "request_digest"}:
         raise ValueError("an exact source request reference is required")
-    root = _root(registry_path, runtime_root)
+    root = registered_request_root(registry_path, runtime_root)
     snapshot = request_amendment_snapshot(registry_path=registry_path, runtime_root=root, goal_ref=goal_ref,
         receiver_agent_id=receiver_agent_id, request_id=reference["request_id"], actor_agent_id=receiver_agent_id,
         requested_basis=reference)
@@ -147,7 +137,7 @@ def execute_request_amendment(*, registry_path: Path, runtime_root: Path | None,
 def recover_request_amendment(*, registry_path: Path, runtime_root: Path, goal_ref: Mapping[str, str],
                               receiver_agent_id: str, request_id: str, actor_agent_id: str | None,
                               execute: bool = False) -> dict[str, Any]:
-    root = _root(registry_path, runtime_root)
+    root = registered_request_root(registry_path, runtime_root)
     snapshot = request_amendment_snapshot(registry_path=registry_path, runtime_root=root, goal_ref=goal_ref,
         receiver_agent_id=receiver_agent_id, request_id=request_id, actor_agent_id=actor_agent_id)
     reservation = snapshot["view"]["active_reservation"]

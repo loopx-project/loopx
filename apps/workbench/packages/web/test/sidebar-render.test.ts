@@ -112,6 +112,82 @@ test('the sidebar keeps mutually exclusive segment tabs, active-only 10px ∞ Lo
   } finally { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else Reflect.deleteProperty(globalThis, 'localStorage'); }
 });
 
+test('managed Goal rows stay quiet beside local threads and show friendly, selectable originals on demand', async () => {
+  const priorStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem(key: string) { return values.get(key) ?? (key.endsWith('.kindFilter') ? 'main' : null); },
+    setItem(key: string, value: string) { values.set(key, value); },
+  } });
+  try {
+    const goalId = 'g-managed';
+    const goal = { goalId, title: 'Managed Goal', activationState: 'active' as const, registeredAgents: ['antigravity'] };
+    const activeOriginal = { goalId, agentId: 'antigravity', executorId: 'codex', sessionId: 'active-session',
+      instance: 'current', updatedAt: '2026-12-15T10:00:00Z', activeTurnId: 'turn-1', status: 'active' };
+    const settledOriginal = { ...activeOriginal, sessionId: 'settled-session', activeTurnId: null, status: 'completed' };
+    const localThread = {
+      id: 'local-thread', title: 'Local thread', agent: 'codex', cwd: '/workspace', cwdReal: '/workspace',
+      status: 'idle', queued: [], createdAt: '2026-12-15T09:00:00Z', updatedAt: '2026-12-15T09:00:00Z',
+      loopxInfo: { goalId, goalTitle: goal.title, missing: false, basis: 'core', source: 'codex-app' },
+    } as unknown as Thread;
+    const coreDirectory = {
+      active: true, selectedGoalId: goalId, originals: new Map([[goalId, [activeOriginal, settledOriginal]]]),
+      goals: [goal], pending: false, failure: null, needsCount: 0,
+      delegationsByGoal: new Map(), hostSubagentsByGoal: new Map(),
+      retry() {}, openPage() {}, leave() {}, open() {}, newChat() {},
+    };
+    const props = {
+      threads: [localThread], agents: [], sections: [], selectedId: localThread.id, compact: false,
+      coreDirectory, onRenameGoal() {}, onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {},
+      onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    };
+    let renderer!: ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, props)); });
+    const rows = () => renderer.root.findAll(node => node.type === 'button'
+      && node.props.className === 'loop-goal-dispatch-row'
+      && typeof node.props.title === 'string' && node.props.title.startsWith('antigravity · codex'));
+    const title = () => renderer.root.findByProps({ className: 'loop-goal-title' });
+    assert.equal(rows().length, 0, 'local Goal work hides unselected managed sessions');
+    assert.equal(title().findByProps({ className: 'loop-goal-count' }).children.join(''), '1');
+    assert.equal(title().findAllByProps({ className: 'sidebar-ws-dot is-running' }).length, 1,
+      'hidden active Core work still lights the Goal heading');
+
+    await act(async () => renderer.update(createElement(Sidebar, {
+      ...props, coreDirectory: { ...coreDirectory, selectedOriginal: 'settled-session' },
+    })));
+    assert.equal(rows().length, 1, 'the selected original is visible beside local threads');
+    assert.equal(title().findByProps({ className: 'loop-goal-count' }).children.join(''), '2');
+
+    await act(async () => renderer.root.findByProps({ 'aria-label': t('sidebar.search') }).props.onClick());
+    await act(async () => renderer.root.findByProps({ className: 'sidebar-search' }).props.onChange({ target: { value: 'codex' } }));
+    assert.equal(rows().length, 2, 'search reveals matching managed sessions');
+    assert.equal(rows()[0]!.findByProps({ className: 'wb-dispatch-name' }).children.join(''), t('loopx.original.managedSessionNamed', 'Codex'));
+    assert.equal(rows()[0]!.findByProps({ className: 'wb-dispatch-state is-live' }).children.join(''), t('status.running'));
+    assert.equal(rows()[0]!.findAllByProps({ className: 'sidebar-ws-dot is-idle' }).length, 0);
+    assert.equal(rows()[0]!.findByProps({ className: 'wb-managed-chip is-live' }).children.join(''), '∞');
+    assert.equal(rows()[0]!.props.title, 'antigravity · codex');
+    await act(async () => renderer.root.findByProps({ 'aria-label': t('sidebar.closeSearch') }).props.onClick());
+
+    await act(async () => renderer.update(createElement(Sidebar, { ...props, compact: true })));
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-rename-${goalId}` }).length, 0);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-new-chat-${goalId}` }).length, 0);
+    await act(async () => renderer.update(createElement(Sidebar, { ...props, compact: false })));
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-rename-${goalId}` }).length, 1);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-new-chat-${goalId}` }).length, 1);
+
+    await act(async () => renderer.update(createElement(Sidebar, { ...props, threads: [], selectedId: null })));
+    assert.equal(rows().length, 2, 'a Core-only Goal lists all original sessions');
+    assert.equal(title().findByProps({ className: 'loop-goal-count' }).children.join(''), '2');
+    const settled = rows()[1]!;
+    assert.equal(settled.findByProps({ className: 'wb-dispatch-name' }).children.join(''), t('loopx.original.managedSessionNamed', 'Codex'));
+    assert.equal(settled.findAll(node => typeof node.props.className === 'string' && node.props.className.startsWith('wb-dispatch-state'))[0]!.children.join(''),
+      t('loopx.handoff.managed'));
+  } finally {
+    if (priorStorage) Object.defineProperty(globalThis, 'localStorage', priorStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
+
 test('Codex Goal subagent appears under its Sidebar Goal group and clears on terminal observation', async () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) {
@@ -950,6 +1026,16 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
       waiting.props.onClick({ stopPropagation() {}, currentTarget: { focus() {} } });
     }
     assert.deepEqual(created, []);
+    await act(async () => renderer.update(createElement(Sidebar, {
+      ...groups, coreDirectory: { ...writable, readOnly: true },
+      onRenameGoal: () => assert.fail('read-only Goals cannot be renamed'),
+    })));
+    assert.equal(renderer.root.findAllByProps({ className: 'loop-goal-reason' }).length, 0,
+      'read-only access should not add a row beneath every Goal');
+    const readOnlyRename = renderer.root.findByProps(renameId);
+    assert.equal(readOnlyRename.props['aria-disabled'], true);
+    assert.equal(readOnlyRename.props['aria-description'], t('sidebar.goalReadOnly'));
+    readOnlyRename.props.onClick({ currentTarget: { focus() {} } });
     let directoryRetries = 0, capabilityRetries = 0;
     await renderDirectory({ goals: [], failure: 'Unavailable', retry: () => directoryRetries++ });
     const failedGroup = renderer.root.findByProps({ 'data-loop-goal': 'g-managed' });

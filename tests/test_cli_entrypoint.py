@@ -25,6 +25,7 @@ import sys
 import tomllib
 import types
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -1341,6 +1342,7 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
             "2026-10-31T00:00:00Z",
         ],
         [*base, "status", "--goal-id", "perf-goal"],
+        [*base, "agent-context", "--goal-id", "perf-goal", "--agent-id", "perf-agent", "--phase", "before_plan"],
         [
             *base,
             "refresh-state",
@@ -1365,11 +1367,27 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
             "loopx.capabilities.issue_fix.pr_wait_reconcile",
             "loopx.capabilities.explore.result_log",
             "loopx.capabilities.progress_review.receipt",
+            "loopx.capabilities.multi_subagent.native_child_receipts",
+            "loopx.doctor",
         ),
         environment={"LOOPX_USAGE_PING": "0"},
     )
     assert all(r["returncode"] == 0 for r in results), results
     assert all(json.loads(str(r["stdout"]))["ok"] is True for r in results)
+
+
+def test_selected_subcommand_errors_keep_full_diagnostics_without_loading_the_facade() -> None:
+    cases = [
+        ["registry", "--limit", "not-a-number"],
+        ["history", "--limit", "invalid"],
+        ["canary", "--bad-flag"],
+        ["canary", "profiles", "--format", "bad"],
+        ["canary", "release-qualification"],
+    ]
+    env = {"LOOPX_USAGE_PING": "0"}
+    selected = run_cli_batch("loopx.entrypoint", cases, forbidden_modules=("loopx.cli",), environment=env)
+    assert all(result["returncode"] == 2 and result["stderr"] for result in selected)
+    assert selected == run_cli_batch("loopx.cli", cases, environment=env)
 
 
 def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> None:
@@ -1383,6 +1401,9 @@ def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> 
         "capability",
     ]
     argv_cases: list[list[str]] = [
+        ["preset", "--help"],
+        ["preset", "show", "unknown-preset"],
+        ["preset", "list", "--unknown"],
         # Version & registry parser diagnostics
         ["version", "--help"],
         ["version", "--unknown-option"],
@@ -1494,6 +1515,8 @@ def test_selected_read_and_refusal_parity_without_loading_full_cli(tmp_path: Pat
     cases = [
         [*base, "registry"],
         [*base, "registry-boundary"],
+        [*base, "preset", "list"],
+        ["preset", "show", "pr-watch", "--cli-bin", "my loopx"],
         ["--registry", str(tmp_path / "missing.json"), "--runtime-root", str(runtime), "--format", "json", "registry"],
         [*empty_base, "goal-portfolio"],
         [*empty_base, "global-summary"],
@@ -1595,7 +1618,21 @@ def test_selected_read_and_refusal_parity_without_loading_full_cli(tmp_path: Pat
         out = dict(row)
         stdout = str(out.get("stdout") or "")
         if stdout.startswith("{"):
-            out["stdout"] = json.dumps(_scrub_volatile(json.loads(stdout)), sort_keys=True)
+            payload = json.loads(stdout)
+            if envelope := payload.get("projection_envelope"):
+                # Independent CLI runs can cross a second boundary. Check each
+                # age against its own clock and still compare status and alerts.
+                served = datetime.fromisoformat(envelope["served_at"])
+                for source in envelope["sources"]:
+                    last_read = source["last_read_at"]
+                    if last_read is None:
+                        assert source["staleness_seconds"] is None
+                        continue
+                    elapsed = served - datetime.fromisoformat(last_read)
+                    age = source["staleness_seconds"]
+                    assert type(age) is int and age == max(0, int(elapsed.total_seconds()))
+                    source["staleness_seconds"] = "<verified age>"
+            out["stdout"] = json.dumps(_scrub_volatile(payload), sort_keys=True)
         return out
 
     assert [_normalize_batch_row(r) for r in selected] == [_normalize_batch_row(r) for r in full]
@@ -1750,6 +1787,58 @@ def test_prequota_real_authority_observation_and_zero_quota(
     assert len(calls) == (0 if observation == "off" else 1)
 
 
+def test_split_unknown_command_keeps_full_diagnostic_without_importing_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import base64
+    from importlib.metadata import PathDistribution
+
+    from loopx import cli_runtime, python_install_owner
+    from loopx.cli import build_parser
+
+    parser = build_parser()
+    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    content = json.dumps(list(commands.choices)).encode()
+    index = tmp_path / "loopx/cli-command-order.json"
+    index.parent.mkdir()
+    index.write_bytes(content)
+    info = tmp_path / "loopx_cli_compat-1.dist-info"
+    info.mkdir()
+    digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+    (info / "RECORD").write_text(f"loopx/cli-command-order.json,sha256={digest},{len(content)}\n")
+    monkeypatch.setattr(python_install_owner, "distribution", lambda name: PathDistribution(info))
+    monkeypatch.setattr(python_install_owner, "inspect_cli_compatibility_distribution", lambda: {"ready": True})
+    monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
+    monkeypatch.setenv("LOOPX_USAGE_PING", "0")
+
+    def parsed_exit(parse, argv, code=2):
+        with pytest.raises(SystemExit) as error:
+            parse(argv)
+        assert error.value.code == code
+        return capsys.readouterr()
+
+    with monkeypatch.context() as blocked:
+        blocked.setitem(sys.modules, "loopx.cli", None)
+        for prefix in ([], ["--format=json"], ["--format", "bad"]):
+            argv = [*prefix, "no-such-command", "--help"]
+            assert parsed_exit(cli_runtime.main, argv) == parsed_exit(parser.parse_args, argv)
+        # A rejected global option can reach compatibility parsing without
+        # a command. Keep the full usage text without loading its handlers.
+        for argv in (["--registry"], ["--unknown"], ["--", "no-such-command"]):
+            assert parsed_exit(cli_runtime._run_full_cli, argv) == parsed_exit(parser.parse_args, argv)
+
+    # An unknown option can hide a known command from the initial route scan.
+    # Its argument errors and help still belong to the complete parser.
+    for tail, code in [(["list", "--format", "json"], 2), (["--help"], 0)]:
+        argv = ["--bad", "preset", *tail]
+        assert parsed_exit(cli_runtime._run_full_cli, argv, code) == parsed_exit(parser.parse_args, argv, code)
+
+    # A truncated but valid JSON list must not hide a real command.
+    index.write_bytes(b'["version"]')
+    assert cli_runtime.main(["preset", "list", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["presets"]
+
+
 def test_cli_runtime_version_skips_effect_runtime() -> None:
     result = run_cli_main(
         "loopx.cli_runtime", ["version", "--format", "json"],
@@ -1760,16 +1849,20 @@ def test_cli_runtime_version_skips_effect_runtime() -> None:
     assert json.loads(result.stdout)["schema_version"] == "loopx_version_v0"
 
 
-@pytest.mark.parametrize("ready", [False, True], ids=["incomplete", "complete"])
+@pytest.mark.parametrize("assembly", ["core", "complete", "missing-dependency", "invalid-metadata"])
 def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ready: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], assembly: str,
 ) -> None:
     from loopx import cli_runtime, python_install_owner
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
-    monkeypatch.setattr(python_install_owner, "split_cli_compatibility_ready", lambda: ready)
+    ready = assembly == "complete"
+    state = {"installed": assembly != "core", "ready": ready, "distribution": "loopx-cli-compat"}
+    if assembly == "missing-dependency":
+        state["unavailable_dependencies"] = ["loopx-workspace==2.4.3rc1", "loopx-capability-research==2.4.3rc1"]
+    monkeypatch.setattr(python_install_owner, "inspect_cli_compatibility_distribution", lambda: state)
 
     assert cli_runtime.main(["--help"]) == 0
     assert ("loopx preset list" in capsys.readouterr().out) is ready
@@ -1779,12 +1872,44 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
     paths = {entry["command"] for group in reference["groups"] for entry in group["commands"]}
     assert ("loopx preset list" in paths) is ready
 
+    for argv, detail in [
+        (["--registry"], "expected one argument"),
+        (["performance-diagnosis", "unknown"], "invalid choice"),
+        (["performance-diagnosis", "inspect"], "--profile-json"),
+        (["performance-diagnosis", "inspect", "--profile-json", "missing", "--unknown"], "--unknown"),
+    ]:
+        with pytest.raises(SystemExit) as invalid:
+            cli_runtime.main(argv)
+        assert invalid.value.code == 2
+        error = capsys.readouterr().err
+        assert detail in error and "unavailable in the standalone core" not in error
+        if argv == ["--registry"]:
+            assert "{}" not in error
+            assert "COMMAND" in error.upper()
+
+    with monkeypatch.context() as local:
+        local.setattr(cli_runtime, "_run_full_cli", lambda *a, **kw: pytest.fail("unexpected full parser"))
+        with pytest.raises(SystemExit) as missing:
+            cli_runtime.main(["performance-diagnosis", "inspect"])
+        assert missing.value.code == 2
+        assert "--profile-json" in capsys.readouterr().err
+
     arguments = ["preset", "list", "--format", "json"]
     if ready:
+        monkeypatch.setattr(cli_runtime, "_run_full_cli", lambda _: pytest.fail("preset loaded the full parser"))
         assert cli_runtime.main(arguments) == 0
         assert json.loads(capsys.readouterr().out)["presets"]
     else:
         with pytest.raises(SystemExit) as refused:
             cli_runtime.main(arguments)
         assert refused.value.code == 2
-        assert "unavailable in the standalone core" in capsys.readouterr().err
+        error = capsys.readouterr().err
+        assert "COMMAND" in error and "{}" not in error
+        if assembly == "core":
+            assert "unavailable in the standalone core" in error
+        else:
+            assert "standalone core" not in error
+            assert "loopx-cli-compat" in error and "doctor" in error
+            if assembly == "missing-dependency":
+                assert "loopx-workspace==2.4.3rc1" in error
+                assert "loopx-capability-research==2.4.3rc1" in error

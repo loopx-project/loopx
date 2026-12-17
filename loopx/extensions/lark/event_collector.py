@@ -22,6 +22,7 @@ from .event_inbox import (
 )
 from ..process_runtime import terminate_process_tree
 from .identity_shapes import LARK_CHAT_ID_PATTERN
+from .joined_chat_speak_policy import parse_joined_chats_policy
 
 CONFIG_SCHEMA_VERSION_V0 = "lark_event_collector_config_v0"
 CONFIG_SCHEMA_VERSION = "lark_event_collector_config_v1"
@@ -419,6 +420,12 @@ def load_lark_event_collector_config(
             "material_review or reply enabled so new messages enter an "
             "Agent triage lane"
         )
+    joined_chats_policy = parse_joined_chats_policy(
+        payload.get("joined_chats_policy"),
+        root=root,
+        collector_profile=profile,
+        schema_version=schema_version,
+    )
     return {
         "schema_version": schema_version,
         "enabled": enabled,
@@ -444,6 +451,7 @@ def load_lark_event_collector_config(
             "event_key": OPERATION_CALLBACK_EVENT_KEY,
             "managed_turn_wake": managed_turn_wake,
         },
+        "joined_chats_policy": joined_chats_policy,
         "routes": routes,
     }
 
@@ -458,13 +466,24 @@ def route_supports_turn_start_sync(route: Mapping[str, Any]) -> bool:
     )
 
 
-def _jq_projection(chat_ids: str | Sequence[str]) -> str:
+def _jq_projection(
+    chat_ids: str | Sequence[str],
+    *,
+    observe_all_joined: bool = False,
+    exclude_chat_ids: Sequence[str] = (),
+) -> str:
     values = [chat_ids] if isinstance(chat_ids, str) else list(chat_ids)
-    if not values:
-        raise ValueError("collector jq projection requires at least one chat id")
-    chat_filter = " or ".join(
-        f".chat_id == {json.dumps(chat_id, ensure_ascii=False)}" for chat_id in values
-    )
+    if observe_all_joined:
+        clauses = ['(.chat_id | type == "string")', '(.chat_id | startswith("oc_"))']
+        for excluded in exclude_chat_ids:
+            clauses.append(f".chat_id != {json.dumps(str(excluded), ensure_ascii=False)}")
+        chat_filter = " and ".join(clauses)
+    else:
+        if not values:
+            raise ValueError("collector jq projection requires at least one chat id")
+        chat_filter = " or ".join(
+            f".chat_id == {json.dumps(chat_id, ensure_ascii=False)}" for chat_id in values
+        )
     return (
         f"select({chat_filter}) | "
         '{schema_version:"lark_event_inbox_event_v0",'

@@ -1,0 +1,102 @@
+import { createContext, useContext, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { t } from '../i18n';
+import {
+  handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
+  OriginalConversationReadError, type HandoffDestination, type OriginalConversation,
+} from '../loopx/original-conversations';
+import { HandoffPicker, type HandoffSelection } from './HandoffPicker';
+import { Dialog } from './Dialog';
+
+export const ManagedHandoffOwner = createContext(false);
+
+const title = (options: HandoffDestination[]) => options.length === 1
+  ? t('loopx.switch.open', options[0].label) : t('loopx.switch.choose');
+type Props = {
+  source: OriginalConversation;
+  token: string;
+  blocked: boolean;
+  onPending: (active: boolean) => void;
+  onRead: (row: OriginalConversation) => void;
+};
+
+export function ManagedExecutorHandoff(props: Props) {
+  const owner = useContext(ManagedHandoffOwner);
+  const { source, token, blocked } = props;
+  const [destinations, setDestinations] = useState<HandoffDestination[]>([]);
+  const [review, setReview] = useState<OriginalConversation>();
+  const eligible = owner && managedHandoffSource(source);
+  useLayoutEffect(() => {
+    setDestinations([]);
+    setReview(undefined);
+    if (!eligible || source.requiredMode === null) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    void managedHandoffDestinations(source.executorId!, token, signal, source.requiredMode).then(option => {
+      if (!signal.aborted) setDestinations(option);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [eligible, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId, source.requiredMode]);
+  if (eligible && source.requiredMode === null) return <span role="alert">{t('loopx.switch.permissionChanged')}</span>;
+  if (!eligible || !destinations.length) return null;
+  const available = destinations.some(option => option.available);
+  return <>
+    <button type="button" className="ghost" data-managed-handoff="true"
+      disabled={blocked || !available} onClick={() => setReview(source)}>
+      {title(destinations)}
+    </button>
+    {!available && <span className="original-control-reason">
+      {t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')}
+    </span>}
+    {review && createPortal(<ManagedHandoffReview {...props} source={review} destinations={destinations}
+      blocked={blocked || review.updatedAt !== source.updatedAt} close={() => setReview(undefined)} />, document.body)}
+  </>;
+}
+
+export function ManagedHandoffReview({ source, destinations, token, blocked, close, onPending, onRead }: Props & { destinations: HandoffDestination[]; close: () => void }) {
+  const [selection, setSelection] = useState<HandoffSelection>({ id: destinations.length === 1 ? destinations[0].id : '' });
+  const { choice, slot } = selection;
+  const destination = destinations.find(option => option.id === selection.id);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const request = useRef<AbortController>();
+  useLayoutEffect(() => {
+    if (!busy) return;
+    onPending(true);
+    return () => onPending(false);
+  }, [busy, onPending]);
+  useLayoutEffect(() => () => request.current?.abort(), []);
+  const confirm = async () => {
+    if (blocked || !destination?.available || !choice || error || request.current) return;
+    const controller = request.current = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(90_000)]);
+    setBusy(true);
+    try {
+      const result = await handoffManagedSession(source, destination, choice, token, signal, slot);
+      signal.throwIfAborted();
+      onRead(result);
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      const status = cause instanceof OriginalConversationReadError ? cause.status : null;
+      setBusy(false);
+      setError(t(status === 424 ? 'loopx.switch.modelChanged'
+        : status === 409 || status === 404 ? 'loopx.switch.changed' : 'loopx.switch.unknown'));
+    }
+  };
+  const problem = error || (blocked ? t('loopx.switch.changed') : '');
+  return <Dialog className="agent-handoff" title={title(destinations)}
+    confirmDisabled={!destination?.available || !choice || busy || !!problem} cancelDisabled={busy} danger={destination?.unrestricted}
+    confirmLabel={busy ? t('loopx.switch.sending') : t(destination?.unrestricted ? 'loopx.switch.confirm'
+      : destination?.lowersPermission ? 'loopx.switch.reduce' : 'loopx.handoff.confirm')}
+    onCancel={close} onConfirm={confirm}>
+    <div className="agent-handoff-content">
+      <div className="agent-handoff-row"><span>{t('loopx.handoff.identity')}</span><strong>{source.agentId}</strong></div>
+      <div className="agent-handoff-row"><span>{t('loopx.original.executor')}</span><strong>{source.executorId}</strong></div>
+      <HandoffPicker token={token} goalId={source.goalId} selection={selection} change={setSelection}
+        locked={busy || !!problem} destinations={destinations} />
+      <p className="agent-handoff-note">{t('loopx.switch.effects')}</p>
+      {source.subscriptionSlot && <p className="agent-handoff-note">{t('loopx.switch.account')}</p>}
+    </div>
+    {problem && <p role="alert">{problem}</p>}
+  </Dialog>;
+}

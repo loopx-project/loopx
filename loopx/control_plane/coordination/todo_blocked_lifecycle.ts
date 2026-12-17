@@ -37,7 +37,8 @@ export function blockedLifecycleRejection(input: {
   lease_idempotency_key: string | null; lease_expected_version: number | null;
   now: Date; allow_current_holder?: boolean; proof_validated?: boolean;
 }): {code: string; reason: string} | null {
-  if (input.actor_agent_id === null || !input.registered_agents.includes(input.actor_agent_id)) {
+  const unscopedZeroAgent = input.registered_agents.length === 0 && input.actor_agent_id === null;
+  if (!unscopedZeroAgent && (input.actor_agent_id === null || !input.registered_agents.includes(input.actor_agent_id))) {
     return {code: "actor_not_registered", reason: "Blocked lifecycle transition requires a registered actor"};
   }
   if (!input.proof_validated && (input.lease_idempotency_key !== null || input.lease_expected_version !== null)) {
@@ -50,6 +51,10 @@ export function blockedLifecycleRejection(input: {
       !(input.allow_current_holder && lease.owner === input.actor_agent_id)) {
     return {code: "blocked_lifecycle_active_lease",
       reason: "A different or divergent execution still holds this Todo; its holder must release before this lifecycle change"};
+  }
+  if (unscopedZeroAgent) {
+    return {code: "actor_not_registered",
+      reason: "Blocked lifecycle transition with retained lease history requires a registered actor"};
   }
   return null;
 }

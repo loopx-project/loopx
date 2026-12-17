@@ -29,6 +29,7 @@ export class VoiceService {
   private providers: VoiceProvider[] = [];
   private checkedAt = 0;
   private pending?: Promise<VoiceProvider[]>;
+  private polling?: Promise<VoiceProvider[]>;
   private disposed = false;
   private timer?: ReturnType<typeof setInterval>;
   private identities = new Map<string, VoiceProviderAdapter>();
@@ -61,8 +62,61 @@ export class VoiceService {
   start(): void {
     if (this.timer || this.disposed) return;
     void this.refresh();
-    this.timer = setInterval(() => { void this.refresh(true); }, this.options.refreshMs ?? 30_000);
+    this.timer = setInterval(() => { void this.poll(); }, this.options.refreshMs ?? 30_000);
     this.timer.unref();
+  }
+
+  private hasActiveVoiceExtension(): boolean {
+    return this.options.extensions.list().some(extension =>
+      extension.installed
+      && extension.enabled
+      && Boolean(extension.manifest.requires?.agentCapabilities?.includes('realtimeVoice')));
+  }
+
+  private async hasAvailabilityTransition(candidates: ReadonlyArray<[string, VoiceProviderAdapter]>): Promise<boolean> {
+    const previous = new Map(this.providers.map(provider => [provider.id, provider]));
+    const probeMs = this.options.probeMs ?? 10_000;
+    const transitions = await Promise.all(candidates.map(async ([id, adapter]) => {
+      const prior = previous.get(id);
+      if (!prior) return true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const nowAvailable = await Promise.race([
+          adapter.available(),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), probeMs); }),
+        ]);
+        return (prior.reason === 'unavailable') === Boolean(nowAvailable);
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+      }
+    }));
+    return transitions.some(Boolean);
+  }
+
+  private poll(): Promise<VoiceProvider[]> {
+    if (this.disposed) return Promise.resolve([]);
+    if (this.pending) return this.pending;
+    if (this.polling) return this.polling;
+    const run = (async (): Promise<VoiceProvider[]> => {
+      const candidates = [...this.options.adapters].filter(([, a]) => !!a.realtimeSupport);
+      const same = candidates.length === this.identities.size
+        && candidates.every(([id, a]) => this.identities.get(id) === a);
+      if (this.checkedAt && same && !this.hasActiveVoiceExtension()) {
+        // Avoid spawning short-lived agent app-server processes on every 30s tick while no
+        // realtimeVoice extension is installed and enabled. Still detect newly installed or
+        // removed binaries via the cheap availability check before re-probing protocol support.
+        const transitioned = await this.hasAvailabilityTransition(candidates);
+        if (this.disposed) return [];
+        if (!transitioned) return this.providers.map(p => ({ ...p }));
+      }
+      return this.refresh(true);
+    })();
+    this.polling = run;
+    return run.finally(() => {
+      if (this.polling === run) this.polling = undefined;
+    });
   }
 
   /** Deduplicate concurrent probes; replacement/removal invalidates the cached identity. */
@@ -138,6 +192,7 @@ export class VoiceService {
   async dispose(): Promise<void> {
     this.disposed = true;
     clearInterval(this.timer);
+    this.timer = undefined;
     await this.runtime.dispose();
   }
 }

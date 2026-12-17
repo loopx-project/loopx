@@ -32,6 +32,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "commands",
         "demo",
         "doctor",
+        "dsh-launch",
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
@@ -94,6 +95,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
         "deepresearch",
         "external-evidence",
         "agent-turn-recall",
+        "preset",
         "upgrade-plan",
     }
 ) | _WORKSPACE_CHAT_COMMANDS
@@ -269,10 +271,18 @@ def build_cli_parser(
         "--cli-bin", dest="control_cli_bin", type=validate_cli_bin,
         help="Preserve this executable name/path in generated control commands; does not execute it or change permissions.",
     )
+    # Only the selected root lacks the full command list. Its children use
+    # the canonical grammar and can render their own errors without a reparse.
+    child_class = LoopXArgumentParser if parser_class is _SelectedArgumentParser else parser_class
     # The complete name list is `commands --registered`, read from this parser.
     # Spelling every command into each usage line made one mistyped word print
     # several kilobytes. `loopx --help` stays the short home page.
-    subparsers = parser.add_subparsers(dest="command", required=True, metavar="<command>")
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=True,
+        parser_class=child_class,
+        metavar="<command>",
+    )
     setattr(subparsers, "_loopx_root_commands", True)
     return parser, subparsers
 
@@ -754,6 +764,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .capabilities.external_research.cli import register_external_evidence_commands
 
         register_external_evidence_commands(subparsers, add_subcommand_format)
+    elif command == "preset":
+        from .cli_commands.preset import register_preset_commands
+
+        register_preset_commands(subparsers, add_subcommand_format)
     elif command == "upgrade-plan":
         from .cli_commands.support_control_promotion import register_promotion_control_commands
 
@@ -1329,6 +1343,10 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
             runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
         )
+    elif args.command == "preset":
+        from .cli_commands.preset import handle_preset_command
+
+        result = handle_preset_command(args, output_format=output_format, print_payload=print_payload)
     elif args.command == "upgrade-plan":
         from .cli_commands.support_control_promotion import handle_promotion_control_command
 
@@ -1415,6 +1433,19 @@ def _available_selected_commands() -> frozenset[str]:
     return frozenset(commands)
 
 
+def _select_full_install_command(command: str | None) -> bool:
+    if command not in _FULL_INSTALL_SELECTED_COMMANDS:
+        return False
+    if not _standalone_core():
+        return True
+    # Presets ship in Core, but their CLI requires the complete split installation.
+    if command == "preset":
+        from .python_install_owner import split_cli_compatibility_ready
+
+        return split_cli_compatibility_ready()
+    return False
+
+
 def _standalone_core() -> bool:
     from .python_install_owner import active_core_distribution
 
@@ -1477,15 +1508,37 @@ def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
     return find_spec("loopx.cli") is None
 
 
-def _run_full_cli(raw_argv: list[str]) -> int:
-    from .python_install_owner import split_cli_compatibility_ready
+def _run_full_cli(raw_argv: list[str], *, rejection: _SelectedParseRejected | None = None) -> int:
+    from .python_install_owner import inspect_cli_compatibility_distribution
 
-    if _standalone_core() and not split_cli_compatibility_ready():
-        parser, _ = build_cli_parser()
+    compatibility = inspect_cli_compatibility_distribution() if _standalone_core() else None
+    if compatibility is not None and not compatibility["ready"]:
+        if rejection is not None:
+            LoopXArgumentParser.error(rejection.parser, str(rejection))
+        parser, commands = build_cli_parser()
+        commands.metavar = "COMMAND"
+        if compatibility["installed"]:
+            dependencies = compatibility.get("unavailable_dependencies")
+            detail = f" Requires {', '.join(dependencies)}." if dependencies else ""
+            parser.error(
+                f"{compatibility['distribution']} is installed but unavailable.{detail} "
+                "Run loopx doctor --installation-only --deep to check this installation."
+            )
         parser.error(
             "this command or argument is unavailable in the standalone core; "
             "use its supported CLI options or the ordinary LoopX installation"
         )
+    if _standalone_core():
+        from .python_install_owner import split_cli_command_order
+
+        command = _top_level_command(raw_argv)
+        order = split_cli_command_order()
+        if order and command not in order:
+            # Validate the ordered choices only. A global option can mask a
+            # known command, whose remaining arguments need the full parser.
+            parser, subparsers = build_cli_parser()
+            subparsers.add_parser(order[0], aliases=order[1:], add_help=False)
+            parser.parse_known_args(raw_argv)
     from .cli import main as cli_main
 
     return cli_main(raw_argv)
@@ -1515,10 +1568,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"LoopX BYOC runtime blocked ({byoc['reason']}). Run loopx doctor for details.", file=sys.stderr)
             return 2
     if command is None and _standalone_core():
-        # The canonical global parser handles version and malformed/missing
-        # arguments without importing an intentionally omitted command facade.
-        parser, _ = build_cli_parser()
-        parser.parse_args(raw_argv)
+        # Keep version local. Only a complete installation can render the full command list.
+        parser, commands = build_cli_parser(parser_class=_SelectedArgumentParser)
+        commands.metavar = "COMMAND"
+        try:
+            parser.parse_args(raw_argv)
+        except _SelectedParseRejected as exc:
+            return _run_full_cli(raw_argv, rejection=exc)
         return 0
     from .usage_ping import begin, finish
 
@@ -1667,14 +1723,18 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
     if command in _CORE_UPDATE_COMMANDS and _standalone_core():
         args = parse_cli_args(_build_selected_parser(command), raw_argv)
         return _dispatch_selected(args, raw_argv)
-    if command in _SELECTED_COMMANDS or (
-        command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
-    ):
+    if command in _SELECTED_COMMANDS or _select_full_install_command(command):
+        parser = _build_selected_parser(command)
         try:
-            args = parse_cli_args(_build_selected_parser(command), raw_argv)
+            args = parse_cli_args(parser, raw_argv)
         except _SelectedParseRejected as exc:
             if command == "lark-inbox" and _standalone_core():
                 LoopXArgumentParser.error(exc.parser, str(exc))
+            # The same registrar owns both subcommand grammars. Only root errors need full usage.
+            if command == "performance-diagnosis":
+                if exc.parser is not parser:
+                    LoopXArgumentParser.error(exc.parser, str(exc))
+                return _run_full_cli(raw_argv, rejection=exc)
             return _run_full_cli(raw_argv)
         if command == "capability" and args.capability_command == "inspect" and _standalone_core():
             return _dispatch_selected(args, raw_argv)

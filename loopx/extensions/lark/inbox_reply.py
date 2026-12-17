@@ -26,6 +26,10 @@ from .event_inbox import (
 from .private_json import write_private_json_atomic
 from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN, reply_parent_observations
 from .inbox_reactions import complete_lark_event_inbox_reactions
+from .joined_chat_speak_policy import (
+    consume_dynamic_joined_inbox_one_shot_grant,
+    is_dynamic_joined_inbox_outbound_allowed,
+)
 from .presentation.markdown_post import (
     lark_markdown_post_content,
     lark_markdown_preview_matches,
@@ -786,6 +790,16 @@ def _deliver_lark_inbox_outbound(
 
     profile = str(reply_config["sender_profile"])
     chat_id = str(reply_config["chat_id"])
+    if not is_dynamic_joined_inbox_outbound_allowed(
+        config, source_event=source_event, source_message_id=source_message_id
+    ):
+        return _result(
+            status="gate_required",
+            ok=False,
+            execute=execute,
+            receipt=None,
+            blocker="lark_inbox_reply_speak_grant_required",
+        )
     placement = reply_placement or _default_reply_placement(
         reply_config["placement_policy"],
         source_event,
@@ -1203,6 +1217,11 @@ def _deliver_lark_inbox_outbound(
         except (OSError, ValueError) as exc:
             receipt_persisted = False
             receipt_persist_error = str(exc) or exc.__class__.__name__
+    if verified and record_event_receipt and receipt_persisted is not False and source_message_id:
+        consume_dynamic_joined_inbox_one_shot_grant(
+            config,
+            source_message_id=source_message_id,
+        )
     reaction_cleanup = (
         complete_lark_event_inbox_reactions(
             project=project,
@@ -1578,7 +1597,8 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path,
                            source_event: Mapping[str, Any] | None = None,
                            provider_receipt: str | None = None,
                            reply_message_id: str | None = None,
-                           record_event_receipt: bool = False) -> dict[str, Any]:
+                           record_event_receipt: bool = False,
+                           consume_one_shot_grant: bool | None = None) -> dict[str, Any]:
     """Completion still waits for the existing reaction-cleanup owner."""
     receipt_persisted: bool | None = None
     if (
@@ -1600,6 +1620,17 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path,
             receipt_persisted = True
         except (OSError, ValueError):
             receipt_persisted = False
+    should_consume = record_event_receipt if consume_one_shot_grant is None else consume_one_shot_grant
+    if should_consume and receipt_persisted is not False and message_id:
+        resolved_config = (
+            config
+            if config is not None
+            else load_lark_event_inbox_config(project=project, config_path=config_path)
+        )
+        consume_dynamic_joined_inbox_one_shot_grant(
+            resolved_config,
+            source_message_id=message_id,
+        )
     cleanup = complete_lark_event_inbox_reactions(
         project=project,
         config_path=config_path,

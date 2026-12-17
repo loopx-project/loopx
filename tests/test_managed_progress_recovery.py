@@ -758,25 +758,33 @@ def test_managed_spend_rechecks_a_competing_index_without_rerunning_work(
 
         # Admission must consult the current decision on the repaired chain,
         # without inserting a synthetic successful event into the conversation.
-        from loopx.capabilities.native_chat.managed_goal_continuation import _next_advancement
+        from loopx.capabilities.native_chat import managed_goal_continuation as continuation
         base = advancement_turn_id(owner_row)
+        successor = base + ".progress.1"
+        successor_turn_id = "managed-session." + successor
         observed = []
-        candidate = _next_advancement(
-            store, req["actor"], base=base, todo_ids={tid},
-            controller=runtime, decision_for=lambda task, _operation: observed.append(task),
-        )
-        assert observed == ([tid] if checkpoint else [])
-        assert candidate == (base + ".progress.1" if checkpoint else None)
-        from loopx.capabilities.native_chat.managed_goal_continuation import _bound_continuation_decision
-        foreign = _bound_continuation_decision(
-            runtime, actor=req["actor"], session=store.load_session(sid), todo_id="todo_foreign",
-            turn_instance_id="managed-session." + base + ".progress.1", allowed_reply_routes=[],
-        )
+
+        def next_step(decision_for):
+            return continuation._next_advancement(
+                store, req["actor"], base=base, todo_ids={tid}, controller=runtime, decision_for=decision_for,
+            )
+
+        def decision(task, operation):
+            return continuation._bound_continuation_decision(
+                runtime, actor=req["actor"], session=store.load_session(sid), todo_id=task,
+                turn_instance_id=operation, allowed_reply_routes=[],
+            )
+
+        def current(task, operation):
+            observed.append((task, operation))
+            return decision(task, operation)
+
+        assert next_step(lambda *_: None) is None
+        assert next_step(current) == (successor if checkpoint else None)
+        assert observed == ([(tid, successor_turn_id)] if checkpoint else [])
+        foreign = decision("todo_foreign", successor_turn_id)
         assert foreign is not None
-        assert _next_advancement(
-            store, req["actor"], base=base, todo_ids={tid}, controller=runtime,
-            decision_for=lambda *_: foreign,
-        ) is None
+        assert next_step(lambda *_: foreign) is None
         assert not progress.recovered_progress(store, turn)
         assert list(store.events_after(sid, turn["turn_id"], None)) == events
         assert index.read_bytes() == settled and capture.read_bytes() == saved
@@ -855,7 +863,19 @@ def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, 
     original = cli(runtime, "task-lease", "acquire", *target, "--owner", agent,
                    "--idempotency-key", "managed-session.earlier")["lease"]
     before = capture.read_bytes()
-    for _ in range(2):
+    for wake in range(2):
+        # No explicit selection or receipt links this heartbeat to the prior
+        # execution. It must wait just like the managed continuation.
+        guard = cli(runtime, "quota", "should-run", "--goal-id", owner["goal_id"], "--agent-id", agent,
+                    "--runtime-profile", "codex_app_heartbeat", "--context-delivery", "off",
+                    "--turn-instance-id", f"independent-{wake}")
+        dry_run = cli(runtime, "quota", "should-run", "--goal-id", owner["goal_id"], "--agent-id", agent,
+                      "--context-delivery", "off", "--dry-run")
+        _, preview = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
+        for decision in (guard, dry_run, preview):
+            assert not decision["should_run"] and not decision["normal_delivery_allowed"]
+            assert not decision["interaction_contract"]["agent_channel"]["delivery_allowed"]
+            assert "lease_proof" not in (decision.get("execution_preparation") or {})
         assert continuation.advance_idle_session(service, actor) is None
     assert capture.read_bytes() == before
     assert cli(runtime, "task-lease", "inspect", *target)["lease"] == original
@@ -865,3 +885,5 @@ def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, 
     assert task_turn and not task_turn["client_turn_id"].endswith(".precommit-retry")
     result = finish(runtime, task_turn)["response"]["native_loopx"]
     assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    starts = [json.loads(row)["method"] for row in capture.read_bytes()[len(before):].splitlines()]
+    assert starts.count("turn/start") == 1

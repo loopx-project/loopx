@@ -375,6 +375,19 @@ def test_should_run_requires_one_atomic_claim_before_delivery(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("profile", [(), ("--runtime-profile", "antigravity_app")], ids=["core", "attached"])
+def test_unbound_dry_run_waits_for_the_running_turn(tmp_path, monkeypatch, provider, profile):
+    lease = _lease()
+    packet = _run(tmp_path, monkeypatch, provider, [lease], "--dry-run", *profile)
+    preparation = packet["execution_preparation"]
+    assert preparation["reason_code"] == "todo_lease_conflict"
+    assert packet["should_run"] is False and packet["normal_delivery_allowed"] is False
+    assert packet["interaction_contract"]["agent_channel"]["delivery_allowed"] is False
+    assert "lease_proof" not in preparation
+    assert lease["idempotency_key"] not in json.dumps(packet)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_matching_active_lease_preserves_delivery(tmp_path, monkeypatch, provider):
     packet = _run(tmp_path, monkeypatch, provider, [_lease()])
     assert packet["execution_preparation"]["state"] == "ready"
