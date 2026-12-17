@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { t } from '../i18n';
 import {
   bridgeExecutorOptions, bridgeModels, readStewardExecutorCatalog, readStewardModel, saveStewardModel,
-  validateStewardPool, type ExecutorOption, type StewardExecutorCatalog,
+  stewardPolicyEditable, validateStewardPool, type ExecutorOption, type StewardExecutorCatalog,
 } from '../loopx/executor-model';
 import { connectLarkBridge, type LarkBridgeConnection, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { getLoopxHostId } from '../loopx/host-url';
@@ -11,14 +11,14 @@ import { SettingsSection, usePageDraft } from './PageNavigation';
 import { Popover } from './Popover';
 
 type Option = { value: string; label: string; hint?: string; disabled?: boolean };
-function Field({ label, options, value, select }: {
-  label: string; options: Option[]; value: string; select: (next: string) => void;
+function Field({ label, options, value, select, disabled, note }: {
+  label: string; options: Option[]; value: string; select: (next: string) => void; disabled?: boolean; note?: string;
 }) {
   const display = options.find(item => item.value === value)?.label ?? value;
   return <div className="bridge-model-field">
     <span>{label}</span>
     <Popover label={label} triggerLabel={label + ' · ' + display} triggerClassName="bridge-model-choice"
-      disabled={!options.length} trigger={<><span>{display || '—'}</span><IconChevron size={14} /></>}>
+      disabled={!options.length || disabled} trigger={<><span>{display || '—'}</span><IconChevron size={14} /></>}>
       {close => options.map(item => <button type="button" className="pop-item compact" key={item.value}
         role="menuitemradio" aria-checked={value === item.value} disabled={item.disabled}
         onClick={() => { select(item.value); close(); }}>
@@ -29,6 +29,7 @@ function Field({ label, options, value, select }: {
         {value === item.value && <span className="pop-item-check"><IconCheck size={16} /></span>}
       </button>)}
     </Popover>
+    {note && <span className="bridge-model-field-note">{note}</span>}
   </div>;
 }
 
@@ -89,7 +90,10 @@ export function ExecutorModelEditor(props: EditorProps) {
   // The vocabulary Core publishes for the machine default; without it the editor
   // degrades to the historical behavior and the save surfaces the core's verdict.
   const vocabulary = catalog.endpointOptions.length ? catalog.endpointOptions : executors.filter(row => row.available).map(row => row.value);
-  const policyChanged = !project && (policy !== originalPolicy || pool.join(',') !== originalPool.join(','));
+  // Same version gate as the writer: a stored v0 record cannot carry the policy
+  // fields, so editing them here would only promise what the save drops.
+  const policyEditable = !project && stewardPolicyEditable(config);
+  const policyChanged = policyEditable && (policy !== originalPolicy || pool.join(',') !== originalPool.join(','));
   const changed = !!endpoint && (endpoint !== originalEndpoint || model !== (original ?? '') || effort !== (originalEffort ?? '') || policyChanged);
   usePageDraft(changed, saving);
   const blocked = project && props.blocked;
@@ -159,8 +163,9 @@ export function ExecutorModelEditor(props: EditorProps) {
         });
         if (getLoopxHostId() === hostId) props.onSaved(label, next);
       } else if (source) {
-        const next = await saveStewardModel(token, source, { endpoint, model, effort },
-          { selection_policy: policy, eligible_endpoints: policy === 'flexible' ? pool : [] });
+        const next = await saveStewardModel(token, source, { endpoint, model, effort }, policyEditable
+          ? { selection_policy: policy, eligible_endpoints: policy === 'flexible' ? pool : [] }
+          : undefined);
         if (getLoopxHostId() === hostId) {
           setSource(next);
           setSaved(label);
@@ -205,13 +210,14 @@ export function ExecutorModelEditor(props: EditorProps) {
     </fieldset>
     {!project && <details className="bridge-model-advanced">
       <summary>{t('loopx.bridge.advanced')}</summary>
-      <Field label={t('loopx.bridge.selectionPolicy')} options={policyOptions} value={policy} select={next => {
+      <Field label={t('loopx.bridge.selectionPolicy')} options={policyOptions} value={policy} disabled={!policyEditable}
+        note={policyEditable ? undefined : t('loopx.bridge.policyLegacy')} select={next => {
         if (next === policy) return;
         setError(''); setPolicy(next);
         if (next === 'flexible') setPool(prev => prev.includes(endpoint) ? prev : [...prev, endpoint].filter(Boolean));
         else setPool([]);
       }} />
-      {policy === 'flexible' && <div className="bridge-model-pool" role="group" aria-label={t('loopx.bridge.poolTitle')}>
+      {policyEditable && policy === 'flexible' && <div className="bridge-model-pool" role="group" aria-label={t('loopx.bridge.poolTitle')}>
         {vocabulary.map(id => {
           const row = executors.find(item => item.value === id);
           return <label key={id}><input type="checkbox" checked={pool.includes(id)} disabled={saving}
@@ -222,7 +228,8 @@ export function ExecutorModelEditor(props: EditorProps) {
           : poolError === 'poolMissingPrimary' ? t('loopx.bridge.poolMissingPrimary') : t('loopx.bridge.poolHint')}</p>
       </div>}
     </details>}
-    <p className="loopx-notify-note">{project ? t('loopx.bridge.modelProject') : t('loopx.bridge.modelShared')}</p>
+    <p className="loopx-notify-note">{project ? t('loopx.bridge.modelProject')
+      : policyEditable ? t('loopx.bridge.modelSharedPolicy', policyLabel(policy)) : t('loopx.bridge.modelShared')}</p>
     {error && <p role="alert" className="personal-warning">{error}</p>}
     {saved && !changed && !error && <p className="bridge-model-saved" role="status">{t('loopx.bridge.modelSaved', saved)}</p>}
     {(project || changed || error || saving) && <div className="settings-actions-inline">

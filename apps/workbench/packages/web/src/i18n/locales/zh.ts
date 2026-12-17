@@ -4026,6 +4026,8 @@ export const zh = {
   'loopx.prepare.session': "原始会话",
   'loopx.bridge.stewardModel': '默认模型',
   'loopx.bridge.modelShared': '本机管家共用，保留现有调度策略。已开始的对话可能继续使用原模型。',
+  'loopx.bridge.modelSharedPolicy': (policy: string) => `本机管家共用，调度策略：${policy}。已开始的对话可能继续使用原模型。`,
+  'loopx.bridge.policyLegacy': '这台机器存的执行器配置还是旧版格式（v0），选择策略暂不可改；模型和强度仍可修改。',
   'loopx.bridge.modelProject': '仅更改此私聊。保存后将重新绑定，下次消息开启新会话，工作区权限不变。',
   'loopx.bridge.modelStale': '配置已变化或未能确认保存，请刷新后核对。',
   'loopx.bridge.checking': '核对状态中…',

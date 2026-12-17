@@ -4024,6 +4024,8 @@ export const ja: Messages = {
   'loopx.prepare.session': "元の会話",
   'loopx.bridge.stewardModel': '既定のモデル',
   'loopx.bridge.modelShared': 'この端末の Steward で共有します。ルーティングは変わりません。既存の会話では元のモデルが続く場合があります。',
+  'loopx.bridge.modelSharedPolicy': (policy: string) => `この端末の Steward で共有します。選択ポリシー：${policy}。既存の会話では元のモデルが続く場合があります。`,
+  'loopx.bridge.policyLegacy': 'この端末のエグゼキュータ設定は旧形式（v0）のため、選択ポリシーは変更できません。モデルと推論強度は変更できます。',
   'loopx.bridge.modelProject': 'この個人チャットのみ再接続します。次のメッセージから新しいセッションを開始し、権限は維持されます。',
   'loopx.bridge.modelStale': '設定の変更または保存結果を確認できません。更新して確認してください。',
   'loopx.bridge.checking': '状態を確認中…',

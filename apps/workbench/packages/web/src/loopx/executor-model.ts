@@ -13,6 +13,13 @@ interface StewardDefaults {
   endpoint_models?: Record<string, { model: string; reasoning_effort: string }>;
 }
 
+export const STEWARD_EXECUTOR_SCHEMA_V1 = 'steward_executor_machine_defaults_v1';
+
+/** The editor and the writer must agree on when the selection policy can be read or written. */
+export function stewardPolicyEditable(config: { schema_version?: string } | undefined | null): boolean {
+  return config?.schema_version === STEWARD_EXECUTOR_SCHEMA_V1;
+}
+
 export type ExecutorStatus = 'available' | 'restricted' | 'uninstalled' | 'unconfigured' | 'unavailable';
 
 export interface ExecutorOption {
@@ -120,16 +127,29 @@ export async function saveStewardModel(
   const { config, hostId } = source;
   const { endpoint, model, effort } = choice;
   const next = { ...config, executor_endpoint: endpoint, executor_model: model, executor_reasoning_effort: effort };
-  if (config.schema_version === 'steward_executor_machine_defaults_v1') {
+  // Same gate as the editor: a v0 record cannot carry the policy fields, so a
+  // requested policy is dropped here instead of silently losing it on save.
+  const requestedPolicy = stewardPolicyEditable(config) && policy ? {
+    selection_policy: policy.selection_policy ?? config.selection_policy ?? 'preferred',
+    eligible_endpoints: policy.eligible_endpoints ?? [],
+  } : null;
+  if (stewardPolicyEditable(config)) {
     next.endpoint_models = { ...config.endpoint_models, [endpoint]: { model, reasoning_effort: effort } };
-    if (policy?.selection_policy) next.selection_policy = policy.selection_policy;
-    if (policy?.eligible_endpoints) next.eligible_endpoints = [...policy.eligible_endpoints];
+    if (requestedPolicy) {
+      next.selection_policy = requestedPolicy.selection_policy;
+      next.eligible_endpoints = [...requestedPolicy.eligible_endpoints];
+    }
   }
   const transaction = await applyMachineNamespace(token, 'steward_executor', next, undefined, source);
   if (!transaction) throw new Error(t('loopx.bridge.modelStale'));
   const after = await readStewardModel(token, hostId);
   if (!after.stored || after.config.executor_endpoint !== endpoint || after.config.executor_model !== model
       || after.config.executor_reasoning_effort !== effort) throw new Error(t('loopx.bridge.modelStale'));
+  // Verify the policy and pool too: a write that landed between apply and this
+  // readback must surface as stale, not as a silently reverted selection.
+  if (requestedPolicy && (after.config.selection_policy !== requestedPolicy.selection_policy
+      || JSON.stringify(after.config.eligible_endpoints ?? []) !== JSON.stringify(requestedPolicy.eligible_endpoints)))
+    throw new Error(t('loopx.bridge.modelStale'));
   return after;
 }
 

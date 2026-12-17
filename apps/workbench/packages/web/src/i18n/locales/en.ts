@@ -4028,6 +4028,8 @@ export const en: Messages = {
   'loopx.prepare.session': "Original conversation",
   'loopx.bridge.stewardModel': 'Default model',
   'loopx.bridge.modelShared': 'Shared by Stewards on this machine. Routing is unchanged. Existing conversations may keep their current model.',
+  'loopx.bridge.modelSharedPolicy': (policy: string) => `Shared by Stewards on this machine. Selection policy: ${policy}. Existing conversations may keep their current model.`,
+  'loopx.bridge.policyLegacy': 'The saved configuration uses the legacy v0 format, so the selection policy cannot be changed; model and reasoning effort stay editable.',
   'loopx.bridge.modelProject': 'Rebinds only this private chat. The next message starts a new session with the same workspace permissions.',
   'loopx.bridge.modelStale': 'Settings changed or could not be verified. Refresh to check.',
   'loopx.bridge.checking': 'Checking status…',

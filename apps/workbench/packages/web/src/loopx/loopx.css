@@ -4398,6 +4398,7 @@ button.goal-distance-chip:hover {
 .bridge-model-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1.5fr) minmax(0, .75fr); gap: 10px; }
 .bridge-model-field { min-width: 0; display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
 .bridge-model-field > * { min-width: 0; }
+.bridge-model-field-note { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .bridge-model-choice { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 10px; min-height: 38px; font-size: 14px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .bridge-model-choice span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bridge-model-choice svg { flex: none; color: var(--muted); }
