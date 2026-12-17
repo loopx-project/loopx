@@ -1,4 +1,4 @@
-import { createContext, useContext, useLayoutEffect, useRef, useState } from 'react';
+import { createContext, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
 import {
@@ -16,6 +16,7 @@ type Props = {
   source: OriginalConversation;
   token: string;
   blocked: boolean;
+  continuation?: ReactNode;
   onPending: (active: boolean) => void;
   onRead: (row: OriginalConversation) => void;
 };
@@ -24,20 +25,25 @@ export function ManagedExecutorHandoff(props: Props) {
   const owner = useContext(ManagedHandoffOwner);
   const { source, token, blocked } = props;
   const [destinations, setDestinations] = useState<HandoffDestination[]>([]);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [review, setReview] = useState<OriginalConversation>();
   const eligible = owner && managedHandoffSource(source);
   useLayoutEffect(() => {
     setDestinations([]);
+    setFailed(false);
     setReview(undefined);
     if (!eligible || source.requiredMode === null) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
     void managedHandoffDestinations(source.executorId!, token, signal, source.requiredMode).then(option => {
       if (!signal.aborted) setDestinations(option);
-    }).catch(() => {});
+    }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [eligible, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId, source.requiredMode]);
+  }, [eligible, attempt, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId, source.requiredMode]);
   if (eligible && source.requiredMode === null) return <span role="alert">{t('loopx.switch.permissionChanged')}</span>;
+  if (eligible && failed) return <button type="button" className="ghost" disabled={blocked}
+    onClick={() => setAttempt(n => n + 1)}>{t('loopx.switch.retry')}</button>;
   if (!eligible || !destinations.length) return null;
   const available = destinations.some(option => option.available);
   return <>
@@ -53,7 +59,7 @@ export function ManagedExecutorHandoff(props: Props) {
   </>;
 }
 
-export function ManagedHandoffReview({ source, destinations, token, blocked, close, onPending, onRead }: Props & { destinations: HandoffDestination[]; close: () => void }) {
+export function ManagedHandoffReview({ source, destinations, token, blocked, close, onPending, onRead, continuation }: Props & { destinations: HandoffDestination[]; close: () => void }) {
   const [selection, setSelection] = useState<HandoffSelection>({ id: destinations.length === 1 ? destinations[0].id : '' });
   const { choice, slot } = selection;
   const destination = destinations.find(option => option.id === selection.id);
@@ -90,10 +96,13 @@ export function ManagedHandoffReview({ source, destinations, token, blocked, clo
       : destination?.lowersPermission ? 'loopx.switch.reduce' : 'loopx.handoff.confirm')}
     onCancel={close} onConfirm={confirm}>
     <div className="agent-handoff-content">
-      <div className="agent-handoff-row"><span>{t('loopx.handoff.identity')}</span><strong>{source.agentId}</strong></div>
-      <div className="agent-handoff-row"><span>{t('loopx.original.executor')}</span><strong>{source.executorId}</strong></div>
+      <div className="handoff-origin">
+        <strong>{source.agentId}</strong>
+        <span>{t('loopx.switch.current')} · {[source.executorId, source.modelId, source.effort].filter(Boolean).join(' · ')}</span>
+      </div>
       <HandoffPicker token={token} goalId={source.goalId} selection={selection} change={setSelection}
-        locked={busy || !!problem} destinations={destinations} />
+        preferredEffort={source.effort} locked={busy || !!problem} destinations={destinations} />
+      {continuation && <p className="handoff-schedule">{continuation}</p>}
       <p className="agent-handoff-note">{t('loopx.switch.effects')}</p>
       {source.subscriptionSlot && <p className="agent-handoff-note">{t('loopx.switch.account')}</p>}
     </div>

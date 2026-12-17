@@ -35,7 +35,10 @@ function Message({ hit, threadId, token, revision }: { hit: AttachedMessage; thr
 }
 
 /** This reader uses the same source and cursors as the receiving Agent, never the importer's last page. */
-export function AttachedHistory({ threadId, token, onLocal }: { threadId: string; token: string; onLocal?: () => void }) {
+export function AttachedHistory({ threadId, token, onLocal, handoff }: {
+  threadId: string; token: string; onLocal?: () => void;
+  handoff?: { label: string; disabled: boolean; onSelect: () => void };
+}) {
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState('');
   const [searching, setSearching] = useState(false);
@@ -105,6 +108,8 @@ export function AttachedHistory({ threadId, token, onLocal }: { threadId: string
         }}><IconClose size={15} /></button>
       </form> : <>
         <span>{t('loopx.attached.source')}</span>
+        {handoff && <button className="ghost" type="button" disabled={handoff.disabled}
+          onClick={handoff.onSelect}>{handoff.label}</button>}
         {onLocal && <button className="ghost" type="button" onClick={onLocal}>{t('loopx.attached.local')}</button>}
         {page && !busy && !before && !paged && page.latest_answer > 0 && page.latest_answer < (page.hits.at(-1)?.event ?? 0) &&
           <button className="ghost" type="button" onClick={() => setBefore(page.latest_answer + 1)}>{t('loopx.attached.latestReply')}</button>}

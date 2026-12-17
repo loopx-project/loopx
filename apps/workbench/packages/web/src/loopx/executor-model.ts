@@ -13,38 +13,144 @@ interface StewardDefaults {
   endpoint_models?: Record<string, { model: string; reasoning_effort: string }>;
 }
 
+export const STEWARD_EXECUTOR_SCHEMA_V1 = 'steward_executor_machine_defaults_v1';
+
+/** The editor and the writer must agree on when the selection policy can be read or written. */
+export function stewardPolicyEditable(config: { schema_version?: string } | undefined | null): boolean {
+  return config?.schema_version === STEWARD_EXECUTOR_SCHEMA_V1;
+}
+
+export type ExecutorStatus = 'available' | 'restricted' | 'uninstalled' | 'unconfigured' | 'unavailable';
+
+export interface ExecutorOption {
+  value: string;
+  label: string;
+  status: ExecutorStatus;
+  available: boolean;
+  unavailableReason: string | null;
+  executable: string | null;
+  environmentVariable: string | null;
+  /** OAR runtimes: installed, but ordinary Chat stays fail-closed; managed Goal sessions only. */
+  managedGoalOnly: boolean;
+}
+
+/** Classify one capabilities row from its readiness fields, never from agent names. */
+export function executorStatus(row: { available?: boolean; unavailable_reason?: string | null }): ExecutorStatus {
+  if (row.available === true) return 'available';
+  if (row.unavailable_reason === 'oar_read_only_unavailable') return 'restricted';
+  if (row.unavailable_reason === 'executable_not_found') return 'uninstalled';
+  if (row.unavailable_reason === 'api_key_not_set') return 'unconfigured';
+  return 'unavailable';
+}
+
+/** Mirror the core steward_executor namespace contract for client-side save gating. */
+export function validateStewardPool(pool: string[], endpoint: string, policy: string): string | null {
+  if (policy !== 'flexible') return null;
+  if (!pool.length) return 'poolEmpty';
+  if (!pool.includes(endpoint)) return 'poolMissingPrimary';
+  return null;
+}
+
+export interface StewardExecutorCatalog {
+  endpointOptions: string[];
+  policyOptions: string[];
+}
+
+/** Extract the executor vocabulary and selection policies Core publishes for the steward namespace. */
+export function stewardExecutorCatalog(data: {
+  capability_catalog?: { capabilities?: { machine_namespace?: unknown; configuration_editor?: { fields?: { key?: unknown; options?: unknown }[] } }[] } | null;
+}): StewardExecutorCatalog {
+  const cap = (data.capability_catalog?.capabilities ?? []).find(row => row?.machine_namespace === 'steward_executor');
+  const options = (key: string) => {
+    const field = (cap?.configuration_editor?.fields ?? []).find(f => f?.key === key);
+    return Array.isArray(field?.options) ? field.options.filter((x): x is string => typeof x === 'string') : [];
+  };
+  return { endpointOptions: options('executor_endpoint'), policyOptions: options('selection_policy') };
+}
+
+interface AdapterRow {
+  agent_id?: unknown; display_name?: unknown; available?: unknown; unavailable_reason?: unknown;
+  executable?: unknown; environment_variable?: unknown; source?: unknown;
+}
+
+/** Every endpoint Core reports, with its live readiness verdict; nothing is filtered out here. */
+export async function bridgeExecutorOptions(token: string | undefined, hostId: string | null, signal: AbortSignal): Promise<ExecutorOption[]> {
+  const caps = await callBridge<{ adapters: AdapterRow[] }>(token, '/api/chat/capabilities', { signal }, hostId);
+  return (caps.adapters ?? []).map(row => {
+    const available = row.available === true;
+    const reason = typeof row.unavailable_reason === 'string' && row.unavailable_reason ? row.unavailable_reason : null;
+    return {
+      value: typeof row.agent_id === 'string' ? row.agent_id : '',
+      label: typeof row.display_name === 'string' && row.display_name ? row.display_name : String(row.agent_id ?? ''),
+      status: executorStatus({ available, unavailable_reason: reason }),
+      available,
+      unavailableReason: reason,
+      executable: typeof row.executable === 'string' ? row.executable : null,
+      environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
+      managedGoalOnly: row.source === 'builtin_oar',
+    };
+  }).filter(row => row.value);
+}
+
+/** The machine-default vocabulary Core accepts for the steward namespace; empty when unpublished. */
+export async function readStewardExecutorCatalog(token: string | undefined, hostId: string | null, signal?: AbortSignal): Promise<StewardExecutorCatalog> {
+  try {
+    const data = await callBridge<{
+      capability_catalog?: { capabilities?: { machine_namespace?: unknown; configuration_editor?: { fields?: { key?: unknown; options?: unknown }[] } }[] };
+    }>(token, '/api/chat/machine-configuration', { signal }, hostId);
+    return stewardExecutorCatalog(data);
+  } catch {
+    return { endpointOptions: [], policyOptions: [] };
+  }
+}
+
 export async function readStewardModel(token: string | undefined, hostId: string | null, signal?: AbortSignal) {
   const data = await callBridge<{
     revision: string;
     machine_configuration?: { namespaces?: { steward_executor?: StewardDefaults } };
     namespace_catalog?: { namespaces?: { namespace: string; configuration_template: StewardDefaults }[] };
     status?: string;
+    capability_catalog?: { capabilities?: { machine_namespace?: unknown; configuration_editor?: { fields?: { key?: unknown; options?: unknown }[] } }[] };
   }>(token, '/api/chat/machine-configuration', { signal }, hostId);
   const stored = data.machine_configuration?.namespaces?.steward_executor;
   const config = stored ?? data.namespace_catalog?.namespaces?.find(row => row.namespace === 'steward_executor')?.configuration_template;
   if (!data.revision || data.status === 'invalid' || !config?.executor_endpoint) throw new Error(t('loopx.bridge.modelStale'));
-  return { config, revision: data.revision, hostId, stored: !!stored };
+  return { config, revision: data.revision, hostId, stored: !!stored, catalog: stewardExecutorCatalog(data) };
 }
 
-export async function saveStewardModel(token: string | undefined, source: Awaited<ReturnType<typeof readStewardModel>>, choice: ModelChoice) {
+export async function saveStewardModel(
+  token: string | undefined,
+  source: Awaited<ReturnType<typeof readStewardModel>>,
+  choice: ModelChoice,
+  policy?: { selection_policy?: string; eligible_endpoints?: string[] },
+) {
   const { config, hostId } = source;
   const { endpoint, model, effort } = choice;
   const next = { ...config, executor_endpoint: endpoint, executor_model: model, executor_reasoning_effort: effort };
-  if (config.schema_version === 'steward_executor_machine_defaults_v1') {
+  // Same gate as the editor: a v0 record cannot carry the policy fields, so a
+  // requested policy is dropped here instead of silently losing it on save.
+  const requestedPolicy = stewardPolicyEditable(config) && policy ? {
+    selection_policy: policy.selection_policy ?? config.selection_policy ?? 'preferred',
+    eligible_endpoints: policy.eligible_endpoints ?? [],
+  } : null;
+  if (stewardPolicyEditable(config)) {
     next.endpoint_models = { ...config.endpoint_models, [endpoint]: { model, reasoning_effort: effort } };
+    if (requestedPolicy) {
+      next.selection_policy = requestedPolicy.selection_policy;
+      next.eligible_endpoints = [...requestedPolicy.eligible_endpoints];
+    }
   }
   const transaction = await applyMachineNamespace(token, 'steward_executor', next, undefined, source);
   if (!transaction) throw new Error(t('loopx.bridge.modelStale'));
   const after = await readStewardModel(token, hostId);
   if (!after.stored || after.config.executor_endpoint !== endpoint || after.config.executor_model !== model
       || after.config.executor_reasoning_effort !== effort) throw new Error(t('loopx.bridge.modelStale'));
+  // Verify the policy and pool too: a write that landed between apply and this
+  // readback must surface as stale, not as a silently reverted selection.
+  if (requestedPolicy && (after.config.selection_policy !== requestedPolicy.selection_policy
+      || JSON.stringify(after.config.eligible_endpoints ?? []) !== JSON.stringify(requestedPolicy.eligible_endpoints)))
+    throw new Error(t('loopx.bridge.modelStale'));
   return after;
-}
-
-export async function bridgeExecutors(token: string | undefined, hostId: string | null, signal: AbortSignal) {
-  const caps = await callBridge<{ adapters: { agent_id: string; display_name: string; available: boolean }[] }>(
-    token, '/api/chat/capabilities', { signal }, hostId);
-  return caps.adapters.filter(a => a.available === true).map(a => ({ value: a.agent_id, label: a.display_name }));
 }
 
 export async function bridgeModels(token: string | undefined, hostId: string | null, endpoint: string, projectRef: string | undefined, signal: AbortSignal) {

@@ -137,13 +137,13 @@ def managed_host_capability(runtime_root: Path | None = None, *, verify_installa
     }
 
 
-def ark_ma_chat_capability() -> dict[str, Any]:
+def ark_ma_chat_capability(*, runtime_root: Path | None = None) -> dict[str, Any]:
     """Live readiness row for Ark Managed Agent sessions (default-off until configured)."""
     return {
         "agent_id": ARK_MA_CHAT_AGENT_ID,
         "display_name": ARK_MA_CHAT_DISPLAY_NAME,
         "adapter_kind": ARK_MA_CHAT_ADAPTER_KIND,
-        **ark_ma_chat_readiness(),
+        **ark_ma_chat_readiness(runtime_root=runtime_root),
         "streaming": True,
         "resume": True,
         "interrupt": True,
@@ -288,6 +288,6 @@ def builtin_chat_endpoints(
             "source": "builtin",
         },
         managed_host_capability(runtime_root),
-        ark_ma_chat_capability(),
+        ark_ma_chat_capability(runtime_root=runtime_root),
         *oar_chat_endpoints(include_unavailable=include_unavailable_oar),
     ]

@@ -5,6 +5,8 @@ from collections.abc import Callable, Mapping
 from itertools import product
 from typing import TYPE_CHECKING
 
+from ...hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE
+
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeController
     from ...chat_store import ChatSessionStore
@@ -14,10 +16,15 @@ LEGACY_FALLBACK = "本轮任务尚未完成；执行状态已保留。"
 # Older execution receipts carry this public binding diagnostic only as text.
 # Translate only the known literal. Arbitrary executor errors may be private.
 _LEGACY_LINEAGE_ERROR = "host-bound routes require goal, agent, todo, and action-hash lineage"
+# A model the executor cannot serve is a typed host error. A reader sees the
+# cause and the repair; the recorded effect facts stay as they were.
+_UNSUPPORTED_MODEL_CAUSE = "执行器当前不支持会话所选的模型。"
+_UNSUPPORTED_MODEL_NEXT_STEP = "请为该执行器换一个当前账户可用的模型，或修正它的默认模型后再继续。"
 
 
 def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     kind = result.get("result_kind")
+    unsupported_model = result.get("error_code") == UNSUPPORTED_MODEL_ERROR_CODE
     if result.get("status") == "stopped" and kind == "wait":
         return "本轮等待后续执行条件。"
     if result.get("status") == "stopped" and kind == "user_action_required":
@@ -28,6 +35,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         not result.get("error_code") and result.get("error") == _LEGACY_LINEAGE_ERROR
     ):
         summary = "本轮执行失败。无法将宿主请求绑定到目标、员工、任务和对应动作。"
+    elif unsupported_model:
+        summary = "本轮执行失败。" + _UNSUPPORTED_MODEL_CAUSE
     elif result.get("ok") is False:
         summary = "本轮执行失败。"
     else:
@@ -50,7 +59,7 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         summary += "原回合的执行日志不可用。"
     if not facts:
         summary += "无法确认执行器调用和任务写回情况。"
-    return summary
+    return summary + (_UNSUPPORTED_MODEL_NEXT_STEP if unsupported_model else "")
 
 
 # A history read must not open every Turn file. These exact generated copies

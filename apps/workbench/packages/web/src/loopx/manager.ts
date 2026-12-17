@@ -167,6 +167,19 @@ export interface ManagerAdapter {
   available: boolean;
   unavailableReason: string | null;
   executable: string | null;
+  environmentVariable?: string | null;
+  /** OAR runtimes: installed, but ordinary Chat stays fail-closed; managed Goal sessions only. */
+  managedGoalOnly?: boolean;
+}
+
+/** Why this adapter cannot take the steward channel right now, for honest disabled rows. */
+export function managerAdapterBlock(adapter: ManagerAdapter):
+  { kind: 'managedGoalOnly' } | { kind: 'notInstalled'; executable: string } | { kind: 'needEnv'; variable: string } | { kind: 'unavailable' } | null {
+  if (adapter.available) return null;
+  if (adapter.managedGoalOnly) return { kind: 'managedGoalOnly' };
+  if (adapter.unavailableReason === 'executable_not_found') return { kind: 'notInstalled', executable: adapter.executable ?? '' };
+  if (adapter.unavailableReason === 'api_key_not_set') return { kind: 'needEnv', variable: adapter.environmentVariable ?? '' };
+  return { kind: 'unavailable' };
 }
 
 export interface ManagerCapabilities {
@@ -358,6 +371,8 @@ export async function readManagerCapabilities(
         available: row.available === true,
         unavailableReason: typeof row.unavailable_reason === 'string' ? row.unavailable_reason : null,
         executable: typeof row.executable === 'string' ? row.executable : null,
+        environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
+        managedGoalOnly: row.source === 'builtin_oar',
       });
     }
     const excluded = failedAgentId ?? selectedAgentId;
