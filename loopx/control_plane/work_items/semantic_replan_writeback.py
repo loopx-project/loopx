@@ -587,6 +587,7 @@ def qualify_replan_writeback(
         progress_observation=progress_observation,
         agent_vision=agent_vision,
         history_runs=newest_first_runs,
+        bound_work_todo_id=settlement_todo_id if guard_scoped and guard_semantic_replan_obligation_id else None,
         recovering_writeback_path=recovering_writeback_path,
         open_runnable_advancement_count=todo_scoped_runnable_advancement_count(
             agent_todos, agent_id=safe_agent_id,
@@ -846,6 +847,8 @@ def qualify_refresh_replan_writeback(
         replan_source_route=replan_source_route, replan_explore_reader=replan_explore_reader,
         goal_ref=goal_ref,
     )
+    if (agent_vision or {}).get("periodic_review") is not None and not (semantic_delta or {}).get("periodic_review"):
+        raise ValueError("periodic_review must match a qualified periodic work receipt")
     if recorded_stride_meta_goal({"agent_vision": agent_vision}) is not None and (
         not semantic_delta or "fresh_vision_path_outcome" not in semantic_delta.get("satisfying_outcomes", [])
     ):

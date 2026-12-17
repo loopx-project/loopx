@@ -9,7 +9,7 @@ import { TODO_COMPLETION_RECOVERIES } from "../todos/completion_state.ts";
 import { id as todoId, readResume, taskClass } from "../todos/read_codec.ts";
 import { indexInferredSuccessors } from "../todos/succession.ts";
 import { readBlockedReviewRevision, UNCONDITIONED_BLOCKED_BACKLOG } from "../todos/backlog_hygiene.ts";
-import {isLiveStrideDecisionSchema, normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
+import {periodicReviewChoice, isLiveStrideDecisionSchema, normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
 import { projectProgressDelta } from "./progress_delta.ts";
 
 const PROGRESS_OUTCOMES = [
@@ -187,6 +187,13 @@ function isExternalReview(obligation: JsonObject): boolean {
 // cannot opt an obligation out of the review.
 const STRIDE_REVIEW_TRIGGERS = new Set(["periodic_review_due", "typed_progress_repeat",
   "no_progress_streak", "repeated_action_loop", "external_progress_review_drift"]);
+function onlyPeriodic(obligation: JsonObject): boolean {
+  const kinds = triggerKinds(obligation);
+  return kinds.length === 1 && kinds[0] === "periodic_review_due" &&
+    (obligation.trigger_count === undefined && obligation.omitted_trigger_kind_counts === undefined ||
+      hasCompleteReceiptTriggers(obligation));
+}
+
 function requiresStrideDecision(obligation: JsonObject): boolean {
   return triggerKinds(obligation).some(kind => STRIDE_REVIEW_TRIGGERS.has(kind));
 }
@@ -839,15 +846,26 @@ export function projectReplanSemantics(value: unknown): JsonObject {
             "Write back and spend with the original settlement_plan identity, not a later obligation.",
         }};
     }
+    const offerChoice = request.normal_delivery_allowed === true && onlyPeriodic(obligation) &&
+      Boolean(strideControl.reference_context_id);
     if (requiresStrideDecision(obligation)) {
       const contract = object(writeback.writeback_contract);
       writeback.cli_semantic_args = VISION_CLI_ARGS;
       writeback.writeback_contract = {...contract,
         preferred_input: "evidence_linked_vision_path",
-        required_fields: [...new Set([...strings(contract.required_fields), "agent_vision.stride_decision"])],
+        required_fields: [...strings(contract.required_fields).filter(field => field !== "agent_vision.stride_decision"),
+          offerChoice ? "agent_vision.periodic_review" : "agent_vision.stride_decision"],
         path_outcomes: [...FRESH_PATH_DISPOSITIONS, "stop"],
-        rule: "This cadence or observed-stall review must record a current evidence-linked stride_decision before any typed progress, successor, blocker or terminal outcome can settle it. " +
-          String(contract.rule ?? "")};
+        ...(offerChoice ? {
+          periodic_review: {reference_context_id: strideControl.reference_context_id,
+            reference_obligation_id: obligation.obligation_id, options: [true, false]},
+          rule: "Choose once in agent_vision.periodic_review. Copy both reference IDs from stride_control. " +
+            "review=false: retain this active Todo with evidence-linked path_delta continue/no_change and omit stride_decision. " +
+            "review=true: review now with stride_decision even if retaining the route. Keep all gates and settle this Turn once.",
+        } : {
+          rule: "This cadence or observed-stall review must record a current evidence-linked stride_decision before any typed progress, successor, blocker or terminal outcome can settle it. " +
+            String(contract.rule ?? ""),
+        })};
     }
     return {required_any_of: required, planning_guidance: REPLAN_PLANNING_GUIDANCE,
       stride_control: strideControl,
@@ -866,7 +884,15 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const [strideDecision] = normalizeStrideDecision(vision.stride_decision);
   const hasMetaGoal = strideDecision?.meta_goal != null;
   const selectedComparison = object(strideDecision?.explore_review).selected_candidate != null;
-  const requiredStrideReview = requiresStrideDecision(obligation);
+  const choice = periodicReviewChoice(vision.periodic_review);
+  const retained = request.bound_work_todo_id;
+  if (choice && (!onlyPeriodic(obligation) || typeof retained !== "string" || !retained ||
+      choice.reference_obligation_id !== obligation.obligation_id ||
+      choice.reference_context_id !== context.context_id)) {
+    throw new EffectRuntimeRequestError("periodic_review requires the current periodic-only Todo guard and review context");
+  }
+  const continueWork = choice?.review === false;
+  const requiredStrideReview = !continueWork && requiresStrideDecision(obligation);
   const pathOutcome = String(path.outcome ?? "").trim();
   const evidenceLinkedPath = Boolean(String(patch.acceptance_summary ?? "").trim() &&
     (FRESH_PATH_DISPOSITIONS.has(pathOutcome) || pathOutcome === "stop") && strings(path.evidence_refs).length);
@@ -879,8 +905,15 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   // reviews and evidence-driven replans keep their own settlement rules.
   const emptyAdvancementFrontier = freshPath && request.open_runnable_advancement_count === 0 &&
     triggerKinds(obligation).some(kind => kind === "periodic_review_due" || kind === "long_todo_chain");
+  const runnableCount = request.open_runnable_advancement_count;
+  if (continueWork && (strideDecision || !freshPath ||
+      typeof runnableCount !== "number" || !Number.isSafeInteger(runnableCount) || runnableCount < 1 ||
+      !["continue", "no_change"].includes(pathOutcome) || vision.state !== "active" ||
+      !strings(vision.todo_delta).includes("retain:" + retained))) {
+    throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained Todo without a stride_decision");
+  }
   const independentStride = isLiveStrideDecisionSchema(strideDecision?.schema_version);
-  const missingStride = (freshPath || requiredStrideReview) &&
+  const missingStride = !continueWork && (freshPath || requiredStrideReview) &&
     (!strideDecision || !independentStride);
   const missingStridePath = (requiredStrideReview && !evidenceLinkedPath) || (hasMetaGoal && !freshPath);
   const staleStride = !!strideDecision &&
@@ -931,6 +964,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   return {
     schema_version: "replan_semantic_delta_v0", accepted: satisfying.length > 0,
     outcomes, satisfying_outcomes: satisfying, required_any_of: required,
+    ...(choice && satisfying.length ? {periodic_review: choice} : {}),
     observation_fingerprint: observation.observation_fingerprint ?? null,
     // The write-time owner already resolved this complete basis. Return it on
     // a same-obligation mismatch instead of asking the consumer to guess a new

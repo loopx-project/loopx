@@ -240,10 +240,13 @@ def _normalized_window(window: Iterable[PayloadView] | None) -> list[Payload]:
     return normalized
 
 
-def replan_writeback_requirements(obligation: PayloadView) -> Payload:
+def replan_writeback_requirements(obligation: PayloadView, *, normal_delivery_allowed: bool = False) -> Payload:
     """Adapt the shared typed discharge policy for CLI and host projection."""
     try:
-        result = project_replan_semantics({"operation": "requirements", "obligation": dict(obligation)})
+        result = project_replan_semantics({
+            "operation": "requirements", "obligation": dict(obligation),
+            "normal_delivery_allowed": normal_delivery_allowed,
+        })
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping):
@@ -347,6 +350,7 @@ def semantic_delta_from_writeback(
     history_runs: Iterable[PayloadView] | None = None,
     recovering_writeback_path: str | None = None,
     open_runnable_advancement_count: int | None = None,
+    bound_work_todo_id: str | None = None,
 ) -> Payload:
     """Qualify concrete typed writeback evidence against one obligation."""
     runs: Sequence[PayloadView] | None = (
@@ -402,6 +406,7 @@ def semantic_delta_from_writeback(
         result = project_replan_semantics({
             "operation": "qualify", "obligation": dict(obligation),
             "progress_source": progress_source, "agent_vision": vision,
+            "bound_work_todo_id": bound_work_todo_id,
             **({"stride_review_evidence": source_review} if source_review is not None else {}),
             **(
                 {"open_runnable_advancement_count": int(open_runnable_advancement_count)}
@@ -445,12 +450,13 @@ def build_replan_context(
 def build_replan_action_packet(
     obligation: PayloadView, *, goal_id: str | None = None,
     agent_id: str | None = None, bounded_research_frontier: PayloadView | None = None,
+    normal_delivery_allowed: bool = False,
 ) -> Payload:
     settlement_packet = obligation.get("settlement_action_packet")
     if isinstance(settlement_packet, Mapping):
         return dict(settlement_packet)
     context = _validated_replan_context(obligation)
-    requirements = replan_writeback_requirements(obligation)
+    requirements = replan_writeback_requirements(obligation, normal_delivery_allowed=normal_delivery_allowed)
     raw_gap = (
         bounded_research_frontier.get("selected_gap")
         if isinstance(bounded_research_frontier, Mapping)

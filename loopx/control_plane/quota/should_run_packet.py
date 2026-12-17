@@ -1467,6 +1467,7 @@ def _build_active_quota_payload(
         payload["autonomous_replan_obligation"] = obligation
         payload["replan_action_packet"] = build_replan_action_packet(
             obligation,
+            normal_delivery_allowed=route.normal_delivery_allowed,
             goal_id=prepared.safe_goal_id,
             agent_id=(
                 quota_decision_agent_id(payload) or prepared.requested_agent_id
