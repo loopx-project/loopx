@@ -177,7 +177,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { canContinueLaunch, defaultGoalPermission, goalOf, hasLinkedReceiver, LoopxError, type AgentHandoff, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { canContinueLaunch, canContinueLaunchPermission, defaultGoalPermission, goalOf, hasLinkedReceiver, isReviewedLaunchLimits, LoopxError, type AgentHandoff, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -3776,8 +3776,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     ) : !selected && draftMain ? (() => {
       const continueLimits = launchLimits ?? reviewedLimits;
       const continueAvailable = canContinueLaunch(continueLimits, draftGoalLevel, hasMedia, text);
-      const continueReason = draftGoalLevel !== 'workspace_auto'
-        ? t('loopx.goal.autoContinuePermissionHint')
+      const continueReason = !canContinueLaunchPermission(continueLimits, draftGoalLevel)
+        ? t(isReviewedLaunchLimits(continueLimits) ? 'loopx.goal.autoContinueReadOnlyHint' : 'loopx.goal.autoContinuePermissionHint')
         : hasMedia
           ? t('loopx.goal.autoContinueMediaHint')
           : t('loopx.goal.autoContinueUnavailableHint');
@@ -5163,7 +5163,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 <>
                   <span className="empty-main-mark" aria-hidden="true"><LoopCycleIcon state="running" size={40} /></span>
                   <h2>{t('mainConv.emptyHeadingShort')}</h2>
-                  <LoopStarters launchLimits={draftContinue ? launchLimits : undefined} api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
+                  <LoopStarters launchLimits={draftContinue ? launchLimits : undefined} reviewedLimits={draftContinue ? reviewedLimits : undefined} api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
                     permissionFor={prefill => prefill.initialPermission && goalCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftGoalLevel}
                     onCreated={created => {
                       if (created.unconfirmed) setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: created.threadId });

@@ -3788,6 +3788,7 @@ export const ja: Messages = {
   'loopx.goal.autoContinueReviewedHint': '既定でオン · 開始前に無サンドボックス範囲を確認',
   'loopx.goal.autoContinueOffHint': 'オフ · ローカル単発会話として開始',
   'loopx.goal.autoContinuePermissionHint': '自動継続にはワークスペース書き込み権限が必要です',
+  'loopx.goal.autoContinueReadOnlyHint': '読み取り専用では自動継続を利用できません',
   'loopx.goal.autoContinueMediaHint': 'メディア添付時はローカル会話として開始します',
   'loopx.goal.autoContinueUnavailableHint': '現在の入力では自動継続を利用できません',
   'loopx.goal.singleTurnChip': '単発のみ',
