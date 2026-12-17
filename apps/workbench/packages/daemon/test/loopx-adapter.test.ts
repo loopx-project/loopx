@@ -47,6 +47,38 @@ test('state reads are shared, remembered briefly and never cache a failure', asy
   assert.equal(reads, 4);
 });
 
+test('refresh waits for a new observation and shares it across callers behind the same read', async () => {
+  let reads = 0;
+  const cache = new GoalStateCache(async () => {
+    reads++;
+    return projectGoalState(payload({ activation_state: reads === 1 ? 'active' : 'stopped' }), 'g1');
+  });
+  const older = cache.get('g1');
+  const fresh = Array.from({ length: 10 }, () => cache.get('g1', true));
+  const follower = cache.get('g1');
+  assert.equal(reads, 1);
+  assert.equal((await older).activation, 'active');
+  for (const state of await Promise.all([...fresh, follower])) assert.equal(state.activation, 'stopped');
+  assert.equal((await cache.get('g1')).activation, 'stopped');
+  assert.equal(reads, 2);
+});
+
+test('an earlier failure cannot veto a queued refresh and a failed refresh drops the cache', async () => {
+  let reads = 0;
+  const cache = new GoalStateCache(async () => {
+    if (++reads % 2) throw new Error('unavailable');
+    return projectGoalState(payload(), 'g1');
+  });
+  const previous = cache.get('g1');
+  const current = cache.get('g1', true);
+  await assert.rejects(previous, /unavailable/);
+  assert.equal((await current).activation, 'active');
+  const failed = cache.get('g1', true);
+  await assert.rejects(failed, /unavailable/);
+  assert.equal((await cache.get('g1')).activation, 'active');
+  assert.equal(reads, 4);
+});
+
 test('every Goal agent may write; read only needs an agent that asks first', () => {
   const agent = (id: string, permissionModes: string[]) => ({ id, capabilities: { permissionModes } }) as unknown as GoalAdapter;
   const codex = agent('codex', ['ask', 'auto_edit', 'full_access']);

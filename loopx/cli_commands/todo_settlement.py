@@ -26,9 +26,9 @@ from ..control_plane.quota.settlement import (
     SettlementIdentity,
     SettlementStepKind,
     attach_settlement_progress,
+    attach_settlement_receipt,
     build_receipt_bound_cli_settlement_plan,
     read_heartbeat_settlement,
-    settlement_result_payload,
     settlement_step_command,
 )
 from ..control_plane.runtime.time import chronology_key
@@ -551,12 +551,8 @@ def reconcile_todo_complete_settlement(
         if args.no_follow_up and settlement_identity is not None
         else settlement_readback.identity
     )
-    payload["settlement_result"] = settlement_result_payload(settlement_result)
-    if settlement_result.failure is not None:
-        payload["ok"] = False
-        payload["receipt_repair_required"] = True
-        payload["error"] = settlement_result.failure.reason
-    elif not args.no_follow_up:
+    attach_settlement_receipt(payload, settlement_result)
+    if settlement_result.failure is None and not args.no_follow_up:
         attach_settlement_progress(
             payload,
             settlement_readback,

@@ -26,7 +26,7 @@ import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, openGoalStewardSession, openManagerSession,
+  hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   streamManagerEvents, switchManagerAgent,
@@ -1176,7 +1176,7 @@ export function StewardConversation({
   );
   const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
-  const groupedMessages = messages ? groupStewardMessages(messages) : null;
+  const groupedMessages = messages ? groupStewardMessages(managerCardMessages(messages)) : null;
   const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd);
   const handleEntityOpen = (target: EntityTarget) => {
     if (onOpenEntity) {

@@ -7,7 +7,50 @@ from pathlib import Path
 from typing import Any
 from ..control_plane.effect_runtime import effect_runtime_result
 from ..history import load_registry
-from ..paths import resolve_runtime_root
+from ..paths import resolve_runtime_root, validate_goal_id_path_segment
+
+
+def _require_directory_candidate(path: Path, label: str) -> Path:
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"{label} must not be a broken symbolic link")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{label} must be a directory path, not a regular file")
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.exists():
+            raise ValueError(f"{label} must not traverse a broken symbolic link")
+        if parent.exists():
+            if not parent.is_dir():
+                raise ValueError(
+                    f"{label} parent must be a directory path, not a regular file"
+                )
+            break
+    return path
+
+
+def _validate_runtime_root_inputs(
+    registry: dict[str, Any],
+    runtime_root_arg: str | None,
+    *,
+    registry_path: Path,
+) -> Path:
+    if runtime_root_arg is not None:
+        if not str(runtime_root_arg).strip():
+            raise ValueError("--runtime-root must be a non-empty path")
+        label = "--runtime-root"
+    else:
+        raw_common = registry.get("common_runtime_root")
+        if raw_common is not None and (
+            not isinstance(raw_common, str) or not raw_common.strip()
+        ):
+            raise ValueError("registry common_runtime_root must be a non-empty string")
+        label = "runtime_root"
+    try:
+        root = resolve_runtime_root(
+            registry, runtime_root_arg, registry_path=registry_path
+        )
+    except RuntimeError as exc:
+        raise ValueError(f"{label} home directory could not be resolved") from exc
+    return _require_directory_candidate(root, label)
 
 
 def _render_automation_cadence(result: dict[str, Any]) -> str:
@@ -85,17 +128,24 @@ def handle_automation_cadence_command(
     if args.command != "automation-cadence":
         return None
     try:
+        raw_registry = getattr(args, "registry", None)
+        if raw_registry is not None and not str(raw_registry).strip():
+            raise ValueError("--registry must be a non-empty path")
+        goal_id = validate_goal_id_path_segment(args.goal_id)
         registry = load_registry(registry_path)
-        if args.goal_id not in {g.get("id") for g in registry.get("goals", [])}:
+        registered_ids = {
+            g.get("id") for g in registry.get("goals", []) if isinstance(g, dict)
+        }
+        if goal_id not in registered_ids:
             raise ValueError("automation cadence requires a registered Goal")
-        root = resolve_runtime_root(
+        root = _validate_runtime_root_inputs(
             registry, runtime_root_arg, registry_path=registry_path
         )
         change = args.min_interval_minutes is not None
         if not change and (
             args.execute
             or args.approve_reduction
-            or args.owner_reference
+            or args.owner_reference is not None
             or args.expected_revision is not None
         ):
             raise ValueError("configuration flags require --min-interval-minutes")
@@ -103,7 +153,7 @@ def handle_automation_cadence_command(
             "quota.automation_cadence.manage",
             {
                 "runtime_root": str(root),
-                "goal_id": args.goal_id,
+                "goal_id": goal_id,
                 "agent_id": args.agent_id,
                 "automation_id": args.automation_id,
                 "operation": "configure" if change else "read",

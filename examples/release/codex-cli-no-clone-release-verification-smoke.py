@@ -247,6 +247,7 @@ def main() -> None:
                 "LOOPX_RELEASES_DIR": str(releases_dir),
                 "LOOPX_SHELL_PROFILE": str(home / ".profile"),
                 "LOOPX_ARCHIVE_URL": f"file://{archive}",
+                "LOOPX_INSTALL_DESKTOP_APP": "0",
                 "LOOPX_INSTALL_CANARY": "0",
                 "LOOPX_INSTALL_WORKBENCH": "0",
                 "LOOPX_PYTHON": sys.executable,

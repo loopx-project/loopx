@@ -179,12 +179,27 @@ function backoffDetail(profile: HintProfile, cadence: Cadence, decision: Schedul
     reset_action: "clear_progression_index_apply_initial_rrule", automation_update_scope: "rrule_only_preserve_body_name_status"};
 }
 
-function appAutomation(decision: SchedulerBackoffTransitionResult, cadence: Cadence, identity: HintIdentity, stateKey: unknown): JsonObject {
-  const apply = decision.host_transition === "apply_required", match = decision.host_transition === "host_match_ack_required";
+function schedulerAckAgentId(payload: JsonObject): string | null {
+  const goalId = typeof payload.goal_id === "string" ? payload.goal_id.trim() : "";
+  const rawAgent = jsonObject(payload.agent_identity)?.agent_id;
+  const agentId = typeof rawAgent === "string" ? rawAgent.trim() : "";
+  return goalId && agentId ? agentId : null;
+}
+
+function appAutomation(
+  decision: SchedulerBackoffTransitionResult,
+  cadence: Cadence,
+  identity: HintIdentity,
+  stateKey: unknown,
+  ackCapable: boolean,
+): JsonObject {
+  const apply = decision.host_transition === "apply_required";
+  const match = ackCapable && decision.host_transition === "host_match_ack_required";
+  const ackNeeded = ackCapable && (apply || match);
   const suppressed = decision.host_transition === "recorded_failure_suppressed";
   const backoff: JsonObject = {schema_version: "app_automation_stateful_backoff_v0", state_key: stateKey, identity_signature: identity.identity_signature,
     reset_token: identity.reset_token, progression_index: decision.current_index, current_rrule: decision.current_rrule,
-    apply_needed: apply, ack_needed: apply || match, state_status: suppressed ? "host_update_failure_suppressed" : decision.state_status};
+    apply_needed: apply, ack_needed: ackNeeded, state_status: suppressed ? "host_update_failure_suppressed" : decision.state_status};
   if (decision.host_update_failures.length) backoff.host_update_failures = structuredClone(decision.host_update_failures);
   if (decision.recorded_host_failure) backoff.host_update_failure = {...decision.recorded_host_failure};
   if (decision.observed_host_rrule) backoff.host_observation = {source: "quota_should_run_host_observation", current_rrule: decision.observed_host_rrule,
@@ -193,14 +208,18 @@ function appAutomation(decision: SchedulerBackoffTransitionResult, cadence: Cade
     unchanged_poll_backoff_multiplier: 2, example_progression_minutes: cadence.app,
     apply: apply ? "update_automation_cadence_if_possible" : suppressed ? "none_recorded_host_failure" : "none_already_applied",
     host_tool: "automation_update", host_action: apply ? "update_current_heartbeat_rrule" : suppressed ? "none_recorded_host_failure" : match ? "ack_observed_rrule_without_update" : "none",
-    host_action_contract: apply ? "automation_update_rrule_then_quota_scheduler_ack" : suppressed ? "skip_automation_update_for_recorded_host_failure" : match ? "quota_scheduler_ack_from_matching_host_observation" : "skip_automation_update_when_apply_needed_false",
+    host_action_contract: apply
+      ? (ackCapable ? "automation_update_rrule_then_quota_scheduler_ack" : "automation_update_rrule_without_quota_scheduler_ack")
+      : suppressed ? "skip_automation_update_for_recorded_host_failure"
+      : match ? "quota_scheduler_ack_from_matching_host_observation"
+      : "skip_automation_update_when_apply_needed_false",
     rrule_source: apply ? "scheduler_hint.app_automation.recommended_rrule" : null, stateful_backoff: backoff, no_spend_for_cadence_change: true};
 }
 
 function hostFacts(request: JsonObject, profile: HintProfile, decision: SchedulerBackoffTransitionResult, scope: JsonObject): JsonObject | null {
-  const payload = request.payload as JsonObject, agent = jsonObject(payload.agent_identity)?.agent_id;
-  if (!payload.goal_id || !agent) return null;
-  return {schema_version: "loopx_scheduler_heartbeat_host_facts_v0", goal_id: String(payload.goal_id), agent_id: String(agent),
+  const payload = request.payload as JsonObject, agent = schedulerAckAgentId(payload);
+  if (!agent) return null;
+  return {schema_version: "loopx_scheduler_heartbeat_host_facts_v0", goal_id: String(payload.goal_id), agent_id: agent,
     ...scope, progression_index: decision.current_index, progression_minutes: scope.progression_minutes,
     expected_rrule: decision.current_rrule, cadence_class: profile.cadence_class, stale_tolerance_minutes: 2,
     generated_at: request.generated_at, ack_needed: ["apply_required", "host_match_ack_required"].includes(decision.host_transition),
@@ -209,8 +228,8 @@ function hostFacts(request: JsonObject, profile: HintProfile, decision: Schedule
 
 function attachAppFollowups(app: JsonObject, request: JsonObject, facts: JsonObject | null): void {
   const payload = request.payload as JsonObject, backoff = app.stateful_backoff as JsonObject;
-  const agent = jsonObject(payload.agent_identity)?.agent_id;
-  if (!payload.goal_id || !agent) return;
+  const agent = schedulerAckAgentId(payload);
+  if (!agent) return;
   const scope = {goal_id: payload.goal_id, agent_id: agent, surface: facts?.surface ?? "codex_app", state_key: backoff.state_key,
     available_capabilities: request.available_capabilities ?? (Array.isArray(jsonObject(payload.capability_gate)?.available) ? jsonObject(payload.capability_gate)?.available : [])};
   const observed = request.effective_host_rrule;
@@ -257,7 +276,8 @@ function buildCadenceHint(request: CompleteHintRequest, selected: HintProfile): 
   const applicable = context.app_automation_applicability === "applicable" || context.codex_app_applicability === "applicable";
   const surface = applicable ? context.host_surface : "codex_app";
   const stateKey = state.state_key || APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY;
-  const app = appAutomation(decision, cadence, identity, stateKey);
+  const ackCapable = schedulerAckAgentId(payload) !== null;
+  const app = appAutomation(decision, cadence, identity, stateKey, ackCapable);
   if (cadence.floor) {
     app.execution_interval_policy = payload.automation_cadence;
     app.guarantee = cadence.guarantee;
@@ -428,6 +448,13 @@ function stoppedHint(context: JsonObject, cause: JsonObject): JsonObject {
 }
 
 function pausedHint(context: JsonObject, mode: string): JsonObject {
+  if (mode === "host_turn_interrupted") {
+    return stoppedHint(context, {cadence: mode, reason_code: mode,
+      reason: "previous Codex App turn was interrupted by Stop; recurring host automation must stop until explicit user resume",
+      spend: "no quota spend for host-interrupted automation shutdown",
+      resume: "explicit user message or heartbeat resume",
+      unchanged_spend: "no quota spend while waiting for explicit resume after host stop"});
+  }
   const stopped = mode === "goal_stopped";
   return stoppedHint(context, {cadence: mode, reason_code: mode,
     reason: stopped ? "Goal lifecycle is stopped by owner; recurring host automation must stop until the Goal is explicitly resumed"
@@ -493,7 +520,7 @@ function completeHint(request: CompleteHintRequest): JsonObject {
   const payload = requireJsonObject(request.payload, "quota hint facts");
   if (context.valid !== true) return invalidContextHint(context);
   const mode = schedulerQuotaContext(payload).recommended_mode;
-  if (mode === "goal_stopped" || mode === "quota_paused") return pausedHint(context, mode);
+  if (mode === "goal_stopped" || mode === "quota_paused" || mode === "host_turn_interrupted") return pausedHint(context, mode);
   if (!jsonObject(request.arbitration)) throw new EffectRuntimeRequestError("scheduler arbitration must come from the interaction projection");
   const arbitration = request.arbitration as JsonObject;
   const waiting = automaticCadenceWait(payload, arbitration, context);

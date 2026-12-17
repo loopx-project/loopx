@@ -83,8 +83,11 @@ async function gatewayModels(url: string, headers: Record<string, string>, env: 
       if (!showClaudeGatewayModel(model)) continue;
       const effort = model.capabilities?.effort;
       const image = model.capabilities?.image_input?.supported;
+      const label = typeof model.display_name === 'string' && model.display_name.trim() ? model.display_name : model.id;
       models.push({
-        id: model.id, label: typeof model.display_name === 'string' && model.display_name.trim() ? model.display_name : model.id,
+        id: model.id, label,
+        // Two models can share a display name, and a name can hide the model behind it.
+        ...(label !== model.id ? { fullName: model.id } : {}),
         ...(model.id === defaultModel ? { isDefault: true } : {}),
         ...(effort ? { efforts: CLAUDE_EFFORTS.filter(level => typeof effort[level] === 'object' && effort[level].supported === true) } : {}),
         ...(typeof image === 'boolean' ? { images: image } : {}),

@@ -75,9 +75,9 @@ def _steers_active_pre_lane_lobby_turn(
 
 def _antigravity_cascade_running(cascade_id: str) -> bool:
     """Return True only when a live Antigravity cascade still reports RUNNING."""
-    from ...capabilities.native_chat import antigravity_adapter
+    from ...capabilities.native_chat.antigravity_discovery import probe_cascade_running
 
-    return antigravity_adapter.probe_cascade_running(cascade_id)
+    return probe_cascade_running(cascade_id)
 
 
 def _lobby_session_busy(store: Any, channel_id: str) -> bool:

@@ -5,11 +5,13 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..agent_onboarding import (
+    SCHEMA_VERSION as AGENT_ONBOARDING_SCHEMA_VERSION,
     build_agent_onboarding_packet,
     render_agent_onboarding_markdown,
 )
 from ..bootstrap_command_pack import (
     SCHEMA_VERSION as BOOTSTRAP_COMMAND_PACK_SCHEMA_VERSION,
+    BootstrapInputValidationError,
     GoalCapabilityUnavailable,
     build_loopx_bootstrap_command_pack,
     render_loopx_bootstrap_command_pack_markdown,
@@ -89,6 +91,14 @@ def handle_agent_onboard_command(
     except AgentTypeError as exc:
         print_payload(exc.to_payload(), args.format, render_agent_onboarding_markdown)
         return 2
+    except BootstrapInputValidationError as exc:
+        payload = {
+            "ok": False,
+            "schema_version": AGENT_ONBOARDING_SCHEMA_VERSION,
+            "error": str(exc),
+        }
+        print_payload(payload, args.format, render_agent_onboarding_markdown)
+        return 2
     print_payload(payload, args.format, render_agent_onboarding_markdown)
     return 0
 
@@ -116,7 +126,7 @@ def handle_loopx_bootstrap_command_pack_command(
             runtime_root_arg=runtime_root_arg,
             explicit_project_registry=explicit_project_registry,
         )
-    except GoalCapabilityUnavailable as exc:
+    except (GoalCapabilityUnavailable, BootstrapInputValidationError) as exc:
         payload = {
             "ok": False,
             "schema_version": BOOTSTRAP_COMMAND_PACK_SCHEMA_VERSION,

@@ -1467,6 +1467,8 @@ export interface ModelOption {
   label: string;
   /** Short note from the agent, such as the concrete version behind an alias. */
   description?: string;
+  /** What tells this model from another that carries the same label, such as a gateway's model ID. Left out when it adds nothing to the label. */
+  fullName?: string;
   /** How busy this model is right now; above 100 means overloaded. */
   loadPercent?: number;
   /** Total queued requests. Null means unavailable, not zero; absent means no queue metadata. */

@@ -126,14 +126,23 @@ p.add_argument("--release-evidence-out")
 args = p.parse_args()
 assert "PYTEST_ADDOPTS" not in os.environ and "LOOPX_VERIFY_BIN" not in os.environ
 root = Path(__file__).resolve().parents[1]
+with (root.parent / "invocations").open("a", encoding="utf-8") as log:
+    print(args.pack, file=log)
 def head(path):
     return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-item = pack_evidence(args.pack, head(args.core_repo), head(root))
-Path(args.release_evidence_out).write_text(json.dumps(item))
+fault = (root / "fault").read_text() if (root / "fault").exists() else ""
+requested = args.pack
+if fault == "swap":
+    requested = {"loopx-held-out-eval": "loopx-held-out-bench",
+                 "loopx-held-out-bench": "loopx-held-out-eval"}.get(requested, requested)
+raw = json.dumps(pack_evidence(requested, head(args.core_repo), head(root)))
+if fault == "conflict":
+    raw = raw.replace('"failed_count": 0', '"failed_count": 1, "failed_count": 0')
+Path(args.release_evidence_out).write_text(raw)
 print("private-output", file=sys.stderr)
-if (root / "interrupt").is_file():
+if fault == "interrupt":
     raise SystemExit(1)
-if (root / "move").is_file():
+if fault == "move":
     (root / "changed").touch()
 ''', encoding="utf-8")
 
@@ -150,7 +159,11 @@ if (root / "move").is_file():
     seal(core)
     pin = seal(pack)
 
-    def run(revision: str | None, success: bool) -> None:
+    invocations = tmp_path / "invocations"
+    packs = ["loopx-core-deep", "loopx-held-out-eval", "loopx-held-out-bench"]
+
+    def run(revision: str | None, success: bool, *, attempts: int = 0) -> None:
+        invocations.unlink(missing_ok=True)
         outcome = subprocess.run([
             sys.executable, str(ROOT / "scripts/qualify_release_commit.py"),
             "--repo-root", str(core), "--output-dir", str(output),
@@ -161,8 +174,9 @@ if (root / "move").is_file():
         assert "private-output" not in outcome.stdout + outcome.stderr
         if not revision:
             assert "--verify-tree-revision" in outcome.stderr
-            assert "Running offline VerifyTree pack" not in outcome.stderr
         assert (outcome.returncode == 0) is success, outcome.stderr
+        launched = invocations.read_text(encoding="utf-8").splitlines() if invocations.exists() else []
+        assert launched == (packs if success else packs[:attempts])
         receipt = output / "receipt-verify-tree.json"
         assert receipt.is_file() is success
         if success:
@@ -185,9 +199,9 @@ if (root / "move").is_file():
     run("", False)
     run(pin, True)
     run("0" * 40, False)
-    (pack / "interrupt").touch()
-    run(pin, False)
-    run(seal(pack), False)
-    (pack / "interrupt").unlink()
-    (pack / "move").touch()
-    run(seal(pack), False)
+    # A swapped pair of L3 replies still forms a valid set. Bind each one to its invocation.
+    for fault, attempts in (("conflict", 1), ("swap", 2), ("interrupt", 1), ("move", 1)):
+        (pack / "fault").write_text(fault, encoding="utf-8")
+        if fault == "conflict":
+            run(pin, False, attempts=0)  # Dirty pack checkout.
+        run(seal(pack), False, attempts=attempts)

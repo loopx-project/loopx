@@ -1327,6 +1327,20 @@ changes remain subject to the existing owner review.
 解释新增或删除的语义字段，预算调整按下述流程判断；默认 agent-facing 投影变化
 仍遵循既有的 owner review。
 
+When a default CLI surface exceeds its budget, the differential smoke reports
+counts for all overruns and up to three examples in `cli-output-ceiling-deltas`. Match the same row,
+output part (stdout or recovered body) and metric on both revisions. A null
+delta means the base lacks that measurement. A zero delta still fails the
+absolute limit. If POSIX scratch space is restricted, the fixture uses the
+native temporary directory and counts its full path. Compare both revisions
+under the same physical root before attributing growth to the candidate.
+
+默认 CLI 输出超限时，差分检查在 `cli-output-ceiling-deltas` 中汇总全部超限指标并列出最多三个实例。
+两个版本按同一场景、输出部分（标准输出或恢复正文）和指标配对。差值为空表示
+缺少对应基线，差值为零仍须遵守绝对上限。POSIX 临时目录受限时，夹具改用
+系统选定的临时目录，完整路径计入预算。判断候选是否引入增长前，应在相同的
+物理目录下对照两个版本。
+
 The full diagnostic packet remains an explicit drill-down surface. Moving a
 field off the default path is acceptable only when the default still tells the
 agent what to do and how to request the omitted detail.

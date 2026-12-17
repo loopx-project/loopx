@@ -63,6 +63,7 @@ interface RegistryGoalRow {
   id?: string;
   repo?: string;
   status?: string;
+  activation_state?: unknown;
 }
 
 /**
@@ -126,11 +127,15 @@ async function registeredGoals(cli: LoopxCli): Promise<RegistryGoalRow[]> {
   return verifiedRegisteredGoals(result);
 }
 
-export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
-  const matches = (await registeredGoals(cli)).filter(g => g?.id === goalId);
+export async function registeredGoalWorkspace(goalId: string, cli: LoopxCli) {
+  const matches = (await registeredGoals(cli)).filter(g => g.id === goalId);
   if (matches.length !== 1) return null;
-  const repo = matches[0]?.repo;
-  return typeof repo === 'string' && repo ? repo : null;
+  const { repo, activation_state } = matches[0]!;
+  return typeof repo === 'string' && repo ? { root: repo, activation: activation_state } : null;
+}
+
+export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
+  return (await registeredGoalWorkspace(goalId, cli))?.root ?? null;
 }
 
 export interface JoinCoreBindingResult {

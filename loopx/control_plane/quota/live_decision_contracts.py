@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 JsonMap = dict[str, object]
 JsonMapView = Mapping[str, object]
 HostObservationResolver = Callable[..., Mapping[str, object]]
+HostTurnInterruptObserver = Callable[..., Mapping[str, object]]
 BoundedResearchFrontierProjector = Callable[..., Mapping[str, object] | None]
 ProgressReviewContextReader = Callable[[dict[str, object], Path], dict[str, object] | None]
 OperatorInboxUrgencyProjector = Callable[..., dict[str, object]]

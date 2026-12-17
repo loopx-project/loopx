@@ -87,6 +87,27 @@ Run the public fixture with the native report adapter and synthetic model.
 uv run --extra test python -m pytest -q tests/test_native_steward_reports.py -k report_publication_recovery
 ```
 
+## Delegated lease replay (VT-TURN-DRIVER-06)
+
+Run the portable CLI contract and its real Host process check from the checkout:
+
+```sh
+uv run --extra test python -m pytest -q tests/verify_tree/test_nextgen_turn_driver_executor_tree.py -k vt_turn_driver_06
+uv run --extra test python -m pytest -q tests/control_plane/test_leased_host_process.py
+```
+
+On both File and SQLite, renew a lease, release it and acquire the same Todo
+again with the same owner and a new execution key. Replaying the first two
+operations returns the original receipts. After each replay, `task-lease inspect`
+must still report the second execution as active, with its key, epoch and
+version unchanged. Checking only the owner or the active flag misses a stale
+renewal receipt.
+
+The process check exercises the launch boundary. The old Host must leave no
+launch marker after release or reacquisition. Separate healthy and revoked
+Hosts share a real proof interval while using independent authority stores.
+Only the revoked Host should stop at the periodic check.
+
 ## Optional Private Pack Mount Contract (`LOOPX_PRIVATE_VERIFY_TREES_DIR`)
 
 Maintainers with access to `loopx-project/loopx-verify-trees` may mount a local checkout by setting `LOOPX_PRIVATE_VERIFY_TREES_DIR` to the checkout root directory:

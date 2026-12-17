@@ -113,7 +113,12 @@ for (const path of ['daemon/dist/index.js', 'daemon/dist/daemon-main.js', 'daemo
             assert (dest / name).read_bytes() == (source / name).read_bytes()
         return dest, message
 
+    # An upgrade must accept the serial source fingerprint from earlier releases.
+    for index in range(75):
+        (daemon / f"input-{index}.ts").write_text(f"// {index}\n")
+    expected = workbench_bundle.digest(source, [source], source=True)
     first, output = stage("first")
+    assert json.loads((first / workbench_bundle.RECEIPT).read_text())["inputs"]["source"] == expected
     assert "built and verified" in output
     second, output = stage("second", first)
     assert "reused and verified" in output
