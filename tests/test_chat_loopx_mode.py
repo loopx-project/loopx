@@ -666,7 +666,15 @@ def test_squad_does_not_follow_changed_goal_bindings(mode):
         "members": [{"agent_id":"reviewer", "role":"Check", "lesson":""}]},
         work_dir=repo, objective="")["squads"]
     config = repo / ".loopx/config/delegations.json"
-    config.write_text(config.read_text() + "\n")
+    new_config = json.loads(config.read_text())
+    new_config["bindings"][0]["todo_id"] = "updated-review"
+    config.write_text(json.dumps(new_config))
     with pytest.raises(ValueError, match="bindings changed"):
         apply(mode, "start", squad_id=saved["id"])
+    assert service.snapshot(sid)["members"][0]["todo_id"] == "review-task"
+    checked = apply(mode, "configure", settings=settings)
+    assert checked["members"][0]["todo_id"] == "updated-review"
     assert not calls
+    first = apply(mode, "start", squad_id=saved["id"])
+    assert apply(mode, "start", squad_id=saved["id"])["turn_id"] == first["turn_id"]
+    assert len(calls) == 1

@@ -3112,6 +3112,7 @@ export const ja: Messages = {
   'loopx.compare.lines': (n: number) => `${n} 行の差分`,
   'loopx.compare.file': (n: string) => `${n} の成果を選択`,
   'loopx.compare.selected': (n: number) => `${n} / 5 件選択中`,
+  'loopx.lead.recheck': '依頼を再確認',
   'loopx.lead.finished': '実行終了',
   'loopx.lead.verified': '検証済み',
   'loopx.lead.prepared': '準備中',

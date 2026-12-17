@@ -123,7 +123,10 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
       const index = (id: string) => order.get(id) ?? order.size;
       data.deliveries.sort((a, b) => index(a.operation_id) - index(b.operation_id));
       if (!background && !action) setRevision(n => n + 1);
-      if (action?.operation === 'start' || data.executing) setSquad(undefined);
+      if (action?.operation === 'start' || data.executing) {
+        setSquad(undefined);
+        setConfigureAgain(false);
+      }
       setMode(data);
       setError('');
       if (action || mode?.busy !== data.busy) sync();
@@ -166,7 +169,6 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
     if (!mode || !valid || mode.busy || pending || error || mismatch) return;
     const settings = {agent_id:agent, token_budget:amount};
     if (!prepared) { void read({operation:'configure',settings}); return; }
-    setConfigureAgain(false);
     const operation = resume ? 'resume' : 'start';
     const template = operation === 'start' && squad ? {squad_id:squad.id} : {};
     const key = JSON.stringify([session,operation,settings,template]);
@@ -203,6 +205,10 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
       </label>
       {prepared && <div className="gt-roles">
         {mode.members.map(m => <span key={m.id}>{m.agent_id} · {m.todo_id || m.id}</span>)}
+        {!resume && <button className="gt-toggle" type="button" disabled={!valid || pending || mode.busy}
+          onClick={() => void read({operation:'configure', settings:{agent_id:agent, token_budget:amount}})}>
+          <IconRefresh size={14}/>{t('loopx.lead.recheck')}
+        </button>}
       </div>}
       </>}
       {mode.deliveries.length > 0 && <Assignments revision={revision} token={token} session={session} rows={mode.deliveries}

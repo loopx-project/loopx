@@ -1220,6 +1220,7 @@ test('squad templates carry reviewed methods into a new Goal only after checking
   const launches = [];
   const methods = {edge:'检查优惠后的包邮门槛。', split:'用同一小计分别测试一行和两行商品。'};
   let shortRoster = true;
+  let changed = false;
   for (const [i, scope] of goals.entries()) {
     fakeCore.state.goals.get(scope.goalId).members = roster;
     const session = 'coord-' + scope.goalId;
@@ -1253,8 +1254,13 @@ test('squad templates carry reviewed methods into a new Goal only after checking
       }
       if (body.operation === 'configure') {
         Object.assign(snapshot.settings,body.settings);
-        snapshot.members = shortRoster ? members.slice(0,1) : members;
+        snapshot.members = shortRoster ? members.slice(0,1) : changed
+          ? [{...members[0],todo_id:'updated-edge'}, members[1]] : members;
       } else if (body.operation === 'start') {
+        if (!changed) {
+          changed = true;
+          return route.fulfill({status:409,json:{error:'bindings changed'}});
+        }
         launches.push(body);
         Object.assign(snapshot, {enabled:true,native:{status:'complete'},squad_name:saved[0].name,squad_id:saved[0].id});
       } else assert.fail(body.operation);
@@ -1304,6 +1310,13 @@ test('squad templates carry reviewed methods into a new Goal only after checking
   await button('启动带队').waitFor();
   assert.equal(launches.length, 0);
   assert.ok(await page.locator('.gt-board').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await button('启动带队').click();
+  await page.locator('.gt-run > [role=alert]').waitFor();
+  await button('刷新').click();
+  await page.getByText('edge · test-edge').waitFor();
+  await button('重新核对任务').click();
+  await page.getByText('edge · updated-edge').waitFor();
+  assert.equal(launches.length,0);
   await button('启动带队').click();
   await page.locator('.gs-applied').waitFor();
   assert.equal(launches.length,1);

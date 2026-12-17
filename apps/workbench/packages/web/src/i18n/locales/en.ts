@@ -3116,6 +3116,7 @@ export const en: Messages = {
   'loopx.compare.lines': (n: number) => `${n} changed line${n === 1 ? "" : "s"}`,
   'loopx.compare.file': (n: string) => `Select artifact ${n}`,
   'loopx.compare.selected': (n: number) => `${n} / 5 selected`,
+  'loopx.lead.recheck': 'Recheck assignments',
   'loopx.lead.finished': 'Run finished',
   'loopx.lead.verified': 'Checks passed',
   'loopx.lead.prepared': 'Preparing',

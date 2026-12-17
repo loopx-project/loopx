@@ -3114,6 +3114,7 @@ export const zh = {
   'loopx.compare.lines': (n: number) => `${n} 行差异`,
   'loopx.compare.file': (n: string) => `选择 ${n} 的交付物`,
   'loopx.compare.selected': (n: number) => `已选 ${n} / 5`,
+  'loopx.lead.recheck': '重新核对任务',
   'loopx.lead.finished': '本轮结束',
   'loopx.lead.verified': '检查通过',
   'loopx.lead.prepared': '准备中',
