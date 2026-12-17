@@ -26,8 +26,7 @@ def _add_scope_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--repo-path",
-        type=Path,
-        default=Path("."),
+        default=".",
         help="Git worktree to qualify. Defaults to the current directory.",
     )
     parser.add_argument(
@@ -60,7 +59,6 @@ def register_change_quality_commands(
     _add_scope_arguments(record)
     record.add_argument(
         "--result-json",
-        type=Path,
         required=True,
         help="Agent result conforming to change_quality_agent_result_v2.",
     )
@@ -121,6 +119,52 @@ def render_change_quality_markdown(payload: dict[str, object]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _require_non_empty_text(value: object, flag: str) -> str:
+    text = str(value)
+    if not text.strip():
+        raise ValueError(f"{flag} must not be empty")
+    return text
+
+
+def _require_non_empty_path(value: str | Path, flag: str) -> Path:
+    text = str(value)
+    if not text.strip():
+        raise ValueError(f"{flag} must be a non-empty path")
+    try:
+        return Path(text).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{flag} could not expand home directory: {exc}") from exc
+
+
+def _resolve_change_quality_runtime_root(
+    registry_path: Path, runtime_root_arg: str | None
+) -> Path:
+    try:
+        expanded_registry = registry_path.expanduser()
+        if expanded_registry.is_symlink() and not expanded_registry.exists():
+            raise FileNotFoundError(
+                f"registry path is a broken symlink: {registry_path}"
+            )
+        if runtime_root_arg is not None:
+            _require_non_empty_path(runtime_root_arg, "--runtime-root")
+        registry = load_registry(registry_path)
+        if runtime_root_arg is None:
+            raw_common = registry.get("common_runtime_root")
+            if raw_common is not None and (
+                not isinstance(raw_common, str) or not raw_common.strip()
+            ):
+                raise ValueError(
+                    "registry common_runtime_root must be a non-empty path"
+                )
+        return resolve_runtime_root(
+            registry,
+            runtime_root_arg,
+            registry_path=registry_path,
+        )
+    except RuntimeError as exc:
+        raise ValueError(f"could not expand home directory: {exc}") from exc
+
+
 def handle_change_quality_command(
     args: argparse.Namespace,
     *,
@@ -131,34 +175,38 @@ def handle_change_quality_command(
 ) -> int | None:
     if args.command != "change-quality":
         return None
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(
-        registry,
-        runtime_root_arg,
-        registry_path=registry_path,
-    )
-    common = {
-        "registry_path": registry_path,
-        "goal_id": str(args.goal_id),
-        "repo_path": Path(args.repo_path),
-        "base_ref": str(args.base_ref),
-    }
     try:
+        goal_id = _require_non_empty_text(args.goal_id, "--goal-id")
+        repo_path = _require_non_empty_path(args.repo_path, "--repo-path")
+        base_ref = _require_non_empty_text(args.base_ref, "--base-ref")
+        runtime_root = _resolve_change_quality_runtime_root(
+            registry_path, runtime_root_arg
+        )
         if args.change_quality_command == "prepare":
             payload = build_change_quality_prepare_packet(
-                **common,
+                registry_path=registry_path,
+                goal_id=goal_id,
+                repo_path=repo_path,
+                base_ref=base_ref,
                 runtime_root=runtime_root,
             )
         elif args.change_quality_command == "record":
+            result_path = _require_non_empty_path(args.result_json, "--result-json")
             payload = record_change_quality_receipt(
-                **common,
+                registry_path=registry_path,
+                goal_id=goal_id,
+                repo_path=repo_path,
+                base_ref=base_ref,
                 runtime_root=runtime_root,
-                result_path=Path(args.result_json),
+                result_path=result_path,
                 execute=bool(args.execute),
             )
         elif args.change_quality_command == "verify":
             payload = verify_change_quality_receipt(
-                **common,
+                registry_path=registry_path,
+                goal_id=goal_id,
+                repo_path=repo_path,
+                base_ref=base_ref,
                 runtime_root=runtime_root,
             )
         else:

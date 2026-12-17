@@ -59,15 +59,63 @@ def register_dsh_launch_command(
     )
 
 
+def _require_non_empty_text(raw: str, *, flag: str) -> str:
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError(f"{flag} must not be blank")
+    return stripped
+
+
+def _require_non_blank_path_text(raw: str, *, flag: str) -> str:
+    if not raw.strip():
+        raise ValueError(f"{flag} must not be blank")
+    return raw
+
+
+def _expand_path(raw: str | Path, *, flag: str) -> Path:
+    if isinstance(raw, Path):
+        candidate = raw
+    else:
+        candidate = Path(_require_non_blank_path_text(raw, flag=flag))
+    try:
+        return candidate.expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"invalid {flag}: {exc}") from exc
+
+
+def _validate_directory_target(path: Path, *, flag: str) -> Path:
+    if path.is_symlink() and not path.is_dir():
+        raise ValueError(
+            f"{flag} must be a directory, not a non-directory or broken symlink: {path}"
+        )
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{flag} must be a directory, not a file: {path}")
+    for parent in path.parents:
+        if parent.is_symlink() and not parent.is_dir():
+            raise ValueError(
+                f"{flag} parent must be a directory, not a non-directory or broken symlink: {parent}"
+            )
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{flag} parent must be a directory: {parent}")
+    return path
+
+
 def resolve_dsh_launch(
     args: argparse.Namespace,
     *,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[str, list[str], dict[str, str]]:
     source_environment = os.environ if environ is None else environ
-    configured_bin = str(
-        args.dsh_bin or source_environment.get("DSH_BIN") or ""
-    ).strip()
+    raw_dsh_bin = getattr(args, "dsh_bin", None)
+    if raw_dsh_bin is not None:
+        configured_bin = _require_non_empty_text(str(raw_dsh_bin), flag="--dsh-bin")
+        if configured_bin.startswith("~"):
+            configured_bin = str(_expand_path(configured_bin, flag="--dsh-bin"))
+    else:
+        env_bin = str(source_environment.get("DSH_BIN") or "").strip()
+        if env_bin.startswith("~"):
+            env_bin = str(_expand_path(env_bin, flag="DSH_BIN"))
+        configured_bin = env_bin
     dsh_bin = (
         shutil.which(configured_bin)
         if configured_bin
@@ -78,25 +126,49 @@ def resolve_dsh_launch(
             "DSH executable not found; install @deepseek-ai/dsh or pass --dsh-bin"
         )
 
-    dsh_home = Path(
-        args.dsh_home
-        or source_environment.get("DSH_HOME")
-        or DEFAULT_DSH_HOME
-    ).expanduser()
-    runtime_root = (
-        Path(args.runtime_root).expanduser()
-        if args.runtime_root
-        else select_default_runtime_root()
-    )
+    raw_dsh_home = getattr(args, "dsh_home", None)
+    if raw_dsh_home is not None:
+        dsh_home = _validate_directory_target(
+            _expand_path(str(raw_dsh_home), flag="--dsh-home"),
+            flag="--dsh-home",
+        )
+    else:
+        raw_env_dsh_home = source_environment.get("DSH_HOME")
+        if raw_env_dsh_home is not None and str(raw_env_dsh_home).strip():
+            dsh_home = _validate_directory_target(
+                _expand_path(str(raw_env_dsh_home), flag="DSH_HOME"),
+                flag="DSH_HOME",
+            )
+        else:
+            dsh_home = _validate_directory_target(
+                _expand_path(DEFAULT_DSH_HOME, flag="DSH_HOME"),
+                flag="DSH_HOME",
+            )
+
+    raw_runtime_root = getattr(args, "runtime_root", None)
+    if raw_runtime_root is not None:
+        runtime_root = _validate_directory_target(
+            _expand_path(str(raw_runtime_root), flag="--runtime-root"),
+            flag="--runtime-root",
+        )
+    else:
+        runtime_root = select_default_runtime_root()
+
+    raw_agents_home = getattr(args, "dsh_agents_home", None)
+    agents_home: Path | None = None
+    if raw_agents_home is not None:
+        agents_home = _validate_directory_target(
+            _expand_path(str(raw_agents_home), flag="--dsh-agents-home"),
+            flag="--dsh-agents-home",
+        )
+
     environment = operator_provider_environ(
         runtime_root,
         environ=source_environment,
     )
     environment["DSH_HOME"] = str(dsh_home)
-    if args.dsh_agents_home:
-        environment["DSH_AGENTS_HOME"] = str(
-            Path(args.dsh_agents_home).expanduser()
-        )
+    if agents_home is not None:
+        environment["DSH_AGENTS_HOME"] = str(agents_home)
 
     dsh_args = list(args.dsh_args)
     if dsh_args[:1] == ["--"]:

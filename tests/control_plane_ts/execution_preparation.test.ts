@@ -6,7 +6,7 @@ import {
   HANDOFF_MODES,
 } from "../../loopx/control_plane/coordination/handoff_mode_vocabulary.ts";
 import {EffectRuntimeRequestError} from "../../loopx/control_plane/effect_runtime_errors.ts";
-import {projectExecutionPreparation} from "../../loopx/control_plane/work_items/execution_preparation.ts";
+import {executionHolds, projectExecutionPreparation} from "../../loopx/control_plane/work_items/execution_preparation.ts";
 
 function facts(patch: Record<string, unknown> = {}) {
   return {
@@ -20,6 +20,30 @@ function facts(patch: Record<string, unknown> = {}) {
     ...patch,
   };
 }
+
+test("a fresh Turn cannot inherit another execution by matching its Agent", () => {
+  const prepare = (key: string, turn: string | null = "turn-a") => projectExecutionPreparation(facts({
+    unbound_turn_instance_id: turn,
+    leases: [{status: "active", active: true, owner: "agent-a", lease_epoch: 1,
+      lease_proof: {idempotency_key: key, expected_version: 3}}],
+  }));
+  const preview = prepare("turn-a", null);
+  assert.equal(preview.state, "blocked_by_conflict");
+  assert.equal(Object.hasOwn(preview, "lease_proof"), false);
+  assert.equal(prepare("claim-" + "b".repeat(64), null).state, "ready");
+  for (const key of ["turn-b", "claim-short", "claim-" + "b".repeat(65)]) {
+    const result = prepare(key);
+    assert.equal(result.state, "blocked_by_conflict");
+    assert.equal(result.delivery_allowed, false);
+    assert.equal(Object.hasOwn(result, "lease_proof"), false);
+    assert.equal(Object.hasOwn(result, "claim"), false);
+  }
+  for (const key of ["turn-a", "claim-" + "b".repeat(64)]) {
+    const result = prepare(key);
+    assert.equal(result.state, "ready");
+    assert.deepEqual(result.lease_proof, {idempotency_key: key, expected_version: 3});
+  }
+});
 
 test("matching active lease is ready", () => {
   assert.deepEqual(projectExecutionPreparation(facts({leases: [
@@ -141,4 +165,23 @@ test("only a matching active lease contributes its exact completion fence", () =
     assert.throws(() => projectExecutionPreparation(facts({leases: [{...active, lease_proof}]})),
       EffectRuntimeRequestError);
   }
+});
+
+test("automatic offers distinguish a preparatory claim from a live execution at one clock", () => {
+  const at = new Date("2026-01-02T00:00:00Z");
+  const lease = {todo_id: "todo_a", owner: "agent-a", status: "active", idempotency_key: "execution",
+    version: 1, lease_epoch: 1, expires_at: "2026-01-02T00:00:01Z"};
+  const hold = (patch = {}) => executionHolds(facts({leases: [{...lease, ...patch}]}),
+    [{todo_id: "todo_a"}], "agent-a", at);
+  const claim = {idempotency_key: "claim-" + "a".repeat(64)};
+  assert.deepEqual(hold(), ["todo_a"]);
+  assert.deepEqual(hold(claim), []);
+  assert.deepEqual(hold({...claim, owner: "agent-b"}), ["todo_a"]);
+  assert.deepEqual(hold({idempotency_key: "claim-short"}), ["todo_a"]);
+  assert.deepEqual(hold({expires_at: at.toISOString()}), []);
+  assert.deepEqual(hold({status: "released"}), []);
+  assert.deepEqual(hold({todo_id: "todo_other"}), []);
+  assert.throws(() => hold({expires_at: "invalid"}));
+  assert.throws(() => hold({goal_id: "other"}));
+  assert.throws(() => executionHolds(facts({leases: null}), [], "agent-a", at));
 });

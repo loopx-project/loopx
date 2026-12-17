@@ -153,6 +153,8 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
             elif command != b"S":
                 raise ValueError("unexpected Chat generation command")
             busy = any(t.is_alive() for t in handlers)
+            if controller.queue_claims is not None and controller.queue_claims.draining:
+                busy = True
             with controller.lock:
                 owned = sorted(set(controller.session_queue_threads) |
                                {sid for sid, _ in controller.turn_done_events})

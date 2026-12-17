@@ -143,8 +143,12 @@ class TurnHostReplayRequest:
         self.checked_wire = wire
         return checked
 
-    def recorded(self, plan: Mapping[str, Any], *, stopped: bool) -> dict[str, Any]:
-        if not stopped or self.checked_wire is None or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+    def recorded(self, plan: Mapping[str, Any], *, journal_status: object) -> dict[str, Any]:
+        if (
+            journal_status not in ("stopped", "committed")
+            or self.checked_wire is None
+            or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION
+        ):
             return build_loopx_turn_host_request(plan)
         # Assemble under the journal lock, keeping the live context projection.
         request = _assemble_loopx_turn_host_request(plan)
@@ -504,7 +508,8 @@ def render_prompt(
             "Use task_context for the admitted work. The outer executor retains "
             "the complete original source and its control/effect instructions. Read "
             "interaction_contract.agent_channel.work_context and remaining required_reads "
-            "before primary_action; do not repeat fulfilled reads. Perform work only "
+            "before primary_action; do not repeat fulfilled reads. Read only missing details "
+            "by their specific pointers. Perform work only "
             "when its contract allows it. Obey every supplied write scope, workspace "
             "restriction, approval boundary and stop condition. Checkpointed approval "
             "covers only active_write_scope; other approval gates remain.\n"

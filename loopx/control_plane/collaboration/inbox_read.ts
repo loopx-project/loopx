@@ -359,6 +359,15 @@ function settledAttentionItem(source: InboxSource, row: JsonObject, state: JsonO
     next_action: RETURN_RECONCILIATION_GUIDANCE + " The conclusion is recorded. Do not reopen the request or publish it again."};
 }
 
+// Supply to the receiver and confirmation of a complete read are distinct.
+// Reuse the scoped revision receipt for scheduling and the Inbox opening.
+function receiverSupply(source: InboxSource, row: JsonObject, control: JsonObject | null) {
+  if (control) return control.read_readback;
+  const read = observe(join(source.root, "reads", requestId(row.request_id) + ".json"));
+  if (read.state === "absent") return "not_recorded";
+  return legacyReceiverReadAt(jsonObject(read.value), row) !== null ? "recorded" : "unavailable";
+}
+
 function incomingAttentionEntry(source: InboxSource, row: JsonObject, state: JsonObject,
     boundReader: boolean, reads?: ResultReads): {item: JsonObject; summary: boolean} | null {
   if (state.kind === "settled") {
@@ -371,9 +380,7 @@ function incomingAttentionEntry(source: InboxSource, row: JsonObject, state: Jso
   if (control?.active_reservation != null || jsonObject(jsonObject(state.readback)?.read)?.status === "unavailable") {
     return full;
   }
-  const alreadyRead = boundReader && state.recorded_decision != null && (control
-    ? control.read_readback === "recorded"
-    : legacyReceiverReadAt(jsonObject(observe(join(source.root, "reads", requestId(row.request_id) + ".json")).value), row) !== null);
+  const alreadyRead = boundReader && state.recorded_decision != null && receiverSupply(source, row, control) === "recorded";
   if (!state.remaining_work && !alreadyRead) return full;
   const links = linksReceipt(source.root, row);
   try {
@@ -888,7 +895,13 @@ function observeDelegation(source: InboxSource, direction: "incoming" | "outgoin
   let results: JsonObject[] = [], evidenceUnavailable = links.unavailable;
   try { results = agendaResults(source.root, row, undefined, reads); }
   catch (error) { if (!recordFailure(error)) throw error; evidenceUnavailable = true; }
-  return delegationObservation(direction, row, state, links, results, evidenceUnavailable);
+  const observation = delegationObservation(direction, row, state, links, results, evidenceUnavailable);
+  if (direction === "incoming" && state.kind === "pending" && !evidenceUnavailable
+      && Array.isArray(state.warnings) && !state.warnings.length
+      && Array.isArray(observation.todo_ids) && !observation.todo_ids.length) {
+    observation.unsupplied = receiverSupply(source, row, jsonObject(state.request_control_view)) === "not_recorded";
+  }
+  return observation;
 }
 
 async function outgoingSummaryPage(source: InboxSource, scope: string, after: string, limit: number) {
@@ -967,6 +980,12 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
     if (Object.entries(identity(source)).some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
     entry(source, id);
     lifecycle(source, "read_record", row);
+    // A host composing an opening has not yet supplied the requests. Keep
+    // the page and peer delivery contracts; admit these exact revisions later.
+    if (params.defer_request_receipts === true) {
+      receipts.push(null);
+      continue;
+    }
     const readPath = join(source.root, "reads", id + ".json");
     const lock = source.exact ? join(source.root, "request-locks", id) : readPath.slice(0, -5) + ".lock";
     receipts.push(await withFileMutationLock(lock, async () => {
@@ -1122,24 +1141,37 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
     if (params.return_statuses_only === true) {
       return {return_items: rows.map(row => replyStatuses(root, row))};
     }
-    const items = rows.map(row => receiptState(root, row));
-    if (params.include_agenda !== true) return {items};
+    if (params.include_agenda !== true && params.include_return_statuses !== true) {
+      return {items: rows.map(row => receiptState(root, row))};
+    }
+    // A result published after enumeration belongs to the next observation.
+    // Keep only one request's immutable results in memory while joining delivery.
+    const items: JsonObject[] = [];
     const returnItems: JsonObject[][] = [];
-    const agendaItems = rows.map((request, index) => {
+    const agendaItems: (JsonObject | null)[] = [];
+    for (const request of rows) {
+      const reads: ResultReads = {replies: new Map()};
+      const receipt = receiptState(root, request, reads);
+      items.push(receipt);
+      if (params.include_agenda !== true) {
+        returnItems.push(replyStatuses(root, request, false, reads));
+        continue;
+      }
       const links = linksReceipt(root, request);
       let returns: JsonObject[] = [], results: JsonObject[] = [], unavailable = links.unavailable;
       try {
-        returns = replyStatuses(root, request);
-        results = agendaResults(root, request, returns);
+        returns = replyStatuses(root, request, false, reads);
+        results = agendaResults(root, request, returns, reads);
       } catch (error) {
         if (!recordFailure(error)) throw error;
         unavailable = true;
       }
       returnItems.push(returns);
-      return projectDelegationTurnItem({direction: "outgoing", request: {...request,
-        purpose: jsonObject(request.brief)?.purpose ?? ""}, receipt: items[index],
-      todo_ids: links.value.todo_ids ?? [], evidence_unavailable: unavailable, results});
-    });
+      agendaItems.push(projectDelegationTurnItem({direction: "outgoing", request: {...request,
+        purpose: jsonObject(request.brief)?.purpose ?? ""}, receipt,
+      todo_ids: links.value.todo_ids ?? [], evidence_unavailable: unavailable, results}));
+    }
+    if (params.include_agenda !== true) return {items, return_items: returnItems};
     return {items, agenda_items: agendaItems, return_items: returnItems};
   }
   let source = fileSource ?? inboxSource(root, params);

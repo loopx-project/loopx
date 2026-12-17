@@ -318,6 +318,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
         id: 'review_escalated:task_esc',
         kind: 'review_escalated',
         taskId: 'task_esc',
+        turnId: 'report-turn',
         threadId: 'th_esc',
         title: '支付回调重试',
         reworkCount: 2,
@@ -348,7 +349,8 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
       dismissedAlerts.push(threadId);
       return { threadId, dismissed: true };
     },
-    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework' }) {
+    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework'; expectedLastTurnId?: string }) {
+      assert.equal(body.expectedLastTurnId, 'report-turn');
       reviewedTasks.push({ taskId, action: body.action });
       return { ok: true };
     },
@@ -853,6 +855,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
         id: 'task:t_rev_1',
         kind: 'task',
         taskId: 't_rev_1',
+        turnId: 'report_1',
         threadId: 'th_rev_1',
         title: 'Task awaiting review',
         agent: 'codex',
@@ -868,6 +871,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
         id: 'task:t_rev_2',
         kind: 'task',
         taskId: 't_rev_2',
+        turnId: 'report_2',
         threadId: 'th_rev_2',
         title: 'Task already pending verification',
         agent: 'codex',
@@ -915,7 +919,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[1]!.findByProps({ 'data-review-action': 'rework' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { action: 'rework' } });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { expectedLastTurnId: 'report_2', action: 'rework' } });
 
     // Item 1: failure on reviewNow surfaces alert; retry succeeds -> displays pending_verification status + accept/rework.
     failReview = true;
@@ -930,7 +934,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: {} });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { expectedLastTurnId: 'report_1' } });
     const statusNote = items[0]!.findByProps({ role: 'status' });
     assert.equal(statusNote.props['data-review-status'], 'pending_verification');
     assert.match(String(statusNote.props.children), /保持待核/);
@@ -940,7 +944,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[0]!.findByProps({ 'data-review-action': 'accept' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { verdict: 'accepted' } });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { expectedLastTurnId: 'report_1', verdict: 'accepted' } });
     assert.equal(changedCount, 3);
   } finally {
     await act(async () => {

@@ -6,6 +6,7 @@ product invocation run from the installed artifact, isolated from this checkout.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import csv
@@ -58,6 +59,7 @@ def _prepare_module():
 
 def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
     from loopx import __version__
+    from loopx.cli import build_parser
 
     staged = _prepare_module().prepare_meta_source(tmp_path / "meta-source")
     assert (staged / "VERSION").read_text(encoding="utf-8").strip() == __version__
@@ -76,14 +78,24 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
 
     compat = _prepare_module().prepare_cli_compat_source(tmp_path / "compat-source")
     assert (compat / "requires-release.txt").read_text(encoding="utf-8").splitlines() == dependencies[:-1]
-    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary"}
-    for name in ("loopx/cli.py", "loopx/canary/planner.py"):
+    from loopx.python_install_owner import CLI_COMPAT_RESOURCES
+
+    command_order = "loopx/cli-command-order.json"
+    commands = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    assert json.loads((compat / command_order).read_bytes()) == list(commands.choices)
+    staged_files = {path.relative_to(compat).as_posix() for path in (compat / "loopx").rglob("*") if path.is_file()}
+    assert staged_files == {*CLI_COMPAT_RESOURCES, command_order}
+    for name in CLI_COMPAT_RESOURCES:
         assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
 
 def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     staged = _prepare_module().prepare_core_source(tmp_path / "source")
-    for name in ("chat", "web", "canary", "cli.py", "chat.py"):
+    for name in (
+        "chat", "web", "canary", "cli.py", "chat.py", "cli_commands/canary.py",
+        "cli_commands/canary_release_qualification.py", "control_plane/testing",
+        "cli_commands/goal_channel.py", "cli_commands/goal_channel_operation.py",
+    ):
         assert not (staged / "loopx" / name).exists()
     # Chat UI/store modules are excluded; the typed action authority is Core-owned.
     assert {path.name for path in (staged / "loopx").glob("chat_*.py")} == {"chat_action_store.py"}
@@ -105,6 +117,8 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
         assert not (package / "capabilities/native_chat" / name).exists()
     for name in ("entrypoint.py", "chat_action_store.py", "control_plane/turn_driver/executor.py",
                  "control_plane/coordination/sqlite_authority_store.ts",
+                 "hosts/zcode_goal_mode/images/native-error-mobile.png",
+                 "hosts/zcode_goal_mode/images/native-quota-desktop.png",
                  "extensions/lark/extension.toml"):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
     assert not (staged / ".loopx").exists()
@@ -113,7 +127,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     assert (staged / skill).read_bytes() == (REPOSITORY / skill).read_bytes()
     assert not (staged / "skills/loopx-pr-merge").exists()
     recall = staged / "loopx/capabilities/agent_turn_recall"
-    for name in ("core.py", "cli.py"):
+    for name in ("core.py", "cli.py", "turn_memory.py"):
         assert not (recall / name).exists()
     for name in ("catalog_entry.py", "runtime.py"):
         assert (recall / name).is_file()
@@ -182,6 +196,24 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
     assert offenders == []
 
 
+def test_installed_core_checks_queue_source_without_workspace(core_python, tmp_path):
+    script = '''
+import sys
+from loopx.capabilities.native_chat.queued_admission import unbound_input_source_denial
+
+assert unbound_input_source_denial({}) is None
+assert unbound_input_source_denial({"steward_context": {}})
+for audience in ("bound_owner", "bound_group"):
+    assert unbound_input_source_denial({"project_context": {"audience": audience}})
+assert "loopx.chat" not in sys.modules
+'''
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path,
+        env=_environment(core_python), capture_output=True, text=True, timeout=45,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 def test_installed_core_retains_module_imports_without_optional_wheels(core_python, tmp_path):
     script = '''
 import importlib, importlib.metadata as m
@@ -195,6 +227,8 @@ for name in (
     "loopx.cli_commands.update_artifact",
     "loopx.capabilities.reward_memory.cli",
     "loopx.capabilities.content_ops.cli",
+    "loopx.extensions.lark.conversation_identity",
+    "loopx.extensions.lark.private_topic_lanes",
     "loopx.extensions.lark.reviewer_notification",
     "loopx.capabilities.issue_fix.pr_lifecycle",
     "loopx.capabilities.native_chat.github_pr_evidence",
@@ -340,6 +374,7 @@ def _command(python, arguments):
     # resolve to the parent test's editable source checkout.
     source = "import json,sys;from loopx.entrypoint import main;code=main(json.loads(sys.argv[1]));"
     if any(arguments[index:index + 2] == ["turn", "run-once"] for index in range(len(arguments) - 1)):
+        source += "assert 'loopx.capabilities.multi_subagent.native_child_receipts' not in sys.modules;"
         source += "assert 'loopx.capabilities.multi_subagent.codex_host_capacity' not in sys.modules;"
         # These task fixtures leave reward memory disabled. Check the executed
         # CLI and replay rather than inferring their closure from helper tests.
@@ -522,7 +557,10 @@ def test_installed_core_identity_help_and_unavailable_workspace(core_python, tmp
     script = '''import importlib.util as u,json,loopx
 from pathlib import Path
 for name in ('loopx.cli','loopx.chat','loopx.web','loopx.canary'):assert u.find_spec(name) is None,name
-for name in ('loopx.capabilities.benchmark_toolkit.native_codex_goal',
+for name in ('loopx.cli_commands.canary',
+             'loopx.cli_commands.canary_release_qualification', 'loopx.control_plane.testing',
+             'loopx.cli_commands.goal_channel', 'loopx.cli_commands.goal_channel_operation',
+             'loopx.capabilities.benchmark_toolkit.native_codex_goal',
              'loopx.capabilities.benchmark_toolkit.experiment_board',
              'loopx.capabilities.benchmark_toolkit.trajectory_assessment_store',
              'loopx.cli_commands.benchmark_dispatch','loopx.presentation.research_analysis_api',
@@ -552,7 +590,10 @@ print(json.dumps({'package':str(Path(loopx.__file__).resolve())}))
     _run(core_python, ["--format", "json", "--version"], tmp_path)
     invalid = _run(core_python, ["--format", "invalid", "--version"], tmp_path, expected=2)
     assert "invalid choice" in invalid.stderr
-    for blocked in (["dashboard"], ["explore", "--help"], ["explore", "worker-branch-plan", "--help"]):
+    for blocked in (
+        ["dashboard"], ["explore", "--help"], ["explore", "worker-branch-plan", "--help"],
+        ["canary", "release-qualification", "--help"],
+    ):
         refusal = _run(core_python, blocked, tmp_path, expected=2)
         assert "unavailable in the standalone core" in refusal.stderr
     reader_help = _run(core_python, ["explore", "turn-context", "--help"], tmp_path)
@@ -1236,6 +1277,29 @@ def test_installed_core_goal_lifecycle_respects_outer_controller(core_python, ta
     assert json.loads(blocked.stderr)["error_code"] == "kunluncode_outer_controller_write_owned"
     assert (registry.read_bytes(), (runtime / "registry.global.json").read_bytes()) == before
     assert _spends(runtime) == 0 and not (workspace / "host-invocations").exists()
+
+
+def _run_installed_turn_memory(core_python, task):
+    from tests.capabilities.test_turn_memory_capability import _consent, _install
+
+    workspace, root, registry, arguments = task
+    # Seed identical local grants and a standalone JSON executable in both
+    # environments. The isolated CLI must never import the checkout.
+    log = _install(root)
+    _consent(root, GOAL, AGENT, capture=["managed_turn"])
+    prefix = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json"]
+    record = json.loads(_run(core_python, [*prefix, "capability", "show", "turn-memory"], workspace).stdout)
+    result = json.loads(_run(core_python, arguments, workspace).stdout)
+    _assert_committed(core_python, workspace, root, result)
+    sync = result["post_settlement"]["results"]["turn-memory.settlement"]
+    return record["capability"]["provider_state"]["ready"], sync, log
+
+
+def test_installed_core_reports_optional_turn_recall_for_bound_memory(core_python, task):
+    ready, sync, log = _run_installed_turn_memory(core_python, task)
+    assert ready is False
+    assert sync["status"] == "runtime_unavailable" and sync["external_writes_performed"] is False
+    assert not log.exists()
 
 
 @pytest.mark.parametrize("ingest", [False, True])

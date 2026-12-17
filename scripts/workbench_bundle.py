@@ -126,7 +126,7 @@ def prepare(app: Path, previous: Path | None) -> None:
         raise ValueError("Expected a clean Workbench staging directory")
     (app / RECEIPT).unlink(missing_ok=True)  # Do not follow a receipt copied from the checkout.
     inputs = {
-        "source": digest(app, [app], source=True),
+        "source": digest(app, [app], source=True, parallel_files=platform.system() == "Darwin"),
         "runtime_workspaces": RUNTIME_WORKSPACES,
         "node": subprocess.check_output(
             ["node", "-p", "JSON.stringify([process.version,process.platform,process.arch])"], text=True,

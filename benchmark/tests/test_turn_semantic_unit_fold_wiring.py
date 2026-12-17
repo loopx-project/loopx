@@ -333,13 +333,14 @@ def test_edgebench_cli_passes_semantic_unit_fold_to_sforge_worker(tmp_path: Path
 
     monkeypatch.setattr(edgebench_run, "SForgeWorker", StubWorker)
     monkeypatch.setattr(edgebench_run, "RecordingDockerBackend", StubBackend)
-    monkeypatch.setattr(
-        edgebench_run,
-        "run_agent",
-        lambda **kwargs: SimpleNamespace(
-            runtime_seconds=1.0, timed_out=False, best_score=1.0, total_rounds=1
-        ),
-    )
+
+    def fake_run_agent(**kwargs):
+        started = tmp_path / "runs" / kwargs["run_id"] / kwargs["task_spec"].task_id / "started_at"
+        started.parent.mkdir(parents=True, exist_ok=True)
+        started.write_text("0\n", encoding="utf-8")
+        return SimpleNamespace(runtime_seconds=1.0, timed_out=False, best_score=1.0, total_rounds=1)
+
+    monkeypatch.setattr(edgebench_run, "run_agent", fake_run_agent)
     monkeypatch.setattr(edgebench_run, "_write_native_final_result", lambda *a, **kw: None)
 
     rc = edgebench_run.main([

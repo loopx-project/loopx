@@ -366,6 +366,20 @@ Two subsequent checks distinguish the Host task from the Core return.
   append. The Web client read one return through the local proxy and Chat
   HTTP server. An unrelated open Host Turn supplied no request identity.
 
+**Recovery across a pause and a history page.** We combined
+[#11300](https://github.com/loopx-project/loopx/pull/11300) on main at
+`5541212279` with [#11313](https://github.com/loopx-project/loopx/pull/11313)
+at `3227b49666` locally. On File and SQLite, a partial reply followed by
+29 messages left the original card outside the latest page. After cancellation,
+loading earlier messages kept one cancelled card, no active assignment and
+no pending refresh for that delivered reply. The test used Chat HTTP and the
+Workbench proxy. It did not establish a Host-to-Core dispatch binding.
+
+In a separate monitor check on the same backend code, pausing after a refused
+poll prevented a wake. After reactivation only the new deadline opened a new
+Turn. The original record stayed unchanged, with no extra spend or outbound
+message. Recovery on the original deadline instead reused the original Turn.
+
 **Acceptance examples.** Enable supervision with no child tasks, explicitly
 authorize future tasks, close the page, dispatch a task, restart the daemon
 and reopen the page.
@@ -613,10 +627,20 @@ leave calibration stability, transfer improvement and policy benefit open.
 [Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
 
 For the all-pass forecasts, the current method's mean Brier score over both
-tasks is 0.4148. Planning's one recorded forecast scores 0.0324. If the missing
+tasks is 0.4148. Planning's one eligible forecast scores 0.0324. If the missing
 forecast can take any probability from 0 to 1, planning's mean over both tasks
 ranges from 0.0162 to 0.5162. This range includes the current-method score,
 leaving the calibration ranking unresolved.
+
+**Checking the excluded forecast.** In all four native sessions the forecast
+file was written once, before the first visible check and implementation
+edit. Three files matched the saved forecast digests. The fourth, for
+planning on the resume task, had a 383-character method description against
+a 290-character limit. It predicted an 86% chance of passing all checks.
+The original 46/48 result gives a squared error of 0.7396. Including this
+value only for sensitivity analysis gives planning a mean of 0.3860 across
+both tasks. Each arm predicted one task more accurately. Two tasks cannot
+establish a calibration advantage. The registered exclusion stands.
 
 For the next local comparison, keep the current method as the control. Declare
 the forecast limits and exact input vocabulary in the shared task. Freeze a
@@ -665,6 +689,35 @@ The reference retained lower errors after excluding any one case from the
 earlier fit. The cohorts ran on different revisions, and the later Turns all
 passed. A future prospective comparison can freeze this reference in advance.
 
+**Artifact checks and original Turn settlement (2026-12-17).** On
+[6060a05466](https://github.com/loopx-project/loopx/tree/6060a05466a15ae4e35aa003cab5aeb493fd1fd2),
+a separate SQLite pilot passed 103/103 checks and committed in both arms.
+Six earlier engineering tasks then ran in alternating arm order with Codex
+CLI 0.172.0, GPT-5.6-Sol, one 180-second Host allowance per arm and no retries.
+All 165 recorded responses across the pilot and six pairs reconciled with
+the native Turn counters. The table excludes the pilot and retains failures.
+
+| Six tasks | Checks | Original Turns committed | Work (s) | Uncached input | Cached input | Output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 115/115 | 3/6 | 753.342 | 168,182 | 1,920,847 | 30,640 |
+| Selective | 115/115 | 5/6 | 632.535 | 132,678 | 1,440,993 | 26,913 |
+
+Only two pairs committed in both arms. Both ran the current method first.
+Four writebacks found the Todo completed under another key. Each had a
+durable spend event despite a zero spend count on the original Turn. Two
+of those Hosts also wrote temporary files outside the allowed scope.
+Through the second visible check call, uncached inputs totaled 87,082 and
+87,281 tokens respectively. Later work included edits and settlement.
+The aggregate difference cannot be attributed to planning alone.
+
+All eight forecasts on committed Turns overestimated remaining time.
+Mean absolute errors were 143.1 and 116.4 seconds respectively. Applying
+the earlier 61.7-second reference retrospectively gave 15.2 and 27.3 seconds.
+The four failed Turns have no observed time to validated completion.
+Reused tasks, unequal completion sets, overlapping local validation and
+missing billing and human effort leave calibration, transfer to new tasks
+and complete-cost benefit open. [Per-task results and accounting](https://github.com/loopx-project/loopx/pull/11393).
+
 **Request usage in the saved sessions.** The request records reconciled with
 the native cumulative counters in all 24 sessions from the three comparisons
 below. The counts deduplicate model responses. The saved sessions contained
@@ -681,6 +734,71 @@ failed the held-out task. Planning used more recorded requests in each
 comparison. Billing and study effort remain open.
 [Per-session reconciliation receipt](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001) and
 [request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
+
+**When did the extra requests occur?** We matched all 175 tool calls to
+their returns in the same 24 sessions. We counted the request that launched
+the first passing visible check through its tool return. All 51 visible
+checks and 45 file changes matched the saved task traces. Each session
+ended with one further model response after its last tool return.
+
+| Pairs | Requests through first pass, current / planning | Later requests including final response, current / planning | Later uncached input / cached input / output, planning minus current (tokens) |
+| --- | ---: | ---: | ---: |
+| Six from-start | 36 / 36 | 14 / 18 | +875 / +152,704 / +2,381 |
+| Two held-out | 13 / 12 | 4 / 9 | +1,430 / +176,768 / +484 |
+| Four selective | 20 / 21 | 7 / 9 | +162 / +77,568 / +742 |
+
+The later requests included four repeat visible checks under the current
+method and three under planning. Only one implementation edit followed a
+first pass. In the dependency and budget task, replaying the versions on
+either side of that edit gave 25/25 on both with the registered evaluator.
+Two additional probes exposed a difference. The earlier version selected a
+Todo when both Goal identifiers were absent and raised a type error on a
+nested list in the dependencies. The revision returned no selection in both
+cases. A visible pass alone would have missed that repair. The probes do
+not change the registered scores, and token counts do not establish charges.
+
+**How much time followed the first visible pass?** Planning took longer
+from that tool return to native completion in 9 of 12 pairs (4/6, 2/2 and
+3/4). In the two held-out pairs it reached that return 16.213 seconds
+earlier in total, then used 15.105 seconds more before native completion.
+Both arms still failed the same held-out task.
+
+| Planning minus current, summed seconds | To first token | First token to visible pass | Pass to native completion | Other execution time | Independent check | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six from-start | +8.361 | +64.732 | +69.918 | −1.330 | +0.051 | +141.732 |
+| Two held-out | −0.619 | −15.594 | +15.105 | +3.001 | +0.205 | +2.098 |
+| Four selective | +3.451 | +15.728 | +15.848 | −1.375 | −0.016 | +33.636 |
+
+The native completion record supplies duration and first-token latency.
+We subtracted the interval from tool return to completion from that duration.
+The logged start event trails the implied start by 35–106 ms. Other execution
+time is the remaining outer command time, including launch and return.
+All attempts count, including the unsettled one.
+
+| Execution plus independent check, seconds | Current p50 / p95 | Planning p50 / p95 |
+| --- | ---: | ---: |
+| Six from-start | 86.375 / 89.204 | 97.392 / 164.971 |
+| Two held-out | 96.079 / 103.091 | 89.897 / 111.371 |
+| Four selective | 61.635 / 86.920 | 64.083 / 109.609 |
+
+Nearest ranks make p95 the maximum in each small sample. Both tables exclude
+setup. The first two cohorts recorded 25.836 and 10.298 seconds jointly for
+both arms. Selective setup took 13.521 and 11.384 seconds respectively,
+plus 0.002 seconds shared. These elapsed times cannot establish CPU or charges.
+
+**Did both arms see the same tools at the same time?** All 24 sessions
+ended with the same tool list. In 19 sessions one deferred namespace appeared
+between the first and second tool calls. In the other five it was present
+at startup. Three pairs differed, always with later discovery in the planning
+arm. No call named that namespace. All user-role inputs preceded the first
+tool call. This leaves setup, supervision and review effort unmeasured.
+
+Restricting the comparison to pairs with matching discovery timing leaves
+four from-start pairs, both held-out pairs and three selective-planning pairs.
+Planning used 2, 4 and 3 additional model requests respectively. It retained
+one extra committed Turn in the first group. The other two groups tied on
+settlement. This retrospective check retains the original failures and does
+not change the registered scores or isolate the effect of discovery timing.
 
 **Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
 the same synthetic task and accepted incumbent on isolated SQLite. Each Host
@@ -766,6 +884,28 @@ native session. Adding it to native elapsed time at each retry submission
 gave mean absolute errors of 6.52 / 4.82 seconds. Using the earlier pooled
 Host mean alone gave 9.07 / 13.14 seconds. Both estimates beat the submitted
 forecasts on these two cases per arm. Neither was selected prospectively.
+
+**Does elapsed time help across task families?** In a second retrospective
+check, both receipt-reader rounds below preceded all notification and retry
+tasks. We kept all eight earlier attempts and all eight later attempts,
+including failures. The native binary, model, reasoning effort, storage and
+150-second cap matched. Source revisions and decision recording differed.
+At the call that wrote the decision, the earlier mean of Host duration minus
+native elapsed time was 54.095 seconds.
+
+| Later Host duration MAE (seconds) | Submitted | Earlier pooled Host mean | Native elapsed plus 54.095 seconds |
+| --- | ---: | ---: | ---: |
+| Notification (4) | 23.42 | 15.86 | 9.02 |
+| Retry (4) | 31.70 | 12.01 | 3.31 |
+| Combined (8) | 27.56 | 13.94 | 6.17 |
+
+The elapsed-time estimate overpredicted six durations. Its combined error
+was 6.65 or 5.75 seconds using each earlier round alone. In one repeat
+control, a single patch contained both the decision and the first reader edit.
+Omitting it from the earlier pool gave 6.30 seconds. On the two notification
+tasks with Recall, submitted estimates were slightly closer (8.12 versus
+8.44 seconds). Retain the elapsed-time comparison for prospective evaluation.
+These observations do not qualify a scheduling rule or a cost saving.
 
 **What changes when both original Turns must settle?** Keep the failed
 control in the registered results above. In the three pairs where both Turns
@@ -861,6 +1001,77 @@ four retries. This retrospective check distinguishes the readers from
 the lookup. Both arms passed, so it gives no evidence of a Recall advantage.
 Future comparisons should reserve unseen matches and mismatches before
 execution and score them separately from visible examples.
+
+**Did the readers pass each other's checks?** We recovered eight saved
+probes and 48 cases from seven successful inline checks. We excluded a
+rejected command and counted its successful retry once. Each final reader
+passed its own checks. After deduplicating inputs by JSON type and value,
+we replayed 11 current and 12 legacy cases per round with the original
+validator. Both arms passed 43 of 46 checks over two rounds. Each arm
+failed on two of its four readers, including one reader that had settled.
+
+The first current-schema Recall run held a record with lease ID `1` and
+active ID `true`. Its second reader retried that record and one with both
+IDs absent. The second control also retried the mixed types but held the
+missing IDs. The mixed-type case goes beyond the original string examples.
+These retrospective checks leave the frozen scores unchanged. In future
+trials, freeze the same identity cases for both arms before execution and
+report whether a later reader retains earlier correct decisions.
+
+**Where does CPU accounting stop?** In a separate Debian arm64 check of
+[the Codex CLI suite](https://github.com/loopx-project/loopx/blob/abffdabf9722244f4ac8962e594a65598c76f324/tests/test_loopx_turn_codex_cli.py)
+with a scripted Host, 125 tests passed. From test launch to process exit,
+the Linux cgroup recorded 30.115 CPU seconds. Counting only children the
+runner had waited for gave 20.051 seconds. The OAR server still running at
+exit and children it had reaped accounted for about 10.01 seconds. Measure
+the entire process group through shutdown in future trials and record
+shared services separately. This check cannot reconstruct historical costs.
+
+**Do the source checks transfer?** In a separate Debian arm64 exercise on
+[the validation revision](https://github.com/loopx-project/loopx/commit/e4c7b9ddb8976645a6ce8508d97a0093a0ed119d),
+a local Qwen2.5 Coder 3B model selected one of four guards for each of four new lease
+contracts, once with Recall and once without. Each arm settled 2/4 tasks and
+passed 44/48 cases. The two arms differed only on decimal keys. Across the four
+tasks, the enabled arm incorrectly allowed 1/40 prohibited inputs and withheld
+3/8 permitted inputs. The control allowed 3/40 and withheld 1/8 respectively.
+The independent validator rejected both decimal guards before settlement.
+
+In a retrospective replay, the source example accepted two equal strings
+(`"a"`, `"a"`). All four receiving contracts reject that pair. The only selected
+guard to reproduce all four source answers was the enabled decimal guard.
+Reuse the probes, but derive expected decisions from the receiving contract.
+This replay leaves the original scores unchanged and cannot establish why the
+model chose a guard.
+
+Counting through shutdown, the four enabled units consumed 60.174 guest CPU
+seconds versus 38.710 for the controls. The source unit used another 4.590.
+Each enabled prompt added 174 input tokens. Host, provisioning and human costs
+are incomplete. These choices within one task family do not establish a net gain.
+
+**Does a relevant first result change the implementation?** We fixed three
+new tasks within known topics (typed duplicate IDs, ASCII key collisions and
+a daily window across midnight) and an unrelated checksum before retrieval.
+Each had four executable alternatives. We rotated their order so each position
+held the correct answer once. Each pair shared its order and full requirement.
+Passing required every input to match an independent reference.
+
+At `691a6e7625`, local OpenViking returned the relevant experience first on
+all three related tasks. We reused each Turn Recall result across rotations.
+Debian replayed the same prompts and Qwen2.5 Coder 3B weights with a different
+runtime. The rows cover 12 paired orders per runtime, not 12 independent tasks.
+
+| CPU runtime | Passes out of 12 (off / on) | Input tokens off / on | Inference process CPU seconds off / on |
+| --- | ---: | ---: | ---: |
+| macOS, Ollama | 6 / 6 | 2,188 / 6,496 | 79.94 / 194.31 |
+| Debian arm64, node-llama-cpp | 5 / 5 | 2,176 / 6,484 | 83.72 / 201.01 |
+
+No related pair changed pass status. On macOS two choices changed within
+failing pairs, adding 122 duplicate-ID errors and removing 552 window errors.
+On Debian all related pairs chose identical code. Only the unrelated control
+gained a passing order on Debian (0/4 to 1/4, versus 0/4 in both macOS arms).
+The table excludes retrieval, validation, setup and human effort. These
+local choices establish neither live Turn settlement nor a net benefit.
+Verify changes against the receiving task before attributing gains to recall.
 
 ### C1 cold full-context comparison on the native Host
 
@@ -1513,6 +1724,18 @@ installed-client upgrade/readback remains unqualified. This source checkpoint is
 not model adoption or method benefit. Execution convergence, cross-task adoption,
 prediction calibration and matched-budget outcomes remain open. Formal evaluation
 does not block independent implementation or migration.
+
+**Installed Workbench follow-up.** A local CLI installation from the v2.4.2
+tag received an execution observation but omitted the method from a saved
+revision. Upgrading through the first timeline fix to the
+[review candidate](https://github.com/loopx-project/loopx/pull/11398/commits/26ab731182fb64c64622d369a23ae9a2522c1370)
+restored the same facts in the decision trail and saved revisions. With the
+same six synthetic events on File and SQLite, Chrome retained login across
+restarts. Both 1280 and 390 px views distinguished zero elapsed seconds from an
+unknown limit. A mismatched digest injected into the response hid stale data in
+both views. Retry recovered the original decision. The Explore log and Goal
+document stayed byte-identical. This covers the locally installed Web client
+and managed Core. Native desktop packaging and a published upgrade remain open.
 
 **Source checkpoint: stateless read ownership (2026-11-20).** The stateless capture
 adapter delegates its normal-work initial navigation to the existing TypeScript

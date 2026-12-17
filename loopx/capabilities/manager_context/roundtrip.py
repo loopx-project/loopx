@@ -358,6 +358,10 @@ def read_chat_return_file(root, store, session_id, message_id, file_id, *, regis
     return attachment, read_result_file(root, {"sha256": digest, "size": attachment["size"]})
 
 
+def _return_message_id(request_id, result_key):
+    return "handoff." + _hash([request_id, result_key])
+
+
 def project_chat_return_deliveries(root, session_id, messages, *, source_store=None, registry=None):
     """Attach public-safe delivery readback to returned Chat transcript rows."""
 
@@ -438,7 +442,7 @@ def project_chat_return_deliveries(root, session_id, messages, *, source_store=N
             if path.stem != request_id or not BARE_SHA256_PATTERN.fullmatch(request_id):
                 continue
             def observe_result(result_path, reply):
-                mid = "handoff." + _hash([request_id, result_path.stem])
+                mid = _return_message_id(request_id, result_path.stem)
                 try:
                     files[mid] = _chat_return_files(root, route, result_path, reply,
                         visible[mid], source_store, registry)
@@ -451,11 +455,11 @@ def project_chat_return_deliveries(root, session_id, messages, *, source_store=N
             # result owner still validates every selected status on this read.
             for item in reply_status(
                 root, route,
-                include_result_key=lambda key: "handoff." + _hash([request_id, key]) in pending_message_ids,
+                include_result_key=lambda key: _return_message_id(request_id, key) in pending_message_ids,
                 observe_result=observe_result,
                 include_peer=False,
             ):
-                message_id = "handoff." + _hash([request_id, item.get("result_key", item["phase"])])
+                message_id = _return_message_id(request_id, item.get("result_key", item["phase"]))
                 if message_id not in pending_message_ids:
                     continue
                 statuses[message_id] = {
@@ -500,7 +504,7 @@ def _saved_answer_rows(messages, message_id, expected_turn_id):
 
 def project_chat_session_snapshot(root, store, session_id, *, registry,
                                   message_limit=None, message_cursor=None, message_order=None, turn_id=None, report_message_id=None,
-                                  resume_from=None, project_history_messages=None, include_turn_error=False):
+                                  resume_from=None, project_history_messages=None, include_turn_error=False, project_page=None):
     """Project return delivery state into one existing Chat snapshot."""
 
     turn = None
@@ -555,6 +559,8 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
         visible_ids = {row.get("message_id") for row in snapshot["messages"]}
         projected = [row for row in projected if row.get("message_id") in visible_ids]
     snapshot["messages"] = deepcopy(projected) if (page is not None or report_message_id is not None) else projected
+    if project_page is not None:
+        snapshot["messages"] = project_page(snapshot["messages"], context_messages)
     if page is not None:
         snapshot["message_page"] = page["message_page"]
     return snapshot
@@ -634,18 +640,48 @@ def _visible_history_page_digest(session_id, offset, messages):
     return sha256(body).hexdigest()
 
 
+def _missing_tail_returns(messages):
+    """A visible commitment in a live tail precedes its appended Chat replies."""
+    present = {row.get("message_id") for row in messages if row.get("origin") == "manager_followup"}
+    missing = set()
+    for row in messages:
+        update = (row.get("return_delivery") or {}).get("collaboration")
+        for card in ([update] if update else row.get("collaborations", ())):
+            for reply in reversed(card["returns"]):
+                mid = _return_message_id(card["request_id"], reply.get("result_key", reply["phase"]))
+                # A follow-up only witnesses later appends. Earlier results may
+                # legitimately precede the start of this window.
+                if update and mid == row.get("message_id"):
+                    break
+                if reply["phase"] == "conclusion" and reply["status"] == "delivered" and mid not in present:
+                    missing.add(mid)
+    return missing
+
+
 def read_chat_history_selection(root, store, session_id, *, registry, selection, project_provider,
-                                project_history_messages=None):
+                                project_history_messages=None, project_page=None):
     """Compose the same provider projections for page reads and suffix proof."""
     from .chat_history import MAX_KNOWN_HISTORY_MESSAGES
     basis = selection["known_history"]
     if basis is None:
-        snapshot = project_chat_session_snapshot(root, store, session_id, registry=registry,
-            message_limit=selection["message_limit"], message_cursor=selection["message_cursor"],
-            message_order=selection.get("message_order"),
-            turn_id=selection["turn_id"], project_history_messages=project_history_messages,
-            report_message_id=selection["report_message_id"],
-            include_turn_error=selection["task_scope"] is not None)
+        def read_page():
+            return project_chat_session_snapshot(root, store, session_id, registry=registry,
+                message_limit=selection["message_limit"], message_cursor=selection["message_cursor"],
+                message_order=selection.get("message_order"),
+                turn_id=selection["turn_id"], project_history_messages=project_history_messages,
+                report_message_id=selection["report_message_id"],
+                include_turn_error=selection["task_scope"] is not None, project_page=project_page)
+
+        snapshot = read_page()
+        if (selection.get("message_order") == "tail" and selection["message_cursor"] is None
+                and selection["turn_id"] is None):
+            # A receipt can settle between the transcript read and the card read.
+            # Rebuild the entire live page, including its cursors. Never advance a pinned page.
+            missing = _missing_tail_returns(snapshot["messages"])
+            if missing:
+                snapshot = read_page()
+                if _missing_tail_returns(snapshot["messages"]) - missing:
+                    raise ValueError("history source changed again; restart the read")
         snapshot["messages"] = project_provider(snapshot["messages"])
         if selection["message_limit"] == 200 and selection["turn_id"] is None and selection.get("message_order") != "tail":
             page = snapshot["message_page"]
@@ -658,7 +694,7 @@ def read_chat_history_selection(root, store, session_id, *, registry, selection,
     resume = {"schema_version": "loopx_chat_history_resume_v1"}
     restart = {"ok": True, **resume, "status": "restart"}
     snapshot = project_chat_session_snapshot(root, store, session_id, registry=registry, resume_from=count,
-        project_history_messages=project_history_messages)
+        project_history_messages=project_history_messages, project_page=project_page)
     if snapshot is None or len(snapshot["messages"]) > MAX_KNOWN_HISTORY_MESSAGES:
         return restart
     messages = project_provider(snapshot["messages"])

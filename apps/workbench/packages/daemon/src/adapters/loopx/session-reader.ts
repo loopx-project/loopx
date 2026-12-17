@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import type { PausedGoal } from '../types.js';
 import { extractAgyUserText } from '../agy-history.js';
 import { maskSecrets } from '../../mask-secrets.js';
@@ -16,7 +16,9 @@ export interface SessionOrigin {
   sessionId: string;
 }
 
-export interface NativeSource extends SessionOrigin {
+type ReadOrigin = Omit<SessionOrigin, 'host'> & { host: SessionOrigin['host'] | 'managed' };
+
+export interface NativeSource extends ReadOrigin {
   path: string;
   fileId: string;
   bytes: number;
@@ -49,7 +51,7 @@ export type SessionQuery =
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const MAX_LINE = 32 * 1024 * 1024;
 
-export async function nativeSource(origin: SessionOrigin, path: string): Promise<NativeSource> {
+export async function nativeSource(origin: ReadOrigin, path: string): Promise<NativeSource> {
   const st = await stat(path, { bigint: true });
   if (!st.isFile() || !st.size || st.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Original session unavailable');
   const fileId = `${st.dev}:${st.ino}`;
@@ -59,6 +61,11 @@ export async function nativeSource(origin: SessionOrigin, path: string): Promise
 }
 
 function message(source: NativeSource, row: any): { role: Entry['role']; text: string } | null {
+  if (source.host === 'managed') {
+    if (row?.schema_version !== 'loopx_chat_message_v1') throw new Error('Invalid conversation record');
+    return (row.role === 'user' || row.role === 'agent') && typeof row.text === 'string'
+      ? { role: row.role, text: row.text } : null;
+  }
   if (source.host === 'pi' && row?.type === 'message') {
     const msg = row.message;
     const user = msg?.role === 'user';
@@ -261,14 +268,39 @@ export async function querySession({ schema, source, receiver, entries }: Sessio
   }
 }
 
+// A managed executor change retains one append-only Chat journal. Use the same
+// index and masking as native history, without saving a second transcript.
+async function managedJournal(path: string, query: SessionQuery) {
+  const dir = dirname(path);
+  const metadata = join(dir, 'session.json');
+  if (await realpath(path) !== path || await realpath(metadata) !== metadata) throw new Error('Redirected session');
+  const file = await open(metadata, constants.O_RDONLY | constants.O_NOFOLLOW);
+  let row;
+  try {
+    const st = await file.stat();
+    if (!st.isFile() || st.size > 4 * 1024 * 1024) throw new Error('Invalid session metadata');
+    row = JSON.parse(await file.readFile('utf8'));
+  } finally {
+    await file.close();
+  }
+  if (row?.schema_version !== 'loopx_chat_session_state_v1' || row.session_mode !== 'managed_runtime'
+      || row.session_id !== basename(dir) || typeof row.managed_agent_id !== 'string' || !row.managed_agent_id
+      || typeof row.goal_id !== 'string' || !row.goal_id || row.project_context || row.steward_context
+      || (row.goal_instance_id != null && typeof row.goal_instance_id !== 'string')) throw new Error('Wrong session');
+  const source = await nativeSource({ host: 'managed', sessionId: row.session_id, goalId: row.goal_id,
+    goalInstanceId: row.goal_instance_id ?? null, agentId: row.managed_agent_id }, path);
+  return querySession({ ...await sessionIndex(source), receiver: row.session_id }, query);
+}
+
 export async function sessionCommand([ref, operation, ...args]: string[]) {
   const n = (value?: string) => value === undefined ? undefined : /^\d+$/.test(value) ? Number(value) : NaN;
   try {
-    if (operation === 'locate' && !args.length) return await readSession(ref, { operation });
-    if (operation === 'timeline' && args.length <= 1) return await readSession(ref, { operation, before: n(args[0]) });
-    if (operation === 'search' && args.length >= 1 && args.length <= 2) return await readSession(ref, { operation, text: args[0], before: n(args[1]) });
+    const read = basename(ref) === 'messages.jsonl' ? managedJournal : readSession;
+    if (operation === 'locate' && !args.length) return await read(ref, { operation });
+    if (operation === 'timeline' && args.length <= 1) return await read(ref, { operation, before: n(args[0]) });
+    if (operation === 'search' && args.length >= 1 && args.length <= 2) return await read(ref, { operation, text: args[0], before: n(args[1]) });
     if (operation === 'read_slice' && args.length >= 1 && args.length <= 2) {
-      return await readSession(ref, { operation, event: n(args[0])!, offset: n(args[1]) });
+      return await read(ref, { operation, event: n(args[0])!, offset: n(args[1]) });
     }
   } catch {
     throw new Error('Cannot read this session. Check the reference, original file and cursor.');

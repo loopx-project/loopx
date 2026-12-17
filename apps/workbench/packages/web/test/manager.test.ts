@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, mergeManagerMessages,
+  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, managerCardMessages, mergeManagerMessages,
   openGoalStewardSession, openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
   parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerSessionSnapshot,
   reconcileManagerSnapshot, streamManagerEvents, switchManagerAgent,
@@ -443,6 +443,67 @@ test('each delegation is scoped to a Goal, recipient, original request and curre
   assert.equal(parseManagerHistory([{ role: 'agent', collaboration: b }], { goalId: 'preview' })[0]!.delegations?.length, 1);
 });
 
+test('returned status updates the original card across pages without duplicating it', () => {
+  const card = { schema_version: 'collaboration_request_readback_v0', request_id: 'a', goal_id: 'preview',
+    agent_id: 'writer', read_status: 'supplied', decision: 'adopt', returns: [] };
+  const source = parseManagerHistory([{ role: 'agent', collaborations: [card, { ...card, request_id: 'b' }] }]);
+  const reply = { role: 'agent', origin: 'manager_followup', text: 'Done', return_delivery: {
+    schema_version: 'manager_return_delivery_status_v0',
+    collaboration: { ...card, returns: [{ phase: 'conclusion', status: 'delivered' }] },
+  } };
+  const tail = parseManagerHistory([reply], { goalId: 'preview' });
+  assert.equal(tail[0]?.delegations?.[0]?.returnStatus, 'delivered');
+  assert.equal(hasPendingGoalReturns(tail, 'preview'), false);
+  assert.deepEqual(managerCardMessages([...source, ...tail]).map(m => m.delegations?.map(d => d.returnStatus)),
+    [['delivered', null], []]);
+  assert.equal(source[0]?.delegations?.[0]?.returnStatus, null);
+  assert.equal(parseManagerHistory([reply], { goalId: 'other' })[0]?.delegations, undefined);
+  assert.equal(parseManagerHistory([{ ...reply, origin: 'native_loopx' }])[0]?.delegations, undefined);
+});
+
+test('expanding history keeps newer request controls across a cached partial return', () => {
+  const card = { schema_version: 'collaboration_request_readback_v0', request_id: 'a', goal_id: 'preview',
+    agent_id: 'writer', read_status: 'supplied', decision: 'adopt', request_revision: 2,
+    returns: [{ phase: 'conclusion', status: 'delivered', request_revision: 2, has_remaining_work: true }] };
+  const cancelled = { ...card, request_control: { request_id: 'a', revision: 2, control_state: 'cancelled' } };
+  const original = (collaboration: object, turn_id = 't') => parseManagerHistory([
+    { role: 'agent', message_id: 'source', turn_id, collaboration },
+  ]);
+  const tail = (collaboration: object) => parseManagerHistory([
+    { role: 'agent', message_id: 'reply', turn_id: 't', origin: 'manager_followup', text: 'Started',
+      return_delivery: { schema_version: 'manager_return_delivery_status_v0', collaboration } },
+  ]);
+  const cached = tail(card);
+  const joined = prependOlderManagerMessages(original(cancelled), cached);
+  assert.equal(managerCardMessages(joined)[0]?.delegations?.[0]?.requestCancelled, true);
+  assert.equal(hasPendingGoalReturns(joined, 'preview'), false);
+  assert.equal(hasPendingGoalReturns(cached, 'preview'), true);
+  assert.equal(hasPendingGoalReturns(prependOlderManagerMessages(original(cancelled, 'other'), cached), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(prependOlderManagerMessages(original(card), tail(cancelled)), 'preview'), false);
+  const revised = { ...card, request_revision: 3, decision: 'pending', returns: [] };
+  for (const messages of [prependOlderManagerMessages(original(revised), cached),
+    prependOlderManagerMessages(original(card), tail(revised))]) {
+    assert.equal(managerCardMessages(messages)[0]?.delegations?.[0]?.decision, 'pending');
+    assert.equal(hasPendingGoalReturns(messages, 'preview'), true);
+  }
+
+  // A foreground read started before the operator expanded the original page.
+  // Its older follow-up can arrive after the cancellation was already observed.
+  const refresh = (existing: ReturnType<typeof original>, snapshotMessages: ReturnType<typeof tail>) =>
+    reconcileManagerSnapshot({ existing, expandedOlder: true, snapshotMessages,
+      gap: null, currentHistoryPage: null, snapshotHistoryPage: null }).messages;
+  const late = refresh(joined, cached);
+  assert.equal(managerCardMessages(late)[0]?.delegations?.[0]?.requestCancelled, true);
+  assert.equal(hasPendingGoalReturns(late, 'preview'), false);
+  assert.equal(hasPendingGoalReturns(refresh(joined, tail(revised)), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(refresh(original(cancelled, 'other'), cached), 'preview'), true);
+  const queued = { ...card, returns: [{ phase: 'conclusion', status: 'queued', request_revision: 2 }] };
+  const inFlight = refresh(joined, tail(queued));
+  assert.equal(managerCardMessages(inFlight)[0]?.delegations?.[0]?.requestCancelled, true);
+  assert.equal(hasPendingGoalReturns(inFlight, 'preview'), true);
+  assert.equal(hasPendingGoalReturns(refresh(inFlight, tail(cancelled)), 'preview'), false);
+});
+
 test('only outstanding receipts in the same Goal and current history page need refreshing', () => {
   const receipt = { schema_version: 'collaboration_request_readback_v0', request_id: 'r1',
     agent_id: 'layout', goal_id: 'preview', read_status: 'supplied', decision: 'adopt' };
@@ -456,6 +517,34 @@ test('only outstanding receipts in the same Goal and current history page need r
   assert.equal(hasPendingGoalReturns(messages({decision: 'unavailable'}), 'preview'), false);
   const done = messages({returns: [{phase: 'conclusion', status: 'delivered'}]});
   const queued = messages({returns: [{phase: 'conclusion', status: 'queued'}]});
+  const partial = {phase: 'conclusion', status: 'delivered', has_remaining_work: true};
+  assert.equal(hasPendingGoalReturns(messages({returns: [partial]}), 'preview'), true);
+  const control = {request_id: 'r1', revision: 2, control_state: 'cancelled'};
+  const cancelled = messages({request_revision: 2, request_control: control});
+  assert.equal(hasPendingGoalReturns(cancelled, 'preview'), false);
+  const inTransit = (status: string, revision = 2) => messages({request_revision: 2, request_control: control,
+    returns: [{...partial, status, request_revision: revision}]});
+  assert.equal(hasPendingGoalReturns(inTransit('queued'), 'preview'), true);
+  assert.equal(hasPendingGoalReturns(inTransit('queued', 1), 'preview'), false);
+  assert.equal(hasPendingGoalReturns(inTransit('delivered'), 'preview'), false);
+  for (const status of ['admitted', 'retry_pending', 'verification_required']) {
+    assert.equal(hasPendingGoalReturns(inTransit(status), 'preview'), true);
+    assert.equal(hasPendingGoalReturns(inTransit(status, 1), 'preview'), false);
+    const blocked = messages({returns: [{phase: 'conclusion', status, error: 'return_transport_unavailable'}]});
+    assert.equal(blocked[0]?.delegations?.[0]?.returnStatus, 'unavailable');
+    assert.equal(hasPendingGoalReturns(blocked, 'preview'), true);
+  }
+  for (const status of ['explicit_unverified', 'superseded', 'unknown']) {
+    assert.equal(hasPendingGoalReturns(inTransit(status), 'preview'), false);
+  }
+  assert.equal(hasPendingGoalReturns([...cancelled, ...queued], 'preview'), true);
+  for (const patch of [{revision: 1}, {request_id: 'another'}, {control_state: 'cancellation_pending'}]) {
+    assert.equal(hasPendingGoalReturns(messages({request_revision: 2, request_control: {...control, ...patch}}), 'preview'), true);
+  }
+  assert.equal(hasPendingGoalReturns(messages({returns: [{...partial, has_remaining_work: 'true'}]}), 'preview'), false);
+  assert.equal(hasPendingGoalReturns(messages({request_revision: 2, returns: [
+    {...partial, request_revision: 1}, {phase: 'conclusion', status: 'delivered', request_revision: 2},
+  ]}), 'preview'), false);
   assert.equal(hasPendingGoalReturns(done, 'preview'), false);
   assert.equal(hasPendingGoalReturns([...queued, ...done], 'preview'), true);
   assert.equal(hasPendingGoalReturns([...queued, ...Array(DEFAULT_MANAGER_HISTORY_LIMIT).fill(done[0])], 'preview'), false);

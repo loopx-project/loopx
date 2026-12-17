@@ -10,7 +10,7 @@ from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
-from test_chat_ordinary_project import ordinary  # noqa: F401
+from test_chat_ordinary_project import make_ordinary_project, ordinary, serving_chat  # noqa: F401
 from test_antigravity_steward_adapter import language_server  # noqa: F401
 
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
@@ -29,61 +29,12 @@ from loopx.extensions.lark.private_delivery_discovery import PrivateDeliveryDisc
 # `tests/verify_tree/external_pack_bindings.json`.
 
 
-_CACHED_FAST_CODEX_SOURCE: str | None = None
-
-
 @pytest.fixture
 def fast_ordinary(tmp_path, monkeypatch):
-    """Lightweight ordinary runtime fixture without ChatHTTPServer shutdown latency."""
-    global _CACHED_FAST_CODEX_SOURCE
-    from pathlib import Path
-    import runpy
-    from loopx.capabilities.native_chat.project_context import ChatProjectContexts
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
-
-    workspace = tmp_path / "notes"
-    workspace.mkdir()
-    capture = tmp_path / "requests.jsonl"
-    if _CACHED_FAST_CODEX_SOURCE is None:
-        _CACHED_FAST_CODEX_SOURCE = runpy.run_path(
-            str(Path(__file__).parents[1] / "examples/loopx-chat-runtime-smoke.py")
-        )["FAKE_CODEX"]
-    source = _CACHED_FAST_CODEX_SOURCE.replace(
-        '    method = request.get("method")',
-        f'    with open({str(capture)!r}, "a") as output:\n        output.write(json.dumps(request) + "\\n")\n'
-        '    method = request.get("method")',
-    ).replace(
-        '    elif method in {"thread/start", "thread/resume"}:',
-        '    elif method == "config/read":\n'
-        '        import pathlib\n'
-        '        config = pathlib.Path(request["params"]["cwd"]) / "effective-config.json"\n'
-        '        result = {"config": json.loads(config.read_text()) if config.exists() else {}}\n'
-        '    elif method in {"thread/start", "thread/resume"}:',
-    ).replace(
-        '        result = {"thread": {"id": "durable-thread"}}',
-        '        result = {"thread": {"id": "durable-thread"},\n'
-        '                  "model": request["params"].get("model", "old-model"),\n'
-        '                  "reasoningEffort": request["params"].get("config", {}).get("model_reasoning_effort", "xhigh")}',
-    )
-    fake = tmp_path / "codex"
-    fake.write_text(source)
-    fake.chmod(0o700)
-    contexts = ChatProjectContexts([workspace], workspace_grant="workspace_read")
-    store = ChatSessionStore(tmp_path / "runtime")
-    runtime = ChatRuntimeController(
-        store=store,
-        codex_bin=str(fake),
-        project_contexts=contexts,
-        registry_path=tmp_path / "no-registry.json",
-    )
-    import loopx.chat.manager_context as manager
-    monkeypatch.setattr(
-        manager,
-        "collect_manager_turn_context",
-        lambda *_, **__: pytest.fail("ordinary Chat must not read portfolio"),
-    )
-    yield store, runtime, contexts, None, capture, fake, workspace
+    """Keep the native project and its authority checks without an idle HTTP server."""
+    store, runtime, contexts, capture, fake, workspace = make_ordinary_project(tmp_path, monkeypatch)
+    with closing(runtime):
+        yield store, runtime, contexts, None, capture, fake, workspace
 
 
 @pytest.mark.parametrize("change", ["revoked"])
@@ -1690,13 +1641,13 @@ def test_group_raw_provenance_preserves_rendered_media_and_original_topic(fast_o
 @pytest.mark.parametrize("owner_ready", [True])
 @pytest.mark.parametrize("response_form", ["minimal"])
 def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_widening(
-    ordinary, monkeypatch, owner_ready, response_form,  # noqa: F811
+    fast_ordinary, monkeypatch, owner_ready, response_form,
 ):
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     import loopx.chat.lark_api as api
 
-    store, runtime, provider, transport = connect(ordinary)
+    store, runtime, provider, transport = connect(fast_ordinary)
     monkeypatch.setattr(api, "build_lark_goal_topic_runtime_snapshot", lambda **_: {"goals": []})
     monkeypatch.setattr(ChatRequestHandler, "_lark_runner", lambda _: provider)
     refreshes = []
@@ -1707,8 +1658,6 @@ def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_w
     server.lark_cli_resolution = LarkCliResolution(command="lark-cli", available=True, source="explicit", version="fixture", error_code=None)
     server.lark_private_conversations = transport
     server.lark_goal_topic_runtime = SimpleNamespace(refresh=lambda: refreshes.append(True), health_snapshot=lambda: {}, close=lambda: None)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
 
     def request(path, body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
@@ -1723,7 +1672,7 @@ def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_w
     body = {"app_ref": "notes-app", "project_ref": runtime.project_contexts.available()[0]["project_ref"],
         "executor_endpoint_id": "codex", "audience": "group", "group_ids": ["oc_community"]}
     provider.owner_ready = owner_ready
-    try:
+    with serving_chat(server):
         original = transport.bindings.read()
         for bad in [{"group_ids": ["oc_not_selected"]}, {"group_ids": []},
                     {"group_ids": ["oc_community", "oc_community"]}, {"context_kind": "steward"},
@@ -1749,7 +1698,7 @@ def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_w
         saved = next(row for row in response["connections"] if row["app_ref"] == "notes-app")
         assert saved["audience"] == "group" and saved["group_count"] == 1
         assert saved["agent_candidates"] == saved["agent_targets"] == []
-        assert str(ordinary[-1]) not in json.dumps(response)
+        assert str(fast_ordinary[-1]) not in json.dumps(response)
         selected = request("/api/chat/lark/chats?app_ref=notes-app")[1]["chats"]
         assert [(row["chat_id"], row["selected"]) for row in selected] == [("oc_community", True), ("oc_second", False)]
         status, retry = request(connect_path, body)
@@ -1768,11 +1717,6 @@ def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_w
             frozen = transport.bindings.read()
             assert request(connect_path, {key: value for key, value in body.items() if key not in {"audience", "group_ids"}})[0] == 400
             assert transport.bindings.read() == frozen
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-        runtime.close()
 
 
 def test_group_outbound_source_verification_reads_fresh_envelopes_without_display_projection(fast_ordinary):
@@ -1796,8 +1740,8 @@ def test_group_outbound_source_verification_reads_fresh_envelopes_without_displa
 
 
 @pytest.fixture
-def completed_group_stop(ordinary):  # noqa: F811
-    _, runtime, provider, transport = connect_group(ordinary)
+def completed_group_stop(fast_ordinary):
+    _, runtime, provider, transport = connect_group(fast_ordinary)
     with closing(runtime):
         root = provider.topic("batch-root", "wait for interrupt")
         assert transport.admit("notes-app", root)["status"] == "durably_accepted"
@@ -2486,10 +2430,10 @@ def test_private_setup_companion_verifies_each_app_and_redacts_subjects(fast_ord
         assert handler.result["ok"] and len(handler.result["connections"]) == 1 and updates == [True]
 
 
-def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostics(ordinary, monkeypatch):  # noqa: F811
+def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostics(fast_ordinary, monkeypatch):
     from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
 
-    store, runtime, provider, transport = connect(ordinary)
+    store, runtime, provider, transport = connect(fast_ordinary)
     bindings = transport.bindings
     before = bindings.read()
     revision = before["revision"]
@@ -2509,8 +2453,6 @@ def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostic
     server.lark_private_conversations = transport
     server.lark_goal_topic_runtime = SimpleNamespace(
         health_snapshot=lambda: {}, refresh=lambda: refreshes.append(True), close=lambda: None)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
 
     def read(query, *, method="GET", body=None):
         connection = http.client.HTTPConnection(*server.server_address, timeout=15)
@@ -2522,7 +2464,7 @@ def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostic
             return response.status, json.loads(response.read())
 
     detail_url = f"?view=diagnostics&revision={revision}"
-    try:
+    with serving_chat(server):
         assert read("?view=diagnostics")[0] == 400
         assert read(f"{detail_url}&revision={revision}")[0] == 400
         legacy_status, legacy = read("")
@@ -2567,11 +2509,6 @@ def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostic
         assert refreshes == [True, True]
         assert store.list_sessions() == sessions
         assert not provider.writes
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-        runtime.close()
 
 
 def test_private_app_alias_guard_rejects_unknown_or_unverified_identity():
@@ -3102,7 +3039,7 @@ def test_ordinary_group_flat_layout_and_three_point_voice_discipline(fast_ordina
         assert runtime.wait_for_turn(session_id=t_row["session_id"], turn_id=t_row["turn_id"], timeout_sec=10)["status"] == "interrupted"
 
 
-@pytest.mark.parametrize("case", ["antigravity_running", "codex_idle"])
+@pytest.mark.parametrize("case", ["antigravity_running", "antigravity_idle", "codex_idle"])
 def test_resolve_private_steward_lane_auto_forks_when_antigravity_lobby_cascade_still_running(
     tmp_path, monkeypatch, case: str
 ) -> None:
@@ -3141,7 +3078,11 @@ def test_resolve_private_steward_lane_auto_forks_when_antigravity_lobby_cascade_
         probed.append(cascade_id)
         return case == "antigravity_running"
 
-    monkeypatch.setattr(antigravity_adapter, "probe_cascade_running", fake_probe)
+    monkeypatch.setattr(
+        antigravity_adapter, "probe_cascade_running",
+        lambda *_args, **_kwargs: pytest.fail("lane observation must not require the Workspace adapter"),
+    )
+    monkeypatch.setattr("loopx.capabilities.native_chat.antigravity_discovery.probe_cascade_running", fake_probe)
     event = {
         "chat_id": "oc_chat_1",
         "chat_type": "p2p",

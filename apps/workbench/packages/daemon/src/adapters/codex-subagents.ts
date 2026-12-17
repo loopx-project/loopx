@@ -1,5 +1,6 @@
-import { createReadStream } from 'node:fs';
-import { lstat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import type { Stats } from 'node:fs';
+import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { join } from 'node:path';
@@ -306,6 +307,7 @@ function applyCodexCollabItem(rows: Map<string, ObservedHostSubagent>, parsed: N
           setStatus(row, phase === 'started' ? 'running' : parsed.failed ? 'failed' : parsed.explicitStatus ?? 'running', timestamp);
           if (timestamp && !row.startedAt) row.startedAt = timestamp;
           rows.set(id, row);
+          boundRows(rows);
         }
         continue;
       }
@@ -502,12 +504,59 @@ function timestampOf(record: Record<string, any>, payload: Record<string, any>):
   return safeTimestamp(record.timestamp ?? payload.timestamp ?? record.ts);
 }
 
-async function parseRollout(path: string, sessionId: string): Promise<ObservedHostSubagent[]> {
+interface RolloutSnapshot {
+  file: Stats;
+  boundary: string | null;
+  rows: Map<string, ObservedHostSubagent>;
+  pending: Map<string, PendingToolCall>;
+}
+
+// Codex appends JSONL. Retain only lifecycle data and short hashes, never
+// transcript text. Rotation, a changed header/tail or a split record needs
+// a new projection. A growing file must not move the end of a running scan.
+async function boundaryAt(file: FileHandle, size: number): Promise<string | null> {
+  if (!size) return null;
+  const length = Math.min(size, 16 * 1024);
+  const bytes = Buffer.alloc(length);
+  const digest = createHash('sha256');
+  for (const offset of new Set([0, size - length])) {
+    if ((await file.read(bytes, 0, length, offset)).bytesRead !== length) return null;
+    digest.update(bytes);
+  }
+  return bytes[length - 1] === 10 ? digest.digest('hex') : null;
+}
+
+function sameFile(a: Stats, b: Stats) {
+  return b.isFile() && a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
+}
+
+async function readSnapshot(path: string, sessionId: string, file: Stats, previous?: RolloutSnapshot) {
+  const handle = await open(path, 'r');
+  try {
+    if (!sameFile(file, await handle.stat())) return null;
+    const base = previous?.boundary && sameFile(previous.file, file) && previous.file.size < file.size
+      && previous.file.mtimeMs <= file.mtimeMs && previous.boundary === await boundaryAt(handle, previous.file.size)
+      ? previous : undefined;
+    const next: RolloutSnapshot = {
+      file, boundary: await boundaryAt(handle, file.size),
+      rows: new Map(), pending: new Map(base?.pending),
+    };
+    if (base) for (const [id, row] of base.rows) next.rows.set(id, { ...row });
+    if (file.size && !await parseRollout(handle, sessionId, base?.file.size ?? 0, next)) return null;
+    const latest = await lstat(path);
+    if (!sameFile(file, latest) || latest.size < file.size
+      || (latest.size === file.size && latest.mtimeMs !== file.mtimeMs)) return null;
+    return next;
+  } finally { await handle.close(); }
+}
+
+async function parseRollout(handle: FileHandle, sessionId: string, start: number, snapshot: RolloutSnapshot) {
   rolloutParseCount++;
-  const rows = new Map<string, ObservedHostSubagent>();
-  const pending = new Map<string, PendingToolCall>();
-  const source = createReadStream(path, { highWaterMark: 64 * 1024 });
+  const { rows, pending, file } = snapshot;
+  rolloutBytes += file.size - start;
+  const source = handle.createReadStream({ start, end: file.size - 1, highWaterMark: 256 * 1024, autoClose: false });
   const bounded = source.pipe(boundedLineTransform());
+  source.on('error', error => bounded.destroy(error));
   const lines = createInterface({ input: bounded, crlfDelay: Infinity });
   let wrongSession = false;
   try {
@@ -578,7 +627,7 @@ async function parseRollout(path: string, sessionId: string): Promise<ObservedHo
     source.destroy();
     bounded.destroy();
   }
-  return wrongSession ? [] : [...rows.values()];
+  return !wrongSession && source.bytesRead === file.size - start;
 }
 
 function resultRows(rows: ObservedHostSubagent[]): ObservedHostSubagent[] {
@@ -656,43 +705,40 @@ export function mergeObservedCodexSubagents(diskRows: readonly ObservedHostSubag
   return redactedRows([...merged.values()]);
 }
 
-const rolloutCache = new Map<string, { mtimeMs: number; size: number; rows: ObservedHostSubagent[] }>();
-const inFlight = new Map<string, Promise<ObservedHostSubagent[]>>();
+const rolloutCache = new Map<string, RolloutSnapshot>();
+const inFlight = new Map<string, Promise<RolloutSnapshot | null>>();
 let rolloutParseCount = 0;
-
-function cacheRows(path: string, mtimeMs: number, size: number, rows: ObservedHostSubagent[]) {
-  rolloutCache.delete(path);
-  rolloutCache.set(path, { mtimeMs, size, rows: rows.map(row => ({ ...row })) });
-  while (rolloutCache.size > MAX_CACHE_ENTRIES) rolloutCache.delete(rolloutCache.keys().next().value!);
-}
+let rolloutBytes = 0;
 
 /** Read-only observation of Codex's native rollout; it never reads or opens hub.db. */
-export async function observeCodexSubagentsFromDisk(configDir: string, sessionId: string): Promise<ObservedHostSubagent[]> {
-  if (typeof sessionId !== 'string' || sessionId === '.' || sessionId === '..' || !CODEX_SESSION_ID.test(sessionId)) return [];
+export async function observeCodexSubagentsFromDisk(configDir: string, sessionId: string): Promise<ObservedHostSubagent[] | null> {
+  if (typeof sessionId !== 'string' || sessionId === '.' || sessionId === '..' || !CODEX_SESSION_ID.test(sessionId)) return null;
   const matches = (name: string, id: string) => name.startsWith('rollout-') && name.endsWith(`-${id}.jsonl`);
   const rolloutPath = await findSessionFile(join(configDir, 'sessions'), sessionId, 3, matches)
     ?? await findSessionFile(join(configDir, 'archived_sessions'), sessionId, 3, matches);
-  if (!rolloutPath) return [];
+  if (!rolloutPath) return null;
   try {
     const stat = await lstat(rolloutPath);
-    if (!stat.isFile()) return [];
-    const cached = rolloutCache.get(rolloutPath);
-    let rows: ObservedHostSubagent[];
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      rolloutCache.delete(rolloutPath);
-      rolloutCache.set(rolloutPath, cached);
-      rows = cached.rows.map(row => ({ ...row }));
-    } else {
-      const key = `${rolloutPath}\0${stat.mtimeMs}\0${stat.size}`;
+    if (!stat.isFile()) return null;
+    const scope = `${sessionId}\0${rolloutPath}`;
+    let cached = rolloutCache.get(scope);
+    if (!cached || !sameFile(cached.file, stat) || cached.file.mtimeMs !== stat.mtimeMs || cached.file.size !== stat.size) {
+      const key = `${scope}\0${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
       let pending = inFlight.get(key);
-      if (!pending) { pending = parseRollout(rolloutPath, sessionId); inFlight.set(key, pending); }
-      try { rows = (await pending).map(row => ({ ...row })); }
+      if (!pending) { pending = readSnapshot(rolloutPath, sessionId, stat, cached); inFlight.set(key, pending); }
+      let result;
+      try { result = await pending; }
       finally { if (inFlight.get(key) === pending) inFlight.delete(key); }
-      cacheRows(rolloutPath, stat.mtimeMs, stat.size, rows);
+      if (!result) return null;
+      if (rolloutCache.get(scope) !== cached) return redactedRows([...result.rows.values()]);
+      cached = result;
     }
-    return redactedRows(rows);
+    rolloutCache.delete(scope);
+    rolloutCache.set(scope, cached);
+    while (rolloutCache.size > MAX_CACHE_ENTRIES) rolloutCache.delete(rolloutCache.keys().next().value!);
+    return redactedRows([...cached.rows.values()]);
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -700,8 +746,9 @@ export function clearCodexSubagentObserverCache() {
   rolloutCache.clear();
   inFlight.clear();
   rolloutParseCount = 0;
+  rolloutBytes = 0;
 }
 
 export function codexSubagentObserverCacheStats() {
-  return { entries: rolloutCache.size, parses: rolloutParseCount };
+  return { entries: rolloutCache.size, parses: rolloutParseCount, bytes: rolloutBytes };
 }

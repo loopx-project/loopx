@@ -152,25 +152,66 @@ def read_stored_machine_configuration(
 
 
 def inspect_machine_configuration(
-    runtime_root: Path, *, registry: MachineConfigurationRegistry
+    runtime_root: Path,
+    *,
+    registry: MachineConfigurationRegistry,
+    namespace: str | None = None,
 ) -> dict[str, Any]:
+    selected_owner = registry.resolve(namespace) if namespace is not None else None
     current = read_machine_configuration(runtime_root, registry=registry)
+    projected = (
+        project_machine_configuration(current, registry=registry)
+        if current is not None
+        else None
+    )
+    revision = (
+        machine_configuration_revision(current)
+        if current is not None
+        else _MISSING_REVISION
+    )
+    if selected_owner is not None:
+        selected_namespace = selected_owner.namespace
+        projected_namespaces = (
+            projected.get("namespaces") if isinstance(projected, Mapping) else None
+        )
+        namespace_value = (
+            projected_namespaces.get(selected_namespace)
+            if isinstance(projected_namespaces, Mapping)
+            else None
+        )
+        namespace_configured = namespace_value is not None
+        scoped_machine_configuration = (
+            {
+                "schema_version": projected["schema_version"],
+                "namespaces": (
+                    {selected_namespace: namespace_value}
+                    if namespace_configured
+                    else {}
+                ),
+            }
+            if isinstance(projected, Mapping)
+            else None
+        )
+        return {
+            "ok": True,
+            "schema_version": MACHINE_CONFIGURATION_INSPECTION_SCHEMA,
+            "status": "configured" if namespace_configured else "absent",
+            "defaults_ref": _store_ref(),
+            "revision": revision,
+            "namespace": selected_namespace,
+            "namespace_status": "configured" if namespace_configured else "absent",
+            "namespace_configuration": namespace_value,
+            "changed_namespaces": [],
+            "machine_configuration": scoped_machine_configuration,
+        }
     return {
         "ok": True,
         "schema_version": MACHINE_CONFIGURATION_INSPECTION_SCHEMA,
         "status": "configured" if current is not None else "absent",
         "defaults_ref": _store_ref(),
-        "revision": (
-            machine_configuration_revision(current)
-            if current is not None
-            else _MISSING_REVISION
-        ),
+        "revision": revision,
         "changed_namespaces": [],
-        "machine_configuration": (
-            project_machine_configuration(current, registry=registry)
-            if current is not None
-            else None
-        ),
+        "machine_configuration": projected,
     }
 
 

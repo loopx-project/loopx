@@ -7,7 +7,7 @@ name = "loopx-jev-pilot"
 version = "0.1.0"
 description = "Optional scoped progress shadow observations for LoopX"
 requires-python = ">=3.11"
-dependencies = ["loopx>=1.1.0"]
+dependencies = ["loopx>=1.2.0"]
 
 [project.scripts]
 loopx-jev = "loopx_jev.cli:main"

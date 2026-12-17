@@ -322,10 +322,12 @@ def test_exact_managed_open_projects_one_verified_history_and_rechecks_registrat
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        def read(path, instance='"edition"'):
+        def read(path, instance='"edition"', *, limit=None):
             conn = http.client.HTTPConnection(*server.server_address, timeout=10)
             try:
                 headers = {} if instance is None else {"X-LoopX-Managed-History": instance}
+                if limit is not None:
+                    headers["X-LoopX-Managed-History-Limit"] = limit
                 conn.request("GET", path, headers=headers)
                 res = conn.getresponse()
                 return res.status, json.loads(res.read())
@@ -336,11 +338,26 @@ def test_exact_managed_open_projects_one_verified_history_and_rechecks_registrat
             status, plain = read("/api/chat/sessions/" + sid, None)
             assert status == 200 and len(plain["messages"]) == 43
             assert "history" not in read(base)[1]
+            assert "history" not in read(base, limit="20")[1]
             monkeypatch.setattr(store, "list_sessions", lambda **_: pytest.fail("enumerated siblings"))
             status, directory = read(target, None)
             assert status == 200 and "history" not in directory
             status, combined = read(target)
             assert status == 200 and combined.pop("history") == plain and combined == directory
+            # No scope escalation from the tail preference alone. Only the
+            # selected, registered conversation can request a first page.
+            assert read(target, None, limit="20") == (200, directory)
+            page_path = f"/api/chat/sessions/{sid}?message_limit=20&message_order=tail"
+            status, opened = read(target, limit="20")
+            page = opened.pop("history")
+            assert status == 200 and opened == directory and page == read(page_path, None)[1]
+            assert page["messages"] == plain["messages"][-20:]
+            assert page["message_page"]["total"] == 43
+            from urllib.parse import urlencode
+            cursor = page["message_page"]["prev_cursor"]
+            assert cursor
+            earlier = read(page_path + "&" + urlencode({"message_cursor": cursor}), None)[1]
+            assert earlier["messages"] == plain["messages"][-40:-20]
             original = store.session_snapshot
             projections = []
 
@@ -352,13 +369,16 @@ def test_exact_managed_open_projects_one_verified_history_and_rechecks_registrat
                 return result
 
             monkeypatch.setattr(store, "session_snapshot", revoke)
+            for limit in ("", "0", "201", "20, 21", "twenty"):
+                status, denied = read(target, limit=limit)
+                assert status == 409 and "Chapter" not in json.dumps(denied)
             for path, instance in ((target, '"old"'), (target, 'null'), (target.replace("editor", "peer"), '"edition"'),
                                    (target.replace(sid, "missing"), '"edition"'), (target + "&session_id=other", '"edition"')):
-                status, denied = read(path, instance)
+                status, denied = read(path, instance, limit="20")
                 assert status in (400, 409) and "Chapter" not in json.dumps(denied)
             assert projections == []
             for _ in range(2):
-                status, denied = read(target)
+                status, denied = read(target, limit="20")
                 assert status == 409 and "Chapter" not in json.dumps(denied)
             assert projections == [sid]
         finally:

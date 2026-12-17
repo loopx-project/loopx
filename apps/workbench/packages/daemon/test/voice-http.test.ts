@@ -22,7 +22,7 @@ const manifest: ExtensionManifest = {
   permissions: ['voice.control'], requires: { agentCapabilities: ['realtimeVoice'] }, contributes: {},
 };
 
-async function fixture(t: TestContext, supported = true) {
+async function fixture(t: TestContext, supported = true, opts: { refreshMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-voice-http-'));
   const store = new Store(dir);
   const manager = new ThreadManager(store, new Map(), [dir], new AttachmentStore(dir));
@@ -34,7 +34,8 @@ async function fixture(t: TestContext, supported = true) {
     realtimeSupport: async () => { probes++; return { supported }; },
   }]]);
   const transports: Array<{ emit: (e: VoiceSignal) => void; stops: number; texts: string[]; disposed: Promise<void> }> = [];
-  const voice = new VoiceService({ adapters, extensions, manager: {
+  const voice = new VoiceService({
+    adapters, extensions, ...(opts.refreshMs !== undefined ? { refreshMs: opts.refreshMs } : {}), manager: {
     voiceProvider(threadId) {
       if (threadId !== 'thread') throw new HttpError(404, 'thread_not_found');
       return { providerId: 'provider' };
@@ -283,4 +284,94 @@ test('transcript expansion stays thread-scoped and is absent from initial histor
   assert.equal((await expanded.json()).events[0].data.text, 'private speech');
   assert.equal((await h.request('threads/two/history/voice?session=call')).status, 404);
   assert.equal((await h.request('threads/one/history/voice?session=call&cursor=-1')).status, 400);
+});
+
+async function waitFor(check: () => boolean, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for condition');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+test('background polling skips realtimeSupport probes while voice extension is inactive and resumes when enabled', async t => {
+  const h = await fixture(t, true, { refreshMs: 25 });
+  let availabilityChecks = 0;
+  let realtimeChecks = 0;
+  let cliPresent = true;
+  h.adapters.set('provider', {
+    available: async () => { availabilityChecks++; return cliPresent; },
+    realtimeSupport: async () => { realtimeChecks++; return { supported: true, login: 'ready' }; },
+  });
+
+  h.voice.start();
+  await waitFor(() => realtimeChecks === 1 && h.extensions.list()[0]?.requirements?.state === 'satisfied');
+  // Several background intervals pass while voice is uninstalled: cheap availability checks may run,
+  // but expensive realtimeSupport() probes must not repeat.
+  await waitFor(() => availabilityChecks >= 4);
+  assert.equal(realtimeChecks, 1);
+
+  // Explicit on-demand provider query after refreshMs still probes fresh.
+  const providersRes = await h.request('voice/providers');
+  assert.equal(providersRes.status, 200);
+  assert.equal(realtimeChecks, 2);
+
+  // Installing and enabling voice resumes periodic realtimeSupport() monitoring.
+  assert.equal((await h.install()).status, 200);
+  const afterInstall = realtimeChecks;
+  await waitFor(() => realtimeChecks >= afterInstall + 2);
+
+  // Disabling voice stops background realtimeSupport() probes again.
+  assert.equal((await h.request('extensions/voice', 'PATCH', { enabled: false })).status, 200);
+  const availAtDisable = availabilityChecks;
+  await waitFor(() => availabilityChecks >= availAtDisable + 1);
+  const afterDisable = realtimeChecks;
+  await waitFor(() => availabilityChecks >= availAtDisable + 4);
+  assert.equal(realtimeChecks, afterDisable);
+});
+
+test('background polling does not spin on probe_failed while inactive, yet reacts to CLI availability and adapter changes', async t => {
+  const h = await fixture(t, true, { refreshMs: 25 });
+  let availabilityChecks = 0;
+  let realtimeChecks = 0;
+  let cliPresent = false;
+  let failProbe = true;
+  h.adapters.set('provider', {
+    available: async () => { availabilityChecks++; return cliPresent; },
+    realtimeSupport: async () => {
+      realtimeChecks++;
+      if (failProbe) throw new Error('boom');
+      return { supported: true, login: 'ready' };
+    },
+  });
+
+  // Start with CLI absent: no realtimeSupport() call, requirements are missing.
+  h.voice.start();
+  await waitFor(() => availabilityChecks >= 3 && h.extensions.list()[0]?.requirements?.state === 'missing');
+  assert.equal(realtimeChecks, 0);
+
+  // CLI appears on PATH -> single transition triggers realtimeSupport() (which fails with probe_failed).
+  cliPresent = true;
+  await waitFor(() => realtimeChecks === 1 && h.extensions.list()[0]?.requirements?.state === 'error');
+  const checksAtError = availabilityChecks;
+  await waitFor(() => availabilityChecks >= checksAtError + 3);
+  assert.equal(realtimeChecks, 1, 'probe_failed must not spin background realtimeSupport() while voice is inactive');
+
+  // CLI disappears from PATH -> transition updates requirements back to missing without spawning realtimeSupport().
+  cliPresent = false;
+  await waitFor(() => h.extensions.list()[0]?.requirements?.state === 'missing');
+  assert.equal(realtimeChecks, 1);
+
+  // Replacing the adapter under the same id triggers a fresh probe once even while voice is inactive.
+  failProbe = false;
+  cliPresent = true;
+  let replacementAvailChecks = 0;
+  let replacementProbes = 0;
+  h.adapters.set('provider', {
+    available: async () => { replacementAvailChecks++; return true; },
+    realtimeSupport: async () => { replacementProbes++; return { supported: true, login: 'ready' }; },
+  });
+  await waitFor(() => replacementProbes === 1 && h.extensions.list()[0]?.requirements?.state === 'satisfied');
+  await waitFor(() => replacementAvailChecks >= 4);
+  assert.equal(replacementProbes, 1);
 });
