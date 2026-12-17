@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
+from ..cli_rollout import turn_rollout_identity_fields
 from ..capabilities.explore.activation import (
     sync_explore_graph_after_material_refresh,
 )
@@ -29,8 +30,8 @@ from ..control_plane.goals.goal_vision_policy import (
 from ..control_plane.quota.settlement import (
     attach_settled_replan_scheduler_handoff,
     attach_settlement_progress,
+    attach_settlement_receipt,
     read_heartbeat_settlement,
-    settlement_result_payload,
 )
 from ..control_plane.work_items.delivery_batch_scale import (
     DELIVERY_BATCH_SCALE_INPUT_CHOICES,
@@ -813,18 +814,10 @@ def handle_refresh_state_command(
                 **reward_memory_candidate_details(payload),
             },
             idempotency_fields=(
-                [
-                    "goal_id",
-                    "event_kind",
-                    "agent_id",
-                    *(
-                        ["todo_id"]
-                        if getattr(args, "todo_id", None)
-                        else []
-                    ),
-                    "run_id",
-                    *(["goal_ref"] if goal_ref is not None else []),
-                ]
+                turn_rollout_identity_fields(
+                    goal_ref=goal_ref,
+                    include_todo=bool(getattr(args, "todo_id", None)),
+                )
                 if getattr(args, "turn_instance_id", None)
                 else None
             ),
@@ -866,16 +859,9 @@ def handle_refresh_state_command(
                 payload, settlement_readback, registry_path=registry_path, runtime_root=runtime_root,
                 goal_ref=goal_ref,
             )
-            payload["settlement_result"] = settlement_result_payload(
-                settlement_result
+            attach_settlement_receipt(
+                payload, settlement_result, repair_requested=settlement_receipt_repair,
             )
-            if settlement_result.failure is not None:
-                payload["ok"] = False
-                payload["receipt_repair_required"] = True
-                payload["error"] = settlement_result.failure.reason
-            elif settlement_receipt_repair:
-                payload["receipt_repair_required"] = False
-                payload["receipt_repaired"] = True
             attach_settled_replan_scheduler_handoff(
                 payload, settlement_readback, registry_path=registry_path,
                 runtime_root=runtime_root, goal_ref=goal_ref,
