@@ -12,6 +12,7 @@ from typing import Any
 
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_file_lock
+from ...hosts.errors import CodexChatAgentError
 from ..effect_runtime import EffectRuntimeConflict
 from ..quota.spend_commit import QuotaRunIndexConflict
 from ..effect_program import (
@@ -847,6 +848,8 @@ def _run_host_runner(
         }
     except FirstPartyHostRuntimeRejected:
         raise
+    except CodexChatAgentError as exc:  # typed by the adapter; its text stays behind this boundary
+        return {"ok": False, "reason": "CodexChatAgentError:" + exc.error_code, "returncode": None, "error_code": exc.error_code}
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
         return {"ok": False, "reason": type(exc).__name__, "returncode": None}
     if not isinstance(value, dict):
@@ -1063,6 +1066,8 @@ def _host_result_stage(
             terminal = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
             if rejected_launch is not None:
                 terminal["error_code"] = rejected_launch
+            elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
+                terminal["error_code"] = host_observation["error_code"]
             return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):
