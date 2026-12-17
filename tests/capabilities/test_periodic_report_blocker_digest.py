@@ -674,3 +674,117 @@ def test_blocker_digest_classifies_user_gates_and_nonblocking_reminders_with_can
     assert payload["counts"]["total_blockers"] == expected_gates
     assert payload["should_deliver"] is expected_should_deliver
     assert (payload["suppression_reason"] is None) is expected_should_deliver
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    ("acceptance_enabled", "expected_executable"),
+    [
+        (False, 1),
+        (True, 0),
+    ],
+    ids=["acceptance-disabled", "acceptance-hold-unbound"],
+)
+def test_blocker_digest_respects_goal_acceptance_guard_for_executable_agent_todos(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+    acceptance_enabled: bool,
+    expected_executable: int,
+) -> None:
+    """An open agent todo held by goal_acceptance_guard must not be counted as executable."""
+    import hashlib
+
+    from canonical_authority_fixture import initialize_canonical_authority
+    from loopx.control_plane.coordination.local_authority import (
+        read_canonical_todo_fields_if_promoted,
+    )
+    from loopx.control_plane.coordination.local_authority_shadow_projection import canonical_bytes
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.todos.summary_item import todo_summary_source_items
+    from loopx.control_plane.todos.todo_semantics import todo_item_is_actionable_open
+
+    state = tmp_path / "state.md"
+    state.write_text("# Goal\n\n## Agent Todo\n\n- [ ] Stale display work\n", encoding="utf-8")
+    runtime = tmp_path / "runtime"
+    goal = {
+        "id": "goal-a",
+        "repo": str(tmp_path),
+        "state_file": str(state),
+        "domain": "software",
+        "adapter": {"kind": "read_only_project_map_v0"},
+    }
+    records = [
+        {
+            "schema_version": "todo_item_v0",
+            "todo_id": "todo_work",
+            "index": 1,
+            "role": "agent",
+            "status": "open",
+            "done": False,
+            "text": "Configured work",
+            "task_class": "advancement_task",
+            "archive_state": "active",
+            "source_section": "Agent Todo",
+        }
+    ]
+    projection = build_todo_runtime_shadow_projection(goal_id=goal["id"], todos=records)
+    if acceptance_enabled:
+        document = {
+            "objective": "Deliver a verified result",
+            "non_goals": [],
+            "bindings": [],
+            "criteria": [
+                {
+                    "id": "criterion-a",
+                    "description": "The check passes",
+                    "validation_argv": ["true"],
+                    "validation_timeout_seconds": 5,
+                    "validation_files": [],
+                }
+            ],
+        }
+        projection["goal_acceptance"] = {
+            "schema_version": "loopx_goal_acceptance_v0",
+            "enabled": True,
+            "revision": 1,
+            "digest": hashlib.sha256(canonical_bytes(document)).hexdigest(),
+            "document": document,
+            "bindings": [],
+            "verification": None,
+        }
+    initialize_canonical_authority(runtime, goal["id"], projection, state_path=state, provider=provider)
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps({"schema_version": 1, "common_runtime_root": str(runtime), "goals": [goal]}),
+        encoding="utf-8",
+    )
+
+    rc = main(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime),
+            "periodic-report",
+            "blocker-digest",
+            "--goal-id",
+            goal["id"],
+            "--now",
+            "2026-12-17T12:00:00Z",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["counts"]["executable_agent_todos"] == expected_executable
+
+    fields = read_canonical_todo_fields_if_promoted(runtime_root=runtime, goal_id=goal["id"])
+    work_items = [
+        item
+        for item in todo_summary_source_items(fields["agent_todos"])
+        if item.get("todo_id") == "todo_work"
+    ]
+    assert len(work_items) == 1
+    assert todo_item_is_actionable_open(work_items[0]) is (expected_executable == 1)

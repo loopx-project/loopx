@@ -193,6 +193,9 @@ def _is_agent_todo_executable_at(
         return False
     if item.get("acceptance_blocked") is True:
         return False
+    guard = item.get("goal_acceptance_guard")
+    if isinstance(guard, Mapping) and guard.get("allowed") is False:
+        return False
 
     resume_when = str(item.get("resume_when") or "").strip()
     if resume_when:
