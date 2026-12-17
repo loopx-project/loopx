@@ -1057,3 +1057,5 @@ def test_lint_test_suite_covers_all_loopx_packages_and_tab_indentation() -> None
     ]
     assert "tests" in positional
     assert "loopx" in positional
+    assert "scripts" in positional
+    assert "packages" in positional

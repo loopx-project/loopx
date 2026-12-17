@@ -50,7 +50,13 @@ def expected_lark_mention_identities(text: str) -> dict[str, str]:
     expected: dict[str, str] = {}
     for match in AT_MENTION_PATTERN.finditer(text):
         identity = match.group("identity").strip()
-        identity_kind = match.group("kind").lower()
+        declared_kind = match.group("kind").lower()
+        if declared_kind == "user_id" and identity.startswith("ou_"):
+            identity_kind = "open_id"
+        elif declared_kind == "user_id" and identity.startswith("on_"):
+            identity_kind = "union_id"
+        else:
+            identity_kind = declared_kind
         existing = expected.get(identity)
         if existing is not None and existing != identity_kind:
             raise ValueError("Lark mention identity kind is ambiguous")
@@ -297,7 +303,7 @@ def safe_lark_plain_text_fallback(value: Any) -> str:
         for mention in AT_MENTION_PATTERN.finditer(fragment):
             plain = fragment[cursor : mention.start()].replace(r"\n", "\n")
             plain = re.sub(
-                r"</?at\b",
+                r"<at|</at>",
                 lambda match: match.group(0).replace("<", "‹"),
                 plain,
                 flags=re.IGNORECASE,
@@ -309,7 +315,7 @@ def safe_lark_plain_text_fallback(value: Any) -> str:
             cursor = mention.end()
         plain = fragment[cursor:].replace(r"\n", "\n")
         plain = re.sub(
-            r"</?at\b",
+            r"<at|</at>",
             lambda match: match.group(0).replace("<", "‹"),
             plain,
             flags=re.IGNORECASE,

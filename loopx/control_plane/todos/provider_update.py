@@ -52,7 +52,7 @@ from ..goals.state_resolution import resolve_goal_state
 from ..projects.registry_codec import load_registry
 from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from .path_resolution import resolve_todo_state_path
-from .monitor_metadata import MonitorPollObservation
+from .update_intent import MonitorPollObservation
 from .resume_condition import normalize_supported_todo_resume_when
 
 

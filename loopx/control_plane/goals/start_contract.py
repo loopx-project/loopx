@@ -6,14 +6,12 @@ GOAL_START_SCHEMA_VERSION = "loopx_goal_start_command_v0"
 
 # Shared Agent guidance, not a quality classifier or an admission gate.
 _FIRST_DELIVERY_GUIDANCE = (
-    "Use the strongest feasible approach supported by current knowledge for the "
-    "first deliverable, including its necessary implementation and validation as "
-    "a coherent slice. Do not choose a deliberately weak placeholder merely to "
-    "obtain earlier feedback or declare progress. Compare first-result quality, "
-    "latency and full cost; neither immediate feedback nor indefinite preparation "
-    "is the objective. Useful diagnostic probes remain allowed under the existing "
-    "acceptance, feedback and authority limits; identify their purpose and do not "
-    "substitute them for the requested deliverable."
+    "Use the strongest feasible approach you know for the first Todo, as in a direct attempt. "
+    "Within budget, combine analysis, implementation, verification and first eligible feedback "
+    "where feasible and authorized. Split for real dependencies, independent outcomes or later iteration. "
+    "Avoid a deliberately weak placeholder or endless preparation. Weigh first-result "
+    "quality, latency and full cost. Explain diagnostic probes under the existing acceptance, "
+    "feedback and authority limits and do not substitute them for the requested deliverable."
 )
 
 _GOAL_REQUIREMENTS_GUIDANCE = (
@@ -220,7 +218,7 @@ def build_goal_start_prompt(
         "successor ahead. Use `[P0]`/`[P1]`/`[P2]`, no `--priority`; User Todo only "
         "for owner/private gates"
         if fine_grained
-        else "broad goal 2-5 public-safe items, bounded goal minimum sufficient plan; "
+        else "for a broad goal 2-5 public-safe items are a suggestion. For a bounded goal use the minimum sufficient plan. "
         "`[P0]`/`[P1]`/`[P2]`, no `--priority`, preserve order, prefer Agent "
         "`advancement_task`, User Todo only for owner/private gates. Write one business "
         "Todo before work"

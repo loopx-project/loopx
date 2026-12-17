@@ -34,6 +34,17 @@ export function matchesOriginalTask(todo: unknown, request: JsonObject, original
   return request.todo_id === todo || (request.todo_id === null && automatic !== true);
 }
 
+/** An unresolved first launch cannot by itself authorize another execution. */
+export function unresolvedHostStart(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return observation.journal_status === "in_progress" && observation.journal_consistent === true
+    && isDeepStrictEqual(observation.completed_phases, [])
+    && decision.action === "blocked" && decision.reason === "host_outcome_unknown"
+    && decision.resume_from === "host_execute" && decision.can_continue === false && decision.reinvoke_host === false
+    && isDeepStrictEqual(observation.recorded_effects, {host_invoked: null, state_written: false,
+      quota_spent: false, scheduler_acknowledged: false});
+}
+
 export function preparedWriteback(observation: JsonObject): boolean {
   const decision = object(observation.recovery_decision);
   const recorded = object(observation.recorded_effects);

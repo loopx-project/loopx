@@ -87,7 +87,6 @@ _EXPORTS = {
     "goal_todo_summaries": "loopx.control_plane.todos.goal_todo_projection",
     "todo_summaries_from_fields": "loopx.control_plane.todos.goal_todo_projection",
     "parse_todo_source": "loopx.control_plane.todos.active_state_todo_parser",
-    "todo_monitor_metadata": "loopx.control_plane.todos",
     "build_open_parent_successor_advisory": "loopx.control_plane.todos.succession_warning",
     "build_successor_intents": "loopx.control_plane.todos.successor_derivation",
     "derive_successor_proposals": "loopx.control_plane.todos.successor_derivation",
@@ -115,7 +114,6 @@ _EXPORTS = {
 
 _ALIASES = {
     "completion_validation_module": "completion_validation",
-    "todo_monitor_metadata": "monitor_metadata",
     "_attach_todo_write_correctness_dry_run_packet": "attach_todo_write_correctness_dry_run_packet",
 }
 

@@ -1,7 +1,8 @@
 import { useEffect, useState, type RefObject } from 'react';
 import { t } from '../i18n';
-import type { Note } from '../timeline';
-import { IconChevron, IconQuote } from './icons';
+import { noteImageLabel, type Note, type NoteImage } from '../timeline';
+import { NoteImageThumb } from './NoteImageThumb';
+import { IconChevron, IconImage, IconQuote } from './icons';
 
 export interface NoteMark {
   id: string;
@@ -81,28 +82,45 @@ export function NoteMarks({ marks, scrollerRef }: { marks: NoteMark[]; scrollerR
   );
 }
 
-/** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
-export function SentNotes({ notes }: { notes: Note[] }) {
+/**
+ * The notes a message went out with: one quiet chip, opened to read them, like Codex. A quoted
+ * picture is named on the chip and shown as a thumbnail that opens at full size.
+ */
+export function SentNotes({ notes, loadFile, loadImage, onOpen }: {
+  notes: Note[];
+  loadFile?: (path: string) => Promise<Blob>;
+  loadImage?: (id: string) => Promise<Blob>;
+  onOpen?: (url: string, name: string, image: NoteImage) => void;
+}) {
   const [open, setOpen] = useState(false);
+  const singleImage = notes.length === 1 ? notes[0].image : undefined;
+  const chipLabel = singleImage
+    ? t('view.quotedImageChip', noteImageLabel(singleImage, t('composer.quotedImage')))
+    : t('composer.notes', notes.length);
   return (
     <>
       <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <IconQuote size={12} />
-        {t('composer.notes', notes.length)}
+        {singleImage ? <IconImage size={12} /> : <IconQuote size={12} />}
+        {chipLabel}
         <IconChevron size={12} open={open} />
       </button>
       {open && (
         <ol className="sent-notes">
-          {notes.map((n, i) => (
-            <li key={i} className="note-strip">
-              <span className="note-num">{i + 1}</span>
-              <span className="note-body">
-                {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                <span className="note-quote">{n.quote}</span>
-                {n.comment && <span className="note-comment">{n.comment}</span>}
-              </span>
-            </li>
-          ))}
+          {notes.map((n, i) => {
+            const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
+            const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+            return (
+              <li key={i} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
+                <span className="note-num">{i + 1}</span>
+                {n.image && <NoteImageThumb image={n.image} loadFile={loadFile} loadImage={loadImage} onOpen={onOpen} />}
+                <span className="note-body">
+                  {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
+                  {(n.quote || imgLabel) && <span className="note-quote">{n.quote || imgLabel}</span>}
+                  {n.comment && <span className="note-comment">{n.comment}</span>}
+                </span>
+              </li>
+            );
+          })}
         </ol>
       )}
     </>
