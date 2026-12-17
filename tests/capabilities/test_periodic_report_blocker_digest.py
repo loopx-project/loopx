@@ -526,3 +526,74 @@ def test_blocker_digest_excludes_future_continuous_monitor_from_executable_count
         now="2026-12-17T02:00:00Z",
     )
     assert with_advancement["counts"]["executable_agent_todos"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    ("next_due_at", "expires_at", "expected_executable"),
+    [
+        ("2026-01-01", None, 1),
+        ("2026-01-01T00:00:00Z", None, 1),
+        ("2025-01-01T00:00:00Z", "2026-01-01", 0),
+        ("2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z", 0),
+    ],
+)
+def test_blocker_digest_matches_scheduler_monitor_date_only_and_utc_midnight_semantics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    next_due_at: str,
+    expires_at: str | None,
+    expected_executable: int,
+) -> None:
+    goal_id = f"monitor-date-parity-{provider}"
+    registry_path, runtime_root = _setup_goal(
+        tmp_path, monkeypatch, goal_id=goal_id, provider=provider
+    )
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    blocked = add_goal_todo(
+        **common,
+        role="agent",
+        priority="P1",
+        text="Blocked dependency for visible digest",
+    )
+    update_goal_todo(
+        **common,
+        todo_id=blocked["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Waiting on external gate",
+    )
+    monitor_metadata: dict[str, object] = {
+        "watch_only": True,
+        "cadence": "24h",
+        "next_due_at": next_due_at,
+        "target_key": "demo",
+    }
+    if expires_at is not None:
+        monitor_metadata["expires_at"] = expires_at
+    add_goal_todo(
+        **common,
+        role="agent",
+        priority="P2",
+        task_class="continuous_monitor",
+        action_kind="monitor",
+        claimed_by="worker-alpha",
+        monitor_metadata=monitor_metadata,
+        text="Scheduled monitor with date-only or UTC-midnight timestamps",
+    )
+
+    digest = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now="2026-12-17T04:00:00Z",
+        max_items_per_section=1,
+    )
+    assert digest["counts"]["blocked_agent_todos"] == 1
+    assert digest["counts"]["executable_agent_todos"] == expected_executable

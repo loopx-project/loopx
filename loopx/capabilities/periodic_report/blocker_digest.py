@@ -16,6 +16,10 @@ import re
 from typing import Any
 
 from ...control_plane.digest_envelope import sha256_envelope
+from ...control_plane.scheduler.monitor_todo import (
+    monitor_todo_is_due,
+    monitor_todo_task_class,
+)
 from ...presentation.public_safety import redact_public_text
 from .todo_source import read_report_todo_source
 
@@ -199,12 +203,8 @@ def _is_agent_todo_executable_at(
             return False
 
     task_class = str(item.get("task_class") or "").strip().lower()
-    if task_class == _MONITOR_TASK_CLASS:
-        expires_at = _parse_iso_utc(item.get("expires_at"))
-        if expires_at is not None and expires_at <= evaluated_at:
-            return False
-        next_due_at = _parse_iso_utc(item.get("next_due_at"))
-        return next_due_at is not None and next_due_at <= evaluated_at
+    if task_class == _MONITOR_TASK_CLASS or monitor_todo_task_class(dict(item)) == _MONITOR_TASK_CLASS:
+        return monitor_todo_is_due(dict(item), now=evaluated_at)
 
     return task_class != "blocker"
 
