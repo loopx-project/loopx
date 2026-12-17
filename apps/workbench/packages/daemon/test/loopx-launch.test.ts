@@ -442,8 +442,9 @@ process.exit(run.status ?? 1);`);
     assert.equal(readFileSync(log, 'utf8'), 'x');
   } finally {
     for (const [key, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      const name = key === 'registry' ? 'LOOPX_WORKBENCH_LOOPX_REGISTRY' : 'LOOPX_WORKBENCH_LOOPX_CMD';
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
     }
   }
 });
@@ -596,20 +597,18 @@ process.exit(result.status ?? 1);
   }
 });
 
-test('a delayed Goal-state read cannot render the old Core lane after a switch', async () => {
-  const stateRoot = mkdtempSync(join(tmpdir(), 'loopx-state-core-switch-'));
+test('a delayed Goal-state read cannot render a lane after the binding version changes', async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'loopx-state-binding-switch-'));
   const registryA = join(stateRoot, 'a', 'registry.global.json');
-  const registryB = join(stateRoot, 'b', 'registry.global.json');
-  mkdirSync(join(stateRoot, 'a')); mkdirSync(join(stateRoot, 'b'));
+  mkdirSync(join(stateRoot, 'a'));
   writeFileSync(registryA, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
     coordination: { registered_agents: ['claude-code'] } }] }));
-  writeFileSync(registryB, JSON.stringify({ goals: [{ id: 'g-a', repo: granted, bindFailure: 'exit',
-    coordination: { registered_agents: ['claude-code'] } }] }));
-  const { service, cli, manager } = harness('none', { registry: registryA, dataDir: join(stateRoot, 'data') });
+  const { service, manager } = harness('none', { registry: registryA, dataDir: join(stateRoot, 'data') });
   Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
   service.bindings.set('state-race', { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null,
     goalInstanceId: null, workspace: granted, permission: 'workspace_auto', basis: 'workbench', source: 'launch',
-    coreBinding: { status: 'recorded', agentId: 'claude-code' }, coreRegistry: registryA });
+    coreBinding: { status: 'recorded', agentId: 'claude-code' }, coreRegistry: registryA,
+    coreBindingVersion: ['g-a', 'claude-code', '', granted, 'workspace_auto'].join('\0') });
   const states = (service as unknown as { states: { get: (goalId: string) => Promise<unknown> } }).states;
   const originalGet = states.get.bind(states);
   let releaseRead: () => void = () => {};
@@ -626,13 +625,13 @@ test('a delayed Goal-state read cannot render the old Core lane after a switch',
   try {
     const pending = service.context('state-race');
     await new Promise(resolve => setTimeout(resolve, 50));
-    cli.registry = registryB;
-    process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = registryB;
+    service.bindings.update('state-race', { goalAgentId: 'reviewer' });
     releaseRead();
     const block = await pending;
     assert.doesNotMatch(block, /todo claim|todo complete/);
     assert.equal(service.bindings.get('state-race')?.coreBinding, undefined);
     assert.equal(service.bindings.get('state-race')?.coreRegistry, undefined);
+    assert.equal(service.bindings.get('state-race')?.coreBindingVersion, undefined);
   } finally {
     releaseRead();
     if (savedCmd === undefined) delete process.env.LOOPX_WORKBENCH_LOOPX_CMD;
@@ -640,6 +639,23 @@ test('a delayed Goal-state read cannot render the old Core lane after a switch',
     if (savedRegistry === undefined) delete process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY;
     else process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = savedRegistry;
   }
+});
+
+test('converting a conversation to Core-managed clears its recorded lane without rebinding', async () => {
+  const registry = join(mkdtempSync(join(tmpdir(), 'loopx-managed-lane-')), 'registry.global.json');
+  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+    coordination: { registered_agents: ['claude-code'] } }] }));
+  const { service, manager } = harness('none', { registry });
+  Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
+  const version = ['g-a', 'claude-code', '', granted, 'workspace_auto'].join('\0');
+  service.bindings.set('managed-race', { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null,
+    goalInstanceId: null, workspace: granted, permission: 'workspace_auto', basis: 'workbench', source: 'launch',
+    coreBinding: { status: 'recorded', agentId: 'claude-code' }, coreRegistry: registry,
+    coreBindingVersion: version, managedLaunch: {} });
+  await service.context('managed-race');
+  assert.equal(service.bindings.get('managed-race')?.coreBinding, undefined);
+  assert.equal(service.bindings.get('managed-race')?.coreRegistry, undefined);
+  assert.equal(service.bindings.get('managed-race')?.coreBindingVersion, undefined);
 });
 
 test('unverified or failed Core writes keep a usable local chat without claiming registration', async () => {

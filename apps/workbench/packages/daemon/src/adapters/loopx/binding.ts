@@ -64,6 +64,8 @@ export interface LoopxBinding {
   coreBinding?: CoreLaneBinding;
   /** Registry identity of the Core that confirmed `coreBinding`. Absent on legacy entries. */
   coreRegistry?: string;
+  /** Goal/Agent/workspace/permission version covered by `coreBinding`. */
+  coreBindingVersion?: string;
 }
 
 export type CoreLaneBinding = Omit<JoinCoreBindingResult, 'hostSurface' | 'threadId'>;
