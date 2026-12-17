@@ -74,12 +74,19 @@ def test_legacy_feature_off_skips_binding_and_provider_resolution(tmp_path, monk
     assert configuration.reward_memory_automatic_ingest_for_agent(goal, "reviewer") is False
 
 
-@pytest.mark.parametrize("command", ["heartbeat-prompt", "upgrade-plan"])
+@pytest.mark.parametrize("command, split", [("heartbeat-prompt", False), ("upgrade-plan", False), ("upgrade-plan", True)])
 def test_unconfigured_agent_prompts_work_without_reward_memory_implementation(
-    command, tmp_path, monkeypatch, capsys
+    command, split, tmp_path, monkeypatch, capsys
 ):
     import sys
     from loopx.entrypoint import main
+
+    if split:
+        from loopx import cli_runtime, python_install_owner
+
+        monkeypatch.setattr(cli_runtime, "_standalone_core", lambda: True)
+        monkeypatch.setattr(python_install_owner, "split_cli_compatibility_ready", lambda: True)
+        monkeypatch.setitem(sys.modules, "loopx.cli", None)
 
     registry = fixture_registry(tmp_path)
     data = json.loads(registry.read_text())
