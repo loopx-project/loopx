@@ -183,6 +183,30 @@ class TurnTodoSelectionError(ValueError):
         )
 
 
+class TurnQuotaDecisionError(ValueError):
+    """Preserve a pre-contract Quota refusal instead of failing downstream envelope checks."""
+
+    def __init__(self, decision: Mapping[str, Any]) -> None:
+        raw_code = decision.get("error_code") or decision.get("status")
+        self.code = (
+            raw_code.strip()
+            if isinstance(raw_code, str) and raw_code.strip()
+            else "quota_decision_failed"
+        )
+        self.payload: dict[str, Any] = {
+            key: value.strip()
+            for key in ("status", "state", "recommended_action")
+            if isinstance(value := decision.get(key), str) and value.strip()
+        }
+        reason = decision.get("reason") or decision.get("error")
+        message = (
+            reason.strip()
+            if isinstance(reason, str) and reason.strip()
+            else f"quota decision failed ({self.code})"
+        )
+        super().__init__(message)
+
+
 def collect_turn_status_payload(
     args: argparse.Namespace,
     *,
@@ -279,6 +303,10 @@ def _build_turn_decision(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             ),
         )
+        if decision.get("ok") is False and not isinstance(
+            decision.get("interaction_contract"), Mapping
+        ):
+            raise TurnQuotaDecisionError(decision)
         decision = _attach_request_settlement(decision, registry_path=registry_path,
             runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             request_subject=request_subject, turn_instance_id=turn_instance_id, goal_ref=goal_ref)
@@ -681,6 +709,7 @@ def build_fresh_envelope_for_managed_step(
 __all__ = [
     "FreshTurnDecisionOwner",
     "TURN_DECISION_ROUTE_SOURCE",
+    "TurnQuotaDecisionError",
     "build_fresh_envelope_for_managed_step",
     "build_fresh_turn_decision_owner",
     "collect_turn_status_payload",
