@@ -918,7 +918,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         if not operation:
             return _submit_idle_replan(service, actor)
         return _submit_replan(service, actor, operation, session_row.get("last_activity_at"))
-    if action != "normal_run":
+    if action not in ("normal_run", "monitor_due"):
         return None
     selected = guard.get("selected_todo") or {}
     selected_todo_id = selected.get("todo_id")
@@ -927,6 +927,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         or not selected_todo_id
         or selected.get("task_class") not in ("advancement_task", "continuous_monitor")
         or selected.get("claimed_by") != agent
+        or (action == "monitor_due" and selected.get("task_class") != "continuous_monitor")
     ):
         return None
     # Try the quota-selected task first. A retained attempt on an unchanged
