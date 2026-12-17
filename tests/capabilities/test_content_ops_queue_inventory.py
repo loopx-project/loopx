@@ -1026,3 +1026,180 @@ def test_explicit_legacy_status_uses_closed_intake_allowlist_across_cli_commands
         assert norm_proc.returncode == 1
         assert not out_item.exists()
         assert not out_sidecar.exists()
+
+
+def test_legacy_channels_preserves_fourth_and_later_entries_and_rejects_overflow(
+    tmp_path: Path,
+) -> None:
+    three_dir = tmp_path / "three"
+    four_dir = tmp_path / "four"
+    overflow_dir = tmp_path / "overflow"
+    three_dir.mkdir()
+    four_dir.mkdir()
+    overflow_dir.mkdir()
+
+    base = {
+        "item_id": "sample",
+        "created_at": "2026-12-10T00:00:00Z",
+        "status": "draft",
+    }
+    three_file = three_dir / "one.json"
+    four_file = four_dir / "one.json"
+    overflow_file = overflow_dir / "one.json"
+    three_file.write_text(
+        json.dumps({**base, "channels": ["web", "blog", "feed"]}),
+        encoding="utf-8",
+    )
+    four_file.write_text(
+        json.dumps({**base, "channels": ["web", "blog", "feed", "print"]}),
+        encoding="utf-8",
+    )
+    overflow_file.write_text(
+        json.dumps({**base, "channels": [f"channel_segment_{idx:02d}" for idx in range(10)]}),
+        encoding="utf-8",
+    )
+
+    def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json", "content-ops", *cli_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    norm_three = run_cli("item-normalize", "--input-json", str(three_file))
+    norm_four = run_cli("item-normalize", "--input-json", str(four_file))
+    assert norm_three.returncode == 0, (norm_three.stdout, norm_three.stderr)
+    assert norm_four.returncode == 0, (norm_four.stdout, norm_four.stderr)
+    item_three = json.loads(norm_three.stdout)["item"]
+    item_four = json.loads(norm_four.stdout)["item"]
+    assert item_three["channel"] == "web_and_blog_and_feed"
+    assert item_four["channel"] == "web_and_blog_and_feed_and_print"
+    assert item_three["channel"] != item_four["channel"]
+
+    inv_three = run_cli("queue-inventory", "--items-dir", str(three_dir), "--allow-legacy-compat")
+    inv_four = run_cli("queue-inventory", "--items-dir", str(four_dir), "--allow-legacy-compat")
+    assert inv_three.returncode == 0 and inv_four.returncode == 0
+    proj_three = json.loads(inv_three.stdout)["projection"]
+    proj_four = json.loads(inv_four.stdout)["projection"]
+    assert proj_three["items"][0]["channel"] == "web_and_blog_and_feed"
+    assert proj_four["items"][0]["channel"] == "web_and_blog_and_feed_and_print"
+    assert proj_three != proj_four
+
+    # Over-128-char combined channels and duplicate channels fail closed in both commands.
+    norm_overflow = run_cli("item-normalize", "--input-json", str(overflow_file))
+    inv_overflow = run_cli("queue-inventory", "--items-dir", str(overflow_dir), "--allow-legacy-compat")
+    assert norm_overflow.returncode == 1
+    assert inv_overflow.returncode == 1
+    assert json.loads(inv_overflow.stdout)["projection"] is None
+
+    with pytest.raises(ValueError, match="duplicate or colliding channel"):
+        normalize_legacy_content_ops_item({**base, "channels": ["web", "web"]})
+    with pytest.raises(ValueError, match="both channel and channels"):
+        normalize_legacy_content_ops_item({**base, "channel": "web", "channels": ["web"]})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX RLIMIT_FSIZE write-interruption test")
+def test_interrupted_item_or_sidecar_write_cleans_up_partial_files_and_allows_retry(
+    tmp_path: Path,
+) -> None:
+    sentinel = tmp_path / "preexisting_sentinel.json"
+    sentinel.write_text('{"keep": true}\n', encoding="utf-8")
+
+    # Case 1: canonical item < 1024 bytes, sidecar > 1024 bytes (4096-byte note) -> fails mid-sidecar write.
+    sidecar_heavy_in = tmp_path / "sidecar_heavy.json"
+    sidecar_heavy_in.write_text(
+        json.dumps(
+            {
+                "item_id": "sample",
+                "created_at": "2026-12-10T00:00:00Z",
+                "status": "draft",
+                "channels": ["web", "blog", "feed"],
+                "note": "n" * 4096,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_item_1 = tmp_path / "case1.item.json"
+    out_side_1 = tmp_path / "case1.sidecar.json"
+
+    # Case 2: canonical item > 1024 bytes (18 distinct long source_refs) -> fails mid-item write.
+    item_heavy_in = tmp_path / "item_heavy.json"
+    item_heavy_in.write_text(
+        json.dumps(
+            {
+                "item_id": "sample-heavy",
+                "created_at": "2026-12-10T00:00:00Z",
+                "status": "draft",
+                "channels": ["web", "blog", "feed"],
+                "source_refs": [f"source:long-identifier-segment-{idx:02d}-" + ("x" * 40) for idx in range(18)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_item_2 = tmp_path / "case2.item.json"
+    out_side_2 = tmp_path / "case2.sidecar.json"
+
+    limited_runner = (
+        "import resource, runpy, signal, sys; "
+        "signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
+        "_, hard = resource.getrlimit(resource.RLIMIT_FSIZE); "
+        "resource.setrlimit(resource.RLIMIT_FSIZE, (1024, hard)); "
+        "sys.argv = ['loopx', *sys.argv[1:]]; "
+        "runpy.run_module('loopx.cli', run_name='__main__')"
+    )
+
+    for src, out_item, out_side in (
+        (sidecar_heavy_in, out_item_1, out_side_1),
+        (item_heavy_in, out_item_2, out_side_2),
+    ):
+        failed_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                limited_runner,
+                "--format",
+                "json",
+                "content-ops",
+                "item-normalize",
+                "--input-json",
+                str(src),
+                "--output-item-json",
+                str(out_item),
+                "--sidecar-json",
+                str(out_side),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert failed_proc.returncode == 1, (failed_proc.stdout, failed_proc.stderr)
+        assert not out_item.exists()
+        assert not out_side.exists()
+        assert sentinel.read_text(encoding="utf-8") == '{"keep": true}\n'
+
+        retry_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "content-ops",
+                "item-normalize",
+                "--input-json",
+                str(src),
+                "--output-item-json",
+                str(out_item),
+                "--sidecar-json",
+                str(out_side),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert retry_proc.returncode == 0, (retry_proc.stdout, retry_proc.stderr)
+        assert out_item.exists() and out_side.exists()
+        assert json.loads(out_item.read_text(encoding="utf-8"))["schema_version"] == "content_ops_item_v0"
+        assert "preserved_private_fields" in json.loads(out_side.read_text(encoding="utf-8"))
+        assert sentinel.read_text(encoding="utf-8") == '{"keep": true}\n'

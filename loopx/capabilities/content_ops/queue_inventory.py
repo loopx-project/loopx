@@ -217,8 +217,30 @@ def _write_exclusive_private_json(path_text: str, payload: Mapping[str, Any], *,
         raise ValueError(f"{flag} target already exists; refusing to overwrite") from exc
     except OSError as exc:
         raise ValueError(f"{flag} could not be created") from exc
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(encoded)
+    closed = False
+    try:
+        view = memoryview(encoded)
+        offset = 0
+        while offset < len(view):
+            written = os.write(fd, view[offset:])
+            if written <= 0:
+                raise OSError(f"short write on {flag}")
+            offset += written
+        os.close(fd)
+        closed = True
+    except BaseException as exc:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            raise ValueError(f"{flag} could not be written completely") from exc
+        raise
     return target
 
 
@@ -455,20 +477,30 @@ def normalize_legacy_content_ops_item(
     created_at = _timestamp(raw_record.get("created_at"), "created_at")
 
     raw_channel = raw_record.get("channel")
+    raw_channels = raw_record.get("channels")
+    if raw_channel is not None and raw_channels is not None:
+        raise ValueError("legacy intake item must not specify both channel and channels")
     if raw_channel is not None:
         channel = _normalize_legacy_token(raw_channel, field="channel")
-    elif raw_record.get("channels") is not None:
-        channels = raw_record.get("channels")
+    elif raw_channels is not None:
         if (
-            not isinstance(channels, list)
-            or not channels
-            or any(not isinstance(ch, str) or not ch.strip() for ch in channels)
+            not isinstance(raw_channels, list)
+            or not raw_channels
+            or any(not isinstance(ch, str) or not ch.strip() for ch in raw_channels)
         ):
             raise ValueError("channels must be a non-empty list of non-empty strings")
-        normalized_channels = [
-            _normalize_legacy_token(ch, field="channel") for ch in channels[:3]
-        ]
-        channel = _normalize_legacy_token("_and_".join(normalized_channels), field="channel")
+        normalized_channels: list[str] = []
+        seen_channels: set[str] = set()
+        for ch in raw_channels:
+            norm_ch = _normalize_legacy_token(ch, field="channel")
+            if norm_ch in seen_channels:
+                raise ValueError("channels contains duplicate or colliding channel tokens")
+            seen_channels.add(norm_ch)
+            normalized_channels.append(norm_ch)
+        joined_channels = "_and_".join(normalized_channels)
+        if len(joined_channels) > 128:
+            raise ValueError("channels combined token exceeds 128-character canonical channel limit")
+        channel = _token(joined_channels, "channel")
     else:
         channel = "unspecified_channel"
     item_kind = _derive_legacy_item_kind(raw_record, item_id=item_id, channel=channel)
@@ -721,7 +753,9 @@ def handle_queue_inventory_command(args: argparse.Namespace) -> tuple[dict[str, 
         if args.output_item_json is not None and args.sidecar_json is not None:
             out_candidate = _expand_safe_path(args.output_item_json, flag="--output-item-json")
             side_candidate = _expand_safe_path(args.sidecar_json, flag="--sidecar-json")
-            if os.path.abspath(out_candidate) == os.path.abspath(side_candidate):
+            out_resolved = out_candidate.parent.resolve(strict=False) / out_candidate.name
+            side_resolved = side_candidate.parent.resolve(strict=False) / side_candidate.name
+            if out_resolved == side_resolved:
                 raise ValueError("--output-item-json and --sidecar-json must target distinct file paths")
         written_item_path: Path | None = None
         wrote_files = False
@@ -741,7 +775,7 @@ def handle_queue_inventory_command(args: argparse.Namespace) -> tuple[dict[str, 
                 }
                 _write_exclusive_private_json(args.sidecar_json, sidecar_payload, flag="--sidecar-json")
                 wrote_files = True
-        except Exception:
+        except BaseException:
             if written_item_path is not None:
                 try:
                     written_item_path.unlink()
