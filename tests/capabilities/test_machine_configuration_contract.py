@@ -472,3 +472,141 @@ assert "loopx.capabilities.machine_configuration.context_delivery" in sys.module
     )
 
     assert completed.returncode == 0, completed.stderr
+
+
+def test_machine_config_inspect_namespace_scopes_readback_and_fails_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    from loopx.cli import main
+
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps({"common_runtime_root": str(runtime_root), "goals": []}),
+        encoding="utf-8",
+    )
+    base = [
+        "--registry",
+        str(registry_path),
+        "--runtime-root",
+        str(runtime_root),
+        "--format",
+        "json",
+        "machine-config",
+    ]
+
+    # Unknown namespace fails closed even when machine/configuration.json is absent.
+    assert main([*base, "inspect", "--namespace", "unknown_namespace"]) == 2
+    unknown_payload = json.loads(capsys.readouterr().out)
+    assert unknown_payload["ok"] is False
+    assert unknown_payload["status"] == "invalid_request"
+
+    # Registered but absent namespace reports absent cleanly.
+    assert main([*base, "inspect", "--namespace", "context_delivery"]) == 0
+    absent_payload = json.loads(capsys.readouterr().out)
+    assert absent_payload["ok"] is True
+    assert absent_payload["status"] == "absent"
+    assert absent_payload["namespace"] == "context_delivery"
+    assert absent_payload["namespace_status"] == "absent"
+    assert absent_payload["namespace_configuration"] is None
+    assert absent_payload["machine_configuration"] is None
+
+    # Configure two sibling namespaces, then inspect one without exposing the sibling.
+    config_path = tmp_path / "machine-config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_machine_configuration_v0",
+                "namespaces": {
+                    "context_delivery": {
+                        "schema_version": "context_delivery_machine_defaults_v0",
+                        "mode": "on",
+                    },
+                    "verify_tree_packs": {
+                        "schema_version": "verify_tree_packs_machine_configuration_v0",
+                        "packs": [],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert main([*base, "preview", "--config-json", str(config_path)]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert (
+        main(
+            [
+                *base,
+                "apply",
+                "--config-json",
+                str(config_path),
+                "--expected-plan-revision",
+                preview["plan_revision"],
+                "--execute",
+            ]
+        )
+        == 0
+    )
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["ok"] is True
+
+    assert main([*base, "inspect"]) == 0
+    full_inspect = json.loads(capsys.readouterr().out)
+    assert full_inspect["ok"] is True
+
+    assert main([*base, "inspect", "--namespace", "context_delivery"]) == 0
+    scoped = json.loads(capsys.readouterr().out)
+    assert scoped["ok"] is True
+    assert scoped["status"] == "configured"
+    assert scoped["namespace"] == "context_delivery"
+    assert scoped["namespace_status"] == "configured"
+    assert scoped["namespace_configuration"] == {
+        "schema_version": "context_delivery_machine_defaults_v0",
+        "mode": "on",
+        "delta_delivery": "auto",
+    }
+    assert scoped["machine_configuration"]["namespaces"] == {
+        "context_delivery": {
+            "schema_version": "context_delivery_machine_defaults_v0",
+            "mode": "on",
+            "delta_delivery": "auto",
+        }
+    }
+    assert "verify_tree_packs" not in scoped["machine_configuration"]["namespaces"]
+    assert scoped["revision"] == full_inspect["revision"]
+
+    # Unconfigured sibling namespace reports absent while preserving stored revision.
+    assert main([*base, "inspect", "--namespace", "turn_memory"]) == 0
+    unconfigured = json.loads(capsys.readouterr().out)
+    assert unconfigured["ok"] is True
+    assert unconfigured["status"] == "absent"
+    assert unconfigured["namespace"] == "turn_memory"
+    assert unconfigured["namespace_status"] == "absent"
+    assert unconfigured["namespace_configuration"] is None
+    assert unconfigured["machine_configuration"]["namespaces"] == {}
+    assert unconfigured["revision"] == full_inspect["revision"]
+
+    # Markdown rendering includes namespace and namespace_status.
+    assert (
+        main(
+            [
+                "--registry",
+                str(registry_path),
+                "--runtime-root",
+                str(runtime_root),
+                "--format",
+                "markdown",
+                "machine-config",
+                "inspect",
+                "--namespace",
+                "context_delivery",
+            ]
+        )
+        == 0
+    )
+    md = capsys.readouterr().out
+    assert "- namespace: `context_delivery`" in md
+    assert "- namespace_status: `configured`" in md
