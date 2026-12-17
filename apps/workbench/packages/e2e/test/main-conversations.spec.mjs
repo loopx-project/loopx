@@ -1332,3 +1332,60 @@ test('squad templates carry reviewed methods into a new Goal only after checking
   await page.getByText(/先保存协调员/).waitFor();
   assert.equal(saved.length,0);
 });
+
+test('squad performance loads only on demand and compares matched runs without launching work', async t => {
+  const page = await browser.newPage({viewport:{width:1376,height:924}});
+  t.after(() => page.close());
+  const scope = await launch('发布前回归核验');
+  const members = ['lead','edge','split'];
+  fakeCore.state.goals.get(scope.goalId).members = members;
+  const session_id = 'coord-' + scope.goalId;
+  const name = '回归核验组';
+  const sample = (index, learned, covered) => ({
+    id: 'run-' + index, goal:'checkout-' + index, version:'v' + index,
+    basis:index < 3 ? 'pair-one' : 'pair-two', started:'2026-01-01T0' + index + ':00:00Z',
+    seconds:[0,200,156,172,206][index], budget_used:19000,
+    lead:{total:600000,uncached:40000},
+    members:members.slice(1).map((agent,j) => ({
+      agent, role:j ? '合单核验':'门槛核验', accepted:true, operations:1,
+      forwarded:learned ? true : null, lesson:learned ? ['sample-a','sample-b'][j] : null,
+      coverage:{basis:'checks',possible:6,covered: j ? 5 : covered},
+      usage:{total:200000 + j*10000,uncached:(learned ? 30000:35000) + j*10000},
+    })),
+  });
+  const runs = [sample(4,false,5),sample(3,true,6),sample(2,true,6),sample(1,false,5)];
+  let reads = 0;
+  await page.route('**/api/chat/sessions/' + session_id + '/loopx', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({json:{
+      ok:true,session_id,enabled:true,conversation_busy:false,recovery_required:false,paused:false,
+      settings:{agent_id:'lead',token_budget:92000,execution_config:'bindings.json'},squad_name:name,
+      members:[],deliveries:[],registered_agents:members,native:{status:'complete',tokensUsed:19000},
+    }});
+    assert.deepEqual(route.request().postDataJSON(),{operation:'squad_performance'});
+    reads++;
+    if (reads===1) return route.fulfill({status:503,json:{}});
+    return route.fulfill({json:{ok:true,session_id,name,skipped:0,truncated:false,runs}});
+  });
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const button = name => page.getByRole('button',{name,exact:true});
+  await page.getByRole('button',{name:/团队协作/}).click();
+  await button('管家带队').click();
+  await button('战队效能').waitFor();
+  assert.equal(reads,0);
+  await button('战队效能').click();
+  await page.locator('.gp [role=alert]').waitFor();
+  await page.locator('.gp .gt-toggle').click();
+  await page.getByText('2 组可比任务').waitFor();
+  assert.match(await page.locator('.gp-method').first().innerText(),/2 提升/);
+  assert.match(await page.locator('.gp-measure').last().innerText(),/110,000/);
+  await button('含缓存命中').click();
+  assert.match(await page.locator('.gp-measure').last().innerText(),/1,010,000/);
+  await page.locator('.gp-run button').nth(1).click();
+  assert.match(await page.locator('.gp-detail').innerText(),/checkout-4/);
+  await page.setViewportSize({width:390,height:844});
+  assert.ok(await page.locator('.gt-board').evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await button('返回带队').click();
+  await button('战队效能').waitFor();
+  assert.equal(reads,2);
+});

@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { redactRawPathsInText } from '../loopx/scope-paths';
 import { readLeadResult, goalLeadMode, type LeadAction, type LeadMode, type Squad } from '../loopx/manager';
-import { IconArrowRight, IconChevron, IconRefresh } from './icons';
+import { IconActivity, IconArrowRight, IconChevron, IconRefresh } from './icons';
 import { sameRoster } from '../loopx/squad';
+import { SquadPerformance } from './SquadPerformance';
 import { SquadLibrary } from './SquadLibrary';
 import { CompareDeliveries } from './CompareDeliveries';
 import { LoopCycleIcon } from './LoopCycleIcon';
@@ -155,6 +156,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
   const active = mode?.enabled && !mode.paused && (mode.executing || mode.status === 'active');
   const resume = !!mode && !['absent','complete'].includes(mode.status);
   const prepared = mode && mode.coordinator === agent && mode.members.length > 0;
+  const [performance, setPerformance] = useState(false);
   const [configureAgain, setConfigureAgain] = useState(false);
   const setup = !active && (!finished || configureAgain);
   const mismatch = squad && prepared && !sameRoster(squad, mode);
@@ -175,6 +177,10 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
     if (retry.current?.key !== key) retry.current = {key,id:crypto.randomUUID()};
     void read({operation,operation_id:retry.current.id,settings,...template});
   };
+  if (performance && mode?.squadName && finished && !active) return <div className="gt-run gp-view">
+    <button className="gt-toggle" type="button" onClick={() => setPerformance(false)}>{t('gp.back')}</button>
+    <SquadPerformance key={session} token={token} session={session} name={mode.squadName}/>
+  </div>;
   return <div className="gt-run">
     <div className="gt-title"><h3><LoopCycleIcon size={32} state={mode?.executing ? 'running' : 'idle'}/>
       {t('loopx.lead.title')}</h3>
@@ -189,7 +195,11 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
           <span>{mode.used.toLocaleString()} / {mode.budget?.toLocaleString()} tokens</span></div>
         <progress max={mode.budget || 1} value={mode.used}/>
       </div>}
-      {mode.squadName && !setup && <p className="gs-applied"><strong>{t('loopx.squad.applied')} · {mode.squadName}</strong></p>}
+      {mode.squadName && !setup && <div className="gp-bar">
+        <p className="gs-applied"><strong>{t('loopx.squad.applied')} · {mode.squadName}</strong></p>
+        {finished && !active && <button className="gt-toggle" type="button" onClick={() => setPerformance(true)}>
+          <IconActivity size={16}/>{t('gp.title')}</button>}
+      </div>}
       {!active && !resume && <SquadLibrary token={token} session={session} mode={mode} selected={squad}
         onChoose={choose} disabled={pending || mode.busy || !!error}/>}
       {mode.recovery && <p role="alert">{t('loopx.lead.recovery')}</p>}

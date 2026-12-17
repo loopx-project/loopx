@@ -1,3 +1,4 @@
+import { isSquadReport } from './squad-performance';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
 
@@ -1157,4 +1158,11 @@ export async function squadLibrary(token: string | undefined, session: string, a
     throw new ManagerError(502, 'invalid_squads', 'Invalid squad library');
   }
   return data.squads;
+}
+
+export async function squadPerformance(token: string | undefined, session: string, name: string, signal: AbortSignal) {
+  const data = await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    {method: 'POST', signal, body: JSON.stringify({operation:'squad_performance'})}, null);
+  if (!isSquadReport(data, session, name)) throw new ManagerError(502, 'invalid_report', 'Invalid squad performance report');
+  return data;
 }
