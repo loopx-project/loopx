@@ -60,7 +60,7 @@ export function SquadLibrary({session, token, mode, selected, disabled, onChoose
       const row = [...mode.deliveries].reverse().find(r => r.agent_id === member.agent_id && r.status === 'accepted');
       if (!row) return member;
       const result = await readLeadResult(token, session, row.operation_id, row.agent_id, signal);
-      if (result.status !== 'accepted' || result.error) throw new Error(t('loopx.squad.error'));
+      if (result.status !== 'accepted' || result.use?.state === 'unavailable' || result.error) throw new Error(t('loopx.squad.error'));
       const lesson = suggestedLesson(result.artifacts);
       if (lesson) found++;
       return {...member, lesson};

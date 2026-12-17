@@ -1432,3 +1432,81 @@ test('squad performance loads only on demand and compares matched runs without l
   await button('战队效能').waitFor();
   assert.equal(reads,2);
 });
+
+test('artifact lineage previews the exact downstream branch and rechecks only a confirmed assignment', async t => {
+  const page = await browser.newPage({viewport:{width:1376,height:924}});
+  t.after(() => page.close());
+  const scope = await launch('结算页 · 发布前核验');
+  const roster = ['lead','build','qa','signoff','policy','fix'];
+  fakeCore.state.goals.get(scope.goalId).members = roster;
+  const session_id = 'coord-' + scope.goalId;
+  const deliveries = [
+    ['build','checkout-v1.mjs'], ['qa','regression-v1.json'], ['signoff','release-v1.json'],
+    ['policy','refund-check.json'], ['fix','checkout-v2.mjs'],
+  ].map(([agent_id,ref]) => ({operation_id:agent_id+'-1',agent_id,ref,todo_id:'test-'+agent_id,status:'accepted'}));
+  const members = [...deliveries.map(d => ({id:d.agent_id,agent_id:d.agent_id,todo_id:d.todo_id})),
+    {id:'qa-retest',agent_id:'qa',todo_id:'verify-new-checkout'}];
+  const settings = {agent_id:'lead',token_budget:90000};
+  const snapshot = {ok:true,session_id,enabled:true,conversation_busy:false,recovery_required:false,paused:false,
+    settings:{...settings,execution_config:'bindings.json'},members,deliveries,registered_agents:roster,native:{status:'blocked',tokensUsed:42000}};
+  const calls = [], launches = [];
+  const sha = ref => createHash('sha256').update(ref).digest('hex');
+  const artifact = d => ({ref:d.ref,sha256:sha(d.ref),text:'Synthetic result for '+d.ref});
+  const selection = {source:'build-1',consumer:'qa-1',revision:'fix-1',binding:'qa-retest'};
+  let stale = true;
+  await page.route('**/api/chat/sessions/' + session_id + '/loopx',async route => {
+    const req=route.request();
+    const respond=json => route.fulfill({json});
+    if (req.method()==='GET') return respond(snapshot);
+    const action=req.postDataJSON();
+    calls.push(action.operation);
+    if (action.operation==='read') {
+      const d=deliveries.find(r=>r.operation_id===action.operation_id);
+      const parent = {qa:0,signoff:1,fix:0}[d.agent_id];
+      const source=deliveries[parent];
+      const state = stale && ['qa','signoff'].includes(d.agent_id) ? 'unavailable' : 'current';
+      const child=deliveries[{build:1,qa:2}[d.agent_id]];
+      return respond({ok:true,...d,artifacts:[artifact(d)],
+        ...(source && {dependencies:[{...artifact(source),operation_id:source.operation_id,input_ref:source.ref,
+          relation:d.agent_id==='fix'?'revises':'uses',state}],current_use:{state}}),
+        ...(child && {adoptions:[{consumer_operation_id:child.operation_id,source_artifacts:[artifact(d)],state:stale?'unavailable':'current'}]})});
+    }
+    if (action.operation==='preview_recheck') {
+      assert.deepEqual(action.selection,selection);
+      return respond({ok:true,session_id,operation_id:'recheck-plan',agent_id:'qa',todo_id:'verify-new-checkout'});
+    }
+    launches.push(action);
+    return respond({...snapshot,active_turn_id:'second',native:{status:'active',tokensUsed:42001},conversation_busy:true});
+  });
+  await openUi(page,daemon);
+  await page.goto(daemon.base+'/#/goals/'+encodeURIComponent(scope.goalId)+'/steward');
+  const button=name=>page.getByRole('button',{name,exact:true});
+  await page.getByRole('button',{name:/团队协作/}).click();
+  await button('管家带队').click();
+  await button('交付链').waitFor();
+  assert.deepEqual(calls,[]);
+  await button('交付链').click();
+  await page.locator('.af-canvas').waitFor();
+  assert.equal(await page.locator('.af-col button[data-tone=unknown]').count(),2);
+  assert.equal(await page.locator('.af-plan').count(),0);
+  stale=false;
+  await button('刷新').click();
+  await page.locator('.af-plan').waitFor();
+  assert.equal(await page.locator('.af-col button[data-tone=impact]').count(),2);
+  assert.match(await page.locator('.af-isolated').innerText(),/refund-check/);
+  await page.locator('.af-wires path[data-kind]').nth(2).waitFor({state:'attached'});
+  assert.equal(await page.locator('.af-wires path[data-kind]').count(),3);
+  await page.locator('.af-col button[data-operation=fix-1]').click();
+  await page.locator('.af-diff summary').click();
+  assert.match(await page.locator('.af-diff').innerText(),/Synthetic result/);
+  await page.locator('.af-col button[data-operation=build-1]').click();
+  await page.locator('.af-inspect > button').click();
+  await button('核对版本和复验任务').click();
+  await button('确认并让管家复验').waitFor();
+  assert.equal(launches.length,0);
+  await page.setViewportSize({width:390,height:844});
+  assert.ok(await page.locator('.gt-board').evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await button('确认并让管家复验').click();
+  await button('暂停管家').waitFor();
+  assert.deepEqual(launches,[{operation:'resume',operation_id:'recheck-plan',recheck:selection,settings}]);
+});

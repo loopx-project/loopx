@@ -1,3 +1,4 @@
+import { relationships, type Recheck } from './artifact-flow';
 import { isSquadReport } from './squad-performance';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
@@ -1084,12 +1085,12 @@ export interface LeadMode {
   status: string;
   agents: string[];
   members: {id: string; agent_id: string; todo_id?: string | null}[];
-  deliveries: {operation_id: string; agent_id: string; status: string}[];
+  deliveries: {operation_id: string; agent_id: string; status: string; todo_id?: string | null}[];
   recovery: boolean;
 }
 export type LeadAction =
   | {operation: 'configure'; settings: {agent_id: string; token_budget: number}}
-  | {operation: 'start' | 'resume'; operation_id: string; squad_id?: string; paused_agents?: string[]; settings: {agent_id: string; token_budget: number}}
+  | {operation: 'start' | 'resume'; operation_id: string; recheck?: Recheck; squad_id?: string; paused_agents?: string[]; settings: {agent_id: string; token_budget: number}}
   | {operation: 'pause'};
 
 export function parseLeadMode(raw: unknown, session: string): LeadMode {
@@ -1137,7 +1138,7 @@ export async function readLeadResult(token: string | undefined, session: string,
     ? result.artifacts.flatMap(item => typeof item?.ref === 'string' && typeof item.text === 'string'
       ? [{ref:item.ref as string, text:item.text as string,
           sha256: typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256) ? item.sha256 : undefined}] : []) : [];
-  return {artifacts,status:result.status,error:typeof result.error === 'string' ? result.error : null};
+  return {artifacts, ...relationships(result), failedCheck: !!result.task_failure, status:result.status,error:typeof result.error === 'string' ? result.error : null};
 }
 
 export interface SquadMember {agent_id: string; role: string; lesson: string}
@@ -1170,4 +1171,15 @@ export async function squadPerformance(token: string | undefined, session: strin
     {method: 'POST', signal, body: JSON.stringify({operation:'squad_performance'})}, null);
   if (!isSquadReport(data, session, name)) throw new ManagerError(502, 'invalid_report', 'Invalid squad performance report');
   return data;
+}
+
+export async function previewRecheck(token:string|undefined, session:string, selection:Recheck,
+  target: LeadMode['members'][number], signal:AbortSignal) {
+  const data = objectRow(await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    {method:'POST',signal,body:JSON.stringify({operation:'preview_recheck',selection})}, null));
+  if (data.ok!==true || data.session_id!==session || data.agent_id!==target.agent_id ||
+      data.todo_id!==target.todo_id || typeof data.operation_id!=='string' || !data.operation_id) {
+    throw new ManagerError(502,'invalid_recheck','Invalid recheck preview');
+  }
+  return data.operation_id;
 }

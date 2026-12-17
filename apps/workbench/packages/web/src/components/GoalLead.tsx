@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { redactRawPathsInText } from '../loopx/scope-paths';
 import { readLeadResult, goalLeadMode, type LeadAction, type LeadMode, type Squad } from '../loopx/manager';
-import { IconActivity, IconArrowRight, IconChevron, IconRefresh } from './icons';
+import { IconActivity, IconFiles, IconArrowRight, IconChevron, IconRefresh } from './icons';
 import { sameRoster } from '../loopx/squad';
 import { SquadPerformance } from './SquadPerformance';
 import { SquadLibrary } from './SquadLibrary';
+import { ArtifactFlow } from './ArtifactFlow';
 import { CompareDeliveries } from './CompareDeliveries';
 import { LoopCycleIcon } from './LoopCycleIcon';
 
@@ -40,7 +41,9 @@ function Delivery({token, session, row, revision}: {
       .catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
   }, [open, session, token, row.operation_id, row.agent_id, row.status, revision]);
-  const status = open && data ? data.status : row.status;
+  const status = open && data
+    ? (data.use?.state === 'unavailable' ? 'unavailable' : data.status)
+    : row.status;
   return <div className="gt-delivery" data-status={status}>
     <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
       <i aria-hidden="true"/><strong>{row.agent_id}</strong><span>{row.operation_id}</span>
@@ -125,6 +128,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
       data.deliveries.sort((a, b) => index(a.operation_id) - index(b.operation_id));
       if (!background && !action) setRevision(n => n + 1);
       if (action?.operation === 'start' || data.executing) {
+        setFlow(false);
         setSquad(undefined);
         setConfigureAgain(false);
       }
@@ -156,6 +160,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
   const active = mode?.enabled && !mode.paused && (mode.executing || mode.status === 'active');
   const resume = !!mode && !['absent','complete'].includes(mode.status);
   const prepared = mode && mode.coordinator === agent && mode.members.length > 0;
+  const [flow, setFlow] = useState(false);
   const [performance, setPerformance] = useState(false);
   const [configureAgain, setConfigureAgain] = useState(false);
   const setup = !active && (!finished || configureAgain);
@@ -178,6 +183,15 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
     if (retry.current?.key !== key) retry.current = {key,id:crypto.randomUUID()};
     void read({operation,operation_id:retry.current.id,settings,...template});
   };
+  const canTrace = mode && (finished || mode.status === 'blocked') && !active && !mode.recovery;
+  if (flow && mode && canTrace) return <>
+    {error && <p role="alert">{error}</p>}
+    <ArtifactFlow session={session} token={token} mode={mode} disabled={pending || mode.busy}
+      onBack={()=>setFlow(false)} onStart={(recheck,id)=>{
+        if (!mode.coordinator || !mode.budget || mode.busy || pending) return;
+        void read({operation:finished ? 'start' : 'resume',operation_id:id,recheck,settings:{agent_id:mode.coordinator,token_budget:mode.budget}});
+      }}/>
+  </>;
   if (performance && mode?.squadName && finished && !active) return <div className="gt-run gp-view">
     <button className="gt-toggle" type="button" onClick={() => setPerformance(false)}>{t('gp.back')}</button>
     <SquadPerformance key={session} token={token} session={session} name={mode.squadName}/>
@@ -222,6 +236,10 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
         </button>}
       </div>}
       </>}
+      {canTrace && mode.deliveries.length > 0 &&
+        <button type="button" className="gt-toggle af-entry" onClick={()=>setFlow(true)}>
+          <IconFiles size={16}/>{t('af.title')}<IconArrowRight size={15}/>
+        </button>}
       {mode.deliveries.length > 0 && <Assignments revision={revision} token={token} session={session} rows={mode.deliveries}
         disabled={disabled || mode.busy || pending || !!error} onQuote={onQuote}/>}
       {active

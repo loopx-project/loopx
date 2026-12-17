@@ -73,7 +73,7 @@ function Pair({token, session, a, b, disabled, onQuote}: {
     void Promise.all([a, b].map(row => readLeadResult(token, session, row.operation_id, row.agent_id, controller.signal)))
       .then(results => {
         if (controller.signal.aborted) return;
-        if (results.some(r => r.status !== 'accepted' || r.error || !r.artifacts.length)) setFailed(true);
+        if (results.some(r => r.status !== 'accepted' || r.use?.state === 'unavailable' || r.error || !r.artifacts.length)) setFailed(true);
         else setFiles(results.map(r => r.artifacts));
       }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
