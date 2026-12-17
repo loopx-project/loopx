@@ -423,3 +423,54 @@ def test_lark_captures_only_the_bound_delivered_mention(tmp_path, monkeypatch, r
     assert all(r["content"]["outbound"] == "Sample verified" for r in requests)
     assert "img_v3_" not in str(requests)
     assert "unrelated" not in str(requests)
+
+
+def test_turn_memory_recall_respects_bounded_five_second_timeout_ceiling(tmp_path, monkeypatch):
+    """Recall allows up to 5s (bounded by manifest timeout_seconds) for real semantic search."""
+    from loopx.capabilities.agent_turn_recall import turn_memory as tm_dispatch
+    from loopx.extensions import runtime as ext_runtime
+    from loopx.extensions import runtime_bindings as ext_bindings
+
+    root = tmp_path / "runtime"
+    root.mkdir()
+    _install(root, permissions=("recall", "capture"))
+    _consent(root, "demo", "worker", recall=True, capture=["managed_turn"])
+    binding = configured_binding(root, "demo", "worker", "recall")
+    assert binding is not None
+
+    observed_timeouts: list[float] = []
+    real_resolve = ext_bindings.resolve_optional_capability_binding
+
+    def _fake_exec(runtime_binding, *, request, environment):
+        observed_timeouts.append(float(runtime_binding["timeout_seconds"]))
+        return {
+            "ok": True,
+            "schema_version": "turn_memory_provider_v1",
+            "operation": request["operation"],
+            "request_id": request["request_id"],
+            "items": [],
+        }
+
+    monkeypatch.setattr(ext_runtime, "execute_extension_runtime_binding", _fake_exec)
+
+    # Manifest declares timeout_seconds=10 -> capped at RECALL_TIMEOUT_SECONDS (5).
+    res_default = tm_dispatch.dispatch(
+        binding, turn_id="t1", session_id="s1", content={"selected_todo": {"text": "check recall"}}
+    )
+    assert res_default["status"] == "empty"
+    assert observed_timeouts == [5.0]
+
+    # Tighter manifest timeout (3s) is still respected without inflating above manifest limit.
+    def _tighter_resolve(*args, **kwargs):
+        from dataclasses import replace
+
+        res = real_resolve(*args, **kwargs)
+        assert res.binding is not None
+        return replace(res, binding={**dict(res.binding), "timeout_seconds": 3})
+
+    monkeypatch.setattr(ext_bindings, "resolve_optional_capability_binding", _tighter_resolve)
+    res_tight = tm_dispatch.dispatch(
+        binding, turn_id="t2", session_id="s1", content={"selected_todo": {"text": "check tight"}}
+    )
+    assert res_tight["status"] == "empty"
+    assert observed_timeouts == [5.0, 3.0]
