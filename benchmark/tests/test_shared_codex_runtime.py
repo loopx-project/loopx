@@ -345,6 +345,25 @@ def test_rejected_arm_does_not_export_previous_sessions(tmp_path):
     assert (tmp_path / "logs" / "sessions" / "session-0.jsonl").is_file()
 
 
+@pytest.mark.parametrize("owner", ["same", "other", "missing"])
+def test_budget_stop_checks_existing_session_owner_without_binding(tmp_path, owner):
+    env = worker_env(tmp_path)
+    assert run_once(env)["ok"]
+    binding = tmp_path / "logs/.codex-home.sha256"
+    history = tmp_path / "logs/sessions/session-0.jsonl"
+    original = history.read_bytes()
+    if owner == "missing":
+        binding.unlink()
+    if owner == "other":
+        env["LOOPX_CODEX_HOME"] = str(tmp_path / "other-home")
+    before = binding.read_bytes() if binding.exists() else None
+    receipt = run_once(env | {"LOOPX_PHASE_DEADLINE_EPOCH": "1"})
+    assert receipt["ok"] and receipt["budget_exhausted"] and not receipt["host_invoked"]
+    assert receipt.get("session_log_unverified", False) is (owner != "same")
+    assert (binding.read_bytes() if binding.exists() else None) == before
+    assert history.read_bytes() == original
+
+
 @pytest.mark.parametrize("existing_owner", [True, False])
 def test_trial_log_cannot_merge_or_replace_another_home(tmp_path, existing_owner):
     env = worker_env(tmp_path)

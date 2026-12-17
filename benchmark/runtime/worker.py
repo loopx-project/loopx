@@ -713,6 +713,13 @@ def _phase_timeout(timeout: float | None, deadline: float | None) -> tuple[float
     return timeout, False
 
 
+def _session_log_matches(owner: Path, digest: str) -> bool:
+    try:
+        return not owner.is_symlink() and owner.is_file() and owner.read_bytes() == digest.encode("ascii")
+    except OSError:
+        return False
+
+
 def _bind_session_log(owner: Path, home: Path) -> None:
     """Reserve one export destination before the host can produce a rollout."""
     digest = hashlib.sha256(os.fsencode(home.resolve())).hexdigest()
@@ -722,7 +729,7 @@ def _bind_session_log(owner: Path, home: Path) -> None:
                 stream.write(digest)
         except FileExistsError:
             pass  # Another wake claimed it. Only the matching owner can proceed.
-    if owner.is_symlink() or not owner.is_file() or owner.read_bytes() != digest.encode("ascii"):
+    if not _session_log_matches(owner, digest):
         raise ValueError("Codex session log belongs to another or unknown home; use a new trial")
 
 
@@ -866,6 +873,11 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 and math.isfinite(phase_deadline)
                 and _turn_phase_work_budget_exhausted(remaining, reserve)
             ):
+                # A budget-only wake may read an existing export, never claim or refresh it.
+                if (log_owner.parent / "sessions").exists():
+                    digest = hashlib.sha256(os.fsencode(home.resolve())).hexdigest()
+                    if not _session_log_matches(log_owner, digest):
+                        receipt["session_log_unverified"] = True
                 receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
                 return receipt
             if execution.mode == "heartbeat" or execution.official_stop_hook or codex_controller_worker_preview is not None:
