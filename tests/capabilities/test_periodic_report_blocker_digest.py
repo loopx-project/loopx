@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from loopx.capabilities.periodic_report import (
+    BLOCKER_DIGEST_PRESET_ID,
+    BLOCKER_DIGEST_SCHEMA,
+    build_goal_blocker_digest,
+    build_periodic_report_preset_activation,
+    resolve_periodic_report_profile_preset,
+)
+from loopx.cli import main
+from loopx.control_plane.coordination.runtime_shadow import (
+    build_todo_runtime_shadow_projection,
+)
+from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
+from tests.control_plane.canonical_authority_fixture import (
+    initialize_canonical_authority,
+    isolate_sqlite_runtime,
+)
+
+
+def _setup_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    goal_id: str = "demo-goal",
+) -> tuple[Path, Path]:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime_root = tmp_path / "runtime"
+    state_file = tmp_path / "ACTIVE_GOAL_STATE.md"
+    state_file.write_text(
+        "# Demo Goal\n\n## User Todo\n\n## Agent Todo\n",
+        encoding="utf-8",
+    )
+    registry_path = tmp_path / "registry.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(runtime_root),
+                "goals": [
+                    {
+                        "id": goal_id,
+                        "status": "active",
+                        "goal_instance_id": f"{goal_id}-instance",
+                        "domain": "engineering",
+                        "adapter": {"kind": "generic"},
+                        "repo": str(tmp_path),
+                        "state_file": state_file.name,
+                        "coordination": {"registered_agents": ["worker-alpha"]},
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    initialize_canonical_authority(
+        runtime_root,
+        goal_id,
+        build_todo_runtime_shadow_projection(
+            goal_id=goal_id,
+            handoff_mode="soft_claim",
+            todos=[],
+        ),
+        state_path=state_file,
+        provider="sqlite",
+    )
+    return registry_path, runtime_root
+
+
+def test_blocker_digest_preset_and_aliases_are_deterministic(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    canonical = resolve_periodic_report_profile_preset(BLOCKER_DIGEST_PRESET_ID)
+    for alias in ("blocker-digest", "daily-blocker-digest", "daily-blockers"):
+        assert resolve_periodic_report_profile_preset(alias) == canonical
+    assert canonical["profile_id"] == "blocker_digest"
+    assert canonical["trigger_policy"]["enabled_kinds"] == ["cadence_due", "manual"]
+    assert canonical["source_bindings"][0]["adapter_id"] == "goal_blockers_v0"
+
+    activation = build_periodic_report_preset_activation("daily-blockers")
+    assert activation["profile_preset"]["resolved_id"] == BLOCKER_DIGEST_PRESET_ID
+    contract = activation["interaction_contract"]
+    assert contract["execution_mode"] == "deterministic"
+    assert contract["llm_turn_required"] is False
+    assert contract["suppress_when_empty_default"] is True
+    assert contract["auto_mention_allowed"] is False
+    assert contract["external_write_allowed"] is False
+
+    rc = main(["--format", "json", "periodic-report", "inspect-profile", "--preset", "blocker-digest"])
+    assert rc == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["profile"]["profile_id"] == "blocker_digest"
+    assert cli_payload["interaction_contract"]["execution_mode"] == "deterministic"
+
+
+def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_private_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    goal_id = "demo-goal"
+    registry_path, runtime_root = _setup_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+
+    deferred_created = add_goal_todo(
+        **common,
+        role="agent",
+        priority="P0",
+        text="Wait for external review at /Users/alice/private/repo on 10.20.30.40:8080",
+    )
+    update_goal_todo(
+        **common,
+        todo_id=deferred_created["todo"]["todo_id"],
+        role="agent",
+        status="deferred",
+        resume_when="pr_merged:#42",
+        reason="Waiting on upstream review for /home/bob/secrets/config.env at 192.168.1.55",
+    )
+
+    blocked_created = add_goal_todo(
+        **common,
+        role="agent",
+        priority="P1",
+        text="Refresh staging credential before rerunning live verification",
+    )
+    update_goal_todo(
+        **common,
+        todo_id=blocked_created["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Staging OAuth token expired",
+    )
+
+    add_goal_todo(
+        **common,
+        role="agent",
+        priority="P1",
+        text="Implement deterministic unit tests",
+    )
+    add_goal_todo(
+        **common,
+        role="user",
+        priority="P1",
+        task_class="user_action",
+        action_kind="review_periodic_report",
+        text="Review weekly progress report",
+    )
+    add_goal_todo(
+        **common,
+        role="user",
+        priority="P0",
+        task_class="user_action",
+        text="Approve production rollout window",
+    )
+
+    now_iso = "2026-12-17T02:00:00Z"
+    first = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now=now_iso,
+    )
+    second = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now=now_iso,
+    )
+    assert first == second
+    assert first["schema_version"] == BLOCKER_DIGEST_SCHEMA
+    assert first["execution_mode"] == "deterministic"
+    assert first["should_deliver"] is True
+    assert first["suppression_reason"] is None
+    assert first["external_write_allowed"] is False
+    assert first["mentions"] == []
+    assert first["digest_sha256"].startswith("sha256:")
+    assert first["counts"] == {
+        "total_blockers": 3,
+        "blocked_agent_todos": 2,
+        "open_user_gates": 1,
+        "passive_review_todos": 1,
+        "executable_agent_todos": 1,
+    }
+
+    # P0 deferred blocker sorts ahead of P1 blocked todo; age_days reflects created_at.
+    assert [entry["priority"] for entry in first["blocked_agent_todos"]] == ["P0", "P1"]
+    assert first["blocked_agent_todos"][0]["resume_when"] == "pr_merged:#42"
+    assert isinstance(first["blocked_agent_todos"][0]["age_days"], float)
+    assert isinstance(first["blocked_agent_todos"][0]["stale_days"], float)
+
+    # Public-safety boundary must scrub local paths and private IP addresses.
+    serialized = json.dumps(first, ensure_ascii=False)
+    assert "/Users/alice" not in serialized
+    assert "/home/bob" not in serialized
+    assert "10.20.30.40" not in serialized
+    assert "192.168.1.55" not in serialized
+
+    # Per-section truncation limit.
+    truncated = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now=now_iso,
+        max_items_per_section=1,
+    )
+    assert len(truncated["blocked_agent_todos"]) == 1
+    assert truncated["blocked_agent_truncated_count"] == 1
+    assert truncated["digest_sha256"] == first["digest_sha256"]
+
+    # CLI JSON & ZH Markdown smoke.
+    rc_json = main(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "periodic-report",
+            "blocker-digest",
+            "--goal-id",
+            goal_id,
+            "--now",
+            now_iso,
+        ]
+    )
+    assert rc_json == 0
+    cli_json = json.loads(capsys.readouterr().out)
+    assert cli_json["digest_sha256"] == first["digest_sha256"]
+
+    rc_md = main(
+        [
+            "--format",
+            "markdown",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "periodic-report",
+            "blocker-digest",
+            "--goal-id",
+            goal_id,
+            "--now",
+            now_iso,
+            "--locale",
+            "zh",
+        ]
+    )
+    assert rc_md == 0
+    md_out = capsys.readouterr().out
+    assert "周期卡点汇总" in md_out
+    assert "pr_merged:#42" in md_out
+    assert "/Users/alice" not in md_out
+    assert "<at " not in md_out
+
+
+def test_blocker_digest_suppresses_empty_goal_even_with_passive_reviews(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry_path, runtime_root = _setup_goal(tmp_path, monkeypatch, goal_id="quiet-goal")
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": "quiet-goal",
+        "agent_id": "worker-alpha",
+    }
+    add_goal_todo(
+        **common,
+        role="agent",
+        priority="P1",
+        text="Active runnable engineering task",
+    )
+    add_goal_todo(
+        **common,
+        role="user",
+        priority="P1",
+        task_class="user_action",
+        action_kind="review_periodic_report",
+        text="Passive report reading item",
+    )
+
+    suppressed = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id="quiet-goal",
+        runtime_root=runtime_root,
+        now="2026-12-17T02:00:00Z",
+    )
+    assert suppressed["counts"]["total_blockers"] == 0
+    assert suppressed["counts"]["passive_review_todos"] == 1
+    assert suppressed["counts"]["executable_agent_todos"] == 1
+    assert suppressed["should_deliver"] is False
+    assert suppressed["suppression_reason"] == "empty_blockers"
+
+    rc = main(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "periodic-report",
+            "blocker-digest",
+            "--goal-id",
+            "quiet-goal",
+            "--now",
+            "2026-12-17T02:00:00Z",
+            "--include-empty",
+        ]
+    )
+    assert rc == 0
+    included = json.loads(capsys.readouterr().out)
+    assert included["should_deliver"] is True
+    assert included["suppression_reason"] is None
