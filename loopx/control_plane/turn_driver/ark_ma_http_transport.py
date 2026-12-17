@@ -356,20 +356,32 @@ def _is_descending_by_timestamp(events: Sequence[Mapping[str, Any]], *, default:
 
 
 def _segment_order_hint(segment: Sequence[Mapping[str, Any]]) -> bool | None:
-    """Infer descending (True) vs ascending (False) from agent.* vs session.status_idle order."""
-    idle_idx: int | None = None
-    agent_idx: int | None = None
-    for idx, item in enumerate(segment):
-        ev_type = str(item.get("type") or "")
-        if idle_idx is None and ev_type in _TERMINAL_TURN_EVENT_TYPES:
-            idle_idx = idx
-        elif agent_idx is None and (
-            ev_type.startswith("agent.") or ev_type == "user.tool_result"
-        ):
-            agent_idx = idx
-    if idle_idx is not None and agent_idx is not None:
-        return idle_idx < agent_idx
-    return None
+    """Infer descending (True) vs ascending (False) within a single user.message turn."""
+    def _check_subsegment(chunk: Sequence[Mapping[str, Any]]) -> bool | None:
+        idle_idx: int | None = None
+        agent_idx: int | None = None
+        for idx, item in enumerate(chunk):
+            ev_type = str(item.get("type") or "")
+            if idle_idx is None and ev_type in _TERMINAL_TURN_EVENT_TYPES:
+                idle_idx = idx
+            elif agent_idx is None and (
+                ev_type.startswith("agent.") or ev_type == "user.tool_result"
+            ):
+                agent_idx = idx
+        if idle_idx is not None and agent_idx is not None:
+            return idle_idx < agent_idx
+        return None
+
+    subsegment: list[Mapping[str, Any]] = []
+    for item in segment:
+        if str(item.get("type") or "") == "user.message":
+            hint = _check_subsegment(subsegment)
+            if hint is not None:
+                return hint
+            subsegment = []
+        else:
+            subsegment.append(item)
+    return _check_subsegment(subsegment)
 
 
 def _anchor_page_is_descending(

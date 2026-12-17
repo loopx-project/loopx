@@ -2780,11 +2780,13 @@ def test_ark_ma_resume_continues_past_resolved_requires_action_and_truncates_bef
         server.server_close()
 @pytest.mark.parametrize("ts_mode", ["missing", "equal"])
 @pytest.mark.parametrize("order", ["descending", "ascending"])
+@pytest.mark.parametrize("later_turn_completed", [True, False])
 def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinct_timestamps(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ts_mode: str,
     order: str,
+    later_turn_completed: bool,
 ) -> None:
     """First turn + later turn on the same page with absent or equal timestamps must recover ANSWER_TWO cleanly."""
     from loopx.capabilities.native_chat.steward_managed_mode import (
@@ -2802,7 +2804,8 @@ def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinc
     project_root = tmp_path / "repo"
     project_root.mkdir()
     registry_path = tmp_path / "registry.json"
-    goal_id = f"goal-first-later-{ts_mode}-{order}"
+    later_label = "done" if later_turn_completed else "running"
+    goal_id = f"goal-first-later-{ts_mode}-{order}-{later_label}"
     agent_id = "worker-first-later"
     registry_path.write_text(
         json.dumps(
@@ -2829,7 +2832,7 @@ def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinc
         agent_id=agent_id,
         workspace=project_root,
     )
-    upstream_sid = f"sid-first-later-{ts_mode}-{order}"
+    upstream_sid = f"sid-first-later-{ts_mode}-{order}-{later_label}"
     poll_state = {"event_polls": 0, "user_posts": 0}
 
     def _stamp(item: dict[str, Any]) -> dict[str, Any]:
@@ -2844,8 +2847,9 @@ def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinc
         _stamp({"id": "evt-idle-2", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}}),
         _stamp({"id": "evt-u-3", "type": "user.message", "content": [{"type": "text", "text": "third"}]}),
         _stamp({"id": "evt-msg-3", "type": "agent.message", "content": [{"type": "text", "text": "THIRD"}]}),
-        _stamp({"id": "evt-idle-3", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}}),
     ]
+    if later_turn_completed:
+        chron.append(_stamp({"id": "evt-idle-3", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}}))
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -2866,7 +2870,8 @@ def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinc
                 data = list(reversed(chron)) if order == "descending" else list(chron)
                 self._send(200, {"data": data, "has_more": False})
                 return
-            self._send(200, {"id": upstream_sid, "status": "idle"})
+            session_status = "idle" if later_turn_completed else "running"
+            self._send(200, {"id": upstream_sid, "status": session_status})
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length") or "0")
