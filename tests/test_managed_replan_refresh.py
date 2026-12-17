@@ -382,6 +382,19 @@ def test_automatic_review_refreshes_changed_evidence_once(
         assert failure["validation"]["recovery_kind"] == "replan_required"
     before = capture.stat().st_size
     end = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    if first_refusal:
+        # A surviving retry proves its missing parent is not a fresh attempt.
+        parent = store.turn_for_client(sid, base)
+        path = store._turn_path(sid, parent["turn_id"])
+        assert tmp_path.resolve() in path.resolve().parents
+        original = path.read_bytes()
+        path.unlink()
+        try:
+            assert next_replan_attempt(service, actor, current(), previous["obligation_id"],
+                                       now_ms=end + 7_200_000) == (None, None)
+            assert capture.stat().st_size == before
+        finally:
+            path.write_bytes(original)
     if defer_change:
         # A fresh guard alone cannot prove that a rejected attempt is retryable.
         assert _native_replan_followup(runtime, actor, store.load_session(sid), done, previous) == [{}]
