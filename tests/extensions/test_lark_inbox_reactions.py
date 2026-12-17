@@ -1754,3 +1754,64 @@ def test_source_context_ordinary_group_flat_vs_thread_and_topic_mode(
     ]
     assert len(send_calls) == 1
     assert ("--reply-in-thread" in send_calls[0]) == (expected_placement == "source_thread")
+
+
+def test_lark_user_id_at_tag_with_open_id_or_union_id_resolves_canonical_member_id_type(
+    tmp_path: Path,
+) -> None:
+    from loopx.extensions.lark.outbound import expected_lark_mention_identities
+
+    assert expected_lark_mention_identities(
+        '<at user_id="ou_public_reviewer">Reviewer</at> '
+        '<at user_id="on_union_reviewer">Union Reviewer</at> '
+        '<at user_id="u_tenant_reviewer">Tenant Reviewer</at>'
+    ) == {
+        "ou_public_reviewer": "open_id",
+        "on_union_reviewer": "union_id",
+        "u_tenant_reviewer": "user_id",
+    }
+
+    config, _, project = _fixture(tmp_path, lifecycle=False)
+    runner = ReplyRunner(
+        readback_text="@_user_1 please review",
+        readback_mentions=[
+            {
+                "key": "@_user_1",
+                "name": "Public Reviewer",
+                "id": {"open_id": "ou_public_reviewer"},
+            }
+        ],
+    )
+
+    def strict_id_type_runner(argv: list[str]) -> dict[str, Any]:
+        if "+chat-members-list" in argv:
+            id_type = argv[argv.index("--member-id-type") + 1]
+            runner.calls.append(list(argv))
+            if id_type != "open_id":
+                return {"returncode": 0, "stdout": json.dumps({"ok": True, "data": {"users": [], "bots": []}}), "stderr": ""}
+            return {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "ok": True,
+                    "data": {"users": [{"member_id": "ou_public_reviewer", "name": "Public Reviewer"}], "bots": []},
+                }),
+                "stderr": "",
+            }
+        return runner(argv)
+
+    result = send_lark_inbox_message(
+        project=project,
+        config_path=config,
+        text='<at user_id="ou_public_reviewer">Public Reviewer</at> please review',
+        execute=True,
+        runner=strict_id_type_runner,
+    )
+
+    assert result["ok"] is True
+    assert result["status"] == "sent_verified"
+    assert result["reply_verified"] is True
+    assert {
+        call[call.index("--member-id-type") + 1]
+        for call in runner.calls
+        if "+chat-members-list" in call
+    } == {"open_id"}

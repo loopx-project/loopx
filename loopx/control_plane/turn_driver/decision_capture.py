@@ -176,6 +176,9 @@ class LocalChatHostRunner:
     """An in-process managed chat whose native client can read local capture files."""
 
     run: Callable[[Mapping[str, Any]], dict[str, Any]]
+    remediate_contract: (
+        Callable[[Mapping[str, Any], Mapping[str, Any], str], dict[str, Any] | None] | None
+    ) = None
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self.run(request)

@@ -5,7 +5,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {isCanonicalTodoId} from "../todos/identity.ts";
-import {EXECUTION_PREPARATION_SCHEMA_VERSION} from "./execution_preparation.ts";
+import {EXECUTION_PREPARATION_SCHEMA_VERSION} from "./execution_preparation_schema.ts";
 
 interface AgentAdmissionFacts {must_attempt: boolean; delivery_allowed: boolean | null}
 interface SelectionAdmission {selected_todo_id: string | null; admitted: boolean}

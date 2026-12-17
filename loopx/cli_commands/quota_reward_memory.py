@@ -120,6 +120,7 @@ def attach_reward_memory_recall_after_should_run(
     goal_id: str,
     agent_id: str,
     decision: Mapping[str, Any] | None = None,
+    runtime_root: Path | None = None,
 ) -> None:
     from ..control_plane.quota.heartbeat_receipt import turn_context_heartbeat_receipt
 
@@ -138,4 +139,5 @@ def attach_reward_memory_recall_after_should_run(
         agent_id=agent_id,
         decision=payload if decision is None else decision,
         turn_instance_id=heartbeat_turn_id,
+        **({"runtime_root": runtime_root} if runtime_root is not None else {}),
     )

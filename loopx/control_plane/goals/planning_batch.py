@@ -234,8 +234,10 @@ def planning_batch_schema(
             },
         },
         "todos": [
-            {"text": "[P0] First ordered work step", "action_kind": "implement"},
-            {"text": "[P1] Verify and test result", "action_kind": "validate", "target_key": "verification"},
+            {
+                "text": "[P0] Implement and verify the change, then seek feedback if permitted",
+                "action_kind": "implement",
+            },
         ],
     }
     return {
@@ -294,8 +296,8 @@ def render_planning_batch_guidance(
         else ""
     )
     return (
-        "Initial plan batch (optional for an empty work and requirements frontier). "
-        f"After following the planner, {save_location_hint} with exact keys: "
+        "Optional initial batch for an empty work and requirements frontier. "
+        f"Follow the planner, including planner.first_delivery_guidance, then {save_location_hint} with exact keys: "
         "{"
         + digest_clause
         + '"expected_provider_revision": "<checkpoint.goal_acceptance.provider_revision>", '

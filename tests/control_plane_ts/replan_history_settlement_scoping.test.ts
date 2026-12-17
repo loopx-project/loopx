@@ -696,7 +696,7 @@ test("excludes side-effect-free Turn archivals from periodic settled-work counts
   }
 });
 
-test("a proven bounded segment requests one scoped Quota review even below cadence", async () => {
+test("legacy managed progress hints cannot shorten Quota replan cadence", async () => {
   const end = "last-qualified-attempt";
   const root = await createSettledTurnFixture(["earlier", end], {progress: true});
   try {
@@ -708,12 +708,12 @@ test("a proven bounded segment requests one scoped Quota review even below caden
       const project = async (overrides = {}) => (await projectSettledReplanHistory({
         ...req, bounded_progress: [witness], ...overrides,
       })).trigger;
-      const review = requireJsonObject(await project(), "review");
-      assert.equal(review.kind, "periodic_review_due");
-      assert.equal(review.todo_id, TODO_ID);
-      assert.equal(review.run_count, 2);
-      assert.equal(review.threshold, 6);
-      assert.deepEqual(await project(), review);
+      assert.equal(await project(), null);
+      const due = requireJsonObject(await project({periodic_threshold: 2}), "replan");
+      assert.equal(due.kind, "periodic_review_due");
+      assert.equal(due.run_count, 2);
+      assert.equal(due.threshold, 2);
+      assert.equal(Object.hasOwn(due, "todo_id"), false);
       assert.equal(await project({bounded_progress: []}), null);
       for (const patch of [{turn_instance_id: "missing"}, {todo_id: "other"}, {effect_id: "other"}]) {
         assert.equal(await project({bounded_progress: [{...witness, ...patch}]}), null);
@@ -722,17 +722,17 @@ test("a proven bounded segment requests one scoped Quota review even below caden
       assert.equal(await project({agent_id: "peer"}), null);
       assert.equal(await project({operation: "progress"}), null);
       assert.equal(await project({settlement_source: undefined}), null);
-      assert.deepEqual(await project({runs: [makeRunRow("ack", 5, {agent: "peer", ack: true}), ...runs]}), review);
+      assert.deepEqual(await project({runs: [makeRunRow("ack", 5, {agent: "peer", ack: true}), ...runs]}), null);
       const older = settlementIdentity({goal_id: GOAL_ID, agent_id: AGENT_ID, todo_id: TODO_ID, turn_instance_id: "earlier"});
       const both = [{...witness, turn_instance_id: "earlier", effect_id: older.effect_id}, witness];
-      assert.deepEqual(await project({bounded_progress: both}), review);
+      assert.equal(await project({bounded_progress: both}), null);
       assert.equal(await project({bounded_progress: both, runs: [makeRunRow("ack", 4, {ack: true}), ...runs]}), null);
       const stalled = requireJsonObject(await project({
         runs: [makeRunRow(end, 3, {progress: true}), makeRunRow("earlier", 2, {progress: true})],
       }), "stall");
       assert.equal(stalled.kind, "typed_progress_repeat");
       const legacy = {settlement_source: {...req.settlement_source, checkpoints_only: true}};
-      assert.deepEqual(await project(legacy), review);
+      assert.equal(await project(legacy), null);
       const unbound = [makeRunRow("unbound", 4), runs[0]];
       assert.equal(await project({...legacy, runs: unbound, bounded_progress: [{...witness, turn_instance_id: "unbound"}]}), null);
       // Public-run cadence counts unbound records. An inapplicable proof cannot switch its units.

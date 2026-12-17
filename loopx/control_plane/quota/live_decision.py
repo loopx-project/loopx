@@ -67,6 +67,7 @@ from .live_decision_turn_reads import (
     manager_planning_request,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
+    read_live_quota_snapshot as read_live_quota_snapshot,
 )
 from .settlement import (
     QuotaSettlementReadback as QuotaSettlementReadback,
@@ -337,7 +338,7 @@ def build_live_quota_should_run_decision(
     | None = None,
     turn_start_hook_dispatch: Mapping[str, object] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
-    context_navigation: bool = False,
+    context_navigation: bool | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
     inline_goal_source: bool = False,
@@ -445,6 +446,7 @@ def build_live_quota_should_run_decision(
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,
         receipt_bound_replay_phase=receipt_bound_replay_phase,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
+        receipt_event=settlement_readback.heartbeat_receipt if settlement_readback else None,
         **guard_kwargs,
         turn_instance_id=turn_instance_id, runtime_root=runtime_root,
         app_scheduler_state_observer=observe_app_scheduler_state,

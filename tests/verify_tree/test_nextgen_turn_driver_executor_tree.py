@@ -29,8 +29,8 @@ Covers these Turn Driver & Executor invariants:
   automatic selection admits independent work or a revised Todo without a debit.
   Fresh delegations reach the same member without replaying held work.
 
-- VT-TURN-DRIVER-09: A bounded progress segment hands off to read-only
-  review even when a recent review reset the periodic interval.
+- VT-TURN-DRIVER-09: Two six-work-Turn Quota intervals span the old eight-Turn
+  boundary. The second read-only Replan waits without a duplicate debit.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -69,6 +69,8 @@ def _isolated_env(
 ) -> dict[str, str]:
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
+    # A checkout above the fixture must not turn a plain project into a Git workspace.
+    env["GIT_CEILING_DIRECTORIES"] = str(home_dir.parent.resolve())
     env["USERPROFILE"] = str(home_dir)
     env["LOOPX_USAGE_PING"] = "0"
     for key in (
@@ -701,7 +703,10 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     assert turn_key.startswith("sha256:")
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(json.loads(val_log.read_text(encoding="utf-8"))) == 1
-    assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+    spent = _spend_run_rows(runtime_root, goal_id)
+    assert len(spent) == 1
+    assert spent[0]["effect_ref"] == executed["receipt"]["settlement_effect_id"] + "#quota_spend"
+    assert executed["scheduler"]["completed"] is True
 
     journal_path = _turn_journal_path(runtime_root, goal_id, turn_key)
     assert journal_path.is_file(), f"missing durable turn journal at {journal_path}"
@@ -721,9 +726,26 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     assert rc_rep == 0, (replayed, p_rep.stderr)
     assert replayed["status"] == "committed"
     assert replayed["replayed"] is True
+    assert not any(replayed["effects"].values())
+    assert replayed["receipt"]["settlement_effect_id"] == executed["receipt"]["settlement_effect_id"]
+    assert replayed["scheduler"] == executed["scheduler"]
+
+    # 5. Return to the same Turn through Quota. The first progress update
+    # paid its slot but supplied no initial vision. Only a supplement is due.
+    code, guard, process = _run_json(
+        *base_args, "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
+        "--turn-instance-id", "vt-td-01-turn-1", "--runtime-profile", "generic_cli",
+        "--context-delivery", "off", cwd=project_dir, home_dir=home_dir,
+    )
+    assert code == 0 and guard["ok"], (guard, process.stderr)
+    assert guard["heartbeat_receipt"]["settlement_identity"]["effect_id"] == executed["receipt"]["settlement_effect_id"]
+    assert guard["quota"]["spent_slots"] == 1
+    assert guard["settlement_progress"]["checkpoint_recovery_required"] is True
+    assert guard["unsettled_host_turn_recovery"]["binding_id"] == todo_id
+    assert guard["recovery_delivery_allowed"] is False and guard["execution_obligation"]["delivery_allowed"] is False
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(json.loads(val_log.read_text(encoding="utf-8"))) == 1
-    assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+    assert _spend_run_rows(runtime_root, goal_id) == spent
 
 
 def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scope(
@@ -1770,11 +1792,11 @@ for line in sys.stdin:
                 context = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])[0]
                 review = context["review"]
                 expected = Path(__file__).with_suffix(".progress").read_text()
-                if any(t.get("todo_id") == expected and t["run_count"] == 2 for t in review["triggers"]):
+                assert any(t["kind"] == "periodic_review_due" and t["run_count"] == 6 for t in review["triggers"])
+                if len(Path(__file__).with_suffix(".continuity").read_text().splitlines()) == 13:
                     outcome = {"result_kind": "wait", "classification": "observation",
                                "summary": "Waiting for the final section.", "next_action": "Check the source."}
                 else:
-                    assert any(t["run_count"] == 6 for t in review["triggers"])
                     vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
                               "vision_patch": {"acceptance_summary": "Verify the remaining sections."},
                               "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan",
@@ -1865,7 +1887,7 @@ for line in sys.stdin:
             if segment.exists():
                 log = segment.with_suffix(".continuity")
                 turn_number = 1 + (len(log.read_text().splitlines()) if log.exists() else 0)
-                if turn_number == 10:
+                if turn_number == 14:
                     # A confirmed message stays optional across compaction,
                     # but the pending request and its original must survive.
                     assert not packet["items"] and packet["unfinished_delegations"]["incoming_count"] == 1
@@ -1876,13 +1898,13 @@ for line in sys.stdin:
                     assert item["request_id"] == entry["request_id"]
                 else:
                     item, = packet["items"]
-                    if turn_number == 9:
+                    if turn_number == 13:
                         outcome["inbox_read"] = packet["read_confirmation"]
                 assert item["brief"]["context"].endswith("Check the final appendix.")
                 assert item["recorded_decision"] is None
                 with log.open("a") as reads:
                     print("warm" if warm else "full", file=reads)
-                if turn_number in (2, 9):
+                if turn_number in (2, 13):
                     for change in ("item/started", "item/completed"):
                         send(method=change, params={"threadId": thread, "turnId": key,
                             "item": {"type": "contextCompaction", "id": "compact"}})
@@ -2321,8 +2343,8 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
 
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
-def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, provider: str) -> None:
-    """The public managed wake must request a review, never a ninth task or an empty queue."""
+def test_vt_turn_driver_09_managed_work_follows_quota_replan_intervals(tmp_path: Path, provider: str) -> None:
+    """One wake follows Quota past eight work Turns, then retains the second Replan wait."""
     goal, worker = "bounded-review", "vt-worker"
     root = tmp_path.resolve()
     project, home, _, runtime, base = _bootstrap_goal(
@@ -2348,33 +2370,40 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
         settings = {"agent_id": worker, "continue_goal": True}
         assert request(route, settings)["continue_goal"]
         status = route + "?agent_id=" + worker
-        deadline = time.monotonic() + 90
+        # Two complete intervals. Observe settlement before checking the retained wait.
+        deadline = time.monotonic() + 14 * 9 + 25
+        count = 0
         while time.monotonic() < deadline:
-            if (trace.exists() and len(trace.read_text().splitlines()) >= 10
-                    and request(status)["continuation"]["state"] != "running"):
+            count = len(trace.read_text().splitlines()) if trace.exists() else 0
+            assert count <= 14, "managed work continued past a Quota wait"
+            if count == 14 and request(status)["continuation"]["state"] != "running":
                 break
             time.sleep(0.25)
+        else:
+            pytest.fail(f"second Quota interval did not finish before the wake check (observed {count}/14 calls)")
         # Observe the wait without sitting through the next polling interval.
         assert request(route, settings)["continue_goal"]
-        deadline = time.monotonic() + 25
+        deadline = min(deadline, time.monotonic() + 25)
         while time.monotonic() < deadline:
             view = request(status)["continuation"]
             if view["state"] not in ("checking", "eligible"):
                 break
             time.sleep(0.25)
+        else:
+            pytest.fail("the follow-up wake did not return to a scheduled wait")
         assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
-        assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
+        assert [call["policy"]["type"] for call in calls] == (["workspaceWrite"] * 6 + ["readOnly"]) * 2
         assert len({call["thread"] for call in calls}) == 1
         # Reuse within a work segment. Each policy transition starts cold,
         # even on the same thread. Every supplied snapshot retained the request.
         reads = trace.with_suffix(".continuity").read_text().splitlines()
         # Native compaction after request two retires the old baseline once.
         assert len(reads) == len(calls) and reads[:4] == ["full", "warm", "full", "warm"], reads
-        assert reads[6:] == ["full", "full", "warm", "full"], reads
+        assert reads[6:] == ["full", "full"] + ["warm"] * 5 + ["full"], reads
         charges = _spend_run_rows(runtime, goal)
-        assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 9
-        assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 2
+        assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 13
+        assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 6
         work = [row["settlement_identity"] for row in _read_run_index(runtime, goal)
                 if row.get("classification") != "quota_slot_spent" and row.get("settlement_identity")]
         for row in charges:
