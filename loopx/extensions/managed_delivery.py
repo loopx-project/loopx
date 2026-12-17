@@ -10,6 +10,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+# Shared route syntax only. The provider still authorizes each delivery.
+JOINED_CHAT_WILDCARD_ROUTE = "joined:*"
+
 if TYPE_CHECKING:
     from pathlib import Path
     from typing import Protocol
@@ -43,13 +46,38 @@ if TYPE_CHECKING:
             generation_id: str, body: str,
         ) -> Mapping[str, object]: ...
 
+        def verified_report_delivery(
+            self, receipt: Mapping[str, object] | None, *, window_id: str, generation_id: str,
+        ) -> bool: ...
+
         def read_managed_session_report_lark_receipt(self, folder: Path) -> Mapping[str, object] | None: ...
 
 
-def authorized_continuation_reply_routes(session: Mapping[str, Any] | None) -> tuple[str, ...]:
-    from .lark import conversation_interaction
+def authorized_continuation_reply_routes(
+    session: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    """Return deduplicated authorized continuation reply routes for a managed session.
 
-    return conversation_interaction.authorized_continuation_reply_routes(session)
+    Accepts both the multi-route ``continuation_reply_routes`` list/tuple and the
+    backward-compatible singular ``continuation_reply_route`` string.
+    """
+    if not isinstance(session, Mapping):
+        return ()
+    routes: list[str] = []
+    seen: set[str] = set()
+    raw_routes = session.get("continuation_reply_routes")
+    if isinstance(raw_routes, (list, tuple)):
+        for item in raw_routes:
+            if isinstance(item, str) and item.strip() and item.strip() not in seen:
+                normalized = item.strip()
+                seen.add(normalized)
+                routes.append(normalized)
+    raw_single = session.get("continuation_reply_route")
+    if isinstance(raw_single, str) and raw_single.strip():
+        normalized = raw_single.strip()
+        if normalized not in seen:
+            routes.insert(0, normalized)
+    return tuple(routes)
 
 
 def native_reply_context(

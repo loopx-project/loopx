@@ -48,6 +48,19 @@ from .steward_turn_common import (
 PRESET = "portfolio-progress"
 
 
+def _completed_generation_id(folder: Path, window_id: str) -> str | None:
+    """Read the frozen generation identity without resolving a live delivery route."""
+    try:
+        generation = json.loads((folder / "private-generation.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(generation, dict) or generation.get("generation_complete") is not True
+            or generation.get("window_id") != window_id):
+        return None
+    identity = generation.get("generation_id")
+    return identity if isinstance(identity, str) and identity.strip() else None
+
+
 class PendingStewardReportError(ValueError):
     pass
 
@@ -1164,14 +1177,22 @@ class ManagedSessionReports(_StewardReportsBase):
             schedule_cfg, next_due = self._build_health_schedule(config)
             from ...extensions.managed_delivery import managed_report_delivery
 
-            lark_receipt = managed_report_delivery().read_managed_session_report_lark_receipt(folder) if folder else None
+            window_id = str(window["window_id"]) if window else ""
+            generation_id = _completed_generation_id(folder, window_id) if folder and window_id else None
+            lark_verified = False
+            if folder and generation_id:
+                provider = managed_report_delivery()
+                lark_verified = provider.verified_report_delivery(
+                    provider.read_managed_session_report_lark_receipt(folder),
+                    window_id=window_id, generation_id=generation_id,
+                )
             return {
                 "available": True, "configured": True, "enabled": bool(self.subscription(session_id)),
                 "scheduled": bool(schedule_cfg), "schedule": schedule_cfg, "next_due_at": next_due,
                 "retained_window_due_at": window["due_at"] if window else None,
-                "generation_complete": bool(folder and (folder / "private-generation.json").exists()),
+                "generation_complete": generation_id is not None,
                 "execution_failed": failed, "publication_verified": verified,
-                "lark_delivery_verified": bool(lark_receipt and lark_receipt.get("status") == "sent_verified"),
+                "lark_delivery_verified": lark_verified,
                 "report_message_id": returned[0]["message_id"] if verified else None,
             }
         except (OSError, ValueError, KeyError, TypeError):
