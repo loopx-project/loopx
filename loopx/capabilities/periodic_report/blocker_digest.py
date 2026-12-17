@@ -20,6 +20,7 @@ from ...control_plane.scheduler.monitor_todo import (
     monitor_todo_is_due,
     monitor_todo_task_class,
 )
+from ...control_plane.todos.user_gate import is_user_gate_todo_item
 from ...presentation.public_safety import redact_public_text
 from .todo_source import read_report_todo_source
 
@@ -308,11 +309,12 @@ def build_goal_blocker_digest(
         status = str(raw_user.get("status") or "").strip().lower()
         if status in _CLOSED_STATUSES or raw_user.get("done") is True:
             continue
+        if is_user_gate_todo_item(dict(raw_user)):
+            all_user_gate_pairs.append(_normalize_user_gate(raw_user, now=evaluated_at))
+            continue
         action_kind = str(raw_user.get("action_kind") or "").strip().lower()
         if action_kind in _PASSIVE_USER_ACTION_KINDS:
             passive_review_count += 1
-            continue
-        all_user_gate_pairs.append(_normalize_user_gate(raw_user, now=evaluated_at))
 
     all_agent_blocker_pairs.sort(key=_blocker_sort_key)
     all_user_gate_pairs.sort(key=_blocker_sort_key)

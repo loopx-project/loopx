@@ -160,7 +160,9 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
         **common,
         role="user",
         priority="P0",
-        task_class="user_action",
+        task_class="user_gate",
+        action_kind="approval",
+        blocks_agent="worker-alpha",
         text="Approve production rollout window",
     )
 
@@ -597,3 +599,78 @@ def test_blocker_digest_matches_scheduler_monitor_date_only_and_utc_midnight_sem
     )
     assert digest["counts"]["blocked_agent_todos"] == 1
     assert digest["counts"]["executable_agent_todos"] == expected_executable
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    (
+        "task_class",
+        "action_kind",
+        "blocks_agent",
+        "expected_gates",
+        "expected_passive_reviews",
+        "expected_should_deliver",
+    ),
+    [
+        ("user_action", "reminder", None, 0, 0, False),
+        ("user_gate", "approval", "worker-alpha", 1, 0, True),
+        ("user_action", "review_periodic_report", None, 0, 1, False),
+        ("user_gate", "review_periodic_report", "worker-alpha", 1, 0, True),
+    ],
+)
+def test_blocker_digest_classifies_user_gates_and_nonblocking_reminders_with_canonical_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+    task_class: str,
+    action_kind: str,
+    blocks_agent: str | None,
+    expected_gates: int,
+    expected_passive_reviews: int,
+    expected_should_deliver: bool,
+) -> None:
+    from loopx.control_plane.todos.user_gate import is_user_gate_todo_item
+
+    goal_id = f"user-gate-matrix-{provider}"
+    registry_path, runtime_root = _setup_goal(
+        tmp_path, monkeypatch, goal_id=goal_id, provider=provider
+    )
+    created = add_goal_todo(
+        registry_path=registry_path,
+        runtime_root_arg=str(runtime_root),
+        goal_id=goal_id,
+        agent_id="worker-alpha",
+        role="user",
+        priority="P1",
+        task_class=task_class,
+        action_kind=action_kind,
+        blocks_agent=blocks_agent,
+        text=f"User todo ({task_class}/{action_kind})",
+    )
+    stored_todo = dict(created["todo"])
+    assert is_user_gate_todo_item(stored_todo) is (expected_gates == 1)
+
+    rc = main(
+        [
+            "--format",
+            "json",
+            "--registry",
+            str(registry_path),
+            "--runtime-root",
+            str(runtime_root),
+            "periodic-report",
+            "blocker-digest",
+            "--goal-id",
+            goal_id,
+            "--now",
+            "2026-12-17T04:00:00Z",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["counts"]["open_user_gates"] == expected_gates
+    assert payload["counts"]["passive_review_todos"] == expected_passive_reviews
+    assert payload["counts"]["total_blockers"] == expected_gates
+    assert payload["should_deliver"] is expected_should_deliver
+    assert (payload["suppression_reason"] is None) is expected_should_deliver
