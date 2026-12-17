@@ -84,12 +84,14 @@ test('the naming request carries the rules as written, the conversation start, a
 test('the settings endpoint serves the shipped defaults, and saving keeps the person\'s own rules', async (t) => {
   const h = await setup();
   t.after(() => h.close());
-  const served = (await (await h.api('/api/extensions/autotitle/settings')).json()) as { settings: { rules: string }; defaultRules: string };
+  const served = (await (await h.api('/api/extensions/autotitle/settings')).json()) as { settings: { rules: string; goalTitles: boolean }; defaultRules: string };
   assert.equal(served.settings.rules, served.defaultRules, 'a fresh install starts from the rules in git');
+  assert.equal(served.settings.goalTitles, false, 'shared Goal renaming is separately opt-in');
   assert.match(served.defaultRules, /emoji/);
-  await h.api('/api/extensions/autotitle/settings', 'PUT', { rules: '- 我自己的规则' });
-  const after = (await (await h.api('/api/extensions/autotitle/settings')).json()) as { settings: { rules: string }; defaultRules: string };
+  await h.api('/api/extensions/autotitle/settings', 'PUT', { rules: '- 我自己的规则', goalTitles: true });
+  const after = (await (await h.api('/api/extensions/autotitle/settings')).json()) as { settings: { rules: string; goalTitles: boolean }; defaultRules: string };
   assert.equal(after.settings.rules, '- 我自己的规则', 'what the person saved stays theirs');
+  assert.equal(after.settings.goalTitles, true, 'explicit Goal-title consent persists');
   assert.match(after.defaultRules, /emoji/, 'the defaults stay reachable for 恢复默认规则');
 });
 
@@ -326,6 +328,29 @@ test('formatAutoGoalTitle preserves initial date prefix without duplicating mode
   assert.equal(formatAutoGoalTitle('🐛\n修复\t登录超时', '12-15 | 初始名'), '12-15 | 🐛 修复 登录超时');
 });
 
+test('a legacy thread-only grant keeps thread naming but cannot rename Goals until explicit opt-in', async () => {
+  const h = await setup();
+  try {
+    await h.api('/api/extensions/autotitle/settings', 'PUT', { agent: 'claude' });
+    assert.equal(h.autotitle.isAllowed(), true, 'the original four permissions still enable thread auto-title');
+    assert.equal(h.autotitle.isGoalAllowed(), false, 'the old grant does not include shared Goal writes');
+
+    const thread = await h.manager.createThread({ agent: 'claude', cwd: h.cwd });
+    await h.send(thread.id, '登录接口总是超时，帮我查一下');
+    await wait(() => h.manager.titleBy(thread.id) === 'auto');
+    assert.equal(h.manager.listThreads({ archived: true }).length, 1, 'ordinary thread naming still runs');
+
+    const before = h.manager.listThreads({ archived: true }).length;
+    assert.equal(await h.autotitle.suggestGoalTitle({ agent: 'claude', objective: '旧授权不得给 Goal 取名', goalId: 'goal-legacy-grant' }), null);
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(h.manager.listThreads({ archived: true }).length, before, 'no naming model call starts without Goal consent');
+
+    h.autotitle.configure({ goalTitles: true });
+    assert.equal(await h.autotitle.suggestGoalTitle({ agent: 'claude', objective: '现在可以给 Goal 取名', goalId: 'goal-explicit-grant' }), '🐛 修复登录超时');
+    assert.equal(h.manager.listThreads({ archived: true }).length, before + 1, 'explicit opt-in enables Goal naming');
+  } finally { await h.close(); }
+});
+
 test('suggestGoalTitle respects extension permissions, queues behind active namings, and uses configured rules in an archived thread', async () => {
   const off = await setup({ install: false });
   try {
@@ -336,7 +361,7 @@ test('suggestGoalTitle respects extension permissions, queues behind active nami
 
   const h = await setup();
   try {
-    await h.api('/api/extensions/autotitle/settings', 'PUT', { agent: 'claude', rules: '- 开头放一个 emoji，用 🤖' });
+    await h.api('/api/extensions/autotitle/settings', 'PUT', { agent: 'claude', rules: '- 开头放一个 emoji，用 🤖', goalTitles: true });
     const suggested = await h.autotitle.suggestGoalTitle({ agent: 'claude', objective: '登录接口总是超时，帮我查一下', goalId: 'goal-1234567890' });
     assert.equal(suggested, '🤖 修复登录超时');
     assert.equal(h.manager.listThreads().length, 0, 'goal naming leaves no visible thread');
@@ -374,13 +399,14 @@ test('disabling auto-title while model discovery is pending stops before asking 
       return new Promise(resolve => { resolveModels = resolve; });
     }) as typeof h.manager.listModels;
 
-    // 1. Goal path: disable while listModels() is pending -> zero archived threads, returns null.
+    // 1. Goal path: withdraw only Goal-title consent while listModels() is pending -> zero archived threads.
+    h.autotitle.configure({ goalTitles: true });
     const pendingGoal = h.autotitle.suggestGoalTitle({ agent: 'claude', objective: '登录接口总是超时', goalId: 'goal-pending-models' });
     await wait(() => modelRequests === 1);
-    h.extensions.setEnabled(AUTOTITLE_ID, false);
+    h.autotitle.configure({ goalTitles: false });
     resolveModels([{ id: 'haiku', label: 'Haiku' }]);
     assert.equal(await pendingGoal, null);
-    assert.equal(h.manager.listThreads({ archived: true }).length, 0, 'goal naming never dispatched askOnce after disable during model discovery');
+    assert.equal(h.manager.listThreads({ archived: true }).length, 0, 'goal naming never dispatched askOnce after Goal consent was withdrawn');
 
     // 2. Ordinary thread path: disable while listModels() is pending -> zero archived threads, title stays default.
     h.extensions.setEnabled(AUTOTITLE_ID, true);

@@ -30,6 +30,11 @@ export interface AutoTitleSettings {
   trigger: 'sent' | 'finished';
   /** Name once more after the third turn, if the title is still an automatic one. */
   again: boolean;
+  /**
+   * Separate consent for changing the shared Core Goal title. The legacy thread-rename grant does
+   * not imply this. It defaults off, including for existing installations and fresh installs.
+   */
+  goalTitles: boolean;
 }
 
 export interface AutoTitleStatus {
@@ -50,7 +55,7 @@ export const DEFAULT_RULES = [
   '- 说清楚要做的事，不要客套话',
   '- 不加标点和引号',
 ].join('\n');
-const DEFAULTS: AutoTitleSettings = { agent: null, model: null, rules: DEFAULT_RULES, trigger: 'finished', again: false };
+const DEFAULTS: AutoTitleSettings = { agent: null, model: null, rules: DEFAULT_RULES, trigger: 'finished', again: false, goalTitles: false };
 /** How much of the first message and of its answer the naming agent reads. */
 const EXCERPT = 1500;
 const MAX_TITLE = 40;
@@ -159,6 +164,9 @@ export class AutoTitle implements DaemonExtension {
       } else if (key === 'again') {
         if (typeof value !== 'boolean') throw new HttpError(400, 'again must be true or false');
         next.again = value;
+      } else if (key === 'goalTitles') {
+        if (typeof value !== 'boolean') throw new HttpError(400, 'goalTitles must be true or false');
+        next.goalTitles = value;
       } else throw new HttpError(400, `unknown setting: ${key}`);
     }
     this.store.saveHubSetting('autotitle', next);
@@ -257,14 +265,19 @@ export class AutoTitle implements DaemonExtension {
     return this.allowed();
   }
 
+  /** Goal titles are shared through Core and need their own explicit, default-off consent. */
+  isGoalAllowed(): boolean {
+    return this.allowed() && this.settings().goalTitles === true;
+  }
+
   /**
    * Suggests a concise title for a newly created Goal whose initial title was derived by truncating
-   * the objective. Reuses the extension's permission gate, serialized queue, user naming rules,
-   * and cheapest-model selection without mutating local threads or Core directly.
+   * the objective. Reuses the extension's naming queue, user rules, and cheapest-model selection,
+   * but requires the separate Goal-title consent; ordinary thread renames keep their existing grant.
    */
   suggestGoalTitle(input: { agent: string; objective: string; goalId: string; threadId?: string }): Promise<string | null> {
     const key = `goal:${input.goalId}`;
-    if (!this.allowed() || this.waiting.has(key) || !input.objective.trim()) return Promise.resolve(null);
+    if (!this.isGoalAllowed() || this.waiting.has(key) || !input.objective.trim()) return Promise.resolve(null);
     this.waiting.add(key);
     const run = this.chain.then(() => this.runGoalSuggestion(input));
     this.chain = run.catch(() => undefined).finally(() => { this.waiting.delete(key); });
@@ -282,18 +295,18 @@ export class AutoTitle implements DaemonExtension {
 
   private async runGoalSuggestion(input: { agent: string; objective: string; goalId: string; threadId?: string }): Promise<string | null> {
     const settings = this.settings();
-    if (!this.allowed()) return null;
+    if (!this.isGoalAllowed()) return null;
     const objective = input.objective.trim();
     if (!objective) return null;
     const namer = await this.namerForAgent(input.agent, settings);
     // Re-check after async model discovery so disabling the extension while listModels() is pending stops before asking an agent.
-    if (!namer || !this.allowed()) return null;
+    if (!namer || !this.isGoalAllowed()) return null;
     const targetId = input.threadId ?? input.goalId;
     try {
       const reply = await this.manager.askOnce(namer.agent, namingPrompt(settings.rules, objective, null), {
         model: namer.model, title: `${this.manifest.name.zh} · ${input.goalId.slice(0, 12)}`, timeoutMs: 120_000,
       });
-      if (!this.allowed()) return null;
+      if (!this.isGoalAllowed()) return null;
       const title = cleanTitle(reply);
       if (!title) {
         this.recordError(targetId, '取名的 agent 没有给出标题');
@@ -301,7 +314,7 @@ export class AutoTitle implements DaemonExtension {
       }
       return title;
     } catch (err) {
-      if (!this.allowed()) return null;
+      if (!this.isGoalAllowed()) return null;
       const message = err instanceof Error ? err.message : String(err);
       this.recordError(targetId, message);
       return null;

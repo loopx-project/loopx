@@ -1,5 +1,5 @@
 export const zh = {
-  lead: '新对话第一轮结束后，以及未填标题的新建 Goal（含托管 Goal）创建后，让你选的 agent 按下面的规则起一个简短标题。你自己改过的标题不会被动。',
+  lead: '新对话第一轮结束后，让你选的 agent 按下面的规则起一个简短标题。你自己改过的对话标题不会被动；Goal 的共享标题改名需要在下方单独开启。',
   agent: '取名的 agent',
   autoAgent: '自动',
   autoHint: '用对话自己的 agent 里最便宜的模型取名，比如 Codex 用 Luna、Antigravity 用 Gemini 3.8 Flash Low、Claude 用 Haiku；agent 的模型都没有已知价格时不取名',
@@ -13,6 +13,8 @@ export const zh = {
   sentHint: '只看你的消息，几秒就有标题',
   again: '第 3 轮结束后再取一次',
   againHint: '对话跑题时修正；你改过的标题不会动',
+  goalTitles: '同时为新建 Goal 取名',
+  goalTitlesHint: '默认关闭。开启后，未填标题的新 Goal（含托管 Goal）会通过 Core 更新共享名称，其他读取该 Goal 的客户端也会看到；不影响普通对话取名。',
   rules: '命名规则',
   rulesHint: '原样写进请求里，默认已带 emoji 规则，可以按自己的喜好改。',
   resetRules: '恢复默认规则',

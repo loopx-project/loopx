@@ -8,9 +8,9 @@
     "ja": "自動タイトル"
   },
   "description": {
-    "zh": "新对话第一轮结束后，以及未填写标题的新建 Goal（含托管 Goal）创建后，让你指定的 agent 按你的规则起一个简短标题。你改过的标题不会被动。",
-    "en": "After a new thread's first turn, or when a new Goal (including a managed Goal) is created without an explicit title, the agent you choose gives it a short title by your rules. Titles you set yourself are left alone.",
-    "ja": "新しいスレッドの最初のターン後、またはタイトル未指定の新しい Goal（マネージド Goal を含む）作成後に、選んだエージェントがあなたのルールで短いタイトルを付けます。自分で付けたタイトルはそのままです。"
+    "zh": "新对话第一轮结束后，让你指定的 agent 按你的规则给对话起简短标题；你改过的标题不会被动。新建 Goal 的共享标题改名默认关闭，可在自动取名设置中单独开启。",
+    "en": "After a new thread's first turn, the agent you choose gives it a short title by your rules; titles you set yourself are left alone. Shared Goal renaming for newly created Goals is off by default and can be enabled separately in Auto title settings.",
+    "ja": "新しいスレッドの最初のターン後に、選んだエージェントがあなたのルールで短いスレッド名を付けます。自分で付けた名前はそのままです。新しい Goal の共有名変更は既定でオフで、自動タイトル設定で個別に有効にできます。"
   },
   "permissions": [
     "events.summary",

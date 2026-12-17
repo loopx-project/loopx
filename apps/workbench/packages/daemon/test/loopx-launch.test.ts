@@ -1273,6 +1273,7 @@ test('auto-naming updates Core display_name, bindings and thread title on attach
   const calls: Array<{ agent: string; objective: string; goalId: string; threadId?: string }> = [];
   const recorded: Array<{ targetId: string; title: string }> = [];
   const autotitle: GoalAutoTitleProvider = {
+    isGoalAllowed: () => true,
     async suggestGoalTitle(input) {
       calls.push(input);
       return input.agent === 'agy' ? '🧭 排查购物车异常' : '🐛 修复登录超时';
@@ -1326,6 +1327,7 @@ test('explicit titles, disabled autotitle, and concurrent manual renames are nev
   let customCalls = 0;
   const custom = harness('none', {
     autotitle: {
+      isGoalAllowed: () => true,
       async suggestGoalTitle() { customCalls++; return '不应该调用'; },
     },
   });
@@ -1345,6 +1347,7 @@ test('explicit titles, disabled autotitle, and concurrent manual renames are nev
   const recordedOnRace: Array<{ targetId: string; title: string }> = [];
   const race = harness('none', {
     autotitle: {
+      isGoalAllowed: () => true,
       suggestGoalTitle: () => new Promise<string | null>((resolve) => { releaseSuggestion = resolve; }),
       recordApplied(targetId, title) { recordedOnRace.push({ targetId, title }); },
     },
@@ -1365,7 +1368,7 @@ test('explicit titles, disabled autotitle, and concurrent manual renames are nev
 
   // 3. Disabled extension (suggestGoalTitle returns null) leaves fallback title untouched with zero goal.update calls
   const disabledBefore = renameEvents.length;
-  const disabled = harness('none', { autotitle: { async suggestGoalTitle() { return null; } } });
+  const disabled = harness('none', { autotitle: { isGoalAllowed: () => true, async suggestGoalTitle() { return null; } } });
   const disabledPreview = await disabled.service.preview({
     agent: 'codex', cwd: granted, permission: 'workspace_auto', objective: '检查发布流水线',
   });
@@ -1378,7 +1381,7 @@ test('explicit titles, disabled autotitle, and concurrent manual renames are nev
 test('non-title Core registry drift retries once and preserves user-renamed local thread titles', async () => {
   staleNextRenameApplies = 1;
   const { service, threads } = harness('none', {
-    autotitle: { async suggestGoalTitle() { return '🧹 清理僵尸任务'; } },
+    autotitle: { isGoalAllowed: () => true, async suggestGoalTitle() { return '🧹 清理僵尸任务'; } },
   });
   const preview = await service.preview({
     agent: 'codex', cwd: granted, permission: 'workspace_auto',
@@ -1405,6 +1408,7 @@ test('createGoalForExistingThread auto-names blank titles without clobbering the
   const { service } = harness('none', {
     manager,
     autotitle: {
+      isGoalAllowed: () => true,
       async suggestGoalTitle() { calls++; return '📦 整理发布清单'; },
     },
   });
@@ -1418,13 +1422,15 @@ test('createGoalForExistingThread auto-names blank titles without clobbering the
   });
   const prefix = blankCreated.goalTitle.slice(0, 5);
   const expectedTitle = `${prefix} | 📦 整理发布清单`;
-  await waitFor(() => goalTitles.get(blankCreated.goalId) === expectedTitle);
+  await waitFor(() => service.binding(existing.id)?.goalTitle === expectedTitle);
+  assert.equal(goalTitles.get(blankCreated.goalId), expectedTitle);
   assert.equal(service.binding(existing.id)?.goalTitle, expectedTitle);
   assert.equal(manager.threads[0]?.title, '已有会话标题', 'distinct pre-existing thread title is untouched');
   assert.equal(calls, 1);
 
+  const explicitExisting = await (manager.api as { createThread: (o: { cwd: string; agent: string; title: string }) => Promise<{ id: string }> }).createThread({ cwd: granted, agent: 'codex', title: '另一个已有会话标题' });
   const explicitCreated = await service.createGoalForExistingThread({
-    threadId: existing.id,
+    threadId: explicitExisting.id,
     title: '显式指定的目标标题',
     objective: '继续完善发布脚本',
     agent: 'codex',
@@ -1476,6 +1482,23 @@ test('disabling auto-title while model discovery is pending skips askOnce and Co
   const idle = (id: string) => waitFor(() => manager.threadView(id).status !== 'running', 15000);
   const goalEvents = (goalId: string) => renameEvents.filter(e => e.goalId === goalId);
   try {
+    // Control 0: the saved legacy four-permission grant keeps the extension enabled but has no
+    // Goal-title consent. Upgrading must not spend a model call or send goal.update for this Goal.
+    assert.equal(autotitle.isAllowed(), true);
+    assert.equal(autotitle.isGoalAllowed(), false);
+    const legacyModelCalls = modelCalls;
+    const legacyPrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '旧会话授权不得触发 Goal 改名' });
+    const legacyDone = await service.apply({ proposalId: legacyPrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
+    await idle(legacyDone.threadId);
+    await waitFor(() => !(service as unknown as { autoNamingGoals: Set<string> }).autoNamingGoals.has(legacyDone.goalId), 10000);
+    assert.equal(modelCalls, legacyModelCalls);
+    assert.equal(manager.listThreads({ archived: true }).length, 0);
+    assert.equal(goalEvents(legacyDone.goalId).length, 0, 'legacy thread-only grant sends zero goal.update previews/applies');
+    assert.equal(goalTitles.get(legacyDone.goalId), legacyPrev.title);
+
+    // Explicitly opt in for the remaining positive and revocation controls.
+    autotitle.configure({ goalTitles: true });
+
     // Control 1: always enabled -> 1 archived naming thread, 1 preview, 1 apply.
     const enabledPrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '登录接口总是超时，帮我查一下' });
     const enabledDone = await service.apply({ proposalId: enabledPrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
@@ -1526,6 +1549,7 @@ test('disabling auto-title while Core goal.update preview is in flight cancels t
   const { service } = harness('none', {
     autotitle: {
       isAllowed: () => enabled,
+      isGoalAllowed: () => enabled,
       async suggestGoalTitle() { return '🛑 预览中途停用'; },
       recordApplied(targetId, title) { recorded.push({ targetId, title }); },
     },

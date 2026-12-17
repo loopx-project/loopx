@@ -22,6 +22,8 @@ import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../.
 
 export interface GoalAutoTitleProvider {
   isAllowed?(): boolean;
+  /** Separate consent for shared Core Goal titles; thread rename permission is not sufficient. */
+  isGoalAllowed(): boolean;
   suggestGoalTitle(input: { agent: string; objective: string; goalId: string; threadId?: string }): Promise<string | null>;
   recordApplied?(targetId: string, title: string): void;
 }
@@ -257,7 +259,7 @@ export class LoopxService implements LoopxHooks {
   }): void {
     const autotitle = this.autotitle;
     if (!autotitle) return;
-    const allowed = () => autotitle.isAllowed ? autotitle.isAllowed() : true;
+    const allowed = () => (autotitle.isAllowed ? autotitle.isAllowed() : true) && autotitle.isGoalAllowed();
     const objective = input.objective.trim();
     const expectedTitle = input.expectedTitle.trim();
     if (!allowed() || !objective || !expectedTitle || this.autoNamingGoals.has(input.goalId)) return;
@@ -292,6 +294,11 @@ export class LoopxService implements LoopxHooks {
             && currentTitle === expectedTitle
             && !this.hasLocalGoalTitleChanged(input.goalId, expectedTitle);
           if (!previewValid) {
+            await cancelProposal(proposalId, this.core).catch(() => undefined);
+            return;
+          }
+          // Re-read the separate Goal-title consent immediately before the mutating apply.
+          if (!allowed()) {
             await cancelProposal(proposalId, this.core).catch(() => undefined);
             return;
           }

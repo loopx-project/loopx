@@ -141,6 +141,13 @@ export function AutoTitleView({ host }: ExtensionViewProps) {
             <span className="autotitle-choice-hint">{t(locale, 'againHint')}</span>
           </span>
         </button>
+        <button type="button" role="switch" data-testid="autotitle-goal-titles" aria-checked={settings.goalTitles} className={`autotitle-switch${settings.goalTitles ? ' on' : ''}`} onClick={() => void save({ goalTitles: !settings.goalTitles })}>
+          <span className="autotitle-switch-track" aria-hidden="true"><span /></span>
+          <span>
+            <span className="autotitle-choice-label">{t(locale, 'goalTitles')}</span>
+            <span className="autotitle-choice-hint">{t(locale, 'goalTitlesHint')}</span>
+          </span>
+        </button>
       </section>
 
       <section className="autotitle-section">
