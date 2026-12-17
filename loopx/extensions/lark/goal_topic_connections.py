@@ -63,7 +63,7 @@ from .goal_channel_transport import (
     CHAT_ID_PATTERN,
     MESSAGE_ID_PATTERN,
     OPEN_ID_PATTERN,
-    SAFE_PROFILE_PATTERN,
+    app_profile_ref,
     bot_group_history_permission_guidance,
     bot_membership_verified,
     call,
@@ -194,20 +194,13 @@ def _json_value(result: Mapping[str, Any]) -> Any:
         return None
 
 
-def _profile_ref(value: Any) -> str:
-    profile = str(value or "").strip()
-    if not SAFE_PROFILE_PATTERN.fullmatch(profile):
-        raise ValueError("Lark App reference must be a safe lark-cli profile name")
-    return profile
-
-
 def _app_identity(
     *,
     app_ref: str,
     runner: CommandRunner,
     cli_bin: str,
 ) -> dict[str, Any] | None:
-    profile = _profile_ref(app_ref)
+    profile = app_profile_ref(app_ref)
     result = call(
         runner,
         lark_args(
@@ -244,7 +237,7 @@ def list_lark_apps(
     verify: bool = True,
     app_ref: str | None = None,
 ) -> list[dict[str, Any]]:
-    selected = _profile_ref(app_ref) if app_ref is not None else None
+    selected = app_profile_ref(app_ref) if app_ref is not None else None
     result = call(runner, [cli_bin, "profile", "list"])
     raw_profiles = _json_value(result)
     if result.get("returncode") != 0 or not isinstance(raw_profiles, list):
@@ -254,7 +247,7 @@ def list_lark_apps(
         if not isinstance(raw, Mapping):
             continue
         try:
-            app_ref = _profile_ref(raw.get("name"))
+            app_ref = app_profile_ref(raw.get("name"))
         except ValueError:
             continue
         if selected is not None and selected != app_ref:
@@ -311,7 +304,7 @@ def list_lark_group_chats(
     runner: CommandRunner = default_subprocess_runner,
     cli_bin: str = DEFAULT_CLI_BIN,
 ) -> list[dict[str, str]]:
-    profile = _profile_ref(app_ref)
+    profile = app_profile_ref(app_ref)
     keyword = str(query or "").strip()
     tail = [
         "im",
@@ -471,7 +464,7 @@ def connect_lark_goal_topic(
         default=ReplyMode.TOPIC_REPLY.value,
         field="reply_mode",
     )
-    profile = _profile_ref(app_ref)
+    profile = app_profile_ref(app_ref)
     safe_chat_id = str(chat_id or "").strip()
     if not CHAT_ID_PATTERN.fullmatch(safe_chat_id):
         raise ValueError("Lark group chat id must begin with oc_")
@@ -1222,7 +1215,7 @@ def reply_lark_goal_topic(
     runner: CommandRunner = default_subprocess_runner,
     cli_bin: str = DEFAULT_CLI_BIN,
 ) -> dict[str, Any]:
-    profile = _profile_ref(route.get("app_ref"))
+    profile = app_profile_ref(route.get("app_ref"))
     message_id = str(route.get("message_id") or "")
     reply_text = public_safe_compact_text(text, limit=1200)
     if not MESSAGE_ID_PATTERN.fullmatch(message_id) or not reply_text:

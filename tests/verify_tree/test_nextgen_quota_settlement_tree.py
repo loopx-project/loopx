@@ -61,6 +61,8 @@ def _isolated_env(
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
     env["USERPROFILE"] = str(home_dir)
+    # A checkout above the fixture must not turn a plain project into a Git workspace.
+    env["GIT_CEILING_DIRECTORIES"] = str(home_dir.parent.resolve())
     env["LOOPX_USAGE_PING"] = "0"
     for key in (
         "LOOPX_REGISTRY",
@@ -1427,6 +1429,8 @@ def test_vt_quota_settle_06_execution_loss_closeout_and_clean_next_admission(
     tmp_path: Path,
 ) -> None:
     """VT-QUOTA-SETTLE-06: peer lease replacement triggers zero-spend execution-loss closeout and clears next admission."""
+    # Exercise a non-repository project even when the test runs inside a checkout.
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
     goal_id = "vt-quota-loss-06"
     owner_a = "vt-owner-a"
     peer_b = "vt-peer-b"

@@ -382,6 +382,29 @@ def test_watchdog_preserves_wake_when_native_child_result_content_is_unreadable(
     assert wakes == [conversation]
 
 
+def test_default_thread_observation_does_not_require_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.capabilities.native_chat import antigravity_discovery
+    from loopx.hosts.agy import thread_activity
+
+    monkeypatch.setitem(sys.modules, "loopx.capabilities.native_chat.antigravity_adapter", None)
+    monkeypatch.setattr(thread_activity, "_real_passwd_home", lambda: tmp_path.resolve())
+    calls = []
+
+    def discover() -> dict[str, str]:
+        calls.append("discover")
+        return {"url": "http://127.0.0.1:4200", "csrf_token": "fixture"}
+
+    monkeypatch.setattr(antigravity_discovery, "discover_antigravity_language_server", discover)
+    monkeypatch.setattr(thread_activity, "_probe_ls_conversation", lambda *_: {"status": "turn_open"})
+    observe_antigravity_threads(["conv"], brain_root=tmp_path / "isolated", user_home=tmp_path, env={})
+    assert not calls
+    observed = observe_antigravity_threads(["conv"], user_home=tmp_path, env={})
+    assert calls == ["discover"]
+    assert observed["conv"].state is HostThreadState.TURN_OPEN
+
+
 def test_observe_antigravity_threads_local_transcript_and_ls_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

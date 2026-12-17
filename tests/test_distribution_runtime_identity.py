@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from email.message import Message
 import json
 import os
 from pathlib import Path
@@ -286,6 +287,10 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
 
     package, core = owned_package
     core.name = "loopx-core"
+    metadata = Message()
+    metadata["Name"] = install_owner.WORKSPACE_DISTRIBUTION
+    metadata["Version"] = manifest.__version__
+    metadata["Requires-Dist"] = f"loopx-core=={manifest.__version__}"
     owner_file = package / "python_install_owner.py"
     owner_file.write_text("python")
     asset = core.files.pop()
@@ -295,7 +300,7 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
     workspace = SimpleNamespace(
         name=install_owner.WORKSPACE_DISTRIBUTION,
         version=manifest.__version__,
-        metadata={"Version": manifest.__version__},
+        metadata=metadata,
         files=[asset, store_item],
         read_text=lambda _name: None,
     )
@@ -346,8 +351,9 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     def _make_dist(name: str, owned: list[str]):
         dist_info = site / f"{name.replace('-', '_')}-{manifest.__version__}.dist-info"
         dist_info.mkdir(parents=True, exist_ok=True)
+        requires = f"Requires-Dist: loopx-core=={manifest.__version__}\n" if name == install_owner.WORKSPACE_DISTRIBUTION else ""
         (dist_info / "METADATA").write_text(
-            f"Metadata-Version: 2.1\nName: {name}\nVersion: {manifest.__version__}\n",
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {manifest.__version__}\n{requires}",
             encoding="utf-8",
         )
         (dist_info / "RECORD").write_text(
@@ -386,6 +392,15 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     assert install_owner.builtin_capability_installed(
         install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
     )
+
+    record = next(site.glob("loopx_workspace-*.dist-info/RECORD"))
+    original = record.read_bytes()
+    record.write_bytes(original + b"loopx/broken\x00path.py,,\n")
+    assert not install_owner.builtin_capability_installed(
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
+    )
+    assert "package_fingerprint" not in manifest.release_runtime_identity()
+    record.write_bytes(original)
 
     bundle_manifest = site / "loopx/web/chat/bundle-manifest.json"
     bundle_manifest.unlink()

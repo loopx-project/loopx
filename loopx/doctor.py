@@ -30,6 +30,8 @@ from .paths import configured_runtime_route, default_runtime_route, global_regis
 from .python_install_owner import (
     PythonInstallOwner,
     SPLIT_UPDATE_GUIDANCE,
+    active_core_distribution,
+    core_distribution_version,
     core_upgrade_requires_matched_release,
     distribution_record_path,
     installed_loopx_distribution,
@@ -693,6 +695,20 @@ def collect_doctor(
 
         if installation_only or not agent_type or normalize_agent_type(agent_type) != "zcode":
             raise ValueError("ZCode paths require --agent-type zcode and host integration scope")
+    # Both scopes need a readable Core version before resolving launchers,
+    # matching companions or deriving upgrade guidance from the installation.
+    core = active_core_distribution()
+    if core is not None and core_distribution_version(core) is None:
+        return {
+            "ok": False,
+            "mode": "deep" if deep else "standard",
+            **({"scope": "installation_only"} if installation_only else {}),
+            "checks": [{
+                "id": "invalid_core_metadata", "required": True, "ok": False,
+                "detail": "Cannot read the installed loopx-core version.",
+            }],
+            "fix": "Reinstall loopx-core and its companions from the same release.",
+        }
     if installation_only:
         from .release_candidate import collect_installation_doctor
 
@@ -1461,6 +1477,16 @@ def collect_doctor(
     )
     if write_scope_check is not None:
         checks.append(write_scope_check)
+    from .control_plane.agents.lark_inbox_binding_doctor import (
+        build_lark_inbox_binding_doctor_check,
+    )
+
+    inbox_binding_check = build_lark_inbox_binding_doctor_check(
+        registry_path=diagnostic_registry_path,
+        runtime_root=selected_runtime_root,
+    )
+    if inbox_binding_check is not None:
+        checks.append(inbox_binding_check)
     return payload
 
 

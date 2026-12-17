@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from loopx import __version__
+from loopx.capabilities.issue_fix.catalog_entry import ISSUE_FIX_MODULES
 from loopx.control_plane.todos.mutation_api import add_goal_todo
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
 from tests.control_plane.host_process_fixture import write_python_host_fixture
@@ -20,6 +21,11 @@ ISSUE_FIX_ENABLED = os.environ.get("LOOPX_ISSUE_FIX_TEST_ENABLED") == "1"
 def test_issue_fix_stages_the_workflow_without_wait_or_ledger_owners(tmp_path):
     source = _prepare_module().prepare_capability_source(tmp_path / "issue-fix", DISTRIBUTION)
     owners = source / "loopx/capabilities/issue_fix"
+    # Discovery must still detect a module lost together with its RECORD row.
+    assert set(ISSUE_FIX_MODULES) == {
+        ".".join(path.relative_to(source).with_suffix("").parts)
+        for path in owners.glob("*.py")
+    }
     for name in ("cli.py", "candidate_preflight.py", "acceptance_loop.py", "workflow_plan.py"):
         assert (owners / name).read_bytes() == (REPOSITORY / owners.relative_to(source) / name).read_bytes()
     for name in ("catalog_entry.py", "__init__.py", "correction_settlement.py", "pr_wait_reconcile.py", "pr_review_ack.py"):

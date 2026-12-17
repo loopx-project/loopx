@@ -18,6 +18,7 @@ from ..goals.goal_frontier.semantic_history import (
     latest_autonomous_replan_ack_from_status_payload,
 )
 from ..goals.goal_vision_read_model import parse_vision_todo_delta_entries
+from ..runtime.run_context_retention import goal_semantic_history_from_runs
 from ..status.autonomous_replan_projection import (
     AUTONOMOUS_RUN_HISTORY_NEUTRAL_CLASSIFICATIONS,
     autonomous_replan_obligation_from_runs,
@@ -334,6 +335,7 @@ def _build_writeback_projection_context(
                     **(registry_goal or {}),
                     "id": goal_id,
                     "latest_runs": owned_history,
+                    "semantic_history": goal_semantic_history_from_runs(owned_history),
                 }
             ]
         },

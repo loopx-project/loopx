@@ -127,9 +127,10 @@ def test_runner_uses_the_pytest_scenario_alias_without_rewriting_stdout(
 
     assert len(rows) == len(emitted) == len(fixture_roots) == 1
     root = fixture_roots[0]
-    assert root.parent == Path("/tmp")
-    assert root.name.startswith("loopx-cli-budget-")
-    assert len(root.name.removeprefix("loopx-cli-budget-")) == 12
+    assert root.parent == cli_output_fixture.budget_fixture_parent()
+    prefix = "lxb-" if os.name == "nt" else "loopx-cli-budget-"
+    assert root.name.startswith(prefix)
+    assert len(root.name.removeprefix(prefix)) == 12
     assert not root.exists()  # The shared context cleans up its alias.
     # Full paths remain in the untouched JSON wire, including escaped Windows backslashes.
     assert json.dumps(str(root))[1:-1] in emitted[0]
@@ -139,6 +140,21 @@ def test_runner_uses_the_pytest_scenario_alias_without_rewriting_stdout(
         "$.work_contract.replan_action_packet.writeback_contract.vision_authoring"
         in (rows[0]["json_shape_paths"])
     )
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_posix_fixture_parent_preserves_short_root_or_uses_owned_temp(tmp_path, monkeypatch, writable):
+    monkeypatch.setattr(cli_output_fixture, "os", SimpleNamespace(
+        name="posix", access=lambda path, mode: writable and path == "/tmp" and mode == (os.W_OK | os.X_OK),
+        W_OK=os.W_OK, X_OK=os.X_OK,
+    ))
+    monkeypatch.setattr(cli_output_fixture.tempfile, "gettempdir", lambda: str(tmp_path))
+    path = cli_output_fixture.budget_fixture_path(tmp_path / "caller")
+    assert path.parent == (Path("/tmp") if writable else tmp_path)
+    if not writable:
+        with cli_output_fixture.stable_budget_fixture_root(tmp_path / "caller") as owned:
+            assert owned == path and owned.is_dir()
+        assert not path.exists()
 
 
 def test_runner_still_rejects_actual_stdout_growth(
@@ -156,6 +172,70 @@ def test_runner_still_rejects_actual_stdout_growth(
     ceiling = probe.CLI_OUTPUT_BUDGET_BY_ID["loopx_turn_plan"].max_chars["crowded"]["json"]
     with pytest.raises(AssertionError, match=re.escape(f"baseline ceiling is {ceiling}")):
         crowded_turn_probe(probe, cli_output_semantics, tmp_path / "growth")
+
+
+def test_paired_probe_reports_both_overruns_and_still_fails(tmp_path, monkeypatch):
+    # Exercise actual CLI measurements, including a common failure followed
+    # by growth past a different ceiling. No raw output belongs in the note.
+    monkeypatch.setattr(probe, "SCENARIOS", (probe.SCENARIOS[1],))
+    commands = probe._surface_commands
+    invoke = probe._invoke_cli
+    limits = probe.CLI_OUTPUT_BUDGET_BY_ID
+    base = {}
+    seen = []
+
+    def two_surfaces(**kwargs):
+        if kwargs["output_format"] != "json":
+            return {}
+        selected = commands(**kwargs)
+        return {name: selected[name] for name in ("start_goal_guided", "diagnose")}
+
+    def oversized(command):
+        surface = ("start_goal_guided", "diagnose")[len(seen)]
+        code, text = invoke(command)
+        size = limits[surface].max_chars["crowded"]["json"] + 10000
+        assert len(text) <= size
+        row_id = f"surface/{surface}/crowded/json"
+        seen.append(row_id)
+        base[row_id] = {"chars": size if len(seen) == 1 else size - 10001, "text": "private"}
+        return code, text.ljust(size)
+
+    monkeypatch.setattr(probe, "_surface_commands", two_surfaces)
+    monkeypatch.setattr(probe, "_invoke_cli", oversized)
+    with pytest.raises(AssertionError, match="start_goal_guided/crowded/json emitted") as failure:
+        runpy.run_path(str(RUNNER))["_default_rows"](probe, cli_output_semantics, tmp_path, base_rows=base)
+    note, = failure.value.__notes__
+    assert "private" not in note and len(note) < 3000
+    report = json.loads(note.removeprefix("cli-output-ceiling-deltas "))
+    assert report["failure_count"] == 2 and report["omitted_count"] == 0
+    assert [(row["row_id"], row["delta"]) for row in report["rows"] if row["metric"] == "chars"] == [
+        (seen[1], 10001), (seen[0], 0),
+    ]
+
+
+def test_paired_report_keeps_all_counts_and_new_overruns_in_canary_tail():
+    runner = runpy.run_path(str(RUNNER))
+    failures = []
+    for chars in [21] * 10 + [25, None, 20, 19]:
+        failures.extend(runner["_ceiling_deltas"](
+            "surface/start_goal_guided/small/markdown", {"chars": 21}, {"chars": 19}, {"chars": chars},
+        ))
+    note = runner["_ceiling_report"](failures)
+    assert len(note) <= 680
+    report = json.loads(note.removeprefix("cli-output-ceiling-deltas "))
+    assert report["failure_count"] == len(report["rows"]) + report["omitted_count"] == 14
+    assert (report["unchanged"], report["increased"], report["decreased"], report["unpaired"]) == (10, 2, 1, 1)
+    assert [row["base"] for row in report["rows"]] == [19, 20, None]
+
+
+def test_paired_probe_distinguishes_body_from_wire_and_preserves_unknown_base():
+    deltas = runpy.run_path(str(RUNNER))["_ceiling_deltas"]
+    measurement = {"chars": 20, "lines": 3, "context_body": {"chars": 30, "lines": 1}}
+    rows = list(deltas("surface/status/small/json", measurement, {"chars": 20, "lines": 2},
+                       {"chars": 19, "lines": 5}))
+    assert [(row["part"], row["metric"], row["base"], row["delta"]) for row in rows] == [
+        ("stdout", "lines", 5, -2), ("context_body", "chars", None, None),
+    ]
 
 
 def _reader_exchange(monkeypatch, *, defect=None, padding=0, body_padding=0):

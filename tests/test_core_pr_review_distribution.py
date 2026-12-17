@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from loopx import __version__
+from loopx.capabilities.pr_review_queue.catalog_entry import PR_REVIEW_MODULES
 from tests.test_core_distribution import REPOSITORY, _environment, _prepare_module, _run, core_python as core_python
 
 DISTRIBUTION = "loopx-capability-pull-request-review"
@@ -25,7 +26,11 @@ def test_review_source_stages_the_existing_execution_owners(tmp_path):
     assert (source / "loopx/cli_commands/pr_review.py").is_file()
     assert (source / "loopx/pr_review.py").is_file()
     assert (source / "loopx/pr_review_merge_readiness.py").is_file()
-    for path in (source / "loopx").rglob("*.py"):
+    modules = list((source / "loopx").rglob("*.py"))
+    assert set(PR_REVIEW_MODULES) == {
+        ".".join(path.relative_to(source).with_suffix("").parts) for path in modules
+    }
+    for path in modules:
         assert path.read_bytes() == (REPOSITORY / path.relative_to(source)).read_bytes()
     assert (source / "requires-core.txt").read_text().strip() == f"loopx-core=={__version__}"
 

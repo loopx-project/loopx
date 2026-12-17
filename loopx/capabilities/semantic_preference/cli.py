@@ -9,6 +9,7 @@ from ...control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRunt
 
 from .contract import (
     application_receipt,
+    expand_semantic_preference_path,
     maintenance_receipt,
     provider_doctor,
     recall,
@@ -155,19 +156,29 @@ def handle_semantic_preference_command(
             print_payload(payload, output_format(args), render_agent_preferences)
             return 0 if payload.get("ok") else 2
         if args.semantic_preference_command == "recall":
+            runtime_root = (
+                expand_semantic_preference_path(runtime_root_arg, label="runtime_root")
+                if runtime_root_arg is not None
+                else None
+            )
             payload = recall(
                 args.config,
                 project=args.project,
                 surface=args.surface,
                 context=args.context,
-                runtime_root=runtime_root_arg,
+                runtime_root=runtime_root,
                 execute=args.execute,
             )
         elif args.semantic_preference_command == "doctor":
+            runtime_root = (
+                expand_semantic_preference_path(runtime_root_arg, label="runtime_root")
+                if runtime_root_arg is not None
+                else None
+            )
             payload = provider_doctor(
                 args.config,
                 project=args.project,
-                runtime_root=runtime_root_arg,
+                runtime_root=runtime_root,
                 execute=args.execute,
             )
         elif args.semantic_preference_command == "receipt":

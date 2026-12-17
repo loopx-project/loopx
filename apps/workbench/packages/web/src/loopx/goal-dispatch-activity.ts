@@ -56,9 +56,11 @@ function safe(value: unknown, limit = 160) {
 }
 
 export function delegationState(row: ManagerDelegation) {
-  if (row.returnStatus === 'delivered') return 'returned';
+  // Cancellation ends the request without erasing its earlier decisions and replies.
+  if (row.requestCancelled) return 'cancelled';
+  if (row.returnStatus === 'delivered' && !row.hasRemainingWork) return 'returned';
   if (row.returnStatus === 'queued') return 'returning';
-  if (row.returnStatus != null || row.decision === 'unavailable') return 'unknown';
+  if ((row.returnStatus != null && row.returnStatus !== 'delivered') || row.decision === 'unavailable') return 'unknown';
   if (row.decision === 'adopt') return 'adopted';
   if (row.decision === 'defer') return 'deferred';
   if (row.decision === 'reject') return 'rejected';

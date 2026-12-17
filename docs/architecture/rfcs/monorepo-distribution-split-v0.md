@@ -247,7 +247,7 @@ Runtime composition audit on `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`:
 | `loopx-capability-<name>` (in `packages/`) | one capability's contract, providers, CLI subcommands, docs | Capability owner from CODEOWNERS | `loopx-core`; optionally other capability packages |
 | `loopx` (meta) | no code | Release owner | all of the above, pinned to one release train |
 
-The split metapackage also pins `loopx-cli-compat` on the same release train. This transitional distribution carries the existing full parser and its canary modules. Core retains the console entrypoint and checks the installed assembly before using the fallback. Standalone Core and independently installed companions keep their existing installation and activation boundaries.
+The split metapackage also pins `loopx-cli-compat` on the same release train. This transitional distribution carries the full parser, canary commands, the Goal Channel command and operation adapters, and the public `loopx.control_plane.testing` helpers. Full installations preserve those import paths and the `canary release-qualification` command. Core retains the console entrypoint and checks the installed assembly before using the fallback. Standalone Core and independently installed companions keep their existing installation and activation boundaries.
 
 This is an installation layout. CLI handlers and host facilities inside
 `loopx-core` are not thereby part of every startup dependency closure. Optional
@@ -352,9 +352,13 @@ supervisor. The public `loopx.file_lock` API remains the owner of private
 provider-state locking and atomic writes. Neither import grants work authority.
 
 Ark and MemT use these two public modules for their host integration. The
-import ratchet records both edges for each host. Finance and JEV still have
-private imports tracked as migration debt. Candidate construction,
-acceptance, process lifetime and locking stay with their existing owners.
+import ratchet records both edges for each host. Candidate construction, acceptance,
+process lifetime and locking stay with their existing owners.
+
+Finance value discovery uses the [public presentation API](../../reference/extensions.md#presentation-surfaces)
+for validator discovery, local-path classification and reading an exact published
+projection. The renderer checks the requested Goal before preparing a card.
+JEV still imports private progress-review, acceptance and effect-runtime modules.
 
 The Benchmark Toolkit and native checkpoint readers share
 `loopx.extensions.codex_stdio` for `StdioNativeGoalTransport`,
@@ -783,7 +787,7 @@ write access to the temporary workspace.
 | Kernel-only install without Node | Install only the Core wheel. With Node unavailable and no running Effect runtime, run `loopx --help` and `loopx status --format json` in a fresh project and with a valid empty registry | Help and status exit 0. Status reports zero goals, `node_unavailable` and no projection envelope | Full Goal status and projection cache operations still require the Effect runtime |
 | Effectful command without Node fails typed | Same runtime conditions, using `loopx --format json connect --project . --no-global-sync` in a clean project | `node_unavailable` diagnostic, non-zero exit, and no registry creation | A prompt-only command can complete without entering the Effect runtime |
 | Absent capability package = off state | install `loopx-core` only; `loopx capability list` | capability reported unavailable, core commands unaffected | — |
-| No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. Ark and MemT use the supported public host interfaces. Finance and JEV retain pinned migration debt. Acceptance requires retiring private imports alongside a passing ratchet |
+| No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. Ark and MemT use the supported public host interfaces. Finance uses the public presentation API. JEV retains pinned private imports. Acceptance requires retiring private imports alongside a passing ratchet |
 | Meta-package parity | `pip install loopx` then existing full smoke | identical to pre-split smoke | — |
 
 On `3ddee5c862`, both unfiltered status reads in the [installed Core regression](../../../tests/test_core_distribution.py)
@@ -1031,6 +1035,37 @@ diaries in this RFC.
    [candidate workflow](../../../.github/workflows/split-release-candidate.yml),
    [public release workflow](../../../.github/workflows/release-artifacts.yml),
    [artifact verifier](../../../scripts/release_artifacts.py)
+
+   **D1 evidence and proposal for review.** The current Core wheel exposes
+   only the `standard` extra. It contains no Node executable. The
+   [resolver](../../../loopx/control_plane/runtime/node_probe.py) honors
+   `LOOPX_NODE_BIN` first and fails closed on an invalid explicit path.
+   Otherwise it checks PATH, then the interpreter's scripts directory.
+
+   Local 2.4.3 packaging trials with Node 24.21.0 measured a 16.9 MB
+   universal Core wheel and separate private runtime wheels of 39.3 MB
+   (macOS arm64), 44.3 MB (Linux arm64) and 35.0 MB (Windows x64).
+   macOS and Linux ran the runtime. Windows only passed cross-target
+   selection and file checks. Installing into the shared scripts directory
+   overwrote a pre-existing `node` command and uninstall removed it. With
+   universal and bundled Core wheels at the same version, uv selected the
+   bundled wheel even for bare Core on macOS.
+
+   **Release gap.** With local fixture wheels and sdists, pinning a helper
+   only under the Core `runtime` extra let the split checksum check pass
+   without the helper. The offline extra install then failed. Adding the
+   helper artifacts to that directory failed the unexpected-file check.
+   A conditional Meta pin was rejected. An unconditional pin passed but
+   installed the helper with every Meta install.
+
+   For option (c), consider a same-release platform companion with a private
+   executable selected explicitly through `LOOPX_NODE_BIN`. Keep the Node
+   version separate from the package version. Verify its optional artifacts
+   separately from Meta's required inventory. Before M3, demonstrate that
+   bare Core and Meta omit the companion, the extra resolves a matching
+   verified wheel on each supported platform, and removing it preserves
+   existing commands. Check the running executable after a switch, since
+   probing a new binary does not restart an existing service. D1 stays open.
 
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep
