@@ -14,7 +14,7 @@ registerHooks({
   },
 });
 
-const { StewardConversation } = await import('../src/components/StewardConversation.js');
+const { StewardPage } = await import('../src/components/StewardPage.js');
 const { StewardBoard } = await import('../src/components/StewardBoard.js');
 const { buildStewardBoardModel } = await import('../src/loopx/steward-board.js');
 const {
@@ -175,7 +175,7 @@ test('StewardConversation renders inline cards, separated status dock pills, and
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -318,6 +318,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
         id: 'review_escalated:task_esc',
         kind: 'review_escalated',
         taskId: 'task_esc',
+        turnId: 'report-turn',
         threadId: 'th_esc',
         title: '支付回调重试',
         reworkCount: 2,
@@ -348,7 +349,8 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
       dismissedAlerts.push(threadId);
       return { threadId, dismissed: true };
     },
-    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework' }) {
+    async stewardReviewTask(taskId: string, body: { action?: 'accept' | 'rework'; expectedLastTurnId?: string }) {
+      assert.equal(body.expectedLastTurnId, 'report-turn');
       reviewedTasks.push({ taskId, action: body.action });
       return { ok: true };
     },
@@ -358,7 +360,7 @@ test('StewardConversation renders Slice 3 supervision cards (free_text_question,
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -529,7 +531,7 @@ test('StewardConversation consolidates cross-Goal core_action_proposal cards int
   try {
     await act(async () => {
       renderer = create(
-        createElement(StewardConversation, { token: 'tok', failure: null, api: fakeApi }),
+        createElement(StewardPage, { token: 'tok', failure: null, api: fakeApi }),
         { createNodeMock: () => ({ scrollIntoView() {} }) },
       );
       await tick();
@@ -853,6 +855,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
         id: 'task:t_rev_1',
         kind: 'task',
         taskId: 't_rev_1',
+        turnId: 'report_1',
         threadId: 'th_rev_1',
         title: 'Task awaiting review',
         agent: 'codex',
@@ -868,6 +871,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
         id: 'task:t_rev_2',
         kind: 'task',
         taskId: 't_rev_2',
+        turnId: 'report_2',
         threadId: 'th_rev_2',
         title: 'Task already pending verification',
         agent: 'codex',
@@ -915,7 +919,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[1]!.findByProps({ 'data-review-action': 'rework' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { action: 'rework' } });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_2', body: { expectedLastTurnId: 'report_2', action: 'rework' } });
 
     // Item 1: failure on reviewNow surfaces alert; retry succeeds -> displays pending_verification status + accept/rework.
     failReview = true;
@@ -930,7 +934,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[0]!.findByProps({ 'data-review-action': 'review' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: {} });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { expectedLastTurnId: 'report_1' } });
     const statusNote = items[0]!.findByProps({ role: 'status' });
     assert.equal(statusNote.props['data-review-status'], 'pending_verification');
     assert.match(String(statusNote.props.children), /保持待核/);
@@ -940,7 +944,7 @@ test('StewardStatusDock reviewing tray surfaces pending_verification outcome and
       items[0]!.findByProps({ 'data-review-action': 'accept' }).props.onClick();
       await tick();
     });
-    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { verdict: 'accepted' } });
+    assert.deepEqual(reviewCalls.at(-1), { taskId: 't_rev_1', body: { expectedLastTurnId: 'report_1', verdict: 'accepted' } });
     assert.equal(changedCount, 3);
   } finally {
     await act(async () => {
@@ -1693,7 +1697,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
   try {
     await act(async () => {
       convRenderer = create(
-        createElement(StewardConversation, {
+        createElement(StewardPage, {
           token: 'tok',
           failure: null,
           api: fakeApi,
@@ -1737,19 +1741,9 @@ test('escalation_approval works in both StewardConversation and MainConversation
       scopeKey: 'th-goal-main:g-ops',
       surface: { ...surfaceWithEsc, inlineCards: dockCards },
       tasks: [],
-      supervisionStatus: null,
-      globalSupervisionEnabled: true,
-      approvalCards: dockCards,
+      approvalCards: filterMainDockApprovalCards({ ...surfaceWithEsc, inlineCards: dockCards }, 'th-goal-main'),
       approvalThreadIds: new Set<string>(),
       classifiedTasks: [],
-      activeGrantsByTaskId: new Map(),
-      hasAnyLoopGrant: false,
-      standingIntent: null,
-      eligibleTaskCount: 0,
-      loopRecentEvents: [],
-      supervisionUi: { panelOpen: false, busy: false, error: null, receipt: null, autoGrantedCount: 0 },
-      setSupervisionPanelOpen: () => undefined,
-      runSupervision: async () => null,
       reloadNow: () => undefined,
     });
     await act(async () => {
@@ -1769,12 +1763,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
           thread: goalThread,
           goalId: 'g-ops',
           agents: [],
-          threads: [goalThread],
-          goal: undefined,
-          attention: undefined,
-          refreshTick: 0,
           sharedState: makeDockState(),
-          inlineDecision: true,
           onOpenThread: (tid) => dockOpened.push(tid),
           onChanged: () => undefined,
         }),
@@ -1795,12 +1784,7 @@ test('escalation_approval works in both StewardConversation and MainConversation
           thread: goalThread,
           goalId: 'g-ops',
           agents: [],
-          threads: [goalThread],
-          goal: undefined,
-          attention: undefined,
-          refreshTick: 1,
           sharedState: makeDockState(),
-          inlineDecision: true,
           onOpenThread: (tid) => dockOpened.push(tid),
           onChanged: () => undefined,
         }),

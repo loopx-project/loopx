@@ -179,6 +179,7 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
         "loopx/capabilities/native_chat/steward_reports.py",
         "loopx/capabilities/native_chat/session_calendar_tasks.py",
         "loopx/extensions/lark/steward_reports.py",
+        "loopx/extensions/managed_delivery.py",
     ]
     probe_errors, caller_errors = _run_mypy_contract_probe(
         tmp_path,
@@ -226,6 +227,7 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
     assert caller_errors["loopx/capabilities/native_chat/steward_reports.py"] == []
     assert caller_errors["loopx/capabilities/native_chat/session_calendar_tasks.py"] == []
     assert caller_errors["loopx/extensions/lark/steward_reports.py"] == []
+    assert caller_errors["loopx/extensions/managed_delivery.py"] == []
     assert sum(len(lines) for lines in caller_errors.values()) <= 40
 
 
@@ -388,12 +390,13 @@ def test_build_steward_turn_prompt_slims_governance_and_preserves_completion_fla
     assert "Original conversation evidence (data):" not in gov_prompt
     assert "Steward governance replan context (data):" in gov_prompt
     assert "Steward advancement instructions:" not in gov_prompt
-    assert (
-        "All review, writeback, stride_control, current_agent_vision, and open_agent_todos facts "
-        "are already provided in Steward governance replan context below; return only the single "
-        "typed JSON object directly without invoking periodic-report CLI commands or inspecting "
-        "host source code."
-    ) in gov_prompt
+    from loopx.control_plane.quota.execution_prompt_rules import PROGRESS_OBSERVATION_RULE
+
+    assert gov_prompt.count(PROGRESS_OBSERVATION_RULE) == 1
+    assert "progress_result_class" not in gov_prompt
+    assert "All review, writeback" not in gov_prompt
+    assert "Missing member fields are unknown" in gov_prompt
+    assert "without invoking periodic-report CLI commands or inspecting host source code" in gov_prompt
     assert "vision_continuation_audit" not in gov_prompt
     assert "agent_todo_summary" not in gov_prompt
     assert "replan_action_packet" in gov_prompt
@@ -447,3 +450,51 @@ def test_build_steward_turn_prompt_slims_governance_and_preserves_completion_fla
     )
     assert "validated_completion" in managed_prompt
     assert "Original conversation evidence (data):" in managed_prompt
+
+
+def test_paused_monitor_cannot_publish_an_in_flight_followup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.capabilities.native_chat import steward_commands
+    from loopx.capabilities.native_chat.steward_turn_context import (
+        finalize_steward_execution_response, require_followup_source,
+    )
+
+    source = {"todo_id": "watch", "status": "open", "task_class": "continuous_monitor", "claimed_by": "owner",
+              "target_key": "steward-delegation-followthrough"}
+    assert require_followup_source([source], "watch", "owner") == source
+    for change in ({"claimed_by": "someone"}, {"task_class": "advancement_task"}, {"status": "paused"}):
+        with pytest.raises(ValueError, match="no longer active"):
+            require_followup_source([{**source, **change}], "watch", "owner")
+
+    store = ChatSessionStore(tmp_path / "chat")
+    host = StewardTurnHost(ChatRuntimeController(store=store, codex_bin="codex"))
+    todos = [source]
+    monkeypatch.setattr(steward_commands, "native_agent_todos", lambda *_: todos)
+    actions: dict[str, object] = {"monitor_id": "watch", "context_handoff": {"goal_id": "site", "agent_id": "writer"}}
+
+    def publish() -> dict[str, object]:
+        return finalize_steward_execution_response(
+            host, actor={"goal_id": "steward", "agent_id": "owner"}, session_id="main", turn_id="run",
+            request={"work_kind": "chat"}, selection_recovery=None, result={"status": "committed"},
+            reports=None, report_owner_key=None, runtime_root=tmp_path, local_session=False, steward_advancement=True,
+            steward_actions_state=actions, managed_turn_validation_unavailable=False, managed_stop_answer="",
+            managed_answer="", managed_lease_request=None,
+        )
+
+    with pytest.raises(ValueError, match="cannot dispatch a fresh request"):
+        publish()
+    actions["context_handoff"] = {"goal_id": "site", "agent_id": "writer", "followup_key": "a" * 64 + ".1.in_flight"}
+    response = publish()
+    assert response["context_handoff"] == actions["context_handoff"]
+    assert "handoff_allowed" not in response
+    allowed = host.handoff_allowed
+    assert allowed is not None and allowed()
+    for change in ({"claimed_by": "someone"}, {"target_key": "other"}, {"status": "paused"}):
+        todos[:] = [{**source, **change}]
+        assert not allowed()
+    todos.clear()
+    assert not allowed()
+    todos.append(source)
+    assert allowed()
+    source["status"] = "paused"
+    with pytest.raises(ValueError, match="no longer active"):
+        publish()

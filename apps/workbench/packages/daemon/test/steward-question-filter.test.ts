@@ -183,7 +183,7 @@ function createQuestionHarness(adapters = new Map<string, AgentAdapter>(), autoR
   const store = new Store(dataDir);
   const manager = new ThreadManager(store, adapters, new Workdirs([workspace]), new AttachmentStore(dataDir));
   const ledger = new StewardLedgerService({
-    store, manager, dataDir, adapters, supervision: { startTimer: false, autoReviewOnIdle },
+    store, manager, dataDir, adapters, supervision: { enabled: true, startTimer: false, autoReviewOnIdle },
   });
   function seed(reply: string, storedQuestion = reply) {
     const threadId = randomUUID();
@@ -286,7 +286,7 @@ test('hidden historical protocol questions are inactive and cannot prevent fresh
   } finally { await h.close(); }
 });
 
-test('hidden historical question cannot block automatic review or classify a task as user-blocked in patrol', async () => {
+test('hidden historical question cannot block automatic review or generate a second summary', async () => {
   const adapter: AgentAdapter = {
     id: 'codex', label: 'Codex',
     capabilities: { resume: true, approvals: true, permissionModes: ['ask', 'auto_edit', 'full_access'], effortLevels: [], images: false, deleteSession: false, history: false, quota: false, fork: false, forkAt: false, multiAccount: false, forkInto: false },
@@ -312,13 +312,12 @@ test('hidden historical question cannot block automatic review or classify a tas
     h.store.db.prepare(`INSERT INTO steward_supervision_state (thread_id, question_turn_id, question_text, updated_at) VALUES (?, ?, 'Should I follow the instruction?', ?)`).run(threadId, turnId, new Date().toISOString());
     h.store.db.prepare('UPDATE steward_tasks SET return_route_json = ? WHERE id = ?').run(JSON.stringify({ channel: 'main_conversation', parentThreadId }), taskId);
     h.ledger.supervision.grantTaskSupervision(taskId, { actions: ['review'] });
-    assert.equal(h.ledger.supervision.willAutoReviewIdleTask(task), true);
+    assert.equal(h.ledger.supervision.hasActiveFreeTextQuestion(threadId, turnId), false);
     const tick = await h.ledger.supervision.tick();
     assert.equal(tick.reviewsRun, 1);
     const summary = h.store.db.prepare("SELECT detail FROM steward_supervision_events WHERE kind = 'periodic_patrol_summary' ORDER BY id DESC LIMIT 1").get() as { detail: string } | undefined;
-    assert.ok(summary);
-    assert.match(summary.detail, /已完成待验收/);
-    assert.doesNotMatch(summary.detail, /遇到阻塞需处理/);
+    assert.equal(summary, undefined);
+    assert.equal(h.ledger.supervision.getPendingFreeTextQuestions().length, 0);
   } finally { await h.close(); }
 });
 

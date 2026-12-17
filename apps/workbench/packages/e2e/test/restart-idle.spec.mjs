@@ -90,6 +90,15 @@ test('waits while a turn is running and restarts once it ends', async (t) => {
   assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
 });
 
+test('an idle source still holds restart until a live managed handoff finishes', async (t) => {
+  const preparing = JSON.stringify([{ id: 'old', title: 'review', status: 'idle', loopx: { handoffInProgress: true } }]);
+  const f = await fixture(t, { threadsScript: seq(preparing, IDLE) });
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+});
+
 test('a hub that drops one poll still counts as busy and delays the restart', async (t) => {
   const f = await fixture(t, { hub: 'flaky', threadsScript: seq(RUNNING, RUNNING, RUNNING) });
   writeFileSync(join(f.state, 'fail-next'), '');
@@ -111,12 +120,23 @@ test('an idle hub is restarted after confirmation polls, without waiting message
   assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
 });
 
-test('a hub with nothing listening is restarted right away', async (t) => {
-  const f = await fixture(t, { hub: 'down' });
+test('a stopped unit is started without interrupting a concurrent recovery', async (t) => {
+  const f = await fixture(t, { hub: 'downonce' });
   const result = f.run(['--no-build']);
-  assert.match(result.stdout, /Nothing answers/);
-  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(f.read('systemctl.log'), /^start .*loopx-workbench/);
 });
+
+for (const hub of ['archive-down', 'down']) {
+  test(`a refused request cannot discard running work (${hub})`, async (t) => {
+    const f = await fixture(t, { hub, threadsScript: RUNNING });
+    if (hub === 'down') writeFileSync(join(f.state, 'pid'), 'live');
+    const result = f.run(['--no-build']);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /idle check failed three times/i);
+    assert.equal(f.read('systemctl.log'), '');
+  });
+}
 
 test('a failed systemctl restart fails the script', async (t) => {
   const f = await fixture(t, { threadsScript: IDLE });
@@ -132,4 +152,53 @@ test('a service pointing at another checkout stops before restarting', async (t)
   assert.equal(result.status, 1);
   assert.ok(result.stderr.includes(`The service runs ${join(tmpdir(), 'loopx-workbench-restart-elsewhere')}, not ${repo}. Restart it from there.`), result.stderr);
   assert.equal(f.read('systemctl.log'), '');
+});
+
+test('restart accepts the daemon’s whitespace, quoted values and first assignment', async (t) => {
+  const f = await fixture(t, { threadsScript: seq(RUNNING, IDLE) });
+  const env = f.read('env').replace(/LOOPX_WORKBENCH_PORT=(\d+)/, '  LOOPX_WORKBENCH_PORT = "$1"  ')
+    .replace('LOOPX_WORKBENCH_TOKEN=test-token', [
+      '  LOOPX_WORKBENCH_TOKEN = "test-token"  ', 'LOOPX_WORKBENCH_TOKEN=unused',
+    ].join('\n'));
+  writeFileSync(join(f.state, 'env'), env);
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+  assert.doesNotMatch(result.stdout + result.stderr, /test-token|unused/);
+});
+
+test('permanent rejection while checking idleness stops with recovery guidance and never restarts', async (t) => {
+  const f = await fixture(t);
+  writeFileSync(join(f.state, 'env'), f.read('env').replace('test-token', 'synthetic-invalid'));
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /check .*env/i);
+  assert.doesNotMatch(result.stdout + result.stderr, /synthetic-invalid/);
+  assert.equal(f.read('systemctl.log'), '');
+});
+
+test('a literal IPv6 loopback is a valid URL for idle and health checks', async (t) => {
+  const f = await fixture(t, { threadsScript: seq(RUNNING, IDLE) });
+  writeFileSync(join(f.state, 'env'), f.read('env').replace('127.0.0.1', '::1'));
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, (result.stdout + result.stderr).slice(-400));
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
+});
+
+test('three unreadable thread lists stop restart without treating unknown work as idle', async (t) => {
+  const f = await fixture(t, { threadsScript: seq(IDLE, IDLE, '', '{}', '[{}]') });
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /idle check failed three times/i);
+  assert.equal(f.read('systemctl.log'), '');
+});
+
+test('valid busy work breaks a run of unreadable replies and still needs consecutive idle checks', async (t) => {
+  const f = await fixture(t, { threadsScript: seq('{}', '{}', RUNNING, '{}', '[]') });
+  const result = f.run(['--no-build']);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Waiting for 1 running thread/);
+  assert.match(f.read('systemctl.log'), /restart .*loopx-workbench/);
 });

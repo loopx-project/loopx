@@ -17,18 +17,21 @@ from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
 )
+from ..control_plane.quota.error_codes import QuotaRunIndexConflict
 from ..control_plane.quota.settlement import (
     SettlementIdentity,
     SettlementStepKind,
     read_heartbeat_settlement,
 )
+from ..control_plane.quota.live_decision import read_live_quota_snapshot
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context
+from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
 from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
 from ..hosts.capabilities import builtin_native_session_file
 from ..usage_ping import capture_failure
-from .turn_cadence import uses_effect_bound_start_identity
+from .turn_cadence import managed_start_requests, uses_effect_bound_start_identity
 from .turn_host_request import (
     build_codex_cli_host_runner,
     build_codex_role_host_runner,
@@ -104,7 +107,27 @@ def resolve_turn_host_execution_binding(
             return native_host_runner(request, lambda: native_admission.launch_lifetime(
                 operation="native_conversation_turn_launch"))
 
-        host_runner = LocalChatHostRunner(run_native_host)
+        native_remediate = getattr(native_host_runner, "remediate_contract", None)
+        remediate_native_host = None
+        if callable(native_remediate):
+            def remediate_native_host(
+                request: Mapping[str, Any],
+                rejected_result: Mapping[str, Any],
+                remediation: str,
+            ) -> dict[str, Any] | None:
+                return native_remediate(
+                    request,
+                    rejected_result,
+                    remediation,
+                    lambda: native_admission.running_lifetime(
+                        operation="native_conversation_turn_launch"
+                    ),
+                )
+
+        host_runner = LocalChatHostRunner(
+            run_native_host,
+            remediate_contract=remediate_native_host,
+        )
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":
         if role_preview is not None:
@@ -168,6 +191,7 @@ def resolve_turn_host_execution_binding(
                     runtime_root, goal_admission=goal_admission, host="dsh",
                     session_scope=session_scope,
                     session_file=builtin_native_session_file(args.host, managed_operation=dsh_operation),
+                    include_native_session_digest=not dsh_operation,
                     **({"work_contract": payload["work_contract"]} if "work_contract" in payload
                        else {"turn_envelope": envelope}),
                 ))
@@ -416,14 +440,22 @@ def resolve_turn_execution_wiring(
         automation_id=args.automation_id,
         manual_reason=args.manual_interval_bypass_reason,
         on_admitted=on_managed_start_admitted,
-        request_id=settlement_identity.effect_id if uses_effect_bound_start_identity(
-            args.host,
-            getattr(args, "host_adapter_request_schema", None),
-            getattr(args, "validation_command_json", None),
-        ) else None,
+        **(managed_start_requests(args, settlement_identity) if (
+            getattr(args, "_agent_choice", None) or getattr(args, "_bound_selection", None)
+            or uses_effect_bound_start_identity(
+                args.host, getattr(args, "host_adapter_request_schema", None),
+                getattr(args, "validation_command_json", None),
+            )
+        ) else {}),
     )
 
     def admit_managed_start(identity: Mapping[str, Any]) -> dict[str, Any]:
+        # An interrupted reservation can still need its first dispatch without
+        # explicit retry. Cached results bypass this Host admission entirely.
+        if "oar_runtime" in payload and (
+            args.host != "oar" or native_host_runner is not None or args.oar_runtime != payload["oar_runtime"]
+        ):
+            raise ValueError("Host dispatch requires the original OAR runtime")
         if dispatch_operation is not None and not getattr(args, "resume_turn_key", None):
             # The plan can predate another Turn's dispatch. Recheck inside
             # the executing lane before reserving cadence or binding work.
@@ -603,6 +635,7 @@ def build_turn_settlement_callbacks(
     goal_ref: Any,
     delivery_workspace_path: Path | None,
     settlement_identity: SettlementIdentity,
+    native_task: bool,
     replan_guard_scoped: bool,
     replan_obligation_id: str | None,
     task_lease_proof: Callable[[], Any],
@@ -617,6 +650,14 @@ def build_turn_settlement_callbacks(
     Callable[..., None],
 ]:
     """Build spend, scheduler, and heartbeat-receipt callbacks bound to turn_run_once seams."""
+    # A later native Turn may already have settled when this one is repaired.
+    # Bind the admission and debit to the original work even on an explicit retry.
+    work = settlement_identity
+    obligation = work.replan_obligation_id or work.work_lane_obligation_id or work.request_subject is not None
+    todo = work.todo_id if native_task and work.todo_id and not obligation else None
+    source = (quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
+              if todo or obligation else None)
+
     def current_status() -> dict[str, object]:
         return cast(
             dict[str, object],
@@ -627,32 +668,19 @@ def build_turn_settlement_callbacks(
             ),
         )
 
-    def spend(*, effect_ref: str) -> dict[str, object]:
+    def spend_once(effect_ref: str) -> dict[str, object]:
         require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
-        spent = run_once_module.spend_quota_slot(
+        spent: dict[str, object] = run_once_module.spend_quota_slot(
             current_status(),
             goal_id=args.goal_id,
             slots=1,
             execute=True,
-            source=(quota_spend_source_for_execution_context(
-                payload.get("scheduler_execution_context"),
-            ) if (
-                settlement_identity.replan_obligation_id
-                or settlement_identity.request_subject is not None
-                or settlement_identity.work_lane_obligation_id
-            ) else "adapter"),
+            source=source or "adapter",
             agent_id=args.agent_id,
             workspace_path=delivery_workspace_path,
-            replan_obligation_id=settlement_identity.replan_obligation_id,
-            turn_instance_id=(
-                settlement_identity.turn_instance_id
-                if (
-                    settlement_identity.replan_obligation_id
-                    or settlement_identity.request_subject is not None
-                    or settlement_identity.work_lane_obligation_id
-                )
-                else None
-            ),
+            todo_id=todo,
+            replan_obligation_id=work.replan_obligation_id,
+            turn_instance_id=work.turn_instance_id if source else None,
             available_capabilities=args.available_capabilities,
             scheduler_execution_context=(
                 payload.get("scheduler_execution_context")
@@ -664,6 +692,25 @@ def build_turn_settlement_callbacks(
             registry_path=registry_path,
             goal_ref=goal_ref,
         )
+        return spent
+
+    def spend(*, effect_ref: str) -> dict[str, object]:
+        try:
+            spent = spend_once(effect_ref)
+        except QuotaRunIndexConflict as conflict:
+            # As in refresh --settle-turn, this CAS rejection proves no debit.
+            # Re-read status and run the full admission once for the same effect.
+            if conflict.settlement_identity is not None and conflict.settlement_identity != settlement_identity:
+                raise
+            spent = spend_once(effect_ref)
+        else:
+            # Quota can also reject the snapshot before entering the debit
+            # writer. Require its exact typed refusal for this original effect.
+            if (native_task and spent.get("ok") is False and spent.get("appended") is False
+                    and spent.get("mode") == "spend-slot" and spent.get("dry_run") is False
+                    and spent.get("error_code") == StaleCanonicalQuotaSourceError.code
+                    and spent.get("effect_ref") == effect_ref and spent.get("settlement_identity") == work.as_dict()):
+                spent = spend_once(effect_ref)
         if spent.get("ok") and (
             spent.get("appended")
             or spent.get("idempotent_replay")
@@ -690,7 +737,7 @@ def build_turn_settlement_callbacks(
                     details={"command": "turn run-once"},
                 )
             return {**spent, "appended": True, "effect_ref": effect_ref}
-        return cast(dict[str, object], spent)
+        return spent
 
     def scheduler(_spend_payload: dict[str, object]) -> dict[str, object]:
         turn_scheduler_context = (
@@ -698,8 +745,8 @@ def build_turn_settlement_callbacks(
             if isinstance(payload.get("scheduler_execution_context"), dict)
             else None
         )
-        latest = run_once_module.build_live_quota_should_run_decision(
-            current_status(),
+        decide = partial(
+            run_once_module.build_live_quota_should_run_decision,
             goal_id=args.goal_id,
             agent_id=args.agent_id,
             available_capabilities=args.available_capabilities,
@@ -715,6 +762,7 @@ def build_turn_settlement_callbacks(
             ),
             goal_ref=goal_ref,
         )
+        _, latest = read_live_quota_snapshot(current_status(), decide, current_status)
         hint = (
             latest.get("scheduler_hint")
             if isinstance(latest.get("scheduler_hint"), dict)
@@ -745,15 +793,7 @@ def build_turn_settlement_callbacks(
             semantic_replan_guard_scoped=replan_guard_scoped,
             semantic_replan_obligation_id=replan_obligation_id,
             semantic_replan_capability_guard=capability_guard,
-            quota_spend_source=(
-                quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                if (
-                    settlement_identity.replan_obligation_id
-                    or settlement_identity.request_subject is not None
-                    or settlement_identity.work_lane_obligation_id
-                )
-                else None
-            ),
+            quota_spend_source=source,
             goal_ref=goal_ref,
             task_lease_proof=task_lease_proof(),
             task_lease_epoch=task_lease_epoch(),
@@ -761,6 +801,7 @@ def build_turn_settlement_callbacks(
                 (decision.get("selected_todo") if decision is not None else None)
                 or (selected_todo if selected_todo else None)
             ),
+            decision_at_admission=decision,
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
         )

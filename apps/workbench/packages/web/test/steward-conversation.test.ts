@@ -11,11 +11,13 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 registerHooks({ load(url, context, next) {
   return url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context);
 } });
-const { StewardConversation } = await import('../src/components/StewardConversation.js');
+const { StewardPage } = await import('../src/components/StewardPage.js');
 const {
   ManagerError,
   detectStewardHostContainer,
   openManagerSession,
+  readManagerSessionSnapshot,
+  refreshManagerTail,
   selectUnconfiguredStewardAutoRecovery,
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
@@ -50,7 +52,7 @@ for (const concurrent of [false, true]) for (const failed of [false, true]) {
       throw new Error(`unexpected request: ${path}`);
     };
     try {
-      await act(async () => { renderer = create(createElement(StewardConversation, { token: 'test-token', failure: null }), { unstable_isConcurrent: concurrent, createNodeMock: () => ({ scrollIntoView() {} }) } as Parameters<typeof create>[1]); await tick(); });
+      await act(async () => { renderer = create(createElement(StewardPage, { token: 'test-token', failure: null }), { unstable_isConcurrent: concurrent, createNodeMock: () => ({ scrollIntoView() {} }) } as Parameters<typeof create>[1]); await tick(); });
       const send = async (text: string) => {
         await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: text } }); });
         await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
@@ -109,7 +111,7 @@ test('a pending turn submission holds synchronous ownership and late acceptance 
   };
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
     });
     // Submit T1 while POST /turns stays unresolved: input must lock immediately and reject duplicate submit.
@@ -122,7 +124,7 @@ test('a pending turn submission holds synchronous ownership and late acceptance 
 
     // Reopen session under a new token and start T2, then release delayed T1 202 response.
     await act(async () => {
-      renderer!.update(createElement(StewardConversation, { token: 'token-2', failure: null }));
+      renderer!.update(createElement(StewardPage, { token: 'token-2', failure: null }));
       await tick();
     });
     assert.equal(renderer!.root.findByType('textarea').props.disabled, false);
@@ -193,7 +195,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
   };
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
       await tick();
     });
@@ -269,7 +271,7 @@ test('when an alternate steward session fails to open, the restricted manager_ru
   };
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
       await tick();
     });
@@ -523,7 +525,7 @@ test('a Goal-reader entry opens no session until the first explicit message and 
     throw new Error(`unexpected request: ${path}`);
   };
   try {
-    await act(async () => { renderer = create(createElement(StewardConversation, { token: 'reader-token', failure: null, deferSessionOpen: true }), { createNodeMock: () => ({ scrollIntoView() {} }) }); await tick(); });
+    await act(async () => { renderer = create(createElement(StewardPage, { token: 'reader-token', failure: null, deferSessionOpen: true }), { createNodeMock: () => ({ scrollIntoView() {} }) }); await tick(); });
     assert.equal(sessions, 0);
     assert.equal(renderer!.root.findByType('textarea').props.disabled, false);
     await act(async () => renderer!.root.findByType('textarea').props.onChange({ target: { value: 'Explicit question' } }));
@@ -556,10 +558,10 @@ test('a delayed session open from the prior token never sends into the new owner
     throw new Error(`unexpected request: ${path}`);
   };
   try {
-    await act(async () => { renderer = create(createElement(StewardConversation, { token: 'old-token', failure: null, deferSessionOpen: true }), { createNodeMock: () => ({ scrollIntoView() {} }) }); });
+    await act(async () => { renderer = create(createElement(StewardPage, { token: 'old-token', failure: null, deferSessionOpen: true }), { createNodeMock: () => ({ scrollIntoView() {} }) }); });
     await act(async () => renderer!.root.findByType('textarea').props.onChange({ target: { value: 'Old question' } }));
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
-    await act(async () => { renderer!.update(createElement(StewardConversation, { token: 'new-token', failure: null, deferSessionOpen: true })); await tick(); });
+    await act(async () => { renderer!.update(createElement(StewardPage, { token: 'new-token', failure: null, deferSessionOpen: true })); await tick(); });
     assert.equal(renderer!.root.findByType('textarea').props.value, '');
     await act(async () => renderer!.root.findByType('textarea').props.onChange({ target: { value: 'New question' } }));
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
@@ -581,7 +583,7 @@ test('StewardConversation omits duplicate bottom quiet status bar so topbar Matt
   }));
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, {
+      renderer = create(createElement(StewardPage, {
         token: 'orb-token',
         failure: null,
         deferSessionOpen: true,
@@ -655,7 +657,7 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, {
+      renderer = create(createElement(StewardPage, {
         token: 'narrow-tok',
         failure: null,
         deferSessionOpen: true,
@@ -695,7 +697,7 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
 
     // 5. Attached quote note keeps composer expanded even when blurred; removing note collapses back.
     await act(async () => {
-      renderer!.update(createElement(StewardConversation, {
+      renderer!.update(createElement(StewardPage, {
         token: 'narrow-tok',
         failure: null,
         deferSessionOpen: true,
@@ -721,19 +723,28 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
   }
 });
 
-test('retry a lost POST receipt with the same identity only for the restored draft and session', async t => {
+for (const { label, goal, pending } of [
+  { label: 'in the portfolio', goal: false, pending: false },
+  { label: 'after losing a Goal receipt and then the directory', goal: true, pending: false },
+  { label: 'after the Goal directory disappears during POST', goal: true, pending: true },
+]) test(`retry a lost POST receipt only for the restored draft and session ${label}`, async t => {
   const location = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const submissions: { client_turn_id: string; message: string }[] = [];
   let renderer: ReactTestRenderer | undefined;
   let loseReceipt = true;
+  const goalScope = { goalId: 'preview', registeredAgents: ['review'] };
+  const session = { session_id: 'original', goal_id: goalScope.goalId, channel_id: 'goal.preview' };
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init: RequestInit) => {
     const url = new URL(String(input), 'http://localhost').pathname;
-    if (url.endsWith('/sessions')) return json({ session_id: 'original' });
-    if (url.endsWith('/sessions/original')) return json({ messages: [] });
+    if (url.endsWith('/sessions')) return json(goal ? { ...session, session, context_kind: 'goal' } : { session_id: 'original' });
+    if (url.endsWith('/sessions/original')) return json({ session: goal ? session : undefined, messages: [] });
     if (url.endsWith('/turns')) {
       submissions.push(JSON.parse(String(init.body)));
+      if (pending && submissions.length === 1) {
+        return new Promise<Response>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+      }
       if (submissions.length === 2) return new Response(null, { status: 429 });
       if (loseReceipt) throw new TypeError('response lost after acceptance');
       return json({ turn_id: 'accepted', events_url: '/api/chat/sessions/original/turns/accepted/events' });
@@ -747,8 +758,11 @@ test('retry a lost POST receipt with the same identity only for the restored dra
     });
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
   };
-  const open = async (token: string) => {
-    const element = createElement(StewardConversation, { token, failure: null });
+  const open = async (token: string, offline = false) => {
+    const element = createElement(StewardPage, {
+      token, failure: null, goalScope: goal && !offline ? goalScope : undefined,
+      unavailable: offline ? createElement('p', null, 'Offline') : null,
+    });
     await act(async () => {
       if (renderer) renderer.update(element);
       else renderer = create(element, { createNodeMock: () => ({ scrollIntoView() {} }) });
@@ -758,6 +772,12 @@ test('retry a lost POST receipt with the same identity only for the restored dra
   try {
     await open('scope-one');
     await submit('Check the draft');
+    if (goal) {
+      await open('scope-one', true);
+      assert.equal(renderer!.root.findAllByType('form').length, 0);
+      await open('scope-one');
+    }
+    assert.equal(submissions.length, 1);
     assert.equal(renderer!.root.findByType('textarea').props.value, 'Check the draft');
     loseReceipt = false;
     await submit();
@@ -771,7 +791,9 @@ test('retry a lost POST receipt with the same identity only for the restored dra
     assert.notEqual(submissions[3]!.client_turn_id, submissions[2]!.client_turn_id);
     await submit('Check the revision');
     assert.notEqual(submissions[4]!.client_turn_id, submissions[3]!.client_turn_id);
+    if (goal) await open('scope-one', true);
     await open('scope-two');
+    assert.equal(renderer!.root.findByType('textarea').props.value, '');
     await submit('Check the revision');
     assert.notEqual(submissions[5]!.client_turn_id, submissions[4]!.client_turn_id);
   } finally {
@@ -794,7 +816,7 @@ test('deferring session open while a session open is pending clears the loading 
   };
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, {
+      renderer = create(createElement(StewardPage, {
         token: 'steward-token',
         failure: null,
         deferSessionOpen: false,
@@ -804,7 +826,7 @@ test('deferring session open while a session open is pending clears the loading 
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-hint' }).length, 1);
 
     await act(async () => {
-      renderer!.update(createElement(StewardConversation, {
+      renderer!.update(createElement(StewardPage, {
         token: 'steward-token',
         failure: null,
         deferSessionOpen: true,
@@ -843,7 +865,7 @@ test('live steward turn merges 16 noisy status events and work steps into one co
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 's5-token', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 's5-token', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
     });
     await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '检查管家进度' } }); });
@@ -894,6 +916,22 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     });
     assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 0);
     assert.match(JSON.stringify(renderer!.toJSON()), /Final stored reply/);
+    const history = renderer!.root.findByProps({ 'data-stored-turn-work': 't-s5' });
+    assert.equal(history.props['aria-expanded'], false);
+    await act(async () => { history.props.onClick(); await tick(); });
+    await act(async () => {
+      emit('answer.delta', { text: 'Read the plan' });
+      emit('agent.phase', { step: { id: 's1', kind: 'command', state: 'completed', title: 'npm test' } });
+      emit('turn.completed', { response: { message: 'Other reply' } });
+      streamController.close();
+      await tick();
+    });
+    const replay = JSON.stringify(renderer!.toJSON());
+    assert.match(replay, /Read the plan.*运行测试.*Final stored reply/);
+    const command = renderer!.root.findByProps({ 'data-work-step': 's1' });
+    await act(async () => command.findByType('button').props.onClick());
+    assert.match(JSON.stringify(renderer!.toJSON()), /npm test/);
+    assert.doesNotMatch(replay, /Other reply/);
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
@@ -937,7 +975,7 @@ test('stored messages support ThreadView notes, selection comments, quote action
   };
 
   const renderWith = (note: { id: string; quote: string; comment: string; nonce: number } | null) =>
-    createElement(StewardConversation, {
+    createElement(StewardPage, {
       token: 'quote-token',
       failure: null,
       noteTargetKey: 'steward',
@@ -1054,7 +1092,7 @@ test('mounting StewardConversation with an active_turn immediately attaches SSE,
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
       await tick();
     });
@@ -1124,7 +1162,7 @@ test('sending immediately renders 0-step progress bar across sending -> streamin
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      renderer = create(createElement(StewardPage, { token: 's8-tok', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
     });
     await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: '查一下当前进展' } }); });
@@ -1238,7 +1276,7 @@ test('visibilitychange and window focus silently recover active turns or complet
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, {
+      renderer = create(createElement(StewardPage, {
         token: 's8-tok',
         failure: null,
         onRefreshSurface: () => { surfaceRefreshes++; },
@@ -1307,6 +1345,9 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   let renderer: ReactTestRenderer | undefined;
   const seenQueries: string[] = [];
+  const observations: string[][] = [];
+  const collaboration = { schema_version: 'collaboration_request_readback_v0', goal_id: 'g', agent_id: 'worker',
+    request_id: 'review', read_status: 'supplied', decision: 'adopt', brief: { purpose: 'Check /home/example/project' } };
 
   globalThis.fetch = async (input) => {
     const u = new URL(String(input), 'http://localhost');
@@ -1317,7 +1358,7 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
         return json({
           messages: [
             { message_id: 'm1', role: 'user', text: '旧问题一', turn_id: 't1' },
-            { message_id: 'm2', role: 'agent', text: '旧回复一', turn_id: 't1' },
+            { message_id: 'm2', role: 'agent', text: '旧回复一', turn_id: 't1', collaboration },
           ],
           message_page: { offset: 0, total: 4, prev_cursor: null, next_cursor: null, order: 'tail' },
         });
@@ -1325,7 +1366,8 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
       return json({
         messages: [
           { message_id: 'm3', role: 'user', text: '最新问题', turn_id: 't2' },
-          { message_id: 'm4', role: 'agent', text: '最新回复', turn_id: 't2' },
+          { message_id: 'm4', role: 'agent', text: '最新回复', turn_id: 't2',
+            collaboration: { ...collaboration, returns: [{ phase: 'conclusion', status: 'delivered' }] } },
         ],
         message_page: { offset: 2, total: 4, prev_cursor: 'cursor-prev-1', next_cursor: null, order: 'tail' },
       });
@@ -1335,7 +1377,8 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'paged-tok', failure: null }), {
+      renderer = create(createElement(StewardPage, { token: 'paged-tok', failure: null,
+        onDelegationsObserved: rows => observations.push(rows.map(row => row.requestId + '/' + row.returnStatus)) }), {
         createNodeMock: () => ({
           scrollIntoView() {},
           scrollHeight: 400,
@@ -1348,6 +1391,7 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
       await tick();
     });
 
+    assert.deepEqual(observations, [['review/delivered']]);
     assert.equal(seenQueries.length, 1);
     assert.match(seenQueries[0]!, /message_order=tail/);
     const loadBtn = renderer!.root.findByProps({ 'data-steward-load-earlier': 'true' });
@@ -1360,6 +1404,8 @@ test('StewardConversation loads earlier tail-paged messages on demand and preser
       await tick();
     });
 
+    assert.deepEqual(observations.at(-1), ['review/delivered'], 'an older page cannot reopen the same request');
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), /\/home\//);
     assert.equal(seenQueries.length, 2);
     assert.match(seenQueries[1]!, /message_cursor=cursor-prev-1/);
     const html = JSON.stringify(renderer!.toJSON());
@@ -1433,7 +1479,7 @@ test('StewardConversation foreground refresh preserves expanded history and re-e
 
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'disjoint-tok', failure: null }), {
+      renderer = create(createElement(StewardPage, { token: 'disjoint-tok', failure: null }), {
         createNodeMock: () => ({
           scrollIntoView() {},
           scrollHeight: 400,
@@ -1612,7 +1658,7 @@ test('StewardConversation auto-recovers unconfigured missing Codex to ready Anti
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'agy-auto-tok', failure: null }));
+      renderer = create(createElement(StewardPage, { token: 'agy-auto-tok', failure: null }));
       await tick();
       await tick();
       await tick();
@@ -1673,7 +1719,7 @@ test('StewardConversation never silently overrides an explicitly configured miss
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'agy-explicit-tok', failure: null }));
+      renderer = create(createElement(StewardPage, { token: 'agy-explicit-tok', failure: null }));
       await tick();
       await tick();
       await tick();
@@ -1748,7 +1794,7 @@ test('StewardConversation deferred open sends the first prompt once after auto-r
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'agy-deferred-tok', failure: null, deferSessionOpen: true }));
+      renderer = create(createElement(StewardPage, { token: 'agy-deferred-tok', failure: null, deferSessionOpen: true }));
       await tick();
     });
     const askBtn = renderer!.root.findAllByProps({ className: 'steward-ask' })[0]!;
@@ -1830,7 +1876,7 @@ test('StewardConversation deferred open preserves prompt in draft when auto-reco
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      renderer = create(createElement(StewardConversation, { token: 'agy-busy-tok', failure: null, deferSessionOpen: true }));
+      renderer = create(createElement(StewardPage, { token: 'agy-busy-tok', failure: null, deferSessionOpen: true }));
       await tick();
     });
     const askBtn = renderer!.root.findAllByProps({ className: 'steward-ask' })[0]!;
@@ -1851,4 +1897,345 @@ test('StewardConversation deferred open preserves prompt in draft when auto-reco
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
     if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
   }
+});
+
+test('a live steward answer follows the tail without pulling a reader out of an older replay', async t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'location', prior);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const scroller = { scrollTop: 0, scrollHeight: 3200, clientHeight: 500 };
+  const anchor = { scrollIntoView() { scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight; } };
+  const replay = {};
+  const observer = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  let resize: (() => void) | undefined;
+  Object.assign(globalThis, { ResizeObserver: class {
+    constructor(private notify: () => void) {}
+    observe(node: unknown) { if (node === replay) resize = this.notify; }
+    disconnect() { if (resize === this.notify) resize = undefined; }
+  } });
+  t.after(() => {
+    if (observer) Object.defineProperty(globalThis, 'ResizeObserver', observer);
+    else Reflect.deleteProperty(globalThis, 'ResizeObserver');
+  });
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const frame = (kind: string, payload = {}) => `event: ${kind}\ndata: ${JSON.stringify({ payload })}\n\n`;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), location.origin).pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'reader' });
+    if (path.endsWith('/sessions/reader')) return json({
+      session: { session_id: 'reader' }, active_turn: { turn_id: 'live', status: 'running' },
+      messages: [{ role: 'agent', turn_id: 'past', message_id: 'past-answer', text: 'Previous answer' }],
+    });
+    if (path.endsWith('/live/events')) return new Response(new ReadableStream({ start(c) { stream = c; } }));
+    if (path.endsWith('/past/events')) {
+      await tick();
+      scroller.scrollHeight += 1200; // The loaded disclosure grows without a scroll event.
+      return new Response(frame('agent.phase', {
+        step: { id: 'earlier', kind: 'command', state: 'completed', title: 'Earlier work' },
+      }) + frame('turn.completed'));
+    }
+    throw new Error('Unexpected request');
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'fixture', failure: null }), {
+      createNodeMock: element => element.props.className === 'steward-messages' ? scroller
+        : element.props.className === 'work-body core-work-timeline' ? replay : anchor,
+    });
+    await tick();
+  });
+  t.after(async () => { await act(async () => ui.unmount()); stream?.close(); });
+  const add = (text: string) => act(async () => {
+    scroller.scrollHeight += 100;
+    stream.enqueue(new TextEncoder().encode(frame('answer.delta', { text })));
+    await tick();
+  });
+  assert.equal(scroller.scrollTop, 2700);
+  const toggle = () => ui.root.findByProps({ 'data-stored-turn-work': 'past' });
+  await act(async () => { toggle().props.onClick(); await tick(); await tick(); });
+  assert.equal(toggle().props['aria-expanded'], true);
+  assert.equal(scroller.scrollHeight, 4400);
+  await add('Fresh activity');
+  assert.equal(scroller.scrollTop, 2700, 'async history growth detached the reader from the old bottom');
+  scroller.scrollTop = 2860;
+  await add(' while reading');
+  assert.equal(scroller.scrollTop, 2860);
+  scroller.scrollTop = 200;
+  await add(' above the last turn');
+  assert.equal(scroller.scrollTop, 200);
+  scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+  await add(' still following');
+  assert.equal(scroller.scrollTop, 4300);
+  scroller.scrollHeight += 500;
+  assert.ok(resize);
+  resize(); // An inner action group expands independently of the response.
+  await add(' after expansion');
+  assert.equal(scroller.scrollTop, 4300);
+  await act(async () => { toggle().props.onClick(); });
+  assert.equal(resize, undefined);
+});
+
+for (const channel of ['manager', 'manager.external.native.owner.lobby'])
+test(`settled board refreshes follow only the visible manager tail, retaining drafts and leaving older reading alone (${channel})`, async ctx => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  ctx.after(() => {
+    if (ui) act(() => ui.unmount());
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  let visible = 'visible';
+  let now = 10_000;
+  ctx.mock.method(Date, 'now', () => now);
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    get visibilityState() { return visible; }, addEventListener() {}, removeEventListener() {},
+  } });
+  ctx.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'document', prior);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  const marker = 'a'.repeat(64);
+  const session = { session_id: 'main', channel_id: channel, goal_id: 'loopx-manager', status: 'ready' };
+  const record = (n: number) => ({ role: 'agent', message_id: 'm' + n, text: 'Report ' + n });
+  const initial = Array.from({ length: 30 }, (_, i) => record(i + 1));
+  const page = (n: number) => ({ ok: true, session, manager_tail: marker,
+    message_page: { order: 'tail', offset: n - 30, total: n },
+    messages: n === 30 ? initial : [...initial.slice(1), record(n)],
+  });
+  const reads: (string | null)[] = [];
+  const streams: string[] = [];
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  let pending!: (response: Response) => void;
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (String(path).endsWith('/sessions')) return json({ session_id: 'main' });
+    const pathname = new URL(String(path), location.origin).pathname;
+    if (pathname.endsWith('/events')) {
+      streams.push(pathname);
+      return new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+      } }));
+    }
+    assert.match(path, /sessions\/main\?message_limit=30&message_order=tail$/);
+    reads.push(new Headers(init.headers).get('X-LoopX-If-Manager-Tail'));
+    if (reads.length === 1) return json(page(30));
+    return new Promise<Response>(resolve => { pending = resolve; });
+  });
+  const box = { scrollHeight: 500, clientHeight: 200, scrollTop: 300,
+    getBoundingClientRect: () => ({ top: 0, bottom: 0 }),
+    style: { setProperty() {}, getPropertyValue: () => '0' } };
+  let followed = 0;
+  let anchored = false;
+  const onRefreshSurface = () => {};
+  const view = () => createElement(StewardPage, { token: 'global', failure: null, onRefreshSurface,
+    surface: { generatedAt: String(now), inlineCards: [], inProgress: [], stewardReviewing: [], concerns: [], followups: [],
+      counts: { needsYou: 0, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 } },
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(view(), { createNodeMock: () => ({ ...box, get scrollTop() { return box.scrollTop; },
+      getBoundingClientRect() {
+        if (anchored) { box.scrollTop = 222; anchored = false; }
+        return box.getBoundingClientRect();
+      },
+      scrollIntoView() { followed++; box.scrollTop = 300; } }) });
+    await tick();
+  });
+  const pulse = async () => { now += 4000; await act(async () => { ui.update(view()); await tick(); }); };
+  const finish = async (body: object) => { await act(async () => { pending(json(body)); await tick(); }); };
+  const editor = () => ui.root.findByType('textarea').props;
+  await act(async () => { editor().onChange({ target: { value: 'Not sent' } }); });
+  visible = 'hidden';
+  await pulse();
+  visible = 'visible';
+  box.scrollTop = 175;
+  await pulse();
+  assert.deepEqual(reads, [null]);
+  box.scrollTop = 300;
+  await pulse();
+  await pulse();
+  assert.deepEqual(reads, [null, marker]);
+  await finish({ ok: true, session_id: 'main', unchanged_manager_tail: marker });
+  await pulse();
+  await finish({ ...page(31), session: { ...session, session_id: 'other' } });
+  await pulse();
+  box.scrollTop = 175;
+  await finish(page(31));
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Report 31/);
+  box.scrollTop = 300;
+  const priorScrolls = followed;
+  await pulse();
+  anchored = true;
+  await finish(page(31));
+  anchored = false;
+  assert.match(JSON.stringify(ui.toJSON()), /Report 31/);
+  assert.ok(followed > priorScrolls, 'the last message changed even though there are still 30 rows');
+  assert.equal(editor().value, 'Not sent');
+  await pulse();
+  await finish({ ...page(32), active_turn: { turn_id: 'incoming', events_url: '/api/chat/sessions/other/turns/incoming/events' } });
+  assert.equal(streams.length, 0);
+  await pulse();
+  await finish({ ...page(31), active_turn: { turn_id: 'incoming', status: 'running' } });
+  assert.equal(streams.length, 1);
+  await pulse();
+  assert.equal(reads.length, 7);
+  await act(async () => { stream.close(); await tick(); });
+  const whenSettling = followed;
+  anchored = true;
+  const successor = {
+    ...page(32), manager_tail: 'b'.repeat(64),
+    session: { ...session, status: 'busy', active_turn_id: 'successor' },
+    active_turn: { turn_id: 'successor', status: 'running' },
+  };
+  await finish(successor);
+  anchored = false;
+  assert.match(JSON.stringify(ui.toJSON()), /Report 32/);
+  assert.ok(followed > whenSettling);
+  assert.deepEqual(streams, [
+    '/api/loopx/api/chat/sessions/main/turns/incoming/events',
+    '/api/loopx/api/chat/sessions/main/turns/successor/events',
+  ]);
+  const readsDuringStream = reads.length;
+  await pulse();
+  assert.equal(reads.length, readsDuringStream);
+  await act(async () => { stream.close(); await tick(); });
+  // A delayed release can still list the stream we just finished.
+  await finish(successor);
+  assert.equal(streams.length, 2);
+  await pulse();
+  assert.equal(reads.at(-1), successor.manager_tail);
+  await finish(page(33));
+  assert.match(JSON.stringify(ui.toJSON()), /Report 33/);
+  assert.equal(editor().value, 'Not sent');
+});
+
+
+test('settlement never follows an external turn from a different session or mismatched stream', async ctx => {
+  const session = { session_id: 'main', channel_id: 'manager', status: 'busy', active_turn_id: 'next' };
+  const active = { turn_id: 'next', status: 'running' };
+  const source = { ok: true, messages: [], session, active_turn: active };
+  for (const body of [
+    { ...source, session: { ...session, session_id: 'other' } },
+    { ...source, session: { ...session, active_turn_id: 'another' } },
+    { ...source, active_turn: { ...active, events_path: '/api/chat/sessions/other/turns/next/events' } },
+  ]) {
+    const request = ctx.mock.method(globalThis, 'fetch', async () => json(body));
+    await assert.rejects(readManagerSessionSnapshot(undefined, 'main', undefined, { afterTurnId: 'previous' }),
+      (error: unknown) => error instanceof ManagerError && error.status === 409);
+    request.mock.restore();
+  }
+});
+
+test('bound steward refreshes require a current Core marker for this session', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'manager.external.native.owner.lobby', goal_id: 'loopx-manager' };
+  const marker = 'b'.repeat(64);
+  const page = { session, ok: true, manager_tail: marker, messages: [] };
+  const signal = new AbortController().signal;
+  let body: unknown;
+  ctx.mock.method(globalThis, 'fetch', async () => json(body));
+  for (body of [
+    { ...page, manager_tail: undefined },
+    { ...page, manager_tail: 'invalid' },
+    { ...page, session: { ...session, session_id: 'other' } },
+    { ...page, session: { ...session, goal_id: 'project' } },
+    { ...page, session: { ...session, managed_agent_id: 'member' } },
+    { ...page, session: { ...session, status: 'closed' } },
+  ]) assert.equal(await refreshManagerTail(undefined, 'lobby', signal, marker), null);
+  body = page;
+  assert.equal((await refreshManagerTail(undefined, 'lobby', signal))?.managerTail, marker);
+  body = { ...page, manager_tail: undefined, session: { ...session, channel_id: 'manager' } };
+  assert.ok(await refreshManagerTail(undefined, 'lobby', signal), 'legacy local managers stay compatible');
+});
+
+test('only a verified private first page can open the steward when the binding changes during a read', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'private', goal_id: 'loopx-manager', status: 'ready' };
+  const page = { ok: true, session, messages: [{ role: 'agent', text: 'Draft review' }] };
+  const target = { ok: true, session_id: 'lobby', binding_id: 'active' };
+  let selected: unknown = target;
+  let response: unknown = page;
+  const seen: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    const path = url.split('/').at(-1)!.split('?')[0];
+    seen.push(path);
+    if (path === 'sessions') return json({ session_id: session.session_id, session });
+    if (path === 'app-steward') return json(selected);
+    return json(response);
+  });
+  response = { ...page, manager_tail: 'b'.repeat(64) };
+  assert.equal((await openManagerSession('reader')).messages[0].text, 'Draft review');
+  assert.deepEqual(seen.splice(0), ['sessions', 'lobby']);
+  response = page;
+  assert.equal((await openManagerSession('reader')).messages[0].text, 'Draft review');
+  assert.deepEqual(seen.splice(0), ['sessions', 'lobby', 'app-steward']);
+  for (selected of [{ ...target, binding_id: null }, { ...target, session_id: 'other' }, { ok: false }]) {
+    await assert.rejects(openManagerSession('reader'), ManagerError);
+  }
+  selected = target;
+  for (const change of [{ session_id: 'other' }, { channel_id: 'manager' }, { goal_id: 'other' }, { status: 'closed' }]) {
+    response = { ...page, session: { ...session, ...change }, manager_tail: 'b'.repeat(64) };
+    await assert.rejects(openManagerSession('reader'), ManagerError);
+  }
+});
+
+test('a stale retry cannot replace another reader or release its first-page priority', async ctx => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const reads: ((value: Response) => void)[] = [];
+  const ready: string[] = [];
+  let attempt = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/sessions')) return ++attempt === 1
+      ? new Response('{}', { status: 503 }) : json({ session_id: 'main' });
+    if (url.includes('/sessions/main?')) return new Promise<Response>(resolve => reads.push(resolve));
+    return json({});
+  });
+  const page = (user: string) => createElement(StewardPage, { token: user, failure: null, onOpened: () => ready.push(user) });
+  const response = (text: string) => json({ messages: [{ role: 'agent', text }] });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(page('first'), { createNodeMock: () => ({ scrollIntoView() {} }) }); await tick(); });
+  ctx.after(async () => { await act(async () => ui.unmount()); });
+  assert.deepEqual(ready, ['first'], 'an open error releases the board');
+  await act(async () => { ui.root.findByProps({ className: 'steward-chat-failure-actions' }).findAllByType('button')[0].props.onClick(); await tick(); });
+  await act(async () => { ui.update(page('second')); await tick(); });
+  assert.equal(reads.length, 2);
+  assert.deepEqual(ready, ['first']);
+  await act(async () => { reads[1](response('Current answer')); await tick(); });
+  await act(async () => { reads[0](response('Stale answer')); await tick(); });
+  assert.deepEqual(ready, ['first', 'second']);
+  assert.match(JSON.stringify(ui.toJSON()), /Current answer/);
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Stale answer/);
+});
+
+test('an opted-in private open adopts one verified page, cursor and stream without a second fetch', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'private', goal_id: 'loopx-manager', status: 'ready' };
+  const marker = 'a'.repeat(64);
+  const page = {
+    ok: true, manager_tail: marker, session, messages: [{ role: 'agent', text: 'Check the appendix' }],
+    active_turn: { turn_id: 'review', status: 'running' },
+    message_page: { offset: 1, total: 2, prev_cursor: 'older', next_cursor: null, order: 'tail' },
+  };
+  let history: unknown = page;
+  const requests: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    assert.equal(init?.method, 'POST');
+    assert.equal(new Headers(init?.headers).get('X-LoopX-Manager-Tail'), '30');
+    requests.push(url);
+    return json({ ok: true, session_id: 'lobby', session, history });
+  });
+  const opened = await openManagerSession('reader');
+  assert.equal(opened.sessionId, 'lobby');
+  assert.equal(opened.messages[0].text, 'Check the appendix');
+  assert.equal(opened.activeTurn?.turnId, 'review');
+  assert.equal(opened.historyPage?.prevCursor, 'older');
+  assert.equal(opened.managerTail, marker);
+  assert.equal(requests.length, 1);
+  for (history of [
+    null, { ...page, manager_tail: undefined }, { ...page, session: { ...session, channel_id: 'other' } },
+    { ...page, session: { ...session, session_id: 'other' } },
+    { ...page, messages: Array(31).fill(page.messages[0]) },
+    { ...page, active_turn: { turn_id: 'review', events_path: '/api/chat/sessions/other/turns/review/events' } },
+  ]) await assert.rejects(openManagerSession('reader'), ManagerError);
 });

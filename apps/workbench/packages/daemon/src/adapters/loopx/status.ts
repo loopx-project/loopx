@@ -1,3 +1,4 @@
+import { goalQuota } from './goal-progress.js';
 import { execFile } from 'node:child_process';
 
 /** What the Goal bar and the per-turn context need from `loopx status`, never more than the core said. */
@@ -11,6 +12,8 @@ export interface GoalState {
   agentTodos: TodoGroup;
   userTodos: TodoGroup;
   updatedAt?: string;
+  quota?: ReturnType<typeof goalQuota>;
+  acceptanceObservation?: Record<string, unknown>;
 }
 export interface TodoGroup {
   total: number;
@@ -363,7 +366,7 @@ function group(todos: any): TodoGroup {
 
 /** A registered Goal can lack attention details, notably while it is stopped. */
 export class GoalStatusUnavailable extends Error {
-  constructor(readonly goalTitle?: string) { super('goal_status_unavailable'); }
+  constructor(readonly goalTitle?: string, readonly stopped = false) { super('goal_status_unavailable'); }
 }
 
 /** Projects the `loopx status --goal-id` payload. A missing or foreign goal is an error, not a guess. */
@@ -373,14 +376,20 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
   if (goal && (goal.registry_member === false || goal.status === 'legacy-runtime')) throw new Error('goal_not_found');
   const row = payload.attention_queue.items.find((i: any) => i?.goal_id === goalId && i?.status !== 'status_collection_failed');
   if (!row) {
-    if (goal?.registry_member === true) throw new GoalStatusUnavailable(typeof goal.display_name === 'string' && goal.display_name.trim() ? goal.display_name : goalId);
+    if (goal?.registry_member === true) {
+      const title = typeof goal.display_name === 'string' && goal.display_name.trim() ? goal.display_name : goalId;
+      throw new GoalStatusUnavailable(title, goal.activation_state === 'stopped');
+    }
     if (payload.attention_queue.items.some((i: any) => i?.goal_id === goalId)) throw new GoalStatusUnavailable();
     throw new Error('goal_not_found');
   }
   const channel = row.goal_channel_projection;
+  const quota = goalQuota(row.quota ?? goal?.quota);
   return {
     goalId,
-    title: channel?.display_name || goalId,
+    title: channel?.display_name || goal?.display_name || goalId,
+    ...(quota && { quota }),
+    ...(goal?.acceptance_observation?.goal_id === goalId && { acceptanceObservation: goal.acceptance_observation }),
     status: typeof row.status === 'string' ? row.status : 'unknown',
     ...(typeof row.recommended_action === 'string' ? { summary: row.recommended_action } : {}),
     ...(typeof row.waiting_on === 'string' ? { waitingOn: row.waiting_on } : {}),
@@ -405,14 +414,38 @@ export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), time
 
 /** One read at a time per goal, and a short memory: the bar and each turn ask in quick succession. */
 export class GoalStateCache {
-  private readonly entries = new Map<string, { at: number; value?: GoalState; pending?: Promise<GoalState> }>();
+  private readonly entries = new Map<string, {
+    at: number;
+    value?: GoalState;
+    pending?: Promise<GoalState>;
+    refresh?: Promise<GoalState>;
+    title?: string;
+  }>();
   constructor(private readonly read: (goalId: string) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
+
+  syncTitle(goalId: string, title: string): void {
+    const entry = this.entries.get(goalId);
+    if (entry?.value) entry.value = { ...entry.value, title };
+    // A CLI read already in flight must not reinstall the pre-rename title.
+    if (entry?.pending) entry.title = title;
+  }
 
   get(goalId: string, fresh = false): Promise<GoalState> {
     const entry = this.entries.get(goalId);
-    if (entry?.pending) return entry.pending;
+    if (entry?.pending) {
+      if (!fresh) return entry.refresh ?? entry.pending;
+      // A read started before a Stop cannot authorize a later join. Share one
+      // follow-up even if the old read fails or another caller starts it first.
+      const refresh = () => this.entries.get(goalId)?.pending ?? this.get(goalId, true);
+      return entry.refresh ??= entry.pending.then(refresh, refresh);
+    }
     if (!fresh && entry?.value && this.now() - entry.at < this.ttlMs) return Promise.resolve(entry.value);
-    const pending = this.read(goalId).then((value) => { this.entries.set(goalId, { at: this.now(), value }); return value; },
+    const pending = this.read(goalId).then((result) => {
+      const title = this.entries.get(goalId)?.title;
+      const value = title ? { ...result, title } : result;
+      this.entries.set(goalId, { at: this.now(), value });
+      return value;
+    },
       (err) => { this.entries.delete(goalId); throw err; });
     this.entries.set(goalId, { at: entry?.at ?? 0, value: entry?.value, pending });
     return pending;

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { GoalBinding } from '../src/loopx/launch.js';
 import { isExternalAppDrivenSession } from '../src/components/AgentInstallRecovery.js';
 import { externalThreadRow, sanitizeSidebarTitle } from '../src/sidebar.js';
 
@@ -21,14 +22,38 @@ test('isExternalAppDrivenSession distinguishes active macOS Antigravity App thre
   const agyCoreThread = {
     agent: 'agy',
     origin: null as 'app' | 'cli' | null,
-    loopx: { goalId: 'personal-loopx-maintenance', basis: 'core' as const } as any,
-    loopxInfo: { goalId: 'personal-loopx-maintenance', goalTitle: 'LoopX 公开产品与维护', basis: 'core' as const, source: 'agy' },
+    loopx: {
+      goalId: 'sample-project-maintenance', goalAgentId: 'agy', managedAgentId: null, goalInstanceId: null,
+      workspace: 'project', permission: 'read_only', basis: 'core', goalTitle: 'Maintenance',
+    } satisfies GoalBinding,
+    loopxInfo: { goalId: 'sample-project-maintenance', goalTitle: '示例项目质量与维护', basis: 'core' as const, source: 'agy' },
   };
 
   // Active Antigravity App session suppresses the false "missing agy" error banner.
   assert.equal(isExternalAppDrivenSession(agyCoreThread, agyAgent, null), true);
+  assert.equal(isExternalAppDrivenSession({ ...agyCoreThread, loopxInfo: null }, agyAgent, null), true);
+  assert.equal(isExternalAppDrivenSession({ ...agyCoreThread, loopx: null }, agyAgent, null), true);
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, agyAgent, null), true);
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'app' }, { ...agyAgent, externalApp: false }, null), true);
+
+  for (const origin of ['app', null] as const) {
+    for (const phase of ['reading', 'releasing', 'activating', 'completed'] as const) {
+      const transferred = {
+        ...agyCoreThread,
+        origin,
+        loopx: {
+          ...agyCoreThread.loopx,
+          handoff: {
+            phase,
+            source: { goalId: agyCoreThread.loopx.goalId, agentId: agyCoreThread.loopx.goalAgentId, goalInstanceId: null },
+            model: 'codex',
+            effort: 'medium',
+          },
+        },
+      };
+      assert.equal(isExternalAppDrivenSession(transferred, agyAgent, null), false);
+    }
+  }
 
   // Explicit CLI-origin session keeps full CLI recovery even when the same host also has an App store.
   assert.equal(isExternalAppDrivenSession({ agent: 'agy', origin: 'cli' }, agyAgent, null), false);
@@ -63,8 +88,8 @@ test('isExternalAppDrivenSession distinguishes active macOS Antigravity App thre
 
 test('sanitizeSidebarTitle and externalThreadRow replace bare braces and guided JSON envelopes with human titles', () => {
   assert.equal(
-    sanitizeSidebarTitle('{', { goalTitle: 'LoopX 公开产品与维护', fallback: 'loopx' }),
-    'LoopX 公开产品与维护',
+    sanitizeSidebarTitle('{', { goalTitle: '示例项目质量与维护', fallback: 'loopx' }),
+    '示例项目质量与维护',
   );
   assert.equal(sanitizeSidebarTitle('{', { fallback: 'loopx' }), 'loopx');
   assert.equal(
@@ -81,10 +106,10 @@ test('sanitizeSidebarTitle and externalThreadRow replace bare braces and guided 
     updatedAt: '2026-12-11T16:00:00Z',
     loopx: {
       goalId: 'g-1',
-      goalTitle: 'LoopX 公开产品与维护',
+      goalTitle: '示例项目质量与维护',
       basis: 'content',
       source: 'activation',
     },
   });
-  assert.equal(row.title, 'LoopX 公开产品与维护');
+  assert.equal(row.title, '示例项目质量与维护');
 });

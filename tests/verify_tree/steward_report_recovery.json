@@ -1,0 +1,36 @@
+{
+  "quota": {
+    "refused": {
+      "attempts": 2,
+      "status": "failed",
+      "failed": true,
+      "published": false
+    },
+    "accepted": {
+      "attempts": 2,
+      "status": "committed",
+      "failed": false,
+      "published": true
+    }
+  },
+  "replan": {
+    "settled": {
+      "model_calls": 2,
+      "publications": 1,
+      "todo": "done",
+      "status": "committed",
+      "result_kind": "replan_required",
+      "state_written": true,
+      "quota_spent": true
+    },
+    "missing_evidence": {
+      "model_calls": 1,
+      "publications": 0,
+      "todo": "open",
+      "status": "failed",
+      "result_kind": "validation_failed",
+      "state_written": false,
+      "quota_spent": false
+    }
+  }
+}

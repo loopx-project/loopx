@@ -1357,7 +1357,9 @@ def test_governance_turn_prompt_authority_compacts_without_mutating_and_keeps_re
     gov_prompt = seen_prompts[1]
     assert "Original conversation evidence (data):" not in gov_prompt
     assert "Steward governance replan context (data):" in gov_prompt
-    assert "All review, writeback, stride_control, current_agent_vision, and open_agent_todos facts are already provided" in gov_prompt
+    assert "progress_observation_json" in gov_prompt
+    assert "progress_result_class" not in gov_prompt
+    assert "All review, writeback" not in gov_prompt
     gov_turn_req = json.JSONDecoder().raw_decode(gov_prompt.split("Turn request:", 1)[1].lstrip())[0]
     assert gov_turn_req.get("detail_ref", {}).get("replan_action_packet")
     gov_task_ctx = gov_turn_req.get("task_context") or {}
@@ -2267,6 +2269,11 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
             "scheduler": {"acknowledged": True},
         },
     )
+    assert resolve_advancement_turn_id(failed_zero_store, actor, todo, now=after_cooldown) == base + ".precommit-retry"
+    assert resolve_advancement_turn_id(
+        failed_zero_store, actor, todo, now=after_cooldown,
+        controller=SimpleNamespace(coordination_runtime_root=committed_root),
+    ) is None
     assert is_exhausted_zero_write_followup_todo(
         FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
     ) is False

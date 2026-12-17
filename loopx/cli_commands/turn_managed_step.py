@@ -76,12 +76,14 @@ def handle_turn_managed_step(
             goal_id=args.goal_id,
             turn_key=args.turn_key,
         )
+        # Only a failed Turn needs a fresh admission read. Leave refusal to
+        # the controller without asking a completed Turn to pick new work.
         fresh_decision = build_fresh_envelope_for_managed_step(
             args,
             registry_path=registry_path,
             runtime_root=runtime_root,
             runtime_root_arg=runtime_root_arg,
-        )
+        ) if journal.get("status") == "failed" else {}
         payload: dict[str, object] = {
             "ok": True,
             **decide_managed_step(

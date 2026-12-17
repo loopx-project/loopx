@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from functools import partial
+from functools import cache, partial
 import sys as _sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -57,6 +57,7 @@ from ..control_plane.turn_driver.recovery import CliStartReplay
 from ..control_plane.turn_driver.transaction import LoopXTurnResultKind
 from ..quota import spend_quota_slot as spend_quota_slot
 from ..state_refresh import refresh_state_run
+from .refresh_settlement import refresh_from_current_source
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from ..control_plane.turn_driver.codex_sessions import adopt_native_session_candidate
 from .turn_cadence import managed_cadence_start as managed_cadence_start
@@ -70,6 +71,8 @@ from .turn_settlement_probes import (
     append_turn_settlement_event,
     build_turn_settlement_resolvers,
     finish_turn_explore_delivery,
+    quota_closeout_projection,
+    read_original_settlement,
     require_settlement_effect_ref,
 )
 from .turn_todo_writeback import (
@@ -130,6 +133,7 @@ def execute_turn_run_once(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_spend_confirmation_only: bool = False,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
     cli_start_replay: CliStartReplay | None = None,
@@ -286,38 +290,22 @@ def execute_turn_run_once(
             replan_obligation_id_from_packet(
                 execution_context["replan_action_packet"]
             )
-            if replan_guard_scoped
+            if replan_guard_scoped and not settlement_identity.work_lane_obligation_id
             else None
         )
 
-        def require_effect_ref(
-            effect_ref: str,
-            step_kind: SettlementStepKind,
-        ) -> None:
-            require_settlement_effect_ref(
-                effect_ref, step_kind, settlement_identity=settlement_identity
-            )
-
-        def append_settlement_event(
-            effect_payload: Mapping[str, object],
-            *,
-            event_kind: str,
-            status: str,
-            details: Mapping[str, object],
-        ) -> None:
-            append_turn_settlement_event(
-                effect_payload,
-                event_kind=event_kind,
-                status=status,
-                details=details,
-                goal_id=args.goal_id,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                runtime_root_arg=runtime_root_arg,
-                goal_ref=goal_ref,
-                settlement_identity=settlement_identity,
-                append_cli_rollout_event=append_cli_rollout_event,
-            )
+        require_effect_ref = partial(require_settlement_effect_ref, settlement_identity=settlement_identity)
+        append_settlement_event = partial(
+            append_turn_settlement_event,
+            goal_id=args.goal_id, registry_path=registry_path,
+            runtime_root=runtime_root, runtime_root_arg=runtime_root_arg,
+            goal_ref=goal_ref, settlement_identity=settlement_identity,
+            append_cli_rollout_event=append_cli_rollout_event,
+        )
+        finish_explore_delivery = partial(
+            finish_turn_explore_delivery, registry_path=registry_path,
+            runtime_root=runtime_root, settlement_identity=settlement_identity,
+        )
 
         writeback_contract = execution_context["writeback"]
         selected_todo_workspace_causality = (
@@ -340,25 +328,46 @@ def execute_turn_run_once(
             )
             else None
         )
-        completion_delivery_workspace = (
-            capture_delivery_workspace(
-                delivery_workspace_path,
-                peer_independent_worktree_required=bool(
-                    selected_todo.get("task_repository")
-                ),
-                repository_source="turn.delivery_workspace",
-            )
-            if delivery_workspace_path is not None
-            else None
+        # A non-delivery task has no repository spend requirement. Its
+        # declared completion check still belongs to the native checkout.
+        validation_only = (
+            native_host_runner is not None and task_validator is not None
+            and selected_todo_workspace_causality is not None
+            and selected_todo_workspace_causality.get("requirement") == "not_required"
         )
 
-        def finish_explore_delivery(refresh: dict[str, object]) -> dict[str, object]:
-            return finish_turn_explore_delivery(
-                refresh,
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                settlement_identity=settlement_identity,
+        @cache
+        def completion_workspace() -> dict[str, Any] | None:
+            # Admission guards the checkout before dispatch. The revision to
+            # validate is the one the host *delivered*, including its commits.
+            if validation_only:
+                from ..control_plane.todos.completion_validation import native_validation_checkout
+
+                return native_validation_checkout(registry_path, args.goal_id, project)
+            if delivery_workspace_path is None:
+                return None
+            snapshot = capture_delivery_workspace(
+                delivery_workspace_path,
+                peer_independent_worktree_required=bool(selected_todo.get("task_repository")),
+                repository_source="turn.delivery_workspace",
             )
+            if selected_todo.get("task_repository") and not snapshot:
+                raise ValueError("the selected delivery workspace could not be verified")
+            return snapshot
+
+        if (delivery_workspace_path is not None or validation_only) and task_validator is not None:
+            validate_delivery = task_validator
+
+            def validate_delivered_revision(
+                plan: Mapping[str, Any], result: Mapping[str, Any],
+            ) -> Mapping[str, Any]:
+                if result.get("result_kind") == LoopXTurnResultKind.VALIDATED_COMPLETION.value:
+                    # Freeze before running any independent command. Completion
+                    # rechecks this snapshot, including the revision and layout.
+                    completion_workspace()
+                return validate_delivery(plan, result)
+
+            task_validator = validate_delivered_revision
 
         def split_candidate_vision(
             result: dict[str, object],
@@ -384,7 +393,9 @@ def execute_turn_run_once(
         ) -> dict[str, object]:
             return refresh_turn_candidate(
                 result,
-                refresh_state_fn=refresh_state_run,
+                refresh_state_fn=lambda **params: refresh_from_current_source(
+                    refresh_state_run, original=settlement_identity, root=runtime_root, **params,
+                ),
                 split_vision_fn=split_candidate_vision,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
@@ -395,6 +406,7 @@ def execute_turn_run_once(
                 delivery_workspace_path=delivery_workspace_path,
                 task_lease_proof=task_lease_proof,
                 rebound_lease_active=rebound_lease_active,
+                expected_writeback_source=(cached_completion_lease or {}).get("expected_writeback_source"),
                 retry_failed_turn=bool(args.retry_failed_turn),
                 no_global_sync=bool(args.no_global_sync),
                 goal_ref=goal_ref,
@@ -534,6 +546,11 @@ def execute_turn_run_once(
                         )
                         # Turn callbacks acknowledge committed data, including
                         # the original primary record returned on receipt repair.
+                        if result.get("delivery_outcome") == "outcome_gap":
+                            refresh["quota_closeout"] = quota_closeout_projection(read_original_settlement(
+                                runtime_root=runtime_root, registry_path=registry_path,
+                                goal_ref=goal_ref, settlement_identity=settlement_identity,
+                            ))
                         return {**refresh, "appended": True}
                 if staged_successor is not None:
                     staged_info, cleanup_diag = cleanup_staged_replan_successor_on_abort(
@@ -605,8 +622,8 @@ def execute_turn_run_once(
                 ),
                 note=str(result["next_action"]),
                 agent_id=args.agent_id,
-                completion_delivery_workspace=completion_delivery_workspace,
-                completion_validation_workspace_path=delivery_workspace_path,
+                completion_delivery_workspace=completion_workspace(),
+                completion_validation_workspace_path=project if validation_only else delivery_workspace_path,
                 **resolve_completion_lease(),
             )
             if completion.get("ok") is not True:
@@ -797,6 +814,7 @@ def execute_turn_run_once(
             spend_resolver,
             terminal_closeout_resolver,
         ) = build_turn_settlement_resolvers(
+            spend_confirmation_only=native_spend_confirmation_only,
             goal_id=args.goal_id,
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -819,6 +837,7 @@ def execute_turn_run_once(
             goal_ref=goal_ref,
             delivery_workspace_path=delivery_workspace_path,
             settlement_identity=settlement_identity,
+            native_task=native_host_runner is not None,
             replan_guard_scoped=replan_guard_scoped,
             replan_obligation_id=replan_obligation_id,
             task_lease_proof=lambda: task_lease_proof,
@@ -927,6 +946,7 @@ def execute_turn_run_once(
             spend=spend if args.execute else None,
             writeback_resolver=writeback_resolver if args.execute else None,
             spend_resolver=spend_resolver if args.execute else None,
+            spend_confirmation_only=native_spend_confirmation_only,
             terminal_closeout_resolver=(
                 terminal_closeout_resolver if args.execute else None
             ),

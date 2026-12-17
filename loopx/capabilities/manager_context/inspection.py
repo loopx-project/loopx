@@ -30,7 +30,7 @@ READ_TOOL = {
         "For a current-work overview, start with the index's bounded Agent Todo summaries; "
         "use view=portfolio for source and coverage, and view=todos for needed detail. "
         "Delivery history answers past results, not live activity. "
-        "For handoffs, read inbox_state, remaining_work and the existing agenda together with return_replies: "
+        "For handoffs, check followthrough alongside inbox_state, remaining_work, agenda and return_replies. To flag a stall once on the original Inbox, use context_handoff with only goal_id, agent_id and its current followthrough.followup_key. "
         "a delivered conclusion can be a partial result, and an older delivered result does not settle a newer pending reply. "
         "These receipt observations do not verify that the original question was substantively answered. "
         "Every portfolio row carries its Goal lifecycle readback: reached milestones with "
@@ -93,7 +93,7 @@ READ_TOOL = {
 CONTEXT_TOOL_NAME = "loopx_context_read"
 CONTEXT_READ_TOOL = {**deepcopy(READ_TOOL), "name": CONTEXT_TOOL_NAME,
     "description": "Read this conversation's authorized Goal, Todos, deliveries and handoff receipts. "
-    "The Goal row carries its lifecycle readback: reached milestones with evidence refs and the phase "
+    "Use handoffs to review followthrough and remaining_work in planning or review. A followup_key can flag the original request once via context_handoff with goal_id, agent_id and followup_key only. The Goal row carries its lifecycle readback: reached milestones with evidence refs and the phase "
     "(starting/qualifying/waiting_owner/closing/closed), or a typed unavailable gap naming why. "
     "Use view=agents to find registered peers, then view=agent_route with exact goal_id and agent_id to observe an existing local host binding. A route is not execution readiness. "
     "Paginate with next_offset. " + _TODO_DETAIL_GUIDANCE +
@@ -294,8 +294,8 @@ STEWARD_TASK_LIST_TOOL: dict[str, Any] = {
     "type": "function",
     "name": STEWARD_TASK_LIST_TOOL_NAME,
     "description": (
-        "List Steward dispatched tasks with done_when criteria, workspace resolution, FIFO queue state, "
-        "and pending red-line approval status."
+        "Read local dispatch results, approvals and queue state. Compare each task with its own done_when. "
+        "Current workerReport, reviewStatus and nextRetryAt are optional. An idle reply or agent report does not establish acceptance."
     ),
     "inputSchema": {
         "type": "object",
@@ -459,7 +459,7 @@ STEWARD_SUPERVISION_STATUS_TOOL: dict[str, Any] = {
 STEWARD_SUPERVISION_TICK_TOOL: dict[str, Any] = {
     "type": "function",
     "name": STEWARD_SUPERVISION_TICK_TOOL_NAME,
-    "description": "Trigger an immediate rule-first supervision sweep (transient retries, no_progress loop check, closeout parsing, verbatim questions, and idle review).",
+    "description": "Run authorized local recovery now. This can send retries and rework. Use steward_task_list for a read-only progress check.",
     "inputSchema": {
         "type": "object",
         "additionalProperties": False,
@@ -471,15 +471,16 @@ STEWARD_TASK_REVIEW_TOOL: dict[str, Any] = {
     "type": "function",
     "name": STEWARD_TASK_REVIEW_TOOL_NAME,
     "description": (
-        "Run an independent read-only review on a Steward task against its done_when criteria, worker closeout, "
-        "and git evidence. Automatically sends bounded rework (<=2 rounds), escalates after round 2, "
-        "or accepts and records local project memory."
+        "Review one local task against its criteria and evidence. Without an independent decision it can stay pending. "
+        "For a verdict, pass the reviewed task's lastTurnId from steward_task_list as expected_last_turn_id. "
+        "Acceptance completes it. A rework verdict may send a new turn to a writable worker."
     ),
     "inputSchema": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
             "task_id": {"type": "string", "minLength": 1},
+            "expected_last_turn_id": {"type": "string", "minLength": 1},
             "verdict": {"type": "string", "enum": ["accepted", "rework"]},
             "summary": {"type": "string", "minLength": 1, "maxLength": 500},
             "findings": {"type": "array", "maxItems": 12},
@@ -914,48 +915,6 @@ def _lifecycle_phase(readback: Any) -> str | None:
     return phase if isinstance(phase, str) and phase else None
 
 
-def handoff_receipt_readbacks(root, registry, rows):
-    """Join an audience-checked page to the existing Inbox's read-only agenda.
-
-    Transport delivery alone cannot tell whether the latest result retained
-    work, or whether a newer result still awaits its original return.
-    """
-    from ...chat import redact_local_paths
-    from ...control_plane.collaboration.inbox import _entry, read_inbox_transaction
-    from ...control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
-
-    if not rows:
-        return []
-    requests = []
-    for row in rows:
-        with collaboration_goal_scope(registry, goal_id=row["goal_id"], agents=(),
-                caller_goal_ref=row.get("goal_ref")) as scope:
-            request = _entry(root, row["goal_id"], row["agent_id"], row["request_id"], scope=scope)
-        if any(request.get(key) != row.get(key) for key in ("request_id", "goal_id", "agent_id", "source_id", "goal_ref")):
-            raise ValueError("handoff receipt identity changed")
-        requests.append(request)
-    snapshot = read_inbox_transaction(root, {
-        "operation": "receipt_states", "rows": requests, "include_agenda": True,
-    })
-
-    def safe(value):
-        if isinstance(value, str):
-            return redact_local_paths(value)
-        return {key: safe(item) for key, item in value.items()} if isinstance(value, dict) else value
-
-    page = []
-    for row, state, agenda in zip(rows, snapshot["items"], snapshot["agenda_items"], strict=True):
-        if "request_revision" in row and row["request_revision"] != (state.get("readback") or {}).get("request_revision"):
-            raise ValueError("handoff request revision changed")
-        item = {**row, "inbox_state": state["kind"], "agenda": safe(agenda),
-                "warnings": list(dict.fromkeys([*row["warnings"], *state["warnings"]]))}
-        item.pop("remaining_work", None)
-        if state.get("remaining_work"):
-            item["remaining_work"] = safe(state["remaining_work"])
-        page.append(item)
-    return page
-
-
 def _oversized_portfolio_index(row: dict[str, Any], gap: dict[str, Any]) -> dict[str, Any]:
     """Keep recoverable decision references without lifting the row budget.
 
@@ -1001,6 +960,8 @@ class ManagerInspection:
         scope_valid: Callable[[], bool],
         record: Callable[[dict[str, Any]], None],
         channel_id: str | None = None,
+        session_id: str | None = None,
+        source_store=None,
         remote_runner=None,
         ssh_config_path=None,
         discovery_scope: Callable[[], list[str] | None] | None = None,
@@ -1013,6 +974,8 @@ class ManagerInspection:
         self.scope_valid = scope_valid
         self.record = record
         self.channel_id = channel_id
+        self.session_id = session_id
+        self.source_store = source_store
         self.remote_runner = remote_runner
         self.ssh_config_path = ssh_config_path
         self.discovery_scope = discovery_scope
@@ -1411,7 +1374,7 @@ class ManagerInspection:
             page, source, matched = result["rows"], result["source"], result["matched"]
             portfolio_unknown = result["unknown"]
         elif view == "handoffs":
-            from .tracking import query
+            from .tracking import followthrough_page, query
 
             try:
                 source = query(
@@ -1424,7 +1387,11 @@ class ManagerInspection:
                     offset=offset,
                     limit=limit,
                 )
-                page = handoff_receipt_readbacks(self.runtime_root, self.registry_path, source.pop("rows"))
+                page = followthrough_page(
+                    self.runtime_root, source, goals=self.context.get("goals", []),
+                    session_id=self.session_id, channel_id=self.channel_id, source_store=self.source_store,
+                )
+                source.pop("rows")
             except (OSError, ValueError, TypeError, KeyError):
                 return {"ok": False, "error": "handoff_query_unavailable_or_invalid"}
             matched = source.pop("matched")
@@ -1542,7 +1509,8 @@ class ManagerInspection:
             or (
                 view == "handoffs"
                 and (
-                    not source["coverage"]["scan_complete"]
+                    source.get("followthrough_incomplete") is True
+                    or not source["coverage"]["scan_complete"]
                     or not source["coverage"]["legacy_audience_scan_complete"]
                     or bool(source["coverage"]["unreadable"])
                     or any(row.get("inbox_state") == "receipt_unavailable" for row in page)

@@ -15,7 +15,7 @@ export function isExternalAppDrivenSession(
   agent: Pick<AgentInfo, 'id' | 'adapter' | 'available' | 'externalApp' | 'capabilities'> | undefined,
   activeInstallDraft: unknown,
 ): boolean {
-  if (!thread || activeInstallDraft || !agent || agent.available) return false;
+  if (!thread || activeInstallDraft || !agent || agent.available || thread.loopx?.handoff) return false;
   const guide = agent.capabilities.cliInstall;
   if (!guide || 'configuredExecutable' in guide) return false;
   const isAgy = agent.adapter === 'agy' || agent.id === 'agy' || thread.agent === 'agy';

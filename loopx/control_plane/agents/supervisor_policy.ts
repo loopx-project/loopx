@@ -1,12 +1,63 @@
+import {createHash} from "node:crypto";
 import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import type {JsonObject, JsonValue} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
+import {
+  EXECUTION_LANE_LIVE,
+  EXECUTION_LANE_UNKNOWN_STATES,
+  LEASE_STATUS_UNAVAILABLE,
+} from "./management_projection_policy.ts";
 
 export const PEER_SUPERVISOR_SCHEMA_VERSION = "peer_supervisor_v0";
 export const SUPERVISOR_CONTRACT_SCHEMA_VERSION = "peer_supervisor_contract_v0";
 export const SUPERVISOR_DECISION_SCHEMA_VERSION = "supervisor_decision_v0";
 export const SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0";
+export const SUPERVISED_PEER_ALERTS_SCHEMA_VERSION = "supervised_peer_alerts_v0";
+export const SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION =
+  "supervisor_observation_payload_compaction_v0";
+export const MAX_SUPERVISED_PEER_ALERTS = 3;
+export const MAX_SUPERVISOR_OBSERVATION_PEERS = 8;
+export const MAX_SUPERVISOR_OBSERVATION_WARNINGS = 16;
+export const MAX_SUPERVISOR_PROMPT_LISTED_PEERS = 8;
+export const SUPERVISED_PEER_CONSECUTIVE_FAILURE_THRESHOLD = 2;
+
+const DISTRESSED_PEER_STATES = new Set<string>([
+  "blocked",
+  "failed",
+  "stale",
+  "error",
+  "degraded",
+  "unknown",
+]);
+const ACTIVE_PEER_STATES = new Set<string>([
+  "running",
+  "busy",
+  "working",
+  "executing",
+  "active",
+]);
+
+function compareCodePoint(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+const NEUTRAL_PEER_RUN_CLASSIFICATIONS = new Set<string>([
+  "quota_slot_spent",
+  "heartbeat_quiet_skip",
+  "monitor_quiet_skip",
+]);
+const PEER_FAILURE_RESULT_KINDS = new Set<string>([
+  "writeback_failed",
+  "host_failure",
+  "execution_failed",
+  "todo_lease_conflict",
+]);
+const PEER_FAILURE_DELIVERY_OUTCOMES = new Set<string>([
+  "failed",
+  "writeback_failed",
+  "blocked_failure",
+]);
 
 export const SUPERVISOR_DECISION_KINDS = ["observe", "inject", "handoff", "discard"] as const;
 export type SupervisorDecisionKind = (typeof SUPERVISOR_DECISION_KINDS)[number];
@@ -296,15 +347,67 @@ function collectEvidenceRefs(member: JsonObject, evidenceLog: JsonObject): strin
   return refs.slice(0, 8);
 }
 
+function summarizePeerExecution(rawExecution: unknown): JsonObject {
+  const exec = isPlainObject(rawExecution) ? rawExecution : {};
+  const lane = pythonStrOrEmpty(exec.lane).trim().toLowerCase() || "absent";
+  const activeGoalIds = Array.isArray(exec.managed_session_active_goal_ids)
+    ? exec.managed_session_active_goal_ids.filter((item) => typeof item === "string" && item.trim().length > 0)
+    : [];
+  const managedSessionActive = exec.managed_session_active === true || activeGoalIds.length > 0;
+  const delegationWorkerActive = exec.delegation_worker_active === true;
+  const lease = isPlainObject(exec.lease) ? exec.lease : null;
+  const leaseActive = lease !== null
+    && pythonStrOrEmpty(lease.status).trim().toLowerCase() === "active"
+    && lease.expired !== true;
+  const active = lane === EXECUTION_LANE_LIVE
+    || managedSessionActive
+    || delegationWorkerActive
+    || leaseActive;
+  return {
+    lane,
+    active,
+    managed_session_active: managedSessionActive,
+    ...(delegationWorkerActive ? {delegation_worker_active: true} : {}),
+  };
+}
+
 export function buildSupervisorObservationPacket(
   goalId: string,
   supervisor: JsonObject,
   statusPayload: JsonObject,
   evidenceLogs: JsonObject,
+  peerOffset = 0,
+  expectedPeerOrderDigest: string | null = null,
 ): JsonObject {
+  if (typeof peerOffset !== "number" || !Number.isInteger(peerOffset) || peerOffset < 0) {
+    throw new EffectRuntimeRequestError("peer_offset must be a non-negative integer");
+  }
+  if (expectedPeerOrderDigest !== null && typeof expectedPeerOrderDigest !== "string") {
+    throw new EffectRuntimeRequestError("peer_order_digest must be a string or null");
+  }
   const contract = buildPeerSupervisorContract(goalId, supervisor);
   const attention = goalAttentionItem(statusPayload, goalId);
   const members = agentManagementItems(statusPayload);
+  const management = statusPayload.agent_management_projection;
+  const managementSummary = isPlainObject(management) && isPlainObject(management.source_summary)
+    ? management.source_summary
+    : {};
+  const managementAgents = isPlainObject(management) && Array.isArray(management.agents)
+    ? management.agents
+    : [];
+  let lastLoadedAgentId: string | null = null;
+  for (const row of managementAgents) {
+    if (!isPlainObject(row)) continue;
+    const id = compactPythonWhitespace(pythonStrOrEmpty(row.agent_id));
+    if (id && (lastLoadedAgentId === null || compareCodePoint(id, lastLoadedAgentId) > 0)) {
+      lastLoadedAgentId = id;
+    }
+  }
+  const registeredProjectionCount = intOrZero(managementSummary.registered_agent_count);
+  const projectedAgentCount = managementAgents.length > 0
+    ? managementAgents.length
+    : intOrZero(managementSummary.projected_agent_count);
+  const projectionPaginated = registeredProjectionCount > projectedAgentCount && lastLoadedAgentId !== null;
   const warnings: string[] = [];
   if (statusPayload.ok !== true) {
     warnings.push("status_projection_degraded");
@@ -312,30 +415,90 @@ export function buildSupervisorObservationPacket(
   if (Object.keys(attention).length === 0) {
     warnings.push(`missing_goal_status:${goalId}`);
   }
-  const peerRows: JsonObject[] = [];
+  interface RankedPeerRow {
+    row: JsonObject;
+    tier: number;
+    index: number;
+    stateKey: string;
+  }
+  const rankedPeers: RankedPeerRow[] = [];
+  const countsByState: Record<string, number> = {};
+  let distressedPeerCount = 0;
+  let activeExecutionPeerCount = 0;
+  let managedSessionActiveCount = 0;
+  let unloadedPeerCount = 0;
+  let unknownLivenessPeerCount = 0;
   const supervisedAgents = contract.supervised_agents as string[];
-  for (const agentId of supervisedAgents) {
-    const member = members.get(agentId) ?? {};
+  for (let index = 0; index < supervisedAgents.length; index += 1) {
+    const agentId = supervisedAgents[index];
+    const rawMember = members.get(agentId);
+    const memberPresent = rawMember !== undefined;
+    const member = rawMember ?? {};
+    const offPageUnloaded = !memberPresent
+      && projectionPaginated
+      && lastLoadedAgentId !== null
+      && compareCodePoint(agentId, lastLoadedAgentId) > 0;
     const rawEvidence = evidenceLogs[agentId];
     const evidence = isPlainObject(rawEvidence) ? rawEvidence : {};
     const ledger = Array.isArray(evidence.ledger) ? evidence.ledger : [];
-    if (Object.keys(member).length === 0) {
+    let hasPeerWarning = false;
+    if (!memberPresent && !offPageUnloaded) {
       warnings.push(`missing_agent_status:${agentId}`);
+      hasPeerWarning = true;
     }
     if (evidence.ok !== true) {
       warnings.push(`missing_evidence_log:${agentId}`);
+      hasPeerWarning = true;
+    }
+    if (offPageUnloaded) {
+      unloadedPeerCount += 1;
     }
     const currentTodo = member.current_todo;
     const firstRow = ledger.length > 0 && isPlainObject(ledger[0]) ? ledger[0] : null;
-    peerRows.push({
+    const stateValue = offPageUnloaded
+      ? "not_loaded"
+      : (isPythonTruthy(member.state) ? member.state! : "unknown");
+    const stateKey = pythonStrOrEmpty(stateValue).trim().toLowerCase() || (offPageUnloaded ? "not_loaded" : "unknown");
+    countsByState[stateKey] = (countsByState[stateKey] ?? 0) + 1;
+    const executionSummary = summarizePeerExecution(member.execution);
+    if (executionSummary.active === true) {
+      activeExecutionPeerCount += 1;
+    }
+    if (executionSummary.managed_session_active === true) {
+      managedSessionActiveCount += 1;
+    }
+    const rawExec = isPlainObject(member.execution) ? member.execution : null;
+    const rawLane = rawExec !== null ? pythonStrOrEmpty(rawExec.lane).trim().toLowerCase() : "";
+    const executionUnobserved = rawExec === null || rawLane.length === 0;
+    const rawLease = rawExec !== null && isPlainObject(rawExec.lease) ? rawExec.lease : null;
+    const rawLeaseStatus = rawLease !== null ? pythonStrOrEmpty(rawLease.status).trim().toLowerCase() : "";
+    const leaseUnknown = rawLease !== null && (
+      rawLeaseStatus === LEASE_STATUS_UNAVAILABLE
+      || (rawLeaseStatus === "active" && rawLease.expired === true)
+    );
+    const laneUnknown = EXECUTION_LANE_UNKNOWN_STATES.has(pythonStrOrEmpty(executionSummary.lane));
+    if (!offPageUnloaded && (!memberPresent || executionUnobserved || laneUnknown || leaseUnknown)) {
+      unknownLivenessPeerCount += 1;
+    }
+    const staleHint = member.stale_claim_hint ?? null;
+    const isDistressed = !offPageUnloaded
+      && (hasPeerWarning || staleHint !== null || DISTRESSED_PEER_STATES.has(stateKey));
+    if (isDistressed) {
+      distressedPeerCount += 1;
+    }
+    const isActive = isPlainObject(currentTodo) || ACTIVE_PEER_STATES.has(stateKey) || executionSummary.active === true;
+    const tier = isDistressed ? 0 : isActive ? 1 : offPageUnloaded ? 3 : 2;
+    const row: JsonObject = {
       agent_id: agentId,
-      state: isPythonTruthy(member.state) ? member.state! : "unknown",
+      state: stateValue,
+      ...(offPageUnloaded ? {projection_paginated: true} : {}),
+      execution: executionSummary,
       current_todo: isPlainObject(currentTodo) ? {...currentTodo} : null,
       next_action: member.next_action ?? null,
       last_activity_at: member.last_activity_at ?? null,
       workspace_ref: member.workspace_ref ?? null,
       handoff_refs: Array.isArray(member.handoff_refs) ? member.handoff_refs.slice(0, 4) : [],
-      stale_claim_hint: member.stale_claim_hint ?? null,
+      stale_claim_hint: staleHint,
       evidence: {
         ledger_count: intOrZero(evidence.ledger_count),
         matched_count: intOrZero(evidence.matched_count),
@@ -344,8 +507,68 @@ export function buildSupervisorObservationPacket(
         latest_rows: ledger.slice(0, 3).filter(isPlainObject).map((row) => ({...row})),
         effect_refs: collectEvidenceRefs(member, evidence),
       },
-    });
+    };
+    rankedPeers.push({row, tier, index, stateKey});
   }
+  if (unloadedPeerCount > 0 && lastLoadedAgentId !== null) {
+    warnings.push(`projection_page_truncated:${unloadedPeerCount}:after=${lastLoadedAgentId}`);
+  }
+
+  const orderedRanked = rankedPeers.length > MAX_SUPERVISOR_OBSERVATION_PEERS
+    ? [...rankedPeers].sort((left, right) => left.tier - right.tier || left.index - right.index)
+    : rankedPeers;
+  const supervisorAgentId = pythonStrOrEmpty(contract.supervisor_agent_id);
+  const peerOrderDigest = createHash("sha256")
+    .update(JSON.stringify(orderedRanked.map((entry) => entry.row.agent_id)))
+    .digest("hex")
+    .slice(0, 16);
+  const normalizedExpectedDigest = expectedPeerOrderDigest === null
+    ? ""
+    : expectedPeerOrderDigest.trim();
+  if (peerOffset > 0 && !normalizedExpectedDigest) {
+    throw new EffectRuntimeRequestError(
+      `peer_order_digest is required when peer_offset > 0; restart pagination from --peer-offset 0: `
+      + `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId}`,
+    );
+  }
+  if (normalizedExpectedDigest && normalizedExpectedDigest !== peerOrderDigest) {
+    throw new EffectRuntimeRequestError(
+      `peer_order_changed: supervised peer ranking changed since page 0 `
+      + `(${normalizedExpectedDigest} != ${peerOrderDigest}); restart pagination from --peer-offset 0: `
+      + `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId}`,
+    );
+  }
+  const selectedRanked = orderedRanked.slice(peerOffset, peerOffset + MAX_SUPERVISOR_OBSERVATION_PEERS);
+  const peerRows = selectedRanked.map((entry) => entry.row);
+  const omittedPeerCount = Math.max(0, orderedRanked.length - peerRows.length);
+  const nextPeerOffset = peerOffset + peerRows.length < orderedRanked.length
+    ? peerOffset + peerRows.length
+    : null;
+  const hasMorePeers = nextPeerOffset !== null;
+  const totalWarningCount = warnings.length;
+  const visibleWarnings = warnings.slice(0, MAX_SUPERVISOR_OBSERVATION_WARNINGS);
+  const omittedWarningCount = Math.max(0, totalWarningCount - visibleWarnings.length);
+  const orderedStateCounts: JsonObject = {};
+  for (const key of Object.keys(countsByState).sort()) {
+    orderedStateCounts[key] = countsByState[key];
+  }
+  const peerFleetSummary: JsonObject = {
+    total_supervised_count: rankedPeers.length,
+    visible_peer_count: peerRows.length,
+    omitted_peer_count: omittedPeerCount,
+    distressed_peer_count: distressedPeerCount,
+    active_execution_peer_count: activeExecutionPeerCount,
+    managed_session_active_count: managedSessionActiveCount,
+    unknown_liveness_peer_count: unknownLivenessPeerCount,
+    no_active_execution_observed: activeExecutionPeerCount === 0
+      && unknownLivenessPeerCount === 0
+      && unloadedPeerCount === 0,
+    observation_consistency: "best_effort_per_peer_scan",
+    unloaded_peer_count: unloadedPeerCount,
+    ...(unloadedPeerCount > 0 && lastLoadedAgentId !== null ? {next_cursor: lastLoadedAgentId} : {}),
+    counts_by_state: orderedStateCounts,
+    truncated: omittedPeerCount > 0,
+  };
 
   const projectAsset = attention.project_asset;
   let rawUserTodos: unknown = isPlainObject(projectAsset) ? projectAsset.user_todos : null;
@@ -353,7 +576,6 @@ export function buildSupervisorObservationPacket(
     rawUserTodos = attention.user_todos;
   }
   const userTodos = isPlainObject(rawUserTodos) ? rawUserTodos : {};
-  const management = statusPayload.agent_management_projection;
   const generatedAt = isPlainObject(management) ? (management.generated_at ?? null) : null;
 
   const contractErrorsTotal = isPythonTruthy(statusPayload.contract_errors_total_count)
@@ -370,6 +592,10 @@ export function buildSupervisorObservationPacket(
     ? intOrZero(userTodos.open)
     : intOrZero(userTodos.open_count);
 
+  const coldPath = nextPeerOffset !== null
+    ? `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId} `
+      + `--peer-offset ${nextPeerOffset} --peer-order-digest ${peerOrderDigest}`
+    : `supervisor-observe --goal-id ${goalId} --agent-id ${supervisorAgentId}`;
   return {
     ok: true,
     schema_version: SUPERVISOR_OBSERVATION_SCHEMA_VERSION,
@@ -390,8 +616,28 @@ export function buildSupervisorObservationPacket(
       user_open_count: userOpenCount,
     },
     peers: peerRows,
-    warnings,
-    decision_input_complete: warnings.length === 0,
+    peer_fleet_summary: peerFleetSummary,
+    warnings: visibleWarnings,
+    decision_input_complete: totalWarningCount === 0,
+    ...(omittedPeerCount > 0 || omittedWarningCount > 0 || unloadedPeerCount > 0 || peerOffset > 0
+      ? {
+        payload_compaction: {
+          schema_version: SUPERVISOR_OBSERVATION_COMPACTION_SCHEMA_VERSION,
+          max_visible_peers: MAX_SUPERVISOR_OBSERVATION_PEERS,
+          peer_offset: peerOffset,
+          peer_order_digest: peerOrderDigest,
+          has_more_peers: hasMorePeers,
+          ...(nextPeerOffset !== null ? {next_peer_offset: nextPeerOffset} : {}),
+          omitted_peer_count: omittedPeerCount,
+          unloaded_peer_count: unloadedPeerCount,
+          max_visible_warnings: MAX_SUPERVISOR_OBSERVATION_WARNINGS,
+          omitted_warning_count: omittedWarningCount,
+          selection_policy: "distressed_then_active_then_idle_then_unloaded",
+          full_detail_cold_path: coldPath,
+          ...(unloadedPeerCount > 0 && lastLoadedAgentId !== null ? {next_cursor: lastLoadedAgentId} : {}),
+        },
+      }
+      : {}),
     decision_contract: contract.decision_contract!,
     execution_policy: contract.execution_policy!,
     boundary: {
@@ -401,6 +647,140 @@ export function buildSupervisorObservationPacket(
       raw_transcripts_included: false,
       write_authority: "none",
     },
+  };
+}
+
+function peerRunFailureKind(run: JsonObject): string | null {
+  const resultKind = pythonStrOrEmpty(run.result_kind).trim().toLowerCase();
+  if (PEER_FAILURE_RESULT_KINDS.has(resultKind)) return resultKind;
+  const deliveryOutcome = pythonStrOrEmpty(run.delivery_outcome).trim().toLowerCase();
+  if (PEER_FAILURE_DELIVERY_OUTCOMES.has(deliveryOutcome)) return deliveryOutcome;
+  const status = pythonStrOrEmpty(run.status).trim().toLowerCase();
+  if (status === "failed") return "failed";
+  return null;
+}
+
+function runTimestampMs(run: JsonObject): number | null {
+  if (typeof run._recorded_at_ms === "number" && Number.isFinite(run._recorded_at_ms)) {
+    return run._recorded_at_ms;
+  }
+  for (const key of ["generated_at", "recorded_at", "updated_at", "completed_at", "timestamp"]) {
+    const raw = run[key];
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = Date.parse(raw);
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+function orderedPeerRuns(runs: JsonObject[], peerId: string): JsonObject[] {
+  const peerEntries = runs
+    .map((run, index) => ({run, index, isJournal: run._source === "turn_journal"}))
+    .filter((entry) => normalizeTodoClaimedBy(entry.run.agent_id) === peerId);
+  const durableKeys = new Set<string>();
+  for (const entry of peerEntries) {
+    if (entry.isJournal) continue;
+    for (const key of ["turn_key", "settlement_effect_id"]) {
+      const value = pythonStrOrEmpty(entry.run[key]).trim();
+      if (value) durableKeys.add(`${key}:${value}`);
+    }
+  }
+  const deduped = peerEntries.filter((entry) => {
+    if (!entry.isJournal) return true;
+    for (const key of ["turn_key", "settlement_effect_id"]) {
+      const value = pythonStrOrEmpty(entry.run[key]).trim();
+      if (value && durableKeys.has(`${key}:${value}`)) return false;
+    }
+    return true;
+  });
+  const withTs = deduped.map((entry) => ({...entry, ts: runTimestampMs(entry.run)}));
+  const hasMixedTimestamps = withTs.some((entry) => entry.isJournal && entry.ts !== null)
+    && withTs.some((entry) => !entry.isJournal && entry.ts !== null);
+  if (!hasMixedTimestamps) return deduped.map((entry) => entry.run);
+  withTs.sort((left, right) => {
+    if (left.ts !== null && right.ts !== null && left.ts !== right.ts) return right.ts - left.ts;
+    if (left.ts !== null && right.ts === null) return -1;
+    if (left.ts === null && right.ts !== null) return 1;
+    if (left.isJournal !== right.isJournal) return left.isJournal ? 1 : -1;
+    return left.index - right.index;
+  });
+  return withTs.map((entry) => entry.run);
+}
+
+export function projectSupervisedPeerAlerts(
+  supervisor: JsonObject,
+  currentAgentId: string,
+  statusPayload: JsonObject,
+  latestRuns: unknown,
+): JsonObject | null {
+  const normalizedCurrent = normalizeTodoClaimedBy(currentAgentId);
+  const supervisorId = normalizeTodoClaimedBy(supervisor.agent_id);
+  if (!normalizedCurrent || !supervisorId || normalizedCurrent !== supervisorId) {
+    return null;
+  }
+  const supervisedAgents = normalizeRegisteredAgents(supervisor.supervised_agents);
+  if (supervisedAgents.length === 0) return null;
+  const runs = Array.isArray(latestRuns) ? latestRuns.filter(isPlainObject) : [];
+  const members = agentManagementItems(statusPayload);
+  const candidates: Array<{severity: number; consecutive: number; agentId: string; row: JsonObject}> = [];
+
+  for (const peerId of supervisedAgents) {
+    let consecutiveFailures = 0;
+    let latestFailureKind: string | null = null;
+    for (const run of orderedPeerRuns(runs, peerId)) {
+      const classification = pythonStrOrEmpty(run.classification).trim().toLowerCase();
+      if (NEUTRAL_PEER_RUN_CLASSIFICATIONS.has(classification)) continue;
+      const failureKind = peerRunFailureKind(run);
+      if (failureKind) {
+        if (latestFailureKind === null) latestFailureKind = failureKind;
+        consecutiveFailures += 1;
+        continue;
+      }
+      break;
+    }
+    const member = members.get(peerId) ?? {};
+    const staleClaim = isPythonTruthy(member.stale_claim_hint);
+    let reasonCode: string | null = null;
+    let severity = 0;
+    if (latestFailureKind === "writeback_failed") {
+      reasonCode = "peer_writeback_rejected";
+      severity = 3;
+    } else if (latestFailureKind === "todo_lease_conflict") {
+      reasonCode = "peer_lease_conflict";
+      severity = 3;
+    } else if (consecutiveFailures >= SUPERVISED_PEER_CONSECUTIVE_FAILURE_THRESHOLD) {
+      reasonCode = "peer_consecutive_failures";
+      severity = 2;
+    } else if (staleClaim) {
+      reasonCode = "peer_stale_claim";
+      severity = 1;
+    }
+    if (reasonCode === null) continue;
+    candidates.push({
+      severity,
+      consecutive: consecutiveFailures,
+      agentId: peerId,
+      row: {
+        agent_id: peerId,
+        reason_code: reasonCode,
+        consecutive_failures: consecutiveFailures,
+      },
+    });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((left, right) => (
+    right.severity - left.severity
+    || right.consecutive - left.consecutive
+    || left.agentId.localeCompare(right.agentId)
+  ));
+  const alerts = candidates.slice(0, MAX_SUPERVISED_PEER_ALERTS).map((entry) => entry.row);
+  return {
+    schema_version: SUPERVISED_PEER_ALERTS_SCHEMA_VERSION,
+    alert_count: candidates.length,
+    truncated_count: Math.max(0, candidates.length - alerts.length),
+    alerts,
   };
 }
 
@@ -576,17 +956,36 @@ export function renderSupervisorObservationMarkdown(payload: JsonObject): string
     if (!isPlainObject(peer)) continue;
     const currentTodo = isPlainObject(peer.current_todo) ? peer.current_todo : {};
     const evidence = isPlainObject(peer.evidence) ? peer.evidence : {};
+    const exec = isPlainObject(peer.execution) ? peer.execution : {};
+    const execSuffix = exec.active === true ? " exec=`active`" : "";
     const todoId = isPythonTruthy(currentTodo.todo_id) ? pythonFormatScalar(currentTodo.todo_id) : "";
     const ledgerCount = isPythonTruthy(evidence.ledger_count) ? pythonFormatScalar(evidence.ledger_count) : "0";
     lines.push(
       `- \`${pythonFormatScalar(peer.agent_id)}\` state=\`${pythonFormatScalar(peer.state)}\` `
-      + `todo=\`${todoId}\` evidence=\`${ledgerCount}\``,
+      + `todo=\`${todoId}\` evidence=\`${ledgerCount}\`${execSuffix}`,
     );
+  }
+  const fleet = isPlainObject(payload.peer_fleet_summary) ? payload.peer_fleet_summary : null;
+  const omittedPeers = fleet ? intOrZero(fleet.omitted_peer_count) : 0;
+  if (omittedPeers > 0) {
+    const compaction = isPlainObject(payload.payload_compaction) ? payload.payload_compaction : null;
+    const coldPath = compaction && typeof compaction.full_detail_cold_path === "string"
+      ? compaction.full_detail_cold_path
+      : "";
+    const nextSuffix = compaction?.has_more_peers === true && coldPath
+      ? `; next page: \`${coldPath}\``
+      : "";
+    lines.push(`- ... \`+${omittedPeers}\` additional peer(s) omitted (distressed/active peers prioritized${nextSuffix})`);
   }
   if (warnings.length > 0) {
     lines.push("", "## Warnings", "");
     for (const warning of warnings) {
       lines.push(`- \`${pythonFormatScalar(warning)}\``);
+    }
+    const compaction = isPlainObject(payload.payload_compaction) ? payload.payload_compaction : null;
+    const omittedWarnings = compaction ? intOrZero(compaction.omitted_warning_count) : 0;
+    if (omittedWarnings > 0) {
+      lines.push(`- ... \`+${omittedWarnings}\` additional warning(s) omitted`);
     }
   }
   return lines.join("\n");
@@ -606,13 +1005,18 @@ export function renderSupervisorPromptMarkdown(payload: JsonObject): string {
   const supervised = Array.isArray(contract.supervised_agents)
     ? contract.supervised_agents.map((item) => pythonFormatScalar(item))
     : [];
+  const listedPeers = supervised.slice(0, MAX_SUPERVISOR_PROMPT_LISTED_PEERS);
+  const omittedPromptPeers = Math.max(0, supervised.length - listedPeers.length);
+  const supervisedSummary = omittedPromptPeers > 0
+    ? `${listedPeers.join(", ")} (+${omittedPromptPeers} more)`
+    : listedPeers.join(", ");
   return [
     "# LoopX Supervisor Prompt",
     "",
     "- ok: `True`",
     `- goal_id: \`${pythonFormatScalar(payload.goal_id)}\``,
     `- agent_id: \`${pythonFormatScalar(payload.agent_id)}\``,
-    `- supervised_agents: \`${supervised.join(", ")}\``,
+    `- supervised_agents: \`${supervisedSummary}\``,
     "- execution_mode: `proposal_only`",
     "",
     "## Task Body",
@@ -643,6 +1047,21 @@ export function evaluateSupervisorPolicy(value: unknown): JsonObject {
           requireJsonObject(request.supervisor, "supervisor"),
           requireJsonObject(request.status_payload, "status_payload"),
           requireJsonObject(request.evidence_logs, "evidence_logs"),
+          request.peer_offset === undefined || request.peer_offset === null
+            ? 0
+            : (request.peer_offset as number),
+          request.peer_order_digest === undefined || request.peer_order_digest === null
+            ? null
+            : (request.peer_order_digest as string),
+        ),
+      };
+    case "project_supervised_peer_alerts":
+      return {
+        result: projectSupervisedPeerAlerts(
+          requireJsonObject(request.supervisor, "supervisor"),
+          pythonStrOrEmpty(request.current_agent_id),
+          requireJsonObject(request.status_payload, "status_payload"),
+          request.latest_runs,
         ),
       };
     case "normalize_supervisor_decision":

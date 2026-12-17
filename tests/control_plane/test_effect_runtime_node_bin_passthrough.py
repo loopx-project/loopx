@@ -404,7 +404,7 @@ def test_secondary_python_callers_honor_loopx_node_bin_and_fail_closed(
     from loopx.hosts.dsh import native_operation
     from loopx.semantics import production
     from loopx.semantics.inventory import SourceFile
-    from loopx.zcode_goal_mode import diagnostics
+    from loopx.hosts.zcode_goal_mode import diagnostics
 
     sidecar_dir = tmp_path / "LoopX.app" / "Contents" / "MacOS"
     bundled_node = _write_node_script(sidecar_dir / "loopx-node", "#!/bin/sh\necho v24.23.0\n")

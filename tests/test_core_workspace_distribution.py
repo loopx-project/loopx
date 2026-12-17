@@ -67,6 +67,7 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat_action_store.py" in core_zip.namelist()
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
         assert {
+            "loopx/capabilities/native_chat/managed_inbox_read.py",
             "loopx/capabilities/native_chat/steward_turn.py",
             "loopx/capabilities/native_chat/steward_turn_common.py",
             "loopx/capabilities/native_chat/steward_turn_context.py",

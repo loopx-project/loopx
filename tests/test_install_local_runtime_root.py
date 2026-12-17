@@ -35,6 +35,7 @@ def _clean_install_env(home: Path) -> dict[str, str]:
             "LOOPX_PYTHON": sys.executable,
             "LOOPX_USAGE_PING": "0",
             "LOOPX_INSTALL_DESKTOP_APP": "0",
+            "LOOPX_INSTALL_WORKBENCH": "0",
             "LOOPX_INSTALL_GUARD_HELD": "0",
             "SHELL": "/bin/zsh",
         }
@@ -280,6 +281,31 @@ def _stage_offline_installer_checkout(tmp_path: Path) -> Path:
     for name in ("loopx/hosts/oar_distribution.py", "scripts/chat_bundle.py"):
         (checkout / name).write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
     return checkout / "scripts" / "install-local.sh"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX snapshot installer")
+def test_managed_provider_missing_from_upgrade_keeps_current_default(tmp_path: Path) -> None:
+    import venv
+
+    home = tmp_path / "owner"
+    env = _clean_install_env(home)
+    prefix = home / ".local/share/loopx/providers/native-accounts/current"
+    venv.EnvBuilder(symlinks=True).create(prefix)
+    (prefix / "bin/loopx-native-account-provider").touch()
+    previous = home / "current/scripts/loopx"
+    previous.parent.mkdir(parents=True)
+    previous.touch()
+    active = Path(env["LOOPX_BIN_DIR"]) / "loopx"
+    active.parent.mkdir(parents=True)
+    active.symlink_to(previous)
+    installer = _stage_offline_installer_checkout(tmp_path)
+    failed = subprocess.run(
+        ["bash", str(installer)], env={**env, "LOOPX_PROMOTE_DEFAULT": "1",
+            "LOOPX_PYTHON": str(prefix / "bin/python")}, text=True, capture_output=True, timeout=60,
+    )
+    assert failed.returncode != 0 and "missing native provider inputs" in failed.stderr
+    assert active.resolve() == previous
+    assert list(prefix.parent.iterdir()) == [prefix]
 
 
 def test_install_local_installs_antigravity_skills_by_default_and_respects_explicit_skills_dir(

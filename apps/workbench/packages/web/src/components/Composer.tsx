@@ -12,12 +12,13 @@ import { isOptimisticThreadId } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
-import { channelRows, childTaskReportSummary, withNotes, type Note, type NoteSource } from '../timeline';
+import { channelRows, childTaskReportSummary, noteImageKey, noteImageLabel, withNotes, type Note, type NoteSource } from '../timeline';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
 import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
 import { GoalCard } from './GoalCard';
 import { Lightbox } from './Lightbox';
+import { NoteImageThumb, type NoteImageLoaders } from './NoteImageThumb';
 import { VideoPreview } from './VideoPreview';
 import { isPlayable, isSupportedVideo, MAX_UPLOADS, MAX_VIDEOS, prepareFile, prepareVideo, type PreparedVideo } from '../videos';
 import {
@@ -222,6 +223,8 @@ const SAVE_DELAY_MS = 400;
 
 interface Props {
   referenceSource?: ReferenceSource;
+  /** Goal loops use explicit context attachment and keep inline @ text literal. */
+  referenceOnMention?: boolean;
   reference?: ReferenceAction | null;
   onReferenceConsumed?: (id?: string) => void;
   /**
@@ -282,17 +285,11 @@ interface Props {
    */
   takeover?: { from: string; current: string; go: (agent: string, note: string, references: string[]) => Promise<void> };
   /** Controls at the left of the bottom bar, after the add menu. */
-  left: ReactNode;
+  left: ReactNode | ((text: string, hasMedia: boolean, busy: boolean) => ReactNode);
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
-  /** Manual dispatch entry housed inside the bottom-left '+' popover menu. */
-  onManualDispatch?: (draftText: string) => void;
-  /** Default dispatch preset settings entry housed inside the bottom-left '+' popover menu. */
-  onOpenDispatchPresets?: () => void;
-  /** Compact subtitle summarizing the active default dispatch preset inside the '+' menu. */
-  dispatchPresetHint?: string | null;
   voiceControls?: ReactNode;
   /** The agent's own slash commands. */
   commands: SlashCommand[];
@@ -323,6 +320,7 @@ interface Props {
   /** Interrupt the running turn and send this waiting message next. */
   onSendQueuedNow: (id: string) => void;
   /** Text to put back in the box, such as messages that were waiting when the user pressed stop. */
+  discussion?: { prefix: string; consumed: () => void };
   restore: { text: string; nonce: number; mentions?: AgentMention[] } | null;
   /** A passage noted out of a message, to go along with what is typed. Each one adds to the list. */
   note: (DraftNote & { nonce: number }) | null;
@@ -332,6 +330,8 @@ interface Props {
   onNotesChange?: (notes: DraftNote[]) => void;
   /** Resolve provenance only when the pasted quote belongs to this machine. */
   quoteSource?: (threadId: string, turnId: string, host?: string | null) => NoteSource | undefined;
+  /** Loaders for previewing quoted image thumbnails inside `.notes`. */
+  noteImages?: NoteImageLoaders;
   /** The thread's latest message from the user, as it was sent; null when there is none or it is not known yet. */
   lastSent?: { turnId: string; text: string } | null;
 }
@@ -386,9 +386,6 @@ export function Composer({
   left,
   right,
   composerActions,
-  onManualDispatch,
-  onOpenDispatchPresets,
-  dispatchPresetHint,
   voiceControls,
   commands,
   goal,
@@ -407,9 +404,11 @@ export function Composer({
   onEditQueued,
   onSendQueuedNow,
   restore,
+  discussion,
   note,
   onNoteConsumed,
   onNotesChange,
+  noteImages,
   quoteSource,
   lastSent = null,
   delivery,
@@ -421,6 +420,7 @@ export function Composer({
   mentionIcon,
   mentionExtra,
   referenceSource,
+  referenceOnMention = true,
   reference,
   onReferenceConsumed,
 }: Props) {
@@ -443,6 +443,13 @@ export function Composer({
   // Waiting messages being taken back into the box, hidden before the thread list catches up.
   const [taking, setTaking] = useState<string[]>([]);
   const queued = useMemo(() => taking.length ? queuedProp.filter(q => !taking.includes(q.id)) : queuedProp, [queuedProp, taking]);
+  // On a phone several waiting rows can take over the space reserved for the conversation. They
+  // start as one summary row; a failed message keeps the list open because its recovery is urgent.
+  const [queueOpen, setQueueOpen] = useState(false);
+  useEffect(() => { setQueueOpen(false); }, [draftKey]);
+  useEffect(() => { if (queued.length <= 1) setQueueOpen(false); }, [queued.length]);
+  const queueHasError = queued.some(q => q.error);
+  const compactQueue = narrow && queued.length > 1 && !queueHasError;
   useEffect(() => {
     setTaking(current => current.length && current.some(id => !queuedProp.some(q => q.id === id)) ? current.filter(id => queuedProp.some(q => q.id === id)) : current);
   }, [queuedProp]);
@@ -457,6 +464,10 @@ export function Composer({
   const [catalog, setCatalog] = useState<'all' | 'actions' | 'skills'>('all');
   /** A picture being looked at full size before it goes out. */
   const [preview, setPreview] = useState<PreparedImage | null>(null);
+  /** A quoted image thumbnail opened full size from `.notes`. */
+  const [notePreview, setNotePreview] = useState<{ noteId: string; url: string; name: string } | null>(null);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingComment, setEditingComment] = useState('');
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -582,13 +593,13 @@ export function Composer({
   useEffect(() => {
     const previous = referenceMention.current;
     if (previous && (previous.scope !== scope || !text.startsWith(previous.prefix))) referenceMention.current = null;
-    if (!referenceSource || !mentionMatch || addOpen || text !== draftRef.current.text) return;
+    if (!referenceOnMention || !referenceSource || !mentionMatch || addOpen || text !== draftRef.current.text) return;
     const prefix = text.slice(0, mentionMatch.start + 1);
     // Closing a picker dismisses this @ even if focus/caret events or a parent refresh arrive later.
     if (referenceMention.current?.prefix === prefix) return;
     referenceMention.current = { scope, prefix };
     openReferences(mentionMatch.query);
-  }, [referenceSource, text, scope, mentionMatch?.start, mentionMatch?.query, addOpen]);
+  }, [referenceSource, referenceOnMention, text, scope, mentionMatch?.start, mentionMatch?.query, addOpen]);
   const pickerPending = useRef(false);
   const [pickingReference, setPickingReference] = useState(false);
   const setPickerPending = (value: boolean) => { pickerPending.current = value; setPickingReference(value); };
@@ -616,6 +627,7 @@ export function Composer({
   const referencePending = () => referencePaste.isPending() || pickerPending.current || attachedReferences(draftRef.current.references ?? [], draftRef.current.notes).some(value => value.pending);
   useLayoutEffect(() => {
     setReferenceSignal(0); setReferenceQuery(''); setPickerPending(false);
+    setEditingNoteId(null); setNotePreview(null);
     referenceMention.current = null;
   }, [scope]);
   const chooseReference = (reference: ContextReference) => {
@@ -661,13 +673,15 @@ export function Composer({
   }, [text]);
   useEffect(() => { setActive(0); }, [addQuery, addOpen]);
 
-  // A passage noted out of a message joins the others. Keyed on the nonce: the same passage can be noted twice.
+  // A passage or image noted out of a message joins the others. Keyed on the nonce: the same passage can be noted twice.
   useEffect(() => {
     if (!note) return;
     const { nonce: _nonce, ...added } = note;
     const current = draftRef.current;
+    const dupImage = added.image && !added.comment.trim()
+      && current.notes.some((existing) => existing.image && !existing.comment.trim() && noteImageKey(existing.image) === noteImageKey(added.image!));
     if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) onError(t('references.limit', 12));
-    else if (!current.notes.some(existing => existing.id === added.id)) updateDraft({ notes: [...current.notes, added] });
+    else if (!dupImage && !current.notes.some(existing => existing.id === added.id)) updateDraft({ notes: [...current.notes, added] });
     onNoteConsumed?.(added.id);
     ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -753,6 +767,25 @@ export function Composer({
       keepDraft(draftKey, draft);
     };
   }, [draftKey, draftGeneration]);
+
+  // Apply only after restoring this thread's draft. Keep its attachments and mentions intact.
+  const focusEnd = useRef(false);
+  useEffect(() => {
+    if (!discussion) return;
+    const { prefix } = discussion;
+    const current = draftRef.current.text;
+    const line = prefix + '\n';
+    focusEnd.current = true;
+    updateDraft({ text: current.startsWith(line) ? current : line + current });
+    discussion.consumed();
+  }, [discussion]);
+  useLayoutEffect(() => {
+    const input = ref.current;
+    if (!input || !focusEnd.current) return;
+    focusEnd.current = false;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  });
 
   const takeDraft = (): string => {
     if (sendingRef.current) return '';
@@ -1485,8 +1518,14 @@ export function Composer({
           )}
 
           {queued.length > 0 && (
-            <div className="queue" aria-label={t('composer.queued')}>
-              {queued.map((q) => (
+            <div className={`queue${narrow && queued.length > 1 && (queueOpen || queueHasError) ? ' queue-expanded' : ''}`} aria-label={t('composer.queued')}>
+              {compactQueue && (
+                <button type="button" className="queue-summary" aria-expanded={queueOpen} onClick={() => setQueueOpen((open) => !open)}>
+                  <span className="queue-text">{t('composer.queueCount', queued.length)}</span>
+                  <IconChevron size={14} open={queueOpen} />
+                </button>
+              )}
+              {(!compactQueue || queueOpen) && queued.map((q) => (
                 <div key={q.id} className="queue-entry">
                 <div className="queue-item">
                   <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.error ? 'composer.notSent' : 'composer.queue')}</span>
@@ -1501,8 +1540,8 @@ export function Composer({
                     {!!q.files && <span className="muted"> · {t('composer.files', q.files!)}</span>}
                   </span>
                   {!!q.targets?.length && <span className="queue-targets" title={t('composer.queueTargets', q.targets.join(', '))} aria-label={t('composer.queueTargets', q.targets.join(', '))}><span className="queue-target-names">@{q.targets.join(', ')}</span><span className="queue-target-count">{t('composer.queueTargetCount', q.targets.length)}</span></span>}
-                  <button type="button" className="queue-now" title={t(q.error ? 'common.retry' : 'composer.sendNowHint')} onClick={() => onSendQueuedNow(q.id)}>
-                    {t(q.error ? 'common.retry' : 'composer.sendNow')}
+                  <button type="button" className="queue-now" title={t(q.error ? 'common.retry' : q.prioritize ? 'composer.prioritizeHint' : 'composer.sendNowHint')} onClick={() => onSendQueuedNow(q.id)}>
+                    {t(q.error ? 'common.retry' : q.prioritize ? 'composer.prioritize' : 'composer.sendNow')}
                   </button>
                   <button type="button" className="queue-remove" aria-label={t('composer.editQueued')} title={t('composer.edit')} onClick={() => void editQueued(q.id)}>
                     <IconEdit size={13} />
@@ -1554,27 +1593,93 @@ export function Composer({
           <ReferenceChips references={references} onRemove={id => updateDraft({ references: (draftRef.current.references ?? []).filter(value => value.id !== id) })} />
           {notes.length > 0 && (
             <div className="notes" aria-label={t('composer.notes', notes.length)}>
-              {notes.map((n, i) => (
-                <div key={n.id} className="note-strip">
+              {notes.map((n, i) => {
+                const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
+                const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+                const editing = editingNoteId === n.id;
+                const commitComment = () => {
+                  const trimmed = editingComment.trim();
+                  setEditingNoteId(null);
+                  if (trimmed === n.comment) return;
+                  updateDraft({ notes: draftRef.current.notes.map((value) => (value.id === n.id ? { ...value, comment: trimmed } : value)) });
+                };
+                return (
+                <div key={n.id} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
                   <span className="note-num">{i + 1}</span>
+                  {n.image && (
+                    <NoteImageThumb
+                      image={n.image}
+                      loadFile={noteImages?.loadFile}
+                      loadImage={noteImages?.loadImage}
+                      onOpen={(url, name) => setNotePreview({ noteId: n.id, url, name })}
+                    />
+                  )}
                   <span className="note-body">
-                    {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                    <span className="note-quote" title={n.quote}>
-                      {n.quote}
+                    {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
+                    <span className="note-quote" title={n.quote || imgLabel}>
+                      {n.quote || imgLabel}
                     </span>
-                    {n.comment && <span className="note-comment">{n.comment}</span>}
+                    {editing ? (
+                      <input
+                        autoFocus
+                        type="text"
+                        className="note-edit-input"
+                        value={editingComment}
+                        placeholder={t('composer.noteCommentPlaceholder')}
+                        aria-label={t('composer.editNoteComment')}
+                        onChange={(e) => setEditingComment(e.target.value)}
+                        onBlur={commitComment}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !isImeComposing(e)) {
+                            e.preventDefault();
+                            commitComment();
+                            ref.current?.focus();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingNoteId(null);
+                            ref.current?.focus();
+                          }
+                        }}
+                      />
+                    ) : (
+                      n.comment && <span className="note-comment">{n.comment}</span>
+                    )}
                   </span>
+                  {n.image && (
+                    <button
+                      type="button"
+                      className="note-edit-btn"
+                      aria-label={t('composer.editNoteComment')}
+                      title={t('composer.editNoteComment')}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (editing) {
+                          commitComment();
+                        } else {
+                          setEditingNoteId(n.id);
+                          setEditingComment(n.comment);
+                        }
+                      }}
+                    >
+                      <IconEdit size={13} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="quote-remove"
                     aria-label={t('composer.removeNote', i + 1)}
                     title={t('composer.removeNoteTitle')}
-                    onClick={() => updateDraft({ notes: draftRef.current.notes.filter(value => value.id !== n.id) })}
+                    onClick={() => {
+                      if (editingNoteId === n.id) setEditingNoteId(null);
+                      if (notePreview?.noteId === n.id) setNotePreview(null);
+                      updateDraft({ notes: draftRef.current.notes.filter(value => value.id !== n.id) });
+                    }}
                   >
                     <IconClose size={13} />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -1687,19 +1792,16 @@ export function Composer({
                 collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
-                onManualDispatch={onManualDispatch ? () => onManualDispatch(draftRef.current.text.trim()) : undefined}
-                onOpenDispatchPresets={onOpenDispatchPresets}
-                dispatchPresetHint={dispatchPresetHint}
                 onReference={referenceSource ? () => openReferences() : undefined}
                 onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
             </Popover>}
-            {referenceSource && !surfaceClean && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
+            {referenceSource && <Popover key={scope} anchorRef={surfaceClean ? addRef : undefined} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
               trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
               {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}
                 onAgent={agent => { close(); chooseMention(agent); }} onPick={reference => { if (scopeRef.current !== scope) return; close(); chooseReference(reference); }} />}
             </Popover>}
-            {!collapsed && left}
+            {!collapsed && (typeof left === 'function' ? left(text, !!(images.length || videos.length), busy) : left)}
             {/* Only active modes take space; their compact marks can turn them off. */}
             {planMode?.active && (
               <button
@@ -1746,6 +1848,7 @@ export function Composer({
       {collaboration?.(mention => chooseMention(mention, false), mentions, addRef, collaborationSignal)}
       {videoPreview && <VideoPreview url={videoPreview.previewUrl} name={videoPreview.name} onClose={() => setVideoPreview(null)} />}
       {preview && <Lightbox url={preview.previewUrl} name={preview.name} onClose={() => setPreview(null)} />}
+      {notePreview && <Lightbox url={notePreview.url} name={notePreview.name} onClose={() => setNotePreview(null)} />}
     </div>
   );
 }

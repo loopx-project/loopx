@@ -32,6 +32,200 @@ def fixture(tmp_path):
     return handoff_tests.fixture.__wrapped__(tmp_path)
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("hours", [None, 2])
+def test_followup_marks_one_original_request_across_on_demand_and_scheduled_reads(tmp_path, monkeypatch, provider, hours):
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.native_chat.steward_monitor_signals import collect_signal_monitor
+    from loopx.capabilities.native_chat.steward_monitor import write_steward_monitor_scope
+    from types import SimpleNamespace
+    from loopx.control_plane.effect_runtime import effect_runtime_result
+    from loopx.control_plane.collaboration.inbox import normalize_handoff
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, root, _ = promoted_create_fixture(tmp_path, provider=provider)
+    session = {"session_id": "manager-session", "channel_id": "manager"}
+    binding = "a" * 24
+    if hours:
+        session["steward_context"] = {"binding_id": binding}
+    store = SimpleNamespace(root=root / "chat", load_session=lambda sid: session if sid == session["session_id"] else None)
+    turn = {"client_turn_id": "request-one", "origin": "web", "message": "Review the cart change"}
+    target = {"goal_id": "goal-a", "agent_id": "agent-a"}
+    context = {"goals": [{"goal_id": "goal-a", "attention": {"items": []}}]}
+    tool = ManagerInspection(context=context, registry_path=registry, runtime_root=root, owner_scope=True,
+                             channel_id="manager", session_id=session["session_id"], source_store=store, scope_valid=lambda: True, record=lambda _: None)
+    monkeypatch.setattr(tracking, "_now", lambda: "2026-01-01T00:00:00Z")
+    rid = deliver(root, registry, session=session, turn=turn, request=target)["request_id"]
+    other = dict(session, session_id="separate-session")
+    deliver(root, registry, session=other, turn=dict(turn, client_turn_id="other"), request=target)
+    from datetime import datetime
+    now = "2026-01-01T02:05:00+00:00" if hours else "2026-01-01T09:00:00+00:00"
+    monkeypatch.setattr(tracking, "_now", lambda: now)
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_monitor_signals.now_utc", lambda: datetime.fromisoformat(now))
+
+    def inspect():
+        page = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})
+        assert page["ok"] and not page["unknown"], page
+        return page["rows"][0]
+
+    actor = {"goal_id": "steward-agent-" + binding if hours else "steward", "agent_id": "steward", "session_id": session["session_id"]}
+    watch = {"todo_id": "todo_follow", "target_key": "steward-delegation-followthrough"}
+    def configure(threshold):
+        write_steward_monitor_scope(root, actor["goal_id"], watch["target_key"], {
+            "schema_version": "steward_signal_monitor_scope_v0", "include_portfolio": False,
+            "include_inbox": False, "delegation_filter": {"min_ack_stall_hours": threshold} if threshold else {},
+        })
+
+    configure(hours)
+    controller = SimpleNamespace(
+        coordination_runtime_root=root, registry_path=registry,
+        store=store,
+        project_contexts=SimpleNamespace(conversation_bindings=SimpleNamespace(_core=effect_runtime_result)),
+    )
+
+    def poll():
+        return collect_signal_monitor(
+            controller, actor=actor, context=context, todo=watch, session_scope_for_actor=lambda _: ["goal-a"],
+            read_todos=lambda _: [], observe_github_prs=lambda _: pytest.fail("unexpected network read"),
+        )
+
+    observed, followup = poll()
+    assert observed["delegation_summary"]["total_tracked"] == 1
+    key = observed["delegation_buckets"]["stalled_unacknowledged"][0]["followup_key"]
+    if hours:
+        # A key observed before the owner raised the threshold is not authority.
+        configure(6)
+        assert "followup_key" not in inspect()["followthrough"]
+        with pytest.raises(ValueError, match="no longer needs"):
+            deliver(root, registry, session=session, turn=turn, request={**target, "followup_key": key})
+        configure(hours)
+    assert inspect()["followthrough"]["followup_key"] == key
+    assert "--next-agent-todo" in followup
+    watch["result_hash"] = observed["result_hash"]
+    assert poll()[1] == []
+    request = normalize_handoff({**target, "followup_key": key})
+    with pytest.raises(ValueError):
+        normalize_handoff({**request, "execution_binding_id": "worker"})
+    with pytest.raises(ValueError):
+        normalize_handoff({**request, "followup_key": "../invalid"})
+    with pytest.raises(ValueError):
+        deliver(root, registry, session=other, turn=turn, request=request)
+    from loopx.chat.coordination import apply_context_handoff
+
+    def send(active):
+        return apply_context_handoff(
+            controller, {"kind": "owner_portfolio"}, session, dict(turn, client_turn_id="planning"),
+            {"context_handoff": request}, context, execution_allowed=lambda: active,
+        )
+
+    assert "context_handoff_receipt" not in send(False)
+    result = send(True)
+    assert result["context_execution"] == {"submitted": False}
+    reminder = result["context_handoff_receipt"]
+    assert reminder["request_id"] == rid and not reminder["replayed"]
+    again = deliver(root, registry, session=session, turn=dict(turn, client_turn_id="monitor"), request=request)
+    assert again["replayed"] and again["request_id"] == rid
+    assert len(list((_root(root) / "followups").glob("*.json"))) == 1
+    assert len(list((_root(root) / "entries").glob("*/*.json"))) == 2
+    assert inspect()["followthrough"]["skip_reason"] == "max_auto_nudges_reached"
+    assert poll()[1] == []
+    items = pending(root, "goal-a", "agent-a")["items"]
+    assert [row["request_id"] for row in items if row.get("followup_key") == key] == [rid]
+    assert "progress update" in next(row["next_action"] for row in items if row["request_id"] == rid)
+    acknowledge(root, "goal-a", "agent-a", rid, "adopt", "Investigate independently", registry=registry)
+    assert not any(row.get("followup_key") for row in pending(root, "goal-a", "agent-a")["items"])
+    with pytest.raises(ValueError):
+        deliver(root, registry, session=session, turn=turn, request={**target, "followup_key": rid + ".2.in_flight"})
+
+    # Adoption consumes the first reminder. A later stall gets one marker on
+    # the compact agenda, without returning another full brief to the worker.
+    from datetime import timedelta, timezone
+    from loopx.control_plane.collaboration.peers import read_inbox
+
+    record_read(root, pending(root, "goal-a", "agent-a")["items"])
+    later = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    monkeypatch.setattr(tracking, "_now", lambda: later)
+    phase_key = inspect()["followthrough"]["followup_key"]
+    assert phase_key == rid + ".1.in_flight"
+    receipt = deliver(root, registry, session=session, turn=turn, request={**target, "followup_key": phase_key})
+    assert receipt["request_id"] == rid and not receipt["replayed"]
+    read = read_inbox(root, registry, "goal-a", "agent-a", attention_only=True, summarize_assessed_requests=True)
+    assert not any(item.get("request_id") == rid for item in read["items"])
+    rows = [item for item in read["open_request_summaries"] if item.get("request_id") == rid]
+    assert len(rows) == 1 and rows[0]["followup_key"] == phase_key
+    assert "progress update" in rows[0]["next_action"] and "brief" not in rows[0]
+
+
+@pytest.mark.parametrize("origin", ["web", "lark"])
+def test_multi_request_followthrough_stays_on_original_route_and_checks_live_gates(tmp_path, monkeypatch, origin):
+    from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.manager_context.execution import handoff_response
+    from loopx.control_plane.collaboration.inbox import normalize_handoff
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, root, _ = promoted_create_fixture(tmp_path, provider="sqlite")
+    target = {"goal_id": "goal-a", "agent_id": "agent-a"}
+    channel = "manager" if origin == "web" else "manager.external." + "a" * 24
+    session = {"session_id": "source", "channel_id": channel}
+    policy = {"schema_version": POLICY_SCHEMA, "sources": {channel: {
+        "local_delivery_scope": "selected", "sender_ids": ["owner"], "targets": [target],
+        "evidence_goal_ids": ["goal-a"],
+    }}}
+    _write(_root(root) / "policy.json", policy)
+
+    def ingress(client):
+        turn = {"client_turn_id": client, "message": "Review " + client, "origin": origin}
+        if origin == "web":
+            return turn
+        register_ingress(root, session_id="source", client_turn_id=client, channel=channel,
+                         sender_id="owner", message=turn["message"], source_id="lark:" + client)
+        return turn
+
+    def original(client):
+        return deliver(root, registry, session=session, turn=ingress(client), request=target)["request_id"]
+
+    monkeypatch.setattr(tracking, "_now", lambda: "2026-02-01T00:00:00Z")
+    first, second, third = (original(client) for client in ("search", "navigation", "cart"))
+    monkeypatch.setattr(tracking, "_now", lambda: "2026-02-01T12:00:00Z")
+
+    def read(sid):
+        source = query(root, registry, goal_ids=["goal-a"], owner_scope=origin == "web", channel_id=channel)
+        return {row["request_id"]: row["followthrough"] for row in tracking.followthrough_page(
+            root, source, session_id=sid, channel_id=channel,
+        )}
+
+    assert all("followup_key" not in row for row in read("unrelated").values())
+    page = read("source")
+    requests = [{**target, "followup_key": page[rid]["followup_key"]} for rid in (first, second)]
+    with pytest.raises(ValueError):
+        normalize_handoff([requests[0], requests[0]])
+    # The receiver adopts one while the manager is deciding. Only the other may be flagged.
+    acknowledge(root, "goal-a", "agent-a", first, "adopt", "Investigate", registry=registry)
+    result = handoff_response(
+        root, registry, session=session, turn=ingress("follow"), response={"context_handoff": requests},
+        source_authorized=lambda: True, execution_allowed=lambda: pytest.fail("no execution request"),
+    )
+    assert [row["request_id"] for row in result["context_handoff_receipts"]] == [second]
+    assert len(result["context_handoff_failures"]) == 1
+    assert all(not row["submitted"] for row in result["context_executions"])
+    third_request = {**target, "followup_key": page[third]["followup_key"]}
+    added = subprocess.run([
+        sys.executable, "-m", "loopx.entrypoint", "--format", "json", "--registry", str(registry),
+        "--runtime-root", str(root), "todo", "add", "--role", "user", "--goal-id", "goal-a",
+        "--text", "Confirm launch date", "--task-class", "user_gate", "--global-gate",
+    ], capture_output=True, text=True, timeout=45)
+    assert added.returncode == 0, (added.stdout, added.stderr)
+    with pytest.raises(ValueError, match="no longer needs"):
+        deliver(root, registry, session=session, turn=ingress("owner-gate"), request=third_request)
+    if origin == "lark":
+        _write(_root(root) / "policy.json", {**policy, "sources": {}})
+        with pytest.raises(ValueError, match="not authorized"):
+            deliver(root, registry, session=session, turn=ingress("revoked"), request=requests[1])
+    assert len(list((_root(root) / "followups").glob("*.json"))) == 1
+
+
 def test_delivery_read_decision_are_separate_and_restart_safe(fixture, capsys):
     root, registry, session, turn, target = fixture
     rid = deliver(root, registry, session=session, turn=turn, request=target)[
@@ -956,20 +1150,9 @@ def test_query_bounds_registry_loads_and_lifecycle_rpcs_across_many_entries(tmp_
     assert counts == {"load": 2, "scope": 2, "decide_rpc": 0}
 
 
-def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tmp_path, monkeypatch):
-    from loopx.capabilities.manager_context import tracking
-    from loopx.capabilities.manager_context.roundtrip import report
+def _revise_handoff(root, registry):
     from loopx.chat_store import ChatSessionStore
-    from loopx.control_plane.collaboration import goal_instance_scope as gis
     from loopx.control_plane.collaboration.request_control_source import execute_request_control
-
-    inst_a = "ginst_" + "a" * 32
-    inst_hist = "ginst_" + "b" * 32
-    inst_mismatch = "ginst_" + "c" * 32
-    inst_other = "ginst_" + "d" * 32
-    root = tmp_path / "runtime"
-    registry = tmp_path / "registry.json"
-    _write_source_registry(registry, [("goal-a", inst_a)], runtime_root=root)
 
     store = ChatSessionStore(root)
     session = store.create_session(
@@ -1010,6 +1193,157 @@ def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tm
         },
         execute=True,
     )["view"]
+    return store, session, turn, ctrl_receipt, revised
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_followup_waits_for_current_revision(tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+    from loopx.chat.coordination import apply_context_handoff
+    from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.manager_context.execution import _NOT_DELIVERED
+    from loopx.control_plane.collaboration import request_control_source
+    from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+    from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, root, _ = promoted_create_fixture(tmp_path, provider=provider, registered_agents=["worker"])
+    registry = tmp_path / "source.json"
+    _write_source_registry(registry, [("goal-a", "ginst_" + "a" * 32)], runtime_root=root)
+    original = "2026-01-01T00:00:00Z"
+    monkeypatch.setattr(tracking, "_now", lambda: original)
+    monkeypatch.setattr(request_control_source, "_now", lambda: "2026-01-01T09:00:00Z")
+    store, session, turn, receipt, _ = _revise_handoff(root, registry)
+    key = receipt["request_id"] + ".2.unacknowledged"
+    request = {"goal_id": "goal-a", "agent_id": "worker", "followup_key": key}
+
+    def inspect(at):
+        monkeypatch.setattr(tracking, "_now", lambda: at)
+        page = query(root, registry, goal_ids=["goal-a"], owner_scope=True,
+                     source_session_id=session["session_id"], channel_id="manager", source_store=store)
+        row, = tracking.followthrough_page(root, page, session_id=session["session_id"],
+                                           channel_id="manager", source_store=store)
+        assert row["delivery"]["at"] == original
+        snapshot = tracking.delegation_snapshot([row], {}, [])
+        assert snapshot["items"][0]["request_control"] == {
+            "control_state": "open", "revision_created_at": "2026-01-01T09:00:00Z",
+        }
+        return row["followthrough"]
+
+    def remind():
+        return deliver(root, registry, session=session, turn=turn, request=request, source_store=store)
+
+    def send_from_chat():
+        return apply_context_handoff(
+            SimpleNamespace(coordination_runtime_root=root, registry_path=registry, store=store),
+            {"kind": "owner_portfolio"}, session, turn,
+            {"message": "Observed progress.", "context_handoff": request}, {}, execution_allowed=lambda: True,
+        )
+
+    # A matching alias alone cannot authorize a reminder.
+    assert inspect("2026-01-01T13:00:00Z")["followup_key"] == key
+    with pytest.raises(ValueError, match="Core Todo authority unavailable") as refusal_error:
+        remind()
+    assert isinstance(refusal_error.value.__cause__, LocalCoordinationAuthorityUnavailable)
+    refusal = send_from_chat()
+    assert refusal["message"] == "Observed progress.\n\n" + _NOT_DELIVERED
+    assert "context_handoff_receipt" not in refusal and "context_execution" not in refusal
+    assert "canonical" not in refusal["message"] and "ginst_" not in refusal["message"]
+    assert not list((_root(root) / "followups").glob("*.json"))
+    transition_goal_acceptance_lifecycle(
+        runtime_root=root, goal_id="goal-a", operation_id="bind-followup",
+        transition={"kind": "bind_existing", "goal_ref": receipt["goal_ref"]},
+    )
+    assert inspect("2026-01-01T12:59:59Z")["bucket"] == "active_healthy"
+    with pytest.raises(ValueError, match="no longer needs"):
+        remind()
+    assert not list((_root(root) / "followups").glob("*.json"))
+    assert inspect("2026-01-01T13:00:00Z")["followup_key"] == key
+    delivered = send_from_chat()
+    assert delivered["context_execution"] == {"submitted": False}
+    assert delivered["context_handoff_receipt"]["followup_key"] == key
+    assert not delivered["context_handoff_receipt"]["replayed"]
+    assert remind()["replayed"]
+    assert len(list((_root(root) / "followups").glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_revised_partial_return_resets_followup_clock(tmp_path, monkeypatch, provider):
+    from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.manager_context.roundtrip import drain, report
+    from loopx.control_plane.collaboration import inbox, request_control_source
+    from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, root, _ = promoted_create_fixture(tmp_path, provider=provider, registered_agents=["worker"])
+    registry = tmp_path / "source.json"
+    _write_source_registry(registry, [("goal-a", "ginst_" + "a" * 32)], runtime_root=root)
+    monkeypatch.setattr(tracking, "_now", lambda: "2026-01-01T00:00:00Z")
+    monkeypatch.setattr(request_control_source, "_now", lambda: "2026-01-01T01:00:00Z")
+    store, session, turn, receipt, revised = _revise_handoff(root, registry)
+    rid, ref = receipt["request_id"], receipt["goal_ref"]
+    sid = session["session_id"]
+    transition_goal_acceptance_lifecycle(
+        runtime_root=root, goal_id="goal-a", operation_id="bind-followup",
+        transition={"kind": "bind_existing", "goal_ref": ref},
+    )
+    monkeypatch.setattr(inbox, "_now", lambda: "2026-01-01T02:00:00Z")
+    acknowledge(root, "goal-a", "worker", rid, "adopt", "Check revised task", registry=registry,
+                caller_goal_ref=ref, request_revision=2, request_revision_digest=revised["revision_digest"])
+
+    def inspect(at):
+        monkeypatch.setattr(tracking, "_now", lambda: at)
+        page = query(root, registry, goal_ids=["goal-a"], owner_scope=True,
+                     source_session_id=sid, channel_id="manager", source_store=store)
+        row, = tracking.followthrough_page(root, page, session_id=sid, channel_id="manager", source_store=store)
+        return row["followthrough"]
+
+    key = inspect("2026-01-01T14:00:00Z")["followup_key"]
+    assert key == rid + ".2.in_flight"
+
+    def remind():
+        return deliver(root, registry, session=session, turn=turn, source_store=store,
+                       request={"goal_id": "goal-a", "agent_id": "worker", "followup_key": key})
+
+    store.update_turn(sid, turn["turn_id"], status="completing",
+                      response={"message": "Delivered.", "context_handoff_receipt": receipt})
+    store.finalize_managed_turn_completion(sid, turn["turn_id"])
+    monkeypatch.setattr(inbox, "_now", lambda: "2026-01-01T15:00:00Z")
+    report(root, "goal-a", "worker", rid, "conclusion", "Implementation ready.", registry=registry,
+           caller_goal_ref=ref, request_revision=2,
+           remaining_work={"summary": "Validate the fix", "resume_when": "Package available"})
+    # The partial result is already progress before local Chat delivery.
+    assert inspect("2026-01-01T15:00:00Z")["bucket"] == "active_healthy"
+    with pytest.raises(ValueError, match="no longer needs"):
+        remind()
+    assert drain(root, registry, store, lambda *_: pytest.fail("Unexpected external delivery")) == 1
+    assert inspect("2026-01-02T02:59:59Z")["bucket"] == "active_healthy"
+    with pytest.raises(ValueError, match="no longer needs"):
+        remind()
+    assert not list((_root(root) / "followups").glob("*.json"))
+    assert inspect("2026-01-02T03:00:00Z")["followup_key"] == key
+    assert not remind()["replayed"]
+    assert remind()["replayed"]
+    assert len(list((_root(root) / "followups").glob("*.json"))) == 1
+
+
+def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tmp_path, monkeypatch):
+    from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.manager_context.roundtrip import report
+    from loopx.control_plane.collaboration import goal_instance_scope as gis
+
+    inst_a = "ginst_" + "a" * 32
+    inst_hist = "ginst_" + "b" * 32
+    inst_mismatch = "ginst_" + "c" * 32
+    inst_other = "ginst_" + "d" * 32
+    root = tmp_path / "runtime"
+    registry = tmp_path / "registry.json"
+    _write_source_registry(registry, [("goal-a", inst_a)], runtime_root=root)
+
+    _, _, _, ctrl_receipt, revised = _revise_handoff(root, registry)
+    ctrl_rid = ctrl_receipt["request_id"]
     acknowledge(
         root, "goal-a", "worker", ctrl_rid, "adopt", "Accepted",
         registry=registry, caller_goal_ref=ctrl_receipt["goal_ref"],

@@ -120,6 +120,7 @@ export class Scheduler {
       return;
     }
     if (ev.type === 'thread.updated') {
+      if (ev.data.schedulesChanged === true) this.changed();
       if (this.quietArchives.has(ev.threadId)) this.archiveQuiet(ev.threadId);
       void this.followUps();
     }
@@ -506,6 +507,10 @@ export class Scheduler {
     return { description: describeCron(fields), fires };
   }
 
+  private checkTarget({ mode, threadId, enabled }: ScheduleRecord): void {
+    if (enabled && mode === 'same' && threadId) this.manager.requireSourceAvailable(threadId);
+  }
+
   async create(input: Record<string, unknown>): Promise<ScheduleView> {
     this.rejectRunCount(input);
     const now = new Date().toISOString();
@@ -539,6 +544,7 @@ export class Scheduler {
       createdAt: now,
       updatedAt: now,
     };
+    this.checkTarget(record);
     this.store.createSchedule(record);
     this.changed();
     return this.view(id);
@@ -555,7 +561,7 @@ export class Scheduler {
     }
     let agent = current.agent;
     if (input.agent !== undefined) agent = patch.agent = this.agent(input.agent);
-    if (input.cwd !== undefined && !('threadId' in input && input.threadId !== undefined)) patch.cwd = this.cwd(input.cwd);
+    if (input.cwd !== undefined && input.threadId == null) patch.cwd = this.cwd(input.cwd);
     if (input.cron !== undefined) {
       this.fields(input.cron);
       patch.cron = (input.cron as string).trim();
@@ -582,6 +588,7 @@ export class Scheduler {
     }
     if (input.permissionMode !== undefined) patch.permissionMode = this.permission(agent, input.permissionMode);
     if (input.enabled !== undefined) patch.enabled = input.enabled === true;
+    this.checkTarget({ ...current, ...patch });
     this.store.updateSchedule(id, patch);
     this.changed();
     return this.view(id);

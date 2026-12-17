@@ -9,7 +9,7 @@
  *   a declared acceptance gap remains, or open todos still wait.
  * - Derives observed liveness exclusively from `hostTurns` (`turn_open`), never from stored status.
  */
-import type { AcceptanceTreeView, Contract, Observation } from './acceptance';
+import { gateCounts, type AcceptanceTreeView, type Contract, type Observation } from './acceptance';
 import type { LoopxGoalDetail } from './goal-detail';
 import { isPlaceholderGoalText } from './goal-summary';
 import { countHostTurnStates, type LoopxGoal } from './status';
@@ -97,15 +97,7 @@ function summarizeBasis(
 } {
   // 1. Prefer AcceptanceTree gates when configured.
   if (tree && tree.gates.length > 0) {
-    const total = tree.gates.length;
-    let passed = 0;
-    let failed = 0;
-    let unverified = 0;
-    for (const gate of tree.gates) {
-      if (gate.verdict === 'passed') passed += 1;
-      else if (gate.verdict === 'failed') failed += 1;
-      else unverified += 1;
-    }
+    const { passed, failed, total, unverified } = gateCounts(tree);
     return {
       basis: 'acceptance_gates',
       completed: passed,

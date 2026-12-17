@@ -134,6 +134,18 @@ related source, note and evidence fields without replaying the outcome's inline
 requirements. An unmet or stale review stays visible before its explanation
 is opened. Agent review still does not establish independent acceptance.
 
+The local managed opening can move an acceptance list over 64,000 UTF-8
+bytes to a mandatory `read_before_work_command` against the same pinned
+request. Follow `next_command` through EOF before work. Keep the objective,
+gaps and revision in view. A file delta alone cannot establish that the
+model retained a prior read. Recover missing requirements from this Turn
+or hold dependent work. Remote sandboxes keep their existing delivery path.
+
+本机托管会话可把超过 64,000 字节的验收列表移至同一份快照的必读命令。
+工作前须按 `next_command` 读完，目标、缺口和修订仍在首包中。文件差分
+不能证明模型记住了上轮内容。缺项从本轮快照恢复，恢复失败时暂停依赖它的工作。
+远程沙箱沿用原读取方式。
+
 In the first read, an unexpanded outcome can use the parent of its selected
 `id` JSON pointer to locate supporting material. The planner omits a separate
 address only when it exactly matches that parent and the pinned instructions
@@ -212,8 +224,8 @@ Todo `required_write_scopes` are omitted from default quota summaries,
 capability gates, action portfolios, and `selected_todo` projections so initial
 decision context stays compact without truncation pointers. Canonical Todo
 reads (`todo list`) retain the full declared scopes when explicitly inspected.
-The preference source's complete `current` view also stays in the initial read:
-corrections, retirement/expiry and empty replacements retain their provenance,
+The initial read covers the complete `current` preference view, including any
+[verified reuse](#native-preference-reuse) of unchanged items. Corrections, retirement/expiry and empty replacements retain their provenance,
 revision and advisory authority. This captured pre-work view does not replace the
 preference owner's fresh exact-scope read before a later preference-dependent
 external action, and neither delivery nor a preference grants authority.
@@ -436,7 +448,8 @@ activation defaults, saved files, Delta and full-read receipts are unchanged.
 包括较大的 scoped preferences，双方完整选中值均保留。历史和可选格式说明仍在
 同一捕获中按需展开。它是起始选读，不代表已读全部必要来源；依赖具体验收、证据或
 执行/结算契约前仍须完整读取。
-偏好来源的完整 `current` 视图也直接呈现：纠偏、退役/过期和空视图替换均保留
+首读覆盖完整的偏好 `current` 视图，可[复用已核实的不变条目](#native-preference-reuse)。
+纠偏、退役、过期和空视图替换均保留
 原来源、版本及 advisory 权限边界。本次捕获的工作前视图不能替代偏好 owner 要求的
 后续偏好相关外部动作前精确作用域新读；偏好及其交付均不授予权限。
 未知 schema 和过小引用预算保留既有路线；warm delta 的 `command` 仍读取原 wire delta，
@@ -976,6 +989,20 @@ epoch, and a matching digest of the current visible field. A revised field
 appears in full. Losing the observation restores the ordinary initial read.
 A saved delta on its own provides no evidence of model retention.
 
+<a id="native-preference-reuse"></a>
+**Native preference reuse.** A candidate preview leaves work unconfirmed.
+After a complete verified selection, the next guard may reference the exact
+advisory preference items if it binds that same Todo in that Turn. Normal work
+and replan use the same check. The registered source, scope, revision,
+instructions and active nonexpiring items must match. The guard still reads
+the provider and delivers current controls, status and settlement facts.
+Partial delivery, interruption or compaction discards the pending observation.
+
+候选预览不确认任务已读。只有完整核实选读内容后，下一次检查在同一轮绑定了
+同一任务，才可引用未变的偏好条目。普通工作和重规划共用校验，来源、范围、
+版本、指引和有效且无到期时间的条目都须匹配。仍需新读提供方并交付当前控制
+条件、状态和结算信息。缺页、中断或上下文压缩时不能沿用这份预览。
+
 A ready native Turn can use the same observation for an unchanged
 `vision_authoring` body already delivered in this task and epoch. The initial
 read marks its exact current address and still delivers this Turn's
@@ -1069,6 +1096,52 @@ available through the same progressive reader, without a full-read obligation.
 Each base is a full saved version,
 so selective reading never creates a requirement to replay a chain of deltas.
 
+Managed Turns and verified native Quota Markdown openings share one Inbox
+reader. Read new and changed messages. Revisit older items as needed.
+On a bound Quota work or review Turn, repeat the original Markdown
+`manager-inbox read --attention-only` command with `--confirm-read <read_confirmation>`
+after reading the entire opening. A stale or repeated confirmation fails.
+JSON, explicit cursor and exact request reads keep their existing scope.
+
+Before a managed member chooses a Todo, a local reader can show the same
+incoming request summaries and relevant Goal requirements across executors.
+Large selections link to a private copy of the filtered choices. The member
+can read supporting details by pointer. Selection leaves the full Inbox read
+and a fresh Quota decision for the chosen Todo in place. Remote observers
+receive no local capture paths.
+
+For an idle member, Quota and Turn both prefer an incoming request revision
+that has not yet reached its recipient over older pending requests. A member
+whose ordinary attempts are all held can review that request without
+restarting the held work. A runnable sibling still goes first. Delivery
+alone does not confirm a complete read or accept work.
+
+The initial Inbox Markdown stays within 5,000 bytes. A local managed Codex
+session with the native output budget can read subsequent pages of up to
+64,000 bytes, including the JSON wrapper. A smaller or unverified budget
+keeps the short reader. Recover a truncated range from the same capture.
+
+On managed Codex, return the current
+`read_confirmation` as `inbox_read` in the final JSON. Omit it when unsure.
+Only a successful original Turn or deliberate wait can confirm the read.
+A host fetch, failed validation or replay cannot. A read never adopts a
+request, returns an answer or consumes a peer result.
+
+The private checkpoint holds version digests for this Goal lifetime, member
+and host session. Compaction does not reset it. A missing checkpoint
+requires a fresh read. The current agenda still includes unfinished work.
+For older rows substitute `previously_read.index_pointer` into
+`previously_read.select_command`, then select the desired row's pointer.
+Check the digest and read the full current row before using it, including
+this Turn's peer token. A changed brief, status, linked work or result
+requires attention again. Token rotation alone does not.
+
+File comparison has a separate Inbox cursor. When a delta's base is
+uncertain, recover the current view first. For a row marked with
+`supporting_material_pointer`, use the current
+`context_details.command_template`. Verify the source digest, follow
+selected pages through EOF and apply that page's shared guidance.
+Never repeat the Inbox read to recover a page.
 The model chooses the changes and details its current decision needs. It must
 understand applicable Goal intent, acceptance criteria, constraints and stops
 before dependent work, and the relevant operation/settlement contract before
@@ -1411,6 +1484,35 @@ SSH Goal 使用 `--runtime-profile codex_app_ssh_goal` 生成 context-config 和
 基线缺失、损坏、不安全或不兼容时回退当前完整文件入口；超出 JavaScript 精确范围的
 整数也回退，以保留原值。每个基线都是完整保存版本，无须因选读而重放差分链。
 
+托管 Turn 与已核验身份的原生 Quota 共用收件箱读取逻辑。新增和变更消息必读，
+已读消息可按需回看。Quota 的 Markdown 视图全部读完后，用原来的
+`manager-inbox read --attention-only` 命令追加 `--confirm-read <read_confirmation>` 确认。
+过期或重复确认会被拒绝。JSON、指定游标和按请求编号读取沿用原范围。
+
+成员空闲时，Quota 和 Turn 都优先处理还没交给接收方的新委派或新修订。
+如果原有任务都在等待，成员可以单独复盘新委派，原任务保持等待。
+还有可执行任务时，先按原规则选题。送达和确认读完、接单分别记录。
+
+收件箱 Markdown 首屏仍限 5,000 字节。确认支持原生输出预算的本地托管 Codex
+会话可按每页最多 64,000 字节读取后续内容，包含 JSON 封装。预算较小或无法核实时
+沿用小页。如果输出被截断，从同一份快照补读缺失的范围。
+
+托管 Codex 全部读完后，
+在最终 JSON 的 `inbox_read` 字段填入本轮的 `read_confirmation`。没有读完或
+不确定就省略。只有原轮次成功提交或明确选择等待时才记录已读。后台预取、
+校验失败和重放都不会标记已读。已读不代表接单、答复或采纳同伴的交付。
+
+已读记录仅保存消息版本摘要，按目标实例、成员和宿主会话隔离。上下文压缩不会
+重置已读状态。记录缺失时重新阅读。未完成的工作仍在本轮待办里。查旧消息时，
+将 `previously_read.index_pointer` 代入 `previously_read.select_command`，
+再用索引里的指针选读原文。处理前核验摘要并读完本轮完整记录，包括同伴回传
+的本轮凭据。委派要求、状态、关联工作或回传变化时重新列为必读。仅凭据轮换
+不触发重读。
+
+收件箱的文件差分另有独立游标。无法确认差分基线时，先恢复本轮视图。
+处理带有 `supporting_material_pointer` 的记录前，先把指针代入本轮
+`context_details.command_template`，核验原文摘要，读完选中行的全部分页，并应用
+所在页的共享指引。恢复分页时不要再次调用收件箱读取命令。
 模型自主选择本次决策需要的变化和详情：依赖性工作前理解适用的 Goal 意图、验收标准、
 约束及停止条件，执行副作用前理解相关操作/结算契约，验证时按需查证材料。
 不要求把整包、基线或差分读完才能工作。压缩后仅从同一当前捕获恢复缺失的必要事实，
@@ -1520,15 +1622,19 @@ Admission and accounting retain their registry/runtime route checks.
 The existing page envelope keeps the original `sha256` and adds
 `selected_pointers` and `selection_sha256`. Concatenated `content` is a
 `context_capture_selection_v1` object with `selections: [{pointer, value}]`.
-Large, unsplit native work openings can use `context_capture_selection_v2` when
-its encoding is smaller. Each selection carries a prefix index, the rest of the
-absolute pointer, its value, and any presentation metadata. The observed view
-and its same-capture fallback choose their layouts independently against the
-opening threshold. Each reference pins its own encoding and view digest.
-Explicit selections and list
-reads keep their existing formats. For a reader that cannot open the packed
-reference, use `recovery.command --select` on the original capture from offset
-zero.
+Large pinned native selections for normal work, candidate selection and replan
+can use `context_capture_selection_v2` when its encoding is smaller. This also
+applies to a linked remainder or the ordinary reader when a split cannot fit.
+Keep the assembled content until decoded. Check each document's
+`schema_version` before mapping its rows, including a linked remainder or
+a recovery read. Read v1 rows by `pointer` and `value`. For each v2 row
+`[i, suffix, value, metadata?]`, recover the pointer with
+`pointer_prefixes[i] + suffix` and preserve the optional presentation metadata.
+The observed view and its same-capture fallback choose their layouts
+independently against the opening threshold. Each reference pins its own
+encoding and view digest. Explicit selections and list reads keep their existing
+formats. For a reader that cannot open the packed reference, use
+`recovery.command --select` on the original capture from offset zero.
 Its offsets, total bytes and EOF describe only that derived view. Follow
 `next_command`, which retains both hashes and the exact selection; a nonzero
 offset requires `--selection-sha256`. The reader verifies both hashes, preserves
@@ -1604,7 +1710,13 @@ pointer 从原始摘要绑定的 capture 批量读取详情。提供已有 `--ca
 
 分页保留原始 `sha256`，新增 `selected_pointers` 与 `selection_sha256`。
 拼接 `content` 后得到带 `selections: [{pointer, value}]` 的
-`context_capture_selection_v1`；偏移、总字节数与 EOF 仅描述此派生视图。
+`context_capture_selection_v1`。普通工作、候选选择和重规划的大型原生首读
+在更短时可用 `context_capture_selection_v2`，包括拆分后的剩余内容和无法
+拆分时的原选读。解码完成前保留拼接好的内容，先检查每份文档的
+`schema_version` 再处理各行。首段、剩余内容和同一来源的恢复读取可分别
+采用不同格式。v1 按 `pointer`、`value` 取值。v2 的每行是
+`[i, suffix, value, metadata?]`，用 `pointer_prefixes[i] + suffix` 还原路径，
+保留原值和可选的呈现信息。偏移、总字节数与 EOF 仅描述此派生视图。
 沿 `next_command` 继续，它保留两个摘要及精确路径；非零偏移必须携带
 `--selection-sha256`。读取器校验两者，保留包括大整数在内的原 JSON 值，
 不准入、不结算、不查询实时 Goal。选择模式依赖已有 typed runtime；普通全量

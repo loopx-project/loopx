@@ -315,6 +315,42 @@ def test_failed_view_does_not_replace_an_existing_release(publication, tag):
     assert not any("--clobber" in call for call in state["calls"])
 
 
+def test_frontend_batch_checks_committed_bytes_and_names(tmp_path, monkeypatch):
+    from scripts import runtime_artifact as builder
+
+    raw = {"space 文件.js": b"first\nsecond\n", "empty.ts": b"", "image.png": b"\0\r\n\xff"}
+    odd = {} if os.name == "nt" else {"two\nlines.ts": b"not two requests"}
+    for name, data in {**raw, **odd}.items():
+        (tmp_path / name).write_bytes(data)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "-c", "core.autocrlf=false", "add", "--", *raw, *odd], cwd=tmp_path, check=True)
+    tree = subprocess.check_output(["git", "write-tree"], cwd=tmp_path, text=True).strip()
+    (tmp_path / "empty.ts").write_bytes(b"local change")
+    expected = {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()}
+    run = subprocess.run
+    calls = []
+
+    def record(argv, **kwargs):
+        calls.append(argv)
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    assert builder.changed_frontend_input(tmp_path, tree, expected) is None
+    assert len(calls) == 1
+    assert "-z" not in calls[0] and "-Z" not in calls[0]
+    for invalid in (None, False, []):
+        with pytest.raises(ValueError, match="frontend digest map"):
+            builder.changed_frontend_input(tmp_path, tree, invalid)
+    with pytest.raises(ValueError, match="Invalid frontend input path"):
+        builder.changed_frontend_input(tmp_path, tree, {"empty.ts\0other": expected["empty.ts"]})
+    for name, data in odd.items():
+        special = {name: hashlib.sha256(data).hexdigest(), **expected}
+        assert builder.changed_frontend_input(tmp_path, tree, special) is None
+    for name, data in [("image.png", b"\0\n\xff"), ("empty.ts", b"local change"), ("missing", b"")]:
+        changed = {**expected, name: hashlib.sha256(data).hexdigest()}
+        assert builder.changed_frontend_input(tmp_path, tree, changed) == name
+
+
 @pytest.mark.parametrize("channel", ["main", "stable"])
 @pytest.mark.parametrize("supported", [True, False], ids=["supported-default", "unqualified-default"])
 def test_builder_qualifies_committed_default_before_writing_artifacts(tmp_path, monkeypatch, channel, supported):
@@ -324,7 +360,11 @@ def test_builder_qualifies_committed_default_before_writing_artifacts(tmp_path, 
     root.mkdir()
     for name in builder.PATHS:
         path = root / name
-        if name in {"loopx", "scripts", "skills", "docs", "man", "examples", "apps/presentation", ".github"}:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if name.endswith("/src/loopx_codex_provider_routing"):
+            path.mkdir()
+            (path / "native.py").write_text("# committed provider")
+        elif name in {"loopx", "scripts", "skills", "docs", "man", "examples", "apps/presentation", ".github"}:
             path.mkdir(parents=True, exist_ok=True)
             (path / "fixture.txt").write_text("public fixture", encoding="utf-8")
         else:
@@ -343,8 +383,13 @@ def test_builder_qualifies_committed_default_before_writing_artifacts(tmp_path, 
     (root / "loopx/fixture.txt").write_text("uncommitted runtime", encoding="utf-8")
     # Frontend qualification is independent; archive and descriptor creation
     # still execute through the real committed-source builder below.
+    inputs = {"loopx/fixture.txt": hashlib.sha256(b"uncommitted runtime").hexdigest()}
     monkeypatch.setattr(builder, "validate_bundle", lambda *_a, **_kw: {
-        "source_revision": revision, "source_files": {}, "files": {"index.html": "fixture"}})
+        "source_revision": revision, "source_files": inputs, "files": {"index.html": "fixture"}})
+    with pytest.raises(ValueError, match="Frontend input differs from committed source: loopx/fixture.txt"):
+        builder.build(root, tmp_path / "rejected", repository="loopx-project/loopx", channel=channel)
+    assert not (tmp_path / "rejected").exists()
+    inputs["loopx/fixture.txt"] = hashlib.sha256(b"public fixture").hexdigest()
 
     def observe(source: Path) -> dict:
         assert source != root
@@ -377,6 +422,10 @@ def test_builder_qualifies_committed_default_before_writing_artifacts(tmp_path, 
     assert runtime.stat().st_size == descriptor["size"]
     assert descriptor["default_contract"] == PUBLIC_DEFAULT_CONTRACT
     with tarfile.open(runtime, "r:gz") as archive:
+        provider = "packages/loopx-codex-provider-routing"
+        assert archive.extractfile(f"{provider}/src/loopx_codex_provider_routing/native.py").read() == b"# committed provider"
+        assert archive.getmember(f"{provider}/pyproject.toml").isfile()
+        assert archive.getmember(f"{provider}/README.md").isfile()
         identity = archive.extractfile("runtime-artifact.json")
         assert identity is not None
         assert json.load(identity)["default_contract"] == descriptor["default_contract"]

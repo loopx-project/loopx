@@ -5,7 +5,8 @@ import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from ..command_invocation import cli_option_args, loopx_cli_argv
+from ..cli_rollout import turn_rollout_identity_fields
+from ..command_invocation import cli_option_args, loopx_cli_argv, route_next_action_command
 from ..control_plane.todos.contract import decision_scope_metadata_value
 from ..file_lock import lock_timeout_error_fields
 from .todo_argument_validation import TODO_OPTION_FIELDS
@@ -155,7 +156,6 @@ def todo_error_payload(
                 "status",
                 "failure_kind",
                 "reason_code",
-                "reason",
             }:
                 payload[key] = value
     elif isinstance(exc, TodoExternalWaitAuthoringError):
@@ -167,7 +167,14 @@ def todo_error_payload(
 
         if isinstance(exc, PlanningBatchCommandError) and exc.payload:
             payload.update(exc.payload)
+    if payload.get("next_action_command"):
+        payload.setdefault("reason", payload["error"])
     _route_native_recovery(payload, args, registry_path=registry_path, runtime_root_arg=runtime_root_arg)
+    route_next_action_command(payload, [
+        *loopx_cli_argv(), *cli_option_args("--registry", registry_path),
+        *(cli_option_args("--runtime-root", runtime_root_arg) if runtime_root_arg is not None else ()),
+        "--format", "json",
+    ])
     return payload
 
 
@@ -197,11 +204,8 @@ def append_todo_rollout_event(
         or (payload.get("idempotent_replay") and not turn_instance_id)
     ):
         return
-    goal_ref = (
-        payload.get("goal_ref")
-        if isinstance(payload.get("goal_ref"), Mapping)
-        else None
-    )
+    raw_goal_ref = payload.get("goal_ref")
+    goal_ref = raw_goal_ref if isinstance(raw_goal_ref, Mapping) else None
     append_cli_rollout_event(
         payload,
         registry_path=registry_path,
@@ -248,15 +252,11 @@ def append_todo_rollout_event(
             ),
         },
         idempotency_fields=(
-            [
-                "goal_id",
-                "event_kind",
-                "agent_id",
-                "todo_id",
-                "run_id",
-                *(["goal_ref"] if goal_ref is not None else []),
-                *(["status"] if terminal_closeout else []),
-            ]
+            turn_rollout_identity_fields(
+                goal_ref=goal_ref,
+                include_todo=True,
+                include_status=terminal_closeout,
+            )
             if turn_instance_id
             else None
         ),

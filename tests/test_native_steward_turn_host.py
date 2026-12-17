@@ -176,6 +176,8 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     response = finished["response"]
     native = response["native_loopx"]
     assert native["status"] == "stopped" and native["result_kind"] == "wait", native
+    if observation:
+        assert native["task_read_only"] is True
     assert native["effects"]["host_invoked"]
     assert not native["effects"]["state_written"] and not native["effects"]["quota_spent"]
     if observation:
@@ -193,6 +195,68 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     assert other_sessions
     for other in other_sessions:
         assert service.inspect(other["session_id"], operation_id="observe")["turn"] is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_path, monkeypatch, provider):
+    from loopx.chat_agent import CodexChatAgentError
+
+    service, session, actor, todo, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider=provider, validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Recorded one observation.", "next_action": "Continue observing."})
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packages/loopx-codex-provider-routing/src"))
+    from loopx_codex_provider_routing import native
+
+    owner = native.NativeAccounts(tmp_path / "owner")
+    owner.root.mkdir(parents=True, mode=0o700)
+    state = owner._load()
+    state["policy"].update(enabled=True, slots=["first", "second"])
+    state.update(adapter={"profile": {"home": str(session["codex_home"])}}, action="ready")
+    native.atomic(owner.path, state)
+    monkeypatch.setattr(native, "NativeAccounts", lambda root: owner)
+
+    def status(_adapter, operation):
+        assert operation == "status"
+        if sample == "timeout":
+            raise TimeoutError()
+        return dict(current_login_matches=sample != "mismatch",
+                    recovery_required=None if sample == "unknown" else sample == "recovery",
+                    selection_revision="" if sample == "missing-revision" else slot,
+                    active_slot=None if sample == "missing-slot" else slot)
+
+    owner.transport = status
+    sid = session["session_id"]
+    for sample, slot, expected in (
+        ("first", "first", ["thread/resume", "turn/start"]),
+        ("warm", "first", ["turn/start"]),
+        ("timeout", "first", []),
+        ("mismatch", "first", []),
+        ("recovery", "first", []),
+        ("unknown", "first", []),
+        ("missing-revision", "first", []),
+        ("missing-slot", "first", []),
+        ("pending", "first", []),
+        ("interrupted", "first", []),
+        ("recovered", "second", ["thread/resume", "turn/start"]),
+    ):
+        state["action"] = "handoff_interrupted" if sample == "interrupted" else "ready"
+        state["intent"] = {"target": "second"} if sample == "pending" else None
+        native.atomic(owner.path, state)
+        offset = capture.stat().st_size
+        args = dict(agent_id=actor["agent_id"], operation_id=sample, todo_id=todo)
+        if not expected:
+            with pytest.raises(CodexChatAgentError) as failure:
+                service.submit(sid, **args)
+            assert failure.value.error_code == "model_auth_unavailable"
+            assert not steward[0].load_session(sid)["active_turn_id"]
+        else:
+            submitted, created = service.submit(sid, **args)
+            assert created
+            assert finish(steward[1], submitted)["response"]["native_loopx"]["effects"]["host_invoked"]
+        calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+        assert [row["method"] for row in calls if row["method"] in ("thread/resume", "turn/start")] == expected
+        assert steward[0].load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
 
 
 def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch):
@@ -566,6 +630,99 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", next_todo)["todo"]["status"] == "open"
 
 
+def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch):
+    """Use the real Quota, Chat and settlement. The synthetic host returns an inadmissible delivery."""
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.runtime.time import parse_timestamp
+
+    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, "sqlite")
+    store, runtime, *_ = steward
+    sid = row["session_id"]
+    assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"],
+                          execution_replan_after_turns=1, execute=True)["ok"]
+    first, _ = service.submit(sid, agent_id=owner["agent_id"], operation_id="first", todo_id=task)
+    assert finish(runtime, first)["response"]["native_loopx"]["status"] == "committed"
+    cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+        "--text", "Check the successor.", "--action-kind", "validate",
+        "--claimed-by", owner["agent_id"], "--execute")
+    service.configure_continuation(sid, agent_id=owner["agent_id"], continue_goal=True)
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    pending = continuation.advance_idle_session(service, actor)
+    assert pending and pending["client_turn_id"].startswith("managed.replan.")
+    done = finish(runtime, pending)
+    receipt = done["response"]["native_loopx"]
+    assert receipt["result_kind"] == "wait" and not receipt["effects"]["quota_spent"]
+    count = capture.stat().st_size
+    # Rechecking immediately before the deadline cannot duplicate the attempt.
+    end_ms = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    now_ms = end_ms + 59_999
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
+    status = continuation.continuation_status(runtime, store.load_session(sid))
+    assert status["state"] == "scheduled"
+    assert status["next_eligible_at_ms"] == end_ms + 60_000
+
+    def preview():
+        return service.prepare_continuation(sid, agent_id=owner["agent_id"])["continuation"]
+
+    # An enrollment check must not replace a retained deadline with "eligible".
+    assert preview() == status
+    assert capture.stat().st_size == count
+    _, guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
+    obligation = guard["replan_action_packet"]["obligation_id"]
+    operation = pending["client_turn_id"].removeprefix("managed.")
+
+    def recheck(*, previous=done, current=guard, result=receipt, requested=obligation, waits=1):
+        turn = {**previous, "response": {"native_loopx": result}}
+        return continuation.scheduled_followup(actor, current, turn, operation=operation,
+                                                 obligation=requested, wait_count=waits)
+
+    assert recheck(waits=18) == {"recheck_after_seconds": 3600}
+    assert not recheck(requested="changed")
+    assert not recheck(previous={**done, "_automatic_continuation": False})
+    assert not recheck(previous={**done, "session_id": "another"})
+    assert not recheck(result={**receipt, "replayed": True})
+    assert not recheck(result={**receipt, "effects": {**receipt["effects"], "state_written": True}})
+    assert not recheck(result={**receipt, "quota_slot_spend_count": 1})
+    # Rewriting even one action bit on the dry-run packet must fail its signature.
+    with pytest.raises(ValueError, match="content integrity mismatch"):
+        recheck(current={**guard, "should_run": False})
+    assert capture.stat().st_size == count
+    now_ms = end_ms + 60_000
+    resumed = continuation.advance_idle_session(service, actor)
+    assert resumed["client_turn_id"] == pending["client_turn_id"] + ".review.1"
+    assert resumed["loopx_request"]["todo_id"] is None
+    second = finish(runtime, resumed)["response"]["native_loopx"]
+    assert second["receipt"]["lineage"] == receipt["receipt"]["lineage"]
+    assert second["receipt"]["turn_key"] != receipt["receipt"]["turn_key"]
+    assert not second["effects"]["quota_spent"] and not second["effects"]["state_written"]
+    from unittest.mock import patch
+    from loopx.control_plane.turn_driver import loop_controller
+
+    # Both waits must be qualified against the same current Quota snapshot.
+    with patch.object(loop_controller, "_controller_result", wraps=loop_controller._controller_result) as calls:
+        assert continuation.advance_idle_session(service, actor) is None
+        assert sum(c.args[0] == "scheduled_followup" for c in calls.call_args_list) == 1
+    status = continuation.continuation_status(runtime, store.load_session(sid))
+    assert status["next_eligible_at_ms"] >= end_ms + 120_000
+    now_ms = status["next_eligible_at_ms"] + 1
+    assert preview()["state"] == "eligible"
+    assert continuation._pending_replan(service, actor, guard, obligation) == operation + ".review.2"
+
+    # A valid last wait cannot erase an earlier conflicting effect.
+    changed = {**receipt, "effects": {**receipt["effects"], "state_written": True}}
+    broken = {**done, "response": {"native_loopx": changed}}
+    reader = store.turn_for_client
+    monkeypatch.setattr(store, "turn_for_client",
+                        lambda session, client: broken if client == pending["client_turn_id"] else reader(session, client))
+    assert continuation._pending_replan(service, actor, guard, obligation) is None
+    assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "blocked"
+    assert preview()["state"] == "blocked"
+    assert not store.queued_turns(sid)
+
+
 def linked_goal_registry(source_controller, tmp_path):
     source_root, source_registry = source_controller.coordination_runtime_root, source_controller.registry_path
     source = json.loads(source_registry.read_text())
@@ -739,6 +896,34 @@ def test_managed_postcondition_checks_complete_source_before_argv(steward, tmp_p
     assert capture.read_bytes() == after
 
 
+def test_managed_monitor_pins_one_runtime_revision_per_session(steward, tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+    from loopx.control_plane import effect_runtime
+
+    _, first, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
+    second, _ = runtime.open_session(
+        goal_id=actor["goal_id"], agent_id="codex", work_dir=Path(goal["repo"]),
+        objective="Observe a separate session", mode="new", managed_agent_id=actor["agent_id"],
+    )
+    ids = {first["session_id"], second["session_id"]}
+    assert len(ids) == 2
+    before = capture.read_bytes()
+    with patch.object(effect_runtime, "_runtime_fingerprint", wraps=effect_runtime._runtime_fingerprint) as resolve:
+        assert not pump_managed_session_monitors(runtime)
+        assert all("session." + sid in runtime._steward_monitor_next_check for sid in ids)
+        assert not runtime._steward_monitor_failure_state
+        assert resolve.call_count == len(ids)
+        # A second, throttled tick must not resolve a revision or start a host.
+        assert not pump_managed_session_monitors(runtime)
+        assert resolve.call_count == len(ids)
+    assert capture.read_bytes() == before
+
+
 @pytest.mark.parametrize("provider", ["sqlite"])
 @pytest.mark.parametrize("goal_only", [False], ids=["todo"])
 def test_managed_turn_http_correlates_readback_without_accepting_commands(steward, tmp_path, monkeypatch, provider, goal_only):
@@ -783,7 +968,25 @@ def test_managed_turn_http_correlates_readback_without_accepting_commands(stewar
         assert not [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()
                     if json.loads(line)["method"] in {"thread/start", "turn/start"}]
         before = capture.read_bytes()
-        assert request()[1]["available"]
+        from unittest.mock import patch
+        from loopx.control_plane import effect_runtime
+
+        # Both GETs inspect the real provider. Keep the runtime revision local to one request.
+        with patch.object(effect_runtime, "_runtime_fingerprint", wraps=effect_runtime._runtime_fingerprint) as resolve:
+            assert request()[1]["available"]
+            assert resolve.call_count == 1
+            inspection = request(suffix="?agent_id=" + actor["agent_id"])[1]
+            assert resolve.call_count == 2
+        preview = {"agent_id": actor["agent_id"], "prepare_continuation": True}
+        assert inspection["can_prepare_continuation"] is True and inspection["continue_goal"] is False
+        assert request(preview, origin="https://foreign.example")[0] == 403
+        assert request({**preview, "workspace": "elsewhere"})[0] == 409
+        assert request({**preview, "agent_id": "another"})[0] == 409
+        status, prepared = request(preview)
+        assert status == 200 and prepared["session_id"] == session["session_id"]
+        assert not prepared["continuation"]["independent_worktree"]
+        assert not runtime.store.load_session(session["session_id"]).get("continue_goal")
+        assert capture.read_bytes() == before
         body = {"agent_id": actor["agent_id"], "operation_id": "http-original", "todo_id": todo_id}
         assert request(body, origin="https://foreign.example")[0] == 403
         assert request({**body, "validation_command": ["arbitrary-command"]})[0] == 409
@@ -967,17 +1170,56 @@ def test_new_native_user_gate_wins_immediately_before_app_server_dispatch(stewar
     assert not [row for row in calls if row["method"] == "turn/start"]
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
-def test_managed_host_does_not_borrow_another_execution_lease(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_preclaimed_task_uses_its_execution_lease_at_admission(steward, tmp_path, monkeypatch, provider, explicit):
+    service, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    _, runtime, *_ = steward
+    agent = actor["agent_id"]
+    target = ["--goal-id", actor["goal_id"], "--todo-id", todo_id]
+    cli(runtime, "handoff-mode", "set", "--goal-id", actor["goal_id"], "--mode", "hard_lease")
+    cli(runtime, "todo", "claim", *target, "--agent-id", agent, "--claimed-by", agent)
+    original = cli(runtime, "task-lease", "inspect", *target)["lease"]
+    before = capture.read_bytes()
+    accepted, created = service.submit(
+        session["session_id"], agent_id=agent, operation_id="consume-claim", todo_id=todo_id if explicit else None,
+    )
+    assert created
+    result = finish(runtime, accepted)["response"]["native_loopx"]
+    assert result.get("status") == "committed", result
+    assert result["receipt"]["lineage"]["todo_id"] == todo_id
+    assert result["quota_slot_spend_count"] == 1
+    assert result["effects"]["state_written"] and result["effects"]["quota_spent"]
+    assert sum(json.loads(row)["method"] == "turn/start" for row in capture.read_bytes()[len(before):].splitlines()) == 1
+    settled = cli(runtime, "task-lease", "inspect", *target)["lease"]
+    from loopx.control_plane.runtime.time import parse_timestamp
+    from loopx.control_plane.work_items.task_lease import DEFAULT_TASK_LEASE_TTL_SECONDS
+
+    duration = parse_timestamp(settled["expires_at"]) - parse_timestamp(accepted["created_at"])
+    assert duration.total_seconds() >= DEFAULT_TASK_LEASE_TTL_SECONDS - 1
+    assert settled["lease_epoch"] == original["lease_epoch"] + 1
+    assert settled["idempotency_key"] == accepted["loopx_request"]["turn_instance_id"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_managed_host_does_not_borrow_another_execution_lease(steward, tmp_path, monkeypatch, provider, explicit):
     service, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     original = cli(runtime, "task-lease", "acquire", "--goal-id", actor["goal_id"],
         "--todo-id", todo_id, "--owner", actor["agent_id"], "--idempotency-key", "another-execution")["lease"]
     before_calls = capture.read_bytes()
     accepted, _ = service.submit(session["session_id"], agent_id=actor["agent_id"],
-        operation_id="lease-conflict", todo_id=todo_id)
-    failed = finish(runtime, accepted)
-    assert failed["status"] == "failed"
+        operation_id="lease-conflict", todo_id=todo_id if explicit else None)
+    completed = finish(runtime, accepted)
+    if explicit:
+        assert completed["status"] == "failed"
+    else:
+        # Implicit selection can return a non-executable decision to the
+        # conversation. Completing that response must not execute the task.
+        result = completed["response"]["native_loopx"]
+        assert result["ok"] is False
+        assert not result["effects"]["host_invoked"] and not result["effects"]["quota_spent"]
     calls = [json.loads(row) for row in capture.read_bytes()[len(before_calls):].splitlines()]
     assert not [row for row in calls if row["method"] == "turn/start"]
     retained = cli(runtime, "task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", todo_id)

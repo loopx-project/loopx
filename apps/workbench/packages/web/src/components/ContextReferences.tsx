@@ -103,7 +103,7 @@ export function ReferencePicker({ source, scope = '', initialQuery, agents, onAg
   const tabs = [
     { id: 'threads' as const, label: t('references.tab.threads'), count: threads === null ? null : matches.length },
     { id: 'dirs' as const, label: t('references.tab.directories'), count: listing ? listing.directories.filter(dir => dir.name.toLowerCase().includes(filter)).length : null },
-    { id: 'agents' as const, label: t('references.tab.agents'), count: options.length },
+    ...(agents.length ? [{ id: 'agents' as const, label: t('references.tab.agents'), count: options.length }] : []),
   ];
   return <div className="reference-picker" onKeyDown={event => {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;

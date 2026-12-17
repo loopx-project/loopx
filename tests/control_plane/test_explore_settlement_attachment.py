@@ -158,7 +158,9 @@ def _write_attachment_turn_fixture(tmp_path, provider, kind):
                 "  <!-- loopx:todo todo_id=todo_fixture0002 status=open task_class=advancement_task priority=P2 -->",
             ),
         }
-    return _write_live_fixture(tmp_path, provider=provider, **extra)
+    # Only fresh dispatch selects among eligible Todos. Resume uses the original Turn key.
+    selection = ("--todo-id", "todo_fixture0001") if kind == "successor" else ()
+    return _write_live_fixture(tmp_path, provider=provider, **extra), selection
 
 
 @pytest.mark.parametrize(
@@ -188,7 +190,7 @@ def test_turn_inline_result_uses_existing_writeback_owner(tmp_path, provider, mo
         _completion_host_and_validation_scripts, _turn_run_once_completion_argv,
     )
 
-    project, runtime, registry = _write_attachment_turn_fixture(tmp_path, provider, kind)
+    (project, runtime, registry), selection = _write_attachment_turn_fixture(tmp_path, provider, kind)
     configure_goal(registry_path=registry, goal_id="loopx-turn-fixture", execute=True, explore_mode=mode)
     workspace = project / "host-workspace"
     workspace.mkdir()
@@ -236,7 +238,7 @@ def test_turn_inline_result_uses_existing_writeback_owner(tmp_path, provider, mo
     argv[command] = json.dumps([sys.executable, str(host_path)])
     state = project / ".codex/goals/loopx-turn-fixture/ACTIVE_GOAL_STATE.md"
     before_state = state.read_bytes()
-    result = subprocess.run([sys.executable, "-m", "loopx.cli", *argv],
+    result = subprocess.run([sys.executable, "-m", "loopx.cli", *argv, *selection],
                             capture_output=True, text=True, timeout=120)
     packet = json.loads(result.stdout)
     log = explore_result_log_path(runtime, "loopx-turn-fixture")
@@ -246,7 +248,10 @@ def test_turn_inline_result_uses_existing_writeback_owner(tmp_path, provider, mo
     )["todo"]
     if attachment == "invalid" or mode == "off" and attachment != "omitted":
         assert result.returncode != 0, packet
+        assert (workspace / "completion-artifact.txt").is_file(), packet
         assert isinstance(packet.get("error"), str) and packet["error"]
+        if attachment == "invalid":
+            assert "input_revision" in packet["error"]
         assert state.read_bytes() == before_state
         assert todo["status"] == "open" and todo["claimed_by"] == "codex-fixture"
         assert _spend_run_count(runtime, goal_id="loopx-turn-fixture") == 0
@@ -308,7 +313,7 @@ def test_turn_recovers_requested_delivery_from_original_run(
         _completion_host_and_validation_scripts, _turn_run_once_completion_argv,
     )
 
-    project, runtime, registry = _write_attachment_turn_fixture(tmp_path, provider, kind)
+    (project, runtime, registry), selection = _write_attachment_turn_fixture(tmp_path, provider, kind)
     configure_goal(registry_path=registry, goal_id="loopx-turn-fixture", execute=True, explore_mode="evidence")
     if with_yardstick:
         configure_goal(registry_path=registry, goal_id="loopx-turn-fixture",
@@ -376,7 +381,7 @@ def test_turn_recovers_requested_delivery_from_original_run(
     monkeypatch.setattr(result_writeback, "deliver_result_attachment", deliver)
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        rc = main(argv)
+        rc = main([*argv, *selection])
     failed = json.loads(output.getvalue())
     assert rc != 0 and failed["status"] == "failed", failed
     assert _spend_run_count(runtime, goal_id="loopx-turn-fixture") == 0

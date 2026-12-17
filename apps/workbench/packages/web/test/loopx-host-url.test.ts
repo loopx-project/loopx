@@ -78,10 +78,11 @@ test('remote host selection routes status, detail, tasks, original conversations
 
     assert.deepEqual(requested, [
       '/api/hosts/remote-box/proxy/loopx/status.json',
+      '/api/hosts/remote-box/proxy/loopx/goal-surfaces?goal_id=g-remote',
       '/api/hosts/remote-box/proxy/loopx/status.json?goal_id=g-remote',
       '/api/hosts/remote-box/proxy/loopx/status.json?goal_id=g-remote',
       '/api/hosts/remote-box/proxy/loopx/api/chat/sessions?goal_id=g-remote&managed_agent_id=emp-remote',
-      '/api/hosts/remote-box/proxy/loopx/api/chat/sessions?goal_id=g-remote&managed_agent_id=emp-remote',
+      '/api/hosts/remote-box/proxy/loopx/api/chat/sessions?goal_id=g-remote&managed_agent_id=emp-remote&session_id=sess-agy',
       '/api/hosts/remote-box/proxy/loopx/api/chat/sessions/sess-agy',
       '/api/hosts/remote-box/proxy/loopx/api/chat/sessions/sess-agy/oar-status',
     ]);

@@ -624,3 +624,66 @@ test('HistoryStore page turnIds omits null/empty entries and deduplicates repeat
     f.close();
   }
 });
+
+test('only invoke_subagent projects bounded metadata, including after reconnect and across tool updates', async () => {
+  const f = fixture();
+  try {
+    const project = (type: EventType, data: Record<string, unknown>) => f.store.history.projected(f.add('t', type, data));
+    f.add('t', 'turn.started', {});
+    const ordinary = project('tool.start', { id: 'shell', tool: 'shell', title: 'invoke_subagent', input: { Role: 'audit' } });
+    assert.deepEqual(Object.keys(ordinary.data).sort(), ['detail', 'id', 'title']);
+    assert.equal(project('tool.end', { id: 'shell', tool: 'invoke_subagent', status: 'completed' }).data.subagent, undefined);
+    assert.ok(!('subagents' in (await f.store.history.page('thread')).events.find(e => e.type === 'history.work')!.data));
+    const start = project('tool.start', { id: 'one', tool: 'invoke_subagent', title: 'private title',
+      input: { Role: '  audit ', TypeName: 'x'.repeat(90), Prompt: 'private prompt /home/example/secret.png' } });
+    assert.equal(start.data.tool, 'invoke_subagent');
+    assert.equal(start.data.subagent.role, 'audit');
+    assert.equal(start.data.subagent.typeName.length, 40);
+    assert.equal(start.data.subagent.status, 'in_progress');
+    const update = project('tool.update', { id: 'one', content: [{ type: 'content',
+      content: { type: 'text', text: '{"conversation_id":"session-01","other":"private"}' } }] });
+    assert.equal(update.data.subagent.conversationId, 'session-01');
+    const end = project('tool.end', { id: 'one', status: 'completed' });
+    assert.equal(end.data.subagent.status, 'completed');
+    assert.equal(end.data.tool, undefined);
+    for (let i = 0; i < 18; i++) {
+      project('tool.start', { id: String(i), tool: 'invoke_subagent', input: { Role: '/Users/example/private' } });
+      project('tool.end', { id: String(i), status: i ? 'cancelled' : 'failed', output: 'prose conversationId: forbidden' });
+    }
+    const page = await f.store.history.page('thread');
+    const calls = page.events.find(e => e.type === 'history.work')!.data.subagents;
+    assert.equal(calls.length, 16);
+    assert.deepEqual(calls[0], { callId: 'one', role: 'audit', typeName: 'x'.repeat(40), conversationId: 'session-01',
+      status: 'completed', startedAt: start.ts, updatedAt: end.ts });
+    assert.equal(calls[1].status, 'failed');
+    assert.equal(calls[2].status, 'cancelled');
+    assert.doesNotMatch(JSON.stringify([start, update, end, page]), /private|secret|Prompt|forbidden|\/Users/);
+  } finally { f.close(); }
+});
+
+test('typed ACP calls keep per-turn identity across reconnects without exposing raw tool output', async () => {
+  const { mapAcpUpdate } = await import('../src/adapters/acp.js');
+  const f = fixture();
+  try {
+    const emit = (turn: string, sessionUpdate: string, fields: Record<string, unknown>) => {
+      const ev = mapAcpUpdate({ toolCallId: 'shared', sessionUpdate, ...fields })!;
+      f.add(turn, ev.type, ev.data);
+    };
+    f.add('first', 'turn.started', {});
+    emit('first', 'tool_call', { name: 'invoke_subagent', rawInput: { Role: 'A'.repeat(120), Prompt: 'hidden' } });
+    emit('first', 'tool_call_update', { rawOutput: 'conversationId: child-01\nhidden', status: 'completed' });
+    f.add('first', 'turn.done', {});
+    f.add('second', 'turn.started', {});
+    emit('second', 'tool_call', { name: 'shell', title: 'invoke_subagent' });
+    emit('second', 'tool_call_update', { status: 'completed', rawOutput: { conversationId: 'child-02' } });
+    const snapshot = await f.store.history.since('thread', 0);
+    const blocks = snapshot.events.filter(row => row.type === 'history.work');
+    assert.equal(blocks.length, 2);
+    const [call] = blocks[0].data.subagents;
+    assert.equal(call.role.length, 80);
+    assert.equal(call.conversationId, 'child-01');
+    assert.equal(call.status, 'completed');
+    assert.equal('subagents' in blocks[1].data, false);
+    assert.doesNotMatch(JSON.stringify(snapshot), /hidden|child-02/);
+  } finally { f.close(); }
+});

@@ -345,3 +345,49 @@ test("an unchanged lease proof cannot extend a running Host after wall clock rol
     outcome: "cancelled", leaseFailure: {reason: "proved_deadline_elapsed", boundary: "deadline"}, lateMarker: false,
   });
 });
+
+test("a delegated Host already past the lease midpoint observes renewal refusal before returning", async () => {
+  const lease = {schema_version: "task_lease_v0", goal_id: "goal-aged", todo_id: "todo_aged",
+    owner: "agent-a", status: "active", version: 1, lease_epoch: 1, idempotency_key: "original",
+    expires_at: new Date(Date.now() + 10_000).toISOString()};
+  const context = decodeDelegatedHostLease({lease, ttl_seconds: 30,
+    read_argv: request(`console.log(${JSON.stringify(JSON.stringify({ok: true, lease}))})`).argv,
+    renew_argv: [...request("console.log(JSON.stringify({ok: false}))").argv, "--"]});
+  const result = await runLeasedHostProcess(request("setTimeout(() => console.log('finished'), 1500)"),
+    context, async () => {}, new AbortController().signal);
+  assert.equal(result.outcome, "cancelled");
+  assert.deepEqual(result.lease_failure, {reason: "renewal_rejected", boundary: "renewal"});
+});
+
+test("a periodic proof crossing the lease midpoint preserves the renewal window", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "host-midpoint-"));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const reads = join(directory, "reads");
+  const wall = Date.now();
+  const lease = {schema_version: "task_lease_v0", goal_id: "goal-periodic", todo_id: "todo_periodic",
+    owner: "agent-a", status: "active", version: 1, lease_epoch: 1, idempotency_key: "original",
+    expires_at: new Date(wall + 100_000).toISOString()};
+  const context = decodeDelegatedHostLease({lease, ttl_seconds: 120,
+    read_argv: request(`require('fs').appendFileSync(${JSON.stringify(reads)}, 'r');
+      console.log(${JSON.stringify(JSON.stringify({ok: true, lease}))});`).argv,
+    renew_argv: [...request("console.log(JSON.stringify({ok: false}))").argv, "--"]});
+  // Start a real read at the 30s observation cap. Cross the 40s midpoint
+  // while its reply is in flight, leaving 59s of proved authority.
+  t.mock.timers.enable({apis: ["Date"], now: wall});
+  const timer = globalThis.setTimeout;
+  let advanced = false;
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms: number) => {
+    if (advanced || ms !== 30_000) return timer(callback, ms);
+    advanced = true;
+    return timer(() => {
+      t.mock.timers.setTime(wall + 30_000);
+      callback();
+      t.mock.timers.setTime(wall + 41_000);
+    }, 1);
+  });
+  const result = await runLeasedHostProcess(request("setTimeout(() => console.log('finished'), 1500)"),
+    context, async () => {}, new AbortController().signal);
+  assert.equal(result.outcome, "cancelled");
+  assert.deepEqual(result.lease_failure, {reason: "renewal_rejected", boundary: "renewal"});
+  assert.equal(await readFile(reads, "utf8"), "rr");
+});

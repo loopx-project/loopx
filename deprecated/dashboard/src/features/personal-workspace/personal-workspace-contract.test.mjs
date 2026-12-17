@@ -688,6 +688,7 @@ assert.match(goalSuggestions, /if \(digest\.lifecycle\.activation === "stopped"\
 assert.match(goalSuggestions, /input\.execution\?\.kind === "idle"/, "Idle needs an observed idle executor, never unknown");
 assert.match(goalSuggestions, /const waiting = needsYou\?\.blocking \?\? null;/, "Decisions are the attention owner's blocking count; optional items and unknown counts are never decisions");
 assert.doesNotMatch(goalSuggestions, /needsYou\.listed/, "The listed attention count is never read as the decision count");
+assert.doesNotMatch(goalSuggestions, /rail\.blocked/, "Explain-blocked reads explicit blocked rows, never the mixed waiting/deferred rail");
 assert.match(goalSuggestions, /digest\.work\.coverage === "complete" && digest\.work\.projectedOpen === 0 && digest\.work\.open === 0/, "All done needs complete work coverage with a known zero open count");
 assert.match(page, /deriveGoalSuggestions\(\{\s*digest: workspaceDigest,/, "The page derives suggestions from the shared digest");
 assert.match(page, /className="personal-goal-suggestions"/, "Derived suggestions render in their own row");

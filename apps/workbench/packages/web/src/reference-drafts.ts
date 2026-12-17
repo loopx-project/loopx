@@ -1,6 +1,7 @@
 import { attachedReferences, mergeReferences, recoverNoteReferences, splitReferences, withReferences, type ContextReference } from './context-references';
 import type { PastedPointer } from './clipboard';
-import { splitNotes, withNotes, type Note } from './timeline';
+import { t } from './i18n';
+import { noteImageLabel, splitNotes, withNotes, type Note } from './timeline';
 
 /** A free-text field owns every visible attachment, including the ones carried by its notes. */
 export interface ReferenceDraft {
@@ -35,6 +36,6 @@ export function addDraftReference(draft: ReferenceDraft, reference: ContextRefer
 /** Compact answer traces show the person's words and source labels, never protocol envelopes. */
 export function referenceDraftPreview(text: string): string {
   const draft = parseReferenceDraft(text);
-  return [...draft.notes.map(note => [note.quote, note.comment].filter(Boolean).join(' · ')),
+  return [...draft.notes.map(note => [note.image ? noteImageLabel(note.image, t('composer.quotedImage')) : '', note.quote, note.comment].filter(Boolean).join(' · ')),
     ...draft.references.map(reference => reference.title), draft.text].filter(Boolean).join(' · ');
 }

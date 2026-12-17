@@ -301,7 +301,12 @@ def _legacy_goal_authority(registry: Mapping[str, Any], goal_id: str, agent_id: 
     goal = matches[0]
     try:
         activation = goal_activation_state(goal).value
-        running_authority = _legacy_running_authority(dict(goal), agent_id)
+        # Routing and defaults apply to every Goal. A sibling's registration
+        # and the timestamp of the last registry write do not.
+        running_authority = {
+            "registry": {k: v for k, v in registry.items() if k not in {"goals", "updated_at"}},
+            "work": _legacy_running_authority(dict(goal), agent_id),
+        }
     except (TypeError, ValueError):
         return {"kind": "unavailable"}
     return {
@@ -558,11 +563,9 @@ class FirstPartyHostGoalAdmission:
     def launch_lifetime(self, *, operation: str) -> Iterator[None]:
         """Recheck the original launch authority under its existing writer lock.
 
-        Legacy registries have no exact Goal instance identity. Their original
-        byte witness can reject stale admission without promoting an alias to
-        one; a changed registry requires a fresh plan. A caller with the original
-        Turn binding supplies its full current admission check.
-        Hold only through dispatch.
+        A Turn with a fresh Quota decision can validate its scoped authority
+        across unrelated registry edits. Other legacy launches still require
+        the original bytes. Hold only through dispatch.
         """
         if self.source_profile:
             with self.current_lifetime(operation=operation):
@@ -571,17 +574,22 @@ class FirstPartyHostGoalAdmission:
         with self._legacy_lifetime(operation=operation, launch=True):
             yield
 
-    def require_running(self, *, operation: str) -> None:
-        """Recheck the admitted Goal for an already-dispatched native Turn."""
+    @contextmanager
+    def running_lifetime(self, *, operation: str) -> Iterator[None]:
+        """Fence an already-dispatched Turn, including read-only result collection."""
+        with ExitStack() as scope:
+            try:
+                scope.enter_context(
+                    self.current_lifetime(operation=operation) if self.source_profile
+                    else self._legacy_lifetime(operation=operation, launch=False)
+                )
+            except (EffectRuntimeRemoteError, EffectRuntimeStartupError, OSError) as exc:
+                raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
+            yield
 
-        try:
-            if self.source_profile:
-                self.require_current()
-            else:
-                with self._legacy_lifetime(operation=operation, launch=False):
-                    pass
-        except (EffectRuntimeRemoteError, EffectRuntimeStartupError, OSError) as exc:
-            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
+    def require_running(self, *, operation: str) -> None:
+        with self.running_lifetime(operation=operation):
+            pass
 
     @contextmanager
     def _legacy_lifetime(self, *, operation: str, launch: bool) -> Iterator[None]:

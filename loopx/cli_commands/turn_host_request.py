@@ -311,6 +311,11 @@ def bind_codex_role_preview(
     if operator_input:
         from ..control_plane.turn_driver.host_process_transport import HOST_PROCESS_RECORD_ENV
 
+        if not args.execute and pinned is None and plan.get("goal_ref") is None:
+            # Preview has no launch witness. Execution still verifies the current registration.
+            from ..control_plane.turn_driver.codex_role_continuity import role_creation_receipt_binding
+
+            creation_binding = role_creation_receipt_binding(runtime_root, registry_path, args.goal_id, goal_identity[1])
         if creation_binding is None and plan.get("goal_ref") is None:
             raise ValueError("Native role input requires the original canonical Goal creation")
         if os.environ.get(HOST_PROCESS_RECORD_ENV):
@@ -389,7 +394,7 @@ def build_codex_cli_host_runner(
             "runtime_root": runtime_root,
             "project": project,
             "codex_bin": args.codex_bin,
-            "sandbox": args.codex_sandbox,
+            "sandbox": "read-only" if operation_tools and args.codex_sandbox is None else args.codex_sandbox,
             "model": args.codex_model,
             "reasoning_effort": args.codex_reasoning_effort,
             "mcp_server": args.codex_mcp_server_json,
@@ -423,6 +428,7 @@ def build_codex_cli_host_runner(
         if (directory := getattr(args, "codex_write_dir", None)) is not None:
             options["write_directory"] = directory
         optional_options = {
+            "agent_choice": getattr(args, "_codex_agent_choice", None),
             "on_session_stored": on_session_stored,
             "on_usage_observed": on_usage_observed,
             "finalize_request": finalize_request,

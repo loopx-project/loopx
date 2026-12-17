@@ -5,14 +5,13 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentAdapter } from './adapters/types.js';
 import { coreJson } from './adapters/loopx/core.js';
-import { exceedsGoalPermission, isLoopxPermission, type LoopxBinding } from './adapters/loopx/binding.js';
+import { isLoopxPermission, type LoopxBinding } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import { GramExclusionIndex, sha256Text } from './gram-exclusion-index.js';
 import { StewardBudgetGuard } from './steward-budget-guard.js';
 import type { ExternalSession, LocalSessions } from './local-sessions.js';
 import type { Store } from './store.js';
-import { isWithinWorkdirs } from './workdirs.js';
 import { StewardEscalationService } from './steward-escalation.js';
 import {
   StewardDispatchService,
@@ -41,6 +40,18 @@ import {
   type StewardReplyRecoveryDeps,
 } from './steward-reply-recovery.js';
 import type { ThreadManager, ThreadView } from './threads.js';
+import {
+  DisabledSessionRetrievalProvider,
+  isWorkerSessionRetrievalEnabled,
+  opaqueSessionRef,
+  parseSessionRetrievalInput,
+  resolveScopedSessionTargets,
+  WorkbenchSessionRetrievalProvider,
+  WorkerSessionRetrieval,
+  WORKER_SESSION_SCOPE_SCHEMA,
+  type WorkerSessionBindingTarget,
+  type WorkerSessionRetrievalResponse,
+} from './worker-session-retrieval.js';
 
 const EXTERNAL_HISTORY_CONCURRENCY = 4;
 
@@ -217,6 +228,8 @@ export interface StewardLedgerDeps {
 }
 
 export interface StewardLedgerReadOptions {
+  /** One pending owner directory GET paired by the local HTTP adapter. */
+  directory?: Promise<unknown>;
   cursor?: string | null;
   limit?: number;
   includeDoneSince?: string | null;
@@ -426,6 +439,8 @@ export class StewardLedgerService {
   readonly supervision: StewardSupervisionService;
   readonly inbox: StewardInboxService;
   readonly replyRecovery: StewardReplyRecoveryService;
+  private readonly disabledSessionRetrieval = new WorkerSessionRetrieval(new DisabledSessionRetrievalProvider());
+  private sessionRetrieval: WorkerSessionRetrieval | null = null;
   readonly credentialPath: string;
   readonly credentialFile: string;
   readonly socketPath: string;
@@ -468,9 +483,6 @@ export class StewardLedgerService {
     });
     this.dispatch.setProjectMemoryProvider((projectRoot) => this.supervision.memory.formatPromptContext(projectRoot));
     this.dispatch.setSupervisionWakePolicy(this.supervision);
-    this.dispatch.setTaskDispatchedHook((task) => {
-      this.supervision.autoGrantLoopTaskIfEligible(task);
-    });
     this.escalations = new StewardEscalationService({ store: deps.store, manager: deps.manager, dispatch: this.dispatch });
     this.escalations.reconcileInterrupted();
     this.inbox = new StewardInboxService({
@@ -521,42 +533,22 @@ export class StewardLedgerService {
     }
   }
 
-  private readonly mainTokens = new Map<string, { token: string; threadId: string; goalId: string }>();
+  private readonly mainTokens = new Map<string, { token: string; threadId: string; goalId: string; instance: string | null }>();
 
   /** Read the current LoopX Goal binding for a thread, if any. */
   loopxBinding(threadId: string): LoopxBinding | null {
     return this.deps.loopx?.binding(threadId) ?? null;
   }
 
-  /** Look up a Workbench thread's working directory/worktree origin for workspace ceiling verification. */
-  threadWorkspace(threadId: string): string | null {
-    const th = this.deps.store.getThread(threadId);
-    if (!th) return null;
-    return th.worktree?.of ?? th.cwd;
-  }
-
-  assertChildPermission(binding: LoopxBinding, threadId: string): void {
-    const latest = this.dispatch.latestTaskForThread(threadId);
-    const thread = this.deps.store.getThread(threadId);
-    const childBinding = this.loopxBinding(threadId);
-    if ((childBinding && exceedsGoalPermission(childBinding.permission, binding.permission))
-      || (binding.permission === 'read_only' && !latest?.readonly)
-      || (binding.permission !== 'full_access' && (latest?.permissionMode === 'full_access' || thread?.permissionMode === 'full_access'))) {
-      throw new HttpError(403, 'permission_escalation_denied');
-    }
-  }
-
-  /**
-   * Scoped socket credentials injected ONLY into LoopX Goal-bound Main Conversation threads.
-   * Ordinary threads and dispatched child worker threads receive `undefined` and cannot dispatch.
-   */
+  /** Loop credentials can only read this conversation's existing local receipts. */
   mainConversationEnvironment(threadId: string): Record<string, string> | undefined {
     const binding = this.deps.loopx?.binding(threadId);
     if (!binding?.goalId) return undefined;
     let entry = this.mainTokens.get(threadId);
-    if (!entry || entry.goalId !== binding.goalId) {
+    if (!entry || entry.goalId !== binding.goalId || (entry.instance !== binding.goalInstanceId && this.isSessionRetrievalEnabled())) {
       entry = {
         token: randomBytes(32).toString('hex'),
+        instance: binding.goalInstanceId,
         threadId,
         goalId: binding.goalId,
       };
@@ -591,6 +583,136 @@ export class StewardLedgerService {
       }
     }
     throw new HttpError(403, 'unauthorized_caller_role');
+  }
+
+  isSessionRetrievalEnabled(): boolean {
+    return isWorkerSessionRetrievalEnabled(this.deps.store);
+  }
+
+  private getSessionRetrieval(): WorkerSessionRetrieval {
+    if (!this.isSessionRetrievalEnabled()) {
+      return this.disabledSessionRetrieval;
+    }
+    if (!this.sessionRetrieval) {
+      this.sessionRetrieval = new WorkerSessionRetrieval(new WorkbenchSessionRetrievalProvider(this.deps.store));
+    }
+    return this.sessionRetrieval;
+  }
+
+  /**
+   * High-frequency Controller -> Worker session retrieval over existing Steward / Goal-main credentials.
+   * Requires no chat collaboration toggle; child worker threads lack main credentials and cannot invoke it.
+   */
+  retrieveSession(
+    caller: { role: 'supervisor' } | { role: 'main_conversation'; threadId: string; goalId: string },
+    rawParams: Record<string, unknown>,
+  ): WorkerSessionRetrievalResponse {
+    if (rawParams.scope === 'peers') {
+      if (caller.role !== 'main_conversation' ||
+          this.mainTokens.get(caller.threadId)?.instance !== this.loopxBinding(caller.threadId)?.goalInstanceId) {
+        throw new HttpError(403, 'unauthorized_caller_role');
+      }
+      return this.deps.manager.references.retrieveSession(caller.threadId, rawParams, caller.goalId);
+    }
+    if (rawParams.scope !== undefined && rawParams.scope !== 'workers') throw new HttpError(400, 'invalid_session_scope');
+    const parsed = parseSessionRetrievalInput(rawParams);
+    const goalId =
+      caller.role === 'main_conversation'
+        ? caller.goalId
+        : typeof (rawParams.goalId ?? rawParams.goal_id) === 'string' && String(rawParams.goalId ?? rawParams.goal_id).trim()
+          ? String(rawParams.goalId ?? rawParams.goal_id).trim()
+          : undefined;
+    const parentThreadId =
+      caller.role === 'main_conversation'
+        ? caller.threadId
+        : typeof (rawParams.parentThreadId ?? rawParams.parent_thread_id) === 'string' && String(rawParams.parentThreadId ?? rawParams.parent_thread_id).trim()
+          ? String(rawParams.parentThreadId ?? rawParams.parent_thread_id).trim()
+          : undefined;
+
+    const tasks = this.dispatch.listTasks({
+      goalId: goalId ?? null,
+      parentThreadId: parentThreadId ?? null,
+      limit: 200,
+    });
+    const scopedThreadIds =
+      goalId || parentThreadId
+        ? this.dispatch.scopeChildren({ goalId, parentThreadId }).threadIds
+        : new Set(tasks.map((t) => t.threadId).filter((id): id is string => Boolean(id)));
+
+    const tasksByThread = new Map<string, StewardTaskRecord[]>();
+    for (const task of tasks) {
+      if (!task.threadId) continue;
+      const list = tasksByThread.get(task.threadId) ?? [];
+      list.push(task);
+      tasksByThread.set(task.threadId, list);
+    }
+
+    const allTargets: WorkerSessionBindingTarget[] = [];
+    for (const tid of scopedThreadIds) {
+      if (caller.role === 'main_conversation' && tid === caller.threadId) continue;
+      const threadTasks = tasksByThread.get(tid) ?? [];
+      const latestTask = threadTasks[0] ?? this.dispatch.latestTaskForThread(tid);
+      const thread = this.deps.store.getThread(tid);
+      const reqIds = new Set<string>();
+      for (const task of threadTasks) {
+        reqIds.add(task.id);
+        if (task.clientRequestId) reqIds.add(task.clientRequestId);
+      }
+      if (latestTask) {
+        reqIds.add(latestTask.id);
+        if (latestTask.clientRequestId) reqIds.add(latestTask.clientRequestId);
+      }
+      allTargets.push({
+        targetAgentId: tid,
+        targetName: latestTask?.title || thread?.title || tid,
+        threadId: tid,
+        sessionRef: opaqueSessionRef(tid),
+        role: 'worker',
+        hostObservedState: thread?.status ?? latestTask?.status ?? 'idle',
+        requestIds: [...reqIds],
+        todoIds: [],
+      });
+    }
+
+    const resolved = resolveScopedSessionTargets(
+      allTargets,
+      parsed,
+      (tid) => Boolean(this.deps.store.getThread(tid)),
+      this.isSessionRetrievalEnabled() ? { store: this.deps.store, goalId, parent: parentThreadId,
+        lifetime: parentThreadId ? this.deps.loopx?.binding(parentThreadId)?.goalInstanceId : null } : undefined,
+    );
+
+    const unitScopeId =
+      caller.role === 'main_conversation'
+        ? `goal:${caller.goalId}:${caller.threadId}`
+        : goalId
+          ? `goal:${goalId}`
+          : 'steward:supervisor';
+    const callerAgentId = caller.role === 'main_conversation' ? caller.threadId : 'steward-supervisor';
+
+    return this.getSessionRetrieval().execute(
+      {
+        operation: parsed.operation,
+        scope: {
+          schema_version: WORKER_SESSION_SCOPE_SCHEMA,
+          unit_scope_id: unitScopeId,
+          ...(goalId ? { goal_id: goalId } : {}),
+          caller_agent_id: callerAgentId,
+          ...(parsed.target ? { target_agent_id: parsed.target } : {}),
+          ...(parsed.requestId ? { request_id: parsed.requestId } : {}),
+          ...(parsed.todoId ? { todo_id: parsed.todoId } : {}),
+          ...(parsed.sessionRef ? { session_ref: parsed.sessionRef } : {}),
+        },
+        execute: parsed.execute,
+        query: parsed.query,
+        eventRef: parsed.eventRef,
+        facets: parsed.facets,
+        limit: parsed.limit,
+        offset: parsed.offset,
+        maxChars: parsed.maxChars,
+      },
+      resolved,
+    );
   }
 
   dispose(): void {
@@ -704,6 +826,7 @@ export class StewardLedgerService {
     core: URL | null | undefined,
     doneCutoffIso: string,
     timeoutMs: number,
+    directory?: Promise<unknown>,
   ): Promise<{
     goals: CoreGoalEntry[];
     health: StewardSourceHealthEntry;
@@ -717,7 +840,21 @@ export class StewardLedgerService {
       };
     }
     try {
-      const payload = await coreJson('/status.json', { timeoutMs }, core);
+      let payload: unknown;
+      if (directory) {
+        const started = performance.now();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          payload = await Promise.race([directory, new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Core directory timed out')), timeoutMs);
+          })]);
+        } finally {
+          clearTimeout(timer);
+        }
+        timeoutMs -= Math.floor(performance.now() - started);
+        if (payload === undefined && timeoutMs <= 0) throw new Error('Core directory timed out');
+      }
+      if (payload === undefined) payload = await coreJson('/status.json', { timeoutMs }, core);
       const goals = parseCoreGoalsStatus(payload, doneCutoffIso);
       return {
         goals,
@@ -752,11 +889,9 @@ export class StewardLedgerService {
     h.update(
       `capture:${ledgerCapture}|bucket:${doneBucket}|ls:${lsHealth.status}:${lsHealth.reason ?? ''}:${lsHealth.scannedAt ?? ''}|core:${coreHealth?.status ?? 'unavailable'}:${coreHealth?.reason ?? ''}\n`,
     );
-    for (const g of coreGoals) {
-      h.update(
-        `g:${g.goalId}:${g.status}:${g.activationState}:${g.phase}:${g.updatedAt ?? ''}:${g.userTodosOpen}:${g.agentTodosOpen}:${g.topTodo ?? ''}\n`,
-      );
-    }
+    // A rename or new attention text can leave updated_at untouched. Hash
+    // the normalized Goal fields used by the ledger, excluding scan times.
+    for (const goal of coreGoals) h.update(`g:${JSON.stringify(goal)}\n`);
     for (const t of threads) {
       const boundGoal = this.deps.loopx?.binding(t.id)?.goalId ?? t.loopx?.goalId ?? t.loopxInfo?.goalId ?? '';
       h.update(
@@ -1188,6 +1323,7 @@ export class StewardLedgerService {
       effectiveCoreUrl,
       doneCutoffIso,
       opts.timeoutMs ?? DEFAULT_CORE_GOALS_TIMEOUT_MS,
+      opts.directory,
     );
     return this.composeLedgerSnapshot(opts, coreSource, nowMs);
   }
@@ -1674,13 +1810,7 @@ export class StewardLedgerService {
  * Enforces caller-credential ACL (`403 unauthorized_caller_role` to workers).
  */
 export function stewardServer(service: StewardLedgerService): Server {
-  const MAIN_ALLOWED_METHODS = new Set([
-    'steward_session_handoff',
-    'steward_task_list',
-    'steward_surface',
-    'steward_agent_send',
-    'steward_agent_interrupt',
-  ]);
+  const MAIN_ALLOWED_METHODS = new Set(['steward_task_list', 'steward_surface', 'steward_session_retrieve']);
   return createServer(async (req, res) => {
     try {
       const caller = service.verifyCaller(req.headers.authorization);
@@ -1783,111 +1913,6 @@ export function stewardServer(service: StewardLedgerService): Server {
         const rawExpected = params.expectedLastTurnId !== undefined ? params.expectedLastTurnId : params.expected_last_turn_id;
         const rawPermissionMode = params.permissionMode ?? params.permission_mode;
         const rawClientRequestId = params.clientRequestId ?? params.client_request_id;
-        let effectiveReturnRoute = (params.returnRoute ?? params.return_route) as StewardReturnRoute | null | undefined;
-        let effectiveCwd = typeof params.cwd === 'string' ? params.cwd : typeof params.workdir === 'string' ? params.workdir : undefined;
-        let effectiveRepo = typeof params.repo === 'string' ? params.repo : undefined;
-        let effectiveReadonly = params.readonly === true;
-        let effectivePermissionMode =
-          typeof rawPermissionMode === 'string' ? (rawPermissionMode as StewardTaskPermissionMode) : undefined;
-        let effectiveWorkspace = params.workspace as StewardWorkspacePolicy | undefined;
-
-        if (caller.role === 'main_conversation') {
-          const binding = mainBinding!;
-          const goalWorkspace = binding.workspace;
-          // Server-side binding is sole authority for parent, Goal, workspace boundary, and permission ceiling.
-          effectiveReturnRoute = {
-            channel: 'main_conversation',
-            goalId: binding.goalId,
-            parentThreadId: caller.threadId,
-            originId: caller.threadId,
-          };
-          try {
-            if (effectiveRepo && effectiveRepo.trim()) {
-              throw new HttpError(403, 'cwd_outside_goal_workspace');
-            }
-            effectiveRepo = undefined;
-
-            if (binding.permission === 'read_only') {
-              if (
-                params.readonly === false ||
-                effectivePermissionMode === 'auto_edit' ||
-                effectivePermissionMode === 'full_access' ||
-                (effectiveWorkspace !== undefined && effectiveWorkspace !== 'none')
-              ) {
-                throw new HttpError(403, 'permission_escalation_denied');
-              }
-              effectiveReadonly = true;
-              effectivePermissionMode = effectivePermissionMode === 'ask' ? 'ask' : 'read_only';
-              effectiveWorkspace = 'none';
-            } else if (binding.permission === 'workspace_auto') {
-              if (effectivePermissionMode === 'full_access') {
-                throw new HttpError(403, 'permission_escalation_denied');
-              }
-            }
-
-            if (params.mode === 'continue') {
-              const scoped = service.dispatch.scopeThreadIds({ goalId: binding.goalId, parentThreadId: caller.threadId });
-              if (rawTargetKind !== 'workbench_thread' || typeof rawTargetId !== 'string' || !scoped.has(rawTargetId)) {
-                throw new HttpError(403, 'unauthorized_target_thread');
-              }
-              const targetWs = service.threadWorkspace(rawTargetId);
-              if (!targetWs || !isWithinWorkdirs(targetWs, [goalWorkspace])) {
-                throw new HttpError(403, 'cwd_outside_goal_workspace');
-              }
-              service.assertChildPermission(binding, rawTargetId);
-            } else {
-              const candidate = effectiveCwd && effectiveCwd.trim()
-                ? resolve(goalWorkspace, effectiveCwd.trim())
-                : goalWorkspace;
-              if (!isWithinWorkdirs(candidate, [goalWorkspace])) {
-                throw new HttpError(403, 'cwd_outside_goal_workspace');
-              }
-              effectiveCwd = candidate;
-            }
-          } catch (err) {
-            if (!(err instanceof HttpError) || params.requestApproval !== true ||
-              (err.message !== 'cwd_outside_goal_workspace' && err.message !== 'permission_escalation_denied')) throw err;
-            if (params.mode !== 'spawn' && params.mode !== 'continue') throw new HttpError(400, 'invalid_handoff_mode');
-            // Approval always creates a fresh, controlled child; it never reuses a target session's authority.
-            if (params.mode === 'continue') {
-              const scoped = service.dispatch.scopeThreadIds({ goalId: binding.goalId, parentThreadId: caller.threadId });
-              if (rawTargetKind !== 'workbench_thread' || typeof rawTargetId !== 'string' || !scoped.has(rawTargetId)) {
-                throw new HttpError(403, 'unauthorized_target_thread');
-              }
-            }
-            const candidate = params.mode === 'continue' && typeof rawTargetId === 'string'
-              ? service.threadWorkspace(rawTargetId)
-              : resolve(goalWorkspace, (effectiveCwd || effectiveRepo || '').trim());
-            if (!candidate) throw new HttpError(403, 'unauthorized_target_thread');
-            const objective = typeof params.objective === 'string' ? params.objective
-              : typeof params.message === 'string' ? params.message : typeof params.brief === 'string' ? params.brief : '';
-            const permissionEscalation = err.message === 'permission_escalation_denied';
-            const proposal = await service.escalations.create({
-              goalId: binding.goalId, parentThreadId: caller.threadId, goalWorkspace,
-              requestedCwd: candidate,
-              readonly: effectiveReadonly || params.readonly === true ||
-                (binding.permission === 'read_only' && params.readonly !== false &&
-                  rawPermissionMode !== 'auto_edit' && rawPermissionMode !== 'full_access'),
-              doneWhen: params.doneWhen ?? params.done_when,
-              ownerStep: params.ownerStep ?? params.owner_step,
-              requireApproval: (params.requireApproval ?? params.require_approval) === true,
-              requestedPermissionMode: typeof rawPermissionMode === 'string' ? rawPermissionMode as StewardTaskPermissionMode
-                : params.readonly === true || (!permissionEscalation && binding.permission === 'read_only') ? 'read_only' : 'auto_edit',
-              reason: permissionEscalation ? 'permission_escalation' : 'cwd_outside_goal_workspace',
-              title: typeof params.title === 'string' ? params.title : objective.split('\n')[0]?.slice(0, 60) ?? '',
-              objective,
-              impactSummary: typeof params.impactSummary === 'string' ? params.impactSummary : null,
-              agent: typeof (params.agent ?? target?.agent) === 'string' ? String(params.agent ?? target?.agent) : null,
-              model: typeof params.model === 'string' ? params.model : null,
-              effort: typeof params.effort === 'string' ? params.effort : null,
-              clientRequestId: typeof rawClientRequestId === 'string' ? rawClientRequestId : null,
-            });
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: true, result: { mode: 'approval_required', proposal } }));
-            return;
-          }
-        }
-
         const rawRequireApproval = params.requireApproval ?? params.require_approval;
         result = await service.dispatch.sessionHandoff({
           mode: params.mode as 'spawn' | 'continue',
@@ -1895,37 +1920,25 @@ export function stewardServer(service: StewardLedgerService): Server {
           objective: typeof params.objective === 'string' ? params.objective : undefined,
           message: typeof params.message === 'string' ? params.message : typeof params.brief === 'string' ? params.brief : undefined,
           doneWhen: (params.doneWhen ?? params.done_when) as string[] | undefined,
-          readonly: effectiveReadonly,
-          cwd: effectiveCwd,
-          repo: effectiveRepo,
+          readonly: params.readonly === true,
+          cwd: typeof params.cwd === 'string' ? params.cwd : typeof params.workdir === 'string' ? params.workdir : undefined,
+          repo: typeof params.repo === 'string' ? params.repo : undefined,
           agent: typeof (params.agent ?? target?.agent) === 'string' ? String(params.agent ?? target?.agent) : undefined,
           model: typeof params.model === 'string' ? params.model : null,
           effort: typeof params.effort === 'string' ? params.effort : null,
-          permissionMode: effectivePermissionMode,
-          workspace: effectiveWorkspace,
+          permissionMode: typeof rawPermissionMode === 'string' ? rawPermissionMode as StewardTaskPermissionMode : undefined,
+          workspace: params.workspace as StewardWorkspacePolicy | undefined,
           ownerStep: (params.ownerStep ?? params.owner_step) as StewardOwnerStep | null | undefined,
           requireApproval: typeof rawRequireApproval === 'boolean' ? rawRequireApproval : undefined,
           targetKind: rawTargetKind === 'workbench_thread' || rawTargetKind === 'local_session' ? rawTargetKind : undefined,
           targetId: typeof rawTargetId === 'string' ? rawTargetId : undefined,
           expectedLastTurnId: rawExpected === undefined ? undefined : rawExpected === null ? null : String(rawExpected),
           queue: params.queue === true,
-          returnRoute: effectiveReturnRoute,
+          returnRoute: (params.returnRoute ?? params.return_route) as StewardReturnRoute | null | undefined,
           clientRequestId: typeof rawClientRequestId === 'string' ? rawClientRequestId : undefined,
-        }, mainBinding?.permission);
+        });
       } else if (method === 'steward_agent_send') {
         const targetThreadId = String(params.threadId ?? params.thread_id ?? '');
-        if (caller.role === 'main_conversation') {
-          const binding = mainBinding!;
-          const scoped = service.dispatch.scopeThreadIds({ goalId: binding.goalId, parentThreadId: caller.threadId });
-          if (!scoped.has(targetThreadId) || targetThreadId === caller.threadId) {
-            throw new HttpError(403, 'unauthorized_target_thread');
-          }
-          const targetWs = service.threadWorkspace(targetThreadId);
-          if (!targetWs || !isWithinWorkdirs(targetWs, [binding.workspace])) {
-            throw new HttpError(403, 'cwd_outside_goal_workspace');
-          }
-          service.assertChildPermission(binding, targetThreadId);
-        }
         const rawExpected = params.expectedLastTurnId !== undefined ? params.expectedLastTurnId : params.expected_last_turn_id;
         result = await service.dispatch.agentSend({
           threadId: targetThreadId,
@@ -1935,13 +1948,6 @@ export function stewardServer(service: StewardLedgerService): Server {
         });
       } else if (method === 'steward_agent_interrupt') {
         const targetThreadId = String(params.threadId ?? params.thread_id ?? '');
-        if (caller.role === 'main_conversation') {
-          const binding = mainBinding!;
-          const scoped = service.dispatch.scopeThreadIds({ goalId: binding.goalId, parentThreadId: caller.threadId });
-          if (!scoped.has(targetThreadId) || targetThreadId === caller.threadId) {
-            throw new HttpError(403, 'unauthorized_target_thread');
-          }
-        }
         result = await service.dispatch.agentInterrupt(targetThreadId);
       } else if (method === 'steward_task_list') {
         const rawStatus = params.status;
@@ -1959,6 +1965,17 @@ export function stewardServer(service: StewardLedgerService): Server {
                       : null,
                 }),
             limit: typeof params.limit === 'number' ? params.limit : undefined,
+          }).map(task => {
+            const evidence = service.supervision.currentTaskEvidence(task);
+            if (!evidence) return task;
+            const { closeout, review, nextRetryAt } = evidence;
+            // Only transport typed, turn-bound facts. A worker report is never acceptance.
+            return {
+              ...task,
+              ...(closeout ? { workerReport: { status: closeout.status, verification: closeout.verification } } : {}),
+              ...(review ? { reviewStatus: review.reviewStatus } : {}),
+              ...(nextRetryAt ? { nextRetryAt } : {}),
+            };
           }),
         };
       } else if (method === 'steward_plan_approve') {
@@ -2025,6 +2042,8 @@ export function stewardServer(service: StewardLedgerService): Server {
                     : null,
               },
         );
+      } else if (method === 'steward_session_retrieve') {
+        result = service.retrieveSession(caller, params);
       } else if (method === 'steward_task_promote_goal') {
         const rawMode = params.mode ?? 'attach';
         if (rawMode !== 'attach') {
@@ -2066,10 +2085,14 @@ export function stewardServer(service: StewardLedgerService): Server {
           typeof params.reason === 'string' ? params.reason : undefined,
         );
       } else if (method === 'steward_task_review') {
+        const taskId = String(params.taskId ?? params.task_id ?? params.id ?? '').trim();
+        for (const expected of [params.expectedLastTurnId, params.expected_last_turn_id]) {
+          if (expected !== undefined) service.supervision.assertReviewTurn(taskId, expected);
+        }
         const rawVerdict = params.verdict;
         const verdict = rawVerdict === 'accepted' || rawVerdict === 'rework' ? rawVerdict : undefined;
         result = await service.supervision.reviewTask(
-          String(params.taskId ?? params.task_id ?? params.id ?? ''),
+          taskId,
           {
             verdict,
             summary: typeof params.summary === 'string' ? params.summary : undefined,
@@ -2154,7 +2177,8 @@ export function stewardServer(service: StewardLedgerService): Server {
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 400;
       const error = err instanceof Error ? err.message : 'bad_request';
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: false, error }));
+      const code = err instanceof HttpError ? err.details?.code : undefined;
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ ok: false, error, code }));
     }
   });
 }

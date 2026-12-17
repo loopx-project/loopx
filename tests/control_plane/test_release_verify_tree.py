@@ -1,0 +1,207 @@
+"""Named-release VerifyTree evidence must be complete and attributable."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+
+from loopx.control_plane.testing.release_commit_qualification import (
+    build_exact_release_commit_qualification,
+    collect_release_source_identity,
+)
+from tests.control_plane.release_verify_tree_fixture import digest, verify_tree_fields
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _manifest() -> dict[str, Any]:
+    source = {"git_commit": "1" * 40, "git_tree": "2" * 40, "git_dirty": False,
+              "package_version": "1.0.0", "version_tag": "v1.0.0"}
+    evidence = {
+        "schema_version": "exact_release_check_receipt_v0", "source": source,
+        "status": "passed", "result_schema_version": "release_verify_tree_summary_v0",
+        "completed_at": datetime.now(timezone.utc).isoformat(), **verify_tree_fields("1" * 40),
+    }
+    return {"schema_version": "exact_release_commit_qualification_manifest_v0", "candidate": source,
+            "claims": {}, "qualifications": {"verify_tree": evidence}}
+
+
+@pytest.mark.parametrize("change", [
+    "partial", "duplicate", "wrong_tier", "empty", "extra", "preview", "tamper", "digest", "noninteger",
+    "invalid_day", "missing_timezone", "padded_timestamp",
+])
+def test_invalid_pack_is_not_evidence(change: str) -> None:
+    manifest = _manifest()
+    check = manifest["qualifications"]["verify_tree"]
+    packs = check["summary"]["packs"]
+    receipt = packs[0]["attestation"]
+    if change == "partial":
+        packs.pop()
+    elif change == "duplicate":
+        packs[1] = packs[0]
+    elif change == "wrong_tier":
+        receipt["tier"] = "L3_held_out"
+    elif change == "empty":
+        packs[0]["executed_suite_count"] = 0
+    elif change == "extra":
+        packs[0]["log"] = "never-echo-this"
+    elif change == "preview":
+        receipt["verified_only"] = True
+    elif change == "invalid_day":
+        receipt["generated_at"] = "2026-02-29T00:00:00+00:00"
+    elif change == "missing_timezone":
+        receipt["generated_at"] = "2026-11-22T05:30:00"
+    elif change == "padded_timestamp":
+        receipt["generated_at"] += " "
+    elif change == "tamper":
+        receipt["passed_count"] += 1
+    elif change == "digest":
+        check["result_digest"] = "sha256:" + "7" * 64
+    else:
+        packs[0]["executed_suite_count"] = True
+    if change != "tamper":
+        receipt.pop("attestation_sha256")
+        receipt["attestation_sha256"] = digest(receipt)
+    if change != "digest":
+        check["result_digest"] = "sha256:" + digest(check["summary"])
+    with pytest.raises(ValueError, match="verify_tree") as error:
+        build_exact_release_commit_qualification(manifest)
+    assert "never-echo-this" not in str(error.value)
+
+
+@pytest.mark.parametrize(("field", "value", "failure"), [
+    ("candidate_core_sha", "3" * 40, "verify_tree_core_mismatch"),
+    ("pinned_tree_sha", "4" * 40, "verify_tree_revision_mismatch"),
+    ("passed_count", 0, "verify_tree_incomplete"),
+    ("skipped_count", 1, "verify_tree_incomplete"),
+    ("executed_suite_count", 1, "verify_tree_incomplete"),
+    ("failed_count", 1, "verify_tree_failed"),
+    ("exit_code", 1, "verify_tree_failed"),
+])
+def test_even_intact_attestations_need_full_success_on_both_revisions(
+    field: str, value: object, failure: str,
+) -> None:
+    manifest = _manifest()
+    check = manifest["qualifications"]["verify_tree"]
+    pack = check["summary"]["packs"][2]
+    receipt = pack["attestation"]
+    if field == "executed_suite_count":
+        pack[field] = value
+    else:
+        receipt[field] = value
+    receipt.pop("attestation_sha256")
+    receipt["attestation_sha256"] = digest(receipt)
+    check["result_digest"] = "sha256:" + digest(check["summary"])
+    result = build_exact_release_commit_qualification(manifest)
+    assert result["ready_for_release"] is False
+    assert result["qualification_failures"] == [failure]
+
+
+def test_runner_binds_both_clean_sources_and_invalidates_old_success(tmp_path: Path) -> None:
+    core, pack, output = (tmp_path / name for name in ("candidate", "external", "results"))
+    for root in (core, pack):
+        root.mkdir()
+    (core / "loopx").mkdir()
+    (core / "loopx/__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    (core / "pyproject.toml").write_text('[project]\nname = "loopx"\nversion = "1.0.0"\n', encoding="utf-8")
+    (pack / "scripts").mkdir()
+    # This stand-in exposes only aggregate synthetic evidence. It never imports a private checkout.
+    fixture = (Path(__file__).parent / "release_verify_tree_fixture.py").read_text(encoding="utf-8")
+    runner = pack / "scripts/run_verify_tree_pack.py"
+    runner.write_text(fixture + '''
+import argparse, os, subprocess, sys
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("--core-repo")
+p.add_argument("--pack")
+p.add_argument("--release-evidence-out")
+args = p.parse_args()
+assert "PYTEST_ADDOPTS" not in os.environ and "LOOPX_VERIFY_BIN" not in os.environ
+root = Path(__file__).resolve().parents[1]
+with (root.parent / "invocations").open("a", encoding="utf-8") as log:
+    print(args.pack, file=log)
+def head(path):
+    return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+fault = (root / "fault").read_text() if (root / "fault").exists() else ""
+requested = args.pack
+if fault == "swap":
+    requested = {"loopx-held-out-eval": "loopx-held-out-bench",
+                 "loopx-held-out-bench": "loopx-held-out-eval"}.get(requested, requested)
+raw = json.dumps(pack_evidence(requested, head(args.core_repo), head(root)))
+if fault == "conflict":
+    raw = raw.replace('"failed_count": 0', '"failed_count": 1, "failed_count": 0')
+Path(args.release_evidence_out).write_text(raw)
+print("private-output", file=sys.stderr)
+if fault == "interrupt":
+    raise SystemExit(1)
+if fault == "move":
+    (root / "changed").touch()
+''', encoding="utf-8")
+
+    def seal(repo: Path) -> str:
+        def git(*args: str) -> str:
+            return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=Fixture",
+                                            "-c", "user.email=fixture.invalid", "-c", "commit.gpgsign=false",
+                                            *args], text=True, stderr=subprocess.PIPE).strip()
+        git("init", "--quiet")
+        git("add", "--", *(p.name for p in repo.iterdir() if p.name != ".git"))
+        git("commit", "--quiet", "-m", "synthetic release source")
+        return git("rev-parse", "HEAD")
+
+    seal(core)
+    pin = seal(pack)
+
+    invocations = tmp_path / "invocations"
+    packs = ["loopx-core-deep", "loopx-held-out-eval", "loopx-held-out-bench"]
+
+    def run(revision: str | None, success: bool, *, attempts: int = 0) -> None:
+        invocations.unlink(missing_ok=True)
+        outcome = subprocess.run([
+            sys.executable, str(ROOT / "scripts/qualify_release_commit.py"),
+            "--repo-root", str(core), "--output-dir", str(output),
+            "--only-verify-tree", "--verify-tree-repo", str(pack),
+            *(["--verify-tree-revision", revision] if revision is not None else []),
+        ], capture_output=True, text=True,
+           env={**os.environ, "LOOPX_VERIFY_BIN": "other", "PYTEST_ADDOPTS": "-k nothing"})
+        assert "private-output" not in outcome.stdout + outcome.stderr
+        if not revision:
+            assert "--verify-tree-revision" in outcome.stderr
+        assert (outcome.returncode == 0) is success, outcome.stderr
+        launched = invocations.read_text(encoding="utf-8").splitlines() if invocations.exists() else []
+        assert launched == (packs if success else packs[:attempts])
+        receipt = output / "receipt-verify-tree.json"
+        assert receipt.is_file() is success
+        if success:
+            value = json.loads(receipt.read_text(encoding="utf-8"))
+            assert value["source"] == collect_release_source_identity(core)
+            assert value["summary"]["pinned_tree_sha"] == revision
+            assert str(tmp_path) not in json.dumps(value)
+            assert len(value["summary"]["packs"]) == 3
+            manifest = _manifest()
+            manifest["candidate"] = value["source"]
+            manifest["qualifications"]["verify_tree"] = value
+            checked = build_exact_release_commit_qualification(manifest)
+            assert checked["qualification_failures"] == []
+            assert "verify_tree" in checked["completed_qualification_ids"]
+            assert not checked["ready_for_release"]  # Other release evidence is still required.
+
+    run(pin, True)
+    # Never turn whatever is checked out into the reviewed release pin.
+    run(None, False)
+    run("", False)
+    run(pin, True)
+    run("0" * 40, False)
+    # A swapped pair of L3 replies still forms a valid set. Bind each one to its invocation.
+    for fault, attempts in (("conflict", 1), ("swap", 2), ("interrupt", 1), ("move", 1)):
+        (pack / "fault").write_text(fault, encoding="utf-8")
+        if fault == "conflict":
+            run(pin, False, attempts=0)  # Dirty pack checkout.
+        run(seal(pack), False, attempts=attempts)

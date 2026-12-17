@@ -32,6 +32,14 @@ def _durable_by_append_id(rows: EventRows) -> dict[str, dict[str, Any]]:
     }
 
 
+def _preserve_native_preparation(turn: dict[str, Any]) -> bool:
+    """Unstarted native failures need their original event sequence for recovery."""
+    response = turn.get("response")
+    native = response.get("native_loopx") if isinstance(response, dict) else None
+    return (isinstance(native, dict) and native.get("ok") is False
+            and not turn.get("upstream_turn_id") and not turn.get("delta_count"))
+
+
 def _compacted_rows(rows: EventRows, replay_only: set[str], terminal: set[str]) -> EventRows:
     from ..presentation.codex_activity import terminal_step_outcome
 
@@ -124,6 +132,36 @@ class ChatEventStreamMixin:
         except OSError:
             return None
         return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def append_completed_response_events(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        response: dict[str, Any],
+        terminal_metadata: dict[str, Any] | None = None,
+        idempotent: bool = False,
+    ) -> None:
+        """Emit the canonical structured-response events for a completed Turn."""
+
+        events: list[tuple[str, dict[str, Any]]] = []
+        for proposal in response.get("proposals") or []:
+            events.append(("proposal.ready", {"proposal": proposal}))
+        if response.get("gate"):
+            events.append(("gate.ready", {"gate": response["gate"]}))
+        events.append(("turn.completed", {**(terminal_metadata or {}), "response": response}))
+        if idempotent:
+            kinds = {kind for kind, _payload in events}
+            existing = [
+                (str(event.get("kind") or ""), event.get("payload"))
+                for event in self.events_after(session_id, turn_id, None)
+                if event.get("kind") in kinds
+            ]
+            if existing != events[: len(existing)]:
+                raise ValueError("chat completion event history conflicts with response")
+            events = events[len(existing) :]
+        for kind, payload in events:
+            self.append_event(session_id, turn_id, kind=kind, payload=payload)
 
     def append_event(
         self,
@@ -288,6 +326,21 @@ class ChatEventStreamMixin:
             for row in result
         ]
 
+    def recovery_events(
+        self, session_id: str, turn_id: str, *, compaction_revision: object = None,
+    ) -> EventRows:
+        """Read complete evidence. A tolerant replay snapshot cannot authorize recovery."""
+        from .. import chat_store as _store
+
+        try:
+            with self.locked_turn_events(session_id, turn_id) as path:
+                revision = self._event_revision(path)
+                if revision is None or compaction_revision is not None and compaction_revision != list(revision):
+                    return []
+                return _store._read_jsonl(path, raise_on_error=True, strict=True)
+        except (OSError, ValueError):
+            return []
+
     def compact_completed_events(self, *, older_than_hours: float = 24.0) -> int:
         """Drop replay-only deltas after the durable final message is old enough."""
         from .. import chat_store as _store
@@ -351,6 +404,8 @@ class ChatEventStreamMixin:
                         continue
                     completed = _store._instant(turn.get("completed_at"))
                     if completed is None or completed > cutoff:
+                        continue
+                    if _preserve_native_preparation(turn):
                         continue
                     self.flush_events(session_id, turn_id)
                     event_path = turn_path.with_name(f"{turn_id}.events.jsonl")

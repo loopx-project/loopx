@@ -616,6 +616,13 @@ def _apply_unreadable_ledger_fail_closed(
     return blocked
 
 
+def _is_health_blocker_attention(item: Mapping[str, object]) -> bool:
+    return (
+        str(item.get("severity") or "") == "high"
+        or str(item.get("todo_source") or "") == "unavailable"
+    )
+
+
 def _quota_plan_goal_quota(
     *,
     attention: Mapping[str, object],
@@ -626,9 +633,10 @@ def _quota_plan_goal_quota(
     lifecycle_flags: object,
     status: object,
 ) -> dict[str, object]:
+    health_blocked = _is_health_blocker_attention(attention)
     project_asset_quota = _as_dict(project_asset.get("quota"))
     raw_quota = _as_dict_or_none(attention.get("quota"))
-    if raw_quota is None:
+    if raw_quota is None and not health_blocked:
         raw_quota = _as_dict_or_none(goal.get("quota"))
     if not goal_is_stopped(goal) and project_asset_quota:
         quota: dict[str, object] = {**(raw_quota or {}), **project_asset_quota}
@@ -638,11 +646,12 @@ def _quota_plan_goal_quota(
             lifecycle_flags=lifecycle_flags, status=status,
         )
     else:
-        # Stopped Goals intentionally have no attention-queue row. Re-derive
-        # the hard pause from run-history state before any legacy quota fallback
-        # can treat the Goal as waiting or eligible.
+        # Stopped Goals have no attention-queue row, and high-severity or
+        # unavailable-authority health blockers omit attention.quota. Re-derive
+        # quota state instead of reusing run_history's contextless waiting row.
+        severity = "high" if health_blocked else str(attention.get("severity") or "")
         quota = quota_status(
-            goal, waiting_on=waiting_on, severity=str(attention.get("severity") or ""),
+            goal, waiting_on=waiting_on, severity=severity,
             lifecycle_phase=lifecycle_phase, lifecycle_flags=lifecycle_flags, status=status,
         )
     quota = quota_with_handoff_outcome_floor(
@@ -656,7 +665,15 @@ def build_quota_plan(
     status_payload: Mapping[str, object], *, mode: str = "status",
 ) -> dict[str, object]:
     queue_items = _dict_items(_as_dict(status_payload.get("attention_queue")).get("items"))
-    queue_by_goal = {str(item.get("goal_id")): item for item in queue_items if item.get("goal_id")}
+    queue_by_goal: dict[str, dict[str, object]] = {}
+    for queue_item in queue_items:
+        item_goal_id = str(queue_item.get("goal_id") or "")
+        if not item_goal_id:
+            continue
+        existing = queue_by_goal.get(item_goal_id)
+        if existing is not None and _is_health_blocker_attention(existing) and not _is_health_blocker_attention(queue_item):
+            continue
+        queue_by_goal[item_goal_id] = queue_item
     health_items = [item for item in queue_items if not isinstance(item.get("quota"), dict)]
     run_goals = _dict_items(_as_dict(status_payload.get("run_history")).get("goals"))
     status_goal_by_id = {
@@ -810,18 +827,22 @@ def build_quota_should_run(
     receipt_bound_terminal_phase: ReceiptBoundTerminalPhase | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_replan_guard_scoped: bool = False,
+    receipt_event: Mapping[str, object] | None = None,
     receipt_bound_replan_execution_pending: bool = False,
     receipt_bound_successor_replan: bool = False,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, object] | None = None,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
+    quota_preview: bool = False,
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
     authoritative_fallback_todo_items: FallbackTodoSource = None,
     app_scheduler_state_observer: Callable[[Mapping[str, object]], None] | None = None,
     reuse_fresh_canonical_snapshot: bool = False,
+    host_turn_interrupt: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     from .control_plane.quota.should_run import build_quota_should_run as _build_quota_should_run
 
@@ -852,15 +873,19 @@ def build_quota_should_run(
         receipt_bound_terminal_phase=receipt_bound_terminal_phase,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         receipt_bound_replan_guard_scoped=receipt_bound_replan_guard_scoped,
+        receipt_event=receipt_event,
         receipt_bound_replan_execution_pending=receipt_bound_replan_execution_pending,
         receipt_bound_successor_replan=receipt_bound_successor_replan,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
         receipt_bound_replan_review=receipt_bound_replan_review, turn_instance_id=turn_instance_id,
+        execution_turn_instance_id=execution_turn_instance_id,
+        quota_preview=quota_preview,
         runtime_root=runtime_root, workspace_path=workspace_path, goal_ref=goal_ref,
         authoritative_fallback_todo_items=authoritative_fallback_todo_items,
         replan_explore_reader=read_explore_context, app_scheduler_state_observer=app_scheduler_state_observer,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+        host_turn_interrupt=host_turn_interrupt,
     )
 
 
@@ -1369,8 +1394,33 @@ def spend_quota_slot(
             ),
             **({"effect_ref": normalized_effect_ref} if normalized_effect_ref else {}),
         )
-    return record_quota_slot_spend_from_preview(
-        preview, status_payload, goal_id=safe_goal_id, execute=execute,
-        source=source, registry_path=registry_path, goal_ref=goal_ref,
-        settlement_identity=identity,
+    from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from .control_plane.quota.spend_commit import (
+        verify_committed_quota_spend_from_preview,
     )
+
+    try:
+        return record_quota_slot_spend_from_preview(
+            preview, status_payload, goal_id=safe_goal_id, execute=execute,
+            source=source, registry_path=registry_path, goal_ref=goal_ref,
+            settlement_identity=identity,
+        )
+    except EffectRuntimeResponseAmbiguous as ambiguous:
+        if not execute:
+            raise
+        try:
+            recovered = verify_committed_quota_spend_from_preview(
+                preview,
+                status_payload,
+                goal_id=safe_goal_id,
+                source=source,
+                registry_path=registry_path,
+                goal_ref=goal_ref,
+            )
+        except ValueError:
+            raise
+        except Exception:
+            raise ambiguous from None
+        if recovered is not None:
+            return recovered
+        raise

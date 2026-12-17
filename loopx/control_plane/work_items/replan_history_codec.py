@@ -46,13 +46,13 @@ def effective_turn_cadence_context(
     """Encode a Goal whose live cadence was resolved by the caller."""
     profile = goal.get("execution_profile") or {}
     threshold = profile.get("replan_after_effective_turns")
+    if goal_ref is None and goal.get("goal_instance_id"):
+        goal_ref = {"goal_id": goal["id"], "goal_instance_id": goal["goal_instance_id"]}
     if threshold is None:
         return None
     threshold = normalize_effective_turn_replan_threshold(threshold)
     if runtime_root is None or not goal.get("id"):
         raise ValueError("effective Turn cadence requires the Goal settlement runtime")
-    if goal_ref is None and goal.get("goal_instance_id"):
-        goal_ref = {"goal_id": goal["id"], "goal_instance_id": goal["goal_instance_id"]}
     return {
         "registry_path": registry_path,
         "goal_ref": goal_ref,
@@ -319,8 +319,8 @@ def project_replan_history(
         # settlement owner instead of a second expiry policy or bridge call.
         params["retry_observed_at"] = now_utc().isoformat()
     if effective_turn_cadence is not None:
-        params["settlement_source"] = effective_turn_cadence["settlement_source"]
         params["periodic_threshold"] = effective_turn_cadence["threshold"]
+        params["settlement_source"] = effective_turn_cadence["settlement_source"]
     try:
         if effective_turn_cadence is None:
             result = project_replan_request(params)

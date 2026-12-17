@@ -3,9 +3,13 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import __version__
 from .control_plane.runtime.node_probe import node_typescript_flags, resolve_node_executable
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 
 def pin_utf8_stdio() -> None:
@@ -129,35 +133,175 @@ def _native_scheduler_followup_argv(raw_argv: list[str]) -> list[str] | None:
     ]
 
 
+def _broken_pipe_exit_code() -> int:
+    import signal
+
+    sigpipe = getattr(signal, "SIGPIPE", None)
+    return 128 + int(sigpipe) if sigpipe is not None else 1
+
+
+class _StdoutBrokenPipeError(BrokenPipeError):
+    """BrokenPipeError confirmed to originate from writing or flushing sys.stdout."""
+
+
+class _StdoutStreamProxy:
+    """Wrap sys.stdout (and its optional .buffer) so only stdout broken pipes are tagged."""
+
+    __slots__ = ("_stream", "_buffer_proxy")
+
+    def __init__(self, stream: object, *, wrap_buffer: bool = True) -> None:
+        self._stream = stream
+        raw_buffer = getattr(stream, "buffer", None) if wrap_buffer else None
+        self._buffer_proxy = (
+            _StdoutStreamProxy(raw_buffer, wrap_buffer=False)
+            if raw_buffer is not None
+            else None
+        )
+
+    @property
+    def buffer(self) -> object:
+        if self._buffer_proxy is not None:
+            return self._buffer_proxy
+        return getattr(self._stream, "buffer")
+
+    def write(self, data: object) -> object:
+        writer = getattr(self._stream, "write")
+        try:
+            return writer(data)
+        except BrokenPipeError as exc:
+            raise _StdoutBrokenPipeError(exc.errno, exc.strerror) from exc
+
+    def writelines(self, lines: Iterable[object]) -> object:
+        writer = getattr(self._stream, "writelines")
+        iterator = iter(lines)
+        source_exc: BaseException | None = None
+
+        def _guarded_lines() -> Iterator[object]:
+            nonlocal source_exc
+            while True:
+                try:
+                    line = next(iterator)
+                except StopIteration:
+                    return
+                except BrokenPipeError as exc:
+                    source_exc = exc
+                    raise
+                yield line
+
+        try:
+            return writer(_guarded_lines())
+        except BrokenPipeError as exc:
+            if exc is source_exc:
+                raise
+            raise _StdoutBrokenPipeError(exc.errno, exc.strerror) from exc
+
+    def flush(self) -> None:
+        flusher = getattr(self._stream, "flush")
+        try:
+            flusher()
+        except BrokenPipeError as exc:
+            raise _StdoutBrokenPipeError(exc.errno, exc.strerror) from exc
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+
+def _silence_broken_stdout(stream: object, *, redirect_fd: bool) -> None:
+    """Redirect stdout's OS descriptor to devnull so interpreter shutdown stays quiet."""
+
+    if not redirect_fd:
+        return
+    if stream is None or getattr(stream, "closed", False):
+        return
+    try:
+        fileno = getattr(stream, "fileno", None)
+        if not callable(fileno):
+            return
+        fd = fileno()
+        if not isinstance(fd, int) or fd < 0:
+            return
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, fd)
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        return
+
+
+def _flush_stdout(stream: object) -> None:
+    if stream is None or getattr(stream, "closed", False):
+        return
+    flush = getattr(stream, "flush", None)
+    if callable(flush):
+        flush()
+
+
+def _dispatch_entrypoint(raw_argv: list[str], argv: list[str] | None) -> int:
+    if raw_argv == ["--version"]:
+        print(f"loopx {__version__}")
+        return 0
+    if argv is None and os.environ.get("LOOPX_BYOC_ZERO_EGRESS", "0") == "0":
+        try:
+            native_argv = _native_scheduler_followup_argv(raw_argv)
+        except RuntimeError as exc:
+            print(f"loopx runtime error: {exc}", file=sys.stderr)
+            return 2
+        if native_argv is not None:
+            if os.name == "nt":
+                # Windows execv does not propagate the replaced process's status.
+                # Wait for the typed owner so rejected writes remain CLI failures.
+                import subprocess
+
+                from .extensions.process_runtime import no_console_creationflags
+                return subprocess.call(native_argv, creationflags=no_console_creationflags())
+            os.execv(native_argv[0], native_argv)
+
+    from .cli_runtime import main as runtime_main
+
+    return runtime_main(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
-	"""Keep the version path tiny, then load the selected CLI runtime."""
+    """Keep the version path tiny, then load the selected CLI runtime."""
 
-	raw_argv = sys.argv[1:] if argv is None else list(argv)
-	if argv is None:
-		pin_utf8_stdio()
-	if raw_argv == ["--version"]:
-		print(f"loopx {__version__}")
-		return 0
-	if argv is None and os.environ.get("LOOPX_BYOC_ZERO_EGRESS", "0") == "0":
-		try:
-			native_argv = _native_scheduler_followup_argv(raw_argv)
-		except RuntimeError as exc:
-			print(f"loopx runtime error: {exc}", file=sys.stderr)
-			return 2
-		if native_argv is not None:
-			if os.name == "nt":
-				# Windows execv does not propagate the replaced process's status.
-				# Wait for the typed owner so rejected writes remain CLI failures.
-				import subprocess
-
-				from .extensions.process_runtime import no_console_creationflags
-				return subprocess.call(native_argv, creationflags=no_console_creationflags())
-			os.execv(native_argv[0], native_argv)
-
-	from .cli_runtime import main as runtime_main
-
-	return runtime_main(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    redirect_fd = argv is None
+    if argv is None:
+        pin_utf8_stdio()
+    original_stdout = sys.stdout
+    proxy: _StdoutStreamProxy | None = None
+    if (
+        original_stdout is not None
+        and not getattr(original_stdout, "closed", False)
+        and not isinstance(original_stdout, _StdoutStreamProxy)
+    ):
+        proxy = _StdoutStreamProxy(original_stdout)
+        setattr(sys, "stdout", proxy)
+    try:
+        try:
+            code = _dispatch_entrypoint(raw_argv, argv)
+        except SystemExit as exc:
+            try:
+                _flush_stdout(sys.stdout)
+            except BrokenPipeError:
+                _silence_broken_stdout(original_stdout, redirect_fd=redirect_fd)
+                if exc.code in (0, None):
+                    return _broken_pipe_exit_code()
+            raise
+        except _StdoutBrokenPipeError:
+            _silence_broken_stdout(original_stdout, redirect_fd=redirect_fd)
+            return _broken_pipe_exit_code()
+        try:
+            _flush_stdout(sys.stdout)
+        except BrokenPipeError:
+            _silence_broken_stdout(original_stdout, redirect_fd=redirect_fd)
+            return _broken_pipe_exit_code() if code == 0 else code
+        return code
+    finally:
+        if proxy is not None and sys.stdout is proxy:
+            setattr(sys, "stdout", original_stdout)
 
 
 if __name__ == "__main__":
-	raise SystemExit(main())
+    raise SystemExit(main())

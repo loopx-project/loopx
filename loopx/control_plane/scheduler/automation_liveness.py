@@ -66,6 +66,20 @@ def build_automation_liveness(payload: dict[str, Any]) -> dict[str, Any]:
             "next_trigger": "explicit quota resume with quota.compute > 0",
             "spend_policy": "no quota spend for paused automation shutdown",
         }
+    if recommended_mode == "host_turn_interrupted":
+        return {
+            **base,
+            "keep_active": False,
+            "pause_allowed": True,
+            "pause_policy": (
+                "pause or delete the recurring automation now; wait for an explicit "
+                "user message or heartbeat resume before continuing or recovering work"
+            ),
+            "automation_action": "stop_host_turn_interrupted",
+            "reason": "previous Codex App turn was interrupted by Stop",
+            "next_trigger": "explicit user message or heartbeat resume",
+            "spend_policy": "no quota spend for host-interrupted automation shutdown",
+        }
     if effective_action == EffectiveAction.AGENT_MONITOR_ONLY.value:
         return {
             **base,

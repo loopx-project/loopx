@@ -12,12 +12,15 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+from ...control_plane.runtime.file_paths import windows_extended_path
+
 
 def _read(root: Path, artifact: str) -> tuple[dict[str, Any], bytes]:
-    path = root / artifact
     if Path(artifact).is_absolute() or ".." in Path(artifact).parts or "\\" in artifact:
         raise ValueError("Input observation reference escapes its source")
-    path.resolve(strict=True).relative_to(root.resolve(strict=True))
+    resolved_root = windows_extended_path(root).resolve(strict=True)
+    path = windows_extended_path(resolved_root / artifact).resolve(strict=True)
+    path.relative_to(resolved_root)
     raw = path.read_bytes()
     value = json.loads(raw)
     if not isinstance(value, dict):
@@ -46,8 +49,9 @@ def load_codex_input_observation(source_root: Path, artifact: str) -> dict[str, 
         raise ValueError("Invalid native input bundle")
     manifest, manifest_bytes = _read(source_root, f"{bundle}/manifest.json")
     artifacts.append({"artifact": f"{bundle}/manifest.json", "artifact_sha256": hashlib.sha256(manifest_bytes).hexdigest()})
-    events_path = source_root / bundle / "trace.jsonl"
-    events_path.resolve(strict=True).relative_to(source_root.resolve(strict=True))
+    resolved_root = windows_extended_path(source_root).resolve(strict=True)
+    events_path = windows_extended_path(resolved_root / bundle / "trace.jsonl").resolve(strict=True)
+    events_path.relative_to(resolved_root)
     raw_events = events_path.read_bytes()
     artifacts.append({"artifact": f"{bundle}/trace.jsonl", "artifact_sha256": hashlib.sha256(raw_events).hexdigest()})
     encoding = tiktoken.get_encoding("o200k_base")

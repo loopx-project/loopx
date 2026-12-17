@@ -29,7 +29,7 @@ from ..control_plane.turn_driver.journal_store import (
     find_loopx_turn_key_by_instance,
     load_loopx_turn_plan_from_journal,
 )
-from ..kunluncode_goal_mode.guards import native_controller_cli_write_block
+from ..hosts.kunluncode_goal_mode.guards import native_controller_cli_write_block
 from ..paths import resolve_runtime_root
 from ..registry import find_registry_goal
 from .turn import handle_turn_command
@@ -64,6 +64,9 @@ def _first_turn_args(
         ])
     elif deadline is not None:
         raise ValueError("--timeout-seconds for start-goal requires --codex-controller-worker-preview.")
+    elif host == "codex-cli":
+        # The first-task contract limits writes to the explicit --write-dir.
+        host_args.extend(["--codex-sandbox", "read-only"])
     if host == "generic-cli":
         if not args.host_adapter_command_json:
             raise ValueError("Select --host codex-cli or supply --host-adapter-command-json for a generic adapter.")

@@ -29,6 +29,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { Type } from "typebox";
 import {
@@ -235,10 +236,10 @@ async function probeLoopxQuota(binding: Record<string, unknown>): Promise<Record
     const candidate = typeof failure?.stdout === "string" ? failure.stdout.trim() : "";
     const parsed = candidate ? parseJsonObject(candidate) : null;
     if (!parsed) throw error;
-    return await resolveQuotaDecisionEnvelope(parsed) as Record<string, unknown>;
+    return await resolveQuotaDecisionEnvelope(parsed, binding) as Record<string, unknown>;
   }
   const decision: unknown = JSON.parse(stdout || "{}");
-  return await resolveQuotaDecisionEnvelope(decision) as Record<string, unknown>;
+  return await resolveQuotaDecisionEnvelope(decision, binding) as Record<string, unknown>;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -270,7 +271,12 @@ export default function (pi: ExtensionAPI) {
   // One loop per extension instance. Session services (store, idle probe,
   // notify) are bound per key on every event, and `session_shutdown` disposes
   // the whole instance so no old session can keep continuing.
+  const workbenchThreadId = process.env.LOOPX_WORKBENCH_PI_PROCESS_OWNER
+    ? process.env.LOOPX_WORKBENCH_PI_THREAD : undefined;
+  const queueMarker = workbenchThreadId && process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT;
   const loop = createGoalLoop({
+    workbenchThreadId,
+    hasQueuedInput: () => !!queueMarker && existsSync(queueMarker),
     quotaProbe: probeLoopxQuota,
     sendMessage: (prompt: string) => {
       pi.sendUserMessage(prompt, { deliverAs: "followUp", triggerTurn: true });
@@ -614,10 +620,41 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // Restore the original timer, never /resume or a synthetic user message.
+  // The native session and the saved binding must both match the hub's snapshot.
+  const wakeRequest = workbenchThreadId && process.env.LOOPX_WORKBENCH_PI_WAKE;
+  if (wakeRequest) {
+    pi.on("session_start", async (_event, ctx) => {
+      if (ctx.mode !== "rpc" || !ctx.sessionManager.getSessionFile()) return;
+      const wake = parseJsonObject(wakeRequest);
+      if (!wake || wake.threadId !== workbenchThreadId || wake.sessionKey !== keyFor(ctx) ||
+          wake.sessionId !== ctx.sessionManager.getSessionId()) return;
+      const { key } = bindContext(ctx);
+      await loop.restore(key, wake);
+    });
+  }
+
+  // Pi can retry before final settlement. Only the last boundary counts.
+  // agent_settled itself carries no failure outcome.
+  const failedRuns = new Set<string>();
+  pi.on("agent_before_settle", (event, ctx) => {
+    const key = keyFor(ctx);
+    if (event.outcome === "error") failedRuns.add(key);
+    else failedRuns.delete(key);
+  });
+
   // When the agent settles and a goal is bound, let LoopX decide the next move.
-  pi.on("agent_settled", async (_event, ctx) => {
+  pi.on("agent_settled", async (event, ctx) => {
     const { key } = bindContext(ctx);
-    await loop.settle(key);
+    const failed = failedRuns.delete(key);
+    const continuation = loop.settle(key, { failed: failed && !event.aborted });
+    // Pi emits the RPC settlement only after extension handlers return. Let
+    // the hub drain its queue while Quota runs. Owner input, Stop and shutdown
+    // invalidate the outstanding evaluation in the same loop as timer probes.
+    if (ctx.mode !== "rpc") return continuation;
+    void continuation.catch(() => {
+      ctx.ui.notify("LoopX could not check automatic continuation.", "warning");
+    });
   });
 
   // Escape aborts the active Pi run with an assistant stopReason of
@@ -668,6 +705,7 @@ export default function (pi: ExtensionAPI) {
   // follow-up or reschedule past this boundary.
   pi.on("session_shutdown", async (_event, ctx) => {
     ctx.ui.setWidget("loopx", undefined);
+    failedRuns.clear();
     loop.dispose();
   });
 }

@@ -93,7 +93,9 @@ depending on the executor:
 - a shared controller loop can use the same number as a weighted selection
   ratio between eligible goals.
 
-## Goal Review Cadence
+<a id="goal-review-cadence"></a>
+
+## Autonomous Replanning Cadence
 
 Fresh autonomous replan work shares the Goal's compute window. Once
 `spent_slots >= allowed_slots`, its extra allowance is **zero**: `quota should-run`
@@ -117,12 +119,45 @@ automatic execution.
 写回沿原结算计划收尾，仍支持符合条件的免扣额收尾。扣额责任方因窗口已满拒绝扣额时，
 等额度恢复后重试同一笔结算。Owner Stop 和零算力暂停自动执行。
 
-The product and benchmark runners default to review after **6 settled effective
+The product and benchmark runners default to autonomous replanning after **6 settled effective
 work Turns** in both standard and fine-grained modes. This changes the previous
-product threshold of five Turns and benchmark threshold of three Turns. Review
+product threshold of five Turns and benchmark threshold of three Turns. Replanning
 can occur while a long Todo remains open; it does not count completed Todos.
 TurnEnvelope is not required. These are deterministic thresholds, not random
 averages or counts of model messages, tool calls, or heartbeat wakeups.
+
+When cadence alone triggers autonomous replanning, check the evidence first.
+An explicit, eligible advancement choice in `quota should-run` or `turn run-once`
+can combine the replan and the work in one Turn. This includes a runnable
+Todo created before binding. Follow the projected workspace and claim checks.
+If the route remains appropriate, validate the work and use one Todo-bound
+semantic closeout with the actual delivery classification, evidence and current
+stride decision. Retry the original effect on interruption. A recommendation,
+a planning-only receipt or an outstanding settlement cannot authorize delivery.
+
+仅因周期到期而触发自主重规划时，先检查证据。通过上述入口明确选中可执行的推进任务后，
+可以在同一轮完成自主重规划和交付，包括绑定前合法新增的任务。仍需通过工作区和认领检查。
+若路线仍然适用，验证成果后，按实际交付类别、证据和本次步幅决策，绑定该任务
+做一次语义结算。中断时按原效果恢复。推荐项、纯规划回执或待结算记录均不授权交付。
+
+When a replan retains an open Todo, managed sessions continue on its existing
+revision. The eighth Turn has no special meaning. Quota sets the cadence and
+admits each new Turn. The Turn controller qualifies execution and settlement
+evidence. The managed host wakes the session and dispatches one admitted step.
+If a later attempt on the same revision survives a missing chat receipt,
+dispatch waits for the missing evidence. Restoring the receipt lets the
+controller check the next step without replaying the earlier work.
+Explicit budgets, stops, leases and retry limits still apply. Persisted
+`periodic_review_due` and `.review.N` identifiers remain readable. Here they
+refer to autonomous replanning, separate from PR and inbox material reviews.
+
+自主重规划保留当前 Todo 时，托管会话沿用原修订继续推进。第八轮没有额外的
+等待或重规划。Quota 决定周期与每轮准入，Turn Controller 核验执行和结算证据，
+托管宿主唤醒会话并调度获准的一步。显式预算、停止、租约和重试限制仍然有效。
+若同一修订仍有后续尝试记录，但中间的聊天回执缺失，托管会话暂停派发。
+恢复原回执后，控制器重新核验下一步，避免重放已完成的工作。
+历史标识 `periodic_review_due` 和 `.review.N` 保持可读，此处指自主重规划，
+与 PR 评审、收件箱材料审阅相互独立。
 
 The shared TypeScript history owner counts distinct, settled work Turns for the
 same Agent after its latest accepted replan acknowledgement. An accepted negative
@@ -135,22 +170,22 @@ for refresh and spend. A peer's invalid semantic receipt
 does not block this count; selecting the affected Agent or an unscoped history
 still reports the invalid receipt. This does not rewrite receipts or relax Goal
 instance ownership and shared log integrity checks.
-An evidence-linked review may retain the current approach; it does not require
-inventing a new plan, completing the open Todo, or declaring the Goal achieved.
+An evidence-based replan may retain the current approach. The Todo can stay
+open and the Goal can remain in progress.
 Review evidence from settled work for current source and acceptance applicability
 before running another probe. Reuse applicable evidence; missing, stale or
 insufficient evidence needs targeted verification. Do not repeat unchanged checks
-only to produce another review artifact. Explicit validation gates still apply.
+only to document a replan. Explicit validation gates still apply.
 The cadence does not interrupt a host, schedule a Turn, spend quota or grant
 authority. The executor must settle work and re-enter quota before starting the
-next work Turn for the review obligation to take effect.
+next work Turn for the replan obligation to take effect.
 
 A reached periodic count alone does not preempt the latest same-Agent work's
 accepted, unexpired receipt retry. The shared settlement owner qualifies that
-retry and its original deadline. The counter is not acknowledged or reset:
-review becomes due again at expiry. New work or evidence-driven triggers and
+retry and its original deadline. The counter stays unchanged.
+The replan becomes due again at expiry. New work or evidence-driven triggers and
 independent runnable Todos retain their normal paths; another Agent's wait
-cannot suppress this Agent's review.
+cannot suppress this Agent's replan.
 
 The compact CLI packet may replace an identical Explore writeback-guidance
 mirror with `result_writeback_guidance_ref`, pointing to the complete settlement
@@ -182,7 +217,7 @@ route advice, with unchanged admission and semantic exits. There is no
 Device v2 saves retain the serialized field for runtime rollback. The editor
 accepts cadence and planning settings. After upgrade, pending writebacks use
 the current policy. See the
-[review cadence contract](reference/protocols/goal-vision-replan-contract-v0.md#configure-review-cadence). It is built into the control plane and needs
+[replanning cadence contract](reference/protocols/goal-vision-replan-contract-v0.md#configure-review-cadence). It is built into the control plane and needs
 no provider installation. The CLI, settings readback, quota decision and
 writeback validation use the same effective configuration.
 
@@ -218,17 +253,20 @@ The closed-vision rule and existing lane arbitration remain in effect.
 
 Only one counting unit applies to a Goal. The explicit legacy unit preserves
 its completion/checkpoint semantics; it does not simultaneously trigger the
-effective-Turn cadence. Other review causes remain independent: small-delivery
-streaks (two small deliveries in standard mode and five in fine mode),
-long-open-Todo chains and Monitor-specific thresholds. The former
-20-material-run periodic fallback remains on the explicit completed-Todo path;
-the effective-Turn path uses verified settlements instead.
+effective-Turn cadence. Other replan triggers remain independent. These include small
+delivery streaks (two small deliveries in standard mode and five in fine mode),
+long-open-Todo chains and Monitor-specific thresholds. The explicit
+completed-Todo path also triggers a replan after six distinct material
+run records for the same Agent. The effective-Turn path requires verified
+settlements. Retries of a single Turn count at most once in either path.
 
 产品与 benchmark 默认统一为 6 个已结算有效工作 Turn，此前分别为 5 个与 3 个。
-长 Todo 未结束也能触发方向复核，不依赖 TurnEnvelope，不按工具调用或空轮询计数。
+长 Todo 未结束也能触发自主重规划，不依赖 TurnEnvelope，不按工具调用或空轮询计数。
 Goal 显式设置优先，其次是设备设置；清除两层覆盖才恢复产品默认。显式 Turn 与
 旧 Todo 配置保留原单位和次数，升级不改写；显式设置 5 个 Turn 可保留旧产品周期。
-没有覆盖的 Goal 则采用新默认。复核仍可有证据地
+没有覆盖的 Goal 则采用新默认。显式按已完成 Todo 计数时，同一个 Agent 的
+6 条不同工作轮次的实质运行记录也能触发周期性自主重规划。按有效 Turn 计数时需要核验
+结算凭据。两种方式下，同一轮的重试最多计一次。自主重规划时可依据证据
 保留当前路线，不要求机械换方向，也不增加执行、配额或目标验收权限。
 
 ### Governed Turn Execution
@@ -252,6 +290,19 @@ invoke this controller or maintain that counter. `run-once` executes one Turn;
 an outer caller still owns repeated execution. A completed-Todo threshold, a
 per-Turn path declaration, and a same-Todo continuation budget are different
 controls.
+
+For a rejected autonomous replan, the Turn controller first verifies the
+original execution, journal and absence of committed effects. Quota compares
+the delivered context with the current context for the same obligation.
+An unchanged basis or an uncertain outcome blocks a new attempt. On the first
+confirmed rejection with changed evidence, the managed host honors a fresh
+`run_now` without adding a minute. Quiet waits and repeated attempts retain
+their backoff. The configured minimum interval and compute window still apply.
+
+自主重规划被拒后，Turn Controller 先核对原执行记录和日志，确认没有已提交的效果。
+Quota 比较同一义务下已交付的依据和当前依据。依据未变或执行结果未知时，不能
+重新派发。首次明确被拒且依据变化时，托管宿主按新的 `run_now` 执行，不再额外
+等待一分钟。普通等待与连续尝试仍保留退避，最小执行间隔和算力窗口继续生效。
 
 ### Receipt-backed settlement progress
 

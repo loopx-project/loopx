@@ -77,6 +77,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
     const runs = (Array.isArray(request.runs) ? request.runs : []).filter(
       raw => quotaOwnerOwnsProjection(owner, jsonObject(raw)?.goal_ref));
     const prepared = prepareReplanHistory({...request, runs});
+    if (scope.checkpoints_only === true) return finishReplanHistory(prepared);
     let periodicCandidates: readonly SettlementCandidate[] = [];
     if (tolerate) {
       // Non-periodic operations and already-fired progress/monitor triggers do not
@@ -86,12 +87,12 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
         return finishReplanHistory(prepared);
       }
       periodicCandidates = periodicCandidateTurns(prepared).filter(
-        candidate => agentId === null || candidate.agent === agentId,
+        candidate => (agentId === null || candidate.agent === agentId),
       );
       // Only turns inside the current post-ACK lane window can contribute to
       // periodic_review_due. Tolerant callers skip rollout/index IO whenever the
-      // post-ACK window cannot reach periodic_threshold.
-      if (periodicCandidates.length === 0 || periodicCandidates.length < prepared.request.periodic) {
+      // post-ACK window cannot reach the configured threshold.
+      if (periodicCandidates.length < prepared.request.periodic) {
         return finishReplanHistory(prepared, new Set());
       }
     }

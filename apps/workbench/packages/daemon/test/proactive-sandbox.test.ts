@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ProactiveSandbox, type SandboxPullRequestInput } from '../src/proactive-sandbox.js';
@@ -94,15 +94,80 @@ test('prepare refuses a slot that is taken and a matter id that is not safe', as
   mkdirSync(slot, { recursive: true });
   writeFileSync(join(slot, 'precious.txt'), 'not ours to touch\n');
   await assert.rejects(sandbox.prepare(dir, 'm-9'), /已存在/);
+  await assert.rejects(sandbox.commitAll(dir, 'm-9', 'must stay local'), /已存在/);
+  await assert.rejects(sandbox.discard(dir, 'm-9'), /已存在/);
   assert.equal(existsSync(join(slot, 'precious.txt')), true, 'what is in the slot is left alone');
   await assert.rejects(sandbox.prepare(dir, '../escape'), /事项 ID/);
 });
 
+test('discard cannot claim a directory when there is no repository', async () => {
+  const dir = join(scratch, 'missing-repository');
+  const slot = join(dir, '.worktrees', 'loopx-proactive-m-1');
+  mkdirSync(slot, { recursive: true });
+  writeFileSync(join(slot, 'notes.md'), 'other work');
+  await assert.rejects(sandbox.discard(dir, 'm-1'), /已存在/);
+  assert.equal(readFileSync(join(slot, 'notes.md'), 'utf8'), 'other work');
+});
+
+test('a replaced checkout at the registered path cannot act for the original repository', async () => {
+  const dir = repo();
+  const { root, branch } = await sandbox.prepare(dir, 'm-1');
+  rmSync(root, { recursive: true, force: true });
+  mkdirSync(root);
+  git(root, 'init', '--quiet', `--initial-branch=${branch}`);
+  writeFileSync(join(root, 'notes.md'), 'other work');
+  await assert.rejects(sandbox.prepare(dir, 'm-1'), /已存在/);
+  await assert.rejects(sandbox.commitAll(dir, 'm-1', 'must stay local'), /已存在/);
+  await assert.rejects(sandbox.discard(dir, 'm-1'), /已存在/);
+  assert.equal(readFileSync(join(root, 'notes.md'), 'utf8'), 'other work');
+  assert.equal(git(root, 'status', '--porcelain'), '?? notes.md');
+  assert.equal(git(dir, 'rev-parse', branch), git(dir, 'rev-parse', 'main'));
+});
+
+test('swapped checkouts in the same repository cannot borrow a registered matter path', async () => {
+  const dir = repo();
+  const { root, branch } = await sandbox.prepare(dir, 'm-1');
+  const other = join(scratch, `other-${++made}`);
+  git(dir, 'worktree', 'add', '--quiet', '-b', 'user-topic', other, 'main');
+  renameSync(root, root + '-moved');
+  renameSync(other, root);
+  renameSync(root + '-moved', other);
+  writeFileSync(join(root, 'draft.txt'), 'do not commit');
+  assert.equal(git(root, 'branch', '--show-current'), 'user-topic');
+  await assert.rejects(sandbox.prepare(dir, 'm-1'));
+  await assert.rejects(sandbox.commitAll(dir, 'm-1', 'wrong checkout'));
+  await assert.rejects(sandbox.discard(dir, 'm-1'));
+  assert.equal(git(dir, 'rev-parse', branch), git(dir, 'rev-parse', 'main'));
+  assert.equal(git(dir, 'rev-parse', 'user-topic'), git(dir, 'rev-parse', 'main'));
+  assert.equal(git(root, 'status', '--porcelain'), '?? draft.txt');
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), 'do not commit');
+});
+
 test('prepare refuses a branch already checked out elsewhere', async () => {
   const dir = repo();
-  const other = join(scratch, `other-checkout-${++made}`);
+  const other = join(scratch, `other checkout 'quoted'\n${++made}`);
   git(dir, 'worktree', 'add', '--quiet', '-b', 'loopx/proactive/m-1', other, 'main');
-  await assert.rejects(sandbox.prepare(dir, 'm-1'), /已在别处检出/);
+  await assert.rejects(sandbox.prepare(dir, 'm-1'), (error: Error) =>
+    error.message.includes('已在别处检出') && error.message.includes(other));
+  assert.equal(existsSync(join(dir, '.worktrees', 'loopx-proactive-m-1')), false);
+  assert.equal(git(other, 'branch', '--show-current'), 'loopx/proactive/m-1');
+});
+
+test('a reused slot on a different branch or detached HEAD never belongs to the old matter', async () => {
+  for (const detached of [false, true]) {
+    const dir = repo();
+    const { root, branch } = await sandbox.prepare(dir, 'm-1');
+    if (detached) git(root, 'switch', '--detach', '--quiet');
+    else git(root, 'switch', '--quiet', '-c', 'user-topic');
+    writeFileSync(join(root, 'local.txt'), 'in progress');
+    await assert.rejects(sandbox.prepare(dir, 'm-1'), /分支/);
+    await assert.rejects(sandbox.commitAll(dir, 'm-1', 'must stay local'), /分支/);
+    assert.equal(git(root, 'status', '--porcelain'), '?? local.txt');
+    await assert.rejects(sandbox.discard(dir, 'm-1'), /分支/);
+    assert.equal(readFileSync(join(root, 'local.txt'), 'utf8'), 'in progress');
+    assert.equal(git(root, 'branch', '--show-current'), detached ? '' : 'user-topic');
+    assert.equal(git(dir, 'rev-parse', branch), git(dir, 'rev-parse', 'main'));
+  }
 });
 
 test('the default branch is origin/HEAD, else main, else master', async () => {
@@ -341,6 +406,12 @@ test('commitAll and diffText expose the exact reviewed patch without touching ma
   assert.match(diff.patch, /diff --git a\/fix\.ts b\/fix\.ts/);
   assert.match(diff.patch, /\+export const fixed = true;/);
   assert.deepEqual(diff.files.map(file => file.path), ['fix.ts']);
+  writeFileSync(join(tree.root, 'later.ts'), 'export const later = true;\n');
+  await sandbox.commitAll(dir, 'm-diff', 'A later revision');
+  assert.deepEqual(await sandbox.diffText(dir, 'm-diff', committed.sha), diff);
+  assert.deepEqual(await sandbox.changes(dir, 'm-diff', committed.sha), { files: diff.files });
+  assert.match((await sandbox.diffText(dir, 'm-diff')).patch, /later\.ts/);
+  await assert.rejects(sandbox.diffText(dir, 'm-diff', 'HEAD'));
   assert.equal(git(dir, 'rev-parse', 'main'), mainBefore);
   assert.equal(git(dir, 'status', '--porcelain'), '');
 });

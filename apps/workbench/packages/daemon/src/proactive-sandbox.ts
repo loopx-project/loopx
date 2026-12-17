@@ -8,7 +8,7 @@
  * walks HEAD for commits carrying that trailer, newest first.
  */
 import { execFile } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { HttpError } from './errors.js';
@@ -69,10 +69,40 @@ async function branchExists(cwd: string, branch: string): Promise<boolean> {
   return git(cwd, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
 }
 
-/** The roots of every worktree git still knows about, as git spells them. */
-async function worktreeRoots(cwd: string): Promise<string[]> {
-  const out = await git(cwd, ['worktree', 'list', '--porcelain']);
-  return out.split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
+/** Branch ownership comes from Git's records. Paths can contain newlines. */
+async function registeredWorktrees(cwd: string) {
+  const out = await git(cwd, ['worktree', 'list', '--porcelain', '-z']);
+  return out.split('\0\0').filter(Boolean).map(record => {
+    const [first, ...fields] = record.split('\0');
+    if (!first?.startsWith('worktree ')) throw new HttpError(409, '无法读取 Git 工作树记录');
+    const branch = fields.find(field => field.startsWith('branch refs/heads/'));
+    return { root: first.slice('worktree '.length), branch: branch?.slice('branch refs/heads/'.length) };
+  });
+}
+
+async function ownsSlot(repo: string, registered: Awaited<ReturnType<typeof registeredWorktrees>>, root: string, branch: string): Promise<boolean> {
+  const path = lstatSync(root, { throwIfNoEntry: false });
+  if (!path) return false;
+  const conflict = () => new HttpError(409, `${root} 已存在，但无法确认它是本仓库的工作树，请先核对目录中的改动`);
+  const slot = registered.find(tree => samePath(tree.root, root));
+  if (!slot || !path.isDirectory() || !existsSync(join(root, '.git'))) throw conflict();
+  if (slot.branch !== branch) {
+    throw new HttpError(409, `工作树 ${root} 当前未检出分支 ${branch}，请先核对工作树中的改动`);
+  }
+  // The registration can outlive its checkout. Check both directions of the
+  // link, including when two worktrees of this repository traded places.
+  const [common, gitDir, head] = await Promise.all([
+    git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    git(root, ['rev-parse', '--absolute-git-dir']),
+    git(root, ['symbolic-ref', '--quiet', 'HEAD']),
+  ]).then(values => values.map(out => out.replace(/\n$/, ''))).catch(() => { throw conflict(); });
+  if (head !== `refs/heads/${branch}` || !samePath(dirname(gitDir), join(common, 'worktrees'))) throw conflict();
+  let linked: string;
+  try {
+    linked = readFileSync(join(gitDir, 'gitdir'), 'utf8').replace(/\n$/, '');
+  } catch { throw conflict(); }
+  if (!samePath(resolve(gitDir, linked), join(root, '.git'))) throw conflict();
+  return true;
 }
 
 /** Keeps `<repo>/.worktrees/` out of `git status`, without touching the tracked .gitignore. */
@@ -140,6 +170,8 @@ export type SandboxCommandRunner = (cmd: string, args: string[], cwd: string) =>
 
 /** Evidence attached to a sandbox pull request body. */
 export interface SandboxPullRequestInput {
+  /** Exact commit verified by the build, before any test command ran. */
+  candidateSha?: string;
   title: string;
   summary: string;
   metricSummary?: string;
@@ -294,27 +326,24 @@ export class ProactiveSandbox {
     const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
     await ignoreWorktreesDir(repo);
     await git(repo, ['worktree', 'prune']);
-    const registered = await worktreeRoots(repo);
+    const registered = await registeredWorktrees(repo);
     const hasBranch = await branchExists(repo, branch);
-    if (registered.some(path => samePath(path, root))) {
+    if (await ownsSlot(repo, registered, root, branch)) {
       if (!hasBranch) throw new HttpError(409, `沙盒 worktree ${root} 还在，但它的分支 ${branch} 已不存在；请手动删掉这个目录后重试`);
       return { root, branch }; // a live run continues where it is
     }
     if (hasBranch) {
       // The worktree was lost but the branch lives: hang a fresh checkout of it back on.
-      if (existsSync(root)) throw new HttpError(409, `${root} 已存在，但不是本仓库的 worktree；请手动移走或删除后再试`);
+      const elsewhere = registered.find(tree => tree.branch === branch);
+      if (elsewhere) throw new HttpError(409, `分支 ${branch} 已在别处检出（${elsewhere.root}），请先处理那个工作树`);
       await git(repo, ['worktree', 'add', '--quiet', root, branch]).catch((err: GitError) => {
-        const elsewhere = /already checked out at '(.+)'/.exec(err.stderr)?.[1];
-        throw new HttpError(409, elsewhere
-          ? `分支 ${branch} 已在别处检出（${elsewhere}）；沙盒无法共用，请先处理那个 worktree`
-          : `无法把分支 ${branch} 挂回 ${root}：${err.message}`);
+        throw new HttpError(409, `无法把分支 ${branch} 挂回 ${root}，${err.message}`);
       });
       return { root, branch };
     }
     // A fresh run branches from the default branch; git itself refuses a branch checked out elsewhere.
     const base = await defaultBranch(repo);
     await git(repo, ['worktree', 'add', '--quiet', '-b', branch, root, base]).catch((err: GitError) => {
-      if (/already exists/i.test(err.stderr)) throw new HttpError(409, `${root} 已存在，但不是本仓库的 worktree；请手动移走或删除后再试`);
       throw new HttpError(409, `无法从 ${base} 切出沙盒分支 ${branch}：${err.message}`);
     });
     return { root, branch };
@@ -322,17 +351,24 @@ export class ProactiveSandbox {
 
   /**
    * What the matter's branch changed: `git diff --numstat` from its merge-base with the
-   * default branch to the branch tip. Binary files count as 0/0 and are listed.
+   * default branch to one commit. Binary files count as 0/0 and are listed.
    */
-  async changes(repoPath: string, matterId: string): Promise<SandboxChanges> {
+  async changes(repoPath: string, matterId: string, candidateSha?: string): Promise<SandboxChanges> {
+    const { files } = await this.comparison(repoPath, matterId, candidateSha);
+    return { files };
+  }
+
+  private async comparison(repoPath: string, matterId: string, candidateSha?: string) {
     assertMatterId(matterId);
     const repo = resolve(repoPath);
     await assertRepository(repo);
     const branch = ProactiveSandbox.branchFor(matterId);
     if (!(await branchExists(repo, branch))) throw new HttpError(404, `沙盒分支 ${branch} 不存在：该事项还没有准备过沙盒`);
+    const tip = candidateSha ?? (await git(repo, ['rev-parse', '--verify', `refs/heads/${branch}`])).trim();
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tip)) throw new HttpError(409, '无法确定沙盒提交');
     const base = await defaultBranch(repo);
-    const mergeBase = (await git(repo, ['merge-base', base, branch])).trim();
-    const numstat = await git(repo, ['diff', '--numstat', mergeBase, branch]);
+    const mergeBase = (await git(repo, ['merge-base', base, tip])).trim();
+    const numstat = await git(repo, ['diff', '--numstat', mergeBase, tip, '--']);
     const files: SandboxChanges['files'] = [];
     for (const line of numstat.split('\n')) {
       if (!line.trim()) continue;
@@ -347,17 +383,13 @@ export class ProactiveSandbox {
         deletions: deletions === '-' ? 0 : Number(deletions),
       });
     }
-    return { files };
+    return { files, repo, mergeBase, tip };
   }
 
-  /** Returns per-file stats plus a bounded unified diff patch for UI inspection. */
-  async diffText(repoPath: string, matterId: string): Promise<SandboxDiff> {
-    const { files } = await this.changes(repoPath, matterId);
-    const repo = resolve(repoPath);
-    const branch = ProactiveSandbox.branchFor(matterId);
-    const base = await defaultBranch(repo);
-    const mergeBase = (await git(repo, ['merge-base', base, branch])).trim();
-    const raw = await git(repo, ['diff', '--no-color', mergeBase, branch]);
+  /** Read both the stats and patch from the same immutable comparison. */
+  async diffText(repoPath: string, matterId: string, candidateSha?: string): Promise<SandboxDiff> {
+    const { files, repo, mergeBase, tip } = await this.comparison(repoPath, matterId, candidateSha);
+    const raw = await git(repo, ['diff', '--no-color', mergeBase, tip, '--']);
     const truncated = Buffer.byteLength(raw, 'utf8') > MAX_PATCH_BYTES;
     return { files, patch: truncated ? raw.slice(0, MAX_PATCH_BYTES) : raw, truncated };
   }
@@ -366,10 +398,13 @@ export class ProactiveSandbox {
    * Commits all remaining edits inside the isolated worktree. The worktree belongs exclusively
    * to this matter, so staging its complete contents cannot touch the user's main checkout.
    */
-  async commitAll(repoPath: string, matterId: string, message: string): Promise<{ committed: boolean; sha?: string }> {
+  async commitAll(repoPath: string, matterId: string, message: string): Promise<{ committed: boolean; sha: string }> {
     assertMatterId(matterId);
     const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
-    if (!existsSync(root)) throw new HttpError(404, `沙盒 worktree 不存在：${root}`);
+    const repo = resolve(repoPath);
+    if (!await ownsSlot(repo, await registeredWorktrees(repo), root, ProactiveSandbox.branchFor(matterId))) {
+      throw new HttpError(404, `沙盒 worktree 不存在：${root}`);
+    }
     const status = await git(root, ['status', '--porcelain']);
     if (!status.trim()) {
       return { committed: false, sha: (await git(root, ['rev-parse', 'HEAD'])).trim() };
@@ -379,6 +414,23 @@ export class ProactiveSandbox {
     const subject = message.trim().slice(0, 160) || `Implement loop solution ${matterId}`;
     await committing(root, ['commit', '-m', `${subject}\n\n${trailer}`]);
     return { committed: true, sha: (await git(root, ['rev-parse', 'HEAD'])).trim() };
+  }
+
+  /** Test results belong to one linked checkout and commit. Never reset a user's changes. */
+  async assertCandidate(repoPath: string, matterId: string, sha: string): Promise<void> {
+    assertMatterId(matterId);
+    const repo = resolve(repoPath);
+    const root = ProactiveSandbox.worktreeFor(repo, matterId);
+    const branch = ProactiveSandbox.branchFor(matterId);
+    if (!await ownsSlot(repo, await registeredWorktrees(repo), root, branch)) {
+      throw new HttpError(409, '沙盒工作树已丢失，请重新构建');
+    }
+    const status = await git(root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=no']);
+    const fields = status.split('\0').filter(Boolean);
+    if (!fields.includes(`# branch.head ${branch}`) || !fields.includes(`# branch.oid ${sha}`)
+      || fields.some(field => !field.startsWith('# '))) {
+      throw new HttpError(409, '沙盒分支、提交或已跟踪文件已变化，请核对改动后重新构建');
+    }
   }
 
   /**
@@ -397,6 +449,7 @@ export class ProactiveSandbox {
       throw new HttpError(409, `沙盒分支 ${branch} 在 ${base} 之上没有任何提交，无法创建 PR`);
     }
     const changes = await this.changes(repo, matterId);
+    if (input.candidateSha !== undefined) await this.assertCandidate(repo, matterId, input.candidateSha);
     let body = '';
     let title = input.title.trim().slice(0, 180) || `Sandbox update (${matterId})`;
     const fallback = (error: unknown, pushed: boolean): SandboxPullRequestResult => ({
@@ -423,7 +476,9 @@ export class ProactiveSandbox {
     const run = input.runner ?? runCommand;
 
     try {
-      await run('git', ['push', '-u', remote, branch], repo);
+      // Do not resolve a mutable local branch again after validating its tip.
+      const refspec = input.candidateSha ? `${input.candidateSha}:refs/heads/${branch}` : branch;
+      await run('git', ['push', '-u', remote, refspec], repo);
     } catch (error) {
       return fallback(new Error(`推送 ${branch} 到 ${remote} 失败；本地分支已保留，可手动推送或建 PR：${error instanceof Error ? error.message : String(error)}`), false);
     }
@@ -484,7 +539,7 @@ export class ProactiveSandbox {
     return { commit: (await git(repo, ['rev-parse', 'HEAD'])).trim() };
   }
 
-  /** Removes the worktree and deletes the branch. Gone means gone: no trace must remain. */
+  /** Remove the owned checkout and branch. An unrelated directory is never cleanup evidence. */
   async discard(repoPath: string, matterId: string): Promise<void> {
     assertMatterId(matterId);
     const repo = resolve(repoPath);
@@ -492,14 +547,12 @@ export class ProactiveSandbox {
     const root = ProactiveSandbox.worktreeFor(repoPath, matterId);
     const inRepo = await git(repo, ['rev-parse', '--git-dir']).then(() => true, () => false);
     if (!inRepo) {
-      // The repository is gone already: nothing of the sandbox can outlive it, but tidy the slot.
-      if (existsSync(root)) rmSync(root, { recursive: true, force: true });
+      await ownsSlot(repo, [], root, branch);
       return;
     }
     await git(repo, ['worktree', 'prune']);
-    const registered = await worktreeRoots(repo);
-    if (registered.some(path => samePath(path, root))) await git(repo, ['worktree', 'remove', '--force', root]);
-    else if (existsSync(root)) rmSync(root, { recursive: true, force: true }); // a slot git forgot about
+    const registered = await registeredWorktrees(repo);
+    if (await ownsSlot(repo, registered, root, branch)) await git(repo, ['worktree', 'remove', '--force', root]);
     await git(repo, ['branch', '-D', branch]).catch((err: GitError) => {
       if (/not found/i.test(`${err.message} ${err.stderr ?? ''}`)) return; // gone is fine; the rest is worth seeing
       throw new HttpError(409, `无法删除分支 ${branch}：${err.message}`);

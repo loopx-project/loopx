@@ -375,6 +375,19 @@ def test_should_run_requires_one_atomic_claim_before_delivery(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("profile", [(), ("--runtime-profile", "antigravity_app")], ids=["core", "attached"])
+def test_unbound_dry_run_waits_for_the_running_turn(tmp_path, monkeypatch, provider, profile):
+    lease = _lease()
+    packet = _run(tmp_path, monkeypatch, provider, [lease], "--dry-run", *profile)
+    preparation = packet["execution_preparation"]
+    assert preparation["reason_code"] == "todo_lease_conflict"
+    assert packet["should_run"] is False and packet["normal_delivery_allowed"] is False
+    assert packet["interaction_contract"]["agent_channel"]["delivery_allowed"] is False
+    assert "lease_proof" not in preparation
+    assert lease["idempotency_key"] not in json.dumps(packet)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_matching_active_lease_preserves_delivery(tmp_path, monkeypatch, provider):
     packet = _run(tmp_path, monkeypatch, provider, [_lease()])
     assert packet["execution_preparation"]["state"] == "ready"
@@ -878,7 +891,7 @@ def test_restored_native_capture_does_not_claim_after_manual_writeback(
     host = ["--runtime-profile", scenario, "--context-delivery", "on", "--codex-context-dir", str(native)]
     scope = ["--goal-id", GOAL, "--agent-id", AGENT, "--todo-id", TODO, "--turn-instance-id", turn]
 
-    def invoke(*args, cwd=project):
+    def invoke(*args, cwd=delivery_worktree):
         code, payload = run_json_cli_result(*args, registry_path=registry, runtime_root=runtime, cwd=cwd)
         assert code == 0 and payload["ok"], payload
         return payload
@@ -894,7 +907,8 @@ def test_restored_native_capture_does_not_claim_after_manual_writeback(
 
     first = _run(project, monkeypatch, provider, [], "--runtime-profile", scenario,
         "--todo-id", TODO, "--turn-instance-id", turn, "--decision-output-dir", str(capture),
-        "--defer-context-presentation", "--codex-context-dir", str(native), context_delivery="on")
+        "--defer-context-presentation", "--codex-context-dir", str(native), context_delivery="on",
+        guard_cwd=delivery_worktree)
     source = capture / "decision.json"
     original = source.read_bytes()
     digest = hashlib.sha256(original).hexdigest()
@@ -925,7 +939,7 @@ def test_restored_native_capture_does_not_claim_after_manual_writeback(
         "--task-lease-expected-version", str(proof["expected_version"])]
     if spend_committed:
         refresh += ["--settle-turn", "--settlement-receipt"]
-    assert invoke(*refresh, cwd=delivery_worktree)["settlement_identity"] == identity
+    assert invoke(*refresh)["settlement_identity"] == identity
     assert _spend_run_count(runtime, goal_id=GOAL) == int(spend_committed)
     inspect = ["task-lease", "inspect", "--goal-id", GOAL, "--todo-id", TODO]
     lease = invoke(*inspect)["lease"]
@@ -953,8 +967,8 @@ def test_restored_native_capture_does_not_claim_after_manual_writeback(
     assert invoke(*receipt_args)["receipts"] == manual_receipts
     assert source.read_bytes() == original and events.read_bytes() == old_events
     spend = ["quota", "spend-slot", *scope, "--source", "heartbeat", "--execute"]
-    assert invoke(*spend, cwd=delivery_worktree).get("idempotent_replay", False) is spend_committed
-    assert invoke(*spend, cwd=delivery_worktree)["idempotent_replay"]
+    assert invoke(*spend).get("idempotent_replay", False) is spend_committed
+    assert invoke(*spend)["idempotent_replay"]
     assert _spend_run_count(runtime, goal_id=GOAL) == 1
     if interrupted_claim:
         after_spend = events.read_bytes()

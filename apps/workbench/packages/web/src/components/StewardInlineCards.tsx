@@ -1,3 +1,4 @@
+import { planTaskSummary } from './LoopInlineTaskCards';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { normalizeUserQuestions } from '../user-questions';
@@ -1192,10 +1193,7 @@ export function StewardInlineCards({
               <div className="steward-card-title">{card.title}</div>
               <ul className="steward-card-list">
                 {card.tasks.map((task) => (
-                  <li key={task.taskId}>
-                    <strong>{task.title}</strong>
-                    {task.doneWhen.length > 0 ? ` — ${task.doneWhen.join(' · ')}` : ''}
-                  </li>
+                  <li key={task.taskId} style={{ whiteSpace: 'pre-wrap' }}>{planTaskSummary(task)}</li>
                 ))}
               </ul>
               {err && <p className="steward-card-err" role="alert">{err}</p>}
@@ -1728,7 +1726,7 @@ export function StewardInlineCards({
                 type="button"
                 className="steward-card-btn is-primary"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'accept' }))}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'accept' }))}
               >
                 {t('loopx.stewardCard.acceptReview')}
               </button>
@@ -1736,7 +1734,7 @@ export function StewardInlineCards({
                 type="button"
                 className="steward-card-btn"
                 disabled={disabled}
-                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { action: 'rework' }))}
+                onClick={() => void runAction(card.id, () => api.stewardReviewTask(card.taskId, { expectedLastTurnId: card.turnId, action: 'rework' }))}
               >
                 {t('loopx.stewardCard.reworkAgain')}
               </button>
@@ -1895,7 +1893,7 @@ export function StewardStatusDock({
   const [expandedSupervision, setExpandedSupervision] = useState<Record<string, boolean>>({});
   const [reviewingExpanded, setReviewingExpanded] = useState(false);
   const [reviewFeedback, setReviewFeedback] = useState<
-    Record<string, { verdict: string; summary: string; updatedAt: string }>
+    Record<string, { verdict: string; summary: string; updatedAt: string; turnId?: string | null }>
   >({});
   const [monitorState, setMonitorState] = useState<{ goalId: string; items: Task[] } | null>(null);
   const [monitorsError, setMonitorsError] = useState<string | null>(null);
@@ -2005,8 +2003,7 @@ export function StewardStatusDock({
     busyKey === itemId || (busyKey !== null && busyKey.startsWith(`${itemId}:`));
 
   const runReviewAction = (
-    itemId: string,
-    updatedAt: string,
+    { id: itemId, updatedAt, turnId }: StewardSurfaceSnapshot['stewardReviewing'][number],
     actionKey: string,
     fn: () => Promise<StewardTaskReviewResult | unknown>,
   ) =>
@@ -2028,7 +2025,7 @@ export function StewardStatusDock({
           } else if (verdict || summary) {
             setReviewFeedback((prev) => ({
               ...prev,
-              [itemId]: { verdict: verdict ?? 'pending_verification', summary, updatedAt },
+              [itemId]: { verdict: verdict ?? 'pending_verification', summary, updatedAt, turnId },
             }));
           }
         }
@@ -2037,7 +2034,7 @@ export function StewardStatusDock({
     );
 
   const canShowTaskSupervision = (item: StewardSurfaceSnapshot['inProgress'][number]) =>
-    Boolean(item.taskId && api && (api.stewardGrantTaskSupervision || api.stewardRevokeTaskSupervision || item.supervisionGrant));
+    Boolean(item.taskId && api && (globalSupervisionOn || item.supervisionGrant?.revokedAt === null));
 
   const renderTaskSupervisionToggle = (item: StewardSurfaceSnapshot['inProgress'][number]) => {
     if (!canShowTaskSupervision(item)) return null;
@@ -2103,7 +2100,7 @@ export function StewardStatusDock({
             {t('loopx.stewardSupervision.revoke')}
           </button>
         )}
-        {!activeGrant && api?.stewardGrantTaskSupervision && (
+        {globalSupervisionOn && !activeGrant && api?.stewardGrantTaskSupervision && (
           <button
             type="button"
             className="steward-tray-stop"
@@ -2111,10 +2108,7 @@ export function StewardStatusDock({
             disabled={isBusy}
             onClick={() =>
               void runTrayAction(item.id, () =>
-                api.stewardGrantTaskSupervision(item.taskId!, {
-                  actions: ['retry', 'review', 'rework'],
-                  scopeCwd: item.cwd,
-                }),
+                api.stewardGrantTaskSupervision(item.taskId!, { scopeCwd: item.cwd }),
               )
             }
           >
@@ -2267,7 +2261,7 @@ export function StewardStatusDock({
           <ul className="steward-tray-list">
             {visibleReviewingItems.map((item) => {
               const rawFeedback = reviewFeedback[item.id];
-              const feedback = rawFeedback && rawFeedback.updatedAt === item.updatedAt ? rawFeedback : null;
+              const feedback = rawFeedback && rawFeedback.updatedAt === item.updatedAt && rawFeedback.turnId === item.turnId ? rawFeedback : null;
               const effectiveReviewStatus = feedback?.verdict ?? item.reviewStatus ?? null;
               const effectiveReviewSummary =
                 feedback?.summary ||
@@ -2310,8 +2304,8 @@ export function StewardStatusDock({
                               disabled={isBusy}
                               aria-busy={busyKey === acceptKey}
                               onClick={() =>
-                                void runReviewAction(item.id, item.updatedAt, acceptKey, () =>
-                                  api!.stewardReviewTask(item.taskId!, { verdict: 'accepted' }),
+                                void runReviewAction(item, acceptKey, () =>
+                                  api!.stewardReviewTask(item.taskId!, { expectedLastTurnId: item.turnId, verdict: 'accepted' }),
                                 )
                               }
                             >
@@ -2324,8 +2318,8 @@ export function StewardStatusDock({
                               disabled={isBusy}
                               aria-busy={busyKey === reworkKey}
                               onClick={() =>
-                                void runReviewAction(item.id, item.updatedAt, reworkKey, () =>
-                                  api!.stewardReviewTask(item.taskId!, { action: 'rework' }),
+                                void runReviewAction(item, reworkKey, () =>
+                                  api!.stewardReviewTask(item.taskId!, { expectedLastTurnId: item.turnId, action: 'rework' }),
                                 )
                               }
                             >
@@ -2340,8 +2334,8 @@ export function StewardStatusDock({
                             disabled={isBusy}
                             aria-busy={busyKey === reviewKey}
                             onClick={() =>
-                              void runReviewAction(item.id, item.updatedAt, reviewKey, () =>
-                                api!.stewardReviewTask(item.taskId!),
+                              void runReviewAction(item, reviewKey, () =>
+                                api!.stewardReviewTask(item.taskId!, { expectedLastTurnId: item.turnId }),
                               )
                             }
                           >

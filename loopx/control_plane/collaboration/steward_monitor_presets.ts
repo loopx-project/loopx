@@ -48,7 +48,7 @@ export const STEWARD_STANDARD_MONITOR_PRESETS: readonly StewardMonitorPresetDefi
   {
     preset_id: STEWARD_DELEGATION_FOLLOWTHROUGH_PRESET_ID,
     target_key: STEWARD_DELEGATION_FOLLOWTHROUGH_PRESET_ID,
-    default_enabled: true,
+    default_enabled: false,
     default_cadence_minutes: 720,
     watch_only: true,
     action_kind: "triage",
@@ -208,7 +208,7 @@ function latestTimestampMicros(values: readonly unknown[]): bigint | null {
   return latest;
 }
 
-function linkedTodoHasOpenOwnerUserGate(rawLinkedTodos: unknown): boolean {
+function hasOpenOwnerGate(rawLinkedTodos: unknown, agentId: string, linked = false): boolean {
   if (!Array.isArray(rawLinkedTodos)) return false;
   for (const entry of rawLinkedTodos) {
     const todo = jsonObject(entry);
@@ -220,11 +220,12 @@ function linkedTodoHasOpenOwnerUserGate(rawLinkedTodos: unknown): boolean {
     const taskClass = String(todo.task_class ?? "").trim().toLowerCase();
     const actionKind = String(todo.action_kind ?? "").trim().toLowerCase();
     const role = String(todo.role ?? "").trim().toLowerCase();
+    if (todo.global_gate !== true && todo.blocks_agent && todo.blocks_agent !== agentId) continue;
+    // A non-blocking item elsewhere in the portfolio cannot silence an unrelated request.
     if (
-      taskClass === "user_action"
-      || actionKind === "user_gate"
-      || role === "user"
-      || todo.blocked_by_user_gate === true
+      ["user_gate", "approval_required", "owner_gate"].includes(String(todo.kind ?? ""))
+      || taskClass === "user_gate" || actionKind === "user_gate" || todo.blocked_by_user_gate === true
+      || (linked && (taskClass === "user_action" || role === "user" || todo.kind === "user_action"))
     ) {
       return true;
     }
@@ -298,20 +299,24 @@ export function evaluateDelegationObservation(
       : [],
   );
 
-  const buckets = {
-    newly_concluded: [] as JsonObject[],
-    active_healthy: [] as JsonObject[],
-    stalled_unacknowledged: [] as JsonObject[],
-    stalled_in_flight: [] as JsonObject[],
-  };
+  const attentionByGoal = new Map<string, unknown>();
+  for (const entry of Array.isArray(delegationSnapshot.goals) ? delegationSnapshot.goals : []) {
+    const goal = jsonObject(entry);
+    if (typeof goal?.goal_id !== "string") continue;
+    const attention = jsonObject(goal.attention)?.items ?? goal.attention;
+    attentionByGoal.set(goal.goal_id, attention);
+  }
 
+  const buckets = emptyBuckets;
+
+  let unknown = 0;
   for (const rawItem of delegationSnapshot.items) {
     const item = jsonObject(rawItem);
-    if (!item) continue;
+    if (!item) { unknown++; continue; }
     const requestId = typeof item.request_id === "string" ? item.request_id.trim() : "";
     const goalId = typeof item.goal_id === "string" ? item.goal_id.trim() : "";
     const agentId = typeof item.agent_id === "string" ? item.agent_id.trim() : "";
-    if (!requestId || !goalId) continue;
+    if (!requestId || !goalId || !agentId) { unknown++; continue; }
 
     const delivery = jsonObject(item.delivery);
     const read = jsonObject(item.read);
@@ -340,8 +345,8 @@ export function evaluateDelegationObservation(
     const currentReturnReplies = returnReplies.filter(
       (reply) =>
         requestRevision === null
-        || typeof reply.request_revision !== "number"
-        || reply.request_revision === requestRevision,
+        || reply.request_revision === requestRevision
+        || (requestRevision === 1 && reply.request_revision == null),
     );
     const conclusionReplies = currentReturnReplies.filter(
       (reply) => String(reply.phase ?? "").trim().toLowerCase() === "conclusion",
@@ -373,27 +378,42 @@ export function evaluateDelegationObservation(
       || decisionStatus === "deferred"
       || decisionStatus === "reject"
       || decisionStatus === "rejected"
-      || inboxExplicitlySettled
+      || (!hasRemainingWork && inboxExplicitlySettled)
       || (!inboxExplicitlyOpen && terminalConclusionReplies.length > 0);
 
-    const explicitOwnerGate =
-      item.owner_user_gate_open === true || item.has_open_owner_user_gate === true
-        ? true
-        : item.owner_user_gate_open === false || item.has_open_owner_user_gate === false
-          ? false
-          : null;
-    const ownerUserGateOpen = explicitOwnerGate !== null
-      ? explicitOwnerGate
-      : (
-        linkedTodoHasOpenOwnerUserGate(item.linked_todos)
-        || item.goal_has_open_user_gate === true
-        || openUserGateGoalIds.has(goalId)
-      );
+    const ownerUserGateOpen = item.owner_user_gate_open === true || item.has_open_owner_user_gate === true
+      || hasOpenOwnerGate(item.linked_todos, agentId, true) || hasOpenOwnerGate(attentionByGoal.get(goalId), agentId)
+      || item.goal_has_open_user_gate === true || openUserGateGoalIds.has(goalId);
 
     const conclusionKeys = conclusionReplies
       .map((reply) => `${String(reply.phase ?? "")}:${String(reply.result_key ?? "")}:${String(reply.request_revision ?? "")}`)
       .sort();
 
+    // Missing current receipts or inaccessible evidence cannot establish a stall.
+    const linked = Array.isArray(item.linked_todos) ? item.linked_todos.map(jsonObject) : [];
+    const queuedReturn = agendaStep === "await_return_delivery"
+      && conclusionReplies.some(reply => reply.status === "queued" && !reply.error);
+    if (controlState === "cancellation_pending" || (agendaStep === "await_return_delivery" && !queuedReturn)
+        || agendaStep === "recover_evidence"
+        || agendaStep === "reconcile_reservation" || agendaStep === "consume_peer_result"
+        || inboxState === "receipt_unavailable" || readStatus === "unavailable" || decisionStatus === "unavailable"
+        || item.evidence_unavailable === true || linked.some(todo => !todo?.status || todo.status === "unknown")
+        || currentReturnReplies.some(reply => reply.error === "delivery_state_unreadable")
+        || (Array.isArray(item.warnings) && item.warnings.length > 0)) {
+      unknown++;
+      continue;
+    }
+    if (queuedReturn) {
+      // The receiver already replied. Delivery is pending on the original
+      // transport and cannot justify a new request, reminder or completion.
+      buckets.active_healthy.push({
+        request_id: requestId, goal_id: goalId, agent_id: agentId, request_revision: requestRevision,
+        bucket: "active_healthy", read_status: readStatus, decision_status: decisionStatus,
+        inbox_state: inboxState, waiting_on_owner_user_gate: ownerUserGateOpen, stall_phase: null,
+        auto_nudge_eligible: false, skip_reason: agendaStep,
+      });
+      continue;
+    }
     if (isConcluded) {
       const latestConclusionMicros = latestTimestampMicros([
         ...conclusionReplies.map((reply) => reply.recorded_at ?? reply.created_at ?? reply.at),
@@ -422,18 +442,34 @@ export function evaluateDelegationObservation(
       continue;
     }
 
+    const work = {
+      has_remaining_work: hasRemainingWork,
+      linked_todo_ids: linked.flatMap(todo => typeof todo?.todo_id === "string" ? [todo.todo_id] : []).slice(0, 12),
+      evidence_refs: (Array.isArray(item.evidence_refs) ? item.evidence_refs : [])
+        .filter((ref): ref is string => typeof ref === "string").slice(0, 12),
+    };
     const isAdopted = decisionStatus === "adopt" || decisionStatus === "adopted" || inboxState === "adopted";
     if (!isAdopted) {
-      const ackAgeMicros = deliveredMicros === null ? null : observedAtMicros - deliveredMicros;
-      const isAckStalled = ackAgeMicros !== null && ackAgeMicros >= ackStallMicros;
+      // A correction reopens assessment. Time spent waiting on the previous
+      // brief cannot establish a stall on the current revision.
+      const revised = requestRevision !== null && requestRevision > 1;
+      const ackStart = revised ? parseTimestampMicros(requestControl?.revision_created_at) : deliveredMicros;
+      if (deliveredMicros === null || ackStart === null ||
+          (revised && (ackStart < deliveredMicros || ackStart > observedAtMicros))) {
+        unknown++;
+        continue;
+      }
+      const ackAgeMicros = observedAtMicros - ackStart;
+      const isAckStalled = ackAgeMicros >= ackStallMicros;
       if (isAckStalled) {
         const priorNudges = extractPriorNudgesForPhase(item, "unacknowledged");
         const skipReason = skipWhenOwnerUserGateOpen && ownerUserGateOpen
           ? "owner_user_gate_open"
-          : priorNudges >= maxAutoNudges
+          : item.followup_key != null || priorNudges >= maxAutoNudges
             ? "max_auto_nudges_reached"
             : null;
         buckets.stalled_unacknowledged.push({
+          ...work,
           request_id: requestId,
           goal_id: goalId,
           agent_id: agentId,
@@ -444,6 +480,7 @@ export function evaluateDelegationObservation(
           request_revision: requestRevision,
           waiting_on_owner_user_gate: ownerUserGateOpen,
           stall_phase: "unacknowledged",
+          followup_key: [requestId, requestRevision ?? 1, "unacknowledged"].join("."),
           prior_nudges_in_phase: priorNudges,
           max_auto_nudges_per_phase: maxAutoNudges,
           auto_nudge_eligible: skipReason === null,
@@ -472,17 +509,25 @@ export function evaluateDelegationObservation(
     // including interim conclusion receipts carrying remaining_work.
     const latestProgressMicros = latestTimestampMicros([
       ...currentReturnReplies.map((reply) => reply.recorded_at ?? reply.created_at ?? reply.at),
+      // Link receipts predate revision control. Never borrow activity from an older request.
+      ...(requestRevision === null || requestRevision === 1
+        ? [...(Array.isArray(item.linked_activity) ? item.linked_activity : []), ...linked.map(todo => todo?.updated_at)]
+        : []),
       decidedMicros !== null ? String(decision?.at ?? item.decided_at ?? "") : null,
       delivery?.at,
       item.delivered_at,
     ]);
-    const progressAgeMicros = latestProgressMicros === null ? null : observedAtMicros - latestProgressMicros;
-    const progressThresholdMet = progressAgeMicros !== null && progressAgeMicros >= progressStallMicros;
+    if (latestProgressMicros === null || decidedMicros === null) {
+      unknown++;
+      continue;
+    }
+    const progressThresholdMet = observedAtMicros - latestProgressMicros >= progressStallMicros;
 
     if (progressThresholdMet && !(skipWhenOwnerUserGateOpen && ownerUserGateOpen)) {
       const priorNudges = extractPriorNudgesForPhase(item, "in_flight");
-      const skipReason = priorNudges >= maxAutoNudges ? "max_auto_nudges_reached" : null;
+      const skipReason = item.followup_key != null || priorNudges >= maxAutoNudges ? "max_auto_nudges_reached" : null;
       buckets.stalled_in_flight.push({
+        ...work,
         request_id: requestId,
         goal_id: goalId,
         agent_id: agentId,
@@ -493,6 +538,7 @@ export function evaluateDelegationObservation(
         request_revision: requestRevision,
         waiting_on_owner_user_gate: false,
         stall_phase: "in_flight",
+        followup_key: [requestId, requestRevision ?? 1, "in_flight"].join("."),
         prior_nudges_in_phase: priorNudges,
         max_auto_nudges_per_phase: maxAutoNudges,
         auto_nudge_eligible: skipReason === null,
@@ -527,6 +573,7 @@ export function evaluateDelegationObservation(
   buckets.stalled_in_flight.sort(compareBucketEntry);
 
   const summary: JsonObject = {
+    unknown_count: unknown,
     total_tracked:
       buckets.newly_concluded.length
       + buckets.active_healthy.length
@@ -543,9 +590,16 @@ export function evaluateDelegationObservation(
   };
 
   return {
-    observationIncomplete: false,
+    // A page-wide coverage failure retains the cursor. A missing receipt
+    // only excludes its own request when other observations are usable.
+    observationIncomplete: unknown > 0 && summary.total_tracked === 0,
     buckets,
-    hashedBuckets: buckets,
+    hashedBuckets: {
+      newly_concluded: buckets.newly_concluded,
+      active_healthy: [],
+      stalled_unacknowledged: buckets.stalled_unacknowledged.filter(row => row.auto_nudge_eligible),
+      stalled_in_flight: buckets.stalled_in_flight.filter(row => row.auto_nudge_eligible),
+    },
     summary,
   };
 }
@@ -801,7 +855,9 @@ export function planStewardMonitorPresets(params: {
       if (params.operation === "pause") {
         desiredAction = existingTodo ? "pause" : "skip";
       } else {
-        desiredAction = preset.default_enabled ? "enable" : (existingTodo ? "pause" : "skip");
+        // Pack defaults only opt in new watches. Reapplying the pack preserves
+        // the owner's existing choice and cadence for optional follow-through.
+        desiredAction = preset.default_enabled ? "enable" : (existingTodo ? "keep" : "skip");
       }
     } else if (!hasExplicitPresets && preset.preset_id === STEWARD_PORTFOLIO_WATCH_PRESET_ID) {
       desiredAction = params.operation === "enable" ? "enable" : "pause";

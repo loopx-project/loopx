@@ -1,11 +1,15 @@
+import type { GoalDispatchProps } from './GoalDispatchedAgentsStrip';
+import type { GoalTurns } from './GoalInlineTurns';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { GoalSurfaceChangedEvent } from '../a2ui/goal-surface';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import type { GoalSection } from '../loopx/goal-navigation';
-import { goalStatusInfo, goalTodoProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
+import { goalDisplayTitle, goalStatusInfo, goalTodoProgress, hasMeaningfulGoalProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { DockPanel } from './DockPanel';
+import type { GoalConversationActions } from './GoalConversationsList';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
 import { IconBack, IconClose, IconCrab } from './icons';
@@ -13,9 +17,14 @@ import { IconBack, IconClose, IconCrab } from './icons';
 export const GOAL_PANEL_WIDTH_KEY = 'calli.goalPanel.width';
 export const GOAL_PANEL_DEFAULT_WIDTH = 448;
 
-export interface GoalDetailPanelProps {
+export interface GoalDetailPanelProps extends GoalConversationActions, GoalDispatchProps {
   token: string | undefined;
+  cadenceThreadId?: string | null;
+  onRenameGoal?: (goalId: string, title: string) => void;
+  onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
+  goalTurns?: GoalTurns;
+  surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
   goalId: string;
   machineAvailable?: boolean;
@@ -33,7 +42,6 @@ export interface GoalDetailPanelProps {
   onClose: () => void;
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
-  onOpenConversation?: () => void;
   onOpenManagedSession?: () => void;
   onChanged: () => void;
 }
@@ -44,8 +52,14 @@ export interface GoalDetailPanelProps {
  * acceptance checks, and reports remain comfortable to read without crowding or overlap.
  */
 export function GoalDetailPanel({
+  delegations, threadEvents, hostSubagents, onOpenThread, onOpenSteward,
   token,
+  cadenceThreadId,
+  onOpenCadenceThread,
+  onRenameGoal,
   surfaceApi,
+  goalTurns,
+  surfaceEvent,
   hostId = null,
   goalId,
   machineAvailable = true,
@@ -54,6 +68,9 @@ export function GoalDetailPanel({
   attention,
   missing = false,
   threads,
+  agents,
+  onNewConversation,
+  onSelectConversation,
   refreshKey = 0,
   section = null,
   reportId = null,
@@ -66,6 +83,7 @@ export function GoalDetailPanel({
   onOpenManagedSession,
   onChanged,
 }: GoalDetailPanelProps) {
+  const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
   const [localRevision, setLocalRevision] = useState(0);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
@@ -150,6 +168,9 @@ export function GoalDetailPanel({
             )}
           </div>
           <div className="goal-sidebar-controls">
+            <div className="goal-reader-tools" ref={setGoalTools} />
+            {onOpenConversation && <button type="button" className="ghost goals-action-btn"
+              onClick={onOpenConversation}>{t('loopx.goalsPage.openMainChat')}</button>}
             {onOpenManagedSession && goal?.registeredAgents?.length ? (
               <button
                 type="button"
@@ -175,8 +196,8 @@ export function GoalDetailPanel({
             </button>
           </div>
         </div>
-        <h1 ref={headingRef} tabIndex={-1} className={`goal-sidebar-title${missing ? ' gone' : ''}`} title={title}>
-          {title}
+        <h1 ref={headingRef} tabIndex={-1} className={`goal-sidebar-title${missing ? ' gone' : ''}`} title={goalDisplayTitle(title)}>
+          {goalDisplayTitle(title)}
         </h1>
       </header>
       <div className="goal-sidebar-body">
@@ -184,10 +205,10 @@ export function GoalDetailPanel({
           const objective = goal?.objective && !isPlaceholderGoalText(goal.objective) ? goal.objective : null;
           return (
             <>
-              {!missing && (objective || progress) && (
+              {!missing && (objective || hasMeaningfulGoalProgress(progress)) && (
                 <div className="goal-sidebar-summary">
-                  {objective && <p className="goal-sidebar-objective">{objective}</p>}
-                  {progress && (
+                  {objective && <p className="goal-sidebar-objective">{goalDisplayTitle(objective)}</p>}
+                  {hasMeaningfulGoalProgress(progress) && (
                     <div
                       className="loopx-card-progress goal-sidebar-progress"
                       aria-label={t('loopx.overview.todoProgress', progress.done, progress.total)}
@@ -205,18 +226,30 @@ export function GoalDetailPanel({
                 </div>
               )}
               <GoalDetails
+                delegations={delegations} threadEvents={threadEvents} hostSubagents={hostSubagents}
+                onOpenThread={onOpenThread} onOpenSteward={onOpenSteward}
                 key={goalId}
                 token={token}
+                cadenceThreadId={cadenceThreadId}
+                onOpenCadenceThread={onOpenCadenceThread}
+                headerSlot={goalTools}
+                onRenameGoal={missing ? undefined : onRenameGoal}
                 surfaceApi={surfaceApi}
+                surfaceEvent={surfaceEvent}
                 hostId={hostId}
                 goalId={goalId}
                 machineAvailable={machineAvailable}
                 goal={goal}
+                attention={attention}
                 threads={threads}
+                agents={agents}
+                onNewConversation={onNewConversation}
+                onSelectConversation={onSelectConversation}
                 refreshKey={refreshKey + localRevision}
                 onBrowseFiles={onBrowseFiles}
                 onOpenConversation={onOpenConversation}
-                section={section}
+                goalTurns={goalTurns}
+                section={section ?? (!missing && !reportId ? 'overview' : null)}
                 reportId={reportId}
                 onChanged={handleChanged}
                 compactOverview={{

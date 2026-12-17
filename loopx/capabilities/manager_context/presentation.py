@@ -5,9 +5,8 @@ from pathlib import Path
 import sys
 from threading import Lock
 
-from . import _read, _root, _hash
+from . import _read, _root
 from .tracking import _entry, _receipt
-from .roundtrip import reply_status
 from ...control_plane.collaboration.source_chat_observation import (
     original_delivery_facts,
     is_source_chat_host,
@@ -18,7 +17,7 @@ from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
 )
-from ...control_plane.collaboration.inbox import controlled_request_readback
+from ...control_plane.collaboration.inbox import request_receipt_snapshot
 
 _TERMINAL_STATUSES = frozenset({"completed", "interrupted", "timed_out", "failed"})
 _PLAIN_TURN_CACHE_MAX = 16384
@@ -101,11 +100,21 @@ def project_collaboration(
         tid = message.get("turn_id")
         if tid and carriers.get(tid) == message.get("message_id") and tid not in turns:
             turns[tid] = _load_collaboration_turn(store, session_id, tid)
-    missing_clients = {
-        turn.get("client_turn_id")
-        for turn in turns.values()
-        if turn.get("response") is None
-    }
+    # A private managed Session also carries scheduler Turns. Use the
+    # original ingress scope before looking for a lost delegation across
+    # other Sessions. Preserve the historical fallback for missing origins.
+    private_origins = {}
+    missing_clients = set()
+    for turn in turns.values():
+        if turn.get("response") is not None:
+            continue
+        origin = turn.get("origin")
+        if session.get("managed_agent_id") and isinstance(origin, str) and origin:
+            if origin not in private_origins:
+                private_origins[origin] = conversation_scope(session, origin=origin)["private_conversation"]
+            if not private_origins[origin]:
+                continue
+        missing_clients.add(turn.get("client_turn_id"))
     recovered = {}
     # Existing route records contain only delivery identity. The original
     # request is read below only after matching this owner-private conversation.
@@ -134,7 +143,12 @@ def project_collaboration(
         except (OSError, ValueError, TypeError):
             continue
     result = []
-    revision_labels = {}
+    delivery_fields = {}
+    returned = {
+        (message.get("turn_id"), message.get("message_id"))
+        for message in messages
+        if message.get("origin") == "manager_followup" and isinstance(message.get("return_delivery"), dict)
+    }
     for message in messages:
         tid = message.get("turn_id")
         if not tid or carriers.get(tid) != message.get("message_id"):
@@ -162,7 +176,8 @@ def project_collaboration(
                     tid,
                     turn,
                     receipt,
-                    revision_labels,
+                    delivery_fields,
+                    returned if message.get("message_id") not in visible_ids else (),
                 )
                 if projected is not None:
                     collaborations.append(projected)
@@ -184,10 +199,10 @@ def project_collaboration(
             **message,
             "return_delivery": {
                 **message["return_delivery"],
-                "request_revision": revision_labels[message["message_id"]],
+                **delivery_fields[message["message_id"]],
             },
         }
-        if message.get("message_id") in revision_labels
+        if message.get("message_id") in delivery_fields
         and isinstance(message.get("return_delivery"), dict)
         else message
         for message in result
@@ -196,7 +211,7 @@ def project_collaboration(
 
 
 def _project_receipt(
-    store, root, registry, session_id, tid, turn, receipt, revision_labels
+    store, root, registry, session_id, tid, turn, receipt, delivery_fields, returned
 ):
     # History belongs to the committed request's exact Goal instance, including
     # after the alias is recreated. Reuse the typed history decision;
@@ -248,6 +263,8 @@ def _project_receipt(
             return {key: safe(item) for key, item in value.items()}
         return value
 
+    from .roundtrip import _return_message_id
+    controlled, returns = request_receipt_snapshot(root, row)
     collaboration = {
         "schema_version": "collaboration_request_readback_v0",
         "request_id": row["request_id"],
@@ -261,7 +278,7 @@ def _project_receipt(
         else "pending",
         "decision": "unavailable" if error else decision.get("decision", "pending"),
         "decision_reason": safe(decision.get("reason", "")) if not error else "",
-        "returns": reply_status(root, row),
+        "returns": returns,
     }
     if scope.exact:
         collaboration["control_route"] = {
@@ -273,8 +290,13 @@ def _project_receipt(
             "session_id": session_id,
             "turn_id": tid,
         }
-    controlled = controlled_request_readback(root, row)
-    if controlled is not None:
+    # Delivery closes one message, not necessarily the request. Expose only
+    # the validated latest result's marker, never its private work details.
+    if controlled["kind"] == "awaiting_conclusion" and controlled.get("remaining_work"):
+        for reply in collaboration["returns"]:
+            if reply.get("result_key", reply["phase"]) == controlled.get("latest_result_key"):
+                reply["has_remaining_work"] = True
+    if "request_control" in row:
         current = controlled.get("readback")
         collaboration["request_control"] = safe(controlled.get("request_control_view"))
         collaboration["receipt_warnings"] = controlled["warnings"]
@@ -302,5 +324,22 @@ def _project_receipt(
                 None,
             )
             reply["request_revision"] = revision
-            revision_labels["handoff." + _hash([row["request_id"], key])] = revision
+            delivery_fields[_return_message_id(row["request_id"], key)] = {"request_revision": revision}
+    if returned:
+        # The original card fell off this page. Relay its status on just one
+        # verified reply without relaying the route, work details or controls.
+        for reply in reversed(returns):
+            mid = _return_message_id(row["request_id"], reply.get("result_key", reply["phase"]))
+            if (tid, mid) not in returned:
+                continue
+            summary = {k: collaboration[k] for k in (
+                "schema_version", "goal_id", "request_id", "agent_id", "request_revision",
+                "decision", "read_status", "returns",
+            ) if k in collaboration}
+            summary["brief"] = {"purpose": collaboration["brief"].get("purpose", "")}
+            control = collaboration.get("request_control")
+            if isinstance(control, dict):
+                summary["request_control"] = {k: control.get(k) for k in ("request_id", "revision", "control_state")}
+            delivery_fields.setdefault(mid, {})["collaboration"] = summary
+            break
     return collaboration

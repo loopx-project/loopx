@@ -814,7 +814,7 @@ active users and recoverable dependency definitions. Keep this an explicit maint
 目录较旧不能证明无人使用；清理应作为显式维护操作进行。
 
 `npm run typecheck:control-plane` discovers all TypeScript sources under
-`loopx/control_plane/` and `loopx/zcode_goal_mode/`, including standalone bridges
+`loopx/control_plane/` and `loopx/hosts/zcode_goal_mode/`, including standalone bridges
 launched from Python and control-plane test drivers. New source files in these
 owners need no per-file compiler registration. All TypeScript tests under
 `tests/control_plane_ts/` and examples under `examples/coordination/` are included
@@ -1326,6 +1326,20 @@ changes remain subject to the existing owner review.
 以及重构后悄悄回到热路径的字段。预算保护有用且有界的决策。
 解释新增或删除的语义字段，预算调整按下述流程判断；默认 agent-facing 投影变化
 仍遵循既有的 owner review。
+
+When a default CLI surface exceeds its budget, the differential smoke reports
+counts for all overruns and up to three examples in `cli-output-ceiling-deltas`. Match the same row,
+output part (stdout or recovered body) and metric on both revisions. A null
+delta means the base lacks that measurement. A zero delta still fails the
+absolute limit. If POSIX scratch space is restricted, the fixture uses the
+native temporary directory and counts its full path. Compare both revisions
+under the same physical root before attributing growth to the candidate.
+
+默认 CLI 输出超限时，差分检查在 `cli-output-ceiling-deltas` 中汇总全部超限指标并列出最多三个实例。
+两个版本按同一场景、输出部分（标准输出或恢复正文）和指标配对。差值为空表示
+缺少对应基线，差值为零仍须遵守绝对上限。POSIX 临时目录受限时，夹具改用
+系统选定的临时目录，完整路径计入预算。判断候选是否引入增长前，应在相同的
+物理目录下对照两个版本。
 
 The full diagnostic packet remains an explicit drill-down surface. Moving a
 field off the default path is acceptable only when the default still tells the
@@ -2620,6 +2634,16 @@ results from an earlier commit cannot qualify a later tag.
 | `install_upgrade_host` | Install, upgrade, and host routes all passed / 安装、升级与 host 路径均通过 |
 | `public_boundary` | Zero public/private violations / 零公开私有边界违规 |
 | `doubao_actual_default` | The catalog-derived actual-default portfolio passed every scenario repeat and contrast with zero failures or skips / 从固定 catalog 推导的实际默认 portfolio，其全部场景重复与对照均通过，且零失败、零跳过 |
+| `verify_tree` | All three private offline packs at one pinned revision and the candidate Core SHA, complete coverage with zero failures or skips / 同一私仓修订和候选 Core 提交下，三个离线包全部执行，零失败、零跳过 |
+
+Follow the [release guide](../product/release-readiness.md#compatibility-gate)
+to produce `receipt-verify-tree.json`. The reducer checks the bounded attestation
+digests and counts without reading the private repository. An older manifest
+with only eight checks cannot qualify a new release.
+
+按[发布指南](../product/release-readiness.md#compatibility-gate)生成
+`receipt-verify-tree.json`。汇总时只校验紧凑证明的摘要和计数，无需读取私仓。
+只有八项检查的旧清单不能用于新发布。
 
 Alongside repeated source identity and status, each receipt keeps only its
 result schema, result digest, completion time, and bounded counters. Result

@@ -13,6 +13,7 @@ import os
 import shutil
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -152,6 +153,16 @@ def run_codex_operation_host(
     session = None
     binding_committed = False
     native_turn_id = ""
+
+    @contextmanager
+    def _guarded_operation_launch():
+        with admission.launch_lifetime(operation="codex_operation_process_launch"):
+            if worker is None:
+                from ...workflow_skill_install import prepare_codex_workflow_skills
+
+                prepare_codex_workflow_skills(Path(profile["codex_home"]))
+            yield
+
     try:
         session = CodexChatAgentSession.start(
             codex_bin=codex_bin,
@@ -166,8 +177,9 @@ def run_codex_operation_host(
             resume_thread_id=binding["session_id"] if binding else None,
             dynamic_tools=[operations.OPERATION_TOOL],
             host_config=host_config,
+            managed_context_reader=worker is None,
             **({"worker_identity": worker} if worker is not None else {}),
-            launch_guard=lambda: admission.launch_lifetime(operation="codex_operation_process_launch"),
+            launch_guard=_guarded_operation_launch,
             response_timeout_sec=30 if timeout_seconds is None else min(timeout_seconds, 30),
             hard_timeout_sec=timeout_seconds,
             idle_timeout_sec=180 if timeout_seconds is None else min(timeout_seconds, 180),
@@ -250,7 +262,7 @@ def run_codex_operation_host(
             admission.require_running(operation="codex_operation_turn_continue")
             next_goal_check = time.monotonic() + _RUNNING_GOAL_CHECK_SECONDS
 
-        input_text, result_schema = prepare_codex_cli_input(request)
+        input_text, result_schema = prepare_codex_cli_input(request, local_kernel=worker is None)
         result = session.send(
             input_text
             + "\nUse loopx_operation for context/pending/prepare/inspect/consume/report. "

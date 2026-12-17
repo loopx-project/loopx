@@ -6,7 +6,9 @@ import test, { type TestContext } from "node:test";
 
 import { EffectRuntimeConflictError, EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import { commitTurnJournal } from "../../loopx/control_plane/turn_driver/turn_journal_effects.ts";
-import { findTurnJournalBySettlement, readTurnJournalCapabilities } from "../../loopx/control_plane/turn_driver/turn_journal_query.ts";
+import {
+  findTurnJournalByInstance, findTurnJournalBySettlement, findTurnJournalsByInstance, readTurnJournalCapabilities,
+} from "../../loopx/control_plane/turn_driver/turn_journal_query.ts";
 
 const phases = ["host_execute", "typed_result", "validation", "durable_writeback", "quota_spend", "scheduler_apply", "scheduler_ack"];
 const selector = { goal_id: "goal", agent_id: "actor", todo_id: "todo_task", turn_instance_id: "turn-7" };
@@ -139,12 +141,109 @@ for (const opaque of ["{truncated", "null", "{}", "[]"]) {
   });
 }
 
+test("instance and settlement lookups compare decoded addresses only", async t => {
+  const { root, path, directory } = await fixture(t);
+  const instance = () => findTurnJournalByInstance({ runtime_root: root, ...selector });
+  const encoded = JSON.stringify(journal())
+    .replaceAll("turn_instance_id", "turn_\\u0069nstance_id")
+    .replaceAll("turn-7", "turn-\\u0037");
+  await writeFile(path, encoded);
+  // A known other Turn can carry this Turn's address anywhere outside its binding.
+  const neighbor = join(directory, `${"b".repeat(64)}.json`);
+  await writeFile(neighbor, JSON.stringify({
+    plan: { transaction: { turn_instance_id: "other" } }, previous: journal(),
+  }));
+  assert.deepEqual(await instance(), { turn_key: key });
+  assert.deepEqual(await lookup(root), { turn_key: key });
+  assert.deepEqual(await capabilities(root), { observed_capabilities: ["network"] });
+  // A matching effect alone still requires full settlement validation.
+  const foreign = journal();
+  const transaction = foreign.plan.transaction;
+  transaction.turn_instance_id = transaction.settlement_plan.identity.turn_instance_id = "other";
+  await writeFile(neighbor, JSON.stringify(foreign));
+  assert.deepEqual(await instance(), { turn_key: key });
+  await assert.rejects(lookup(root), EffectRuntimeConflictError);
+  await assert.rejects(capabilities(root), EffectRuntimeConflictError);
+  // Either instance field suffices to require inspection of a broken neighbor.
+  transaction.turn_instance_id = "turn-7";
+  await writeFile(neighbor, JSON.stringify(foreign));
+  await assert.rejects(instance(), EffectRuntimeConflictError);
+});
+
 test("an unreadable neighbor also prevents falsely unique selection", async t => {
   const { root, path, directory } = await fixture(t);
   await writeFile(path, JSON.stringify(journal()));
   await writeFile(join(directory, `${"f".repeat(64)}.json`), "{truncated");
   await assert.rejects(lookup(root), EffectRuntimeConflictError);
   await assert.rejects(capabilities(root), EffectRuntimeConflictError);
+});
+
+test("a self-consistent settlement cannot hide a different transaction instance", async t => {
+  const { root, path } = await fixture(t);
+  const first = selector.turn_instance_id, second = first + ".replan";
+  const value = journal();
+  value.plan.transaction.turn_instance_id = second;
+  await writeFile(path, JSON.stringify(value));
+  for (const turn_instance_id of [first, second]) {
+    const query = { runtime_root: root, ...selector, turn_instance_id };
+    await assert.rejects(findTurnJournalByInstance(query), /settlement_turn_instance_mismatch/);
+    await assert.rejects(findTurnJournalBySettlement(query), /settlement_turn_instance_mismatch/);
+    await assert.rejects(findTurnJournalsByInstance({
+      runtime_root: root, goal_id: "goal", agent_id: "actor", turn_instance_ids: ["unseen", turn_instance_id],
+    }), /settlement_turn_instance_mismatch/);
+  }
+});
+
+test("only an internally consistent foreign owner can be discarded as another Turn", async t => {
+  const { root, path } = await fixture(t);
+  const find = () => findTurnJournalsByInstance({
+    runtime_root: root, goal_id: "goal", agent_id: "actor", turn_instance_ids: ["unseen", "turn-7"],
+  });
+  for (const field of ["goal_id", "agent_id"] as const) {
+    const value = journal();
+    const binding = value.plan.transaction.settlement_plan.identity;
+    binding[field] = "other";
+    binding.effect_id = [binding.goal_id, binding.agent_id, binding.todo_id, binding.turn_instance_id].join(":");
+    await writeFile(path, JSON.stringify(value));
+    await assert.rejects(find(), EffectRuntimeConflictError);
+    await assert.rejects(lookup(root), EffectRuntimeConflictError);
+    value.plan.turn_envelope[field] = "other";
+    if (field === "goal_id") value.goal_id = "other";
+    await writeFile(path, JSON.stringify(value));
+    assert.deepEqual((await find()).instances.map(item => item.turn_key), [null, null]);
+    assert.deepEqual(await lookup(root), { turn_key: null });
+  }
+});
+
+test("one scan preserves separate wake and replan keys and rejects partial evidence", async t => {
+  const { root, directory, path } = await fixture(t);
+  const primary = selector.turn_instance_id, replan = primary + ".replan";
+  const ids = [replan, "unseen", primary, "unseen.replan"];
+  const find = (turn_instance_ids: unknown) => findTurnJournalsByInstance({
+    runtime_root: root, goal_id: "goal", agent_id: "actor", turn_instance_ids,
+  });
+  for (const invalid of [undefined, [], [" "], [null], [primary, primary], [...ids, "excess"]]) {
+    await assert.rejects(find(invalid), EffectRuntimeRequestError);
+  }
+  await writeFile(path, JSON.stringify(journal()));
+  await assert.rejects(findTurnJournalsByInstance({
+    runtime_root: root, goal_id: "goal", agent_id: "actor", turn_instance_ids: ids, receipt_todo_id: "foreign",
+  }), EffectRuntimeRequestError);
+  const sibling = JSON.stringify(journal()).replaceAll(primary, replan);
+  const second = "b".repeat(64);
+  await writeFile(join(directory, second + ".json"), sibling.replaceAll(key, "sha256:" + second));
+  assert.deepEqual((await find(ids)).instances, [
+    { turn_instance_id: replan, turn_key: "sha256:" + second },
+    { turn_instance_id: "unseen", turn_key: null },
+    { turn_instance_id: primary, turn_key: key },
+    { turn_instance_id: "unseen.replan", turn_key: null },
+  ]);
+  const last = "f".repeat(64);
+  const neighbor = join(directory, last + ".json");
+  await writeFile(neighbor, sibling.replaceAll(key, "sha256:" + last));
+  await assert.rejects(find(ids), /matched multiple journals/);
+  await writeFile(neighbor, "{bad");
+  await assert.rejects(find(ids), EffectRuntimeConflictError);
 });
 
 test("duplicate identity is ambiguous in either filename order", async t => {

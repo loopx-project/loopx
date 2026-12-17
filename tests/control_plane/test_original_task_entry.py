@@ -30,7 +30,7 @@ from loopx.control_plane.goals.acceptance_oracle_io import ORACLE_HOST_PYTHON
 @pytest.fixture
 def cart_host(environment, monkeypatch):
     _, bootstrap, _, project, runtime = environment
-    bootstrap("workspace")
+    bootstrap("workspace", in_process=True)
     exercise = Path(__file__).parents[2] / "examples/bugfix-loop"
     for name in ("checks.py", "cart.py", "README.md"):
         shutil.copy2(exercise / name, project / name)
@@ -98,7 +98,8 @@ def cart_host(environment, monkeypatch):
     server.registry_path, server.runtime_root = registry, runtime
     server.chat_store = store
     server.runtime_controller, server.action_store, server.action_service = controller, actions, service
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # Keep the real HTTP boundary. Shutdown waits at most one idle poll.
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.025}, daemon=True)
     thread.start()
 
     def request(path, body=None):
@@ -120,7 +121,7 @@ def cart_host(environment, monkeypatch):
         controller.close()
 
 
-def create_cart(cart_host):
+def create_cart(cart_host, *, extra_todos=()):
     _, request, controller, _, project, runtime = cart_host
     status, preview = request("/api/actions/preview", {"action_kind": "goal.create",
         "summary": "Repair the cart using its existing checks", "idempotency_key": "cart-repair-request",
@@ -129,7 +130,7 @@ def create_cart(cart_host):
             "objective": "Repair cart.py in this exercise workspace according to README.md and unchanged checks.py.",
             "completion_criteria": "The six existing checks pass without changing checks.py.",
             "agent_id": "codex", "workspace_ref": "current", "heartbeat": {"enabled": False},
-            "initial_todos": ["Repair cart.py to pass the six existing behavioral checks."]}})
+            "initial_todos": ["Repair cart.py to pass the six existing behavioral checks.", *extra_todos]}})
     assert status == 201, preview
     proposal = preview["proposal"]
     status, applied = request(f"/api/actions/{proposal['proposal_id']}/apply", {})

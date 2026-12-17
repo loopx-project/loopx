@@ -1,8 +1,45 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {planStewardReport} from "../../loopx/control_plane/collaboration/steward_reports.ts";
 import {admitManagedSessionIdentity, admitManagedSessionTurn, admitStewardManagedTurn, bindStewardManagedActor, observeManagedWork} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
 import {resolveConversationScope} from "../../loopx/control_plane/collaboration/conversation_scope.ts";
+
+test("an executor handoff keeps the same registered conversation and requires the receiving access", () => {
+  const goal = {goal_id: "project", goal_instance_id: "original", registered_agents: ["writer", "peer"], workspace_path: "/workspace"};
+  const input = {goal, goal_active: true, workspace_path: goal.workspace_path, managed_agent_id: "writer"};
+  const identity = admitManagedSessionIdentity(input);
+  const endpoints = ["codex", "agy-cli", "pi", "opencode"];
+  for (const from of endpoints) for (const to of endpoints) {
+    const session = {...identity, goal_id: goal.goal_id, session_id: "a".repeat(32), session_mode: "managed_runtime",
+      agent_id: from, executor_endpoint_id: from, adapter_kind: from === "codex" ? "codex_app_server" : "oar_runtime",
+      managed_workspace_path: goal.workspace_path, managed_worktree: "/worktrees/project",
+      managed_worktree_registration: "b".repeat(64), status: "ready", updated_at: "revision",
+      upstream_mode: from === "codex" ? "chat" : "default"};
+    const handoff = {managed_agent_id: "writer", goal_id: goal.goal_id, goal_instance_id: goal.goal_instance_id,
+      session_id: session.session_id, from_executor: from, executor: to, confirm_unrestricted: to !== "codex",
+      if_permission_mode: to === "codex" ? "workspace_write" : "unrestricted_explicit",
+      if_session_updated_at: session.updated_at};
+    const request = {...input, session, handoff};
+    if (from === to) {
+      assert.throws(() => admitManagedSessionIdentity(request));
+      continue;
+    }
+    assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
+    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
+      {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"}, {executor: "ark-managed-agent"},
+      {if_permission_mode: "read_only"}, {if_permission_mode: undefined},
+      {confirm_unrestricted: !handoff.confirm_unrestricted}, ...(to === "codex" ? [] : [{subscription_slot: "a"}])]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, handoff: {...handoff, ...change}}));
+    }
+    for (const change of [{status: "busy"}, {active_turn_id: "busy"}, {session_mode: "attached_host"},
+      {managed_worktree_registration: undefined}, {executor_endpoint_id: "other"}, {parked_native_working: {}},
+      {managed_workspace_path: "/other"}, {upstream_mode: "goal"}, {channel_id: "agent.peer"}]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, session: {...session, ...change}}));
+    }
+    assert.throws(() => admitManagedSessionIdentity({...request, goal_active: false}));
+  }
+});
 
 test("a managed work identity is registration-bound and never chosen from the executor or legacy history", () => {
   const goal = {goal_id: "project", goal_instance_id: "original", registered_agents: ["writer", "reviewer"], workspace_path: "/workspace"};
@@ -25,6 +62,64 @@ test("a managed work identity is registration-bound and never chosen from the ex
       agent_id: "writer", session_id: session.session_id, workspace_path: "/workspace"}};
   const params = {goal, goal_active: true, session, request, queued_turn_count: 0};
   assert.deepEqual(admitManagedSessionTurn(params).actor, request.actor);
+  // The registered Goal never moves. Only an observed checkout of that
+  // repository can host delivery for this exact managed Session.
+  const path = "/worktrees/one/project";
+  const scoped = {...params, session: {...session, managed_worktree: path},
+    observed_worktree: path, request: {...request, actor: {...request.actor, workspace_path: path}}};
+  const linked = admitManagedSessionTurn(scoped);
+  assert.equal(linked.workspace_path, path);
+  assert.equal(linked.goal_workspace_path, goal.workspace_path);
+  assert.throws(() => admitManagedSessionTurn({...scoped, request: {...scoped.request, goal_workspace_path: path}}));
+  const repair = {...params, registered_repository: "git:example.test/org/project",
+    workspace_repair: {should_run: true, effective_action: "agent_workspace_repair", workspace_repair_allowed: true,
+      workspace_guard: {agent_id: request.actor.agent_id, action: "move_to_independent_worktree",
+        current_workspace: "canonical_checkout", required_workspace: "independent_git_worktree",
+        blocks_delivery: true, repository_source: "selected_todo.task_repository",
+        task_repository: "git:example.test/org/project"}}};
+  assert.equal(admitManagedSessionTurn(repair).prepare_worktree, true);
+  for (const changed of [{registered_repository: "other"}, {queued_turn_count: 1}, {goal_active: false},
+    {workspace_repair: {...repair.workspace_repair, workspace_repair_allowed: false}},
+    {workspace_repair: {...repair.workspace_repair, should_run: false}}]) {
+    assert.throws(() => admitManagedSessionTurn({...repair, ...changed}));
+  }
+  const opening = {executor: "agy-cli", session_id: session.session_id, goal_instance_id: "original",
+    registered_repository: repair.registered_repository, workspace_repair: repair.workspace_repair};
+  const first = {...input, opening_worktree: opening};
+  assert.deepEqual(admitManagedSessionIdentity(first), {...identity, prepare_worktree: true});
+  for (const changed of [{session}, {request}, {turn: {}}, {managed_agent_id: "reviewer"}, {goal_active: false},
+    {goal: {...goal, registered_agents: ["writer"]}}]) {
+    assert.throws(() => admitManagedSessionIdentity({...first, ...changed}));
+  }
+  for (const changed of [{session_id: "../other"}, {executor: "codex"}, {goal_instance_id: "later"},
+    {registered_repository: "other"}, {workspace_repair: undefined},
+    {workspace_repair: {...opening.workspace_repair, workspace_repair_allowed: false}},
+    {workspace_repair: {...opening.workspace_repair, should_run: false}}]) {
+    assert.throws(() => admitManagedSessionIdentity({...input, opening_worktree: {...opening, ...changed}}));
+  }
+  for (const mismatch of [{session}, {request}, {observed_worktree: undefined}, {observed_worktree: "/elsewhere"},
+    {session: {...scoped.session, managed_workspace_path: path}}]) {
+    assert.throws(() => admitManagedSessionTurn({...scoped, ...mismatch}));
+  }
+  const revisions = {todo_b: "advancement." + "b".repeat(40), todo_a: "advancement." + "a".repeat(40)};
+  const digest = createHash("sha256").update(revisions.todo_a + "|" + revisions.todo_b).digest("hex").slice(0, 40);
+  const selection = {...request, advancement_choices: revisions, turn_instance_id: "managed-session.advancement.choice." + digest};
+  const automatic = {...params, session: {...session, continue_goal: true}, request: selection};
+  assert.deepEqual(admitManagedSessionTurn(automatic).actor, request.actor);
+  assert.throws(() => admitManagedSessionTurn({...automatic, session}));
+  const proof = {frontier_revision: "1".repeat(64) + ":3", held_advancement_digest: "a".repeat(64)};
+  const review = {...request, idle_delegation: proof, turn_instance_id: "managed-session.replan." + digest};
+  assert.deepEqual(admitManagedSessionTurn({...automatic, request: review}).actor, request.actor);
+  assert.throws(() => admitManagedSessionTurn({...params, request: review}));
+  for (const change of [{todo_id: "todo_a"}, {idle_delegation: {...proof, frontier_revision: "1".repeat(64) + ":0"}},
+    {idle_delegation: {...proof, held_advancement_digest: null}},
+    {idle_delegation: "invalid"}, {turn_instance_id: selection.turn_instance_id}, {creation_request: {}}]) {
+    assert.throws(() => admitManagedSessionTurn({...automatic, request: {...review, ...change}}));
+  }
+  for (const change of [{turn_instance_id: "different"}, {todo_id: "todo_a"}, {advancement_choices: {}},
+      {advancement_choices: {...revisions, todo_a: null}}, {advancement_choices: {todo_a: revisions.todo_a}}]) {
+    assert.throws(() => admitManagedSessionTurn({...automatic, request: {...selection, ...change}}));
+  }
   for (const changed of [{managed_agent_id: "reviewer"}, {managed_agent_id: undefined, channel_id: "goal.project"},
     {goal_instance_id: "replaced"}, {managed_workspace_path: "/other"}, {executor_endpoint_id: "other"}]) {
     assert.throws(() => admitManagedSessionTurn({...params, session: {...session, ...changed}}));
@@ -878,4 +973,261 @@ test("idle Antigravity report timeout admits one isolated-cascade continuation",
     {...input, report_timeout_basis: {...basis, original: {...source,
       loopx_request: {...prior, report_timeout_recovery: recovery}}}},
   ]) assert.throws(() => admitStewardManagedTurn(invalid));
+});
+
+test("managed recovery requires the exact zero-delivery pre-host attempt and current owner", () => {
+  const session_id = "b".repeat(32);
+  const goal = {goal_id: "chapter", goal_instance_id: "one", registered_agents: ["writer"], workspace_path: "/project"};
+  const actor = {schema_version: "loopx_managed_session_actor_v0", goal_id: "chapter", goal_instance_id: "one",
+    session_id, agent_id: "writer", workspace_path: "/project"};
+  const session = {session_id, goal_id: "chapter", goal_instance_id: "one", session_mode: "managed_runtime",
+    channel_id: "agent.writer", managed_agent_id: "writer", agent_id: "codex", executor_endpoint_id: "codex",
+    adapter_kind: "codex_app_server", managed_workspace_path: "/project", upstream_thread_id: "native", continue_goal: true};
+  const operation = "replan." + createHash("sha256").update("due").digest("hex").slice(0, 40);
+  const request = {operation: "native_turn", host: "codex-app-server", work_kind: "native_turn",
+    turn_instance_id: "managed-session." + operation, todo_id: null, validation_command: null, actor};
+  const effects = {host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false};
+  const lock = {ok: false, mode: "run_once", schema_version: "loopx_turn_execution_v0", error_code: "lock_acquire_timeout",
+    effects_scope: "current_invocation", effects};
+  const prior = {session_id, turn_id: "c".repeat(32), client_turn_id: "managed." + operation,
+    status: "completed", origin: "native_loopx", loopx_execution: true, loopx_request: request,
+    delta_count: 0, upstream_turn_id: null, response: {native_loopx: lock}};
+  const basis = {prior, cooled: true, before_start: true, journal: "absent", obligation: "due"};
+  const check = (change = {}) => admitManagedSessionTurn({goal, session, request, goal_active: true,
+    queued_turn_count: 0, continuation_retry: {...basis, ...change}}).retry_allowed;
+  assert.equal(check(), true);
+  // The original worker did not invoke even the selection model. The next
+  // automatic check may repeat admission for exactly the same obligation.
+  for (const [host, endpoint, adapter_kind] of [
+    ["oar", "agy-cli", "oar_runtime"], ["ark-managed-agent", "ark-managed-agent", "ark_managed_agent"],
+    ["codex-app-server", "codex", "codex_app_server"],
+  ]) {
+    const current = {...request, host};
+    const worker = {...session, agent_id: endpoint, executor_endpoint_id: endpoint, adapter_kind};
+    const refusal = {...lock, error_code: "quota_canonical_source_changed"};
+    const retry = (result = {}, change = {}, observed = {}) => admitManagedSessionTurn({
+      goal, session: worker, request: current, goal_active: true, queued_turn_count: 0,
+      continuation_retry: {...basis, prior: {...prior, loopx_request: current, automatic_advancement: true,
+        response: {native_loopx: {...refusal, ...result}}, ...change}, ...observed},
+    }).retry_allowed;
+    assert.equal(retry(), true);
+    assert.equal(retry(lock), true);
+    for (const patch of [
+      {error_code: "other"}, {effects_scope: "replayed"}, {receipt: {}}, {resume_turn_key: "recorded"},
+      {quota_slot_spend_count: 1}, {replayed: 1}, {agent_selection: {host_invoked: true}}, {agent_selection: {todo_id: "todo_a"}},
+      ...Object.keys(effects).map(key => ({effects: {...effects, [key]: true}})),
+    ]) assert.equal(retry(patch), false);
+    for (const patch of [
+      {automatic_advancement: false}, {automatic_advancement: undefined}, {upstream_turn_id: "started"},
+      {loopx_request: {...current, host: "other"}}, {delta_count: 1},
+    ]) assert.equal(retry({}, patch), false);
+    for (const patch of [{journal: "unknown"}, {journal: "zero_write"}, {cooled: false}, {obligation: null}, {obligation: "other"}]) {
+      assert.equal(retry({}, {}, patch), false);
+    }
+    if (host !== "codex-app-server") {
+      assert.equal(retry(lock, {automatic_advancement: false}), false);
+      assert.equal(retry({}, {status: "failed", error_code: "model_auth_unavailable", response: null,
+        first_event_at: null, started_at: null}), false);
+    }
+  }
+  const interrupted = {...prior, status: "failed", error_code: "model_auth_unavailable",
+    started_at: null, first_event_at: null, response: null};
+  assert.equal(check({prior: interrupted}), true);
+  for (const patch of [{started_at: "started"}, {first_event_at: "event"}, {upstream_turn_id: "started"},
+    {error_code: "other"}, {response: {}}, {delta_count: 1}]) {
+    assert.equal(check({prior: {...interrupted, ...patch}}), false);
+  }
+  assert.equal(check({prior: interrupted, journal: "zero_write"}), false);
+
+  const review = (suffix: string, previous: object, automatic: unknown = true, obligation = "due") => {
+    const attempt = {...request, turn_instance_id: request.turn_instance_id + suffix};
+    return admitManagedSessionTurn({goal, session, request: attempt, goal_active: true, queued_turn_count: 0,
+      continuation_retry: {...basis, obligation, prior: {...previous, client_turn_id: prior.client_turn_id + suffix,
+        automatic_advancement: automatic, loopx_request: attempt}}}).retry_allowed;
+  };
+  for (const previous of [prior, interrupted]) {
+    assert.equal(review(".review.12", previous), true);
+    assert.equal(review(".review.12", previous, true, "other"), false);
+    for (const automatic of [false, 1, "true", null]) assert.equal(review(".review.12", previous, automatic), false);
+    for (const suffix of [".review.0", ".review.01", ".review.9007199254740992", ".review.1.review.1",
+      ".review.1.admission-retry", ".review.1.precommit-retry.precommit-retry"]) {
+      assert.equal(review(suffix, previous), false);
+    }
+  }
+  assert.equal(review(".review.12.precommit-retry", interrupted), true);
+  assert.equal(review(".review.12.precommit-retry", prior), false);
+
+  // A pre-execution timeout can predate automatic worktree isolation.
+  // Retain the old actor for proof only. The new request uses the observed directory.
+  const path = "/worktrees/chapter";
+  const moved = {...session, managed_worktree: path, managed_worktree_registration: "a".repeat(64)};
+  const revisions = {todo_a: "advancement." + "a".repeat(40), todo_b: "advancement." + "b".repeat(40)};
+  const digest = createHash("sha256").update(Object.values(revisions).sort().join("|")).digest("hex").slice(0, 40);
+  const choice = "advancement.choice." + digest;
+  const original = {...request, advancement_choices: revisions, turn_instance_id: "managed-session." + choice};
+  const before = {...prior, client_turn_id: "managed." + choice, loopx_request: original, automatic_advancement: true};
+  // A selector may reserve its interval without binding work. A stop on
+  // the current generation never grants another start.
+  const ended = "2026-01-01T00:30:00Z", started = "2026-01-01T00:00:00Z";
+  const predecessor = {thread_id: "native", agent_id: "codex", handoff_at: "2026-01-01T01:00:00Z"};
+  const receiver = {...session, agent_id: "agy-cli", executor_endpoint_id: "agy-cli", adapter_kind: "oar_runtime",
+    status: "ready", upstream_thread_id: "new", upstream_context_history: [predecessor]};
+  const selection = {ok: false, mode: "run_once", schema_version: "loopx_turn_execution_v0",
+    agent_selection: {host_invoked: true, todo_id: null}, effects_scope: "current_invocation",
+    effects: {...effects, host_invoked: true, state_written: true}};
+  const cut = {...before, completed_at: ended, started_at: started, first_event_at: started,
+    status: "interrupted", response: null, has_error: false, error_code: null};
+  const resume = (sessionChange = {}, priorChange = {}, change = {}) => admitManagedSessionTurn({
+    goal, session: {...receiver, ...sessionChange}, goal_active: true, queued_turn_count: 0,
+    request: {...original, host: "oar"},
+    continuation_retry: {prior: {...cut, ...priorChange}, cooled: true, before_start: true, journal: "absent",
+      selection_event: selection, ...change},
+  }).retry_allowed;
+  assert.equal(resume(), true);
+  assert.throws(() => resume({active_turn_id: "busy"}), /busy/u);
+  for (const patch of [{upstream_context_history: []}, {upstream_thread_id: "native"},
+      {upstream_context_history: [{...predecessor, handoff_at: started}]}]) assert.equal(resume(patch), false);
+  for (const patch of [{journal: "unknown"}, {journal: "zero_write"}, {cooled: false},
+      ...[{receipt: {}}, {resume_turn_key: "bound"}, {agent_selection: {host_invoked: true, todo_id: "todo_a"}},
+        {effects: {...selection.effects, scheduler_acknowledged: true}}].map(p => ({selection_event: {...selection, ...p}}))]) {
+    assert.equal(resume({}, {}, patch), false);
+  }
+  const oar = {loopx_request: {...original, host: "oar"}};
+  const fromPeer = {...predecessor, agent_id: "pi"};
+  assert.equal(resume({upstream_context_history: [fromPeer]}, oar), true);
+  assert.equal(resume({upstream_context_history: [{...fromPeer, handoff_at: undefined}]}, oar), false);
+  assert.equal(resume({}, oar), false);
+  // Both selectors failed. The second start must be on the receiving side of this cutover.
+  const firstReceiver = {...original, host: "oar", turn_instance_id: original.turn_instance_id + ".precommit-retry"};
+  const nextStart = "2026-01-01T01:30:00Z";
+  const second = {...cut, status: "completed", client_turn_id: cut.client_turn_id + ".precommit-retry",
+    loopx_request: firstReceiver, started_at: nextStart, first_event_at: nextStart, completed_at: "2026-01-01T01:31:00Z",
+    response: {native_loopx: selection}};
+  const retryReceiver = (change = {}, sessionChange = {}, priorChange = {}) => admitManagedSessionTurn({
+    goal, session: {...receiver, ...sessionChange}, goal_active: true, queued_turn_count: 0, request: firstReceiver,
+    continuation_retry: {prior: {...second, ...priorChange}, cooled: true, before_start: true, journal: "absent",
+      selection_event: selection, selection_source: cut, ...change},
+  }).retry_allowed;
+  assert.equal(retryReceiver(), true);
+  const legacy = {...predecessor, handoff_at: undefined};
+  assert.equal(retryReceiver({}, {upstream_context_history: [legacy]}), true);
+  assert.equal(retryReceiver({selection_source: {...cut, ...oar}}, {upstream_context_history: [fromPeer]}), true);
+  for (const history of [[], [legacy, legacy], [fromPeer], [{...predecessor, handoff_at: started}],
+    [{...predecessor, handoff_at: "2026-01-01T02:00:00Z"}]]) {
+    assert.equal(retryReceiver({}, {upstream_context_history: history}), false);
+  }
+  for (const source of [undefined, {...cut, ...oar}, {...cut, origin: "operator"}, {...cut, session_id: "other"},
+      {...cut, client_turn_id: second.client_turn_id}, {...cut, completed_at: nextStart},
+      {...cut, loopx_request: {...original, advancement_choices: {}}}]) {
+    assert.equal(retryReceiver({selection_source: source}), false);
+  }
+  for (const patch of [{cooled: false}, {journal: "unknown"}, {selection_event: {...selection, receipt: {}}}]) {
+    assert.equal(retryReceiver(patch), false);
+  }
+  for (const patch of [{status: "interrupted", response: null}, {automatic_advancement: false},
+      {delta_count: 1}, {started_at: started}, {client_turn_id: second.client_turn_id + ".admission-retry"}]) {
+    assert.equal(retryReceiver({}, {}, patch), false);
+  }
+  const migrated = (priorChange = {}, change = {}, sessionChange = {}) => admitManagedSessionTurn({
+    goal, session: {...moved, ...sessionChange}, goal_active: true, queued_turn_count: 0, observed_worktree: path,
+    request: {...original, actor: {...actor, workspace_path: path}},
+    continuation_retry: {prior: {...before, ...priorChange}, cooled: true, before_start: true, journal: "absent", ...change},
+  }).retry_allowed;
+  assert.equal(migrated(), true);
+  assert.equal(migrated({response: {native_loopx: {...lock, error_code: "quota_canonical_source_changed"}}}), false);
+  // Only automatic submission can carry a validated set of choices. A
+  // caller can pick a similar operation ID for an explicit single Todo.
+  assert.equal(migrated({automatic_advancement: undefined}), true);
+  const single = {...request, todo_id: "todo_a", turn_instance_id: "managed-session." + revisions.todo_a};
+  const movedSingle = (source: unknown) => admitManagedSessionTurn({
+    goal, session: moved, goal_active: true, queued_turn_count: 0, observed_worktree: path,
+    request: {...single, actor: {...actor, workspace_path: path}},
+    continuation_retry: {prior: {...before, loopx_request: single, automatic_advancement: source,
+      client_turn_id: "managed." + revisions.todo_a}, cooled: true, before_start: true, journal: "absent"},
+  }).retry_allowed;
+  assert.equal(movedSingle(true), true);
+  for (const source of [false, null, 0, "true", undefined]) assert.equal(movedSingle(source), false);
+  assert.equal(migrated({}, {}, {managed_worktree_registration: "bad"}), false);
+  assert.equal(migrated({}, {journal: "zero_write"}), false);
+  assert.equal(migrated({}, {obligation: "due"}), false);
+  for (const patch of [
+    {automatic_advancement: false}, {automatic_advancement: 0}, {upstream_turn_id: "already-started"},
+    {loopx_request: {...original, advancement_choices: {...revisions, todo_b: revisions.todo_a}}},
+    ...[{goal_instance_id: "old"}, {agent_id: "other"}, {workspace_path: "/other"}].map(change =>
+      ({loopx_request: {...original, actor: {...actor, ...change}}})),
+    {response: {native_loopx: {...lock, agent_selection: {host_invoked: true}}}},
+  ]) assert.equal(migrated(patch), false);
+  for (const change of [{journal: "committed"}, {journal: "unknown"}, {cooled: false}, {before_start: false},
+    ...[{session_id: "d".repeat(32)}, {loopx_request: {...request, todo_id: "todo_other"}},
+      {client_turn_id: prior.client_turn_id + ".precommit-retry"}, {upstream_turn_id: "started"},
+      {status: "failed"}, {origin: "web"}, {delta_count: 1}].map(patch => ({prior: {...prior, ...patch}})),
+    ...[{error_code: "other"}, {mode: "preview"}, {replayed: true}, {effects_scope: "previous"},
+        {agent_selection: {host_invoked: true}}, ...Object.keys(effects).map(key => ({effects: {...effects, [key]: true}}))]
+        .map(patch => ({prior: {...prior, response: {native_loopx: {...lock, ...patch}}}}))]) {
+    assert.equal(check(change), false);
+  }
+  const key = "sha256:" + "e".repeat(64);
+  // A guarded launch can be refused after the attempt is reserved, leaving
+  // an unresolved journal. Its replay stays blocked, even when a fresh
+  // single-Todo admission is possible.
+  const unresolved = {journal_status: "in_progress", journal_consistent: true, completed_phases: [],
+    recovery_decision: {action: "blocked", reason: "host_outcome_unknown", can_continue: false,
+      reinvoke_host: false, resume_from: "host_execute"},
+    recorded_effects: {...effects, host_invoked: null}};
+  const originalRead = {...unresolved, status: "observed", scope: "original_turn"};
+  const hostUsage = {recorded_attempts: 1, measurements: [], unobserved_attempts: 1};
+  const currentRead = {...unresolved, schema_version: "loopx_turn_journal_inspection_v1", ok: true,
+    goal_matches: true, owner_matches: true, turn_key_matches: true, host_attempt_usage: hostUsage};
+  const launch = {turn_key: key, attempts: 1, result_present: false, settlement_phase: "open", recorded: false,
+    source_thread_id: "native"};
+  const refusal = {...lock, error_code: "stale_goal_authority", resume_turn_key: key,
+    effects: {host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null}};
+  const revision = revisions.todo_a + ".progress.7";
+  const advancing = {...single, turn_instance_id: "managed-session." + revision};
+  const offer = (facts = {}, priorChanges = {}, failure = {}, sessionChanges = {}) => admitManagedSessionTurn({
+    goal, session: {...session, ...sessionChanges}, request: advancing, goal_active: true, queued_turn_count: 0,
+    continuation_retry: {cooled: true, before_start: true, journal: "unknown", idle_thread: "native",
+      refused_launch: launch, observation: originalRead, inspection: currentRead,
+      prior: {...prior, automatic_advancement: true, client_turn_id: "managed." + revision, loopx_request: advancing,
+        response: {native_loopx: {...refusal, ...failure}}, ...priorChanges}, ...facts},
+  }).retry_allowed;
+  assert.equal(offer(), true);
+  for (const change of [
+    {idle_thread: null}, {idle_thread: "other"}, {journal: "absent"}, {obligation: "due"},
+    {refused_launch: null}, {inspection: null}, {observation: null}, {cooled: false},
+    {refused_launch: {...launch, source_thread_id: "other"}},
+    {refused_launch: {...launch, source_thread_id: null}},
+    {inspection: {...currentRead, owner_matches: false}}, {inspection: {...currentRead, host_attempt_usage: null}},
+    {inspection: {...currentRead, host_attempt_usage: {...hostUsage, measurements: [{}]}}},
+    ...[{attempts: 2}, {result_present: true}, {settlement_phase: "spent"}, {recorded: true}, {turn_key: "other"}]
+      .map(patch => ({refused_launch: {...launch, ...patch}})),
+    ...[{journal_consistent: false}, {completed_phases: ["host_execute"]}, {recorded_effects: effects},
+      {recovery_decision: {...unresolved.recovery_decision, can_continue: true}}].flatMap(patch => [
+        {observation: {...originalRead, ...patch}}, {inspection: {...currentRead, ...patch}},
+      ]),
+  ]) assert.equal(offer(change), false);
+  for (const change of [{automatic_advancement: false}, {delta_count: 1}, {upstream_turn_id: "started"},
+    {loopx_request: {...advancing, todo_id: "todo_b"}}]) assert.equal(offer({}, change), false);
+  for (const change of [{error_code: "other"}, {effects}, {receipt: {}}, {agent_selection: {}}, {replayed: true},
+    {quota_slot_spend_count: 1}]) assert.equal(offer({}, {}, change), false);
+  assert.equal(offer({}, {}, {}, {upstream_context_history: [{thread_id: "previous"}]}), false);
+
+  const decision = {action: "continue", retry_failed: true, can_continue: true, reinvoke_host: true, resume_from: "host_execute"};
+  const inspection = {schema_version: "loopx_turn_journal_inspection_v1", ok: true, goal_matches: true, owner_matches: true,
+    turn_key_matches: true, journal_consistent: true, journal_status: "failed", completed_phases: [], recovery_decision: decision};
+  const receipt = {turn_key: key, status: "failed", result_kind: "host_failure", failed_phase: "host_execute", completed_phases: [],
+    commit_eligibility: {writeback: false, quota_spend: false, scheduler_ack: false},
+    lineage: {goal_id: "chapter", agent_id: "writer", replan_obligation_id: "due"}};
+  const failed = {ok: false, mode: "run_once", schema_version: "loopx_turn_execution_v0", status: "failed",
+    result_kind: "host_failure", replayed: false, quota_slot_spend_count: 0,
+    effects: {...effects, host_invoked: true}, resume_turn_key: key, receipt};
+  const retry = {prior: {...prior, response: {native_loopx: failed}}, journal: "zero_write", inspection, idle_thread: "native"};
+  assert.equal(check(retry), true);
+  for (const change of [{idle_thread: null}, {idle_thread: "other"}, {obligation: "changed"}, {journal: "absent"}, {inspection: null},
+      ...[{replayed: true}, {quota_slot_spend_count: 1}, {receipt: {...receipt, commit_eligibility: {writeback: true}}}]
+        .map(patch => ({prior: {...prior, response: {native_loopx: {...failed, ...patch}}}})),
+      {inspection: {...inspection, owner_matches: false}}, {inspection: {...inspection, completed_phases: ["host_execute"]}},
+      {inspection: {...inspection, recovery_decision: {...decision, reinvoke_host: false}}}]) {
+    assert.equal(check({...retry, ...change}), false);
+  }
 });

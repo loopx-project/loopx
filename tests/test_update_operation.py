@@ -104,11 +104,84 @@ def test_active_worker_is_reattached_and_status_never_starts_an_install(tmp_path
 
     monkeypatch.setattr(subprocess, "Popen", no_spawn)
     args = argparse.Namespace(command="update", runtime_root=None, timeout_seconds=30)
-    result = operations.start_or_observe(args, tmp_path / "registry.json")
+    registry = tmp_path / "registry.json"
+    with pytest.raises(ValueError, match="update status"):
+        operations.start_or_observe(args, registry)
+    real = operations._worker_request(args, registry, False, operations.installation_key())
+    operations.atomic_json(folder / "request.json", real)
+    result = operations.start_or_observe(args, registry)
     assert result["operation_id"] == operation_id and result["reattached"] is True
     assert operations.read_operation()["status"] == "running"
+    for edits in ({"command": "upgrade"}, {"source": True}, {"ref": "v2"},
+                  {"runtime_root": "another-runtime"}, {"allow_downgrade": True}):
+        other = argparse.Namespace(**{**vars(args), **edits})
+        with pytest.raises(ValueError, match="update status"):
+            operations.start_or_observe(other, registry)
+    with monkeypatch.context() as private:
+        private.setenv("LOOPX_REF", "different-channel")
+        with pytest.raises(ValueError, match="update status"):
+            operations.start_or_observe(args, registry)
+    assert operations.read_operation()["status"] == "running"
+    # Desktop restarts with the caller's explicit CLI. The installation lock is shared,
+    # but a different runtime selection cannot borrow this operation's result.
+    with monkeypatch.context() as desktop:
+        args.command = "upgrade"
+        first = str(tmp_path / "runtime A" / "loopx")
+        desktop.setenv("LOOPX_BIN", first)
+        key = operations.installation_key()
+        pinned = operations._worker_request(args, registry, False, key)
+        assert first not in json.dumps(pinned)
+        operations.atomic_json(folder / "request.json", pinned)
+        assert operations.start_or_observe(args, registry)["reattached"]
+        for selected in (str(tmp_path / "runtime B" / "loopx"), ""):
+            desktop.setenv("LOOPX_BIN", selected)
+            assert operations.installation_key() == key
+            with pytest.raises(operations.ActiveUpdateConflict, match="update status"):
+                operations.start_or_observe(args, registry)
+        desktop.setenv("LOOPX_BIN", "selected-cli")
+        other = operations._worker_request(args, registry, False, key)
+        desktop.setenv("PATH", str(tmp_path))
+        assert operations._worker_request(args, registry, False, key) != other
     operations.atomic_json(folder / "result.json", {"ok": False, "error": "activation failed"})
     assert operations.read_operation()["status"] == "failed"
+
+
+def test_detached_command_reconnects_only_to_its_own_installation_request(tmp_path, monkeypatch):
+    from loopx.cli_commands import support_control_update as command
+
+    monkeypatch.setenv("LOOPX_UPDATE_STATE_DIR", str(tmp_path / "updates"))
+    monkeypatch.delenv("LOOPX_UPDATE_WORKER", raising=False)
+    monkeypatch.setattr(file_lock, "lock_holder_machine_id", lambda: "a" * 24)
+    launched = []
+
+    def launch(argv, **_kwargs):
+        launched.append(argv)
+        return argparse.Namespace(pid=os.getpid())
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    parser = argparse.ArgumentParser()
+    command.register_update_command(parser.add_subparsers(dest="command"), lambda _parser: None)
+
+    def run(*argv):
+        args = parser.parse_args([*argv, "--background"])
+        args.runtime_root = None
+        values = []
+        code = command.handle_update_command(
+            args, registry_path=tmp_path / "registry.json", registry_was_supplied=True,
+            print_payload=lambda value, _, renderer: values.append((value, renderer(value))),
+            output_format=lambda _: "markdown",
+        )
+        return code, *values[0]
+
+    code, original, _ = run("update", "apply")
+    assert code == 0 and original["reattached"] is False
+    code, same, _ = run("update", "apply")
+    assert code == 0 and same["reattached"] and same["operation_id"] == original["operation_id"]
+    for argv in (("upgrade",), ("update", "apply", "--ref", "another-ref")):
+        code, refused, message = run(*argv)
+        assert code == 1 and not refused["ok"] and not refused["changes_applied"]
+        assert "loopx update status" in refused["error"] and "loopx update status" in message
+    assert len(launched) == 1 and operations.read_operation()["operation_id"] == original["operation_id"]
 
 
 @pytest.fixture(params=[True, False], ids=["success", "failure"])
@@ -488,3 +561,59 @@ def test_detached_background_update_has_no_null_operation_stderr_spam(tmp_path):
     started = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30, check=True)
     assert started.stderr == ""
     assert len(json.loads(started.stdout)["operation_id"]) == 32
+
+
+def test_read_operation_resolves_unique_short_prefix_and_rejects_ambiguous_or_invalid_ids(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("LOOPX_UPDATE_STATE_DIR", str(tmp_path / "state"))
+    root = operations.operation_root()
+    op_one = "9e6b4659" + "1" * 24
+    op_two = "9e6b4659" + "2" * 24
+    op_other = "deadbeef" + "3" * 24
+
+    for op_id, stage in ((op_one, "copy"), (op_other, "verify")):
+        folder = root / op_id
+        folder.mkdir()
+        operations.atomic_json(folder / "status.json", {
+            "operation_id": op_id, "status": "succeeded", "stage": stage, "updated_at": time.time(),
+        })
+        operations.atomic_json(folder / "result.json", {"ok": True, "changes_applied": True})
+
+    # An 8-char prefix copied from `loopx update [9e6b4659]` resolves uniquely.
+    resolved = operations.read_operation(op_one[:8])
+    assert resolved["ok"] is True
+    assert resolved["status"] == "succeeded"
+    assert resolved["operation_id"] == op_one
+
+    # Non-matching valid-format prefix behaves like an unknown full id, even if a
+    # non-canonical short-named directory exists in the update state root.
+    bogus_short = root / "11223344"
+    bogus_short.mkdir()
+    operations.atomic_json(bogus_short / "status.json", {
+        "operation_id": "11223344", "status": "succeeded", "stage": "copy", "updated_at": time.time(),
+    })
+    operations.atomic_json(bogus_short / "result.json", {"ok": True, "changes_applied": True})
+    missing = operations.read_operation("11223344")
+    assert missing == {"operation_id": "11223344", "status": "unavailable", "ok": False}
+
+    # Symlinked directories matching a prefix are never resolved.
+    (root / ("abcdef01" + "4" * 24)).symlink_to(root / op_other, target_is_directory=True)
+    assert operations.read_operation("abcdef01")["status"] == "unavailable"
+
+    # Two operations sharing an 8-char prefix fail closed until disambiguated.
+    folder_two = root / op_two
+    folder_two.mkdir()
+    operations.atomic_json(folder_two / "status.json", {
+        "operation_id": op_two, "status": "failed", "stage": "activate", "updated_at": time.time(),
+    })
+    operations.atomic_json(folder_two / "result.json", {"ok": False})
+    with pytest.raises(ValueError, match="Ambiguous update operation id prefix"):
+        operations.read_operation("9e6b4659")
+    disambiguated = operations.read_operation(op_two[:9])
+    assert disambiguated["operation_id"] == op_two and disambiguated["status"] == "failed"
+
+    # Malformed, too-short, uppercase, or traversal inputs remain rejected.
+    for bad in ("", "9e6b465", "9E6B4659", "../9e6b4659", "g" * 8, "a" * 33):
+        with pytest.raises(ValueError, match="Invalid update operation id"):
+            operations.read_operation(bad)

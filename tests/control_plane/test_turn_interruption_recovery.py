@@ -150,8 +150,25 @@ def fixture_module():
     return module
 
 
-def setup_export(tmp_path, monkeypatch, provider, fifo):
+@pytest.fixture
+def export_host(tmp_path, monkeypatch):
+    from loopx.hosts.oar_client import OarSessionClient
+
     isolate_sqlite_runtime(tmp_path, monkeypatch)
+    # The CLI can die by design. Keep the daemon handle in pytest so teardown
+    # never needs to rediscover a PID or start a replacement to shut it down.
+    directory = tmp_path / "oar-host"
+    monkeypatch.setenv("LOOPX_OAR_HOST_DIR", str(directory))
+    monkeypatch.delenv("LOOPX_OAR_SESSIONS_DB", raising=False)
+    monkeypatch.delenv("LOOPX_OAR_LEGACY_CHAT_SESSIONS_DIR", raising=False)
+    client = OarSessionClient(runtime_dir=directory)
+    try:
+        yield client
+    finally:
+        client.terminate_contained_processes()
+
+
+def setup_export(tmp_path, provider, fifo):
     f = fixture_module()
     project, runtime, workspace, registry = f._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / f.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -237,7 +254,7 @@ if os.environ.get('FAULT_BOUNDARY')=='tool':
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("boundary", BOUNDARIES)
 def test_export_interruption_preserves_requirements_and_original_settlement(
-    tmp_path, monkeypatch, provider, boundary
+    tmp_path, export_host, provider, boundary
 ):
     service_file = tmp_path / "service.py"
     service_file.write_text(SERVICE)
@@ -251,9 +268,11 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
     try:
         wait_for(ready, service)
         f, runtime, workspace, registry, base = setup_export(
-            tmp_path, monkeypatch, provider, fifo
+            tmp_path, provider, fifo
         )
         driver = Path(__file__).with_name("turn_interruption_driver.py")
+        if boundary != "intent":
+            export_host.health()
         environment = {
             **os.environ,
             "PYTHONPATH": str(ROOT),
@@ -469,7 +488,7 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
 )
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_normal_export_control_uses_the_same_requirements_and_result(
-    tmp_path, monkeypatch, provider
+    tmp_path, export_host, provider
 ):
     service_file = tmp_path / "service.py"
     service_file.write_text(SERVICE)
@@ -482,8 +501,9 @@ def test_normal_export_control_uses_the_same_requirements_and_result(
     try:
         wait_for(ready, service)
         f, runtime, workspace, _registry, base = setup_export(
-            tmp_path, monkeypatch, provider, fifo
+            tmp_path, provider, fifo
         )
+        export_host.health()
         normal = subprocess.run(
             [str(Path(sys.executable).with_name("loopx")), *base, "--execute"],
             cwd=ROOT,

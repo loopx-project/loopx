@@ -159,15 +159,13 @@ Paired diffs do not certify translation accuracy.
 
 - [Monorepo Distribution and Small-Kernel Runtime Composition v0](monorepo-distribution-split-v0.md)
   ([中文版](monorepo-distribution-split-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; tracking [#5072](https://github.com/loopx-project/loopx/issues/5072) (paired with `#9852` P2-1 physical split & slim CLI proposal).
-  - **Current boundary:** One design for directory ownership, `loopx-core` /
-    `loopx-workspace` / optional distributions, and minimal/standard runtime
-    composition over one governance implementation. Current `prepare.py` copy
-    still leaves ~85% in `loopx-core`; `#9852` P2-1 targets physical
-    `importlib.metadata.entry_points` extraction (`<150K LOC` core) and
-    converging the CLI onto ~15 core verbs after P0-2/P0-3 twin deletion.
-    Original packaging milestones and decisions remain; no runtime, default,
-    licence or schema change.
+  - **Delivery on `main`:** Source-built Core runs and recovers checked tasks.
+    Workspace and optional capability wheels install alongside the same Core.
+    The Standard CLI extra pins Recall, Issue Fix and Pull Request Review.
+  - **Current boundary:** See §9 for Core acceptance and §11 for the remaining
+    R1 and M3 gates. [#5072](https://github.com/loopx-project/loopx/issues/5072)
+    tracks distribution qualification. [#9852](https://github.com/loopx-project/loopx/issues/9852)
+    P2-1 proposes further package and CLI reductions.
 
 - [Measured Spend Admission v0](measured-spend-admission-v0.md)
   ([中文版](measured-spend-admission-v0.zh-CN.md))
@@ -701,6 +699,14 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Reviewed interventions become private decision tests.
     A held-out comparison against a simple Goal check gates the proposed
     scoped trial for net human attention savings.
+- [Bounded Session Retrieval Mechanism Study and Evaluation Plan v0](session-retrieval-benchmark-study-v0.md)
+  ([中文版](session-retrieval-benchmark-study-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only.
+  - **Current boundary:** Preregisters a paired Lane-2 mechanism study across
+    control-state only, LoopX bounded SQLite retrieval, out-of-process Obelisk
+    CLI (`raw` vs. LoopX SPI-bounded), and full-history ceilings, gating Stage 2
+    `EdgeBench` checkpoint/full-budget runs on Stage 1 dual-model `microbench`
+    uplift and clean `M1–M3` sentinels without changing any default-off setting.
 - [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.md)
   ([中文版](long-horizon-harness-benchmark-research-program-v0.zh-CN.md))
   - **Delivery on `main`:** Active research and engineering program.

@@ -1,9 +1,10 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { PiRpcAdapter } from '../src/adapters/pi.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { ZcodeAdapter } from '../src/adapters/zcode.js';
@@ -124,6 +125,189 @@ test('zcode waits for native failure cleanup before releasing the goal turn', { 
     assert.match(events.filter(e => e.type === 'message.delta').map(e => e.data.text).join(''), /已暂停/);
     assert.equal((await s.prompt(input('hello'), hooks([]))).stopReason, 'end_turn');
   } finally { await s.close(); }
+});
+
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+async function startGuidance(t: TestContext, agent: 'pi' | 'codex', adapter: PiRpcAdapter | CodexAppServerAdapter) {
+  const dir = mkdtempSync(join(tmpdir(), 'goal-images-'));
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, new Map([[agent, adapter]]), [dir], new AttachmentStore(dir));
+  t.after(async () => {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const { id } = await manager.createThread({ agent, cwd: dir });
+  const events = () => manager.listEvents(id, 0);
+  const first = await manager.startTurn(id, { text: 'slow reason', fromUser: true });
+  assert.ok('turnId' in first);
+  const deadline = Date.now() + 4000;
+  while (!events().some(e => e.type === (agent === 'codex' ? 'reasoning.delta' : 'tool.start'))) {
+    assert.ok(Date.now() < deadline);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  return { manager, id, dir, events, first };
+}
+
+for (const [agent, Adapter] of [['pi', PiRpcAdapter], ['codex', CodexAppServerAdapter]] as const) {
+  test(agent + ' steers images with or without text and stores only attachment references', { timeout: 15_000 }, async t => {
+    const adapter = new Adapter([process.execPath, join(here, 'fixtures', 'fake-' + agent + '.mjs')]);
+    const { manager, id, dir, events, first } = await startGuidance(t, agent, adapter);
+    const image = { data: 'data:image/jpeg;base64,' + PNG, mimeType: 'image/jpeg' };
+    const size = Buffer.from(PNG, 'base64').length;
+    for (const text of ['check B', '']) {
+      const images = text ? [image, image] : [image];
+      const q = await manager.startTurn(id, { text, images, fromUser: true, queue: true });
+      assert.ok('queued' in q);
+      const sending = manager.sendQueuedNow(id, q.id);
+      await assert.rejects(manager.sendQueuedNow(id, q.id), /no such waiting message/);
+      await sending;
+      assert.deepEqual(manager.threadView(id).queued, []);
+      const event = events().filter(e => e.type === 'turn.steered').at(-1)!;
+      assert.equal(event.turnId, first.turnId);
+      assert.equal(event.data.text, text);
+      const refs = event.data.images as Array<{ id: string }>;
+      assert.equal(refs.length, images.length);
+      for (const ref of refs) {
+        assert.deepEqual(ref, { id: ref.id, mimeType: 'image/png', size });
+        assert.equal(manager.attachments.image(id, ref.id)?.image.data, PNG);
+      }
+      assert.equal(manager.activeTurnId(id), first.turnId);
+    }
+    const echo = '[image:' + size + ']';
+    const transcript = () => events().filter(e => e.type === 'message.delta').map(e => e.data.text).join('');
+    for (let n = 0; n < 100 && transcript().split(echo).length < 4; n++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(transcript().split(echo).length, 4);
+    assert.ok(transcript().includes('check B'));
+    assert.equal(JSON.stringify(events()).includes(PNG), false);
+    assert.equal(events().filter(e => e.type === 'turn.steered').length, 2);
+    if (agent === 'pi') {
+      const declined = await manager.startTurn(id, { text: 'reject guidance', images: [image], fromUser: true, queue: true });
+      assert.ok('queued' in declined);
+      await manager.sendQueuedNow(id, declined.id);
+      const [retry] = manager.threadView(id).queued;
+      assert.match(retry.error!, /guidance declined/);
+      assert.deepEqual(manager.removeQueued(id, retry.id).images, [image]);
+      assert.equal(readdirSync(join(dir, 'attachments', id)).length, 3);
+    }
+    assert.equal(events().filter(e => e.type === 'turn.started').length, 1);
+    await manager.cancelTurn(id);
+  });
+
+  test(agent + ' accepts priority guidance once without interrupting the active turn', { timeout: 10_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'goal-queue-'));
+    const store = new Store(dir);
+    const adapter = new Adapter([process.execPath, join(here, 'fixtures', 'fake-' + agent + '.mjs')]);
+    const manager = new ThreadManager(store, new Map([[agent, adapter]]), [dir], new AttachmentStore(dir));
+    try {
+      const { id } = await manager.createThread({ agent, cwd: dir });
+      const events = () => manager.listEvents(id, 0);
+      const waitFor = async (type: string) => {
+        const deadline = Date.now() + 4000;
+        while (!events().some(e => e.type === type)) {
+          assert.ok(Date.now() < deadline, type);
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      };
+      const queue = async (text: string) => {
+        const result = await manager.startTurn(id, { text, fromUser: true, queue: true });
+        assert.ok('queued' in result);
+        return result.id;
+      };
+      const first = await manager.startTurn(id, { text: 'slow reason', fromUser: true });
+      assert.ok('turnId' in first);
+      await waitFor(agent === 'codex' ? 'reasoning.delta' : 'tool.start');
+      const later = await queue('next turn');
+      const guided = await queue('check the sample');
+      assert.equal(manager.threadView(id).queued[1].prioritize, true);
+      const sent = manager.sendQueuedNow(id, guided);
+      await assert.rejects(manager.sendQueuedNow(id, guided), /no such waiting message/);
+      await sent;
+      assert.deepEqual(events().filter(e => e.type === 'turn.steered').map(e => [e.turnId, e.data.text]), [[first.turnId, 'check the sample']]);
+      assert.equal(manager.activeTurnId(id), first.turnId);
+      assert.deepEqual(manager.threadView(id).queued.map(q => q.id), [later]);
+      // Slash controls need their normal command parser.
+      const command = await queue('/compact');
+      await manager.sendQueuedNow(id, command);
+      assert.deepEqual(manager.threadView(id).queued.map(q => q.id), [command, later]);
+      if (agent === 'pi') {
+        const rejected = await queue('reject guidance');
+        await manager.sendQueuedNow(id, rejected);
+        assert.match(manager.threadView(id).queued[0].error!, /guidance declined/);
+        assert.equal(events().filter(e => e.type === 'turn.steered').length, 1);
+      }
+      assert.equal(events().filter(e => e.type === 'turn.started').length, 1);
+      assert.equal(events().some(e => e.type === 'turn.done' || e.type === 'turn.error'), false);
+      // Stop is permitted while the priority request is awaiting its reply.
+      const pending = agent === 'pi' ? manager.threadView(id).queued[0].id : await queue('last detail');
+      const sending = manager.sendQueuedNow(id, pending);
+      const { dropped } = await manager.cancelTurn(id);
+      await sending;
+      await waitFor('turn.done');
+      assert.equal(events().find(e => e.type === 'turn.done')?.data.stopReason, 'cancelled');
+      const errors = manager.threadView(id).queued;
+      const accepted = events().filter(e => e.type === 'turn.steered').map(e => e.data.text);
+      assert.deepEqual(dropped, ['/compact', 'next turn']);
+      if (agent === 'pi') {
+        assert.deepEqual(accepted, ['check the sample']);
+        assert.deepEqual(errors.map(q => q.id), [pending]);
+        assert.match(errors[0].error!, /guidance declined/);
+        assert.deepEqual((await manager.cancelTurn(id)).dropped, ['reject guidance']);
+      } else {
+        assert.deepEqual(accepted, ['check the sample', 'last detail']);
+      }
+      assert.deepEqual(manager.threadView(id).queued, []);
+      assert.equal(events().filter(e => e.type === 'turn.started').length, 1);
+    } finally {
+      await manager.shutdown();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('a host unable to steer keeps the full message at the front for ordinary delivery', { timeout: 10_000 }, async t => {
+  const adapter = new PiRpcAdapter([process.execPath, join(here, 'fixtures/fake-pi.mjs')]);
+  const start = adapter.start.bind(adapter);
+  adapter.start = async options => {
+    const session = await start(options);
+    session.steer = () => undefined;
+    return session;
+  };
+  const { manager, id, dir, first } = await startGuidance(t, 'pi', adapter);
+  await manager.startTurn(id, { text: 'later', fromUser: true, queue: true });
+  const images = [{ data: PNG }];
+  const q = await manager.startTurn(id, { text: 'sample', images, fromUser: true, queue: true });
+  assert.ok('queued' in q);
+  await manager.sendQueuedNow(id, q.id);
+  assert.deepEqual(manager.threadView(id).queued.map(e => [e.text, e.images, e.error]),
+    [['sample', 1, undefined], ['later', 0, undefined]]);
+  assert.equal(manager.activeTurnId(id), first.turnId);
+  assert.deepEqual(manager.removeQueued(id, q.id).images, images);
+  assert.deepEqual(readdirSync(join(dir, 'attachments', id)), []);
+  await manager.cancelTurn(id);
+});
+
+test('Stop during image admission keeps one manual retry and cannot steer a replacement', { timeout: 10_000 }, async t => {
+  const adapter = new PiRpcAdapter([process.execPath, join(here, 'fixtures/fake-pi.mjs')]);
+  const { manager, id } = await startGuidance(t, 'pi', adapter);
+  const images = [{ data: PNG }];
+  const q = await manager.startTurn(id, { images, fromUser: true, queue: true });
+  assert.ok('queued' in q);
+  let allow!: () => void;
+  const admission = new Promise<void>(resolve => { allow = resolve; });
+  adapter.modelForImages = async () => { await admission; return undefined; };
+  const send = manager.sendQueuedNow(id, q.id);
+  assert.deepEqual(manager.threadView(id).queued, []);
+  await manager.cancelTurn(id);
+  allow();
+  await send;
+  const [retry] = manager.threadView(id).queued;
+  assert.equal(retry.id, q.id);
+  assert.ok(retry.error);
+  assert.deepEqual(manager.removeQueued(id, retry.id).images, images);
+  assert.ok(!manager.listEvents(id, 0).some(e => e.type === 'turn.steered'));
 });
 
 test('goal controls reject during startup and bypass a full queue without releasing the running turn', { timeout: 10_000 }, async () => {

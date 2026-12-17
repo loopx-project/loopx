@@ -1,24 +1,65 @@
+import type { HandoffDestination, TransferSelection } from '../../../daemon/src/adapters/loopx/handoff-destination';
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
+import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
-import { loopxApiPath } from './host-url';
+import { getLoopxHostId, loopxApiPath } from './host-url';
 
-export type GoalPermission = 'read_only' | 'workspace_auto' | 'full_access';
+export type GoalPermission = LoopxBinding['permission'];
 
-export interface GoalBinding {
+export interface AgentHandoff {
+  destination?: TransferSelection;
+  phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
+  autoContinue?: boolean;
+  subscriptionSlot?: string;
+  source: { goalId: string; agentId: string; goalInstanceId: string | null };
+  sessionId?: string;
+  turnId?: string;
+  priorPreparationTurnIds?: string[];
+  model: string;
+  effort: string;
+}
+
+export interface HandoffCadence {
+  minIntervalMinutes: number;
+  eligibleNow: boolean | null;
+  nextEligibleAtMs: number | null;
+}
+
+export interface AgentHandoffPreview {
+  destinations?: HandoffDestination[];
+  subscriptionSlots?: string[];
+  cadence: HandoffCadence;
+  agentId: string;
   goalId: string;
-  goalAgentId: string;
-  goalTitle?: string;
-  basis?: 'core' | 'content' | 'workbench';
-  managedAgentId: string | null;
-  goalInstanceId: string | null;
-  workspace: string;
-  permission: GoalPermission;
+  updatedAt: string;
+  revision: string;
+  continuation: { hostWake: boolean; parked: boolean; schedules: number; resume: boolean; autoHandover: boolean };
+  models: Array<{ id: string; label: string; efforts: string[] }>;
+  handoff?: AgentHandoff;
+}
+
+export type GoalBinding = Pick<LoopxBinding,
+  'goalId' | 'goalAgentId' | 'managedAgentId' | 'goalInstanceId' | 'workspace' | 'permission' | 'goalTitle' | 'basis' | 'source' | 'canHandoff' | 'nativeHistory' | 'attachedAgentId' | 'managedLaunch'> & {
+  handoff?: AgentHandoff;
+};
+
+/** Link views can open a bound receiver, never a directory or an unconfirmed replacement. */
+export function hasLinkedReceiver(binding?: GoalBinding | null): boolean {
+  if (!binding) return false;
+  const { handoff, managedLaunch } = binding;
+  if (handoff) return Boolean(handoff.phase === 'completed' && handoff.sessionId?.trim()
+    && handoff.source.agentId && handoff.source.goalId === binding.goalId
+    && handoff.source.goalInstanceId === binding.goalInstanceId);
+  return Boolean(binding.managedAgentId && managedLaunch?.sessionId?.trim());
 }
 
 /** The binding a thread carries when it is a Goal conversation; absent on an ordinary thread. */
 export const goalOf = (thread: object | null | undefined): GoalBinding | null => (thread as { loopx?: GoalBinding | null } | null | undefined)?.loopx ?? null;
 
 export interface GoalAgentCapability {
+  goalAgentId?: string | null;
+  managedLaunch?: { maxLength: number; detailOverhead: number };
+  reviewedLaunch?: { executorId: string; maxLength: number; detailOverhead: number };
   agent: string;
   available: boolean;
   reason?: string;
@@ -39,7 +80,8 @@ export interface GoalBarRead {
   error?: string;
 }
 
-export interface GoalPreview {
+export interface GoalPreview extends ReviewedLaunch {
+  executionOwner?: LaunchInput['executionOwner'];
   proposalId: string; goalId: string; title: string; workspace: string; agent: string; goalAgent: string;
   permission: GoalPermission; objective: string; completion: string; boundary: string;
 }
@@ -53,6 +95,8 @@ const SENSITIVE_MATERIAL_RE = /^([A-Za-z0-9_.\[\]-]+)\s+contains sensitive mater
  * into localized user-facing copy without exposing internal field names, while keeping readable messages intact.
  */
 export function formatLoopxErrorMessage(raw: string, code?: string): string {
+  if (code === 'managed_launch_unconfirmed') return t('loopx.goal.checkManagedLaunch');
+  if (code === 'managed_executor' || code === 'managed_launch_unavailable' || code === 'launch_owner_mismatch') return t('loopx.goal.noManagedLaunch');
   const text = raw.trim();
   if (!text) return code === 'loopx_core_unavailable' ? t('loopx.goal.coreDown') : raw;
   const boundedMatch = BOUNDED_VISIBLE_TEXT_RE.exec(text);
@@ -88,8 +132,8 @@ export class LoopxError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string, readonly candidates?: { title: string }[]) { super(message); }
 }
 
-async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(loopxApiPath(path), {
+async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal, hostId?: string | null): Promise<T> {
+  const res = await fetch(loopxApiPath(path, hostId), {
     method: body === undefined ? 'GET' : 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Accept-Language': localeTag(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -99,32 +143,96 @@ async function call<T>(token: string | undefined, path: string, body?: unknown, 
   return json as T;
 }
 
-export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal) =>
-  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal).then((r) => r.agents);
+export interface AttachedMessage {
+  role: 'agent' | 'user'; event: number; turn: number; at: string | null; preview: string; truncated: boolean;
+}
+export interface AttachedPage {
+  revision: string; updated_at: string; hits: AttachedMessage[]; nextBefore: number | null; latest_answer: number; events: number;
+}
+export function attachedMessages(token: string, threadId: string, text: string, signal: AbortSignal, before?: number, revision?: string) {
+  return call<AttachedPage>(token, `/api/loopx/session-reader/${encodeURIComponent(threadId)}`,
+    { operation: text ? 'search' : 'timeline', text, before, revision }, signal);
+}
+export function attachedSlice(token: string, threadId: string, event: number, offset: number, revision: string) {
+  return call<{ text: string; nextOffset: number | null }>(token, `/api/loopx/session-reader/${encodeURIComponent(threadId)}`,
+    { operation: 'read_slice', event, offset, revision });
+}
+
+const handoffPath = (threadId: string) => `/api/loopx/agent-handoff/${encodeURIComponent(threadId)}`;
+export const previewAgentHandoff = (token: string, threadId: string, signal: AbortSignal) =>
+  call<AgentHandoffPreview>(token, handoffPath(threadId), undefined, signal);
+export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
+  call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
+
+export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal, hostId?: string | null) =>
+  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal, hostId).then((r) => r.agents);
 
 /** The directories the core lets a Goal be created in; `path` is where that is here, null when this machine cannot tell. */
-export interface GoalWorkspace { ref: string; title: string; path: string | null }
+export interface GoalWorkspace { ref: string; title: string; path: string | null; granted?: boolean }
 export const fetchGoalWorkspaces = (token: string | undefined, signal?: AbortSignal) =>
   call<{ workspaces: GoalWorkspace[] }>(token, '/api/loopx/workspaces', undefined, signal).then((r) => r.workspaces);
 
-export interface LaunchInput { agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
-export const previewGoal = (token: string | undefined, input: LaunchInput, signal?: AbortSignal) =>
-  call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
+/** Prefer located Core grants. A local-only host can still accept a verified path at preview. */
+export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): GoalWorkspace[] {
+  const withPath = workspaces.filter((w) => Boolean(w.path));
+  const coreGranted = withPath.filter((w) => w.granted === true);
+  return coreGranted.length > 0 ? coreGranted : withPath;
+}
 
-export interface ApplyInput {
+// Core works from the reviewed Goal. A scheduled, longer or media-bearing first message needs its own dispatcher.
+export function canContinueLaunch(limits: GoalAgentCapability['managedLaunch'], permission: GoalPermission,
+    hasMedia: boolean, objective: string, ...details: string[]) {
+  if (!limits || permission !== 'workspace_auto' || hasMedia) return false;
+  return details.reduce((n, text) => n + (text.trim() ? text.trim().length + limits.detailOverhead : 0),
+    objective.trim().length) <= limits.maxLength;
+}
+
+interface ReviewedLaunch {
+  managedAgentId?: string;
+  unrestrictedExecutor?: string;
+  model?: string | null;
+  effort?: string | null;
+}
+
+export interface LaunchInput extends ReviewedLaunch { executionOwner?: 'core_turn'; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
+export async function previewGoal(token: string | undefined, input: LaunchInput, signal?: AbortSignal) {
+  if (input.unrestrictedExecutor && getLoopxHostId()) throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  const preview = await call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
+  if (preview.managedAgentId !== input.managedAgentId
+      || (input.executionOwner && preview.executionOwner !== input.executionOwner)
+      || (input.unrestrictedExecutor && (getLoopxHostId() || !preview.goalId || preview.unrestrictedExecutor !== input.unrestrictedExecutor
+        || preview.agent !== input.agent || preview.goalAgent !== input.unrestrictedExecutor
+        || preview.permission !== input.permission || !preview.proposalId
+        || (preview.model ?? null) !== (input.model ?? null) || (preview.effort ?? null) !== (input.effort ?? null)))) {
+    throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  }
+  return preview;
+}
+
+export interface ApplyInput extends ReviewedLaunch {
+  executionOwner?: LaunchInput['executionOwner'];
   proposalId: string;
   agent: string;
   permission: GoalPermission;
-  model?: string | null;
-  effort?: string | null;
   text?: string;
   /** Pictures the Goal starts with. An agent that reads them gets them as pictures; one that cannot gets their stored paths in the text. */
   images?: LaunchImage[];
 }
 
 export interface LaunchImage { data: string; mimeType: string }
-export const applyGoal = (token: string | undefined, input: ApplyInput) =>
-  call<{ threadId: string; goalId: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
+export async function applyGoal(token: string | undefined, input: ApplyInput) {
+  if (input.unrestrictedExecutor && getLoopxHostId()) throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  const done = await call<{ threadId: string; goalId: string; managedAgentId?: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(
+    token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
+  if (input.managedAgentId && done?.managedAgentId !== input.managedAgentId) {
+    throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
+  }
+  if (input.unrestrictedExecutor && (getLoopxHostId() || typeof done?.threadId !== 'string' || !done.threadId.trim()
+      || typeof done.goalId !== 'string' || !done.goalId.trim() || (done.delivery !== undefined && done.delivery !== 'uncertain'))) {
+    throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
+  }
+  return done;
+}
 
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);
@@ -199,11 +307,10 @@ export function defaultGoalPermission(cap: GoalAgentCapability | undefined): Goa
  */
 export const permissionCopy = (p: GoalPermission, cap?: GoalAgentCapability): { label: string; hint: string } => {
   if (p === 'full_access') return { label: t('loopx.goal.perm.full_access'), hint: t('loopx.goal.perm.full_access.hint') };
-  const dispatchHint = cap?.permissions.find(row => row.id === p)?.dispatchUnavailable ? ' ' + t('loopx.goal.dispatchUnavailable') : '';
-  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') + dispatchHint };
+  if (p === 'read_only') return { label: t('loopx.goal.perm.read_only'), hint: t('loopx.goal.perm.read_only.hint') };
   const sandboxed = cap?.permissions.find((row) => row.id === 'workspace_auto')?.sandboxed === true;
   return sandboxed
-    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') + dispatchHint }
+    ? { label: t('loopx.goal.perm.workspace_auto'), hint: t('loopx.goal.perm.workspace_auto.hint') }
     : { label: t('loopx.goal.perm.workspace_open'), hint: t('loopx.goal.perm.workspace_open.hint') };
 };
 

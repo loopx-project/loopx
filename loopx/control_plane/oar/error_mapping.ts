@@ -63,6 +63,7 @@ const RESUMABLE_FAILURE_CLASSES = new Set<FailureClass>([
   "rate_limited",
   "overloaded",
   "provider",
+  "runtime_exited",
 ]);
 
 const INVALIDATING_FAILURE_CLASSES = new Set<FailureClass>([

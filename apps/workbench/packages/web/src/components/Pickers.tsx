@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { isFastSpeed, type AgentInfo, type Api, type ModelOption } from '../api';
+import { isFastSpeed, type AgentInfo, type Api, type DraftModelPreference, type ModelOption } from '../api';
 import { usageSummary, type Usage, type UsageSample } from '../timeline';
 import { compactTokens, ContextTotals, percentLabel } from './SessionStats';
 import { EFFORT_LABELS, PERMISSION_LABELS, PERMISSION_ORDER, permissionHint } from '../permissions';
@@ -130,6 +130,18 @@ export function resolveModel(models: ModelOption[], id: string | null): ModelOpt
   return models.find((m) => m.id === AGENT_DEFAULT) ?? models.find((m) => m.isDefault);
 }
 
+export function fitDraftModelPreference(value: DraftModelPreference, models: ModelOption[], effortLevels: string[], canSpeed: boolean): DraftModelPreference {
+  const resolved = value.model && models.length > 0 ? resolveModel(models, value.model) : undefined;
+  const impliedEffort = value.model && resolved && resolved.id !== value.model ? value.model.slice(resolved.id.length + 1) : null;
+  const model = value.model && models.length > 0 ? (resolved?.id ?? null) : value.model;
+  const levels = effortsForModel(models, model, effortLevels);
+  const rawEffort = value.effort ?? impliedEffort;
+  const effort = rawEffort && (levels.includes(rawEffort) || (models.length === 0 && effortLevels.length === 0)) ? rawEffort : null;
+  const speeds = speedsForModel(models, model);
+  const speed = canSpeed && value.speed && (models.length === 0 || speeds.some((option) => option.id === value.speed)) ? value.speed : null;
+  return { model, effort, speed };
+}
+
 /** What the default currently points at, when the agent says. */
 function defaultTarget(models: ModelOption[]): string | undefined {
   const alias = models.find((m) => m.id === AGENT_DEFAULT);
@@ -204,12 +216,12 @@ export function effortsForModel(models: ModelOption[], model: string | null, fal
  * (stored as null), so there is never a second, duplicate default row.
  */
 export function modelRows(models: ModelOption[], now = Date.now()): Array<{ value: string | null; label: string; hint?: string }> {
-  const rest = models.filter((m) => m.id !== AGENT_DEFAULT).map((m) => ({ value: m.id, label: m.label, hint: [hasModelQueue(m) ? modelStatusLabel(m, now) : '', m.description, m.speeds?.some(isFastSpeed) ? t('pickers.canAccelerate') : ''].filter(Boolean).join(' · ') || undefined }));
+  const rest = models.filter((m) => m.id !== AGENT_DEFAULT).map((m) => ({ value: m.id, label: m.label, hint: [hasModelQueue(m) ? modelStatusLabel(m, now) : '', m.description, m.fullName, m.speeds?.some(isFastSpeed) ? t('pickers.canAccelerate') : ''].filter(Boolean).join(' · ') || undefined }));
   const target = defaultTarget(models);
   const defaultModel = resolveModel(models, null);
   const status = hasModelQueue(defaultModel) ? modelStatusLabel(defaultModel, now) : '';
   const first = target
-    ? { value: null, label: status ? `${t('pickers.default')} · ${target}` : t('pickers.default'), hint: status || t('pickers.currently', target) }
+    ? { value: null, label: status ? `${t('pickers.default')} · ${target}` : t('pickers.default'), hint: status || [t('pickers.currently', target), defaultModel?.fullName].filter(Boolean).join(' · ') }
     : { value: null, label: t('pickers.defaultModel'), hint: t('pickers.agentModel') };
   return [first, ...rest];
 }

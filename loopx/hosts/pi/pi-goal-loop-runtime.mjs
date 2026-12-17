@@ -234,6 +234,11 @@ function assertActivationAuthority(authority, fields) {
   return normalized
 }
 
+function sameWake(left, right) {
+  return left?.threadId === right.threadId && left?.generation === right.generation &&
+    left?.dueAt === right.dueAt && left?.goalId === right.goalId && left?.agentId === right.agentId
+}
+
 function casMatches(current, expected) {
   if (!expected) return true
   if (expected.generation !== undefined && (current?.generation || 0) !== expected.generation) {
@@ -242,6 +247,9 @@ function casMatches(current, expected) {
   if (expected.goalId !== undefined && (current?.goalId || "") !== expected.goalId) {
     return false
   }
+  if (expected.agentId !== undefined && current?.agentId !== expected.agentId) return false
+  if (expected.wake === null && (current?.pendingWake != null || current?.terminal || current?.pauseReason)) return false
+  if (expected.wake && (!sameWake(current?.pendingWake, expected.wake) || current?.agentId !== expected.wake.agentId)) return false
   if (expected.autoResume !== undefined && current?.autoResume !== expected.autoResume) {
     return false
   }
@@ -403,51 +411,75 @@ export function buildQuotaArgs(binding) {
   return args
 }
 
-// Large Goals emit a compact context_capture_navigation_v1 wrapper pointing at
-// a context_capture_read_reference_v1 file and its digest-verified payload file.
-// Unwrap up to two hops fail-closed so shouldRunNow() and waitPlan() inspect the
-// authoritative quota decision instead of stopping on the navigation wrapper.
-export async function resolveQuotaDecisionEnvelope(payload) {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+// A quota probe needs the current scheduler decision even when the visible
+// opening is only a delta. Never apply a patch locally or replay should-run.
+function quotaObject(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("loopx quota should-run returned a non-object payload")
   }
-  let current = payload
-  for (let hop = 0; hop < 2; hop += 1) {
-    if (
-      current.schema_version === "context_capture_navigation_v1" &&
-      typeof current.reference_file === "string" &&
-      current.reference_file.trim()
-    ) {
-      const rawRef = await fs.readFile(current.reference_file.trim(), "utf8")
-      const parsedRef = JSON.parse(rawRef)
-      if (!parsedRef || typeof parsedRef !== "object" || Array.isArray(parsedRef)) {
-        throw new Error("quota context reference file did not contain a JSON object")
-      }
-      current = parsedRef
-      continue
-    }
-    if (
-      current.schema_version === "context_capture_read_reference_v1" &&
-      typeof current.path === "string" &&
-      current.path.trim()
-    ) {
-      const rawPayload = await fs.readFile(current.path.trim(), "utf8")
-      if (typeof current.sha256 === "string" && current.sha256.trim()) {
-        const digest = createHash("sha256").update(rawPayload, "utf8").digest("hex")
-        if (digest !== current.sha256.trim()) {
-          throw new Error("quota context capture sha256 mismatch")
-        }
-      }
-      const parsedPayload = JSON.parse(rawPayload)
-      if (!parsedPayload || typeof parsedPayload !== "object" || Array.isArray(parsedPayload)) {
-        throw new Error("quota context capture payload did not contain a JSON object")
-      }
-      current = parsedPayload
-      continue
-    }
-    break
+  return value
+}
+
+async function quotaReference(file) {
+  if (typeof file !== "string" || !file.trim()) throw new Error("missing quota reference file")
+  return quotaObject(JSON.parse(await fs.readFile(file, "utf8")))
+}
+
+async function quotaCapture(ref) {
+  if (ref.schema_version !== "context_capture_read_reference_v1" ||
+      typeof ref.path !== "string" || !ref.path.trim() || typeof ref.sha256 !== "string" ||
+      !/^[0-9a-f]{64}$/.test(ref.sha256) || "selection" in ref || "selection_paths" in ref) {
+    throw new Error("invalid quota context reference")
   }
-  return current
+  const raw = await fs.readFile(ref.path)
+  if (createHash("sha256").update(raw).digest("hex") !== ref.sha256) {
+    throw new Error("quota context capture sha256 mismatch")
+  }
+  return quotaObject(JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(raw)))
+}
+
+export async function resolveQuotaDecisionEnvelope(payload, binding) {
+  const packet = quotaObject(payload)
+  const navigation = packet.schema_version === "context_capture_navigation_v1"
+  const wrapped = navigation || packet.schema_version === "context_capture_read_reference_v1"
+  let decision = packet
+  if (wrapped) {
+    if (packet.ok === false) throw new Error("quota context unavailable")
+    const ref = navigation ? await quotaReference(packet.reference_file) : packet
+    decision = await quotaCapture(ref)
+    if (navigation && packet.mode === "delta") {
+      // Only a verified file delta can identify another file. The independent
+      // current reader must agree with that exact path and digest.
+      if (packet.continuity_basis !== "captured_file" ||
+          decision.schema_version !== "context_delivery_v1" || decision.mode !== "delta" ||
+          decision.continuity_basis !== "captured_file") {
+        throw new Error("unsupported quota context delta")
+      }
+      const current = await quotaReference(packet.recovery?.reference_file)
+      if (current.path !== decision.recovery?.path || current.sha256 !== decision.recovery?.sha256) {
+        throw new Error("quota context recovery mismatch")
+      }
+      const target = decision.target
+      decision = await quotaCapture(current)
+      if (!target?.goal_id || target.goal_id !== decision.goal_id ||
+          !target.agent_id || target.agent_id !== (decision.agent_identity?.agent_id ?? decision.agent_id)) {
+        throw new Error("quota context target mismatch")
+      }
+    }
+  }
+  if (["context_capture_navigation_v1", "context_capture_read_reference_v1", "context_delivery_v1"]
+      .includes(decision.schema_version)) throw new Error("unresolved quota context")
+  if (!binding) return decision
+  // Pauses and terminal decisions also write the binding. Only legacy direct
+  // replies may omit identity. Check both agent fields when both are present.
+  const agents = [decision.agent_identity?.agent_id, decision.agent_id].filter(id => id !== undefined)
+  const wrongGoal = (wrapped || decision.goal_id !== undefined) && decision.goal_id !== binding.goalId
+  const wrongAgent = binding.agentId && ((wrapped && agents.length === 0) || agents.some(id => id !== binding.agentId))
+  // A work receipt cannot trigger a second Turn from a readiness probe.
+  if (wrongGoal || wrongAgent || (decision.should_run === true && decision.heartbeat_receipt)) {
+    throw new Error("quota decision does not match the Pi probe")
+  }
+  return decision
 }
 
 function taskLeaseFailure(action, errorCode, message) {
@@ -820,12 +852,18 @@ export function waitPlan(decision, binding) {
     ? local.example_progression_minutes.filter((value) => Number(value) > 0)
     : []
   const fallback = Number(local.recommended_interval_minutes || DEFAULT_RETRY_MINUTES)
-  const minutes = progression.length
+  const interval = progression.length
     ? Number(progression[Math.min(unchangedPolls, progression.length - 1)])
     : fallback
+  // Quota can know a material transition earlier than the example backoff.
+  // Keep the host floor and the explicit stop/final check above.
+  let minutes = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_RETRY_MINUTES
+  for (const seconds of [local.recheck_after_seconds, hint.cold_path_detail.frontier_recheck?.frontier_recheck_after_seconds]) {
+    if (Number.isSafeInteger(seconds) && seconds > 0) minutes = Math.min(minutes, Math.max(1, seconds / 60))
+  }
   return {
     stop: false,
-    minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_RETRY_MINUTES,
+    minutes,
     schedulerToken: token,
     unchangedPolls: unchangedPolls + 1,
   }
@@ -853,6 +891,7 @@ function sameSchedulerContract(left, right) {
 //
 // options:
 //   quotaProbe(binding)      async LoopX quota should-run probe
+//   hasQueuedInput?()        Workbench still owns foreground delivery
 //   sendMessage(prompt)      inject the heartbeat task body as a follow-up
 //   setTimer(cb, delayMs)    schedule a timer, returns an opaque handle
 //   clearTimer(handle)       cancel a scheduled timer
@@ -865,8 +904,10 @@ function sameSchedulerContract(left, right) {
 // goalId, so a stale evaluation cannot commit past a re-activation even when
 // its write was already in-flight.
 export function createGoalLoop(options) {
-  const { quotaProbe, sendMessage, setTimer, clearTimer } = options
+  const { quotaProbe, sendMessage, setTimer, clearTimer, workbenchThreadId } = options
   const timers = new Map()
+  // Only the wait itself survives restart. A streak never grants another run.
+  const failureDelays = new Map()
   const evaluations = new Map()
   const contexts = new Map()
   const authorities = new Map()
@@ -910,7 +951,22 @@ export function createGoalLoop(options) {
     evaluations.clear()
   }
 
-  const scheduleEvaluation = (key, minutes) => {
+  // Only persist a timer that the original Workbench session actually armed.
+  // autoResume alone does not imply another poll (e.g. stop_tick_loop).
+  const checkpoint = ({ goalId, agentId, generation }, minutes) => workbenchThreadId ? {
+    pendingWake: { threadId: workbenchThreadId, goalId, agentId, generation, dueAt: Date.now() + Math.round(Math.max(1, minutes) * 60_000) },
+  } : {}
+
+  const matchesWake = (binding, wake) => Boolean(
+    workbenchThreadId && binding?.autoResume === true && binding.terminal === false && !binding.pauseReason &&
+    wake?.threadId === workbenchThreadId && wake.goalId === binding.goalId && wake.agentId === binding.agentId &&
+    Number.isSafeInteger(wake.generation) && wake.generation > 0 && wake.generation === binding.generation &&
+    Number.isSafeInteger(wake.dueAt) && wake.dueAt > 0 && sameWake(binding.pendingWake, wake)
+  )
+
+  const wakeGuard = (wake) => wake && ((binding) => matchesWake(binding, wake))
+
+  const scheduleAfter = (key, delayMs, canCheck) => {
     if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return
     cancelScheduled(key)
     const scheduledEpoch = epoch
@@ -919,17 +975,28 @@ export function createGoalLoop(options) {
       timers.delete(key)
       if (disposed || epoch !== scheduledEpoch) return
       try {
-        await evaluateIdle(key)
+        await evaluateIdle(key, canCheck)
       } catch {
-        // Evaluation must never crash the host; fail closed with a retry.
-        scheduleEvaluation(key, DEFAULT_RETRY_MINUTES)
+        // Never drop an ownership check just because a store read failed.
+        scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, canCheck)
       }
-    }, Math.max(1, minutes) * 60_000)
+    }, delayMs)
     timers.set(key, timer)
   }
+  const scheduleEvaluation = (key, minutes, canCheck) =>
+    scheduleAfter(key, Math.max(1, minutes) * 60_000, canCheck)
 
-  const evaluateIdleOnce = async (key) => {
-    if (disposed) return
+  // Delivery triggers ownerInput and cancels this check. Withdrawal or
+  // rejection can leave Pi idle without another input or settlement event.
+  // Only recheck the local hint while waiting, never poll Quota.
+  const yieldToQueue = (key, canCheck) => {
+    if (!workbenchThreadId || !options.hasQueuedInput?.()) return false
+    scheduleAfter(key, 250, canCheck)
+    return true
+  }
+
+  const evaluateIdleOnce = async (key, canCheck) => {
+    if (disposed || yieldToQueue(key, canCheck)) return
     const instanceEpoch = epoch
     const inputFence = inputFences.get(key)
     const evalEpoch = evaluationEpochs.get(key) || 0
@@ -943,19 +1010,13 @@ export function createGoalLoop(options) {
       return
     }
     const { store, isIdle } = services
+    let persistRetry
     // Every store write inside this evaluation can throw (disk error,
     // permission denied). The timer callback already reschedules on error;
     // this top-level catch gives the direct evaluation path the same
     // fail-closed-with-retry contract.
     try {
-    let binding = null
-    try {
-      binding = await store.read(key)
-    } catch {
-      if (!isCurrent()) return
-      cancelScheduled(key)
-      return
-    }
+    const binding = await store.read(key)
     if (!isCurrent()) return
     if (!binding || binding.terminal) {
       cancelScheduled(key)
@@ -969,30 +1030,49 @@ export function createGoalLoop(options) {
     // Capture the binding identity so every commit below can CAS against it:
     // a re-activation that happens while this evaluation is in-flight bumps
     // the persisted generation and rejects the stale commit.
-    const capturedGen = binding.generation || 0
-    const capturedGoalId = binding.goalId
-    const expected = { generation: capturedGen, goalId: capturedGoalId, autoResume: true }
+    const expected = { generation: binding.generation || 0, goalId: binding.goalId, autoResume: true }
+    const wake = binding.pendingWake
+    if ((canCheck && !canCheck(binding)) || (wake && !matchesWake(binding, wake))) return
+    // Consume the old timer before probing. A denied or final check must
+    // never leave a recoverable timer for a later daemon to replay.
+    if (wake) {
+      const consumed = await store.write(key, { pendingWake: null }, { ...expected, wake })
+      if (!consumed || !isCurrent()) return
+    }
+    if (workbenchThreadId) {
+      // A transient failure may retry in this process on the original
+      // binding, only while no newer timer has replaced the consumed check.
+      expected.wake = null
+      expected.agentId = binding.agentId
+      canCheck = (row) => casMatches(row, expected)
+    }
 
+    const failure = failureDelays.get(key)
+    const delay = failure?.pending && failure.generation === binding.generation ? failure.minutes : 0
+    if (delay) failure.pending = false
+    const retryProbe = async () => {
+      if (!isCurrent()) return
+      const minutes = delay || DEFAULT_RETRY_MINUTES
+      const retry = checkpoint(binding, minutes)
+      if (workbenchThreadId) {
+        const saved = await store.write(key, retry, expected)
+        if (!saved || !isCurrent()) return
+      }
+      scheduleEvaluation(key, minutes, wakeGuard(retry.pendingWake))
+    }
+    if (workbenchThreadId) persistRetry = retryProbe
     let decision
     try {
       decision = await quotaProbe(binding)
     } catch {
-      if (!isCurrent()) return
-      // Fail closed: never continue without LoopX authority. Bounded retry.
-      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES)
+      await retryProbe()
       return
     }
     if (!isCurrent()) return
 
     const current = await store.read(key)
     if (!isCurrent()) return
-    if (
-      !current ||
-      current.terminal ||
-      current.autoResume === false ||
-      current.generation !== capturedGen ||
-      current.goalId !== capturedGoalId
-    ) {
+    if (!current || current.terminal || !casMatches(current, expected)) {
       cancelScheduled(key)
       return
     }
@@ -1024,6 +1104,10 @@ export function createGoalLoop(options) {
       }
 
       if (shouldRunNow(nextDecision)) {
+        // A run permit does not imply that the host can currently execute.
+        // Discard it and obtain a fresh decision after the retry delay.
+        if (delay) return retryProbe()
+        if (yieldToQueue(key, canCheck)) return
         cancelScheduled(key)
         const schedulerCommit = await store.write(
           key,
@@ -1042,6 +1126,7 @@ export function createGoalLoop(options) {
           cancelScheduled(key)
           return
         }
+        if (yieldToQueue(key, canCheck)) return
         sendMessage(prompt)
         return
       }
@@ -1054,20 +1139,13 @@ export function createGoalLoop(options) {
         try {
           finalDecision = await quotaProbe(current)
         } catch {
-          if (!isCurrent()) return
-          scheduleEvaluation(key, DEFAULT_RETRY_MINUTES)
+          await retryProbe()
           return
         }
         if (!isCurrent()) return
         const latest = await store.read(key)
         if (!isCurrent()) return
-        if (
-          !latest ||
-          latest.terminal ||
-          latest.autoResume === false ||
-          latest.generation !== capturedGen ||
-          latest.goalId !== capturedGoalId
-        ) {
+        if (!latest || latest.terminal || !casMatches(latest, expected)) {
           cancelScheduled(key)
           return
         }
@@ -1081,6 +1159,7 @@ export function createGoalLoop(options) {
         {
           schedulerToken: wait.schedulerToken,
           unchangedPolls: wait.unchangedPolls,
+          ...checkpoint(current, wait.minutes),
         },
         expected,
       )
@@ -1089,7 +1168,7 @@ export function createGoalLoop(options) {
         cancelScheduled(key)
         return
       }
-      scheduleEvaluation(key, wait.minutes)
+      scheduleEvaluation(key, wait.minutes, wakeGuard(waitCommit.pendingWake))
     }
 
     await applyDecision(decision)
@@ -1098,15 +1177,25 @@ export function createGoalLoop(options) {
       // failure, etc.) must not break the evaluation chain permanently.
       if (!isCurrent()) return
       cancelScheduled(key)
-      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES)
+      if (persistRetry) {
+        try {
+          await persistRetry()
+          return
+        } catch {
+          // The store is still unavailable. Keep a local check with the
+          // original ownership guard until we can persist the next wait.
+          if (!isCurrent()) return
+        }
+      }
+      scheduleEvaluation(key, DEFAULT_RETRY_MINUTES, canCheck)
     }
   }
 
-  const evaluateIdle = (key) => {
+  const evaluateIdle = (key, canCheck) => {
     if (disposed || inputFences.get(key)?.blocked || guidanceFences.get(key)) return Promise.resolve()
     const existing = evaluations.get(key)
     if (existing) return existing
-    const evaluation = evaluateIdleOnce(key).finally(() => {
+    const evaluation = evaluateIdleOnce(key, canCheck).finally(() => {
       if (evaluations.get(key) === evaluation) evaluations.delete(key)
     })
     evaluations.set(key, evaluation)
@@ -1133,6 +1222,19 @@ export function createGoalLoop(options) {
     evaluationEpochs.set(key, (evaluationEpochs.get(key) || 0) + 1)
     evaluations.delete(key)
     cancelScheduled(key)
+    if (workbenchThreadId) {
+      // A restart during guidance must not bring back the old idle timer.
+      try {
+        const current = await services.store.read(key)
+        if (!disposed && guidanceFences.get(key) && matchesWake(current, current?.pendingWake)) {
+          await services.store.write(key, { pendingWake: null }, {
+            generation: current.generation, goalId: current.goalId, wake: current.pendingWake,
+          })
+        }
+      } catch {
+        // Input still takes precedence. A running/interrupted thread cannot restore.
+      }
+    }
   }
 
   // Durable pause for explicit /loopx pause|/loopx stop or auth_expired.
@@ -1156,6 +1258,7 @@ export function createGoalLoop(options) {
         autoResume: false,
         generation: (binding.generation || 0) + 1,
         pauseReason: reason,
+        pendingWake: null,
       }, { generation: binding.generation || 0, goalId: binding.goalId, autoResume: true })
       if (!isCurrent()) return committed
       if (!committed) throw new Error("binding changed while saving the pause")
@@ -1229,6 +1332,7 @@ export function createGoalLoop(options) {
       const generation = (current?.generation || 0) + 1
       const binding = await writeRearm(key, services.store, {
         ...fields,
+        pendingWake: null,
         activationToken: verified.token,
         goalId: verified.goalId,
         agentId: verified.agentId,
@@ -1251,7 +1355,16 @@ export function createGoalLoop(options) {
       )
       return binding
     },
-    async settle(key) {
+    async restore(key, expectedWake) {
+      if (!workbenchThreadId || disposed) return
+      const services = contexts.get(key)
+      const binding = await services?.store.read(key)
+      const wake = binding?.pendingWake
+      if (!matchesWake(binding, wake) || (expectedWake && !matchesWake(binding, expectedWake)) ||
+          disposed || timers.has(key) || evaluations.has(key) || !services.isIdle()) return
+      scheduleEvaluation(key, (wake.dueAt - Date.now()) / 60_000, wakeGuard(wake))
+    },
+    async settle(key, { failed = false } = {}) {
       if (disposed) return
       const instanceEpoch = epoch
       const services = contexts.get(key)
@@ -1267,6 +1380,12 @@ export function createGoalLoop(options) {
       }
       if (disposed || epoch !== instanceEpoch) return
       if (!binding || binding.terminal || binding.autoResume === false) return
+      if (failed) {
+        const previous = failureDelays.get(key)
+        const minutes = previous && previous.generation === binding.generation
+          ? Math.min(60, previous.minutes * 2) : DEFAULT_RETRY_MINUTES
+        failureDelays.set(key, { generation: binding.generation, minutes, pending: true })
+      } else failureDelays.delete(key)
       await evaluateIdle(key)
     },
     // Host-observed interactive/RPC in-band guidance defers scheduled/in-flight
@@ -1311,7 +1430,7 @@ export function createGoalLoop(options) {
       const expected = { generation: binding.generation || 0, goalId: binding.goalId }
       const committed = await services.store.write(
         key,
-        { autoResume: false, generation: (binding.generation || 0) + 1, pauseReason: "aborted" },
+        { autoResume: false, generation: (binding.generation || 0) + 1, pauseReason: "aborted", pendingWake: null },
         expected,
       )
       if (!committed || disposed || epoch !== instanceEpoch) return committed
@@ -1338,6 +1457,7 @@ export function createGoalLoop(options) {
           autoResume: true,
           terminal: false,
           generation: (current.generation || 0) + 1,
+          pendingWake: null,
           pauseReason: "",
         },
         { generation: current.generation || 0, goalId: current.goalId })
@@ -1362,6 +1482,7 @@ export function createGoalLoop(options) {
     dispose() {
       disposed = true
       epoch += 1
+      failureDelays.clear()
       cancelAll()
     },
   }

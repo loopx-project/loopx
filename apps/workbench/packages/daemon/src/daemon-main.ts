@@ -1,4 +1,4 @@
-import { serveLifecycle } from './workbench-lifecycle.js';
+import { runningThreadCount, serveLifecycle } from './workbench-lifecycle.js';
 import { once } from 'node:events';
 import { dirname, delimiter } from 'node:path';
 import { isWorkbenchDependency } from './adapters/session-location.js';
@@ -15,7 +15,7 @@ import { loadCatalog } from './extensions.js';
 import { AUTOTITLE_ID, AutoTitle } from './autotitle.js';
 import { loadSupportedExternalCatalog } from './external-extensions.js';
 import { Desktop, parseDesktopSetting } from './desktop.js';
-import { createHttpServer, listenPrivate, socketHeld } from './http.js';
+import { createHttpServer, listenPrivate, normalizePreviewOrigins, socketHeld } from './http.js';
 import { LinkTokens } from './link-tokens.js';
 import { HostRegistry } from './hosts.js';
 import { RelayClient } from './relay-client.js';
@@ -45,6 +45,7 @@ import { LarkEvents } from './channels/lark-events.js';
 import { LoopxService } from './adapters/loopx/service.js';
 import { schedulePostListenWarmup, type PostListenWarmupHandle } from './startup-warmup.js';
 import { ProductLoopsService } from './product-loops.js';
+import { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import { closeSync, existsSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -155,12 +156,13 @@ async function main(): Promise<void> {
   manager.sessionIndex = (sessionId) => localSessions.find(sessionId);
   manager.hiddenSessionDirs = config.hiddenSessionDirs;
   const stitchLoops = new ProductLoopsService({
-    store,
+    store, bindings: loopx.bindings,
     manager,
     adapters,
     dataDir: config.dataDir,
   });
   stitchLoops.start();
+  const generator = new GoalSurfaceGenerator({ loops: stitchLoops, manager, store, bindings: loopx.bindings });
   const goalDetailLoader = (goalId: string) => loopx.goalSurfaceDetail(goalId);
   const interruptedTurns = manager.recoverInterrupted();
   manager.personal.proactive.recover();
@@ -257,10 +259,13 @@ async function main(): Promise<void> {
   // Previews are served on a port of their own: the iframe needs an origin separate from the app
   // (see preview.ts). One port past the app's is the default; LOOPX_WORKBENCH_PREVIEW_PORT picks another.
   const previewPort = Number(process.env.LOOPX_WORKBENCH_PREVIEW_PORT ?? process.env.LOOCHAT_PREVIEW_PORT) || config.port + 1;
+  const previewAllowedOrigins = normalizePreviewOrigins(
+    process.env.LOOPX_WORKBENCH_PREVIEW_ORIGINS ?? process.env.LOOCHAT_PREVIEW_ORIGINS,
+  );
   // Login links (wl_… tokens) live with the rest of this daemon's state, so they survive a restart.
   const linkTokens = new LinkTokens(config.dataDir);
   await linkTokens.load();
-  const server = createHttpServer({ manager, loopx, loops: stitchLoops, goalDetailLoader, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort });
+  const server = createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort, previewAllowedOrigins });
   // Same requests, other origin: preview frames load from here so their pages cannot reach the
   // app, while their own CSS and scripts load same-origin. Without the port, previews say so.
   const preview = createHttpServer({ manager, registry, terminals, hosts, scheduler, extensions, token: config.token, webDir: null, version: VERSION, previewPort, coreUrl: loopx.coreEndpoint });
@@ -269,7 +274,7 @@ async function main(): Promise<void> {
   });
   preview.listen(previewPort, config.host, () => console.log(`previews on http://${config.host}:${previewPort}`));
   // The same API on a socket only this user can open: how a hub on another machine reaches this one.
-  const local = config.socket ? createHttpServer({ manager, loopx, loops: stitchLoops, goalDetailLoader, push, feishu, registry, terminals, desktop, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, trusted: true, token: config.token, webDir: null, version: VERSION }) : null;
+  const local = config.socket ? createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, registry, terminals, desktop, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, trusted: true, token: config.token, webDir: null, version: VERSION }) : null;
   let ownsSocket = false;
   if (local && config.socket) {
     listenPrivate(local, config.socket)
@@ -302,6 +307,7 @@ async function main(): Promise<void> {
     }
     // Kick off local transcript scanning, CLI/account auto-join, model probing, and usage metering
     // only after the HTTP server is accepting requests so the first browser load responds immediately.
+    void manager.restoreGoalWakes().catch(() => console.warn('Could not restore native goal timers'));
     postListenWarmup = schedulePostListenWarmup({
       startLocalSessions: () => localSessions.start(),
       startAutoJoin: () => registry.startAutoJoin(),
@@ -375,8 +381,7 @@ async function main(): Promise<void> {
     lifecycle = await serveLifecycle(lifecycleSocket, {
       url, appDir: dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url))))),
       dataDir: config.dataDir, coreUrl: coreUrl().toString(),
-      running: () => [...manager.listThreads(), ...manager.listThreads({ archived: true })]
-        .filter(thread => thread.status === 'running').length,
+      running: () => runningThreadCount(manager, loopx.handoffs),
       loginLink: async () => `${url}/#token=${(await linkTokens.issue()).token}`,
       shutdown: () => shutdown('workbench stop'),
     });

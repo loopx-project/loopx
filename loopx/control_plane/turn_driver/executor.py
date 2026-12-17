@@ -24,11 +24,6 @@ from ..goals.first_party_host_admission import (
     FirstPartyHostRuntimeRejected,
 )
 from ..goals.goal_vision import normalize_goal_vision_packet
-from ..work_items.delivery_batch_scale import require_delivery_batch_scale
-from ..work_items.delivery_outcome import (
-    explain_turn_scoped_settlement_gap,
-    require_delivery_outcome,
-)
 from . import subagent_execution_topology as subagent
 from .command_validation import (
     TaskValidator,
@@ -61,7 +56,7 @@ from .quiet_turn_store import (
     resolve_quiet_wait_or_replay_before_admission,
     resolve_turn_request_or_quiet_wait,
 )
-from .execution_readback import deferred_progress_payload, execution_payload, preview_execution_payload
+from .execution_readback import deferred_progress_payload, empty_turn_effects, execution_payload, preview_execution_payload
 from .host_process_transport import (
     HOST_RESULT_MAX_BYTES,
     HostRequestFinalizer,
@@ -88,6 +83,7 @@ from .host_binding import (
 from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
+    classify_host_runner_exception,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
 )
@@ -122,7 +118,7 @@ from .replan_successor import (
 from .post_settlement import PostSettlement, recover_post_settlement, run_post_settlement_callback
 from ..capability_hooks import capability_result_fields, project_turn_context
 from ..reward_memory import reward_memory_automation_enabled
-from .session_recovery import SessionBindingResolver
+from .session_recovery import HostResultWithStoredSession, SessionBindingResolver, build_host_recovery_record
 from .settlement import (
     SourceJournalPersist,
     TurnEffectResolver,
@@ -137,6 +133,10 @@ from .settlement import (
     turn_effect_resolvers,
 )
 from .transaction import (
+    BLOCKED_TRANSACTION_PHASES,
+    HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS as HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS,
+    normalize_material_delivery,
+    TURN_BLOCKED_CLOSEOUT,
     LOOPX_TURN_RESULT_SCHEMA_VERSION,
     STOP_RESULT_KINDS as STOP_HOST_RESULT_KINDS,
     TRANSACTION_PHASES,
@@ -153,7 +153,6 @@ __all__ = [
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
 HOST_AGENT_VISION_JSON_MAX_CHARS = 3_200
-HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS = 4_096
 HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS = 2_400
 HOST_PATH_DELTA_MODES = {"", "unchanged", "material_replan"}
 HOST_RESULT_TEXT_LIMITS = (
@@ -516,6 +515,9 @@ def validate_loopx_turn_host_result(
             field,
             limit=limit,
             required=material and field not in {"summary", "vision_unchanged_reason"},
+            # Fresh material results can use the existing classification fallback.
+            # Never normalize away a malformed persisted receipt.
+            omit_if_overlong=field == "summary" and material and not from_journal,
             errors=errors,
         )
         if text:
@@ -533,45 +535,10 @@ def validate_loopx_turn_host_result(
                 errors.append("non-material host results cannot declare optional capability results")
     progress_observation = None
     if material:
-        raw_progress = result.get("progress_observation_json", "")
-        try:
-            from ..work_items.progress_observation import normalize_progress_observation
-
-            if from_journal and "progress_observation" in result:
-                if "progress_observation_json" in result:
-                    raise ValueError("cached progress observation cannot also supply JSON")
-                progress_observation = normalize_progress_observation(result["progress_observation"])
-            elif not isinstance(raw_progress, str):
-                raise ValueError("progress_observation_json must be a JSON string")
-            elif raw_progress.strip():
-                if len(raw_progress) > HOST_PROGRESS_OBSERVATION_JSON_MAX_CHARS:
-                    raise ValueError("progress_observation_json exceeds the Host result limit")
-                progress_observation = normalize_progress_observation(json.loads(raw_progress))
-        except (TypeError, ValueError) as exc:
-            errors.append(f"invalid progress observation: {exc}")
-        try:
-            normalized["delivery_batch_scale"] = require_delivery_batch_scale(
-                result.get("delivery_batch_scale")
-            ).value
-        except ValueError as exc:
-            errors.append(str(exc))
-        try:
-            normalized["delivery_outcome"] = require_delivery_outcome(
-                result.get("delivery_outcome")
-            ).value
-            if not from_journal:
-                # Observation transport does not add a no-spend Host closeout.
-                # Refuse new candidates before preparing an impossible write.
-                # Saved results retain provider readback/recovery: an effect
-                # may already have committed under an older producer.
-                settlement_gap = explain_turn_scoped_settlement_gap(
-                    normalized["delivery_outcome"], None,
-                )
-                if settlement_gap:
-                    errors.append(settlement_gap)
-        except ValueError as exc:
-            errors.append(str(exc))
-
+        delivery, progress_observation = normalize_material_delivery(
+            transaction, result, kind=kind, from_journal=from_journal, errors=errors,
+        )
+        normalized.update(delivery)
         for field in HOST_RESULT_EVIDENCE_LIMITS:
             evidence = _bounded_public_evidence(
                 result,
@@ -779,7 +746,7 @@ def _run_task_validator(
         except ValueError:
             return _task_validation_receipt(
                 status="inconclusive",
-                validator_kind="callback",
+                validator_kind="command" if value.get("validator_kind") == "command" else "callback",
                 summary="independent reward memory reflection validation is invalid",
                 recovery_kind=LoopXTurnResultKind.REPAIR_REQUIRED.value,
             )
@@ -814,6 +781,11 @@ def _receipt(
         "completed_phases": list(completed_phases),
         "failed_phase": failed_phase,
     }
+    if TURN_BLOCKED_CLOSEOUT in completed_phases:
+        payload.update(
+            closeout_kind=TURN_BLOCKED_CLOSEOUT, delivery_outcome=result.get("delivery_outcome"),
+            progress_observation=result.get("progress_observation"),
+        )
     return validate_loopx_turn_receipt(
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {},
         payload,
@@ -881,7 +853,13 @@ def _run_host_runner(
     except FirstPartyHostRuntimeRejected:
         raise
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
-        return {"ok": False, "reason": type(exc).__name__, "returncode": None}
+        reason, failure_kind = classify_host_runner_exception(exc)
+        return {
+            "ok": False,
+            "reason": reason,
+            "returncode": None,
+            "failure_kind": failure_kind,
+        }
     if not isinstance(value, dict):
         return {"ok": False, "reason": "built-in host result must be one JSON object"}
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(
@@ -908,6 +886,39 @@ def _compact_callback(payload: Mapping[str, Any]) -> dict[str, Any]:
         )
         if key in payload
     }
+
+
+def _host_request_finalizer(
+    runner: HostRunner | None, plan: Mapping[str, Any], request: Mapping[str, Any],
+    original_request: Mapping[str, Any], *, metadata: dict[str, Any], options: Mapping[str, Any],
+    journal: dict[str, Any], persist: Callable[[Mapping[str, Any]], None], journal_path: Path,
+    goal_id: str, settlement_lineage: Mapping[str, Any] | None,
+) -> HostRequestFinalizer | None:
+    """Resolve staged epoch input first, then bind only this launch's opted-in native observation."""
+    prefetch = request.get("epoch_prefetch")
+    staged = (isinstance(metadata.get("epoch_prefetch"), Mapping) and isinstance(prefetch, Mapping)
+              and prefetch.get("operator") == "EpochReset")
+
+    def finalize_prefetch(dispatch_request: Mapping[str, Any]) -> Mapping[str, Any]:
+        finalized, receipt = finalize_turn_epoch_prefetch_request(
+            dispatch_request, original_request, metadata["epoch_prefetch"], options=options,
+        )
+        if receipt is not None:
+            metadata["epoch_prefetch"] = receipt
+            journal["epoch_prefetch"] = project_epoch_prefetch_receipt(receipt)
+            persist(journal)
+        return finalized
+
+    finalize = finalize_prefetch if staged else None
+    if (not isinstance(runner, LocalChatHostRunner) or (plan.get("host") or {}).get("kind") != "codex-app-server"
+            or not ("semantic_unit_anchor" in metadata or "semantic_unit_fold" in metadata)):
+        return finalize
+    from .todo_unit_settlement import native_fold_finalizer
+
+    return native_fold_finalizer(
+        journal, persist, finalize, metadata=metadata, goal_state_root=journal_path.parent.parent,
+        goal_id=goal_id, agent_id=effective_turn_agent_id(plan, settlement_lineage),
+    )
 
 
 def _host_result_stage(
@@ -937,10 +948,12 @@ def _host_result_stage(
         if isinstance(journal.get("host_result"), dict)
         else None
     )
+    stored_session_digest = None
     candidate = None
     checked_role_receipt: tuple[dict[str, Any], dict[str, Any]] | None = None
     if "typed_result" not in completed_phases:
         journal.pop("host_session_candidate", None)
+        journal.pop("native_revert_anchor", None)
         journal["host_attempt_count"] = int(journal.get("host_attempt_count") or 0) + 1
         record_host_attempt_runtime(journal)
         if host_usage_readback is not None:
@@ -1063,27 +1076,59 @@ def _host_result_stage(
                 terminal["error_code"] = rejected_launch
             return None, [], terminal
         value = host_observation["value"]
+        if isinstance(value, HostResultWithStoredSession):
+            stored_session_digest = value.native_session_sha256
         candidate = value.candidate if isinstance(value, HostResultWithSessionCandidate) else None
         result = dict(value)
         completed_phases = list(TRANSACTION_PHASES[:2])
 
     recorded_plan = journal.get("plan")
-    checked_plan = recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan
+    validation_plan = recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan
     if checked_role_receipt is not None and result == checked_role_receipt[0]:
         validation = checked_role_receipt[1]
     else:
         validation = validate_loopx_turn_host_result(
-            checked_plan,
+            validation_plan,
             result or {},
             completion_lifecycle_configured=completion_lifecycle_configured,
             from_journal=from_journal,
         )
+    if (
+        not validation.get("ok")
+        and not from_journal
+        and isinstance(host_runner, LocalChatHostRunner)
+        and host_runner.remediate_contract is not None
+        and isinstance(result, Mapping)
+    ):
+        remediation = host_result_contract_retry_remediation({
+            "plan": validation_plan,
+            "validation_stage": "host_result_contract",
+            "reason": "; ".join(validation.get("errors") or ["host result validation failed"]),
+        })
+        if remediation:
+            try:
+                remediated = host_runner.remediate_contract(request, result, remediation)
+            except Exception:  # noqa: BLE001 - fail closed to original contract failure
+                remediated = None
+            if (
+                isinstance(remediated, Mapping)
+                and remediated.get("turn_key") == result.get("turn_key")
+            ):
+                revalidated = validate_loopx_turn_host_result(
+                    validation_plan,
+                    remediated,
+                    completion_lifecycle_configured=completion_lifecycle_configured,
+                    from_journal=False,
+                )
+                if revalidated.get("ok"):
+                    result = dict(remediated)
+                    validation = revalidated
     # Keep the bound readback as its own typed fact: the caller that settles
     # the hold needs to know whether this launch proved it applied the bound,
     # separately from whether the Host started and what usage it reported.
-    if isinstance(checked_plan.get("spend_launch_bound"), Mapping):
+    if isinstance(validation_plan.get("spend_launch_bound"), Mapping):
         journal["spend_launch_bound_readback"] = (
-            "rejected" if spend_launch_bound_readback_errors(checked_plan, result or {})
+            "rejected" if spend_launch_bound_readback_errors(validation_plan, result or {})
             else "accepted"
         )
     if not validation.get("ok"):
@@ -1104,6 +1149,10 @@ def _host_result_stage(
             result_kind=LoopXTurnResultKind.VALIDATION_FAILED.value,
             validation_stage="host_result_contract",
         )
+        if stored_session_digest is not None:
+            journal["host_recovery"] = build_host_recovery_record(
+                "resume_session", native_session_sha256=stored_session_digest,
+            )
         persist_journal(journal)
         return (
             None,
@@ -1282,6 +1331,7 @@ def _typed_settlement_stage(
     terminal_closeout: TerminalCloseout | None,
     spend: Spend,
     effect_resolvers: Mapping[SettlementStepKind, TurnEffectResolver],
+    spend_confirmation_only: bool,
     scheduler: Scheduler,
     post_settlement: PostSettlement | None,
     adopt_session_candidate: Callable[[Mapping[str, Any]], bool] | None,
@@ -1345,6 +1395,11 @@ def _typed_settlement_stage(
                 "reason_code": exc.reason_code,
             }
 
+    blocked = result.get("delivery_outcome") == "outcome_gap" and "quota_spend" not in completed_phases
+    tail_step = (
+        SettlementStepKind.TERMINAL_CLOSEOUT if terminal_closeout_required
+        else SettlementStepKind.DURABLE_WRITEBACK if blocked else SettlementStepKind.QUOTA_SPEND
+    )
     journal_adapter = TurnSettlementJournalAdapter(
         journal=journal,
         effects=effects,
@@ -1352,13 +1407,7 @@ def _typed_settlement_stage(
         compact_payload=_compact_callback,
         source_effects=source_effects,
         persist_source=persist_source_journal,
-        deferred_release_step=(
-            SettlementStepKind.TERMINAL_CLOSEOUT
-            if source_effects is not None and terminal_closeout_required
-            else (
-                SettlementStepKind.QUOTA_SPEND if source_effects is not None else None
-            )
-        ),
+        deferred_release_step=tail_step if source_effects is not None else None,
     )
 
     terminal_effect = None
@@ -1370,7 +1419,10 @@ def _typed_settlement_stage(
 
     settlement_result = execute_turn_driver_settlement(
         transaction_plan,
-        transaction_phases=TRANSACTION_PHASES,
+        transaction_phases=BLOCKED_TRANSACTION_PHASES if blocked else TRANSACTION_PHASES,
+        blocked_result=({key: result.get(key) for key in (
+            "result_kind", "delivery_outcome", "progress_observation",
+        )} if blocked else None),
         completed_phases=completed_phases,
         writeback_payload=(
             journal.get("writeback")
@@ -1400,6 +1452,7 @@ def _typed_settlement_stage(
         allow_absent_reexecute=journal_adapter.allows_absent_reexecute,
         effect_attempts=journal_adapter.effect_attempts,
         effect_resolvers=effect_resolvers,
+        spend_confirmation_only=spend_confirmation_only,
         turn_result_kind=str(result.get("result_kind") or "") or None,
     )
 
@@ -1431,16 +1484,22 @@ def _typed_settlement_stage(
         )
 
     settlement_state = settlement_result.value
-    if settlement_state is None or settlement_state.quota_spend is None:
-        raise ValueError(
-            "typed Turn settlement completed without a quota spend receipt"
-        )
+    if settlement_state is None:
+        raise ValueError("typed Turn settlement completed without a receipt")
     outcome = turn_settlement_outcome(settlement_result)
     if outcome is None:
         raise RuntimeError("TypeScript Turn settlement omitted its canonical outcome")
     result = {**result, "result_kind": outcome["result_kind"]}
     completed_phases = [str(phase) for phase in outcome["completed_phases"]]
-    spend_payload = dict(settlement_state.quota_spend)
+    if blocked:
+        if outcome.get("closeout_kind") != TURN_BLOCKED_CLOSEOUT or settlement_state.quota_spend is not None:
+            raise RuntimeError("Blocked Turn requires a Quota no-spend closeout")
+        scheduler_input = dict((settlement_state.writeback or {})["quota_closeout"])
+        journal["completed_phases"] = completed_phases
+    elif settlement_state.quota_spend is not None:
+        scheduler_input = dict(settlement_state.quota_spend)
+    else:
+        raise ValueError("typed Turn settlement completed without a quota spend receipt")
     tail_effect: tuple[SettlementStepKind, str] | None = None
     if source_effects is None:
         persist_journal(journal)
@@ -1448,11 +1507,6 @@ def _typed_settlement_stage(
         effect_id = _journal_committed_effect_id(journal)
         if effect_id is None or persist_source_journal is None:
             raise RuntimeError("source Turn tail admission identity is unavailable")
-        tail_step = (
-            SettlementStepKind.TERMINAL_CLOSEOUT
-            if terminal_closeout_required
-            else SettlementStepKind.QUOTA_SPEND
-        )
         tail_effect = (tail_step, f"{effect_id}#{tail_step.value}")
         journal_adapter.hold_tail(tail_effect[0], tail_effect[1])
 
@@ -1466,7 +1520,7 @@ def _typed_settlement_stage(
             journal_adapter.hold_tail(tail_effect[0], tail_effect[1])
 
     settle_validated_session_candidate(journal, outcome["result_kind"], adopt_session_candidate)
-    scheduler_payload = scheduler(spend_payload)
+    scheduler_payload = scheduler(scheduler_input)
     journal["scheduler"] = scheduler_payload
     run_post_settlement_callback(
         plan=plan,
@@ -1489,7 +1543,7 @@ def _typed_settlement_stage(
             effects=effects,
         )
 
-    completed_phases = list(TRANSACTION_PHASES)
+    completed_phases = list(BLOCKED_TRANSACTION_PHASES if blocked else TRANSACTION_PHASES)
     effects["scheduler_acknowledged"] = bool(scheduler_payload.get("acknowledged"))
     journal.update(
         status="committed",
@@ -1631,6 +1685,7 @@ def run_loopx_turn_once(
     spend: Spend | None = None,
     writeback_resolver: TurnEffectResolver | None = None,
     spend_resolver: TurnEffectResolver | None = None,
+    spend_confirmation_only: bool = False,
     terminal_closeout_resolver: TurnEffectResolver | None = None,
     scheduler: Scheduler | None = None,
     post_settlement: PostSettlement | None = None,
@@ -1659,12 +1714,7 @@ def run_loopx_turn_once(
         "host": "generic-cli" if argv is not None else str(planned_host.get("kind") or ""),
         "host_input_renderer": host_input_renderer,
     }
-    empty_effects = {
-        "host_invoked": False,
-        "state_written": False,
-        "quota_spent": False,
-        "scheduler_acknowledged": False,
-    }
+    empty_effects = empty_turn_effects()
     if not execute:
         return _preview_turn_execution(
             plan, transaction_plan, host_runner=host_runner, resume_existing_turn=resume_existing_turn,
@@ -1894,16 +1944,6 @@ def run_loopx_turn_once(
 
         effects = dict(empty_effects)
 
-        def finalize_host_request(dispatch_request: Mapping[str, Any]) -> Mapping[str, Any]:
-            finalized, receipt = finalize_turn_epoch_prefetch_request(
-                dispatch_request, original_request, epoch_metadata["epoch_prefetch"], options=quiet_options,
-            )
-            if receipt is not None:
-                epoch_metadata["epoch_prefetch"] = receipt
-                journal["epoch_prefetch"] = project_epoch_prefetch_receipt(receipt)
-                persist_journal(journal)
-            return finalized
-
         def finish_recovery(payload: dict[str, Any]) -> dict[str, Any]:
             if recovery_decision is None:
                 return payload
@@ -1917,8 +1957,6 @@ def run_loopx_turn_once(
             payload["recovery"] = dict(journal["recovery_audit"])
             return payload
 
-        prefetch = request.get("epoch_prefetch")
-        has_staged_prefetch = isinstance(epoch_metadata.get("epoch_prefetch"), Mapping)
         result, completed_phases, terminal = _host_result_stage(
             plan,
             request,
@@ -1939,11 +1977,11 @@ def run_loopx_turn_once(
                 record_host_dispatch, journal=journal, persist_journal=persist_journal,
                 path=journal_path, turn_key=turn_key, argv=argv, descriptor=host_recovery, project=project,
             ) if host_recovery is not None and argv is not None else None,
-            finalize_request=finalize_host_request if (
-                has_staged_prefetch
-                and isinstance(prefetch, Mapping)
-                and prefetch.get("operator") == "EpochReset"
-            ) else None,
+            finalize_request=_host_request_finalizer(
+                host_runner, plan, request, original_request, metadata=epoch_metadata, options=quiet_options,
+                journal=journal, persist=persist_journal, journal_path=journal_path, goal_id=goal_id,
+                settlement_lineage=settlement_lineage,
+            ),
         )
         if terminal is not None:
             return finish_recovery(terminal)
@@ -1975,6 +2013,7 @@ def run_loopx_turn_once(
                 completion_intent=completion_intent,
                 terminal_closeout=terminal_closeout,
                 spend=spend,
+                spend_confirmation_only=spend_confirmation_only,
                 effect_resolvers=turn_effect_resolvers(
                     writeback=writeback_resolver,
                     spend=spend_resolver,

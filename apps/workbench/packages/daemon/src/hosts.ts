@@ -126,7 +126,7 @@ export class HostRegistry {
     res.on('close', gone);
     let up;
     try {
-      up = await relay.request({ method: req.method ?? 'GET', path, headers: forwardable(req.headers, ['authorization', 'host', 'content-length']) }, hasBody ? req : null, abort.signal);
+      up = await relay.request({ method: req.method ?? 'GET', path, headers: forwardable(req.headers, ['authorization', 'host', 'content-length']) }, hasBody ? req : null, { signal: abort.signal });
     } catch (err) {
       // Ended from this side: nothing is wrong with the machine.
       if (abort.signal.aborted) return;
@@ -148,7 +148,7 @@ export class HostRegistry {
 
   private async callRelay<T>(relay: RelayLink, method: string, path: string, body?: unknown): Promise<T> {
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
-    const up = await relay.request({ method, path, headers: payload ? { 'content-type': 'application/json' } : {} }, payload);
+    const up = await relay.request({ method, path, headers: payload ? { 'content-type': 'application/json' } : {} }, payload, { releaseReadOnDisconnect: true });
     const chunks: Buffer[] = [];
     for await (const c of up.body) chunks.push(c as Buffer);
     const text = Buffer.concat(chunks).toString('utf8');

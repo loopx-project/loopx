@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import argparse
-import json
+import math
 from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ...control_plane.effect_runtime import (
+    EffectRuntimeRemoteError,
+    EffectRuntimeStartupError,
+)
 from .assembler import DecisionEvidenceRecords
 from .architecture import build_decision_context_architecture_packet
 from .freshness import render_source_freshness_markdown
-from .profile import resolve_decision_context_activation
+from .profile import (
+    expand_decision_context_path,
+    read_bounded_json_object,
+    resolve_decision_context_activation,
+)
 from .private_state import (
     load_private_pending_decision_settlement,
     write_private_pending_decision_settlement,
@@ -31,13 +39,35 @@ AddFormat = Callable[[argparse.ArgumentParser], None]
 
 
 def _load_json_mapping(path: str, *, label: str) -> dict[str, object]:
-    try:
-        payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"{label} is unavailable") from exc
-    if not isinstance(payload, dict):
-        raise ValueError(f"{label} must be an object")
-    return payload
+    return read_bounded_json_object(path, label=label)
+
+
+def _require_text(value: object, *, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{label} must be a non-empty string")
+    return value.strip()
+
+
+def _optional_text(value: object, *, label: str) -> str | None:
+    if value is None:
+        return None
+    return _require_text(value, label=label)
+
+
+def _optional_positive_timeout(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError("--timeout-seconds must be a positive finite number")
+    return float(value)
+
+
+def _optional_positive_int(value: object, *, label: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{label} must be a positive integer")
+    return value
 
 
 def _collection_size(value: object) -> int:
@@ -66,6 +96,11 @@ def _render(payload: dict[str, object]) -> str:
             f"- packet_schemas: `{_collection_size(payload.get('packet_schemas'))}`",
             f"- source_schemas: `{_collection_size(payload.get('source_schemas'))}`",
             f"- source_count: `{payload.get('source_count', 0)}`",
+            *(
+                [f"- error: `{payload['error']}`"]
+                if payload.get("error") is not None
+                else []
+            ),
             "",
             *(
                 render_source_freshness_markdown(freshness)
@@ -321,16 +356,329 @@ def _resolved_profile_path(
     bound: dict[str, object] | None,
     required: bool,
 ) -> Path | None:
-    explicit = str(getattr(args, "profile", None) or "").strip()
-    if explicit:
-        return Path(explicit)
+    raw = getattr(args, "profile", None)
+    if raw is not None:
+        return expand_decision_context_path(raw, label="--profile")
     if bound and str(bound.get("profile_path") or "").strip():
-        return Path(str(bound["profile_path"]))
+        return expand_decision_context_path(
+            str(bound["profile_path"]), label="bound profile_path"
+        )
     if required:
         raise ValueError(
             "--profile is required when no active Decision Context hook binding exists"
         )
     return None
+
+
+def _dispatch_decision_context_command(
+    args: argparse.Namespace,
+    *,
+    runtime_root: Path | None,
+    registry_path: Path | None,
+) -> dict[str, object]:
+    if args.decision_context_command == "architecture":
+        return build_decision_context_architecture_packet()
+
+    goal_id = _require_text(getattr(args, "goal_id", None), label="--goal-id")
+    agent_id = _require_text(getattr(args, "agent_id", None), label="--agent-id")
+    bound = _bound_locators_for_args(
+        args,
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+    )
+    if args.decision_context_command in {"capture-diagnose", "capture-recovery"}:
+        from .capture_recovery import diagnose_capture_source, recover_capture_source
+
+        rec_profile = expand_decision_context_path(args.profile, label="--profile")
+        rec_spool = expand_decision_context_path(args.spool, label="--spool")
+        rec_cursor = expand_decision_context_path(
+            args.cursor_state, label="--cursor-state"
+        )
+        rec_source_id = _require_text(args.source_id, label="--source-id")
+        if args.decision_context_command == "capture-diagnose":
+            return diagnose_capture_source(
+                goal_id=goal_id,
+                agent_id=agent_id,
+                profile_path=rec_profile,
+                spool_path=rec_spool,
+                cursor_path=rec_cursor,
+                source_id=rec_source_id,
+                probe=args.probe,
+            )
+        return recover_capture_source(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            profile_path=rec_profile,
+            spool_path=rec_spool,
+            cursor_path=rec_cursor,
+            source_id=rec_source_id,
+            action=args.action,
+            execute=args.execute,
+            expected_token=_optional_text(
+                args.expected_token, label="--expected-token"
+            ),
+            recovery_id=_optional_text(args.recovery_id, label="--recovery-id"),
+        )
+    if args.decision_context_command in {
+        "capture",
+        "capture-status",
+        "prepare-captured",
+    }:
+        from .capture import (
+            assemble_captured_decision_evidence,
+            capture_profile_sources,
+        )
+
+        profile_path = _resolved_profile_path(args, bound=bound, required=True)
+        assert profile_path is not None
+        raw_spool = getattr(args, "spool", None)
+        if raw_spool is not None:
+            spool_path = expand_decision_context_path(raw_spool, label="--spool")
+        elif bound and str(bound.get("spool_path") or "").strip():
+            spool_path = expand_decision_context_path(
+                str(bound["spool_path"]), label="bound spool_path"
+            )
+        else:
+            raise ValueError(
+                "--spool is required when no active hook spool binding exists"
+            )
+        raw_cursor = getattr(args, "cursor_state", None)
+        if raw_cursor is not None:
+            cursor_path: Path | None = expand_decision_context_path(
+                raw_cursor, label="--cursor-state"
+            )
+        elif (
+            bound
+            and raw_spool is None
+            and getattr(args, "profile", None) is None
+            and str(bound.get("cursor_state_path") or "").strip()
+        ):
+            cursor_path = expand_decision_context_path(
+                str(bound["cursor_state_path"]), label="bound cursor_state_path"
+            )
+        else:
+            cursor_path = None
+        if args.decision_context_command == "prepare-captured":
+            batch_id = _optional_positive_int(args.batch_id, label="--batch-id")
+            assert batch_id is not None
+            decision_id = _require_text(args.decision_id, label="--decision-id")
+            pending_settlement = expand_decision_context_path(
+                args.pending_settlement, label="--pending-settlement"
+            )
+            records = decision_evidence_records_from_mapping(
+                _load_json_mapping(args.rebase_json, label="rebase JSON")
+            )
+            captured_assembly = assemble_captured_decision_evidence(
+                goal_id=goal_id,
+                agent_id=agent_id,
+                profile_path=profile_path,
+                spool_path=spool_path,
+                cursor_path=cursor_path,
+                batch_id=batch_id,
+                decision_id=decision_id,
+                rebase=lambda _collection: records,
+            )
+            if args.execute:
+                write_private_pending_decision_settlement(
+                    pending_settlement, captured_assembly
+                )
+            return {
+                "assembly": captured_assembly.public_packet(),
+                "pending_settlement_written": args.execute,
+                "cursor_state_mutated": False,
+            }
+        return capture_profile_sources(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            profile_path=profile_path,
+            spool_path=spool_path,
+            cursor_path=cursor_path,
+            execute=bool(getattr(args, "execute", False)),
+            health_runtime_root=runtime_root,
+        )
+    if args.decision_context_command == "recall-context":
+        profile_path = _resolved_profile_path(args, bound=bound, required=True)
+        observed_at = (
+            _optional_text(getattr(args, "observed_at", None), label="--observed-at")
+            or datetime.now(timezone.utc).isoformat()
+        )
+        return recall_profile_decision_context(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            profile_path=profile_path,
+            context_scope_ref=_require_text(
+                args.context_scope_ref, label="--context-scope-ref"
+            ),
+            query=_require_text(args.query, label="--query"),
+            query_summary=_require_text(args.query_summary, label="--query-summary"),
+            observed_at=observed_at,
+            max_results=_optional_positive_int(args.max_results, label="--max-results"),
+            timeout_seconds=_optional_positive_timeout(args.timeout_seconds),
+            runtime_root=runtime_root,
+        )
+    if args.decision_context_command in {"prepare-evidence", "prepare-review"}:
+        now = datetime.now(timezone.utc).isoformat()
+        observed_at = (
+            _optional_text(getattr(args, "observed_at", None), label="--observed-at")
+            or now
+        )
+        before = (
+            _optional_text(getattr(args, "before", None), label="--before")
+            or observed_at
+        )
+        prepare_review = args.decision_context_command == "prepare-review"
+        decision_id = _require_text(args.decision_id, label="--decision-id")
+        profile_path = _resolved_profile_path(
+            args,
+            bound=None if prepare_review else bound,
+            required=True,
+        )
+        raw_cursor = getattr(args, "cursor_state", None)
+        if raw_cursor is not None:
+            cursor_path = expand_decision_context_path(
+                raw_cursor, label="--cursor-state"
+            )
+        elif (
+            not prepare_review
+            and bound
+            and getattr(args, "profile", None) is None
+            and str(bound.get("cursor_state_path") or "").strip()
+        ):
+            cursor_path = expand_decision_context_path(
+                str(bound["cursor_state_path"]), label="bound cursor_state_path"
+            )
+        else:
+            cursor_path = None
+        raw_source_ids = getattr(args, "source_id", None)
+        source_ids = (
+            tuple(_require_text(item, label="--source-id") for item in raw_source_ids)
+            if raw_source_ids is not None
+            else None
+        )
+        timeout_seconds = _optional_positive_timeout(
+            getattr(args, "timeout_seconds", None)
+        )
+        pending_settlement_path = (
+            expand_decision_context_path(
+                args.pending_settlement, label="--pending-settlement"
+            )
+            if prepare_review
+            else None
+        )
+        records = (
+            decision_evidence_records_from_mapping(
+                _load_json_mapping(args.rebase_json, label="rebase JSON")
+            )
+            if prepare_review
+            else DecisionEvidenceRecords()
+        )
+        activation, assembly = assemble_profile_decision_evidence(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            profile_path=profile_path,
+            decision_id=decision_id,
+            observed_at=observed_at,
+            before=before,
+            cursor_path=cursor_path,
+            source_ids=source_ids,
+            rebase=lambda _collection: records,
+            timeout_seconds=timeout_seconds,
+            runtime_root=runtime_root,
+        )
+        settlement_required = bool(assembly is not None and assembly.proposed_cursors)
+        pending_written = False
+        if (
+            prepare_review
+            and settlement_required
+            and bool(args.execute)
+            and pending_settlement_path is not None
+            and assembly is not None
+        ):
+            write_private_pending_decision_settlement(
+                pending_settlement_path,
+                assembly,
+            )
+            pending_written = True
+        return activation | {
+            "assembly": assembly.public_packet() if assembly is not None else None,
+            "semantic_rebase_performed": prepare_review,
+            "validated_writeback_required": (
+                settlement_required if prepare_review else assembly is not None
+            ),
+            "cursor_commit_allowed": False,
+            "cursor_state_mutated": False,
+            "pending_settlement_written": pending_written,
+        }
+    if args.decision_context_command == "settle-review":
+        profile_path = expand_decision_context_path(args.profile, label="--profile")
+        cursor_path = expand_decision_context_path(
+            args.cursor_state, label="--cursor-state"
+        )
+        pending_settlement = expand_decision_context_path(
+            args.pending_settlement, label="--pending-settlement"
+        )
+        event_log_path = expand_decision_context_path(
+            args.event_log, label="--event-log"
+        )
+        actor_ref = _require_text(args.actor_ref, label="--actor-ref")
+        reason_code = _require_text(args.reason_code, label="--reason-code")
+        summary = _require_text(args.summary, label="--summary")
+        source_event_id = _optional_text(
+            args.source_event_id, label="--source-event-id"
+        )
+        proposal = (
+            _load_json_mapping(args.proposal_json, label="proposal JSON")
+            if args.proposal_json is not None
+            else None
+        )
+        assembly = load_private_pending_decision_settlement(pending_settlement)
+        return settle_profile_decision_review(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            profile_path=profile_path,
+            cursor_path=cursor_path,
+            assembly=assembly,
+            lifecycle_event_log_path=event_log_path,
+            actor_ref=actor_ref,
+            reason_code=reason_code,
+            summary=summary,
+            disposition=args.disposition,
+            proposal=proposal,
+            source_event_id=source_event_id,
+            execute=bool(args.execute),
+        )
+    if args.decision_context_command in {"inspect-profile", "source-manifest"}:
+        profile_path = _resolved_profile_path(
+            args,
+            bound=bound,
+            required=args.decision_context_command == "source-manifest",
+        )
+        manifest_observed_at = (
+            _optional_text(getattr(args, "observed_at", None), label="--observed-at")
+            if args.decision_context_command == "source-manifest"
+            else None
+        )
+        status, profile = resolve_decision_context_activation(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            profile_path=profile_path,
+        )
+        if args.decision_context_command == "inspect-profile":
+            return status
+        return status | {
+            "source_manifest": (
+                build_decision_source_manifest(
+                    goal_id=goal_id,
+                    observed_at=(
+                        manifest_observed_at or datetime.now(timezone.utc).isoformat()
+                    ),
+                    sources=profile.sources,
+                )
+                if status["available"] and profile is not None
+                else None
+            )
+        }
+    raise ValueError("decision-context requires a supported subcommand")
 
 
 def handle_decision_context_command(
@@ -344,18 +692,16 @@ def handle_decision_context_command(
     if args.command != "decision-context":
         return None
     if args.decision_context_command == "hook":
-        if registry_path is None or runtime_root is None:
-            raise ValueError("decision-context hook requires registry and runtime_root")
-        from ...control_plane.effect_runtime import (
-            EffectRuntimeRemoteError,
-            EffectRuntimeStartupError,
-        )
         from .turn_start_hook import (
             handle_decision_context_hook,
             render_decision_context_hook,
         )
 
         try:
+            if registry_path is None or runtime_root is None:
+                raise ValueError(
+                    "decision-context hook requires registry and runtime_root"
+                )
             payload = handle_decision_context_hook(
                 args,
                 registry_path=registry_path,
@@ -379,225 +725,25 @@ def handle_decision_context_command(
         print_payload(payload, output_format(args), render_decision_context_hook)
         return 0 if payload.get("ok") else 2
 
-    bound = _bound_locators_for_args(
-        args,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-    )
-    if args.decision_context_command in {"capture-diagnose", "capture-recovery"}:
-        from .capture_recovery import diagnose_capture_source, recover_capture_source
-
-        recovery_args = dict(
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            profile_path=Path(args.profile),
-            spool_path=Path(args.spool),
-            cursor_path=Path(args.cursor_state),
-            source_id=args.source_id,
-        )
-        if args.decision_context_command == "capture-diagnose":
-            payload = diagnose_capture_source(**recovery_args, probe=args.probe)
-        else:
-            payload = recover_capture_source(
-                **recovery_args,
-                action=args.action,
-                execute=args.execute,
-                expected_token=args.expected_token,
-                recovery_id=args.recovery_id,
-            )
-    elif args.decision_context_command in {
-        "capture",
-        "capture-status",
-        "prepare-captured",
-    }:
-        from .capture import (
-            capture_profile_sources,
-            assemble_captured_decision_evidence,
-        )
-
-        profile_path = _resolved_profile_path(args, bound=bound, required=True)
-        assert profile_path is not None
-        explicit_spool = str(getattr(args, "spool", None) or "").strip()
-        spool_value = explicit_spool or (
-            str(bound.get("spool_path") or "").strip() if bound else ""
-        )
-        if not spool_value:
-            raise ValueError(
-                "--spool is required when no active hook spool binding exists"
-            )
-        explicit_cursor = str(getattr(args, "cursor_state", None) or "").strip()
-        cursor_value = explicit_cursor or (
-            str(bound.get("cursor_state_path") or "").strip()
-            if bound and not explicit_spool and not getattr(args, "profile", None)
-            else ""
-        )
-        capture_args = dict(
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            profile_path=profile_path,
-            spool_path=Path(spool_value),
-            cursor_path=Path(cursor_value) if cursor_value else None,
-        )
-        if args.decision_context_command == "prepare-captured":
-            records = decision_evidence_records_from_mapping(
-                _load_json_mapping(args.rebase_json, label="rebase JSON")
-            )
-            assembly = assemble_captured_decision_evidence(
-                **capture_args,
-                batch_id=args.batch_id,
-                decision_id=args.decision_id,
-                rebase=lambda _collection: records,
-            )
-            if args.execute:
-                write_private_pending_decision_settlement(
-                    Path(args.pending_settlement), assembly
-                )
-            payload = {
-                "assembly": assembly.public_packet(),
-                "pending_settlement_written": args.execute,
-                "cursor_state_mutated": False,
-            }
-        else:
-            payload = capture_profile_sources(
-                **capture_args,
-                execute=bool(getattr(args, "execute", False)),
-                health_runtime_root=runtime_root,
-            )
-    elif args.decision_context_command == "architecture":
-        payload = build_decision_context_architecture_packet()
-    elif args.decision_context_command == "recall-context":
-        profile_path = _resolved_profile_path(args, bound=bound, required=True)
-        observed_at = (
-            str(getattr(args, "observed_at", None) or "").strip()
-            or datetime.now(timezone.utc).isoformat()
-        )
-        payload = recall_profile_decision_context(
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            profile_path=profile_path,
-            context_scope_ref=args.context_scope_ref,
-            query=args.query,
-            query_summary=args.query_summary,
-            observed_at=observed_at,
-            max_results=args.max_results,
-            timeout_seconds=args.timeout_seconds,
-            runtime_root=runtime_root,
-        )
-    elif args.decision_context_command in {"prepare-evidence", "prepare-review"}:
-        now = datetime.now(timezone.utc).isoformat()
-        observed_at = str(getattr(args, "observed_at", None) or "").strip() or now
-        before = str(getattr(args, "before", None) or "").strip() or observed_at
-        prepare_review = args.decision_context_command == "prepare-review"
-        profile_path = _resolved_profile_path(
+    try:
+        payload = _dispatch_decision_context_command(
             args,
-            bound=None if prepare_review else bound,
-            required=True,
-        )
-        explicit_cursor = str(getattr(args, "cursor_state", None) or "").strip()
-        cursor_value = explicit_cursor or (
-            str(bound.get("cursor_state_path") or "").strip()
-            if (not prepare_review and bound and not getattr(args, "profile", None))
-            else ""
-        )
-        records = (
-            decision_evidence_records_from_mapping(
-                _load_json_mapping(args.rebase_json, label="rebase JSON")
-            )
-            if prepare_review
-            else DecisionEvidenceRecords()
-        )
-        activation, assembly = assemble_profile_decision_evidence(
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            profile_path=profile_path,
-            decision_id=args.decision_id,
-            observed_at=observed_at,
-            before=before,
-            cursor_path=Path(cursor_value) if cursor_value else None,
-            source_ids=(
-                tuple(args.source_id)
-                if getattr(args, "source_id", None) is not None
-                else None
-            ),
-            rebase=lambda _collection: records,
-            timeout_seconds=getattr(args, "timeout_seconds", None),
             runtime_root=runtime_root,
+            registry_path=registry_path,
         )
-        settlement_required = bool(assembly is not None and assembly.proposed_cursors)
-        pending_written = False
-        if prepare_review and settlement_required and bool(args.execute):
-            write_private_pending_decision_settlement(
-                Path(args.pending_settlement),
-                assembly,
-            )
-            pending_written = True
-        payload = activation | {
-            "assembly": assembly.public_packet() if assembly is not None else None,
-            "semantic_rebase_performed": prepare_review,
-            "validated_writeback_required": (
-                settlement_required if prepare_review else assembly is not None
-            ),
-            "cursor_commit_allowed": False,
-            "cursor_state_mutated": False,
-            "pending_settlement_written": pending_written,
+    except (
+        ValueError,
+        TypeError,
+        OSError,
+        EffectRuntimeRemoteError,
+        EffectRuntimeStartupError,
+    ) as exc:
+        payload = {
+            "ok": False,
+            "status": "invalid_request",
+            "error": str(exc),
         }
-    elif args.decision_context_command == "settle-review":
-        assembly = load_private_pending_decision_settlement(
-            Path(args.pending_settlement)
-        )
-        proposal = (
-            _load_json_mapping(args.proposal_json, label="proposal JSON")
-            if str(args.proposal_json or "").strip()
-            else None
-        )
-        payload = settle_profile_decision_review(
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            profile_path=Path(args.profile),
-            cursor_path=Path(args.cursor_state),
-            assembly=assembly,
-            lifecycle_event_log_path=Path(args.event_log),
-            actor_ref=args.actor_ref,
-            reason_code=args.reason_code,
-            summary=args.summary,
-            disposition=args.disposition,
-            proposal=proposal,
-            source_event_id=(
-                str(args.source_event_id).strip()
-                if args.source_event_id is not None
-                else None
-            ),
-            execute=bool(args.execute),
-        )
-    elif args.decision_context_command in {"inspect-profile", "source-manifest"}:
-        profile_path = _resolved_profile_path(
-            args,
-            bound=bound,
-            required=args.decision_context_command == "source-manifest",
-        )
-        status, profile = resolve_decision_context_activation(
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            profile_path=profile_path,
-        )
-        if args.decision_context_command == "inspect-profile":
-            payload = status
-        else:
-            observed_at = str(getattr(args, "observed_at", None) or "").strip()
-            payload = status | {
-                "source_manifest": (
-                    build_decision_source_manifest(
-                        goal_id=args.goal_id,
-                        observed_at=(
-                            observed_at or datetime.now(timezone.utc).isoformat()
-                        ),
-                        sources=profile.sources,
-                    )
-                    if status["available"] and profile is not None
-                    else None
-                )
-            }
-    else:
-        raise ValueError("decision-context requires a supported subcommand")
+        print_payload(payload, output_format(args), _render)
+        return 2
     print_payload(payload, output_format(args), _render)
     return 0

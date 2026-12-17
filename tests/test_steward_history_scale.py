@@ -165,6 +165,51 @@ def test_cached_journal_rows_invalidate_on_marker_insertion_and_bytes_change(tmp
         page_chat_messages(sid, with_markers, limit=2, cursor=first_page["message_page"]["next_cursor"])
 
 
+def test_managed_history_discovers_lost_requests_only_for_eligible_turns(tmp_path, monkeypatch):
+    from loopx.capabilities.manager_context import presentation
+    from loopx.capabilities.manager_context import _root
+
+    root, registry, store, _ = _create_steward_session(tmp_path)
+    session = store.create_session(
+        goal_id="build", managed_agent_id="builder", managed_workspace_path=str(tmp_path),
+        agent_id="codex", adapter_kind="codex_app_server", upstream_thread_id="original",
+        channel_id="agent.builder",
+    )
+    sid = session["session_id"]
+    turns = store.sessions_root / sid / "turns"
+    turns.mkdir(exist_ok=True)
+    routes = _root(root) / "roundtrips"
+    routes.mkdir(parents=True, exist_ok=True)
+    path = routes / ("a" * 64 + ".json")
+    path.write_text(json.dumps({"session_id": "other", "client_turn_id": "unrelated"}))
+    views = []
+    reads = []
+    read = presentation._read
+
+    def observe(p):
+        reads.append(p)
+        return read(p)
+
+    monkeypatch.setattr(presentation, "_read", observe)
+    for tid, origin in (("auto", "native_loopx"), ("second", "native_loopx"), ("owner", "web"), ("legacy", None)):
+        turn = {"schema_version": "loopx_chat_turn_state_v1", "turn_id": tid, "session_id": sid,
+                "client_turn_id": tid, "status": "failed", "response": None}
+        if origin:
+            turn["origin"] = origin
+        (turns / (tid + ".json")).write_text(json.dumps(turn))
+        views.append({"turn_id": tid, "message_id": tid, "role": "user", "text": tid})
+
+    def discover(rows):
+        reads.clear()
+        assert project_collaboration(store, root, sid, rows, registry=registry) == rows
+        return path in reads
+
+    with effect_runtime_request_scope():
+        assert not discover(views[:2])
+        assert discover(views[:3])
+        assert discover(views[-1:])
+
+
 def test_plain_terminal_turn_cache_and_original_turn_reader_reuse_stat_fingerprints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -228,6 +273,8 @@ def test_socket_disconnect_during_response_does_not_emit_secondary_503() -> None
     errors: list[tuple[str, int]] = []
 
     class DummySnapshotHandler:
+        headers: dict[str, str] = {}
+        _render_history = ChatRequestHandler._render_history
         path = "/api/chat/sessions/s1?message_limit=200"
 
         class server:

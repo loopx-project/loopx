@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
-import sys
+import stat
 from typing import Any
 
+from .cli_input import (
+    MAX_JSON_INPUT_BYTES,
+    expand_user_path,
+    read_bounded_regular_file_text,
+    read_bounded_stdin_text,
+)
 from .pr_gate_reconcile import (
     reconcile_acknowledged_issue_fix_pr_reviews,
     reconcile_issue_fix_pr_gate,
@@ -20,7 +27,7 @@ from .pr_review_ack import (
 
 
 def register_pr_gate_reconciliation_command(
-    issue_fix_sub: argparse._SubParsersAction,
+    issue_fix_sub: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
     parser = issue_fix_sub.add_parser(
         "pr-gate-reconcile",
@@ -61,7 +68,7 @@ def register_pr_gate_reconciliation_command(
     )
     parser.add_argument(
         "--project",
-        default=".",
+        default=None,
         help="Project root containing the goal state.",
     )
     parser.add_argument(
@@ -128,7 +135,7 @@ def register_pr_gate_reconciliation_command(
     )
     review_parser.add_argument(
         "--project",
-        default=".",
+        default=None,
         help="Project root containing the goal state.",
     )
     review_parser.add_argument(
@@ -252,7 +259,7 @@ def register_pr_gate_reconciliation_command(
     )
     ack_parser.add_argument(
         "--project",
-        default=".",
+        default=None,
         help="Project root containing the goal state.",
     )
     ack_parser.add_argument(
@@ -267,13 +274,70 @@ def register_pr_gate_reconciliation_command(
     )
 
 
-def _load_json_object(input_text: str) -> dict[str, Any]:
-    if input_text == "-":
-        raw = sys.stdin.read()
+def _require_non_blank(flag: str, value: str) -> str:
+    if "\0" in value:
+        raise ValueError(f"{flag} must not contain NUL bytes")
+    if not value.strip():
+        raise ValueError(f"{flag} must not be empty")
+    return value
+
+
+def _validate_optional_non_blank(flag: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    return _require_non_blank(flag, value)
+
+
+def _validate_positive_timeout(value: int) -> int:
+    if isinstance(value, bool) or value < 1:
+        raise ValueError("--fetch-timeout-seconds must be a positive integer")
+    return value
+
+
+def _resolve_project_dir(
+    raw_project: str | Path | None,
+    *,
+    default_cwd: bool,
+) -> Path | None:
+    if raw_project is None:
+        return Path(".") if default_cwd else None
+    expanded = expand_user_path(raw_project, field="--project")
+    try:
+        lstat_result = os.lstat(expanded)
+    except FileNotFoundError:
+        raise ValueError("--project directory does not exist") from None
+    except NotADirectoryError:
+        raise ValueError("--project has a non-directory parent path") from None
+    except OSError:
+        raise ValueError("--project cannot be accessed") from None
+    if stat.S_ISLNK(lstat_result.st_mode):
+        try:
+            target_stat = os.stat(expanded)
+        except FileNotFoundError:
+            raise ValueError("--project is a dangling symlink") from None
+        except OSError:
+            raise ValueError("--project cannot be accessed") from None
     else:
-        raw = Path(input_text).expanduser().read_text(encoding="utf-8")
-    if len(raw) > 1_048_576:
-        raise ValueError("PR metadata JSON exceeds the 1 MiB limit")
+        target_stat = lstat_result
+    if not stat.S_ISDIR(target_stat.st_mode):
+        raise ValueError("--project must be a directory")
+    return expanded
+
+
+def _load_json_object(input_text: str) -> dict[str, Any]:
+    _require_non_blank("--metadata-json", input_text)
+    if input_text == "-":
+        raw = read_bounded_stdin_text(
+            max_bytes=MAX_JSON_INPUT_BYTES,
+            label="PR metadata JSON",
+        )
+    else:
+        resolved = expand_user_path(input_text, field="--metadata-json")
+        raw = read_bounded_regular_file_text(
+            resolved,
+            max_bytes=MAX_JSON_INPUT_BYTES,
+            label="PR metadata JSON",
+        )
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
@@ -291,21 +355,31 @@ def build_pr_gate_reconciliation_from_args(
 ) -> dict[str, Any]:
     if registry_path is None:
         raise ValueError("pr-gate-reconcile requires a LoopX registry")
-    if args.fetch_metadata and args.metadata_json:
+    url = _require_non_blank("--url", args.url)
+    goal_id = _require_non_blank("--goal-id", args.goal_id)
+    todo_id = _require_non_blank("--todo-id", args.todo_id)
+    agent_id = _validate_optional_non_blank("--agent-id", args.agent_id)
+    timeout_seconds = _validate_positive_timeout(args.fetch_timeout_seconds)
+    project = _resolve_project_dir(args.project, default_cwd=True)
+    assert project is not None
+    if args.fetch_metadata and args.metadata_json is not None:
         raise ValueError("--fetch-metadata cannot be combined with --metadata-json")
+    provider_payload = (
+        _load_json_object(args.metadata_json)
+        if args.metadata_json is not None
+        else None
+    )
     return reconcile_issue_fix_pr_gate(
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
-        goal_id=args.goal_id,
-        todo_id=args.todo_id,
-        agent_id=args.agent_id,
-        project=Path(args.project).expanduser(),
-        url=args.url,
-        provider_payload=(
-            _load_json_object(args.metadata_json) if args.metadata_json else None
-        ),
+        goal_id=goal_id,
+        todo_id=todo_id,
+        agent_id=agent_id,
+        project=project,
+        url=url,
+        provider_payload=provider_payload,
         fetch_metadata=args.fetch_metadata,
-        fetch_timeout_seconds=args.fetch_timeout_seconds,
+        fetch_timeout_seconds=timeout_seconds,
         execute=args.execute,
         generated_at=generated_at,
     )
@@ -319,18 +393,30 @@ def build_pr_review_reconciliation_from_args(
 ) -> dict[str, Any]:
     if registry_path is None:
         raise ValueError("pr-review-reconcile requires a LoopX registry")
-    if args.fetch_metadata and args.metadata_json:
+    url = _require_non_blank("--url", args.url)
+    goal_id = _require_non_blank("--goal-id", args.goal_id)
+    todo_id = _require_non_blank("--todo-id", args.todo_id)
+    agent_id = _require_non_blank("--agent-id", args.agent_id)
+    timeout_seconds = _validate_positive_timeout(args.fetch_timeout_seconds)
+    project = _resolve_project_dir(args.project, default_cwd=True)
+    assert project is not None
+    if args.fetch_metadata and args.metadata_json is not None:
         raise ValueError("--fetch-metadata cannot be combined with --metadata-json")
+    provider_payload = (
+        _load_json_object(args.metadata_json)
+        if args.metadata_json is not None
+        else None
+    )
     ack_receipt = None
     if args.owner_acknowledged:
         acknowledgement = record_issue_fix_pr_review_ack(
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
-            goal_id=args.goal_id,
-            todo_id=args.todo_id,
-            agent_id=args.agent_id,
-            project=Path(args.project).expanduser(),
-            url=args.url,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            agent_id=agent_id,
+            project=project,
+            url=url,
             owner_acknowledged=True,
             generated_at=generated_at,
         )
@@ -339,25 +425,23 @@ def build_pr_review_reconciliation_from_args(
         ack_receipt = find_issue_fix_pr_review_ack_receipt(
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
-            goal_id=args.goal_id,
-            todo_id=args.todo_id,
-            agent_id=args.agent_id,
-            url=args.url,
+            goal_id=goal_id,
+            todo_id=todo_id,
+            agent_id=agent_id,
+            url=url,
         )
     return reconcile_issue_fix_pr_review(
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
-        goal_id=args.goal_id,
-        todo_id=args.todo_id,
-        agent_id=args.agent_id,
-        project=Path(args.project).expanduser(),
-        url=args.url,
+        goal_id=goal_id,
+        todo_id=todo_id,
+        agent_id=agent_id,
+        project=project,
+        url=url,
         ack_receipt=ack_receipt,
-        provider_payload=(
-            _load_json_object(args.metadata_json) if args.metadata_json else None
-        ),
+        provider_payload=provider_payload,
         fetch_metadata=args.fetch_metadata,
-        fetch_timeout_seconds=args.fetch_timeout_seconds,
+        fetch_timeout_seconds=timeout_seconds,
         execute=args.execute,
         generated_at=generated_at,
     )
@@ -371,14 +455,18 @@ def build_acked_pr_review_reconciliation_from_args(
 ) -> dict[str, Any]:
     if registry_path is None:
         raise ValueError("pr-review-reconcile-acked requires a LoopX registry")
+    goal_id = _require_non_blank("--goal-id", args.goal_id)
+    agent_id = _require_non_blank("--agent-id", args.agent_id)
+    timeout_seconds = _validate_positive_timeout(args.fetch_timeout_seconds)
+    project = _resolve_project_dir(args.project, default_cwd=False)
     return reconcile_acknowledged_issue_fix_pr_reviews(
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
-        goal_id=args.goal_id,
-        agent_id=args.agent_id,
-        project=Path(args.project).expanduser() if args.project else None,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        project=project,
         fetch_metadata=args.fetch_metadata,
-        fetch_timeout_seconds=args.fetch_timeout_seconds,
+        fetch_timeout_seconds=timeout_seconds,
         execute=args.execute,
         generated_at=generated_at,
     )
@@ -392,30 +480,30 @@ def build_pr_review_ack_from_args(
 ) -> dict[str, Any]:
     if registry_path is None:
         raise ValueError("pr-review-ack requires a LoopX registry")
+    url = _require_non_blank("--url", args.url)
+    goal_id = _require_non_blank("--goal-id", args.goal_id)
+    todo_id = _require_non_blank("--todo-id", args.todo_id)
+    agent_id = _require_non_blank("--agent-id", args.agent_id)
+    project = _resolve_project_dir(args.project, default_cwd=True)
+    assert project is not None
     return record_issue_fix_pr_review_ack(
         registry_path=registry_path,
         runtime_root_arg=runtime_root_arg,
-        goal_id=args.goal_id,
-        todo_id=args.todo_id,
-        agent_id=args.agent_id,
-        project=Path(args.project).expanduser(),
-        url=args.url,
+        goal_id=goal_id,
+        todo_id=todo_id,
+        agent_id=agent_id,
+        project=project,
+        url=url,
         owner_acknowledged=args.owner_acknowledged,
         generated_at=generated_at,
     )
 
 
 def render_issue_fix_pr_review_ack_markdown(payload: dict[str, Any]) -> str:
-    binding = (
-        payload.get("binding")
-        if isinstance(payload.get("binding"), dict)
-        else {}
-    )
-    receipt = (
-        payload.get("ack_receipt")
-        if isinstance(payload.get("ack_receipt"), dict)
-        else {}
-    )
+    raw_binding = payload.get("binding")
+    binding: dict[str, Any] = raw_binding if isinstance(raw_binding, dict) else {}
+    raw_receipt = payload.get("ack_receipt")
+    receipt: dict[str, Any] = raw_receipt if isinstance(raw_receipt, dict) else {}
     return "\n".join(
         [
             "# LoopX Issue Fix PR Review Acknowledgement",

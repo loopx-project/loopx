@@ -1,0 +1,43 @@
+# LoopX
+
+> LoopX is the open, local-first, stateful control plane for long-running AI agents across Codex, Claude Code, OpenCode, Antigravity, DeepSeek Harness, Pi, and custom runtimes.
+
+The canonical LoopX public website, documentation, and bilingual engineering blog are published under `https://loopx-project.github.io/loopx/`.
+
+## Quick Install
+
+Requires Python 3.11+ and Node.js 24.21.0+ (Node.js 24 LTS):
+
+```bash
+python3 -m pip install --upgrade loopx && loopx workflow-skills --install
+loopx doctor
+```
+
+- [Installing LoopX](https://loopx-project.github.io/loopx/docs/guides/installing-loopx/): Supported environments, `pip` / `pipx` / `uv tool` channels, and the no-clone recovery script (`https://loopx-project.github.io/loopx/install.sh`).
+
+## Primary Entry Points
+
+- [Official Website (English)](https://loopx-project.github.io/loopx/) / [官方网站 (简体中文)](https://loopx-project.github.io/loopx/zh/): Product overview, interactive replays, Mac App download, and setup dialog.
+- [Agent Onboarding & Skill Guide (`skill.md`)](https://loopx-project.github.io/loopx/skill.md): Complete plain-Markdown discovery, installation, host entry, and workflow selection guide for AI agents.
+- [Project Sitemap Index (`sitemap.xml`)](https://loopx-project.github.io/loopx/sitemap.xml): Canonical sitemap index covering the public website, bilingual blog, documentation portal, and Developer Book.
+- [Blog Atom Feed (English)](https://loopx-project.github.io/loopx/blog/feed.xml) / [博客订阅源 (简体中文)](https://loopx-project.github.io/loopx/blog/zh/feed.xml): Syndicated updates from the bilingual engineering blog.
+- [GitHub Repository](https://github.com/loopx-project/loopx): Canonical source code, releases, issues, and skills.
+
+## Documentation & Core Guides
+
+- [Documentation Portal](https://loopx-project.github.io/loopx/docs/): Installation, guides, concepts, capabilities, integrations, and protocol references.
+- [Quick Start](https://loopx-project.github.io/loopx/docs/guides/getting-started/): Attached (`loopx quota`) vs. Managed (`loopx turn`) onboarding and Workbench entry.
+- [Runtime Connector Catalog](https://loopx-project.github.io/loopx/docs/integrations/runtime-connector-catalog/): Supported coding agent hosts, bridges, and custom runners.
+- [Developer Book (English)](https://loopx-project.github.io/loopx/docs/book/en/): Curated learning path from control-plane foundations to project onboarding and contributions.
+- [Developer Book (简体中文)](https://loopx-project.github.io/loopx/docs/book/): 中文开发者手册与控制面课程。
+- [Showcase & Good Case Catalog (English)](https://loopx-project.github.io/loopx/docs/showcases/index.en.html) / [案例集 (简体中文)](https://loopx-project.github.io/loopx/docs/showcases/index.html): Public-safe long-horizon agent workflows and evidence boundaries.
+
+## Architecture & Long-Horizon Research
+
+- [Engineering Blog (English)](https://loopx-project.github.io/loopx/blog/) / [技术博客 (简体中文)](https://loopx-project.github.io/loopx/blog/zh/): Architectural deep dives, OAR & TypeScript control-plane design, and long-horizon evaluation findings.
+- [From One-Shot Agents to Long-Horizon Control](https://loopx-project.github.io/loopx/blog/from-one-shot-agents-to-long-horizon-control/): Goals, state kernel, human decision gates, and Effect Programs.
+- [LoopX's TypeScript Semantic Control Plane](https://loopx-project.github.io/loopx/blog/typescript-control-plane-refactor/): Distributed state transactions, shared AuthorityStore, and composable long-horizon task primitives.
+- [How LoopX Integrates OAR](https://loopx-project.github.io/loopx/blog/oar-integration-architecture/): Shared multiplexed TS Session Host, runtime tradeoffs, and Workbench convergence.
+- [Progressive Context Delivery](https://loopx-project.github.io/loopx/blog/context-delivery/): First-read compression, cycle deltas, and EdgeBench byte/score audits.
+- [SWE-Marathon Study](https://loopx-project.github.io/loopx/benchmarks/swe-marathon/) & [LHTB Study](https://loopx-project.github.io/loopx/benchmarks/lhtb/): Matched long-horizon agent evaluation briefs and limitations.
+- [DeepSWE Behavior Discoveries](https://loopx-project.github.io/loopx/benchmarks/deepswe/behavior-discovery/) & [DeepSWE × Sol Study](https://loopx-project.github.io/loopx/benchmarks/deepswe-sol/): Domain hint execution behavior and historical continuation/patch-delivery analysis.

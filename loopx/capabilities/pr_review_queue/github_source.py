@@ -169,6 +169,49 @@ def run_gh_json(args: list[str], *, cwd: Path | None = None) -> Any:
     return json.loads(proc.stdout or "null")
 
 
+def absent_base_profiles(
+    refs: Sequence[str], *, repository: str, cwd: Path | None, run_gh_json: GitHubJsonRunner,
+) -> set[str]:
+    """Prove missing profiles in batches. Never use GraphQL to load policy."""
+    from .repository_profile import REPOSITORY_REVIEW_PROFILE_PATH
+
+    from ..issue_fix.github_public import _REPO_PATTERN
+
+    if not _REPO_PATTERN.fullmatch(repository):
+        return set()
+    owner, name = repository.split("/")
+    refs = [ref for ref in refs if re.fullmatch(r"[0-9a-f]{40}", ref)]
+    absent: set[str] = set()
+    # A missing path and an unresolved revision can both yield null. Require
+    # the same response to positively identify each commit in this repository.
+    for start in range(0, len(refs), 32):
+        batch = refs[start:start + 32]
+        if len(batch) < 3:  # Keep small target reads on Contents alone.
+            break
+        fields = " ".join(
+            f'b{i}:object(oid:"{oid}"){{... on Commit {{oid}}}} '
+            f'p{i}:object(expression:"{oid}:{REPOSITORY_REVIEW_PROFILE_PATH}"){{oid}}'
+            for i, oid in enumerate(batch)
+        )
+        query = ('query($owner:String!,$name:String!){repository(owner:$owner,name:$name){'
+                 'nameWithOwner ' + fields + '}}')
+        try:
+            result = run_gh_json(["api", "graphql", "-f", f"query={query}",
+                                  "-f", f"owner={owner}", "-f", f"name={name}"], cwd=cwd)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+            break  # Unsupported or unavailable GraphQL: use the regular Contents reads.
+        if not isinstance(result, dict) or "errors" in result:
+            break
+        source = as_dict(as_dict(result.get("data")).get("repository"))
+        if str(source.get("nameWithOwner")).casefold() != repository.casefold():
+            break
+        for i, oid in enumerate(batch):
+            if (as_dict(source.get(f"b{i}")).get("oid") == oid
+                    and f"p{i}" in source and source[f"p{i}"] is None):
+                absent.add(oid)
+    return absent
+
+
 def _read_git(args: list[str], *, cwd: Path) -> bytes:
     # Local objects only. Lazy fetching, external diff and textconv must not turn
     # a read-only inventory into provider execution or a network operation.

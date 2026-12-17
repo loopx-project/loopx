@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { settlementIdentityPayload } from "../../loopx/control_plane/effect_program.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
 import type { JsonObject } from "../../loopx/control_plane/runtime_decode.ts";
@@ -122,5 +123,88 @@ test("empty legacy JSON values do not grant capability or signature admission", 
     assert.equal(controllerRequest(request).ok, false);
     decision.action_signature = {matches: true, source_hash: empty, envelope_hash: empty};
     assert.equal(controllerRequest(request).ok, false);
+  }
+});
+
+test("progress history checks every slot and binds the latest receipt to the same Todo", () => {
+  const result_kind = "validated_progress";
+  const status = "committed";
+  const make = (id: string) => ({
+    schema_version: "loopx_turn_execution_v0", result_kind, status,
+    receipt: {schema_version: "loopx_turn_receipt_validation_v0", result_kind, status, ok: true,
+      turn_key: id, settlement_effect_id: id, lineage: identity},
+    effects: {state_written: true, quota_spent: true}, scheduler: {completed: true},
+    settlement_result: {ok: true, receipts: ["validation", "durable_writeback", "quota_spend"].map(
+      step_kind => ({step_kind, status, effect_id: id}))},
+  });
+  const first = make("start"), last = make("end");
+  const history = (older: JsonObject, maximum = "2", count = "2") => controllerRequest({
+    operation: "progress_history", executions: [older, last],
+    budget: {lineage: identity, max_turns: maximum, completed_turns: count},
+  });
+  const latest = [controllerRequest({operation: "receipt", execution: last}).value];
+  assert.deepEqual(history(first), {ok: true, value: {latest, exhausted: true}});
+  assert.deepEqual(history(first, "3"), {ok: true, value: {latest, exhausted: false}});
+  assert.equal(history(first, "3", "1").ok, false);
+  assert.equal(history(first, "1").ok, false);
+  const other = {...first, receipt: {...first.receipt, lineage: {...identity, todo_id: "other"}}};
+  const chain = (executions: JsonObject[], todo_ids = ["other", identity.todo_id]) => controllerRequest({
+    operation: "progress_history", executions, todo_ids,
+    budget: {lineage: identity, max_turns: "3", completed_turns: "2"},
+  });
+  assert.equal(chain([other, last]).ok, true);
+  assert.equal(chain([last, other]).ok, false);
+  assert.equal(chain([first, last]).ok, false);
+  assert.equal(chain([other, last], ["other", "other"]).ok, false);
+  assert.equal(history(last).ok, false);
+  assert.equal(history({...first, receipt: {...first.receipt, turn_key: last.receipt.turn_key}}).ok, false);
+  assert.equal(history({...last, receipt: {...last.receipt, turn_key: first.receipt.turn_key}}).ok, false);
+  for (const patch of [
+    {host_failure: null}, {scheduler: {completed: false}}, {settlement_result: null},
+    {ok: false}, {dry_run: true}, {quota_slot_spend_count: 0}, {quota_slot_spend_count: 2},
+    {receipt: {...first.receipt, lineage: {...identity, todo_id: "different"}}},
+    {result_kind: "replan_required", status: "stopped",
+      receipt: {...first.receipt, result_kind: "replan_required", status: "stopped"}},
+  ]) assert.equal(history({...first, ...patch}).ok, false);
+});
+
+test("selection bookkeeping is distinct from a task effect only with the original stopped journal", () => {
+  const request_instance = "managed-session.advancement.choice.fixture";
+  const binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
+  const receipt = {schema_version: "loopx_turn_receipt_validation_v0", ok: true,
+    status: "stopped", result_kind: "wait", turn_key: "fixture-wait", lineage: identity,
+    settlement_effect_id: binding.effect_id, commit_eligibility: {writeback: false, quota_spend: false, scheduler_ack: false}};
+  const recorded_effects = {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false};
+  const effects = {...recorded_effects, state_written: true};
+  const run = {schema_version: "loopx_turn_execution_v0", ok: true, execution_mode: "isolated-headless",
+    agent_selection: {host_invoked: true, todo_id: identity.todo_id},
+    status: "stopped", result_kind: "wait", dry_run: false, replayed: false, quota_slot_spend_count: 0, receipt, effects};
+  const inspection = {schema_version: "loopx_turn_journal_inspection_v1", journal_consistent: true, replay_legal: true,
+    journal_status: "stopped", owner_matches: true, goal_matches: true, turn_key_matches: true, recorded_effects};
+  const proof = {turn_key: receipt.turn_key, request_instance, receipt, identity: binding, inspection};
+  const observe = (stop_observation?: JsonObject, execution: JsonObject = run) => controllerRequest({
+    operation: "progress_history", executions: [execution], stop_observation,
+    budget: {lineage: identity, max_turns: "1", completed_turns: "1"},
+  });
+  assert.equal(observe(proof).ok, true);
+  assert.equal((observe(proof).value as JsonObject).exhausted, false);
+  assert.equal(observe().ok, false);
+  assert.equal(observe(undefined, {...run, stop_observation: proof}).ok, false);
+  assert.equal(observe(undefined, {...run, effects: recorded_effects}).ok, true);
+  for (const patch of [
+    {turn_key: "other"}, {request_instance: "unrelated"}, {receipt: {...receipt, ok: false}},
+    {identity: settlementIdentityPayload({...identity, todo_id: "foreign", turn_instance_id: request_instance})},
+    ...["journal_consistent", "replay_legal", "owner_matches", "goal_matches", "turn_key_matches"]
+      .map(field => ({inspection: {...inspection, [field]: false}})),
+    {inspection: {...inspection, journal_status: "in_progress"}},
+    ...Object.keys(recorded_effects).flatMap(key => [null, key !== "host_invoked"].map(value => (
+      {inspection: {...inspection, recorded_effects: {...recorded_effects, [key]: value}}}))),
+  ]) assert.equal(observe({...proof, ...patch}).ok, false);
+  for (const agent_selection of [null, {}, {...run.agent_selection, host_invoked: false},
+    {...run.agent_selection, todo_id: "foreign"}]) {
+    assert.equal(observe(proof, {...run, agent_selection}).ok, false);
+  }
+  for (const patch of [{state_written: null}, {quota_spent: true}, {scheduler_acknowledged: true}]) {
+    assert.equal(observe(proof, {...run, effects: {...effects, ...patch}}).ok, false);
   }
 });

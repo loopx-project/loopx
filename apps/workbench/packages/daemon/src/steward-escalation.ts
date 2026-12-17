@@ -1,8 +1,6 @@
-import { randomUUID } from 'node:crypto';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
-import { normalizeDoneWhen, normalizeOwnerStep, normalizeTaskPermissionMode,
-  type StewardDispatchService, type StewardOwnerStep, type StewardTaskPermissionMode } from './steward-dispatch.js';
+import type { StewardDispatchService, StewardOwnerStep, StewardTaskPermissionMode } from './steward-dispatch.js';
 import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs, realPath } from './workdirs.js';
 
@@ -42,15 +40,6 @@ export interface StewardEscalationProposal {
   errorMessage: string | null;
 }
 
-export type StewardEscalationInput = Pick<StewardEscalationProposal,
-  'goalId' | 'parentThreadId' | 'goalWorkspace' | 'requestedCwd' | 'requestedPermissionMode' |
-  'reason' | 'title' | 'objective' | 'impactSummary' | 'agent' | 'model' | 'effort' | 'clientRequestId'> & {
-  readonly?: boolean;
-  doneWhen?: unknown;
-  ownerStep?: unknown;
-  requireApproval?: boolean;
-};
-
 export interface StewardEscalationFilter {
   status?: string | null;
   goalId?: string | null;
@@ -63,7 +52,7 @@ function proposalFromRow(row: Record<string, unknown>): StewardEscalationProposa
   ])) as unknown as StewardEscalationProposal;
 }
 
-/** Daemon-owned, one-shot authorization. A claim is persisted before any dispatch await. */
+/** Resolve pre-existing proposals only. No loop can create a new escalation. */
 export class StewardEscalationService {
   constructor(private readonly deps: {
     store: Store;
@@ -135,41 +124,6 @@ export class StewardEscalationService {
     return this.deps.store.db.prepare(`SELECT * FROM steward_escalation_proposals
       ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''} ORDER BY created_at, id`)
       .all(...values).map(proposalFromRow);
-  }
-
-  async create(input: StewardEscalationInput): Promise<StewardEscalationProposal> {
-    return this.deps.manager.dirs.withCurrentRoots(async () => {
-      this.assertAllowed(input.requestedCwd);
-      if (!input.objective.trim()) throw new HttpError(400, 'task_objective_required');
-      if (!input.title.trim()) throw new HttpError(400, 'task_title_required');
-      const readonly = input.readonly === true || input.requestedPermissionMode === 'read_only';
-      const permissionMode = normalizeTaskPermissionMode(input.requestedPermissionMode, readonly);
-      const frozen: FrozenHandoff = {
-        canonicalCwd: realPath(input.requestedCwd), readonly,
-        doneWhen: normalizeDoneWhen(input.doneWhen === undefined && !readonly ? [input.title] : input.doneWhen, readonly),
-        ownerStep: normalizeOwnerStep(input.ownerStep), requireApproval: input.requireApproval === true,
-      };
-      const clientRequestId = input.clientRequestId?.trim() || null;
-      if (clientRequestId && clientRequestId.length > 128) throw new HttpError(400, 'client_request_id_too_long');
-      const now = this.now();
-      this.expire(now);
-      const id = randomUUID();
-      const expiresAt = new Date(Date.parse(now) + 30 * 60_000).toISOString();
-      // The partial unique index also arbitrates duplicate requests from another DB connection.
-      this.deps.store.db.prepare(`INSERT INTO steward_escalation_proposals (
-        id, goal_id, parent_thread_id, goal_workspace, requested_cwd, requested_permission_mode,
-        reason, title, objective, impact_summary, agent, model, effort, client_request_id,
-        status, created_at, expires_at, frozen_handoff_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-      ON CONFLICT(parent_thread_id, client_request_id) WHERE status = 'pending' AND client_request_id IS NOT NULL
-      DO NOTHING`).run(id, input.goalId, input.parentThreadId, input.goalWorkspace, input.requestedCwd,
-        permissionMode, input.reason, input.title, input.objective, input.impactSummary,
-        input.agent, input.model, input.effort, clientRequestId, now, expiresAt, JSON.stringify(frozen));
-      const row = this.deps.store.db.prepare(`SELECT * FROM steward_escalation_proposals
-        WHERE id = ? OR (parent_thread_id = ? AND client_request_id = ? AND status = 'pending' AND expires_at > ?)`)
-        .get(id, input.parentThreadId, clientRequestId, now)!;
-      return proposalFromRow(row);
-    });
   }
 
   private assertAllowed(cwd: string): void {

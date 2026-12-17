@@ -17,13 +17,18 @@ import {
   type GoalSolution,
   type GoalSurfaceDataModel,
   type GoalSurfaceStage,
+  type SurfaceListener,
   type GoalTable,
   type GoalVisual,
   type MetricDirection,
   type ReflectionVerdictKind,
   type TelemetryFreshness,
 } from './a2ui-goal-surface.js';
+import type { LoopxBindings } from './adapters/loopx/binding.js';
+import { deliveryChecks, goalQuota, GoalProgressReader, type GoalActivity } from './adapters/loopx/goal-progress.js';
+import { projectSurfaceTrees } from './a2ui-verify-tree.js';
 import { HttpError } from './errors.js';
+import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import type { StoredEvent } from './events.js';
 import { turnOutcome } from './lifecycle.js';
 import { turnAnswer } from './coordination.js';
@@ -292,6 +297,7 @@ export interface BuildRunnerResult {
 }
 
 export interface ProductLoopsDeps {
+  bindings?: LoopxBindings;
   store?: Store;
   manager?: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
@@ -610,7 +616,9 @@ export function stageForCycle(stage: CycleStage | null | undefined, state?: Loop
 }
 
 export class ProductLoopsService {
+  private reactiveHook?: (goalId: string) => Promise<void>;
   private readonly store?: Store;
+  private readonly progress?: GoalProgressReader;
   private readonly manager?: ThreadManager;
   private readonly adapters: Map<string, AgentAdapter>;
   readonly dataDir: string;
@@ -627,6 +635,7 @@ export class ProductLoopsService {
   constructor(deps: ProductLoopsDeps) {
     if (!deps?.dataDir) throw new Error('ProductLoopsService requires dataDir');
     this.store = deps.store;
+    if (deps.store) this.progress = new GoalProgressReader(deps.store, deps.bindings);
     this.manager = deps.manager;
     this.adapters = deps.adapters ?? new Map();
     this.dataDir = deps.dataDir;
@@ -637,6 +646,23 @@ export class ProductLoopsService {
     this.prCommandRunner = deps.prCommandRunner;
     this.buildTimeoutMs = deps.buildTimeoutMs ?? 20 * 60_000;
     if (!this.store) mkdirSync(this.dataDir, { recursive: true });
+  }
+
+  subscribeSurface(listener: SurfaceListener, generator?: GoalSurfaceGenerator): () => void {
+    const offStore = this.surfaceStore.subscribe(listener);
+    const offGenerator = generator?.subscribe(listener);
+    return () => { offStore(); offGenerator?.(); };
+  }
+
+  setReactiveHook(hook: (goalId: string) => Promise<void>): void {
+    this.reactiveHook = hook;
+  }
+
+  private refreshSurface(loop: ProductLoopRecord): void {
+    const { goalId } = loop;
+    if (!goalId || !this.reactiveHook) return;
+    // A failed refresh must never delay or roll back the originating loop operation.
+    void Promise.resolve().then(() => this.reactiveHook!(goalId)).catch(() => {});
   }
 
   // ---------------------------------------------------------------- persistence
@@ -744,6 +770,14 @@ export class ProductLoopsService {
     const goalId = typeof opts === 'string' ? opts : opts.goalId;
     const loops = this.readAll();
     return (goalId ? loops.filter(loop => loop.goalId === goalId) : loops).map(decorateLoop);
+  }
+
+  latestLoopForGoal(goalId: string): ProductLoopRecord | null {
+    return this.listLoops({ goalId }).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] ?? null;
+  }
+
+  currentSurfaceStage(goalId: string, loop = this.latestLoopForGoal(goalId)): GoalSurfaceStage {
+    return this.surfaceStore.getStoredStage(goalId) ?? stageForCycle(loop?.cycle?.stage, loop?.state);
   }
 
   getLoop(loopId: string): ProductLoopRecord {
@@ -1118,6 +1152,7 @@ export class ProductLoopsService {
       loop.health = loop.state;
       const saved = this.saveLoop(loop);
       if (loop.goalId) this.setStage(saved);
+      this.refreshSurface(saved);
       return publicResult(saved, snapshot);
     });
   }
@@ -1216,6 +1251,7 @@ export class ProductLoopsService {
     };
     const saved = this.saveLoop(loop);
     if (loop.goalId) this.setStage(saved, stageForCycle(saved.cycle?.stage, saved.state));
+    this.refreshSurface(saved);
     return publicResult(saved, snapshot);
   }
 
@@ -1243,6 +1279,7 @@ export class ProductLoopsService {
     });
     this.setStage(next, 'decide');
     if (build) return this.buildCycle(loopId, cycleId, typeof opts === 'object' ? opts : undefined);
+    this.refreshSurface(next);
     return publicResult(next);
   }
 
@@ -1321,6 +1358,7 @@ export class ProductLoopsService {
       return loop;
     });
     this.setStage(next, 'watch');
+    this.refreshSurface(next);
     return publicResult(next, undefined, memoryEntry);
   }
 
@@ -1348,7 +1386,7 @@ export class ProductLoopsService {
       .join('\n') || '- None';
     const lessons = loop.memory.slice(0, 5).map(entry => `- [${entry.verdict}] ${entry.lesson}`).join('\n');
     return [
-      `Open Stitch Loop sandbox build for "${loop.name}" (${loop.template}).`,
+      `Open Goal loop sandbox build for "${loop.name}" (${loop.template}).`,
       `Native Goal: ${loop.goalId ?? 'unattached'}.`,
       `Target metric: ${loop.metric.label}; current ${loop.metric.currentValue ?? 'unknown'}${loop.metric.unit}; target ${loop.metric.targetValue ?? 'unknown'}${loop.metric.unit}.`,
       `Selected solution: ${solution.title}`,
@@ -1485,6 +1523,7 @@ export class ProductLoopsService {
       this.setStage(building, 'review');
 
       let runnerResult: BuildRunnerResult;
+      let runnerFailed = false;
       try {
         const context: BuildRunnerContext = {
           loop: building,
@@ -1498,27 +1537,37 @@ export class ProductLoopsService {
         else if (this.manager) runnerResult = await this.runAgentBuild(context);
         else runnerResult = { error: 'No coding agent or buildRunner is configured; no changes were built', testStatus: 'untested' };
       } catch (error) {
+        runnerFailed = true;
         runnerResult = { error: errMsg(error), testStatus: 'failed' };
       }
 
-      let files: SandboxChanges['files'] = runnerResult.files ?? [];
+      let files: SandboxChanges['files'] = [];
+      let candidateSha: string | undefined;
       let testReport = runnerResult.testReport ?? '';
       let testStatus = runnerResult.testStatus ?? 'untested';
       let error = runnerResult.error;
       try {
-        await this.sandbox.commitAll(initial.repoPath, key, `Implement ${solution.title}`);
-        const changes = await this.sandbox.changes(initial.repoPath, key);
+        const candidate = await this.sandbox.commitAll(initial.repoPath, key, `Implement ${solution.title}`);
+        const changes = await this.sandbox.changes(initial.repoPath, key, candidate.sha);
+        // A configured command can verify a completed runner's work independently.
+        // It cannot turn a partial write left by an aborted runner into a release.
+        if (!runnerFailed && initial.testCommand?.length) {
+          await this.sandbox.assertCandidate(initial.repoPath, key, candidate.sha);
+          const test = await this.executeTestCommand(sandbox.root, initial.testCommand);
+          testReport = [testReport, test.report].filter(Boolean).join('\n\n');
+          testStatus = test.ok ? 'passed' : 'failed';
+        }
+        await this.sandbox.assertCandidate(initial.repoPath, key, candidate.sha);
+        candidateSha = candidate.sha;
         files = changes.files;
       } catch (commitError) {
-        error ??= `Unable to read/commit sandbox changes: ${errMsg(commitError)}`;
+        // A runner's earlier success cannot authorize executing in a lost
+        // checkout or publishing files we could not verify on its branch.
+        error = [error, `Unable to read/commit sandbox changes: ${errMsg(commitError)}`].filter(Boolean).join('\n');
+        testReport = '';
+        testStatus = 'failed';
       }
 
-      if (initial.testCommand?.length) {
-        const test = await this.executeTestCommand(sandbox.root, initial.testCommand);
-        testReport = [testReport, test.report].filter(Boolean).join('\n\n');
-        if (!test.ok) testStatus = 'failed';
-        else testStatus = 'passed';
-      }
       if (!files.length && !error) error = 'Sandbox finished with no committed file changes';
       if (testStatus === 'failed' && !error) error = 'Verification failed; no pull request was opened';
       // A runner may report a non-fatal warning; only explicit error with no successful result fails.
@@ -1527,13 +1576,14 @@ export class ProductLoopsService {
       let diff: SandboxDiff | undefined;
       if (files.length) {
         try {
-          diff = await this.sandbox.diffText(initial.repoPath, key);
+          diff = await this.sandbox.diffText(initial.repoPath, key, candidateSha);
+          files = diff.files;
         } catch {
           diff = undefined;
         }
       }
 
-      if (hardFailed) {
+      const failBuild = (reason: string) => {
         this.mutate(loopId, loop => {
           const cycle = this.currentCycle(loop, cycleId);
           cycle.stage = 'failed';
@@ -1543,7 +1593,7 @@ export class ProductLoopsService {
             cycle.build.endedAt = nowIso();
             cycle.build.files = files;
             cycle.build.testStatus = 'failed';
-            cycle.build.error = error ?? 'Build failed';
+            cycle.build.error = reason;
             if (testReport) cycle.build.testReport = testReport.slice(0, 12_000);
             if (diff) {
               cycle.build.patch = diff.patch;
@@ -1559,7 +1609,24 @@ export class ProductLoopsService {
           return loop;
         });
         this.setStage(this.getLoop(loopId), 'review');
-        return;
+      };
+      const failChangedCheckout = (reason: string) => {
+        files = [];
+        diff = undefined;
+        testReport = '';
+        return failBuild(reason);
+      };
+      if (hardFailed || !candidateSha) {
+        // Failed builds skip publication. Recheck after reading diagnostics
+        // before associating them with a branch the user can still edit.
+        if (candidateSha) {
+          try {
+            await this.sandbox.assertCandidate(initial.repoPath, key, candidateSha);
+          } catch (changed) {
+            return failChangedCheckout(errMsg(changed));
+          }
+        }
+        return failBuild(error ?? 'Build failed');
       }
 
       // Successful build: PR publishing is best-effort and never merges. Missing gh/auth or a
@@ -1571,6 +1638,7 @@ export class ProductLoopsService {
       let pr;
       try {
         pr = await this.sandbox.createPullRequest(initial.repoPath, key, {
+          candidateSha,
           title: `[${latest.name}] ${solution.title}`.slice(0, 170),
           summary: runnerResult.summary ?? solution.summary,
           metricSummary,
@@ -1579,11 +1647,11 @@ export class ProductLoopsService {
           screenshots: runnerResult.screenshots?.map(shot => ({ label: shot.label, path: shot.path })),
           runner: this.prCommandRunner ? (cmd, args, cwd) => this.prCommandRunner!(cmd, args, cwd) : undefined,
         });
+        if (!pr.url) await this.sandbox.assertCandidate(initial.repoPath, key, candidateSha);
       } catch (prError) {
-        pr = {
-          url: null, number: null, branch: sandbox.branch, base: '', title: solution.title, body: '',
-          pushed: false, localBranch: true, error: errMsg(prError),
-        };
+        // Transport failures return a local branch. A failed preflight cannot
+        // attribute the test report or diff to the current branch at all.
+        return failChangedCheckout(errMsg(prError));
       }
 
       const saved = this.mutate(loopId, loop => {
@@ -1615,6 +1683,7 @@ export class ProductLoopsService {
       this.setStage(saved, 'review');
     });
     const loop = this.getLoop(loopId);
+    this.refreshSurface(loop);
     return publicResult(loop);
   }
 
@@ -1626,7 +1695,7 @@ export class ProductLoopsService {
       throw new HttpError(400, 'pr url must be an http(s) pull request URL');
     }
     const number = finiteNumber(input.number) ?? (Number(url.match(/\/(?:pull|merge_requests)\/(\d+)/)?.[1]) || null);
-    return this.mutate(loopId, loop => {
+    const saved = this.mutate(loopId, loop => {
       const cycle = this.findCycle(loop, cycleId);
       if (!cycle) throw new HttpError(404, `Cycle not found: ${cycleId}`);
       cycle.build ??= {
@@ -1646,6 +1715,8 @@ export class ProductLoopsService {
       cycle.updatedAt = nowIso();
       return loop;
     });
+    this.refreshSurface(saved);
+    return saved;
   }
 
   // ---------------------------------------------------------------- reflection
@@ -1821,6 +1892,7 @@ export class ProductLoopsService {
         return loop;
       });
       this.setStage(saved, followUp ? 'explore' : stageForCycle(saved.cycle?.stage, saved.state));
+      this.refreshSurface(saved);
       return publicResult(saved, undefined, memoryEntry);
     });
   }
@@ -1853,6 +1925,14 @@ export class ProductLoopsService {
     }
   }
 
+  recentGoalTurns(goalId: string): string[] {
+    return this.progress?.recentTurns(goalId) ?? [];
+  }
+
+  goalActivity(goalId: string): GoalActivity {
+    return this.progress?.read(goalId, false) ?? {};
+  }
+
   // ---------------------------------------------------------------- projection
 
   /**
@@ -1861,13 +1941,9 @@ export class ProductLoopsService {
    * progress/metric is invented.
    */
   buildGoalSurfaceDataModel(goalId: string, goalDetail?: unknown, stageOverride?: GoalSurfaceStage): GoalSurfaceDataModel {
-    const loops = this.listLoops({ goalId });
-    loops.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    const loop = loops[0] ?? null;
+    const loop = this.latestLoopForGoal(goalId);
     const detail = normalizeGoalDetail(goalId, goalDetail);
-    const stage = stageOverride
-      ?? (loop?.goalId ? this.surfaceStore.getStoredStage(goalId) : null)
-      ?? stageForCycle(loop?.cycle?.stage, loop?.state);
+    const stage = stageOverride ?? this.currentSurfaceStage(goalId, loop);
     const cycle = loop?.cycle ?? null;
     const metric = metricFromLoopOrDetail(loop, detail);
     const secondary = secondaryFromDetail(detail);
@@ -1910,8 +1986,19 @@ export class ProductLoopsService {
       ?? (cycle ? `Cycle ${cycle.id} updated ${cycle.updatedAt}` : loop?.lastProbedAt ? `Last probe ${loop.lastProbedAt}` : 'No observations yet');
     const kind = boundedString(detail.kind, 100) ?? loop?.goalKind ?? loop?.template ?? 'goal';
 
+    const activity = this.progress?.read(goalId, true);
+    const quota = goalQuota(detail.quota);
+    const checks = deliveryChecks(detail.todos ?? [], activity?.executionTasks?.items ?? []);
+    const status = boundedString(detail.status, 100);
+    const recommendedAction = boundedString(detail.active_state_next_action ?? detail.summary, 500);
+    const groups = [detail.userTodos, detail.agentTodos];
+    const complete = groups.every(group => isRecord(group) && group.complete === true);
+    const done = detail.todos?.filter(todo => ['done', 'completed', 'verified'].includes(String(todo.status))).length;
     return {
-      goal: { id: goalId, title, sinceDelta, stage, kind },
+      goal: { id: goalId, title, sinceDelta, stage, kind,
+        ...(status && { status }), ...(recommendedAction && { recommendedAction }),
+        ...(complete && detail.todos?.length ? { todoProgress: `${done}/${detail.todos.length}` } : {}),
+      },
       metric,
       ...(secondary ? { secondaryMetric: secondary } : {}),
       evidence,
@@ -1923,6 +2010,10 @@ export class ProductLoopsService {
       hypotheses,
       ...(table ? { table } : {}),
       memory,
+      ...activity,
+      ...(quota && { quota }),
+      deliveryChecks: checks,
+      ...projectSurfaceTrees(goalId, detail),
       loop: loop ? {
         id: loop.id,
         template: loop.template,
@@ -2176,7 +2267,7 @@ function collectChecklist(
     const text = boundedString(todo.text ?? todo.title, 500);
     if (!id || !text) continue;
     const status = boundedString(todo.status ?? todo.state, 80) ?? 'open';
-    add(`todo-${id}`, text, boundedString(todo.owner, 80) ?? (todo.role === 'user' ? 'human' : 'agent'), ['done', 'completed', 'archived', 'accepted'].includes(status));
+    add(`todo-${id}`, text, boundedString(todo.owner, 80) ?? (todo.role === 'user' ? 'human' : 'agent'), ['done', 'completed', 'verified', 'archived', 'accepted'].includes(status));
   }
   const build = loop?.cycle?.build;
   if (build) {

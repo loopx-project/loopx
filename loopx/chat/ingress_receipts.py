@@ -67,6 +67,7 @@ def create_ingress_receipt(
     mode: str,
     message: str,
     expected_turn_id: str | None = None,
+    image_fingerprints: list[dict[str, str]] | None = None,
     lock_fn: LockFileFn,
 ) -> tuple[dict[str, object], bool]:
     """Reserve one idempotent external ingress before provider delivery."""
@@ -96,6 +97,8 @@ def create_ingress_receipt(
             }
             if expected_turn_id is not None or "expected_turn_id" in existing:
                 request["expected_turn_id"] = expected_turn_id
+            if image_fingerprints or "image_fingerprints" in existing:
+                request["image_fingerprints"] = image_fingerprints
             require_matching_replay(
                 existing,
                 identity="client_ingress_id",
@@ -114,6 +117,7 @@ def create_ingress_receipt(
             "status": "pending",
             "message": str(message),
             "active_turn_id": None,
+            **({"image_fingerprints": image_fingerprints} if image_fingerprints else {}),
             **(
                 {"expected_turn_id": _opaque_id(expected_turn_id, field="expected_turn_id")}
                 if expected_turn_id is not None

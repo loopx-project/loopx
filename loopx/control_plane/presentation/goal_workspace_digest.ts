@@ -21,6 +21,8 @@ export type DigestTodo = {
   status?: string | null;
   taskClass?: string | null;
   dependencies?: readonly string[];
+  resumeWhen?: string | null;
+  resumeReady?: boolean | null;
   ownerId?: string | null;
   completedAt?: string | null;
   /** Current goal_task_map depth, when that owner has been read. */
@@ -88,6 +90,7 @@ export type GoalWorkspaceDigest = {
     classes: Record<GoalWorkDisplayClass, number>;
     rows: Array<{ todoId: string; ownerId: string | null; displayClass: GoalWorkDisplayClass; prerequisiteIds: readonly string[] }>;
     groups: Array<{ ownerId: string | null; displayClass: GoalWorkDisplayClass; todoIds: string[] }>;
+    /** Filter lists for Overview and Tasks (`blocked` groups waiting, blocked and deferred rows; explicit blockers carry `displayClass === "blocked"` in `rows`). */
     rail: { needsYou: string[]; open: string[]; blocked: string[]; done: string[] };
     coverage: DigestCoverage;
     listedOpen: number;
@@ -134,6 +137,7 @@ function classifyOpenWork(
   if ((todo.dependencies ?? []).some(id => decisionIds.has(id))) return "needs_you";
   if (todo.status === "blocked") return "blocked";
   if (executionObserved && runningIds.has(todo.todoId)) return "running_observed";
+  if (todo.resumeWhen && todo.resumeReady === false) return "waiting_dependency";
   // Only a listed, unfinished prerequisite proves waiting; an unlisted one may be done.
   if ((todo.dependencies ?? []).some((id) => id !== todo.todoId && openIds.has(id))) return "waiting_dependency";
   return "open";
@@ -177,8 +181,8 @@ export function compileGoalWorkspaceDigest(input: GoalWorkspaceDigestInput): Goa
     || (left.ownerId ?? "\uffff").localeCompare(right.ownerId ?? "\uffff", "en"));
   const rail = {
     needsYou: rows.filter(row => row.displayClass === "needs_you").map(row => row.todoId),
-    open: rows.filter(row => ["running_observed", "open", "waiting_dependency"].includes(row.displayClass)).map(row => row.todoId),
-    blocked: rows.filter(row => row.displayClass === "blocked" || row.displayClass === "deferred").map(row => row.todoId),
+    open: rows.filter(row => row.displayClass === "running_observed" || row.displayClass === "open").map(row => row.todoId),
+    blocked: rows.filter(row => ["waiting_dependency", "blocked", "deferred"].includes(row.displayClass)).map(row => row.todoId),
     done: rows.filter(row => row.displayClass === "done").sort((left, right) =>
       (timeOf(byId.get(right.todoId)?.completedAt) ?? 0) - (timeOf(byId.get(left.todoId)?.completedAt) ?? 0)
       || left.todoId.localeCompare(right.todoId, "en")).map(row => row.todoId),

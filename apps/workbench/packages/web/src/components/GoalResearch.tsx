@@ -1,5 +1,6 @@
+import { ResearchUsageComparison } from './ResearchUsageComparison';
 import { ResearchTurnCosts } from './ResearchTurnCosts';
-import { GoalResearchTimeline } from './GoalResearchTimeline';
+import { ExecutionObservationRow, GoalResearchTimeline } from './GoalResearchTimeline';
 import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
 import { PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView } from '../loopx/acceptance';
 import type { LoopxGoal } from '../loopx/status';
@@ -232,6 +233,11 @@ function FindingCard({ finding }: { finding: ExploreFindingEntry }) {
         </div>
       </header>
       {finding.summary && <p className="goal-research-card-summary">{finding.summary}</p>}
+      {finding.executionObservation && (
+        <dl className="goal-research-provenance-grid">
+          <ExecutionObservationRow observation={finding.executionObservation} />
+        </dl>
+      )}
       {finding.blockedReason && (
         <p className="goal-research-blocked">{t('loopx.research.blockedLabel')}: {finding.blockedReason}</p>
       )}
@@ -258,6 +264,11 @@ function FindingCard({ finding }: { finding: ExploreFindingEntry }) {
                   </div>
                 </header>
                 {rev.summary && <p className="goal-research-card-summary">{rev.summary}</p>}
+                {rev.executionObservation && (
+                  <dl className="goal-research-provenance-grid">
+                    <ExecutionObservationRow observation={rev.executionObservation} />
+                  </dl>
+                )}
                 {rev.blockedReason && (
                   <p className="goal-research-blocked">{t('loopx.research.blockedLabel')}: {rev.blockedReason}</p>
                 )}
@@ -997,7 +1008,7 @@ export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { ma
         secondaryAction={
           props.machineAvailable === false
             ? null
-            : <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} />
+            : <><ResearchUsageComparison token={props.token} goalId={props.goalId} /><ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} /></>
         }
       />
     </>

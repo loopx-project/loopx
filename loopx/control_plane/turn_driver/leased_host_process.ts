@@ -119,7 +119,7 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
   const clearTimers = () => {
     clearTimeout(renewalTimer); clearTimeout(expiryTimer);
   };
-  const schedule = () => {
+  const schedule = (afterRenewal: boolean) => {
     clearTimers();
     const remaining = (provedExpiry ?? 0) - leaseTime();
     if (remaining <= 0) { lose("proved_deadline_elapsed", "deadline"); return; }
@@ -128,6 +128,11 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
     // A returned Host still needs final proof under the latest proved expiry.
     // Only periodic renewal ends at Host return; expiry supervision does not.
     if (finished) return;
+    // Admission or a periodic proof can cross the lease midpoint.
+    // Do not spend half the remaining recovery window waiting again. After
+    // renewal keep the bounded cadence even for second-rounded short leases.
+    const halfRemaining = Math.floor(remaining / 2);
+    const untilMidpoint = Math.ceil(remaining - context.ttl_seconds * 500);
     renewalTimer = setTimeout(() => {
       pending = (async () => {
         try {
@@ -152,16 +157,16 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
           const observed = currentProof(await cli(context.read_argv));
           if (renew && leaseVersion(observed) <= leaseVersion(lease)) throw new LeaseSupervisionFailure("renewal_not_advanced");
           lease = observed;
-          schedule();
+          schedule(renew);
         } catch (error) { reject(error, "renewal"); }
       })();
-    }, Math.max(1, Math.min(30_000, Math.floor(remaining / 2))));
+    }, Math.max(1, Math.min(30_000, halfRemaining, afterRenewal ? halfRemaining : untilMidpoint)));
   };
   try {
     // No Host input or process launch precedes current execution readback.
     try {
       lease = currentProof(await cli(context.read_argv));
-      schedule();
+      schedule(false);
     } catch (error) { reject(error, "initial_proof"); }
     // The CLI's TERM adapter unwinds the nested Host transport (bounded at
     // five seconds). Allow that acknowledgement before a forced group kill.

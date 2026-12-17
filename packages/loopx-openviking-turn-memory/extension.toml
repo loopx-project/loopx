@@ -1,0 +1,16 @@
+schema_version = "loopx_extension_manifest_v0"
+id = "openviking-turn-memory"
+version = "1.0.0"
+requires_loopx_api = ">=1,<2"
+permissions = ["turn_memory.recall", "turn_memory.capture"]
+
+[runtime]
+protocol = "turn_memory_provider_v1"
+entrypoint = "loopx-openviking-turn-memory"
+doctor_args = ["--doctor"]
+required_permissions = ["turn_memory.recall", "turn_memory.capture"]
+timeout_seconds = 5
+
+[[implements]]
+capability_id = "turn-memory"
+protocol = "turn_memory_provider_v1"

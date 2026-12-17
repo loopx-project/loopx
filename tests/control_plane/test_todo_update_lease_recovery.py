@@ -380,3 +380,132 @@ def test_blocked_edit_recovers_by_separate_lifecycle_before_execution(
         "--task-lease-idempotency-key", "fresh-execution", "--task-lease-expected-version", version)["ok"]
     assert snapshot()["todos"][0]["note"] == "Reviewed note"
     cli("task-lease", "release", "--owner", "agent-a", "--idempotency-key", "fresh-execution", "--expected-version", version)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    ("registered_agents", "expected_reason_code"),
+    [
+        ([], None),
+        (["agent-a"], "actor_required"),
+    ],
+)
+def test_actorless_hard_lease_cli_recovery_across_update_complete_and_supersede(
+    tmp_path: Path,
+    provider: str,
+    registered_agents: list[str],
+    expected_reason_code: str | None,
+) -> None:
+    registry, runtime, state = promoted_create_fixture(
+        tmp_path,
+        provider=provider,
+        handoff_mode="hard_lease",
+        registered_agents=registered_agents,
+    )
+    created = add_goal_todo(
+        registry_path=registry,
+        goal_id="goal-a",
+        role="agent",
+        text="Track merged upstream PRs",
+    )
+    todo_id = created["todo_id"]
+    state.unlink()
+
+    def cli(*args: str, ok: bool = True) -> dict:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                *args,
+                "--goal-id",
+                "goal-a",
+                "--todo-id",
+                todo_id,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        payload = json.loads(completed.stdout)
+        assert (completed.returncode == 0) is ok, (payload, completed.stderr)
+        return payload
+
+    def snapshot() -> dict:
+        result = read_canonical_todos_if_promoted(
+            runtime_root=runtime, goal_id="goal-a", include_leases=True
+        )
+        assert result is not None
+        return result
+
+    before = snapshot()
+    for command_args in (
+        ("todo", "update", "--note", "Updated note"),
+        ("todo", "complete"),
+        ("todo", "supersede", "--reason", "Merged upstream"),
+    ):
+        if not registered_agents:
+            preview = cli(*command_args, "--dry-run")
+            assert preview["ok"] is True
+            assert "recovery" not in preview
+            assert snapshot() == before
+            continue
+        for dry_args in (("--dry-run",), ()):
+            rejected = cli(*command_args, *dry_args, ok=False)
+            assert rejected["error_code"] == "handoff_mode_requires_lease"
+            assert rejected["handoff_mode"] == "hard_lease"
+            recovery = rejected["recovery"]
+            assert recovery["action"] == "resolve_acquire_rejection"
+            assert recovery["reason_code"] == expected_reason_code
+            assert recovery["execution_authority_granted"] is False
+            assert "--agent-id" in recovery["reason"]
+            assert snapshot() == before
+
+    # Explicit stale proof must not trigger actorless missing-proof recovery on terminal commands.
+    stale_complete = cli(
+        "todo",
+        "complete",
+        "--task-lease-idempotency-key",
+        "stale-proof",
+        "--task-lease-expected-version",
+        "1",
+        ok=False,
+    )
+    assert stale_complete["error_code"] == "handoff_mode_requires_lease"
+    assert "recovery" not in stale_complete
+    assert snapshot() == before
+
+    # The quiescent policy switch must preserve unscoped completion.
+    if not registered_agents:
+        switched = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "handoff-mode",
+                "set",
+                "--goal-id",
+                "goal-a",
+                "--mode",
+                "soft_claim",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        assert switched.returncode == 0, switched.stdout + switched.stderr
+        completed = cli("todo", "complete")
+        assert completed["ok"] is True
+        assert snapshot()["todos"][0]["status"] == "done"

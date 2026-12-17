@@ -14,7 +14,7 @@ import subprocess
 from typing import Any
 from urllib.parse import urlsplit
 
-from .update_artifact import resolve_artifact, target_direction
+from .update_artifact import SHA, resolve_artifact, target_direction
 from ..activation_qualification import runtime_activation_qualification
 from ..python_install_owner import SPLIT_UPDATE_GUIDANCE
 
@@ -115,6 +115,28 @@ def install_python_package(
     return result
 
 
+def _blocked_direction_reason(direction: str, *, current: object) -> str:
+    if direction == "behind":
+        return (
+            "Target revision is older than the installed commit (downgrade); "
+            "inspect it and explicitly use --allow-downgrade if a downgrade is intended"
+        )
+    if direction == "diverged":
+        return (
+            "Target revision diverged from the installed commit; "
+            "inspect both revisions and explicitly use --allow-downgrade if switching histories is intended"
+        )
+    if not isinstance(current, str) or not SHA.fullmatch(current):
+        return (
+            "Installed release manifest has no full source commit SHA to verify lineage; "
+            "inspect the target and explicitly use --allow-downgrade if intended"
+        )
+    return (
+        "Target lineage could not be verified against GitHub (API unavailable, rate-limited, or commit unknown); "
+        "retry online, authenticate GitHub CLI (`gh auth login`), or explicitly use --allow-downgrade after inspecting the target"
+    )
+
+
 def prepare_target(payload: dict[str, Any], *, freshness: dict, resolve_remote: bool,
                    allow_downgrade: bool) -> dict[str, Any]:
     if payload["install_lifecycle"]["owner"] != "loopx_release_snapshot" or not payload["install_lifecycle"]["loopx_apply_supported"]:
@@ -161,7 +183,7 @@ def prepare_target(payload: dict[str, Any], *, freshness: dict, resolve_remote: 
     # Never infer direction from SHA ordering, release age or UI timestamps.
     if target and direction not in {"ahead", "identical"} and not allow_downgrade and (
         source["distribution"] == "runtime" or payload["execute_requested"]):
-        reason = "Target is older, diverged or its lineage is unverified; inspect it and explicitly use --allow-downgrade if intended"
+        reason = _blocked_direction_reason(direction, current=current)
     if resolve_remote and reason:
         source["target_status"] = "blocked"
         payload["plan"].update(apply_supported=False, blocked_reason=reason, mutates_release_install=False)

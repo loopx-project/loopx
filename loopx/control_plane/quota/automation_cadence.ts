@@ -97,6 +97,37 @@ async function load(path: string, goal: string): Promise<Store> {
 function applicable(r: Rule, s: Scope): boolean {
   return r.agent_id === null || (r.agent_id === s.agent_id && (r.automation_id === null || r.automation_id === s.automation_id));
 }
+/** Validate an agent-scoped cadence observation without reading or reserving a start. */
+export function requireAgentCadenceReadback(value: unknown, recipient: JsonObject): JsonObject {
+  function ensure(condition: unknown, message: string): asserts condition {
+    if (!condition) throw new EffectRuntimeRequestError(message);
+  }
+  const row = requireJsonObject(value, "automation cadence observation");
+  ensure(row.goal_id === recipient.goal_id && row.agent_id === recipient.agent_id && row.automation_id === null,
+    "automation cadence observation belongs to another Agent scope");
+  const eligibility = requireAutomationCadenceEligibility(row.eligibility);
+  const unavailable = eligibility.state === "unavailable";
+  if (unavailable) {
+    ensure(row.configuration_revision === null && row.min_interval_minutes === null,
+      "unavailable automation cadence observation cannot claim policy values");
+  } else {
+    for (const [field, label] of [
+      ["configuration_revision", "automation cadence configuration revision"],
+      ["min_interval_minutes", "automation cadence minimum interval"],
+    ] as const) {
+      const number = requireInteger(row[field], label);
+      ensure(Number.isSafeInteger(number) && number >= 0, `${label} must be a non-negative safe integer`);
+    }
+    ensure(Number(row.min_interval_minutes) <= 525600, "automation cadence minimum interval exceeds one year");
+  }
+  return {
+    goal_id: recipient.goal_id, agent_id: recipient.agent_id, automation_id: null,
+    configuration_revision: unavailable ? null : Number(row.configuration_revision),
+    min_interval_minutes: unavailable ? null : Number(row.min_interval_minutes),
+    eligibility,
+  };
+}
+
 export function requireAutomationCadenceEligibility(value: unknown): AutomationCadenceEligibility {
   const row = requireJsonObject(value, "automation cadence eligibility");
   const state = requireStringLiteral(row.state,

@@ -90,7 +90,7 @@ type Trigger = { run_count: number; threshold: number; agent_id: string | null }
   | { kind: "typed_progress_repeat"; schema_version: "typed_progress_observation_v0";
       progress_baseline: JsonObject; progress_fingerprint: string;
       latest_generated_at: string; oldest_counted_generated_at: string }
-  | { kind: "periodic_review_due"; section: "run_history"; text: string;
+  | { kind: "periodic_review_due"; section: "run_history"; text: string; todo_id?: string;
       latest_generated_at: string; oldest_counted_generated_at: string }
   | { kind: "blocked_successor_no_progress_repeat"; section: "run_history";
       frontier_identity: string; monitor_target_id: string; latest_generated_at: string }
@@ -264,7 +264,9 @@ function progressTrigger(runs: readonly Run[], request: Request): Trigger | null
     latest_generated_at: first.generatedAt, oldest_counted_generated_at: observed.at(-1)!.generatedAt,
   };
 }
-function periodicTrigger(runs: readonly Run[], request: Request, qualified?: ReadonlySet<string>): Trigger | null {
+function periodicTrigger(
+  runs: readonly Run[], request: Request, qualified?: ReadonlySet<string>,
+): Trigger | null {
   const durable: Run[] = [];
   // Monitor liveness and unsuccessful replan records are durable observations,
   // not work for another periodic review. Counting a no-op would let a review

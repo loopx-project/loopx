@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ...control_plane.content_digest import BARE_SHA256_PATTERN as _BARE_SHA256_RE
 from ..issue_fix.github_public import _REPO_PATTERN as _REPO_SLUG_RE
 from .builtins import build_builtin_machine_configuration_registry
 from .contract import MachineConfigurationNamespace
@@ -366,7 +367,6 @@ def _resolve_pack_git_head(local_dir: Path) -> str | None:
 
 _MANIFEST_V2_SCHEMA_VERSION = "domain_verify_tree_pack_manifest_v2"
 _DISCOVERY_PATTERN_RE = re.compile(r"^[A-Za-z0-9_.*-]+$")
-_BARE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _is_safe_rel_subpath(raw_path: object) -> str | None:

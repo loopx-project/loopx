@@ -32,6 +32,29 @@
   --z-pet: 46;
   --z-desk-menu: 72;
   --radius-xs: 4px;
+  /* The Goal reader and directory share one paper and three state tints. */
+  --goal-paper: light-dark(#fff, #1e2127);
+  --goal-canvas: light-dark(#f8f9fa, #15171b);
+  --goal-line: light-dark(#e5e7eb, #30343c);
+  --goal-text: light-dark(#181b21, #f2f4f8);
+  --goal-body: light-dark(#414956, #c9cfda);
+  --goal-dim: light-dark(#69717e, #a0a9ba);
+  --goal-wash: light-dark(#f7f7fa, #24272f);
+  --goal-violet: light-dark(#6858ad, #b9adff);
+  --goal-teal: light-dark(#297973, #88d9ce);
+  --goal-amber: light-dark(#b7670c, #ffbd70);
+  --goal-green: light-dark(#16815e, #69d6ad);
+  --goal-mist: light-dark(#f8f7fc, #222335);
+  --goal-sky-work: light-dark(#f1eff9, #1a1b26);
+  --goal-mist-decision: light-dark(#fffbf5, #342d25);
+  --goal-sky-decision: light-dark(#faf0de, #28231e);
+  --goal-mist-idle: light-dark(#f5faf9, #1f3233);
+  --goal-sky-idle: light-dark(#e4f2f0, #19272b);
+  --goal-ridge-work: #9180cc;
+  --goal-ridge-decision: #d39b52;
+  --goal-ridge-idle: #609f9c;
+  --goal-radius: 16px;
+  --goal-shadow: 0 2px 5px #15153104, 0 6px 22px #15153103;
   --desk-clear: transparent;
   --desk-dot: color-mix(in srgb, var(--border-strong) 65%, transparent);
   --desk-bg: color-mix(in srgb, var(--sidebar) 70%, var(--bg));
@@ -4000,6 +4023,102 @@ a.pop-item {
   overflow-wrap: anywhere;
 }
 
+.attached-records { max-width: var(--content-w); margin: 12px auto; }
+.attached-tools, .attached-tools form { display: flex; align-items: center; gap: 4px; }
+.attached-tools {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding-block: 6px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+}
+.attached-tools form { flex: 1; }
+.attached-tools input { flex: 1; min-width: 0; font-size: 16px; background: transparent; color: var(--text); border: none; }
+.attached-tools > span { margin-inline-end: auto; color: var(--text); font-weight: 550; }
+.attached-tools .ghost { padding-inline: 7px; font-size: 12px; }
+.managed-route { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; min-width: 0; overflow-wrap: anywhere; }
+.managed-route + button { flex-shrink: 0; white-space: nowrap; }
+.managed-session-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  box-shadow: 0 -16px var(--bg);
+  max-block-size: 42dvh;
+  overflow-y: auto;
+  container-type: inline-size;
+}
+.managed-session-tools .original-managed-bar {
+  grid-column: 1 / -1;
+  gap: 4px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.managed-session-tools > .ghost,
+.managed-session-tools .original-managed-actions > button { min-inline-size: 5.5em; }
+.managed-session-tools .original-managed-actions { gap: 4px 16px; }
+.managed-session-tools .original-managed-actions > button { margin-inline-start: auto; }
+.managed-session-tools .original-route-tag { max-width: 100%; }
+.managed-session-tools .original-route-tags { flex-basis: 100%; }
+.managed-session-tools .original-continuation-note { flex: 1 1 15rem; min-width: 0; }
+.managed-session-tools .goal-failure { margin: 0; }
+@container (max-width: 35rem) {
+  .managed-session-tools .original-continuation-note { order: 1; flex-basis: 100%; }
+}
+@media (max-height: 390px) {
+  .managed-session-tools { position: static; max-block-size: none; }
+}
+.attached-history .row .ghost { align-self: flex-start; margin-top: 8px; }
+.attached-history .row.user .ghost { align-self: flex-end; }
+.attached-history .original-messages { grid-template-columns: minmax(0, 1fr); margin-top: 0; }
+.receiver-reply-slot:empty { display: none; }
+.receiver-reply-slot .original-composer { margin: 0; max-height: 42dvh; overflow-y: auto; }
+.receiver-reply-slot .original-composer textarea { font-size: 16px; }
+.original-reply-access {
+  padding-block: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.attached-history > .ghost { align-self: center; }
+.handoff-details summary,
+.original-prior-error summary { cursor: pointer; font-size: 13px; }
+.original-prior-error summary { color: var(--muted); }
+.handoff-details pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.agent-handoff { max-height: 92dvh; overflow: auto; }
+.original-continuation-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.original-continuation-note button { text-decoration: underline; }
+.agent-handoff-content { min-height: 164px; }
+.agent-handoff-content[aria-busy='true'] { display: grid; place-items: center; color: var(--muted); font-size: 14px; }
+.agent-handoff-row,
+.agent-handoff-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 41px;
+  font-size: 14px;
+}
+.agent-handoff-row > span, .agent-handoff-source > span { color: var(--muted); flex-shrink: 0; }
+.agent-handoff-row > strong { font-weight: 550; overflow-wrap: anywhere; text-align: end; }
+.agent-handoff-row > time { text-align: end; font-variant-numeric: tabular-nums; }
+.agent-handoff-row .ghost { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; margin-inline-end: -8px; }
+.agent-handoff-row:nth-child(2) { border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-bottom: 6px; }
+.agent-handoff-cadence { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.agent-handoff-content > .agent-handoff-cadence { margin-top: -4px; }
+.agent-handoff-note, .agent-handoff p[role='alert'] { margin: 12px 0 16px; font-size: 13px; line-height: 1.55; color: var(--muted); }
+.agent-handoff p[role='alert'] { color: var(--danger); }
+.agent-handoff-source { justify-content: center; flex-wrap: wrap; padding: 14px 8px max(14px, env(safe-area-inset-bottom)); }
+
 .dialog-field {
   display: block;
   margin: 12px 0 18px;
@@ -4479,7 +4598,6 @@ input.picker-search {
 }
 
 .thread-row:hover .row-more,
-.thread-row:focus-within .row-more,
 .group-head-row:hover .row-more,
 .group-head-row:focus-within .row-more,
 .row-more:focus-visible {
@@ -7556,6 +7674,38 @@ div.file-card:hover { background: var(--surface); }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Several waiting messages collapse to this one row on a phone; the count is the detail at a glance. */
+.queue-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  text-align: left;
+}
+
+.queue-summary svg {
+  flex: none;
+  margin-left: auto;
+  color: var(--faint);
+}
+
+@media (max-width: 640px) {
+  /* Expanded, the queue scrolls inside the composer instead of pushing the conversation away. */
+  .queue.queue-expanded {
+    max-height: min(34dvh, 300px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
 }
 
 .model-queue-item {
@@ -15907,6 +16057,14 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .access-block { margin: 0 0 22px; }
 .access-block h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
 .access-quiet { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.access-local { margin-bottom: 22px; }
+.access-local .primary { margin-bottom: 10px; }
+.access-local .access-location { margin-top: 10px; }
+.access-file-path { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; margin-block: 6px; }
+.access-file-path code { font-size: 13px; overflow-wrap: anywhere; user-select: all; }
+.access-file-path button { max-width: 100%; white-space: normal; }
+.access-help summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.access-help p { margin-top: 6px; }
 .access-token-form { display: flex; gap: 8px; }
 .access-token-form input {
   flex: 1;
@@ -15948,7 +16106,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 }
 .access-links li:last-child { border-bottom: 0; }
 .access-links li.revoked, .access-links li.expired { color: var(--faint); }
-.access-links .ghost { min-height: 28px; padding: 0 10px; font-size: 12px; }
+.access-links .ghost { flex-shrink: 0; min-height: 28px; padding: 0 10px; font-size: 12px; }
 .access-links .ghost.danger { color: var(--danger); }
 
 .steward-signal-entry { align-self: center; flex: none; margin: 6px 12px; }

@@ -451,7 +451,8 @@ def test_private_conversation_http_api_persists_and_projects_executor_model(
                 "available": True,
                 "adapter_kind": "antigravity_ls",
                 "trust_scope": "read_only",
-            }
+            },
+            {"agent_id": "codex", "available": True},
         ],
     )
     monkeypatch.setattr(
@@ -461,8 +462,10 @@ def test_private_conversation_http_api_persists_and_projects_executor_model(
     monkeypatch.setattr(goal_topic_runtime, "_active_profile_configs", lambda snapshot: {})
 
     class _DummyRuntime:
+        refreshes = 0
+
         def refresh(self) -> None:
-            return None
+            self.refreshes += 1
 
         def health_snapshot(self) -> dict[str, Any]:
             return {}
@@ -538,6 +541,41 @@ def test_private_conversation_http_api_persists_and_projects_executor_model(
         assert row["grant"] == "workspace_write"
         assert row["executor_model"] == "gemini-4-neon-high"
         assert row["executor_reasoning_effort"] == "high"
+
+        # Both editors saw this version. B commits after A's settings check.
+        endpoint = "/api/chat/lark/private-conversations?response=minimal"
+        edit = {
+            "app_ref": "personal-assistant",
+            "project_ref": project_ref,
+            "executor_endpoint_id": "codex",
+            "context_kind": "project",
+            "project_grant": "workspace_write",
+            "executor_model": "window-b",
+            "executor_reasoning_effort": "high",
+            "binding_id": row["binding_id"],
+            "revision": settings["revision"],
+        }
+        assert _req("POST", endpoint, edit) == (200, {"ok": True})
+        status, saved = _req("GET", "/api/chat/lark/private-conversations?view=settings")
+        assert status == 200
+        assert saved["revision"] == settings["revision"] + 1
+        winner, = saved["connections"]
+        assert winner["binding_id"] != edit["binding_id"]
+        assert winner["executor_model"] == "window-b"
+        assert winner["grant"] == "workspace_write"
+        persisted = bindings.path.read_bytes()
+        latest = {**edit, "binding_id": winner["binding_id"], "revision": saved["revision"]}
+        for stale in (edit, {**edit, "binding_id": winner["binding_id"]},
+                      {**edit, "revision": saved["revision"]}, {**latest, "project_grant": "workspace_read"}):
+            status, conflict = _req("POST", endpoint, {**stale, "executor_model": "window-a"})
+            assert status == 409
+            assert conflict["error_code"] == "conversation_binding_conflict"
+        for missing in ("revision", "binding_id", "executor_model", "executor_reasoning_effort"):
+            assert _req("POST", endpoint, {k: v for k, v in latest.items() if k != missing})[0] == 400
+        for malformed in (False, -1, "2", None):
+            assert _req("POST", endpoint, {**latest, "revision": malformed})[0] == 400
+        assert bindings.path.read_bytes() == persisted
+        assert server.lark_goal_topic_runtime.refreshes == 2
     finally:
         server.shutdown()
         server.server_close()

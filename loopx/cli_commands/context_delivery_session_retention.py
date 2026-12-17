@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -50,6 +51,7 @@ AUXILIARY_TOP_LEVEL_PREFIXES: tuple[str, ...] = ("manager-context-",)
 SESSION_CONTINUITY_MARKERS: tuple[str, ...] = ("session.json", "claim-source.json", "lock")
 DEFAULT_KEEP_RECENT_PER_SESSION_PREFIX = 16
 DEFAULT_CHECKPOINT_SWEEP_INTERVAL_SECONDS = 30.0
+_LOG = logging.getLogger(__name__)
 
 
 def effective_sweep_interval(
@@ -144,8 +146,12 @@ def maybe_prune_for_capture_location(
         maybe_prune_context_delivery_root(
             prune_root, runtime_root=inferred_runtime, protected_names=protected_names
         )
-    except Exception:  # noqa: BLE001 - best-effort pre-allocation pruning never blocks IO.
-        pass
+    except Exception as exc:  # noqa: BLE001 - best-effort pre-allocation pruning never blocks IO.
+        _LOG.debug(
+            "Best-effort capture-location context-delivery pruning failed: %s",
+            type(exc).__name__,
+            exc_info=True,
+        )
 
 
 def _empty_candidate_dir(

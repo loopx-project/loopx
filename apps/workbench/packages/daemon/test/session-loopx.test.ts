@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -87,7 +88,7 @@ after(() => server.close());
 interface Fixture { id: string; text: string; ageMs?: number; originator?: string; cwd?: string }
 
 /** Four kinds of conversation, as session files the fake agent reads back. */
-function world(fixtures: Fixture[]) {
+function world(fixtures: Fixture[], duringImport?: () => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'loopx-sessions-files-'));
   const files = new Map<string, string>();
   for (const f of fixtures) {
@@ -116,11 +117,13 @@ function world(fixtures: Fixture[]) {
     threadOfSession: (agent: string, id: string) => threads.get(`${agent}/${id}`) ?? null,
     importSession: async ({ agent, sessionId }: { agent: string; sessionId: string }) => {
       imports.push(sessionId);
+      if (duringImport) await duringImport();
       const thread = { id: `thread-${sessionId}`, agent, cwd: fixtures.find((f) => f.id === sessionId)?.cwd ?? goalRoot };
       threads.set(`${agent}/${sessionId}`, thread);
       return thread;
     },
     announceLoopx: () => {},
+    observeActivity: () => {},
     autoHandover: { setOverride: () => {} },
   } as never);
   const local: LocalSessions = new LocalSessions({
@@ -139,6 +142,83 @@ const four: Fixture[] = [
   { id: 's-gone', text: bootstrap('missing') },
   { id: 's-plain', text: 'fix the build', originator: 'codex_cli_rs' },
 ];
+
+test('Workbench thread ids stay out of the native lookup and cannot be re-imported from a stale scan', async () => {
+  const { service, imports } = world([]);
+  const goalId = 'g-core';
+  service.bindings.set('local', { goalId, goalAgentId: 'codex', managedAgentId: null,
+    goalInstanceId: null, workspace: goalRoot, permission: 'read_only', basis: 'workbench', source: 'join' });
+  coreBindings.push({ host_surface: 'workbench', session_id: 'local', goal_id: goalId, agent_id: 'codex' });
+  try {
+    assert.equal((await service.lookup().bindings()).has('local'), false);
+    const session = { agent: 'codex', updatedAt: null, cwd: goalRoot };
+    const info = { goalId, goalTitle: 'Goal', basis: 'core' as const };
+    await service.syncSessions([
+      { ...session, sessionId: 'local', loopx: { ...info, source: 'codex-app' } },
+      { ...session, sessionId: 'stale', loopx: { ...info, source: 'workbench' } },
+    ]);
+    assert.deepEqual(imports, []);
+    assert.deepEqual(service.bindings.threadsOf(goalId), ['local']);
+  } finally { coreBindings.pop(); }
+});
+
+const discoveredSession = {
+  agent: 'codex', sessionId: 's-late', updatedAt: null,
+  loopx: { goalId: 'g-text', goalTitle: 'Discovered', basis: 'content' as const, source: 'bootstrap' },
+};
+
+test('a delayed session scan preserves an explicit Goal attachment made during registry lookup', async () => {
+  const { service, threads } = world([]);
+  threads.set('codex/s-late', { id: 'local', agent: 'codex', cwd: goalRoot });
+  const scan = service.syncSessions([discoveredSession]);
+  const attached = {
+    goalId: 'g-core', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'ginst_' + 'a'.repeat(32),
+    workspace: goalRoot, permission: 'read_only' as const, basis: 'workbench' as const, source: 'promote_attach',
+  };
+  service.bindings.set('local', attached);
+  await scan;
+  assert.deepEqual(service.bindings.get('local'), attached);
+  assert.deepEqual(service.bindings.threadsOf('g-text'), []);
+});
+
+test('a Workbench id claimed during discovery cannot also identify a native session', async () => {
+  const { service, threads } = world([]);
+  threads.set('codex/s-late', { id: 'local', agent: 'codex', cwd: goalRoot });
+  const scan = service.syncSessions([discoveredSession]);
+  service.bindings.set('s-late', {
+    goalId: 'g-core', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null,
+    workspace: goalRoot, permission: 'read_only', basis: 'workbench', source: 'join',
+  });
+  await scan;
+  assert.equal(service.bindings.get('local'), null);
+});
+
+test('a delayed session scan skips a replaced thread until a new scan observes the owner', async () => {
+  const { service, threads } = world([]);
+  threads.set('codex/s-late', { id: 'old', agent: 'codex', cwd: goalRoot });
+  const scan = service.syncSessions([discoveredSession]);
+  threads.set('codex/s-late', { id: 'new', agent: 'codex', cwd: goalRoot });
+  await scan;
+  assert.deepEqual(service.bindings.entries(), []);
+  await service.syncSessions([discoveredSession]);
+  assert.deepEqual(service.bindings.threadsOf('g-text'), ['new']);
+});
+
+test('session discovery respects Core ownership learned while importing history', async () => {
+  const { service, imports } = world([], async () => {
+    coreManagedUpstreams.push({ session_id: 's-late' });
+    await service.lookup().bindings();
+  });
+  try {
+    await service.lookup().bindings();
+    await service.syncSessions([discoveredSession]);
+    assert.deepEqual(imports, ['s-late']);
+    assert.ok(service.coreManagedUpstreamIds().has('s-late'));
+    assert.deepEqual(service.bindings.entries(), []);
+  } finally {
+    coreManagedUpstreams.pop();
+  }
+});
 
 test('a scan recognises core-bound, heartbeat-text, deleted-Goal and ordinary sessions', async () => {
   coreBindings.length = 0;
@@ -635,7 +715,7 @@ function createPiEnrichWorld(sessions: Array<{ uuid: string; lines: string[]; ti
 
 test('Pi loopx_goal_activate with paired structured ok: true toolResult classifies as Loop (basis: content, source: activation)', async () => {
   coreBindings.length = 0;
-  const uuid = '01a2608e-dc8e-7067-b37e-222222222221';
+  const uuid = randomUUID();
   const { local } = createPiEnrichWorld([
     {
       uuid,
@@ -663,8 +743,8 @@ test('Pi loopx_goal_activate with paired structured ok: true toolResult classifi
 
 test('Pi loopx_goal_activate with paired structured ok: false toolResult stays an ordinary session even for a registered Goal', async () => {
   coreBindings.length = 0;
-  const uuidRejected = '01a2608e-dc8e-7067-b37e-222222222222';
-  const uuidError = '01a2608e-dc8e-7067-b37e-222222222223';
+  const uuidRejected = randomUUID();
+  const uuidError = randomUUID();
   const { local } = createPiEnrichWorld([
     {
       uuid: uuidRejected,
@@ -702,9 +782,9 @@ test('Pi loopx_goal_activate with paired structured ok: false toolResult stays a
 
 test('Pi loopx_goal_activate with missing or truncated toolResult stays ordinary unless an authoritative Core binding is present', async () => {
   coreBindings.length = 0;
-  const uuidMissing = '01a2608e-dc8e-7067-b37e-222222222224';
-  const uuidTruncated = '01a2608e-dc8e-7067-b37e-222222222225';
-  const uuidCoreWins = '01a2608e-dc8e-7067-b37e-222222222226';
+  const uuidMissing = randomUUID();
+  const uuidTruncated = randomUUID();
+  const uuidCoreWins = randomUUID();
   const { local, keys } = createPiEnrichWorld([
     {
       uuid: uuidMissing,
@@ -763,12 +843,12 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   mkdirSync(piSessionDir, { recursive: true });
   mkdirSync(join(goalRoot, '.loopx', 'pi'), { recursive: true });
 
-  const uuidCore = '01a2608e-dc8e-7067-b37e-84727cbb0e6a';
-  const fileCore = join(piSessionDir, `2026-12-10T15-25-05-038Z_${uuidCore}.jsonl`);
+  const uuidCore = randomUUID();
+  const fileCore = join(piSessionDir, `2026-12-10T15-00-00-000Z_${uuidCore}.jsonl`);
   writeFileSync(fileCore, `${JSON.stringify({ type: 'session', version: 3, id: uuidCore, cwd: goalRoot })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'continue' }] } })}\n`);
   const keyCore = piSessionKey(fileCore);
 
-  const uuidBridge = '01a2608e-dc8e-7067-b37e-111111111111';
+  const uuidBridge = randomUUID();
   const fileBridge = join(piSessionDir, `2026-12-10T16-00-00-000Z_${uuidBridge}.jsonl`);
   writeFileSync(fileBridge, `${JSON.stringify({ type: 'session', version: 3, id: uuidBridge, cwd: goalRoot })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'check bridge' }] } })}\n`);
   const keyBridge = piSessionKey(fileBridge);
@@ -789,7 +869,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
     session_id: keyCore,
     goal_id: 'g-core',
     goal_title: 'LoopX Core Goal',
-    agent_id: 'edgebench-analysis-20261004',
+    agent_id: 'sample-validation-agent',
   });
 
   const piAdapter = new PiRpcAdapter(['pi'], { PI_CODING_AGENT_DIR: piConfigDir });
@@ -817,6 +897,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
       return thread;
     },
     announceLoopx: (id: string) => announced.push(id),
+    observeActivity: () => {},
     autoHandover: { setOverride: () => {} },
   } as never);
   const local = new LocalSessions({
@@ -836,7 +917,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   assert.equal(coreRow.loopx?.basis, 'core');
   assert.equal(coreRow.loopx?.source, 'pi');
   assert.equal(coreRow.loopx?.goalId, 'g-core');
-  assert.equal(coreRow.loopx?.agentId, 'edgebench-analysis-20261004');
+  assert.equal(coreRow.loopx?.agentId, 'sample-validation-agent');
 
   const bridgeRow = local.find(uuidBridge)!;
   assert.equal(bridgeRow.loopx?.basis, 'content');
@@ -847,7 +928,7 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   const bound = service.binding('thread-bench-pi');
   assert.equal(bound?.goalId, 'g-core');
   assert.equal(bound?.goalAgentId, 'pi');
-  assert.equal(bound?.managedAgentId, 'edgebench-analysis-20261004');
+  assert.equal(bound?.managedAgentId, 'sample-validation-agent');
   assert.ok(announced.includes('thread-bench-pi'));
 
   const importedBridgeThread = threads.get(`pi/${uuidBridge}`);
@@ -856,4 +937,20 @@ test('Pi sessions match Core path-digested bindings and .loopx/pi bridge state t
   assert.equal(bridgeBound?.goalId, 'g-text');
   assert.equal(bridgeBound?.goalAgentId, 'pi');
   assert.equal(bridgeBound?.managedAgentId, 'bench-seat-bridge');
+});
+
+test('an imported conversation only inherits defaults from the registered project', async () => {
+  for (const workspace of [root, goalRoot]) {
+    const { local, service } = world([{ id: 's-text', text: bootstrap('g-text') }]);
+    service.bindings.set('earlier', {
+      goalId: 'g-text', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'one',
+      workspace, permission: 'workspace_auto', basis: 'workbench', source: 'join',
+    });
+    await local.scan();
+    const imported = service.bindings.get('thread-s-text')!;
+    assert.equal(imported.workspace, goalRoot);
+    assert.equal(imported.permission, workspace === goalRoot ? 'workspace_auto' : 'read_only');
+    assert.equal(imported.goalInstanceId, workspace === goalRoot ? 'one' : null);
+    assert.equal(imported.managedAgentId, workspace === goalRoot ? 'writer' : null);
+  }
 });

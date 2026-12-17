@@ -86,16 +86,46 @@ Chat opens a completed return taller than its viewport at the beginning of the
 answer. Live output and explicit scrolling to the latest message keep their
 existing behavior; opening the complete answer remains a separate reading choice.
 
+### Optional delegation follow-through
+
+A manager can review outgoing requests during normal planning with
+`loopx_manager_read` or `loopx_context_read` using `view=handoffs`. Supply
+`goal_id` for one authorized Goal or omit it for the permitted portfolio.
+`manager-inbox status` also projects the current receipt, linked work,
+remaining work and follow-through for a receiver. Reads run no model and
+create no reminders. A linked reference alone never verifies acceptance.
+
+For scheduled observation, opt in to the existing
+`steward-delegation-followthrough` monitor on the original Steward conversation.
+Its single Todo checks that conversation's authorized requests together.
+The standard pack leaves this watch off on first setup and preserves existing
+choices. Pause the Todo to stop scheduled follow-up. Goal continuation,
+delivery and original-conversation returns run independently.
+
+Both routes use the current request revision and stall phase. When warranted,
+a manager can supply just `goal_id`, `agent_id` and the observed `followup_key`
+in `context_handoff`. This rechecks delivery permission, the original route,
+current activity and owner gates. The first accepted reminder marks the
+existing request in the receiver's Inbox. A repeated key reuses its receipt.
+It cannot send an amended brief, start a worker or change priorities.
+The receiver still owns assessment, evidence and the original return.
+
 ### Several recipients in one conversation Turn
 
 `context_handoff` retains the single-request object and also accepts an array
 of up to 32 `{goal_id, agent_id, brief, execution_binding_id?}` objects. Each
-array entry needs its own complete `collaboration_brief_v0`; the exact Goal/Agent
-pair must be unique. An empty array means no handoff. Invalid syntax rejects the
-whole envelope before effects. This is targeted delivery, not a broadcast list
-or a team assignment. The model resolves every recipient from current authorized
-responsibilities and work; it must not make one recipient relay a multi-party
-question just because the transport formerly admitted one object.
+new brief needs its own complete `collaboration_brief_v0` and a unique Goal/Agent
+pair. Follow-up entries require distinct original request IDs. An empty array
+means no handoff. Invalid syntax rejects the whole envelope before effects.
+Resolve each recipient from the authorized responsibilities and current work.
+
+The Goal page uses the original `goal.<goal_id>` conversation for coordination.
+Open it with `context_kind=goal` and the selected `goal_id`, omitting
+`managed_agent_id`. Only that Goal's registered members can receive its requests.
+A worker loop remains a separate execution conversation. The portfolio manager
+can address several authorized Goals. In Lark, message routing and audience
+policy apply before the same per-recipient delivery. Local Workbench sessions
+keep their own host permissions and never stand in for a registered member.
 
 The host uses the same per-recipient source policy, Goal lifetime fence, inbox,
 request identity and original-conversation return. Live authorization is checked
@@ -388,6 +418,20 @@ while an older complete snapshot can still be filtered locally.
 不匹配时显示失败，可重新展开重试。新分页客户端需要配套服务端；旧版完整快照仍可在
 本地筛选。此路径不新增权限、缓存、执行入口或独立能力。
 
+A resumed local managed Codex member can receive the changes to a large
+Inbox after the host follows every cursor. Quota verifies the previous file
+and reconstructs the current view before offering a comparison. Use it only
+with the fully read base identified by its SHA-256. After compaction or any
+uncertainty, read the current full Inbox with `recovery.command` through EOF
+and verify its digest. Review each complete item and its page guidance before
+acting. A new session, Goal lifetime or grant starts cold. Small reads, other
+hosts and the standalone CLI retain their existing views.
+
+本地托管 Codex 在同一会话续跑时，宿主仍读完收件箱的所有分页。大收件箱可复用
+Quota 核验过的文件差异。只有已读完摘要匹配的上一份原文时，才能沿用未变内容。
+压缩后或有疑问时，用 `recovery.command` 读完本轮原文并核对摘要。处理前要看完整
+条目和所在页的共享说明。切换会话、目标实例或授权后重新读取全量内容。
+
 The automatic agenda is a partial read (`read_complete=false`): it cannot fulfill
 the full Inbox read or replace its requirements. Before acting, read the current
 brief and independently assess its authority, evidence and constraints. The
@@ -397,11 +441,64 @@ LoopX quota/heartbeat Turn-start path; arbitrary host Turns that do not invoke
 that path are outside this integration. Frontend/Lark conversations retain their
 existing request and return views; no new screen or setting is introduced.
 
+A managed Codex Turn reuses the required Quota agenda at selection. It shows
+up to four matching incoming summaries, including any linked Todo IDs. The
+selector only proposes an eligible Todo. The host supplies the full scoped
+Inbox read before work. A private Task answer can propose up to four
+`inbox_actions` for those briefs. Each names a `request_id`. Pending requests
+need a `decision` and `reason`. For adopted, unversioned requests, use
+`link_current_todo` for the current Todo or `related_todo_ids` for 1–16
+distinct existing Todos you own. A committed replan can name existing work
+even without a current Todo. The same Core writer as `manager-inbox link`
+checks ownership and preserves earlier links. Linking grants no work access.
+Propose a return with `phase` and `reply_text`. Use `phase=decision` once for a private
+acknowledgement. For verified progress on adopted work use `phase=conclusion`
+with `remaining_work` containing `summary` and `resume_when` (1–600 characters
+each). The managed reader supplies the full brief again for that outstanding
+work. The host appends a changed result only to the latest partial receipt
+the worker read. Omit `remaining_work` on the final conclusion. Peers receive
+conclusions only. The host checks the session and request again after the
+matching Turn settles. An intentional wait can record an assessment
+without spending a slot or linking work. Replies use the existing peer or
+private owner route. Check the delivery receipt separately. On interruption
+or an uncertain write, reconcile the original receipts at the next full read.
+
+托管 Codex 轮次选题时复用 Quota 的委派摘要，最多显示四条。选题不算已读或采纳。
+执行前读取完整委派，接收方可随本轮结果提出评估、关联任务和回报。对已采纳且无修订号的
+委派，可用 `link_current_todo` 关联当前任务，或用 `related_todo_ids` 指定自己名下
+1–16 个不同的已有任务。复盘提交后即使没有当前任务，也可以指定已有任务。两种方式
+和 `manager-inbox link` 共用 Core 的归属校验，保留已有关系，不授予执行权限。宿主核对本轮
+结果、会话授权及委派版本后才写入。主动等待时可评估，不消耗额度或关联任务。
+私聊用 `phase=decision` 确认一次接单。同伴只收 `phase=conclusion`。已采纳的工作有
+阶段成果时，用 `phase=conclusion` 回报，并在 `remaining_work` 里写明剩余工作
+`summary` 和继续条件 `resume_when`，每项 1–600 字符。下轮仍可读完整委派。宿主核对
+原回执仍为最新才追加更新，最终结论省略 `remaining_work`。排队和送达分别核验，
+中断或写入不确定时按原记录恢复。
+
+When a managed Codex worker receives a peer conclusion on a selected Todo,
+it can include a disposition in the same four private `inbox_actions`.
+Check the full result against the request and the underlying evidence. Return
+exactly `request_id`, `result_key` (use `conclusion` if omitted), `read_token`
+from that result, and `disposition` (`accepted`, `deferred` or `rejected`).
+Keep the read token out of summaries and evidence. The host records a choice
+only after matching progress or completion commits. Deferred or unreviewed
+results remain pending. Replans, waits, failed writes and replay cannot
+acknowledge a peer result. Acknowledging it leaves task acceptance unchanged.
+
+托管 Codex 成员在执行选中的 Todo 时，可以用同一组 `inbox_actions` 处理同伴回报，
+每轮总计最多四项。先对照原请求和实际证据核验完整结果，再在私有回答里填写
+`request_id`、`result_key`（缺省时填 `conclusion`）、该结果的 `read_token` 和
+`disposition`（`accepted`、`deferred` 或 `rejected`）。摘要和证据里不要写读取凭据。
+宿主只在对应工作的进展或完成记录提交后写回。延期与未评估的结果下轮仍可见。
+复盘、等待、写入失败或重放都不能确认同伴回报。确认回报不会改变任务验收状态。
+
 The progressive quota hook's required command requests the Inbox Markdown view.
 When every item on a page has the same `instruction`, `next_action` or
 `receiver_followthrough`, apply that exact field from `shared_item_guidance`
-to each item on that page. Differing values and all request bodies, current state, read receipts, warnings, and
-cursors are delivered in full. If a Markdown page exceeds the 12,000-byte tool
+to each item on that page. The same applies to identical `inherited_context`
+when every item has the same nonempty `parent_request_id`. Apply the complete
+inherited source to each sibling independently. Differing values, individual
+request bodies, current state, read receipts, warnings and cursors stay intact. If a Markdown page exceeds the 12,000-byte tool
 output budget, the command returns a private, digest-checked reader for that
 exact Inbox result. Compare each page's digest with the opening and use its
 direct recovery command if the reference is unavailable. Read the captured
@@ -416,7 +513,8 @@ delivery is explicitly off.
 
 渐进 quota 的必读命令使用 Inbox Markdown 视图。当前页每条的 `instruction`、
 `next_action` 或 `receiver_followthrough` 完全相同时，从 `shared_item_guidance`
-读取原值并应用到本页每条。
+读取原值并应用到本页每条。若本页所有请求的 `parent_request_id` 相同且非空，
+完全一致的 `inherited_context` 也按此规则共享，逐条评估时仍须应用完整上文。
 不同指引、请求全文、当前状态、读回执、警告和游标均完整交付。Markdown 页超出
 12,000 字节工具输出预算时，命令给出绑定原 Inbox 结果摘要的私有 reader。逐页与开场
 摘要核对，引用不可用时使用直接恢复命令。先按字节偏移

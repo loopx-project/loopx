@@ -33,7 +33,7 @@ from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..quota.blocked_retry import overlay_status_turn_retries
 from ..runtime.time import now_utc_iso, parse_timestamp, utc_isoformat
 from ..todos.todo_index import MAX_TODO_INDEX_ROLLOUT_EVENTS_PER_GOAL
-from ..work_items.replan_context_codec import BlockedReviewHistory, ReplanRunHistory
+from ..work_items.replan_context_codec import ReplanRunHistory, ScopedReplanIndex
 
 
 StatusCallback = Callable[..., Any]
@@ -134,14 +134,14 @@ def collect_status(
     )
     global_registry_read_at = now_utc_iso()
     include_runtime_goals = bool(global_registry.get("current_registry_is_global"))
-    blocked_review_history: BlockedReviewHistory | None = None
+    scoped_index: ScopedReplanIndex | None = None
 
     def observe_goal_index(
         current_goal_id: str, path: Path, revision: RunIndexSourceRevision, snapshot: RunIndexSnapshot,
     ) -> None:
-        nonlocal blocked_review_history
+        nonlocal scoped_index
         if current_goal_id == goal_filter and agent_lane_id:
-            blocked_review_history = BlockedReviewHistory.from_index(
+            scoped_index = ScopedReplanIndex.from_index(
                 current_goal_id, agent_lane_id, path, revision, snapshot,
             )
 
@@ -217,7 +217,19 @@ def collect_status(
     # No later projection consumes the shared status snapshot.
     del todo_snapshot
     queue = overlay_status_turn_retries(history, queue, observed_at=now_utc_iso())
+    promotion_gate = (
+        context.build_promotion_gate(
+            registry_path=registry_path,
+            runtime_root_override=str(runtime_root),
+            registry=registry,
+        )
+        if include_presentation_projections
+        else None
+    )
+    # The global summary and gate read the same promotion ledger, including
+    # its full legacy fallback. A Goal-scoped summary has a different fallback.
     runtime_summaries = context.build_runtime_summaries(
+        global_readiness=promotion_gate.get("readiness") if promotion_gate and not goal_filter else None,
         history=history,
         queue=queue,
         runtime_root=runtime_root,
@@ -230,23 +242,14 @@ def collect_status(
         ),
         events_for_goal=rollout_events.events_for_goal,
     )
-    if blocked_review_history is not None:
+    if scoped_index is not None:
         runtime_summaries["run_history"] = ReplanRunHistory(
-            runtime_summaries["run_history"], blocked_review_history,
+            runtime_summaries["run_history"], scoped_index,
         )
-    promotion_gate = (
-        context.build_promotion_gate(
-            registry_path=registry_path,
-            runtime_root_override=str(runtime_root),
-            registry=registry,
-        )
-        if include_presentation_projections
-        else None
-    )
     zcode_eligibility: dict[str, list[str]] = {}
     source_goal_observer: Callable[[str, dict[str, Any] | None], None] | None = None
     if include_zcode_goal_eligibility:
-        from ...zcode_goal_mode.bridge import zcode_goal_eligible_agent_ids
+        from ...hosts.zcode_goal_mode.bridge import zcode_goal_eligible_agent_ids
 
         def observe_source_goal(current_goal_id: str, source_goal: dict[str, Any] | None) -> None:
             zcode_eligibility[current_goal_id] = (
@@ -464,7 +467,8 @@ def _status_coverage(
         and (goal.get("registry_member") is True or (goal_filter is not None and goal.get("index_exists") is True))
     }
     missing = sorted(expected_ids - projected)
-    items = queue.get("items") if isinstance(queue.get("items"), list) else []
+    items = queue.get("items")
+    shown = len(items) if isinstance(items, list) else 0
     item_count = queue.get("item_count")
     return {
         "scope": scope,
@@ -475,6 +479,6 @@ def _status_coverage(
             if missing
             else []
         ),
-        "shown_count": len(items),
-        "available_count": item_count if isinstance(item_count, int) and item_count >= 0 else len(items),
+        "shown_count": shown,
+        "available_count": item_count if isinstance(item_count, int) and item_count >= 0 else shown,
     }

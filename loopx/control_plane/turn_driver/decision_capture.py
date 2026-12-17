@@ -176,6 +176,9 @@ class LocalChatHostRunner:
     """An in-process managed chat whose native client can read local capture files."""
 
     run: Callable[[Mapping[str, Any]], dict[str, Any]]
+    remediate_contract: (
+        Callable[[Mapping[str, Any], Mapping[str, Any], str], dict[str, Any] | None] | None
+    ) = None
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self.run(request)
@@ -395,25 +398,21 @@ _CONTEXT_CAPTURE_PAGE_END = (
     "Do not rerun admission or ask the owner. File existence and page EOF are not retention proof."
 )
 CONTEXT_CAPTURE_SELECTION_GUIDANCE = (
-    "For known required pointers, repeat --select in one call without listing again. "
-    "For unknown pointers, use --list on the nearest known parent; add --list-depth 2 "
-    "when nested discovery helps, expanding only needed branches. "
-    "Size batches against the combined output budget; avoid selecting both a parent and its children. "
-    "A missing pointer rejects the batch: inspect its parent in this capture before retrying. "
+    "Batch known pointers with one --select per path. Skip listing. "
+    "For unknown pointers --list the nearest known parent, adding --list-depth 2 as needed. "
+    "Expand only relevant branches. Respect the combined output budget and avoid parent/child overlap. "
+    "A missing pointer rejects the batch. Inspect its parent in this capture before retrying. "
 )
 
 # A durable capture is a source library, not an instruction to import it all.
 CONTEXT_CAPTURE_NAVIGATION_GUIDANCE = (
-    "The complete decision is saved locally. Choose the sections needed for the current decision; "
-    "you do not need to read the whole file or drain all pages before working. "
+    "The full decision is saved locally. Read the sections you need and skip unrelated pages. "
     + CONTEXT_CAPTURE_SELECTION_GUIDANCE +
-    "Read applicable goals, acceptance criteria, constraints and stop conditions before dependent work; "
-    "read the current operation/settlement contract before effects, and supporting evidence when verification needs it. "
-    "An index is navigation, not evidence of reading or fresh authority. "
-    "Keep the original Turn/capture/effect identities. After compaction recover only missing necessary facts "
-    "from this capture; never rerun admission or repeat effects just to recover context. "
-    "Saved-file deltas may use unread baseline files; this is not a claim of retained model input. "
-    "Selected/index reads never establish full model-context retention. "
+    "Read applicable goals, acceptance criteria, constraints and stop conditions before dependent work, "
+    "the current operation/settlement contract before effects, and supporting evidence as verification requires. "
+    "An index cannot prove reading or fresh authority. Keep the original Turn/capture/effect IDs. "
+    "After compaction recover only missing required facts from this capture. Never repeat admission or effects for recovery. "
+    "File deltas may use unread bases and cannot prove retained input. Selected/index reads cannot prove full retention. "
 )
 
 # Native paging verifies capture bytes; the existing codec separately declares
@@ -584,7 +583,7 @@ def capture_context_projection(
     """Save the full projection independently of the optional presentation codec."""
     from ...command_invocation import current_loopx_cli_argv
 
-    if filename not in ("projection.json", "required-context.json"):
+    if filename not in ("projection.json", "required-context.json", "delivery.json"):
         raise ValueError("unsupported captured context filename")
     projection = directory / filename
     digest = write_decision_capture(projection, payload)
@@ -651,7 +650,7 @@ def capture_context_recovery(
 
 
 def capture_progressive_context(
-    payload: PayloadView, *, directory: Path, surface: str = "quota_packet",
+    payload: PayloadView, *, directory: Path, surface: str = "quota_packet", scope: PayloadView | None = None,
     selection_command_args_template: str | None = None, captured_decision: Mapping[str, str] | None = None,
     replan_reader_argv: list[str] | None = None, max_page_output_bytes: int | None = None,
     include_initial_read_plan: bool = False, initial_read: bool = False,
@@ -672,7 +671,7 @@ def capture_progressive_context(
         ("captured_decision", dict(captured_decision) if captured_decision is not None else None),
         ("replan_reader_argv", replan_reader_argv),
     ) if v is not None}
-    transaction = prepare_progressive_context(payload, surface=surface, source_reference={
+    transaction = prepare_progressive_context(payload, surface=surface, scope=scope, source_reference={
         "path": source["path"], "sha256": source["sha256"], "source_path": source["path"],
         "command_template": f"{source['command']} --select '<pointer>'", **optional,
     }, include_initial_read_plan=include_initial_read_plan, initial_read=initial_read,

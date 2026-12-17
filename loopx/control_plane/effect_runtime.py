@@ -442,9 +442,9 @@ def _hash_runtime_source_snapshot(
     digest.update(os.fsencode(os.path.normcase(root)))
     digest.update(b"\0")
     paths = (source_root / relative for relative, *_metadata in snapshot)
-    # A fresh CLI hashes these small package files; starting a pool costs more
-    # than sequential local reads. Keep every byte and the freshness recheck.
-    with closing(iter_binary_file_reads(paths, max_workers=1)) as reads:
+    # On macOS first opens dominate hashing a fresh release. Overlap only
+    # full reads, keeping snapshot order and the post-read freshness check.
+    with closing(iter_binary_file_reads(paths, max_workers=8 if sys.platform == "darwin" else 1)) as reads:
         for (relative, *_metadata), read in zip(snapshot, reads, strict=True):
             if read.error is not None:
                 raise read.error
@@ -860,34 +860,33 @@ def _request_with_info(
         response_sink: Path | None = None
         if large_local_snapshot:
             if method not in LOCAL_SNAPSHOT_METHODS:
-                raise EffectRuntimeRejected(
-                    "local snapshot transport is unavailable for this method",
-                    diagnostic_code="invalid_request",
-                )
-            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="loopx-effect-")))
-            protect_private_path(directory, directory=True)
-            response_sink = directory / "response.json"
-            _prepare_private_snapshot_file(response_sink)
-            request["response_sink"] = str(response_sink)
-            encoded = _encode_rpc_json(request) + b"\n"
-            if len(encoded) > MAX_REQUEST_BYTES:
-                params_bytes = _encode_rpc_json(dict(params))
-                if len(params_bytes) > MAX_LOCAL_SNAPSHOT_BYTES:
-                    raise EffectRuntimeRejected(
-                        "TypeScript Effect runtime local snapshot is oversized",
-                        diagnostic_code="request_too_large",
-                    )
-                params_path = directory / "params.json"
-                _prepare_private_snapshot_file(params_path, params_bytes)
-                request.pop("params")
-                request["params_ref"] = {
-                    "schema_version": "loopx_effect_runtime_snapshot_v0",
-                    "path": str(params_path),
-                    "byte_count": len(params_bytes),
-                    "sha256": hashlib.sha256(params_bytes).hexdigest(),
-                }
-                encoded = _encode_rpc_json(request) + b"\n"
-        else:
+                raise EffectRuntimeRejected("local snapshot transport is unavailable for this method",
+                                            diagnostic_code="invalid_request")
+            try:
+                directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="loopx-effect-")))
+            except OSError as exc:
+                # Fall back to bounded stdio only for a pure read, before dispatch.
+                unavailable = isinstance(exc, (FileNotFoundError, PermissionError)) or exc.errno == errno.EROFS
+                if pipe is None or method != "todo.read" or not unavailable:
+                    raise
+            else:
+                protect_private_path(directory, directory=True)
+                response_sink = directory / "response.json"
+                _prepare_private_snapshot_file(response_sink)
+                request["response_sink"] = str(response_sink)
+        encoded = _encode_rpc_json(request) + b"\n"
+        if response_sink is not None and len(encoded) > MAX_REQUEST_BYTES:
+            params_bytes = _encode_rpc_json(dict(params))
+            if len(params_bytes) > MAX_LOCAL_SNAPSHOT_BYTES:
+                raise EffectRuntimeRejected("TypeScript Effect runtime local snapshot is oversized",
+                                            diagnostic_code="request_too_large")
+            params_path = response_sink.with_name("params.json")
+            _prepare_private_snapshot_file(params_path, params_bytes)
+            request.pop("params")
+            request["params_ref"] = {
+                "schema_version": "loopx_effect_runtime_snapshot_v0", "path": str(params_path),
+                "byte_count": len(params_bytes), "sha256": hashlib.sha256(params_bytes).hexdigest(),
+            }
             encoded = _encode_rpc_json(request) + b"\n"
         if len(encoded) > MAX_REQUEST_BYTES:
             raise EffectRuntimeRejected(

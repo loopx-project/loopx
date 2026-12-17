@@ -501,6 +501,16 @@ class DirectModelAdapter:
                     {"model": self.model, "input": messages, "tools": _read_only_tools("openai"), "tool_choice": "auto"},
                     {"content-type": "application/json", "authorization": f"Bearer {self.api_key}"},
                 )
+                if payload.get("status") == "incomplete":
+                    details = payload.get("incomplete_details")
+                    reason = details.get("reason") if isinstance(details, dict) else None
+                    if reason == "max_output_tokens":
+                        action = "The response hit the output limit. Shorten the request or select another model."
+                    elif reason == "content_filter":
+                        action = "A content filter stopped the response. Review the request before continuing."
+                    else:
+                        action = "The response was incomplete. Review the request before continuing."
+                    raise _provider_error("OpenAI", action)
                 output = payload.get("output")
                 rows = output if isinstance(output, list) else []
                 calls = [item for item in rows if isinstance(item, dict) and item.get("type") == "function_call"]

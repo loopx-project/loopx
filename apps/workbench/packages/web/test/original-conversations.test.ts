@@ -3,7 +3,8 @@ import test from 'node:test';
 import {
   OriginalSessionUnavailableError,
   OriginalTaskDeclined,
-  originalConversations,
+  formatManagedOriginalLabel,
+  originalConversations, managedSidebarSessions,
   originalHistory,
   probeOriginalConversations,
   readOriginalHistory,
@@ -11,6 +12,7 @@ import {
   originalTaskTurn,
 } from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
+import { t } from '../src/i18n/index.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
   goal_instance_id: 'lifetime', channel_id: 'agent.writer', session_mode: 'managed_runtime', status: 'active' };
@@ -20,6 +22,16 @@ const snapshot = { ok: true, schema_version: 'loopx_chat_store_v1', session,
   messages: [{ role: 'user', text: 'Only the selected history', message_id: 'm' }] };
 const target = { goalId: 'goal', agentId: 'writer', instance: 'lifetime', sessionId: 'second', updatedAt: null };
 const signal = new AbortController().signal;
+
+test('managed session labels use friendly executor names and preserve custom member roles', () => {
+  assert.equal(formatManagedOriginalLabel({ agentId: 'antigravity', executorId: 'codex' }),
+    t('loopx.original.managedSessionNamed', 'Codex'));
+  assert.equal(formatManagedOriginalLabel({ agentId: 'release-reviewer', executorId: 'codex' }),
+    'release-reviewer · Codex');
+  assert.equal(formatManagedOriginalLabel({ agentId: 'writer', executorId: 'claude-code' }, [
+    { id: 'claude-code', label: 'Claude Enterprise' },
+  ]), 'writer · Claude Enterprise');
+});
 
 test('original conversations use registered identities independent of host eligibility', () => {
   const row = { id: 'goal', zcode_goal_eligible_agent_ids: ['host'], coordination: { registered_agents: ['writer'] } };
@@ -36,7 +48,25 @@ test('selecting a sibling verifies its registration and requests only its histor
     return Response.json(reads.length === 1 ? directory : snapshot);
   });
   assert.deepEqual((await originalHistory(target, undefined, signal)).map(row => row.text), ['Only the selected history']);
-  assert.deepEqual(reads, ['/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer', '/api/loopx/api/chat/sessions/second']);
+  assert.deepEqual(reads, ['/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second',
+    '/api/loopx/api/chat/sessions/second']);
+});
+
+test('an older Core can reject the selector, but access errors do not widen the directory request', async t => {
+  const reads: string[] = [];
+  let status = 400;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    if (url.includes('session_id=')) return new Response('', { status });
+    return Response.json(url.includes('?') ? directory : snapshot);
+  });
+  const scope = '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer';
+  assert.equal((await originalHistory(target, undefined, signal)).length, 1);
+  assert.deepEqual(reads, [scope + '&session_id=second', scope, '/api/loopx/api/chat/sessions/second']);
+  status = 403;
+  reads.length = 0;
+  await assert.rejects(originalHistory(target, undefined, signal));
+  assert.deepEqual(reads, [scope + '&session_id=second']);
 });
 
 test('a visible reader keys polling on transcript_revision, fetches when updated_at is unchanged, and falls back when revision is absent', async t => {
@@ -833,9 +863,10 @@ test('OriginalConversations starts a managed session from empty state with chose
   let created = false;
   const openedSession = {
     ...session,
-    session_id: 'managed-new-1',
+    session_id: 'managed-new-1', status: 'ready', updated_at: 'created',
+    managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' },
     agent_id: 'agy-cli',
-    executor_endpoint_id: 'agy-cli',
+    executor_endpoint_id: 'agy-cli', agent_model_id: 'native', agent_reasoning_effort: 'high',
     transcript_revision: 'rev0',
   };
 
@@ -846,17 +877,31 @@ test('OriginalConversations starts a managed session from empty state with chose
       posts.push({ url, body });
       if (url === '/api/loopx/api/chat/sessions') {
         created = true;
-        return Response.json({ ok: true, session: openedSession }, { status: 201 });
+        return Response.json({ ok: true, resumed: false, session: openedSession }, { status: 201 });
       }
       if (url === '/api/loopx/api/chat/sessions/managed-new-1/native-turn') {
+        if ('continue_goal' in body) {
+          return Response.json({ ok: true, session_id: 'managed-new-1', managed_agent_id: 'writer', continue_goal: body.continue_goal === true, reply_routes: [] }, { status: 200 });
+        }
         return Response.json({
           ok: true,
           session_id: 'managed-new-1',
           created: true,
-          turn: { turn_id: 'turn-launch-1', session_id: 'managed-new-1', status: 'running' },
+          turn: { turn_id: 'turn-launch-1', session_id: 'managed-new-1', status: 'running',
+            client_turn_id: 'managed.' + body.operation_id, origin: 'native_loopx', loopx_execution: true,
+            loopx_request: { operation: 'native_turn', todo_id: null, actor: {
+              goal_id: 'goal', goal_instance_id: 'lifetime', agent_id: 'writer', session_id: 'managed-new-1',
+            } },
+          },
         }, { status: 202 });
       }
     }
+    if (url === '/api/loopx/capabilities') return Response.json({ agents: [
+      { agent: 'agy', goalAgentId: 'agy-cli', reviewedLaunch: { executorId: 'agy-cli' }, available: true },
+    ] });
+    if (url === '/api/agents/agy/models?refresh=1') return Response.json([
+      { id: 'native', label: 'Native', efforts: ['medium', 'high'] },
+    ]);
     if (url === '/api/loopx/api/chat/capabilities') {
       return Response.json({
         ok: true,
@@ -913,7 +958,8 @@ test('OriginalConversations starts a managed session from empty state with chose
   const { t } = await import('../src/i18n');
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.noSandbox')));
   const { Popover } = await import('../src/components/Popover');
-  const picker = ui.root.findByType(Popover);
+  const menu = (label: string) => ui.root.findAllByType(Popover).find(p => p.props.label === label)!;
+  const picker = menu(t('loopx.original.executor'));
   const options = picker.props.children(() => {});
   assert.equal(options[0].props.disabled, true);
   assert.equal(options[1].props['aria-checked'], true);
@@ -921,6 +967,16 @@ test('OriginalConversations starts a managed session from empty state with chose
   const executor = options.find((option: React.ReactElement) => option.key === 'agy-cli');
   assert.ok(executor && !executor.props.disabled);
   await act(async () => { executor.props.onClick(); });
+  await act(async () => { menu(t('loopx.goal.model')).findByType('button').props.onClick(); });
+  const high = ui.root.findAllByProps({ role: 'menuitemradio' }).find(row =>
+    row.findAllByType('span').some(s => s.children.includes('Native · high')));
+  assert.ok(high);
+  await act(async () => high.props.onClick());
+  // Toggle auto-continue OFF explicitly to verify opt-out skips continue_goal and only posts session + turn.
+  const optOutSwitch = ui.root.findByProps({ 'data-managed-start-continue': 'true' });
+  assert.equal(optOutSwitch.props['aria-checked'], true);
+  await act(async () => { optOutSwitch.props.onClick(); });
+  assert.equal(ui.root.findByProps({ 'data-managed-start-continue': 'true' }).props['aria-checked'], false);
   const startBtn = ui.root.findByProps({ 'data-managed-start': 'true' });
   await act(async () => {
     startBtn.props.onClick();
@@ -931,10 +987,15 @@ test('OriginalConversations starts a managed session from empty state with chose
 
   assert.equal(posts.length, 2);
   assert.equal(posts[0]!.url, '/api/loopx/api/chat/sessions');
-  assert.deepEqual(posts[0]!.body, { goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'agy-cli', mode: 'resume_latest' });
+  assert.deepEqual(posts[0]!.body, { goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'agy-cli', mode: 'new',
+    agent_model_id: 'native', agent_reasoning_effort: 'high',
+    if_no_managed_session: { goal_instance_id: 'lifetime', subscription_slot: null } });
   assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/managed-new-1/native-turn');
   assert.equal(posts[1]!.body.agent_id, 'writer');
   assert.equal(typeof posts[1]!.body.operation_id, 'string');
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], false);
+  assert.equal(ui.root.findByProps({ 'data-managed-controls': 'true' }).findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
 });
 
 test('OriginalConversations streams active turns live via SSE, steers running turns, toggles auto-continue preserving reply_routes, and recovers from errors', async ctx => {
@@ -990,7 +1051,7 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
           ? (Array.isArray(body.reply_routes) ? body.reply_routes.map(String) : typeof body.reply_route === 'string' ? [body.reply_route] : [])
           : [];
         return Response.json({
-          ok: true,
+          ok: true, session_id: 'second', managed_agent_id: 'writer',
           continue_goal: continueGoal,
           reply_route: replyRoutes[0] ?? null,
           reply_routes: replyRoutes,
@@ -1009,7 +1070,8 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
         }, { status: 202 });
       }
       if (url.endsWith('/turns/turn-live-99/steer')) {
-        return Response.json({ ok: true, turn_id: 'turn-live-99', status: 'delivered', created: true });
+        return Response.json({ ok: true, session_id: 'second', client_ingress_id: body.client_ingress_id,
+          turn_id: 'turn-live-99', status: 'delivered', created: true });
       }
     }
     if (url.includes('/turns/turn-live-99/events')) {
@@ -1192,7 +1254,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
     if (url.includes('/api/chat/sessions/sess-two/native-turn') && method === 'POST') {
       secondContinuePosts += 1;
       return new Response(JSON.stringify({
-        ok: true,
+        ok: true, session_id: 'sess-two', managed_agent_id: 'writer',
         continue_goal: true,
         reply_routes: [],
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -1201,7 +1263,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
       const sid = url.includes('sess-two') ? 'sess-two' : 'sess-one';
       return new Response(JSON.stringify({
         ok: true,
-        session_id: sid,
+        session_id: sid, managed_agent_id: 'writer',
         available: true,
         continue_goal: false,
         reply_routes: [],
@@ -1246,6 +1308,15 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(listButtons.length, 2);
   await act(async () => { listButtons[0]!.props.onClick(); await flush(); await flush(); });
 
+  // Back navigation stays above the transcript; the collapsed technical drawer stays below it.
+  const reader = ui.root.findByProps({ className: 'goal-files-reader' });
+  const childIndex = (className: string) => reader.children
+    .findIndex(child => typeof child !== 'string' && child.props?.className === className);
+  assert.ok(childIndex('original-session-nav') >= 0);
+  assert.ok(childIndex('original-session-nav') < childIndex('original-messages'));
+  assert.ok(childIndex('original-messages') < childIndex('original-selection'));
+  assert.equal(reader.findByProps({ className: 'original-selection' }).findByType('details').props.open, undefined);
+
   // 2. Trigger delayed advance on sess-one -> controls become busy while in-flight.
   await act(async () => {
     ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
@@ -1255,7 +1326,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, true);
 
   // 3. Click Back and switch to sess-two while sess-one's advance is still pending.
-  const backButton = ui.root.findByProps({ className: 'original-selection' }).findByType('button');
+  const backButton = ui.root.findByProps({ className: 'original-session-nav' }).findByType('button');
   await act(async () => { backButton.props.onClick(); await flush(); await flush(); });
   assert.equal(abortedFirstAdvance, true, 'switching back must abort in-flight sess-one request');
 
@@ -1284,8 +1355,553 @@ test('managed continuation stays on the selected host during a compatibility ret
     paths.push(String(input));
     setLoopxHostId(null);
     return paths.length === 1 ? Response.json({}, { status: 409 })
-      : Response.json({ ok: true, continue_goal: true, reply_route: 'updates' });
+      : Response.json({ ok: true, session_id: 'second', managed_agent_id: 'writer', continue_goal: true, reply_route: 'updates' });
   });
   await configureManagedContinuation(target, undefined, signal, { continueGoal: true, replyRoutes: ['updates', 'reports'] });
   assert.deepEqual(paths, Array(2).fill('/api/hosts/studio/proxy/loopx/api/chat/sessions/second/native-turn'));
+});
+
+test('normalizeAgentIdDraft matches Core agent registration token rules', async () => {
+  const { normalizeAgentIdDraft } = await import('../src/loopx/original-conversations.js');
+  assert.equal(normalizeAgentIdDraft('  Bench Pi  '), 'bench-pi');
+  assert.equal(normalizeAgentIdDraft('worker_01:v2@host.local'), 'worker_01:v2@host.local');
+  assert.equal(normalizeAgentIdDraft('123-starts-digit'), null);
+  assert.equal(normalizeAgentIdDraft('../escape'), null);
+  assert.equal(normalizeAgentIdDraft('a,b'), null);
+  assert.equal(normalizeAgentIdDraft('   '), null);
+  assert.equal(normalizeAgentIdDraft('a' + 'b'.repeat(80)), null);
+});
+
+for (const launch of ['continue', 'once', 'rejected']) test(
+  'OriginalConversations registers and starts an employee with continuation ' + launch, async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { t: tr } = await import('../src/i18n');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  let changedCalls = 0;
+
+  const newSession = {
+    ...session,
+    session_id: 'managed-bench-pi-1', status: 'ready', updated_at: 'created',
+    managed_agent_id: 'bench-pi',
+    channel_id: 'agent.bench-pi',
+    agent_id: 'codex',
+    executor_endpoint_id: 'codex',
+    transcript_revision: 'rev-bp-1',
+  };
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      posts.push({ url, body });
+      if (url === '/api/loopx/api/chat/goals/agents') {
+        return Response.json({
+          ok: true,
+          schema_version: 'loopx_chat_goal_agent_register_v1',
+          goal_id: 'goal',
+          agent_id: 'bench-pi',
+          registered_agents: ['writer', 'bench-pi'],
+          changed: true,
+          written: true,
+        }, { status: 201 });
+      }
+      if (url === '/api/loopx/api/chat/sessions') {
+        return Response.json({ ok: true, resumed: false, session: newSession }, { status: 201 });
+      }
+      if (url === '/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn') {
+        if ('continue_goal' in body) {
+          if (launch === 'rejected') return Response.json({ error: 'Cannot arm this session' }, { status: 409 });
+          return Response.json({ ok: true, session_id: 'managed-bench-pi-1', managed_agent_id: 'bench-pi', continue_goal: body.continue_goal, reply_routes: [] });
+        }
+        return Response.json({
+          ok: true,
+          session_id: 'managed-bench-pi-1',
+          created: true,
+          turn: { turn_id: 'turn-bp-1', session_id: 'managed-bench-pi-1', status: 'running',
+            client_turn_id: 'managed.' + body.operation_id, origin: 'native_loopx', loopx_execution: true,
+            loopx_request: { operation: 'native_turn', todo_id: null, actor: {
+              goal_id: 'goal', goal_instance_id: 'lifetime', agent_id: 'bench-pi', session_id: 'managed-bench-pi-1',
+            } },
+          },
+        }, { status: 202 });
+      }
+    }
+    if (url === '/api/loopx/api/chat/capabilities') {
+      return Response.json({
+        ok: true,
+        adapters: [
+          { agent_id: 'codex', display_name: 'Codex', available: true, steering: true },
+          { agent_id: 'agy-cli', display_name: 'AGY CLI', available: true, steering: true },
+        ],
+      });
+    }
+    if (url.includes('/events')) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('id: 1\nevent: turn.completed\ndata: {"payload":{"response":{"message":"Bench Pi booted"}}}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/oar-status')) {
+      return Response.json({ ok: true, session_id: 'managed-bench-pi-1', goal_id: 'goal', managed_agent_id: 'bench-pi', goal_instance_id: 'lifetime', observation: null });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'managed-bench-pi-1', managed_agent_id: 'bench-pi', available: true, continue_goal: launch === 'continue', reply_routes: [] });
+    }
+    if (url.includes('/api/loopx/api/chat/sessions/managed-bench-pi-1')) {
+      return Response.json({
+        ...snapshot,
+        session: newSession,
+        messages: [{ role: 'agent', text: 'Bench Pi booted', message_id: 'm-bp-1', turn_id: 'turn-bp-1' }],
+      });
+    }
+    if (url.includes('managed_agent_id=bench-pi')) {
+      return Response.json({ ...directory, managed_agent_id: 'bench-pi',
+        sessions: posts.some(p => p.url.endsWith('/sessions')) ? [{
+          ...newSession, continue_goal: launch === 'continue' && posts.some(p => p.url.endsWith('/native-turn')),
+        }] : [] });
+    }
+    return Response.json({ ...directory, sessions: [] });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        token: 'tok',
+        directReader: true,
+        onAgentsChanged: () => { changedCalls += 1; },
+      }));
+      await flush();
+      await flush();
+    });
+
+    // Open inline register form.
+    const openBtn = ui.root.findByProps({ 'data-register-agent-open': 'true' });
+    await act(async () => { openBtn.props.onClick(); await flush(); await flush(); });
+
+    const toggle = ui.root.findByProps({ 'data-register-agent-form': 'true' })
+      .findByProps({ 'data-managed-start-continue': 'true' });
+    assert.equal(toggle.props['aria-checked'], true);
+    if (launch === 'once') await act(async () => toggle.props.onClick());
+
+    // Type new agent_id and submit Register & start.
+    const input = ui.root.findByProps({ 'data-register-agent-input': 'true' });
+    await act(async () => { input.props.onChange({ target: { value: 'Bench Pi' } }); });
+
+    const form = ui.root.findByProps({ 'data-register-agent-form': 'true' });
+    await act(async () => {
+      await form.props.onSubmit({ preventDefault() {} });
+      await flush();
+      await flush();
+      await flush();
+    });
+
+    assert.equal(changedCalls, 1, 'onAgentsChanged fires after Core confirms registration');
+    assert.deepEqual(posts.map(p => p.url), [
+      '/api/loopx/api/chat/goals/agents',
+      '/api/loopx/api/chat/sessions',
+      '/api/loopx/api/chat/sessions/managed-bench-pi-1/native-turn',
+    ]);
+    assert.deepEqual(posts[0]!.body, { goal_id: 'goal', agent_id: 'bench-pi', require_new: true });
+    assert.equal(posts[1]!.body.managed_agent_id, 'bench-pi');
+    assert.deepEqual(posts[1]!.body.if_no_managed_session, { goal_instance_id: 'lifetime', subscription_slot: null });
+    if (launch !== 'once') assert.deepEqual(posts[2]!.body, { agent_id: 'bench-pi', continue_goal: true, if_session_updated_at: 'created' });
+    assert.equal('operation_id' in posts.at(-1)!.body, launch === 'once');
+    assert.equal(JSON.stringify(ui.toJSON()).includes(tr('loopx.original.launchChanged')), launch === 'rejected');
+    assert.equal(posts[1]!.body.agent_id, 'codex');
+
+    const rendered = JSON.stringify(ui.toJSON());
+    assert.ok(rendered.includes('bench-pi'), 'newly registered agent chip is visible');
+    assert.ok(rendered.includes('Bench Pi booted'), 'launched managed session history is visible');
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 0, 'form closes after success');
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});
+
+test('OriginalConversations handles register validation, server 409, partial launch failure, empty Goal, and stopped/read-only hiding', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { t: tr } = await import('../src/i18n');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://127.0.0.1:8796/') });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const origSetTimeout = globalThis.setTimeout;
+  const flush = () => new Promise<void>(resolve => origSetTimeout(resolve, 0));
+  const posts: string[] = [];
+  let mode: 'conflict' | 'launch-fail' | 'empty-register-only' = 'conflict';
+  let changedCalls = 0;
+
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'POST') {
+      posts.push(url);
+      if (url === '/api/loopx/api/chat/goals/agents') {
+        if (mode === 'conflict') {
+          return Response.json({
+            ok: false,
+            schema_version: 'loopx_chat_goal_agent_register_v1',
+            goal_id: 'goal',
+            error_kind: 'agent_identity_already_registered',
+            error: 'already registered',
+            registered_agents: ['writer', 'taken-peer'],
+          }, { status: 409 });
+        }
+        const body = JSON.parse(String(init.body ?? '{}')) as { agent_id: string };
+        return Response.json({
+          ok: true,
+          schema_version: 'loopx_chat_goal_agent_register_v1',
+          goal_id: 'goal',
+          agent_id: body.agent_id,
+          registered_agents: mode === 'empty-register-only' ? [body.agent_id] : ['writer', body.agent_id],
+          changed: true,
+          written: true,
+        }, { status: 201 });
+      }
+      if (url === '/api/loopx/api/chat/sessions') {
+        return Response.json({ ok: false, error: 'Project root unavailable on host' }, { status: 424 });
+      }
+    }
+    if (url === '/api/loopx/api/chat/capabilities') {
+      return Response.json({ ok: true, adapters: [{ agent_id: 'codex', display_name: 'Codex', available: true }] });
+    }
+    const queriedAgent = new URL(url, 'http://127.0.0.1:8796').searchParams.get('managed_agent_id') ?? 'writer';
+    return Response.json({ ...directory, managed_agent_id: queriedAgent, sessions: [] });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  try {
+    // 1. Stopped Goal and read-only viewer never show the register button.
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        token: 'tok',
+        directReader: true,
+        goalStopped: true,
+      }));
+      await flush();
+    });
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-open': 'true' }).length, 0);
+
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        token: 'tok',
+        directReader: false,
+      }));
+      await flush();
+    });
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-open': 'true' }).length, 0);
+
+    // 2. Server 409 conflict stays in form with duplicate alert and does NOT call /sessions.
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: ['writer'],
+        token: 'tok',
+        directReader: true,
+        onAgentsChanged: () => { changedCalls += 1; },
+      }));
+      await flush();
+      await flush();
+    });
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-open': 'true' }).props.onClick(); await flush(); });
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-input': 'true' }).props.onChange({ target: { value: 'taken-peer' } }); });
+    await act(async () => { await ui.root.findByProps({ 'data-register-agent-form': 'true' }).props.onSubmit({ preventDefault() {} }); await flush(); });
+    assert.deepEqual(posts, ['/api/loopx/api/chat/goals/agents']);
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 1);
+    assert.ok(JSON.stringify(ui.toJSON()).includes(tr('loopx.original.registerAgentDuplicate')));
+
+    assert.equal(changedCalls, 1, 'a duplicate refreshes the roster without claiming the member');
+
+    // 3. Register succeeds + startManagedSession fails (424) -> keeps newly registered agent selected and shows exact launch error.
+    mode = 'launch-fail';
+    posts.length = 0;
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-input': 'true' }).props.onChange({ target: { value: 'fresh-peer' } }); });
+    await act(async () => { await ui.root.findByProps({ 'data-register-agent-form': 'true' }).props.onSubmit({ preventDefault() {} }); await flush(); await flush(); });
+    assert.equal(changedCalls, 2);
+    assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 0);
+    const partialJson = JSON.stringify(ui.toJSON());
+    assert.ok(partialJson.includes('fresh-peer'), 'newly registered agent stays visible even when session launch fails');
+    assert.ok(partialJson.includes('Project root unavailable on host'), 'launch failure is surfaced honestly');
+
+    // 4. Empty Goal (agents: []) supports Register-only flow cleanly.
+    mode = 'empty-register-only';
+    posts.length = 0;
+    await act(async () => {
+      ui.unmount();
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal',
+        agents: [],
+        token: 'tok',
+        directReader: true,
+        onAgentsChanged: () => { changedCalls += 1; },
+      }));
+      await flush();
+    });
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-open': 'true' }).props.onClick(); await flush(); });
+    await act(async () => { ui.root.findByProps({ 'data-register-agent-input': 'true' }).props.onChange({ target: { value: 'first-worker' } }); });
+    await act(async () => { await ui.root.findByProps({ 'data-register-agent-submit': 'register' }).props.onClick(); await flush(); await flush(); });
+    assert.deepEqual(posts, ['/api/loopx/api/chat/goals/agents']);
+    assert.equal(changedCalls, 3);
+    assert.ok(JSON.stringify(ui.toJSON()).includes('first-worker'));
+    await act(async () => ui.update(React.createElement(OriginalConversations, {
+      goalId: 'goal', agents: [], token: 'tok', directReader: true,
+    })));
+    assert.equal(JSON.stringify(ui.toJSON()).includes('first-worker'), false, 'a fresh roster supersedes the receipt');
+    assert.equal(ui.root.findAllByProps({ 'data-managed-start': 'true' }).length, 0);
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});
+
+test('open the exact registered history in one GET and keep revision polls metadata only', async t => {
+  const row = { ...session, transcript_revision: 'v1' };
+  const reads: (string | null)[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second');
+    assert.equal(init.method ?? 'GET', 'GET');
+    const preference = new Headers(init.headers).get('X-LoopX-Managed-History');
+    reads.push(preference);
+    return Response.json({ ...directory, sessions: [row], ...(preference ? { history: snapshot } : {}) });
+  });
+  const loaded = await readOriginalHistory(target, 'test', signal);
+  assert.deepEqual(loaded?.messages.map(m => m.text), ['Only the selected history']);
+  assert.equal(loaded?.transcriptRevision, 'v1');
+  assert.equal(await readOriginalHistory(target, 'test', signal, loaded?.transcriptRevision), null);
+  assert.deepEqual(reads, ['"lifetime"', null]);
+});
+
+test('reject mismatched inline history without fetching another transcript', async t => {
+  const replies = [
+    { ...directory, sessions: [], history: snapshot },
+    ...[null, { ...snapshot, ok: false }, { ...snapshot, messages: null },
+      ...[{ session_id: 'first' }, { goal_instance_id: 'old' }, { managed_agent_id: 'other' },
+        { status: 'closed' }, { channel_id: 'manager' }, { goal_id: 'other' }].map(change =>
+        ({ ...snapshot, session: { ...session, ...change } })),
+    ].map(history => ({ ...directory, sessions: [session], history })),
+  ];
+  for (const reply of replies) {
+    const read = t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
+    await assert.rejects(originalHistory(target, 'test', signal), OriginalSessionUnavailableError);
+    assert.equal(read.mock.callCount(), 1);
+    read.mock.restore();
+  }
+});
+
+test('an explicit executor or subscription requires a separate binding check before history', async t => {
+  const headers: (string | null)[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    headers.push(new Headers(init.headers).get('X-LoopX-Managed-History'));
+    return Response.json(directory);
+  });
+  for (const binding of [{ executorId: 'other' }, { subscriptionSlot: 'other' }]) {
+    await assert.rejects(originalHistory({ ...target, ...binding }, 'test', signal), OriginalSessionUnavailableError);
+  }
+  assert.deepEqual(headers, [null, null]);
+});
+
+test('the sidebar projects only verified unrepresented receivers and reads no transcripts', async t => {
+  const requests: string[] = [];
+  const index = { ...directory, sessions: [
+    ...directory.sessions, { ...session, session_id: 'old', goal_instance_id: 'stale' },
+    { ...session, session_id: 'closed', status: 'closed', managed_agent_id: 'reader' },
+    { ...session, managed_agent_id: 'unknown' }, { ...session, goal_id: 'other' },
+  ] };
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.method ?? 'GET', 'GET');
+    requests.push(url);
+    return Response.json(requests.length === 1 ? index : directory);
+  });
+  const rows = await managedSidebarSessions('goal', ['reader', 'writer'], new Set(['first']), 'owner', signal);
+  assert.deepEqual(rows.map(row => [row.sessionId, row.agentId, row.instance]), [['second', 'writer', 'lifetime']]);
+  assert.deepEqual(requests, ['/api/loopx/api/chat/sessions?goal_id=goal',
+    '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer']);
+});
+
+test('an explicit original cannot drift to the sole remaining agent', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+  const reads: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    if (url.includes('managed_agent_id=editor')) return Response.json({
+      ...directory, managed_agent_id: 'editor',
+      sessions: [{ ...session, session_id: 'other', managed_agent_id: 'editor', channel_id: 'agent.editor' }],
+    });
+    if (url.includes('managed_agent_id=writer')) return Response.json(directory);
+    return url.endsWith('/second') ? Response.json(snapshot) : new Response('', { status: 404 });
+  });
+  const render = (agents: string[]) => React.createElement(OriginalConversations, {
+    goalId: 'goal', agents, token: 'owner', directReader: true, original: target,
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(['writer'])); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.ok(reads.some(url => url.endsWith('/second')));
+  await act(async () => ui.update(render(['editor'])));
+  await act(async () => ui.update(React.cloneElement(render(['editor']), { key: 'fresh' })));
+  assert.ok(!reads.some(url => url.includes('managed_agent_id=editor') || url.endsWith('/other')));
+  assert.ok(ui.root.findAllByProps({ role: 'alert' }).length);
+  const select = ui.root.findByProps({ 'aria-pressed': false });
+  await act(async () => select.props.onClick());
+  assert.ok(reads.some(url => url.includes('managed_agent_id=editor')));
+});
+
+test('an owner sees a verified receiver before the board or an unrelated Goal settles', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const requests: string[] = [];
+  const scope = (id: string) => ({ id, display_name: 'Drafts', registry_member: true, activation_state: 'active' });
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push(url);
+    assert.equal(init.method ?? 'GET', 'GET');
+    if (url.endsWith('?view=workspace-directory')) return Response.json({
+      ok: true, schema_version: 'loopx_workspace_directory_v1',
+      goals: [scope('slow'), scope('goal'), { ...scope('deleted'), registry_member: false },
+        { ...scope('linked'), source_access: { read_only: true } }, { ...scope('stopped'), activation_state: 'stopped' }],
+    });
+    if (url.includes('goal_id=slow')) return new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    if (url.includes('managed_agent_id=writer')) return Response.json(directory);
+    if (url.includes('managed_agent_id=removed')) return new Response(null, { status: 409 });
+    return Response.json({ ...directory, sessions: [
+      { ...session, managed_agent_id: 'removed', channel_id: 'agent.removed' }, session,
+    ] });
+  });
+  const board = parseLoopxStatus({ run_history: { goals: [{ id: 'goal', coordination: { registered_agents: [] } }] } });
+  function List({ token, loaded }: { token?: string; loaded?: boolean }) {
+    const originals = useManagedSidebar(token, loaded ? board.goals : undefined, []);
+    return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
+  }
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(List)); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(requests.length, 0);
+  await act(async () => ui.update(React.createElement(List, { token: 'owner' })));
+  assert.deepEqual(ui.root.findByType('ol').children, ['second']);
+  assert.ok(requests.every(url => !/(deleted|linked|stopped|session_id=)/.test(url)));
+  await act(async () => ui.update(React.createElement(List, { token: 'owner', loaded: true })));
+  assert.deepEqual(ui.root.findByType('ol').children, []);
+  await act(async () => ui.update(React.createElement(List)));
+  assert.deepEqual(ui.root.findByType('ol').children, []);
+});
+
+test('a slow member cannot erase a verified sibling or publish after a change of owner', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const members = ['writer', 'reader', 'editor'];
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: members } },
+  ] } });
+  const sessions = members.map(id => ({
+    ...session, session_id: id, managed_agent_id: id, channel_id: 'agent.' + id,
+  }));
+  let deadline!: AbortController;
+  ctx.mock.method(AbortSignal, 'timeout', () => (deadline = new AbortController()).signal);
+  let late!: () => void;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const member = new URL(url, 'http://localhost').searchParams.get('managed_agent_id');
+    const owner = new Headers(init.headers).get('Authorization');
+    if (owner === 'Bearer other') return Response.json({ ...directory, sessions: [] });
+    if (!member) return Response.json({ ...directory, sessions });
+    if (member === 'reader') return new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    const reply = () => Response.json({ ...directory, managed_agent_id: member,
+      sessions: sessions.filter(row => row.managed_agent_id === member) });
+    if (member === 'editor' && owner === 'Bearer next') {
+      return new Promise<Response>(resolve => { late = () => resolve(reply()); });
+    }
+    return reply();
+  });
+  function List({ token }: { token: string }) {
+    const originals = useManagedSidebar(token, goals, []);
+    return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
+  }
+  const render = (token: string) => React.createElement(List, { token });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render('owner')); });
+  ctx.after(() => act(() => ui.unmount()));
+  const rows = () => ui.root.findByType('ol').children;
+  assert.deepEqual(rows(), ['writer']);
+  await act(async () => deadline.abort());
+  assert.deepEqual(rows(), ['writer', 'editor']);
+  await act(async () => ui.update(render('next')));
+  await act(async () => deadline.abort());
+  assert.deepEqual(rows(), ['writer']);
+  await act(async () => ui.update(render('other')));
+  await act(async () => late());
+  assert.deepEqual(rows(), []);
+});
+
+test('a verified executor may retry only an unsupported tail on an older Core', async t => {
+  const receiver = { ...target, executorId: 'codex' };
+  const registration = '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second';
+  const detail = '/api/loopx/api/chat/sessions/second';
+  const tail = detail + '?message_limit=20&message_order=tail';
+  const reads: string[] = [];
+  let status = 400;
+  let changed = false;
+  let cancel = false;
+  const deadline = new AbortController();
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.signal, deadline.signal);
+    assert.equal(init.priority, 'high');
+    assert.equal(new Headers(init.headers).has('X-LoopX-Managed-History'), false);
+    reads.push(url);
+    if (url === registration) return Response.json(directory);
+    if (url === detail) return Response.json(changed ? { ...snapshot, session: { ...session, agent_id: 'other' } } : snapshot);
+    if (cancel) deadline.abort();
+    return new Response(null, { status });
+  });
+  const read = (cursor?: string) => readOriginalHistory(receiver, 'test', deadline.signal, null, undefined, { limit: 20, cursor });
+  assert.deepEqual((await read())?.messages.map(message => message.text), ['Only the selected history']);
+  assert.deepEqual(reads.splice(0), [registration, tail, detail]);
+  changed = true;
+  await assert.rejects(read(), OriginalSessionUnavailableError);
+  assert.deepEqual(reads.splice(0), [registration, tail, detail]);
+  await assert.rejects(read('earlier'), { status: 400 });
+  assert.deepEqual(reads.splice(0), [registration, tail + '&message_cursor=earlier']);
+  for (status of [401, 403, 404, 409, 503]) {
+    await assert.rejects(read(), { status });
+    assert.deepEqual(reads.splice(0), [registration, tail]);
+  }
+  cancel = true;
+  status = 400;
+  await assert.rejects(read(), { status });
+  assert.deepEqual(reads.splice(0), [registration, tail]);
 });

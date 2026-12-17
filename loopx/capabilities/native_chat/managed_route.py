@@ -1,0 +1,206 @@
+"""Read existing pre-migration segment identities. Never issue a new segment."""
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any
+
+from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
+from ...control_plane.goals.goal_vision_read_model import parse_vision_todo_delta_entries
+from ...control_plane.runtime.time import parse_timestamp
+from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+from ...control_plane.turn_driver.loop_controller import reviewed_work
+from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
+from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
+from .managed_history import ManagedHistory, managed_history
+from .managed_retry import (
+    ADVANCEMENT_PROGRESS_STEP_PREFIX, _owned_execution, choice_operation, completed_native_execution,
+    replan_operation,
+)
+from .steward_commands import native_goal_source
+from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
+
+# Historical sessions wrote .progress.7 followed by a hashed revision.
+# This is a decoder for those receipts, not a limit on current work.
+_LEGACY_LENGTH = 8
+_LAST = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{_LEGACY_LENGTH - 1}"
+
+
+def _reviewed_work(
+    controller: Any, actor: dict[str, Any], turn: dict[str, Any], *, target: str | None = None,
+) -> set[str]:
+    """Read the original, settled replan. A Chat reply alone has no planning authority."""
+    from ...cli_commands.turn_settlement_probes import read_original_settlement
+
+    request = turn["loopx_request"]
+    execution = completed_native_execution(turn)
+    if not execution or not isinstance(execution.get("resume_turn_key"), str):
+        return set()
+    interrupted = execution if execution.get("ok") is False else None
+    if not interrupted and (execution.get("result_kind") != "replan_required" or execution.get("status") != "committed"):
+        return set()
+    goal, agent, key = actor["goal_id"], actor["agent_id"], execution["resume_turn_key"]
+    registry, root = native_goal_source(controller, goal)
+    journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
+    if not journal or journal.get("status") != "committed" or journal.get("result_kind") != "replan_required":
+        return set()
+    receipt = journal["receipt"]
+    obligation = receipt["lineage"].get("replan_obligation_id")
+    client = turn["client_turn_id"]
+    if not isinstance(obligation, str) or not isinstance(client, str):
+        return set()
+    operation = replan_operation(obligation)
+    # A replan may itself have been retried after a quiet wait.
+    prefix = "managed." + operation + ".review."
+    if client.startswith(prefix):
+        attempt = client[len(prefix):].split(".", 1)[0]
+        if not attempt.isascii() or not attempt.isdigit() or attempt.startswith("0"):
+            return set()
+        operation += ".review." + attempt
+    if key != receipt.get("turn_key") or not _owned_execution(actor, turn, operation, None):
+        return set()
+    if interrupted:
+        from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
+
+        if (turn.get("_automatic_continuation") is not True or journal["host"]["kind"] != request.get("host")
+                or (journal["plan"].get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+            return set()
+        execution = execution_payload(journal["plan"], journal, execute=True, replayed=True, effects=empty_turn_effects())
+    elif execution.get("receipt") != receipt or journal.get("settlement_result") != execution.get("settlement_result"):
+        return set()
+    proposed = journal["host_result"]["agent_vision"]
+    if not isinstance(proposed, Mapping):
+        return set()
+    # Eliminate unrelated journals before the more expensive settlement read.
+    # A match is only a hint. The typed decision and durable proof still apply.
+    if target is not None and all(
+        item != target for _, item in parse_vision_todo_delta_entries(proposed.get("todo_delta"))
+    ):
+        return set()
+    proof = interpret_turn_journal_projection(journal, goal_id=goal, agent_id=agent, turn_key=key)
+    if proof["journal_status"] != "committed" or not all(proof[k] is True for k in (
+        "journal_consistent", "turn_key_matches", "goal_matches", "owner_matches",
+    )):
+        return set()
+    plan = journal["plan"]
+    identity = SettlementIdentity(goal, agent, None, request["turn_instance_id"], replan_obligation_id=obligation)
+    if plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict():
+        return set()
+    admitted, _ = admitted_replan_obligation_and_packet(plan)
+    if admitted["obligation_id"] != obligation:
+        return set()
+    settled = read_original_settlement(
+        runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
+    )
+    row = settled.writeback_run
+    if (settled.replay_phase != ReceiptBoundReplayPhase.SETTLED or settled.delivery.failure is not None
+            or not settled.spend_run or not row or row.get("settlement_identity") != identity.as_dict()):
+        return set()
+    saved = row["agent_vision"]
+    if not isinstance(saved, Mapping):
+        return set()
+    if any(proposed.get(k) != saved.get(k) for k in ("path_delta", "stride_decision", "todo_delta")):
+        return set()
+    return reviewed_work(
+        execution, row, actor=actor, turn_instance_id=request["turn_instance_id"],
+        context=admitted["replan_context"]["context_id"], interrupted=interrupted,
+    )
+
+
+def _verified_legacy_end(store: Any, controller: Any, actor: dict[str, Any], turn: dict[str, Any],
+               todo: str, revision: str, index: ManagedHistory) -> bool:
+    """Require the existing controller's entire history, including any recovered final receipt."""
+    from .managed_goal_continuation import _next_advancement
+
+    choices = turn["loopx_request"].get("advancement_choices")
+    if choices is not None and (not isinstance(choices, dict) or choices.get(todo) != revision):
+        return False
+    base = choice_operation(choices) if choices else revision
+    if not _owned_execution(actor, turn, base + _LAST, choices, todo_id=None if choices else todo):
+        return False
+    matched = False
+
+    def retained(_operation: str, original: Mapping[str, Any], exhausted: bool, recovery: Mapping[str, Any] | None) -> None:
+        nonlocal matched
+        result = recovery or completed_native_execution(original) or {}
+        matched = (exhausted and original["turn_id"] == turn["turn_id"]
+                   and result["receipt"]["lineage"]["todo_id"] == todo)
+
+    _next_advancement(
+        store, actor, base=base, todo_ids=set(choices) if choices else {todo}, controller=controller,
+        choices=choices, on_retained=retained, max_turns=_LEGACY_LENGTH, decision_for=lambda *_: None, index=index,
+    )
+    return matched
+
+
+def _legacy_successor(revision: str) -> str:
+    # At most one successor per exhausted segment, even across multiple replans.
+    return "advancement." + hashlib.sha256((revision + ".reviewed").encode()).hexdigest()[:40]
+
+
+def _last_slot(ref: Mapping[str, Any]) -> bool:
+    return any(ref["client"].endswith(_LAST + suffix) for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES)
+
+
+def persisted_revisions(
+    store: Any, controller: Any, actor: dict[str, Any], revisions: dict[str, str],
+    *, index: ManagedHistory | None = None,
+) -> dict[str, str]:
+    """Follow only already-used legacy identities with a proven intervening replan.
+
+    Never reset an unqualified successor to an earlier revision. Replans
+    alone do not issue new identities, even at the historical boundary.
+    """
+    if not revisions:
+        return {}
+    sid = actor["session_id"]
+    if index is None:
+        index = managed_history(store, sid, revisions)
+    plans: dict[str, tuple[set[str], datetime]] = {}
+
+    def confirmed(todo: str, revision: str, started: datetime) -> bool:
+        last = index.last.get((todo, revision))
+        if not last or not _last_slot(last):
+            return False
+        limit = store.load_turn(sid, last["id"])
+        ended = parse_timestamp(limit["completed_at"])
+        if not ended:
+            return False
+        for replan in reversed(index.replans):
+            if replan["start"] <= ended:
+                break
+            key = replan["id"]
+            if replan["start"] >= started:
+                continue
+            if key not in plans:
+                row = store.load_turn(sid, key)
+                completed = parse_timestamp(row["completed_at"])
+                if not completed or completed < replan["start"]:
+                    continue
+                linked = _reviewed_work(controller, actor, row, target=todo)
+                if not linked:
+                    continue
+                plans[key] = linked, completed
+            targets, completed = plans[key]
+            if todo in targets and completed < started:
+                return _verified_legacy_end(store, controller, actor, limit, todo, revision, index)
+        return False
+
+    result = {}
+    for todo, revision in revisions.items():
+        while True:
+            following = _legacy_successor(revision)
+            started = index.first.get((todo, following))
+            if not started:
+                result[todo] = revision
+                break
+            try:
+                if confirmed(todo, revision, started):
+                    revision = following
+                    continue
+            except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+                # An unreadable original is not evidence of a new route.
+                pass
+            break
+    return result

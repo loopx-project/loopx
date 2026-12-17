@@ -70,6 +70,8 @@ def project_selected_todo_execution_preparation(
     agent_id: str | None,
     registry_path: Path | None = None,
     workspace_path: Path | None = None,
+    unbound_turn_instance_id: str | None = None,
+    unbound_preview: bool = False,
 ) -> dict[str, Any] | None:
     """Read the selected Todo's canonical lease and project one preparation step.
 
@@ -97,6 +99,8 @@ def project_selected_todo_execution_preparation(
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         facts = _unavailable_facts(goal_id=goal_id, todo_id=todo_id, agent_id=safe_agent_id)
+    if unbound_preview or unbound_turn_instance_id is not None:
+        facts["unbound_turn_instance_id"] = unbound_turn_instance_id
     return _project_execution_facts(facts)
 
 
@@ -128,6 +132,24 @@ def _read_execution_snapshot(
     ):
         return None
     return snapshot
+
+
+def _writeback_source_digest(source: Mapping[str, Any]) -> str:
+    # Use the entire current Todo and the acceptance digest, never the mutable lease.
+    if not isinstance(source.get("todo"), Mapping) or not source.get("acceptance_sha256"):
+        raise RefreshTaskLeaseUnavailable("The selected Todo has no current authority snapshot.")
+    return hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode("ascii")).hexdigest()
+
+
+def progress_writeback_source(runtime_root: Path, goal_id: str, todo_id: str) -> tuple[dict[str, Any], str]:
+    """Capture a comparison witness only. Authority is checked again under the write lock."""
+    from ..todos.summary_item import todo_text_content_revision
+
+    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id, include_takeover_basis=True)
+    source = (snapshot or {}).get("takeover_basis") or {}
+    digest = _writeback_source_digest(source)
+    todo = source["todo"]
+    return {**todo, "content_revision": todo_text_content_revision(todo.get("text"))}, digest
 
 
 def _execution_facts(
@@ -701,8 +723,11 @@ def guard_first_writeback_execution(
     locked_goal: dict[str, Any] | None,
     allow_same_generation_lease_renewal: bool = False,
     validation_recovery_turn_instance_id: str | None = None,
+    expected_writeback_source: str | None = None,
 ) -> Iterator[None]:
     with effect_runtime_request_scope():
+        if expected_writeback_source is not None and requested_proof is None:
+            raise RefreshTaskLeaseUnavailable("Resumed progress requires its active execution lease.")
         prepared_lease = settlement.prepared_lease
         prepared_required = settlement.prepared_lease_required or prepared_lease is not None
         if (requested_proof is None and not prepared_required
@@ -727,9 +752,18 @@ def guard_first_writeback_execution(
             require_shadow_primary_write_allowed(runtime_root, goal_id)
             snapshot = None
             if not planning_only:
-                snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id)
+                snapshot = _read_execution_snapshot(
+                    runtime_root, goal_id, todo_id,
+                    include_takeover_basis=expected_writeback_source is not None,
+                )
                 if snapshot is None:
                     raise RefreshTaskLeaseUnavailable("The selected Todo's execution authority could not be read.")
+                if expected_writeback_source is not None and (
+                    snapshot.get("handoff_mode") != "hard_lease" or snapshot["todo"].get("status") != "open"
+                    or snapshot["todo"].get("claimed_by") != agent_id
+                    or _writeback_source_digest(snapshot.get("takeover_basis") or {}) != expected_writeback_source
+                ):
+                    raise RefreshTaskLeaseUnavailable("The selected Todo or acceptance changed before progress writeback.")
                 if prepared_required and snapshot.get("handoff_mode") != "hard_lease":
                     raise RefreshTaskLeaseUnavailable("The Todo's original hard-lease authority is unavailable.")
                 if snapshot.get("handoff_mode") == "hard_lease":
@@ -777,6 +811,8 @@ def apply_selected_todo_execution_preparation(
     obligation: dict[str, Any] | None = None,
     recommendation: dict[str, Any] | None = None,
     receipt_bound: bool = False,
+    unbound_turn_instance_id: str | None = None,
+    unbound_preview: bool = False,
 ) -> None:
     selected = payload.get("selected_todo")
     fallback = payload.get("scoped_user_gate_fallback")
@@ -823,6 +859,8 @@ def apply_selected_todo_execution_preparation(
         agent_id=agent_id,
         registry_path=Path(raw_registry) if isinstance(raw_registry, str) and raw_registry else None,
         workspace_path=workspace_path,
+        unbound_turn_instance_id=unbound_turn_instance_id,
+        unbound_preview=unbound_preview,
     )
     # Existing receipt-bound recovery predates this projection and may be
     # reconstructed without canonical lease authority in synthetic/legacy

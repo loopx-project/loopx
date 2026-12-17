@@ -102,6 +102,8 @@ export class QuotaResume {
   async arm(id: string, origin: 'user' | 'global' = 'user'): Promise<ResumeView> {
     const parked = this.parkedCheck(id);
     const resetsAt = await this.resetHint(parked.agent, parked.model);
+    // The ownership change may have finished while the quota provider was answering.
+    this.manager.requireSourceAvailable(id);
     const watches = this.watches();
     const existing = watches[id];
     watches[id] = {
@@ -189,6 +191,7 @@ export class QuotaResume {
             .catch(() => null);
           quotaByAgent.set(w.agent, quota);
         }
+        if (this.manager.loopx?.handoffLocked?.(id)) continue;
         const quota = quotaByAgent.get(w.agent) ?? null;
         const threshold = this.autoHandover.settings().threshold;
         const windows = quota ? instanceWindows(quota, thread.model ?? null) : [];

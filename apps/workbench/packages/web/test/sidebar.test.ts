@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, groupLoopsByGoal, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -587,4 +587,34 @@ test('nested fork branches bubble urgency, activity time, done-parent rescue, pe
   assert.deepEqual(teamMembersByRoot([remoteLead, remoteMember]).get('remote-lead')?.map((m) => m.id), ['remote-member']);
   assert.deepEqual(merged.groups[0]?.key, 'priority');
   assert.deepEqual(merged.groups[0]?.items.map((item) => item.thread.id), ['remote-lead', 'root-1']);
+});
+
+test('loop groups coalesce typed bindings across workspaces but never across hosts, missing bindings, or equal titles', () => {
+  const loop = (id: string, goalId: string, hostId: string | null = null, missing = false) => ({
+    thread: thread(id, { cwd: 'ws-' + id, loopxInfo: { goalId, goalTitle: 'Example', missing, basis: 'core', source: 'binding' } }),
+    hostId,
+  });
+  const groups = groupLoopsByGoal([loop('a', 'one'), loop('b', 'two'), loop('c', 'one'), loop('d', 'one', 'other'),
+    loop('e', 'one', null, true), { thread: thread('plain'), hostId: null }]);
+  assert.deepEqual(groups.map(g => g.items.map(item => item.thread.id)), [['a','c'],['b'],['d'],['e']]);
+  assert.equal(new Set(groups.map(g => g.key)).size, 4);
+  assert.notEqual(groups[0]?.title, groups[1]?.title);
+  const live = groupLoopsByGoal([loop('a', 'one'), loop('e', 'one', null, true)], [{ goalId: 'one', title: 'Current' }]);
+  assert.deepEqual(live.map(g => [g.available, g.title]), [[true, 'Current'], [false, 'Example']]);
+  const early = groupLoopsByGoal([loop('a', 'one'), loop('d', 'one', 'other'), loop('e', 'one', null, true)],
+    [], new Map([['one', 'Drafts']]));
+  assert.deepEqual(early.map(g => [g.hasOriginals, g.available]), [[true, false], [false, false], [false, false]]);
+});
+
+test('loop groups disambiguate cleaned titles without editing the suffix or appending a repeated id', () => {
+  const goals = [
+    { goalId: 'one', title: '[P1] Advance the goal: /workspace/report/SPEC.md' },
+    { goalId: 'two', title: 'C:\\Samples\\draft\\SPEC.md' },
+    { goalId: 'three', title: 'three' }, { goalId: 'four', title: 'three' },
+  ];
+  const groups = groupLoopsByGoal(goals.map(({ goalId }) => ({
+    hostId: null, thread: thread(goalId, { loopxInfo: { goalId, goalTitle: 'Legacy', basis: 'core', source: 'binding' } }),
+  })), goals);
+  assert.deepEqual(groups.map(g => g.title), ['SPEC.md · one', 'SPEC.md · two', 'three', 'three · four']);
+  assert.deepEqual(groups.map(g => g.editableTitle), ['SPEC.md', 'SPEC.md', 'three', 'three']);
 });

@@ -197,9 +197,8 @@ def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp
     # Non-LoopX workers receive only NATIVE_GOAL_SOURCE_PATHS from `git archive`;
     # a new loopx-internal import in native_codex_goal.py must be staged too,
     # or a native-goal trial dies with ModuleNotFoundError before the model runs.
-    pytest.importorskip("harbor")
-    from benchmark.runtime.harbor import NATIVE_GOAL_SOURCE_PATHS
-    from benchmark.runtime.source import archive_source
+    from benchmark.runtime.codex import write_native_model_route
+    from benchmark.runtime.source import NATIVE_GOAL_SOURCE_PATHS, archive_source
     repo = Path(__file__).resolve().parents[2]
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     archive = tmp_path / "source.tar"
@@ -207,6 +206,9 @@ def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp
     staged = tmp_path / "staged"
     staged.mkdir()
     subprocess.run(["tar", "-xf", str(archive), "-C", str(staged)], check=True)
+    route = write_native_model_route(staged / "benchmark/runtime", {
+        "MODEL_NAME": "gpt-5", "REASONING_EFFORT": "high",
+    })
     # -I -S: no site-packages, so the editable checkout cannot mask a missing staged file.
     result = subprocess.run(
         [sys.executable, "-I", "-S", "-c",
@@ -215,7 +217,40 @@ def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp
          "import loopx.capabilities.benchmark_toolkit.native_codex_process as process; "
          "from loopx.extensions.process_runtime import _darwin_owned_group_has_exited; "
          "import benchmark.runtime.codex_readiness; "
-         "print(goal.__name__, process.__name__)"],
+         "from benchmark.runtime.worker import native_command; "
+         "from benchmark.runtime.codex import Execution; "
+         "from pathlib import Path; "
+         "assert native_command({'CODEX_BIN':'codex','LOOPX_PROJECT':'.'}, Execution(mode='plain'), "
+         "'execute', Path('.'), None)[-1] == '-'; "
+         "print(goal.__name__, process.__name__)\n"
+         """
+from benchmark.runtime.codex import prepare_codex_home
+def prepare(mode, **override):
+    args = dict(model="gpt-5", effort="high", env={})
+    args.update(override)
+    prepare_codex_home(Path(mode), execution=Execution(mode=mode), workspace=Path.cwd(),
+                       base_url="https://fixture.invalid/v1", api_key="fixture",
+                       wire_api="responses", skills=None, **args)
+for mode in ("plain", "native-goal"):
+    prepare(mode)
+    assert (Path(mode) / "config.toml").is_file()
+def reject(**override):
+    try:
+        prepare("plain", **override)
+    except ValueError as error:
+        assert "staged native model route" in str(error), error
+    else:
+        raise AssertionError("unqualified worker launched")
+reject(model="other-model")
+reject(effort="low")
+reject(env={"LOOPX_BENCHMARK_WORKLOAD_CLASS": "systems_reasoning"})
+reject(env={"LOOPX_BENCHMARK_ALLOW_FRONTIER_MODELS": "other-model"})
+route = Path(sys.argv[1])
+route.write_text('{}')
+reject()
+route.unlink()
+reject()
+""", str(route)],
         cwd=tmp_path, env={"PATH": os.environ["PATH"]}, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr

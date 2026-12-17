@@ -604,6 +604,7 @@ def load_repository_review_profile_from_git(
         cwd=str(repo_root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     if proc.returncode != 0:
@@ -643,19 +644,19 @@ def load_repository_review_profile_from_github(
     try:
         payload = run_gh_json(["api", endpoint], cwd=cwd)
     except (RuntimeError, subprocess.CalledProcessError) as exc:
-        detail_parts = [str(exc)]
-        if isinstance(exc, subprocess.CalledProcessError):
-            for stream in (exc.stderr, exc.stdout):
-                if isinstance(stream, bytes):
-                    text = stream.decode("utf-8", errors="replace").strip()
-                elif isinstance(stream, str):
-                    text = stream.strip()
-                else:
-                    text = ""
-                if text:
-                    detail_parts.append(text)
-        message = "\n".join(detail_parts)
-        if "404" in message or "Not Found" in message:
+        # CalledProcessError includes the endpoint in str(exc). A base
+        # SHA containing 404 is not evidence that the profile is absent.
+        streams = (exc.stderr, exc.stdout) if isinstance(exc, subprocess.CalledProcessError) else (str(exc),)
+        message = "\n".join(
+            stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
+            for stream in streams if isinstance(stream, (str, bytes))
+        )
+        try:
+            response = json.loads(exc.stdout) if isinstance(exc, subprocess.CalledProcessError) and exc.stdout else None
+        except (ValueError, UnicodeError):
+            response = None
+        status = response.get("status") if isinstance(response, dict) else None
+        if str(status) == "404" or (status is None and re.search(r"\bHTTP 404\b", message)):
             return None
         raise ReviewProfileValidationError(
             f"failed to fetch {REPOSITORY_REVIEW_PROFILE_PATH} from {repo}@{trusted_ref}: {message}",
@@ -696,25 +697,29 @@ def attach_base_review_profiles_from_github(
     """Attach Base-branch `.loopx/pr-review-profile.json` once per unique `(repo, base_ref)`."""
     if not pull_requests:
         return
-    cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+    from .github_source import absent_base_profiles, run_gh_json as default_runner
+
+    repo = (repository or "").strip().casefold()
+    pending: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in pull_requests:
         if not isinstance(row, dict) or isinstance(row.get("base_review_profile"), Mapping):
             continue
         row_repo = str(row.get("repository") or repository or "").strip()
         trusted_ref = resolve_trusted_base_ref(row)
-        if not row_repo or not trusted_ref:
+        if row_repo and trusted_ref:
+            pending.setdefault((row_repo.casefold(), trusted_ref), []).append(row)
+
+    refs = [ref for (key, ref), rows in pending.items() if key == repo
+            and ref in (rows[0].get("baseRefOid"), rows[0].get("base_oid"))]
+    missing = absent_base_profiles(refs, repository=repo, cwd=cwd, run_gh_json=run_gh_json or default_runner)
+    for (key, ref), rows in pending.items():
+        if key == repo and ref in missing:
             continue
-        cache_key = (row_repo.casefold(), trusted_ref)
-        if cache_key not in cache:
-            cache[cache_key] = load_repository_review_profile_from_github(
-                row_repo,
-                trusted_ref,
-                cwd=cwd,
-                run_gh_json=run_gh_json,
-            )
-        profile = cache[cache_key]
+        row_repo = str(rows[0].get("repository") or repository).strip()
+        profile = load_repository_review_profile_from_github(row_repo, ref, cwd=cwd, run_gh_json=run_gh_json)
         if profile is not None:
-            row["base_review_profile"] = profile
+            for row in rows:
+                row["base_review_profile"] = profile
 
 
 def _revalidate_profile_mapping(

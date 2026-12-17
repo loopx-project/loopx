@@ -1,12 +1,15 @@
+import type { GoalInlineTurnsResponse, GateDecision, GateOutcome } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
 import { LoopxStatusError } from './loopx/status';
-import type { PreviewNote, PreviewPick } from './preview-notes';
+import type { PreviewNote, PreviewPick, PreviewPolicy } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
+import type { ObservedHostSubagent } from '../../daemon/src/subagent-tool';
+export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
@@ -26,7 +29,7 @@ export interface GeneralSettings {
 import type { CoreActionKind, CoreActionRiskLevel } from './loopx/actions';
 import {
   parseStitchLoop, parseStitchLoops, readGoalSurfaceAction,
-  type AllowedSurfaceActionId, type A2UISurfaceSpec, type GoalSurfaceActionResult, type GoalSurfaceEnvelope,
+  type AllowedSurfaceActionId, type A2UISurfaceSpec, type GoalSurfaceActionResult, type GoalSurfaceEnvelope, type GoalSurfaceGenerateOptions,
   type GoalSurfaceProbeSnapshot, type GoalSurfaceStage, type StitchLoop, type StitchLoopCreateInput, type StitchLoopPatch,
 } from './a2ui/goal-surface';
 
@@ -296,6 +299,9 @@ export type StewardInlineCard =
         doneWhen: string[];
         cwd: string;
         agent: string;
+        model?: string | null;
+        permissionMode?: StewardTaskRecord['permissionMode'];
+        readonly?: boolean;
         ownerStep: StewardOwnerStep | null;
       }>;
       createdAt: string;
@@ -371,6 +377,7 @@ export type StewardInlineCard =
       kind: 'review_escalated';
       taskId: string;
       threadId: string | null;
+      turnId?: string | null;
       title: string;
       reworkCount: number;
       maxReworkRounds: number;
@@ -533,6 +540,7 @@ export interface StewardSurfaceItem {
   kind: 'task' | 'thread';
   taskId: string | null;
   threadId: string | null;
+  turnId?: string | null;
   title: string;
   agent: string;
   cwd: string;
@@ -625,82 +633,12 @@ export interface StewardTaskRecord {
   pendingPromotionProposalId?: string | null;
 }
 
-export interface StewardPlanTaskOverride {
-  taskId: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  permissionMode?: StewardTaskPermissionMode;
-  readonly?: boolean;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
-}
-
-export interface StewardTaskPlanItemInput {
-  title: string;
-  objective: string;
-  doneWhen?: string[];
-  cwd?: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  readonly?: boolean;
-  permissionMode?: StewardTaskPermissionMode;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none' | 'shared' | 'readonly';
-  clientRequestId?: string;
-}
-
-export interface StewardTaskPlanInput {
-  tasks: StewardTaskPlanItemInput[];
-  requireApproval?: boolean;
-  returnRoute?: StewardReturnRoute | null;
-}
-
-export interface StewardTaskPlanResult {
-  planId: string;
-  status: 'started' | 'queued' | 'awaiting_approval' | 'partial';
-  requiresApproval: boolean;
-  tasks: StewardTaskRecord[];
-}
-
-export interface StewardSessionHandoffInput {
-  mode: 'spawn' | 'continue';
-  title?: string;
-  objective?: string;
-  message?: string;
-  doneWhen?: string[];
-  readonly?: boolean;
-  cwd?: string;
-  repo?: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  permissionMode?: StewardTaskPermissionMode | null;
-  workspace?: 'new' | 'existing' | 'existing_queue' | 'none';
-  ownerStep?: StewardOwnerStep | null;
-  requireApproval?: boolean;
-  targetKind?: 'workbench_thread' | 'local_session';
-  targetId?: string;
-  expectedLastTurnId?: string | null;
-  queue?: boolean;
-  returnRoute?: StewardReturnRoute | null;
-  clientRequestId?: string | null;
-}
-
-export interface StewardSessionHandoffResult {
-  mode: 'spawn' | 'continue';
-  task: StewardTaskRecord;
-  threadId: string | null;
-  turnId: string | null;
-  queuedId: string | null;
-  imported: boolean;
-  reused?: boolean;
-}
-
 export interface StewardSurfaceSnapshot {
   generatedAt: string;
   supervisionEnabled?: boolean;
   loopSupervisionPaused?: boolean;
   loopSupervisionPausedReason?: string | null;
+  loopHasActiveGrants?: boolean;
   loopStandingSupervision?: {
     armedAt: string;
     source: 'top_bar' | 'chat_input';
@@ -728,7 +666,6 @@ import type { DraftModelPreference, ModelPreferencePatch } from '../../daemon/sr
 export type { DraftModelPreference } from '../../daemon/src/model-preferences';
 import type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 export type { DispatchPreset, DispatchPresetPatch, DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
-export type StewardPlanRememberScope = 'none' | 'thread' | 'global';
 export interface UserQuestion { id: string; question: string; header?: string; options: Array<{ value: string; label: string; description?: string }>; multiple?: boolean; freeText?: boolean; customFieldId?: string; schemaType?: 'string' | 'array' | 'boolean'; required?: boolean }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 import type { UsageReport, AgentDiagnostic, CostReport, DailyUsage } from './observability';
@@ -738,6 +675,8 @@ import type { HistoryPage, HistoryDetail, HistoryWork } from './history';
 import { cachedQuota, clearQuotaCache, rememberQuota } from './quota-cache';
 import { clearThreadCache } from './thread-cache';
 import { clearHostCache } from './host-cache';
+import { clearHistoryCache } from './history-cache';
+import { hasTabLogin, loadToken, savedLocalLogin, storeLogin } from './login-storage';
 import { localeTag, t } from './i18n';
 import { isSupportedVideo } from './videos';
 import type { PathKind } from './path-presence';
@@ -964,6 +903,8 @@ export interface ThreadBrief {
 }
 
 export interface Thread {
+  /** Null on attached pointers with no local conversation. */
+  hubTurnAt?: string | null;
   autoHandover?: AutoHandoverView;
   /** Present when the daemon retries this thread's transient failure; absent on older daemons. */
   autoRetry?: AutoRetryView | null;
@@ -1179,6 +1120,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
   targets?: string[];
@@ -1525,6 +1467,8 @@ export interface ModelOption {
   label: string;
   /** Short note from the agent, such as the concrete version behind an alias. */
   description?: string;
+  /** What tells this model from another that carries the same label, such as a gateway's model ID. Left out when it adds nothing to the label. */
+  fullName?: string;
   /** How busy this model is right now; above 100 means overloaded. */
   loadPercent?: number;
   /** Total queued requests. Null means unavailable, not zero; absent means no queue metadata. */
@@ -1892,25 +1836,24 @@ export function hostPath(host: string, path: string): string {
   return path.startsWith('/api/') ? `/api/hosts/${encodeURIComponent(host)}/proxy/${path.slice('/api/'.length)}` : path;
 }
 
-const TOKEN_KEY = 'calli.token';
+export { loadToken };
 
-/** Token lives in localStorage on this device only. Storage can be blocked, so every access is guarded. */
-export function loadToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_KEY) ?? '';
-  } catch {
-    return '';
-  }
+let loginGeneration = 0;
+
+function clearLoginCaches(): void {
+  clearQuotaCache(); clearThreadCache(); clearHostCache(); clearHistoryCache();
 }
 
-export function saveToken(token: string): void {
-  if (!token || token !== loadToken()) { clearQuotaCache(); clearThreadCache(); clearHostCache(); }
-  try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Storage unavailable: the token is kept in memory for this page only.
-  }
+export function saveToken(token: string, rejected = false): void {
+  const current = loadToken();
+  if (token && token === current) return;
+  loginGeneration++;
+  const resume = !!token && token === savedLocalLogin(current);
+  // Clear the old tab before removing its marker. Only clear the device
+  // store on a device sign-out or replacement, never for a tab overlay.
+  if (hasTabLogin()) clearLoginCaches();
+  storeLogin(token, rejected);
+  if (!resume) clearLoginCaches();
 }
 
 /** The hub turned the credential down. `code` says which way a login link died, when it did. */
@@ -1969,13 +1912,13 @@ export function getTabVoiceOwner(): string {
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
- * The loop record a Stitch Loop answer carries under `loop`. Anything else is a failed read, not
+ * The loop record a monitoring loop answer carries under `loop`. Anything else is a failed read, not
  * an empty loop.
  */
 function answeredLoop(raw: unknown): StitchLoop {
-  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the Stitch Loop request', raw, 502);
+  if (isRecord(raw) && raw.ok === false) throw new ApiError('the hub refused the loop request', raw, 502);
   const loop = parseStitchLoop(isRecord(raw) ? raw.loop : raw);
-  if (!loop) throw new ApiError('the hub did not send a Stitch Loop', {}, 502);
+  if (!loop) throw new ApiError('the hub did not send a loop', {}, 502);
   return loop;
 }
 
@@ -2007,6 +1950,13 @@ const STREAM_IDLE_MS = 40_000;
 const STREAM_WAKE_MS = 5_000;
 
 export class Api {
+  private readonly login = loginGeneration;
+
+  /** In-flight calls may settle after a switch or even a switch back. */
+  get ownsLoginCache(): boolean {
+    return !this.demo && this.login === loginGeneration && !!this.token && loadToken() === this.token;
+  }
+
   private readonly videoUploads = new WeakMap<File, Map<string, Promise<VideoRef>>>();
   private readonly quotas = new Map<string, PlanQuota>();
   private readonly quotaRequests = new Map<string, Promise<PlanQuota>>();
@@ -2108,6 +2058,18 @@ export class Api {
     return this.request('GET', `/api/threads${opts.archived ? '?archived=1' : ''}`);
   }
 
+  async threadSubagents(ids?: readonly string[], signal?: AbortSignal): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
+    const empty = { byThread: {}, observedThreadIds: [] };
+    if (this.demo || ids && ids.length === 0) return empty;
+    const suffix = ids ? `?ids=${encodeURIComponent(ids.slice(0, 64).join(','))}` : '';
+    try {
+      return await this.request('GET', `/api/threads/subagents${suffix}`, undefined, { signal });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return empty;
+      throw error;
+    }
+  }
+
   sections(): Promise<Section[]> {
     return this.request('GET', '/api/sections');
   }
@@ -2126,11 +2088,12 @@ export class Api {
 
   generalSettings(): Promise<GeneralSettings> { return this.request('GET', '/api/general-settings'); }
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
-  stewardLedger(opts: { cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
+  stewardLedger(opts: { directoryRead?: string; cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
     const q = new URLSearchParams();
     if (opts.cursor) q.set('cursor', opts.cursor);
     if (opts.limit !== undefined) q.set('limit', String(opts.limit));
     if (opts.includeDoneSince) q.set('includeDoneSince', opts.includeDoneSince);
+    if (opts.directoryRead) q.set('directoryRead', opts.directoryRead);
     const suffix = q.toString();
     return this.request('GET', `/api/steward/ledger${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
@@ -2178,33 +2141,8 @@ export class Api {
     const suffix = q.toString();
     return this.request('GET', `/api/steward/tasks${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
-  stewardHandoff(input: StewardSessionHandoffInput): Promise<StewardSessionHandoffResult> {
-    return this.request('POST', '/api/steward/handoff', input);
-  }
-  stewardTaskPlan(input: StewardTaskPlanInput): Promise<StewardTaskPlanResult> {
-    return this.request('POST', '/api/steward/tasks/plan', input);
-  }
-  stewardApprovePlan(
-    planId: string,
-    overrides?: readonly StewardPlanTaskOverride[],
-    opts?: {
-      rememberScope?: StewardPlanRememberScope;
-      rememberPresetId?: string | null;
-      rememberPresetName?: string | null;
-    },
-  ): Promise<{ id: string; tasks: StewardTaskRecord[]; dispatchPresets?: DispatchPresetSettings }> {
-    const body: Record<string, unknown> = {};
-    if (overrides?.length) body.overrides = overrides;
-    if (opts?.rememberScope && opts.rememberScope !== 'none') {
-      body.rememberScope = opts.rememberScope;
-      if (opts.rememberPresetId) body.rememberPresetId = opts.rememberPresetId;
-      if (opts.rememberPresetName) body.rememberPresetName = opts.rememberPresetName;
-    }
-    return this.request(
-      'POST',
-      `/api/steward/plans/${encodeURIComponent(planId)}/approve`,
-      body,
-    );
+  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
   }
   stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
     return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
@@ -2220,7 +2158,7 @@ export class Api {
       note ? { decision, note } : { decision },
     );
   }
-  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null }> {
+  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
     return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
   }
   stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
@@ -2256,7 +2194,7 @@ export class Api {
   }
   stewardReviewTask(
     taskId: string,
-    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
+    body: { expectedLastTurnId?: string | null; action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
@@ -2279,9 +2217,11 @@ export class Api {
     taskIds: readonly string[],
     action: StewardBatchReviewAction,
     reason?: string,
+    expectedLastTurnIds?: Record<string, string | null>,
   ): Promise<StewardBatchReviewResult> {
     return this.request('POST', '/api/steward/tasks/review/batch', {
       taskIds: [...taskIds],
+      expectedLastTurnIds,
       action,
       ...(reason ? { reason } : {}),
     });
@@ -2292,8 +2232,11 @@ export class Api {
   stewardSupervisionStatus(signal?: AbortSignal): Promise<StewardSupervisionStatus> {
     return this.request('GET', '/api/steward/supervision', undefined, { signal });
   }
-  stewardSupervisionGrants(activeOnly = false): Promise<{ grants: StewardSupervisionGrant[] }> {
-    return this.request('GET', `/api/steward/supervision/grants${activeOnly ? '?activeOnly=true' : ''}`);
+  stewardSupervisionGrants(activeOnly = false, taskId?: string): Promise<{ grants: StewardSupervisionGrant[] }> {
+    const query = new URLSearchParams();
+    if (activeOnly) query.set('activeOnly', 'true');
+    if (taskId) query.set('taskId', taskId);
+    return this.request('GET', '/api/steward/supervision/grants' + (query.size ? '?' + query : ''));
   }
   stewardGrantTaskSupervision(
     taskId: string,
@@ -2304,20 +2247,10 @@ export class Api {
   stewardRevokeTaskSupervision(taskId: string, reason?: string): Promise<StewardSupervisionGrant> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/supervision/revoke`, reason ? { reason } : {});
   }
-  stewardSetLoopSupervision(body: {
-    goalId?: string;
-    parentThreadId?: string;
-    enabled: boolean;
-    reason?: string;
-    source?: 'top_bar' | 'chat_input';
-  }): Promise<{
-    scopeKey: string;
-    enabled: boolean;
-    pausedReason: string | null;
-    standingIntent?: { armedAt: string; source: 'top_bar' | 'chat_input' } | null;
-    updatedAt: string;
-  }> {
-    return this.request('POST', '/api/steward/supervision/loop', body);
+  revokeLoopRecovery(goalId: string, parentThreadId: string): Promise<void> {
+    return this.request('POST', '/api/steward/supervision/loop', {
+      goalId, parentThreadId, enabled: false, reason: 'owner_revoked_in_loop',
+    });
   }
   exploreSources(): Promise<ExploreSource[]> { return this.request('GET', '/api/personal/explore/sources'); }
   startExplore(sources: ExploreSourceId[]): Promise<{ id: string }> { return this.request('POST', '/api/personal/explore', { sources }); }
@@ -2457,7 +2390,31 @@ export class Api {
     return this.request('POST', '/api/loopx/goal-draft', input, { signal });
   }
 
-  // A2UI Goal Surfaces and Stitch Loops. The daemon owns the data; a surface is layout that binds to it.
+  goalInlineTurns(goalId: string, opts?: AbortSignal | { parentThreadId?: string | null; limit?: number; signal?: AbortSignal }): Promise<GoalInlineTurnsResponse> {
+    const options = opts && 'aborted' in opts ? { signal: opts as AbortSignal } : opts ?? {};
+    const query = new URLSearchParams();
+    if (options.parentThreadId) query.set('parentThreadId', options.parentThreadId);
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    const suffix = query.size ? '?' + query.toString() : '';
+    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns${suffix}`, undefined, { signal: options.signal });
+  }
+
+  setGoalPermission(goalId: string, input: { permission: GoalPermission; threadId: string; expectedPermission: GoalPermission; goalInstanceId?: string | null }): Promise<{
+    ok: true; goalId: string; threadId: string; goalInstanceId: string | null; permission: GoalPermission;
+  }> {
+    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', {
+      ...input, goalInstanceId: input.goalInstanceId ?? null,
+    });
+  }
+
+  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>, parentThreadId?: string | null):
+    Promise<{ ok: true; gateId: string; decision: GateDecision; outcome?: GateOutcome }> {
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, {
+      decision, answers, ...(parentThreadId ? { parentThreadId } : {}),
+    });
+  }
+
+  // A2UI Goal Surfaces and monitoring loops. The daemon owns the data; a surface is layout that binds to it.
   // Every read comes back unchecked: the page runs the layout through the catalog validator
   // (`readGoalSurfaceDocument`) before anything is drawn.
 
@@ -2476,7 +2433,18 @@ export class Api {
 
   /** The surface of a Goal: the one saved for its stage, or the one the daemon made. */
   getGoalSurface(goalId: string, stage?: GoalSurfaceStage, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
-    return this.request('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+    return this.request<GoalSurfaceEnvelope>('GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`, undefined, { signal });
+  }
+
+  getGoalSurfaceGeneration(goalId: string, stage: GoalSurfaceStage, signal: AbortSignal) {
+    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation' | 'governance'>>(
+      'GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=${stage}&generation=1`, undefined, { signal });
+  }
+
+  generateGoalSurface(goalId: string, opts: GoalSurfaceGenerateOptions = {}, signal?: AbortSignal): Promise<GoalSurfaceEnvelope> {
+    const id = encodeURIComponent(goalId);
+    const path = opts.async ? `goals/${id}/surface` : `goal-surfaces/${id}`;
+    return this.request('POST', `/api/loopx/${path}/generate`, opts, { signal });
   }
 
   /** Saves the layout of a Goal's stage (its current stage when `stage` is left out) as this person's edit. */
@@ -2495,7 +2463,7 @@ export class Api {
       payload && Object.keys(payload).length ? { actionId, payload } : { actionId }).then(readGoalSurfaceAction);
   }
 
-  /** The Stitch Loops of one Goal, or of the whole workspace. */
+  /** The monitoring loops of one Goal, or of the whole workspace. */
   listStitchLoops(goalId?: string, signal?: AbortSignal): Promise<StitchLoop[]> {
     return this.request('GET', `/api/loopx/stitch-loops${goalId ? `?goalId=${encodeURIComponent(goalId)}` : ''}`, undefined, { signal })
       .then((answer: unknown) => parseStitchLoops(answer, goalId));
@@ -2578,8 +2546,8 @@ export class Api {
     return this.request('POST', '/api/schedules/preview', { cron, ...(timezone ? { timezone } : {}) });
   }
 
-  thread(id: string): Promise<Thread> {
-    return this.request('GET', `/api/threads/${id}`);
+  thread(id: string, signal?: AbortSignal): Promise<Thread> {
+    return this.request('GET', `/api/threads/${id}`, undefined, { signal });
   }
 
   events(id: string, after = 0): Promise<StoredEvent[]> {
@@ -2890,7 +2858,7 @@ export class Api {
   }
 
   /** Stops the running turn. Messages that were waiting are not sent; their text comes back. */
-  cancel(threadId: string): Promise<{ dropped: string[]; mentions?: AgentMention[] }> {
+  cancel(threadId: string): Promise<{ dropped: string[]; mentions?: AgentMention[]; droppedHandoffs?: number }> {
     return this.request('POST', `/api/threads/${threadId}/cancel`);
   }
 
@@ -2911,16 +2879,20 @@ export class Api {
     return this.request('POST', `/api/inputs/${id}`, answer);
   }
 
-  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission): Promise<Thread> {
+  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission,
+    goalInstanceId: string | null, goalId: string): Promise<Thread> {
     try {
-      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, { expectedPermission, permission });
+      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, {
+        expectedPermission, permission, goalInstanceId, goalId,
+      });
     } catch (error) {
       if (error instanceof ApiError && error.message === 'goal_permission_changed') throw new Error(t('loopx.goal.permissionUnconfirmed'));
       if (error instanceof ApiError && error.message === 'goal_permission_busy') throw new Error(t('loopx.goal.permissionBusy'));
       throw error;
     }
     const thread = await this.thread(id);
-    if (thread.loopx?.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
+    if (thread.id !== id || thread.loopx?.goalId !== goalId || (thread.loopx.goalInstanceId ?? null) !== goalInstanceId
+      || thread.loopx.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
     return thread;
   }
 
@@ -3050,6 +3022,11 @@ export class Api {
     return this.request('GET', `/api/threads/${threadId}/preview-link?path=${encodeURIComponent(path)}`);
   }
 
+  /** Daemon-approved embedded preview origins matching the SPA Content-Security-Policy frame-src. */
+  previewPolicy(): Promise<PreviewPolicy> {
+    return this.request('GET', '/api/preview-policy');
+  }
+
   previewNotes(threadId: string, page: string): Promise<PreviewNote[]> { return this.request('GET', `/api/threads/${threadId}/preview-notes?page=${encodeURIComponent(page)}`); }
   addPreviewNote(threadId: string, page: string, pick: PreviewPick, comment: string): Promise<PreviewNote> { return this.request('POST', `/api/threads/${threadId}/preview-notes`, { page, ...pick, comment }); }
   removePreviewNote(threadId: string, id: string): Promise<void> { return this.request('DELETE', `/api/threads/${threadId}/preview-notes/${id}`); }
@@ -3162,14 +3139,14 @@ export class Api {
 
   /** A previous reading for immediate display, even after reopening the board or reloading the page. */
   cachedAgentQuota(agent: string): PlanQuota | null {
-    return this.quotas.get(agent) ?? (loadToken() === this.token
+    return this.quotas.get(agent) ?? (this.ownsLoginCache
       ? cachedQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`)) : null);
   }
 
   /** A reading the hub pushed on its stream: kept as if it had just been asked for. */
   rememberAgentQuota(agent: string, quota: PlanQuota): void {
     this.quotas.set(agent, quota);
-    if (loadToken() === this.token) rememberQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`), quota);
+    if (this.ownsLoginCache) rememberQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`), quota);
   }
 
   agentQuota(agent: string, refresh = false): Promise<PlanQuota> {
@@ -3179,7 +3156,7 @@ export class Api {
     const request = this.request<PlanQuota>('GET', `${path}${refresh ? '?refresh=1' : ''}`).then(quota => {
       this.quotas.set(agent, quota);
       // A request that finishes after sign-out must not repopulate the next login's cache.
-      if (loadToken() === this.token) rememberQuota(this.url(path), quota);
+      if (this.ownsLoginCache) rememberQuota(this.url(path), quota);
       return quota;
     }).finally(() => this.quotaRequests.delete(agent));
     this.quotaRequests.set(agent, request);

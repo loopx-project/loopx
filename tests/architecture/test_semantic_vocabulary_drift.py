@@ -1040,16 +1040,23 @@ def test_dual_runtime_twins_blocks_non_generated_python_line_overrun(
     monkeypatch: pytest.MonkeyPatch,
     extra_path: str,
 ) -> None:
+    import re
     from loopx.semantics.inventory import SourceFile
 
     smoke = runpy.run_path(str(SMOKE))
     registry = smoke["load_registry"]()
+    baseline_report = smoke["check_dual_runtime_twins"](registry)
+    match = re.search(r"non_generated_python_lines=(\d+)/(\d+)", baseline_report)
+    assert match is not None, baseline_report
+    current_lines, ceiling_lines = int(match.group(1)), int(match.group(2))
+    overrun_lines = max(1, ceiling_lines - current_lines + 1)
+    probe_text = "".join(f"x_{idx} = {idx}\n" for idx in range(overrun_lines))
     target = smoke["check_dual_runtime_twins"].__globals__
     original = target["load_sources"]
     monkeypatch.setitem(
         target,
         "load_sources",
-        lambda *a: original(*a) + [SourceFile(extra_path, ".py", "x = 1\n")],
+        lambda *a: original(*a) + [SourceFile(extra_path, ".py", probe_text)],
     )
     with pytest.raises(smoke["Drift"], match="non-generated Python lines"):
         smoke["check_dual_runtime_twins"](registry)

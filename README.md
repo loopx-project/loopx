@@ -6,15 +6,14 @@
 
 **Start with one goal. Keep long-running agent work verifiable.**
 
-Tell your agent what you want to accomplish. LoopX preserves goals,
-progress, decisions and verifiable results so work can continue across sessions.<br>
+Keep working in your agent or let LoopX run the next turn. Open **[Workbench](apps/workbench/README.md)** to follow the conversation, review decisions and check the evidence for your goal.<br>
 <sub>An open, harness-neutral control plane for 24/7 always-on agents across Codex, Claude Code, DeepSeek Harness and other runtimes—scaling from local SQLite workflows to multi-agent teams.</sub>
 
 [![Release](https://img.shields.io/github/v/release/loopx-project/loopx?color=brightgreen)](https://github.com/loopx-project/loopx/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![TypeScript core](https://img.shields.io/badge/core-TypeScript-3178C6?logo=typescript&logoColor=white)](docs/architecture/rfcs/typescript-control-plane-migration-v0.md) [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
 [![Local-first state](https://img.shields.io/badge/local--first-state-brightgreen.svg)](docs/public-private-boundary.md) [![Loop Agents](https://img.shields.io/badge/status-loop%20agents%20supported-brightgreen.svg)](docs/product/release-readiness.md) [![GitHub contributors](https://img.shields.io/github/contributors-anon/loopx-project/loopx?color=blue)](https://github.com/loopx-project/loopx/graphs/contributors) [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/XmGgQyCFZd) [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/loopx-project/loopx)
 
-[Get started](#quick-start) · [Why LoopX](#why-loopx) · [24/7 Always-On](#always-on-agents) · [See it in action](#see-loopx-in-action) · [Evidence](#evidence) · [Contribute](#contributing) · [Docs](https://loopx-project.github.io/loopx/docs/) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
+[Get started](#quick-start) · [Why LoopX](#why-loopx) · [24/7 Always-On](#always-on-agents) · [See it in action](#see-loopx-in-action) · [Evidence](#evidence) · [Contribute](#contributing) · [Website](https://loopx-project.github.io/loopx/) · [Docs](https://loopx-project.github.io/loopx/docs/) · [Blog](https://loopx-project.github.io/loopx/blog/) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
 </div>
 
@@ -37,7 +36,18 @@ python3 -m pip install --upgrade loopx && loopx workflow-skills --install
 
 [Install options and upgrades](docs/guides/installing-loopx.md)
 
-**2. Tell your Agent the outcome.** Restart your Agent host, open your project,
+**2. Choose who runs the session.** [Workbench](docs/guides/getting-started.md#open-workbench) is the default desktop workspace. You can also work entirely from your host or CLI.
+
+| What you want | How it works |
+| --- | --- |
+| Keep the session you already use | **Attached · LoopX Quota.** Your host runs the loop. Its plugin or heartbeat checks `loopx quota should-run` before continuing. [Connect an existing session](docs/integrations/attached-agent-session-broker.md). |
+| Have LoopX supervise the work | **Managed · LoopX Turn.** LoopX starts a configured runtime, checks the result and records the outcome. [Try one bounded turn](docs/product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md). |
+
+Both paths use the same Goal, Todos, quota rules and evidence. Opening Workbench does not change who runs a session. For an idle local Codex App or Antigravity session explicitly bound in Core, you can [hand control to LoopX](apps/workbench/docs/install-agent.md#将已挂接的-agent-交给-loopx-托管) from the session menu.
+
+On macOS or Linux, [install Workbench separately after pip](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench), then run `loopx workbench start --with-core` to open a Goal.
+
+**Try a task in your existing agent.** Restart your Agent host, open your project,
 then send one natural-language goal:
 
 ```text
@@ -57,6 +67,9 @@ run? [Choose a task below](#try-loopx).
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
+- **2026-12-15 · [LoopX 2.4.3 with Workbench](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)** — [Open a managed conversation](https://github.com/loopx-project/loopx/pull/11386) at the latest message and [switch executors](https://github.com/loopx-project/loopx/pull/11383) without losing your draft. Desktop includes Workbench. For a CLI-only install, [add Workbench separately](docs/product/releases/v2.4.3.md#install-and-update).
+- **2026-12-07 · 🌳 [Verify Tree connects user goals to tests](docs/architecture/rfcs/ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.md)** — What if LoopX deducts quota but the reply gets lost? [See the test](https://github.com/loopx-project/loopx/blob/c995763a0876e1a33d8169069a21b89535b38a7c/tests/verify_tree/test_nextgen_quota_settlement_tree.py#L631-L650) that retries the same request and checks that the turn counts only once.
+- **2026-12-06 · 🖥️ [LoopX Workbench in 2.4.2](https://github.com/loopx-project/loopx/releases/tag/v2.4.2)** — Open a Goal’s main conversation, review an agent’s proposed actions, and follow the same Todo through to its report. [Start Workbench](apps/workbench/README.md#统一启动命令).
 - **2026-11-01 · 📘 [Progressive context delivery for 24/7 agents](https://loopx-project.github.io/loopx/blog/context-delivery/)** — Compaction-cycle structured deltas and progressive views cut control-plane bytes across 213 model-facing wakes (`32.5%` single-layer progressive view; `3.0%` body / `5.0%` CLI stacked first-read entry across 112 in-cycle continuations) while preserving lossless baseline recovery.
 - **2026-10-25 · 🤝 [Long-horizon agent research: collaborators welcome](https://loopx-project.github.io/loopx/blog/edgebench-feedback-and-memory/)** — Exploring **breakthroughs in long-horizon outcomes under equal budgets**, through feedback, replanning and reproducible evaluation on EdgeBench and real-world tasks. Academic labs and industry teams are welcome to collaborate, comparing outcomes and total cost. [Discuss collaboration](https://github.com/loopx-project/loopx/discussions).
 - **2026-10-20 · 🚀 [LoopX 2.0](https://github.com/loopx-project/loopx/releases/tag/v2.0.0)** — A shared TypeScript state layer and long-horizon research workbench. [Migration guide](docs/product/releases/v2.0.0.md) · [Engineering story](https://loopx-project.github.io/loopx/blog/typescript-control-plane-refactor/).
@@ -229,18 +242,22 @@ For Manager group conversations, LoopX keeps message visibility separate from
 Turn authority; see the bilingual [Lark Manager context and authority
 contract](docs/reference/protocols/lark-manager-context-authority-v0.md).
 
-```bash
-loopx dashboard
-```
+[Workbench](apps/workbench/README.md#统一启动命令) brings conversations, approvals,
+and Todos together. The `loopx workbench` commands require macOS or Linux and
+Node.js 24.21.0+. With npm available, `scripts/install-local.sh` builds Workbench
+alongside the CLI. If you installed LoopX with pip, [install Workbench separately](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)
+with `--no-service` first.
 
-For the optional [Workbench](apps/workbench/README.md#统一启动命令), use
-`loopx workbench start`, `loopx workbench status`, and `loopx workbench stop`
-after installing its separate application. These commands preserve its data and
-leave independently managed Core services running. Opt in to current-user login
-startup and crash recovery with `loopx workbench start --autostart` (macOS launchd
-or Linux systemd); `stop --disable-autostart` removes that registration and keeps data.
+To open a Goal, run `loopx workbench start --with-core` and follow the private
+sign-in link. This reuses a running Core or starts one for this instance.
+For Workbench alone, run `loopx workbench start`. Check the connection with
+`loopx workbench status`. Once agents are idle, `loopx workbench stop` keeps
+your history and stops only the Core it started.
 
-`loopx dashboard` is the supported browser/PWA launch path. You can also download
+Use `loopx workbench start --autostart` to start at login and
+`loopx workbench stop --disable-autostart` to remove that registration.
+
+For the legacy browser/PWA workspace, run `loopx dashboard`. You can also download
 native desktop previews from the [current release](https://github.com/loopx-project/loopx/releases/latest);
 they reuse the same loopback services and Goal state. Apple Silicon macOS supports
 signed App updates that pair the shell with its bundled runtime, plus repair and
@@ -322,8 +339,8 @@ The exact, copy-ready setup messages and host recovery paths live in
 [Getting Started](docs/guides/getting-started.md). Host integrations can inspect
 the [Codex App host command registry contract](docs/reference/protocols/codex-app-host-command-registry-v0.md),
 the [Codex CLI packaged install path](docs/product/runtimes/codex-cli/codex-cli-packaged-install.md),
-the [Claude Code adapter](loopx/claude_goal_mode/README.md), the
-[KunlunCode native Goal adapter](loopx/kunluncode_goal_mode/README.md), the
+the [Claude Code adapter](loopx/hosts/claude_goal_mode/README.md), the
+[KunlunCode native Goal adapter](loopx/hosts/kunluncode_goal_mode/README.md), the
 [Kiro CLI goal-mode adapter](loopx/hosts/kiro_cli/README.md), or the
 [DeepSeek Harness turn adapter](loopx/hosts/dsh/README.md).
 

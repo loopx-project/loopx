@@ -34,10 +34,7 @@ from loopx.control_plane.quota.settlement import (
     read_heartbeat_settlement,
     settlement_step_command,
 )
-from loopx.control_plane.quota.settlement_cli import (
-    quota_rollout_replan_obligation_id,
-    quota_rollout_todo_id,
-)
+from loopx.control_plane.quota.settlement_cli import quota_rollout_settlement_binding
 from loopx.control_plane.quota.error_codes import (
     HeartbeatReceiptIdentityConflictError,
 )
@@ -253,8 +250,7 @@ def test_selected_todo_suppresses_stale_replan_packet_binding() -> None:
     }
     args = SimpleNamespace(todo_id=None, replan_obligation_id=None)
 
-    assert quota_rollout_todo_id(payload, args) == TODO_ID
-    assert quota_rollout_replan_obligation_id(payload, args) is None
+    assert quota_rollout_settlement_binding(payload, args) == (TODO_ID, None)
 
 
 def test_current_replan_preserves_explicit_planning_selection_gate() -> None:
@@ -269,8 +265,7 @@ def test_current_replan_preserves_explicit_planning_selection_gate() -> None:
     }
     args = SimpleNamespace(todo_id=None, replan_obligation_id=None)
 
-    assert quota_rollout_todo_id(payload, args) is None
-    assert quota_rollout_replan_obligation_id(payload, args) is None
+    assert quota_rollout_settlement_binding(payload, args) == (None, None)
 
 
 def test_explicit_replan_binding_survives_newly_selected_todo() -> None:
@@ -281,8 +276,7 @@ def test_explicit_replan_binding_survives_newly_selected_todo() -> None:
         replan_obligation_id=obligation_id,
     )
 
-    assert quota_rollout_todo_id(payload, args) is None
-    assert quota_rollout_replan_obligation_id(payload, args) == obligation_id
+    assert quota_rollout_settlement_binding(payload, args) == (None, obligation_id)
 
 
 def test_rollout_projection_rejects_corrupted_dual_bound_plan() -> None:
@@ -301,7 +295,7 @@ def test_rollout_projection_rejects_corrupted_dual_bound_plan() -> None:
     args = SimpleNamespace(todo_id=None, replan_obligation_id=None)
 
     with pytest.raises(ValueError, match="cannot bind both"):
-        quota_rollout_todo_id(payload, args)
+        quota_rollout_settlement_binding(payload, args)
 
 
 def _append_guard_receipt(

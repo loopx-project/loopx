@@ -8,13 +8,21 @@ import { goalOf } from './launch';
 export const GOALS_BOARD_HASH = '#/board';
 
 /** The disclosures of the in-place Goal reader. */
-export const GOAL_SECTIONS = ['overview', 'tasks', 'files', 'acceptance', 'conversations', 'research', 'reports', 'governance'] as const;
+export const GOAL_SECTIONS = ['overview', 'steward', 'tasks', 'files', 'acceptance', 'conversations', 'research', 'reports', 'governance'] as const;
 export type GoalSection = (typeof GOAL_SECTIONS)[number];
 const goalSection = (value: string | null | undefined): GoalSection | null =>
   (GOAL_SECTIONS as readonly string[]).includes(value ?? '') ? value as GoalSection : null;
 
 /** A Goal the overview should open, and the section a link named (the old page's tab, or `section=`). */
-export interface GoalRequest { goalId: string | null; section?: GoalSection | null; reportId?: string | null }
+export interface GoalRequest {
+  /** Local navigation only. Never serialize a managed receiver into a shared URL. */
+  original?: import('./original-conversations').OriginalConversation;
+  goalId: string | null;
+  section?: GoalSection | null;
+  reportId?: string | null;
+  /** In-memory only. Do not put quoted text or machine-local thread IDs in Goal links. */
+  stewardDraft?: { hostId: string | null; text: string; threadId?: string };
+}
 
 /** Legacy list and detail addresses have one successor; `#/goals/<id>/<tab>` keeps its tab as the section. */
 export function legacyGoalRoute(hash: string): GoalRequest | null {
@@ -31,10 +39,23 @@ export function goalsBoardTarget(storage: WebHostStorage): string {
   return GOALS_BOARD_HASH;
 }
 
+export function goalConversations(goalId: string, threads: Thread[]): Thread[] {
+  return threads.filter(thread => {
+    const binding = goalOf(thread);
+    return !thread.archivedAt && !thread.loopxInfo?.missing && binding?.handoff?.phase !== 'completed'
+      && (binding?.goalId ?? thread.loopxInfo?.goalId) === goalId;
+  }).sort((a, b) => {
+    const left = a.updatedAt || a.createdAt || '';
+    const right = b.updatedAt || b.createdAt || '';
+    const delta = Date.parse(right) - Date.parse(left);
+    return Number.isNaN(delta) ? right.localeCompare(left) : delta;
+  });
+}
+
 /** Reading a Goal reuses its conversation; it never creates one or starts work. */
-export function goalConversation(goalId: string, threads: Thread[]): Thread | null {
-  return threads.find(thread => !thread.archivedAt && !thread.loopxInfo?.missing
-    && (goalOf(thread)?.goalId ?? thread.loopxInfo?.goalId) === goalId) ?? null;
+export function goalConversation(goalId: string, threads: Thread[], threadId?: string): Thread | null {
+  const chats = goalConversations(goalId, threads);
+  return (threadId === undefined ? chats[0] : chats.find(thread => thread.id === threadId)) ?? null;
 }
 
 /** Goal identity, and the section a link opened, survive reloads on the steward's in-place reader. */

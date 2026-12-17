@@ -35,6 +35,7 @@ from loopx.heartbeat_prompt import build_heartbeat_prompt
 from loopx.help_surface import COMMAND_GROUPS
 from loopx.rollout_event_log import rollout_event_log_path
 from tests.control_plane.cli_output_fixture import (
+    budget_fixture_parent,
     budget_fixture_path,
     read_cli_context_for_oracle,
     read_pinned_cli_body,
@@ -53,12 +54,15 @@ class Scenario:
     todo_count: int
     agent_count: int
     run_count: int
+    turn_todo_id: str | None = None
 
 
 SCENARIOS = (
     Scenario("small", todo_count=1, agent_count=1, run_count=1),
     Scenario("crowded", todo_count=36, agent_count=1, run_count=12),
-    Scenario("multi_agent", todo_count=18, agent_count=3, run_count=12),
+    # This scenario has multiple eligible Todos and no pending replan. Pin
+    # the same fixture choice on both revisions to measure the complete plan.
+    Scenario("multi_agent", todo_count=18, agent_count=3, run_count=12, turn_todo_id="todo_fixture_000"),
 )
 
 
@@ -382,6 +386,7 @@ def _surface_commands(
     state_file: Path,
     output_format: str,
     context_delivery: str | None = "off",
+    turn_todo_id: str | None = None,
 ) -> dict[str, list[str]]:
     delivery = ["--context-delivery", context_delivery] if context_delivery else []
     common = [
@@ -441,6 +446,7 @@ def _surface_commands(
             GOAL_ID,
             "--agent-id",
             AGENT_IDS[0],
+            *(["--todo-id", turn_todo_id] if turn_todo_id else []),
         ],
         "status": common
         + [
@@ -503,6 +509,7 @@ def _measure_scenario(root: Path, scenario: Scenario) -> dict[str, dict[str, dic
         results: dict[str, dict[str, dict]] = {}
         for output_format in ("json", "markdown"):
             commands = _surface_commands(
+                turn_todo_id=scenario.turn_todo_id,
                 project=project,
                 runtime=runtime,
                 registry_path=registry_path,
@@ -770,7 +777,7 @@ def test_stable_budget_fixture_uses_an_owned_physical_short_root(tmp_path: Path)
     outer = tmp_path / ("nested-runner-" + "p" * 128)
     with _stable_budget_fixture_root(outer) as fixture:
         assert not fixture.is_symlink()
-        expected_parent = Path(tempfile.gettempdir()) if os.name == "nt" else Path("/tmp")
+        expected_parent = budget_fixture_parent()
         assert fixture.resolve().parent == expected_parent.resolve()
         (fixture / "owned.json").write_text("{}", encoding="utf-8")
     assert not fixture.exists()
@@ -1393,9 +1400,7 @@ def test_brief_budget_retains_full_commands_on_real_long_paths() -> None:
     # A reproducible 128-character absolute root; directory depth can still
     # change JSON escaping cost. Keep full routes and this workload;
     # presentation-budget changes require matched base/head cost evidence.
-    # Use an existing native temp namespace on Windows; a drive-root /tmp
-    # need not exist. POSIX keeps the short namespace used by socket fixtures.
-    parent = Path(tempfile.gettempdir() if os.name == "nt" else "/tmp").resolve()
+    parent = budget_fixture_parent().resolve()
     prefix = "loopx-brief-"
     # A nested runner temp can exceed the workload itself. Use its nearest
     # existing ancestor that leaves room for our owned, random child.
@@ -1414,13 +1419,11 @@ def test_brief_budget_retains_full_commands_on_real_long_paths() -> None:
 def test_brief_long_path_budget_retains_semantics_across_parent_depths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
-
     from managed_effect_runtime_fixture import stop_disposable_effect_runtimes
 
     # Use the native namespace on every host, without changing pathlib or the
     # product's platform checks. Keep raw output measurements for enforcement.
-    monkeypatch.setitem(globals(), "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setitem(globals(), "budget_fixture_parent", lambda: Path(tempfile.gettempdir()))
     invoke = _invoke_cli
     assert_budgets = _assert_mode_variant_budgets
     roots: list[Path] = []

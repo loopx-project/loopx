@@ -532,6 +532,8 @@ def test_open_contradiction_blocks_completion_until_resolved(tmp_path: Path) -> 
     expedition = status["packet"]["next_expedition"]
     assert expedition is not None
     assert expedition["kind"] == "contradiction_resolution"
+    report = _payload(_run_cli("deepresearch", "report", "--project", ".", cwd=tmp_path))
+    assert "x1" not in Path(report["report_path"]).read_text(encoding="utf-8").split("## Contradictions")[0]
 
     resolved = _payload(
         _run_cli(
@@ -615,6 +617,18 @@ def test_standalone_resolution_cannot_overrule_answered_evidence(tmp_path: Path)
     _payload(_resolve_question(tmp_path, question_id="q1", answer="Per turn.", evidence=["c1"]))
     _add_contradicting_source(tmp_path)
 
+    status = _payload(_run_cli("deepresearch", "status", "--project", ".", cwd=tmp_path))
+    expedition = status["packet"]["next_expedition"]
+    assert expedition["kind"] == "contradiction_resolution"
+    assert all(term in expedition["guidance"] for term in ("q1", "c1", "deepresearch close", "deepresearch start"))
+    markdown = _run_cli("deepresearch", "status", "--format", "markdown", cwd=tmp_path)
+    assert "None —" not in markdown.stdout
+    assert expedition["guidance"] in markdown.stdout
+    report = _payload(_run_cli("deepresearch", "report", "--project", ".", cwd=tmp_path))
+    path = Path(report["report_path"])
+    before_answer = path.read_text(encoding="utf-8").split("Per turn.")[0]
+    assert "x1" in before_answer and "c1" in before_answer
+
     overruled = _run_cli(
         "deepresearch",
         "resolve-contradiction",
@@ -653,6 +667,8 @@ def test_standalone_resolution_cannot_overrule_answered_evidence(tmp_path: Path)
         )
     )
     assert consistent["packet"]["stop_conditions"]["stopped"] is True
+    _payload(_run_cli("deepresearch", "report", "--project", ".", cwd=tmp_path))
+    assert "x1" not in path.read_text(encoding="utf-8").split("Per turn.")[0]
 
 
 def test_in_call_resolution_cannot_overrule_other_answered_question(tmp_path: Path) -> None:

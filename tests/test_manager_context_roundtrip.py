@@ -566,6 +566,140 @@ def test_original_chat_route_remains_independent_of_peer_mailbox(flow, peer_data
             offline.rename(database)
 
 
+def _adopt_build_request(flow):
+    root, registry, store, create = flow
+    brief = {"schema_version": "collaboration_brief_v0", "purpose": "Check the build",
+             "context": "Test the original revision", "constraints": [], "inputs": [],
+             "acceptance": ["Build verified"], "return_requirement": "Return verification"}
+    session, _, receipt = create(project=True, brief=brief)
+    rid, sid = receipt["request_id"], session["session_id"]
+    acknowledge(root, "research", "worker", rid, "adopt", "Inspect the build")
+    return root, registry, store, rid, sid
+
+
+def test_goal_conversation_keeps_partial_reply_open_until_final_delivery(flow, monkeypatch):
+    from loopx.control_plane.collaboration import inbox
+    from loopx.capabilities.manager_context.presentation import project_collaboration
+
+    root, registry, store, rid, sid = _adopt_build_request(flow)
+
+    def replies():
+        reader = ChatSessionStore(root)
+        messages = reader.messages(sid)
+        rows = project_collaboration(reader, root, sid, messages, registry=registry)
+        card, = [row["collaboration"] for row in rows if row.get("collaboration")]
+        assert card["request_id"] == rid and "Private verification" not in json.dumps(card)
+        assert reader.messages(sid) == messages
+        return [(item["status"], item.get("has_remaining_work")) for item in card["returns"]]
+
+    def local_only(*args):
+        pytest.fail("Unexpected external delivery")
+
+    report(root, "research", "worker", rid, "conclusion", "First check passed.",
+           remaining_work={"summary": "Private verification", "resume_when": "Build available"})
+    assert drain(root, registry, store, local_only) == 1
+    assert replies() == [("delivered", True)]
+    # A final result may arrive as the card requests its receipt snapshot.
+    read = inbox.read_inbox_transaction
+    published = False
+
+    def publish_before_snapshot(runtime_root, request, **kwargs):
+        nonlocal published
+        if request["operation"] == "receipt_states" and not published:
+            published = True
+            report(root, "research", "worker", rid, "conclusion", "Verified.", update_id="final")
+        return read(runtime_root, request, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "read_inbox_transaction", publish_before_snapshot)
+        assert replies() == [("delivered", None), ("queued", None)]
+    assert published
+    assert drain(root, registry, store, local_only) == 1
+    assert replies() == [("delivered", None), ("delivered", None)]
+
+
+@pytest.mark.parametrize("prior_reply", [False, True])
+def test_tail_reloads_when_final_delivery_overtakes_the_transcript(flow, monkeypatch, prior_reply):
+    from loopx.capabilities.manager_context.roundtrip import parse_chat_history_selection, read_chat_history_selection
+    from loopx.control_plane.collaboration import inbox
+
+    root, registry, store, rid, sid = _adopt_build_request(flow)
+    def local_only(*args):
+        pytest.fail("Unexpected external delivery")
+
+    if prior_reply:
+        report(root, "research", "worker", rid, "conclusion", "First check.",
+               remaining_work={"summary": "Private verification", "resume_when": "Build available"})
+        assert drain(root, registry, store, local_only) == 1
+        report(root, "research", "worker", rid, "conclusion", "Verified.", update_id="final")
+    else:
+        report(root, "research", "worker", rid, "conclusion", "Verified.")
+
+    read = inbox.read_inbox_transaction
+    reads = 0
+
+    def deliver_before_receipt(runtime_root, request, **kwargs):
+        nonlocal reads
+        if request.get("include_return_statuses"):
+            reads += 1
+            if reads == 1:
+                assert drain(root, registry, store, local_only) == 1
+        return read(runtime_root, request, **kwargs)
+
+    monkeypatch.setattr(inbox, "read_inbox_transaction", deliver_before_receipt)
+
+    projections = []
+
+    def project_page(rows, source):
+        projections.append((rows[-1]["message_id"], source[-1]["message_id"]))
+        return rows
+
+    def tail(limit=30, cursor=None):
+        query = {"message_limit": [str(limit)], "message_order": ["tail"]}
+        if cursor:
+            query["message_cursor"] = [cursor]
+        return read_chat_history_selection(
+            root, store, sid, registry=registry, project_page=project_page, project_provider=lambda rows: rows,
+            selection=parse_chat_history_selection(query),
+        )
+
+    if prior_reply:
+        # Only the partial return is still on screen when the final one lands.
+        final, = tail(1)["messages"]
+        assert len(projections) == 2
+        assert projections[0][0] != final["message_id"]
+        assert projections[1] == (final["message_id"], final["message_id"])
+        assert "Verified." in final["text"] and reads == 2
+        assert "Private verification" not in json.dumps(final)
+        assert tail(1)["messages"] == [final] and reads == 3
+        return
+    snapshot = tail()
+    messages = snapshot["messages"]
+    card, = [row["collaboration"] for row in messages if row.get("collaboration")]
+    assert card["returns"][-1]["status"] == "delivered"
+    assert messages[-1].get("origin") == "manager_followup"
+    assert snapshot["message_page"]["total"] == len(messages) == len(store.messages(sid))
+    assert reads == 2
+    assert tail()["messages"] == messages and reads == 3
+
+    # A pinned older page deliberately excludes the conclusion. Never advance it.
+    latest = tail(1)
+    returned, = latest["messages"]
+    assert returned["message_id"] == messages[-1]["message_id"]
+    relay = returned["return_delivery"]["collaboration"]
+    assert relay["request_id"] == rid
+    assert relay["returns"][-1]["status"] == "delivered"
+    assert "control_route" not in relay and "decision_reason" not in relay
+    assert "collaboration" not in messages[-1]["return_delivery"]
+    before_previous = reads
+    previous = tail(1, latest["message_page"]["prev_cursor"])
+    assert previous["message_page"]["snapshot_sha256"] == latest["message_page"]["snapshot_sha256"]
+    assert previous["messages"] == messages[-2:-1]
+    assert projections[-1] == (messages[-2]["message_id"], messages[-1]["message_id"])
+    assert reads == before_previous + 1
+    assert drain(root, registry, store, local_only) == 0
+
+
 def test_handoff_reader_retains_partial_scope_after_delivery_and_later_results(flow):
     from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
 
@@ -687,17 +821,28 @@ def test_handoff_scope_is_independent_of_page_size_and_stale_projection_annotati
     assert small[rid]["remaining_work"] == remaining
     report(root, "research", "worker", rid, "conclusion", "Final result.", update_id="verified")
     assert drain(root, registry, store, None) == 1
-    query = tracking.query
+    # Inject stale fields at the audience-checked input to the single receipt
+    # join. query() now returns the finished projection, not an intermediate one.
+    verify = tracking._verify_goal_group
+    read = tracking.read_inbox_transaction
+    annotated, snapshots = [], []
 
     def stale_annotation(*args, **kwargs):
-        packet = query(*args, **kwargs)
-        for row in packet["rows"]:
+        checked, unreadable = verify(*args, **kwargs)
+        for _, row in checked:
             if row["request_id"] == rid:
                 row.update({key: small[rid][key] for key in ("inbox_state", "agenda", "remaining_work")})
-        return packet
+                annotated.append(rid)
+        return checked, unreadable
 
-    monkeypatch.setattr(tracking, "query", stale_annotation)
+    def observe_snapshot(root, request):
+        snapshots.append([row["request_id"] for row in request["rows"]])
+        return read(root, request)
+
+    monkeypatch.setattr(tracking, "_verify_goal_group", stale_annotation)
+    monkeypatch.setattr(tracking, "read_inbox_transaction", observe_snapshot)
     final = tool.read(TOOL_NAME, {"view": "handoffs", "request_id": rid})["rows"][0]
+    assert annotated == [rid] and snapshots == [[rid]]
     assert final["inbox_state"] == "settled" and final["agenda"] is None
     assert "remaining_work" not in final
 
@@ -3274,3 +3419,39 @@ def test_return_scan_gates_predecessor_blocked_followups_without_locking_or_cach
     rpc_phases.clear()
     assert drain(root, registry, store, sender, now=t2, scan_cache=cache) == 0
     assert rpc_phases == []
+
+
+def test_visible_manager_tail_skips_history_until_messages_or_active_turn_change(
+    private_snapshot, frozen_private_reply, monkeypatch,
+):
+    store, external, *_ = frozen_private_reply
+    owner = store.create_session(goal_id="loopx-manager", channel_id="manager", agent_id="codex",
+                                 adapter_kind="codex_app_server", upstream_thread_id="test-owner")
+    sid = owner["session_id"]
+    tail = {"session_id": sid, "message_order": "tail", "message_limit": "30"}
+    empty = private_snapshot(**tail)
+    store.append_message(sid, role="user", text="Another client")
+    known = {"X-LoopX-If-Manager-Tail": empty["manager_tail"]}
+    first = private_snapshot(**tail, headers=known)
+    assert first["messages"][-1]["text"] == "Another client"
+    known = {"X-LoopX-If-Manager-Tail": first["manager_tail"]}
+    with monkeypatch.context() as patch:
+        def reject_read(*args, **kwargs):
+            raise AssertionError("unchanged tail must not materialize any messages")
+        patch.setattr(store, "session_snapshot", reject_read)
+        assert private_snapshot(**tail, headers=known) == {
+            "ok": True, "session_id": sid, "unchanged_manager_tail": first["manager_tail"],
+        }
+    assert "manager_tail" not in private_snapshot(session_id=external["session_id"], message_order="tail",
+                                                  message_limit="30")
+    assert "manager_tail" not in private_snapshot(session_id=sid, headers=known, message_limit="30")
+    assert private_snapshot(**tail, headers={"X-LoopX-If-Manager-Tail": "bad"})["messages"] == first["messages"]
+    # The transcript file can remain untouched when a turn starts.
+    turn, _ = store.create_turn(sid, client_turn_id="external-start", message="Check")
+    running = private_snapshot(**tail, headers=known)
+    assert running["active_turn"]["turn_id"] == turn["turn_id"]
+    assert "unchanged_manager_tail" not in running
+    store.release_active_turn(sid, turn["turn_id"])
+    settled = private_snapshot(**tail, headers={"X-LoopX-If-Manager-Tail": running["manager_tail"]})
+    assert settled["active_turn"] is None
+    assert settled["manager_tail"] != running["manager_tail"]

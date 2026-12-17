@@ -123,6 +123,7 @@ export class AutoHandover {
     this.manager.getThread(id);
     if (enabled !== null && typeof enabled !== 'boolean') throw new HttpError(400, 'enabled must be boolean or null');
     const overrides = this.store.hubSetting<Record<string, boolean>>('handover.threads', {});
+    if (enabled !== false) this.manager.requireSourceAvailable(id);
     if (enabled === null) delete overrides[id]; else overrides[id] = enabled;
     this.store.saveHubSetting('handover.threads', overrides);
     if (!this.view(id).enabled) this.cancel(id);

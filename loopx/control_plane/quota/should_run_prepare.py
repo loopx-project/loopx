@@ -34,6 +34,7 @@ from ..agents.identity import (
     build_identity_aware_prompt_upgrade,
     build_quota_agent_identity,
 )
+from ..agents.supervisor import project_supervised_peer_alerts
 from ..effect_program import ReceiptBoundMonitorPhase, ReceiptBoundReplayPhase
 from ..goals.goal_frontier import (
     build_goal_frontier_projection_context_from_status,
@@ -188,12 +189,14 @@ class _QuotaDecisionPreparation:
     delivery_continuity_anchor: dict[str, Any] | None
     delivery_continuity_todo: dict[str, Any] | None
     prioritize_initial_replan_todo: Callable[[dict[str, Any], Mapping[str, object] | None], dict[str, Any]]
+    periodic_replan_work: dict[str, Any] | None = None
     vision_initialization_context: dict[str, Any] | None = None
     captured_local_workspace: dict[str, Any] | None = None
     workspace_guard_stall: dict[str, Any] | None = None
     agent_todo_terminal_source_items: list[dict[str, Any]] | None = None
     todo_backlog_hygiene: dict[str, Any] | None = None
     triaged_backlog_hygiene_digests: list[str] | None = None
+    supervised_peer_alerts: dict[str, Any] | None = None
 
     @property
     def inbox_priority_due(self) -> bool:
@@ -833,6 +836,12 @@ def _prepare_quota_should_run_item(
         agent_identity=agent_identity,
         available_capabilities=effective_available_capabilities,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+        # A fresh offer must be acquirable. Bound work still needs its original
+        # evidence for preparation, settlement, replay or an explicit refusal.
+        include_execution_holds=bool(agent_frontier_id) and not (
+            requested_action_todo_id or retained_action_selection_todo_id
+            or receipt_bound_todo_id or receipt_bound_replan_obligation_id
+        ),
         consume_vision_wait_basis=latest_vision is not None,
         consume_backlog_hygiene=True,
         hygiene_ack_sources=_backlog_hygiene_ack_sources(status_payload, safe_goal_id, item, project_asset),
@@ -1233,4 +1242,5 @@ def _prepare_quota_should_run_item(
         agent_todo_terminal_source_items=agent_todo_display_views["terminal"],
         todo_backlog_hygiene=todo_backlog_hygiene,
         triaged_backlog_hygiene_digests=triaged_backlog_hygiene_digests,
+        supervised_peer_alerts=project_supervised_peer_alerts(goal=registry_goal, current_agent_id=boundary_agent_id or requested_agent_id, status_payload=status_payload, latest_runs=_goal_latest_runs(status_payload, goal_id=safe_goal_id)),
     )

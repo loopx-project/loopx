@@ -33,6 +33,7 @@ from ...work_items.autonomous_replan_obligation import (
     MONITOR_NO_CHANGE_STREAK_THRESHOLD,
     build_autonomous_replan_obligation_payload,
     ensure_replan_novelty_policy,
+    todo_lifecycle_settlement_obligation,
     with_replan_novelty_guidance,
 )
 from ...work_items.lifecycle_recovery import attach_receipt_replan_context
@@ -48,6 +49,7 @@ from ..goal_vision_state import goal_vision_state_is_closed
 from ..goal_vision_wait import build_goal_vision_wait_state
 from . import outcome_continuity
 from .acceptance import (
+    incoming_delegation_gap,
     GOAL_ACCEPTANCE_HOLD_TRIGGERS,
     VISION_PROFILE_MISSING_TRIGGER as VISION_PROFILE_MISSING_TRIGGER,
     acceptance_gaps_from_agent_profile_requirement as acceptance_gaps_from_agent_profile_requirement,
@@ -95,6 +97,7 @@ from .projection import (
     build_vision_continuation_audit as build_vision_continuation_audit,
     build_vision_gap_judge as build_vision_gap_judge,
     compact_replan_obligation as compact_replan_obligation,
+    frontier_user_open_count,
     safe_non_negative_int as safe_non_negative_int,
 )
 from .replan_rules import (
@@ -463,6 +466,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     vision_settlement_query: bool = False,
     vision_acknowledgement: Payload | None = None,
     _frontier_counts: dict[str, int] | None = None,
+    _idle_delegation_revision: str | None = None,
 ) -> Payload | None:
     """Return a compact replan obligation when the goal frontier has no advancement.
 
@@ -491,8 +495,12 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         # exact checkpoint is required to settle; generic vision gaps follow.
         key=lambda gap: gap.get("kind") not in GOAL_ACCEPTANCE_HOLD_TRIGGERS,
     )
-    if any(gap.get("kind") == "unlinked_incoming_delegation" for gap in compact_acceptance_gaps):
-        runnable = todo_scoped_runnable_advancement_count(agent_todo_summary, agent_id=agent_id)
+    delegations = [gap for gap in compact_acceptance_gaps if gap.get("kind") == "unlinked_incoming_delegation"]
+    if delegations:
+        scoped = [gap.get("frontier_revision") for gap in delegations if gap.get("agent_id") == agent_id]
+        # A qualified review affects this decision only. Retain all commitments.
+        runnable = (0 if _idle_delegation_revision and _idle_delegation_revision in scoped else
+                    todo_scoped_runnable_advancement_count(agent_todo_summary, agent_id=agent_id))
         if runnable is not None:
             selectable_frontier_advancement = runnable
     elif any(gap.get("vision_todo_ids") for gap in compact_acceptance_gaps):
@@ -503,7 +511,9 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         )
     gap_kinds = {gap.get("kind") for gap in compact_acceptance_gaps}
     successor_vision_required = bool(gap_kinds & {VISION_SUCCESSOR_GAP_TRIGGER, VISION_PROFILE_MISSING_TRIGGER})
-    succession_gap_items = todo_succession_gap_items(agent_todo_summary, agent_id=agent_id)
+    succession_gap_items = (
+        [] if vision_settlement_query else todo_succession_gap_items(agent_todo_summary, agent_id=agent_id)
+    )
     long_chain_observation, long_chain_ack_decision = _evaluate_long_chain_with_rearm(
         agent_todo_summary=agent_todo_summary, agent_counts=agent_counts, frontier_counts=frontier_counts,
         agent_id=agent_id, agent_todo_source_items=agent_todo_source_items,
@@ -518,7 +528,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             ready_deferred_successor_count=_ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id),
             successor_vision_required=successor_vision_required,
             blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
-            user_open_count=_open_todo_count(user_todo_summary),
+            user_open_count=frontier_user_open_count(user_todo_summary),
             succession_gap_count=len(succession_gap_items),
             succession_gap_acknowledged=_succession_gap_acknowledged(succession_gap_items, latest_replan_ack),
             vision_gap_acknowledged=(
@@ -660,15 +670,18 @@ def _reconstruct_receipt_bound_candidates(
     *, goal_id: str, agent_id: str | None, status_payload: Payload, user_todo_summary: Payload | None,
     agent_todo_summary: Payload | None, work_lane_contract: PayloadView | None,
     agent_todo_source_items: list[Payload] | None, acceptance_gaps: list[Payload],
-    frontier_counts: dict[str, int], frontier_replan_obligation: Payload | None,
-    frontier_transition_candidate: Payload, receipt_bound_replan_obligation_id: str | None,
-    receipt_bound_guard_recorded_at: str | None,
-    unbound_vision_observed_at: str | None,
-) -> tuple[Payload, Payload | None]:
-    if frontier_replan_obligation is None and receipt_bound_replan_obligation_id:
-        # Timestamp order cannot identify a predecessor within one writer second.
-        # Reuse the original builder and exact receipt digest to choose a source;
-        # the live successor and shared settlement qualifier still govern effects.
+    frontier_counts: dict[str, int], live: Payload | None, receipt_bound_replan_obligation_id: str | None,
+    receipt_bound_guard_recorded_at: str | None, unbound_vision_observed_at: str | None,
+) -> tuple[Payload | None, Payload | None]:
+    # Completing the last Todo can put lifecycle work ahead of an admitted Vision review.
+    # Rebuild its exact digest for the guarded Turn only. Live scheduling keeps the lifecycle rule.
+    vision_candidate: Payload | None = None
+    if receipt_bound_replan_obligation_id and (
+        live is None or (
+            live.get("obligation_id") != receipt_bound_replan_obligation_id
+            and acceptance_gaps and todo_lifecycle_settlement_obligation(live) is not None
+        )
+    ):
         for source_ack_candidate in receipt_bound_replan_source_acks(
             status_payload, goal_id=goal_id, agent_id=agent_id, recorded_before=receipt_bound_guard_recorded_at,
         ):
@@ -687,7 +700,7 @@ def _reconstruct_receipt_bound_candidates(
                     agent_todo_summary, agent_id=agent_id, replan_obligation=source,
                     agent_todo_items=agent_todo_source_items,
                 )
-                frontier_transition_candidate = {
+                vision_candidate = {
                     "obligation": source, "ack": source_ack, "reconstructed_vision_review": True,
                 }
                 break
@@ -710,7 +723,7 @@ def _reconstruct_receipt_bound_candidates(
                 # obligation digest; live gates retain authority over new work.
             ),
         )
-    return frontier_transition_candidate, lifecycle_candidate
+    return vision_candidate, lifecycle_candidate
 
 
 def _resolve_frontier_obligation_ack(
@@ -756,6 +769,7 @@ def build_goal_frontier_projection_context_from_status(
     agent_profile: PayloadView | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_guard_recorded_at: str | None = None,
+    staged_successor_id: str | None = None,
     receipt_bound_replan_review: PayloadView | None = None,
     replan_explore_reader: Callable[[str, str | None], PayloadView | None] | None = None,
     preferred_todo_id: str | None = None,
@@ -805,18 +819,11 @@ def build_goal_frontier_projection_context_from_status(
         selectable_advancement_count = (
             frontier_counts["current_agent_claimed_advancement_count"] + frontier_counts["unclaimed_advancement_count"]
         )
-    request = _as_dict(status_payload.get("delegation_planning_request"))
-    if agent_id and request.get("agent_id") == agent_id and selectable_advancement_count == 0:
-        request_id, revision = request.get("request_id"), request.get("request_revision")
-        if isinstance(request_id, str) and request_id and type(revision) is int and revision > 0:
-            source_acceptance_gaps.append({
-                "kind": "unlinked_incoming_delegation", "agent_id": agent_id,
-                "frontier_revision": f"{request_id}:{revision}",
-                "replan_trigger_summary": "An incoming delegation has no linked work on this idle lane.",
-                "resolution_hint": "Read the original delegation, roadmap and Agent responsibilities. "
-                    "Assess authority, disposition the request or link existing or new work, "
-                    "then verify ordinary selection. Preserve existing dependency waits.",
-            })
+    intake = incoming_delegation_gap(
+        status_payload, agent_id=agent_id, items=agent_todo_source_items, runnable=selectable_advancement_count,
+    )
+    if intake:
+        source_acceptance_gaps.append(intake)
     vision_wait_state = build_goal_vision_wait_state(
         agent_todo_summary=agent_todo_summary, source_items=agent_todo_source_items, agent_id=agent_id,
         acceptance_gaps=source_acceptance_gaps, selectable_advancement_count=selectable_advancement_count,
@@ -877,6 +884,7 @@ def build_goal_frontier_projection_context_from_status(
         existing_replan_obligation=replan_obligation, agent_todo_source_items=agent_todo_source_items,
         latest_replan_ack=effective_replan_ack, prior_rearm_ack=prior_rearm_ack,
         current_transition_replan_ack=replan_transition_ack, _frontier_counts=frontier_counts,
+        _idle_delegation_revision=_opt_str(intake["frontier_revision"]) if intake else None,
         acceptance_gaps=acceptance_gaps, vision_acknowledgement=vision_acknowledgement,
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
@@ -911,24 +919,18 @@ def build_goal_frontier_projection_context_from_status(
         agent_todo_summary=agent_todo_summary, agent_id=agent_id,
         agent_todo_source_items=agent_todo_source_items,
     )
-    frontier_transition_candidate: Payload = {
-        "obligation": frontier_replan_obligation, "ack": frontier_transition_ack,
-    }
-    # A later durable Turn can have already acknowledged the exact review that
-    # an older receipt still owes. Keep that run-derived ACK distinct from a
-    # current-frontier transition: the settlement owner validates its exact
-    # Goal, Agent, obligation, chronology, and Turn before it can close the old
-    # writeback. Projected asset ACKs never enter this candidate.
+    live_candidate = {"obligation": frontier_replan_obligation, "ack": frontier_transition_ack}
+    # Keep run-derived ACKs separate from live frontier transitions. Settlement
+    # validates their Goal, Agent, obligation, chronology and Turn independently.
     historical_ack_candidates = _collect_historical_ack_candidates(
         scoped_ack_history, latest_agent_replan_ack, receipt_bound_replan_obligation_id,
     )
-    frontier_transition_candidate, lifecycle_candidate = _reconstruct_receipt_bound_candidates(
+    vision_candidate, lifecycle_candidate = _reconstruct_receipt_bound_candidates(
         goal_id=goal_id, agent_id=agent_id, status_payload=status_payload,
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary,
         work_lane_contract=work_lane_contract, agent_todo_source_items=agent_todo_source_items,
         acceptance_gaps=acceptance_gaps, frontier_counts=frontier_counts,
-        frontier_replan_obligation=frontier_replan_obligation,
-        frontier_transition_candidate=frontier_transition_candidate,
+        live=frontier_replan_obligation,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         unbound_vision_observed_at=unbound_vision_observed_at,
@@ -955,7 +957,7 @@ def build_goal_frontier_projection_context_from_status(
     replan_obligation = attach_receipt_replan_context(
         replan_obligation, lifecycle_candidate, goal_id=goal_id, agent_id=agent_id,
         source_status=status_payload, explore_reader=replan_explore_reader,
-        todo_items=agent_todo_source_items,
+        todo_items=agent_todo_source_items, staged_successor_id=staged_successor_id,
         goal_acceptance_contract=_opt_dict(_as_dict(agent_todo_summary).get("goal_acceptance_contract")),
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         preferred_todo_id=preferred_todo_id,
@@ -988,7 +990,8 @@ def build_goal_frontier_projection_context_from_status(
         "run_replan_transition_ack": run_replan_transition_ack,
         "replan_transition_candidates": [
             run_transition_candidate,
-            frontier_transition_candidate,
+            live_candidate,
+            *([vision_candidate] if vision_candidate else []),
             *historical_ack_candidates,
             *capability_transitions,
             *([lifecycle_candidate] if lifecycle_candidate else []),
