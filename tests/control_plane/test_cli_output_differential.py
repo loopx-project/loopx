@@ -32,7 +32,7 @@ def test_pinned_reader_follows_a_powershell_command_with_literal_paths(tmp_path,
 
     from loopx import install_contract
     from loopx.control_plane.turn_driver.decision_capture import (
-        context_capture_read_command, write_context_read_reference,
+        context_capture_read_command, read_context_read_reference, write_context_read_reference,
     )
     from tests.control_plane.cli_output_fixture import read_pinned_cli_body
 
@@ -56,6 +56,12 @@ def test_pinned_reader_follows_a_powershell_command_with_literal_paths(tmp_path,
     route = [str(executable), "-m", "loopx.entrypoint"]
     digest = hashlib.sha256(raw).hexdigest()
     reference = write_context_read_reference(source, digest, reader_argv=route)
+    if os.name == "nt":
+        # Windows cannot validate private POSIX ownership. Exercise the
+        # digest-pinned public route after checking that private reads fail closed.
+        with pytest.raises(ValueError, match="private capture validation is unsupported"):
+            read_context_read_reference(str(reference))
+        reference = None
     command = context_capture_read_command(
         source, digest, reader_argv=route, reference_file=reference,
         page_bytes=256, max_page_output_bytes=4000,
