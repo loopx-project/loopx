@@ -417,7 +417,7 @@ def host_result_contract_retry_remediation(
 
     if journal.get("validation_stage") == "host_result_contract":
         reason = str(journal.get("reason") or "").strip()
-        detail = f" ({_redact_remediation_detail(reason, limit=200)})" if reason else ""
+        detail = f" ({_redact_remediation_detail(reason, limit=600)})" if reason else ""
         if autonomous_replan:
             if not (isinstance(plan, Mapping) and is_todoless_autonomous_replan_plan(plan)):
                 return None
@@ -433,6 +433,9 @@ def host_result_contract_retry_remediation(
             )
             return (
                 f"Prior host_result_contract failed on a Todo-less autonomous_replan Turn{detail}. "
+                "Do not replay the rejected JSON unchanged: fix the rejected fields before returning the JSON result. "
+                "Replace absolute local paths or private identifiers in evidence with workspace-relative paths or "
+                "logical artifact labels. "
                 f"For material results set result_kind='replan_required'. {successor}{MATERIAL_REPLAN_OUTCOME_RULE} "
                 "With agent_vision_json leave vision_unchanged_reason='' and omit unsupported previous_review "
                 "fields. For an unchanged path without new vision, leave agent_vision_json='' and set "
