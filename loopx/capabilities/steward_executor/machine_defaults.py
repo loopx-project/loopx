@@ -43,10 +43,10 @@ PayloadView = Mapping[str, object]
 # The endpoint an operator selects to run the steward on the managed executor,
 # and the endpoint the channel runs when nothing is selected. Neither name is
 # "default" beyond that: the shipped default is stated once, in the channel
-# resolution in ``loopx.chat_manager``, so a reader cannot mistake the pair for
+# resolution in ``loopx.chat.manager``, so a reader cannot mistake the pair for
 # two competing defaults. The vocabulary lives here, beside the namespace that
 # validates it, so reading machine configuration never loads the chat layer;
-# ``loopx.chat_manager`` re-exports every name unchanged.
+# ``loopx.chat.manager`` re-exports every name unchanged.
 MANAGER_ENDPOINT_MANAGED = MANAGED_TURN_HOST
 MANAGER_ENDPOINT_INDIVIDUAL = "codex"
 MANAGER_ENDPOINT_ANTIGRAVITY = "antigravity"

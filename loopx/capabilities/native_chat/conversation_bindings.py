@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from ...chat_store import (
+from ...chat.store import (
     _atomic_write_json as _atomic_write_json,
     _read_json as _read_json,
 )

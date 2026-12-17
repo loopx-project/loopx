@@ -631,7 +631,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     if interrupt and interrupt != "portfolio":
         return
     from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     for ordinal in (9, 10, 11):
         assert step("validated_progress")["client_turn_id"] == f"{original}.progress.{ordinal}"

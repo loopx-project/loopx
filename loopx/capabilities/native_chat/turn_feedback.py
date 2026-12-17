@@ -6,8 +6,8 @@ from itertools import product
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
-    from ...chat_store import ChatSessionStore
+    from ...chat.runtime import ChatRuntimeController
+    from ...chat.store import ChatSessionStore
     from .managed_progress import ProgressReadback
 
 LEGACY_FALLBACK = "本轮任务尚未完成；执行状态已保留。"

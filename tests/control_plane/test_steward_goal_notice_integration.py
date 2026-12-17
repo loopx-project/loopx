@@ -6,7 +6,7 @@ import sys
 import pytest
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
 from loopx.capabilities.manager_context.goal_notice import synthesize_goal_notice
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 
 

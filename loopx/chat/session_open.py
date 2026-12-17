@@ -6,7 +6,7 @@ executor runs the conversation. Each channel resolves that itself through its
 own owner, so an entry point can never disagree with the readback the same
 channel publishes:
 
-* the steward channel resolves through :func:`chat_manager.open_manager_session`
+* the steward channel resolves through :func:`loopx.chat.manager.open_manager_session`
   -- its explicit configuration, else its shipped default -- and its transcript
   is one conversation across whatever executor it currently resolves;
 * a Goal-scoped channel runs on ``DEFAULT_GOAL_AGENT_ID`` when the caller makes
@@ -54,10 +54,10 @@ from ..capabilities.native_chat.steward_managed_mode import (
 )
 from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
-from ..chat_agent import CodexChatAgentError, agent_endpoint_error
+from .agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
-from ..chat_manager import (
+from .manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
     is_manager_channel,
@@ -68,7 +68,7 @@ from ..chat_manager import (
     steward_machine_defaults,
 )
 from .providers import ClaudeCodeAdapter, direct_model_from_environment
-from ..chat_store import (
+from .store import (
     CHAT_SESSION_MODE_ATTACHED,
     TERMINAL_TURN_STATES,
     _opaque_id,
@@ -84,9 +84,9 @@ from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
     from ..attached_session import ManagedSessionGoalCommit
-    from ..chat_action_store import ChatActionStore
-    from ..chat_runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
-    from ..chat_store import ChatSessionStore
+    from ..control_plane.collaboration.action_store import ChatActionStore
+    from .runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
+    from .store import ChatSessionStore
 
 # The executor a Goal-scoped session runs on when the caller makes no explicit
 # pick. The steward channel does not use this: it resolves its own default.
@@ -213,7 +213,7 @@ def read_exact_original_session(
 ) -> dict[str, Any] | None:
     """Read one exact opening under the caller's existing Session opening lock."""
     from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
-    from ..chat_store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
+    from .store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
     from ..control_plane.collaboration import conversation_scope
 
     require_regular_session_paths(controller.store, session_id)
@@ -619,7 +619,7 @@ class ChatSessionLifecycleMixin:
                 model=agent_config.get("model") if agent_config else None)
         if agent_id == MANAGED_TURN_HOST:
             # Both DSH engines use the same managed profile and operator credential.
-            from .. import chat_runtime as _runtime
+            from . import runtime as _runtime
 
             operator_environ = _runtime.operator_credential_resolution(self)["environ"]
             profile = managed_execution_profile(operator_environ)
@@ -1016,7 +1016,7 @@ class ChatSessionLifecycleMixin:
         accepted_turn_id: str | None = None,
         goal_commit: ManagedSessionGoalCommit | None = None,
     ) -> ChatRuntimeAdapter:
-        from .. import chat_runtime as _runtime
+        from . import runtime as _runtime
 
         commit = goal_commit or nullcontext
         session_id = str(session["session_id"])

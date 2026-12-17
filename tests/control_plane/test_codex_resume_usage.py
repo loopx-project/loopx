@@ -170,7 +170,7 @@ def test_app_send_reconciles_lazily_created_first_rollout(
 ):
     from contextlib import contextmanager, nullcontext
 
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
     from loopx.extensions import process_runtime
     from tests.test_chat_agent import _FakeAppServerProcess, _stub_app_server_process
 

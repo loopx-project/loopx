@@ -14,8 +14,8 @@ from loopx.capabilities.manager_context.roundtrip import (
     read_chat_history_selection,
 )
 from loopx.capabilities.native_chat.queue_api import ChatQueueRequestMixin
-from loopx.chat_server import ChatRequestHandler
-from loopx.chat_store import ChatSessionStore, utc_now
+from loopx.chat.server import ChatRequestHandler
+from loopx.chat.store import ChatSessionStore, utc_now
 from loopx.control_plane.collaboration.source_chat_observation import original_turn_reader
 from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 from loopx.extensions.lark.private_web_projection import PrivateUnsupportedMediaHistory

@@ -35,7 +35,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     project_chat_session_snapshot,
 )
 from loopx.capabilities.manager_context.tracking import query
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.mark.parametrize("raw_path", [

@@ -82,7 +82,7 @@ class ChatGoalLifecycleActionMixin:
     def _normalize_goal_lifecycle(
         self, parameters: dict[str, Any]
     ) -> dict[str, Any]:
-        from ..chat_actions import _opaque, _text
+        from .actions import _opaque, _text
 
         values = self._allowed_parameters(
             parameters,
@@ -112,7 +112,7 @@ class ChatGoalLifecycleActionMixin:
         goal_id: str,
         current_fingerprint: str,
     ) -> dict[str, Any]:
-        from ..chat_actions import _digest
+        from .actions import _digest
 
         expected_fingerprint = str(proposal.get("expected_state_fingerprint") or "")
         if current_fingerprint != expected_fingerprint:
@@ -188,7 +188,7 @@ class ChatGoalLifecycleActionMixin:
     def _apply_goal_lifecycle(
         self, proposal_id: str, proposal: dict[str, Any], parameters: dict[str, Any]
     ) -> dict[str, Any]:
-        from ..chat_actions import _digest
+        from .actions import _digest
 
         goal_id = str(parameters["goal_id"])
         operation = str(parameters["operation"])

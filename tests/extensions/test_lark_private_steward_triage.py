@@ -17,7 +17,7 @@ import pytest
 from test_native_steward_private import finish, steward as steward
 
 from loopx.capabilities.native_chat import steward_triage
-from loopx.chat_action_store import ActionConflictError
+from loopx.control_plane.collaboration.action_store import ActionConflictError
 from loopx.extensions.lark import private_steward_triage
 from loopx.extensions.lark.conversation_identity import identity_ref
 from loopx.extensions.lark.goal_topic_runtime import stream_lark_goal_topic_profile

@@ -22,7 +22,7 @@ import time
 from typing import NoReturn, Protocol, TYPE_CHECKING, TypedDict, TypeGuard, cast
 from urllib.parse import urlsplit
 
-from ...chat_agent import (
+from ...chat.agent import (
     CodexChatAgentError, CodexChatAgentSession, CodexChatTimeoutError,
     _event_thread_id, _event_turn_id, _retry_error_details, _routing_discovery_timeout, _terminal_turn_error,
     materialize_codex_thread,
@@ -36,7 +36,7 @@ from ...hosts.codex_capabilities import (
 )
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeAdapter, ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeAdapter, ChatRuntimeController
     from ...extensions.managed_delivery import NativeReplyContext
     from .external_conversations import ChatExternalConversations
 
@@ -251,7 +251,7 @@ def _history_digest(value: object, *, compact: bool = False) -> str:
 def validate_native_working_update(payload: JsonMap, changes: JsonMap, *,
                                    expected_thread: str | None, active: JsonMap | None) -> None:
     """Check the adapter-specific checkpoint fields under the Session store lock."""
-    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
 
     def valid_affinity(value: JsonMap) -> bool:
         return _is_valid_provider(value.get("provider")) and _is_bare_sha256(value.get("affinity_sha256"))
@@ -337,7 +337,7 @@ class NativeHistoryRestoration:
         return stored
 
     def capture_scope(self) -> None:
-        from ...chat_manager import steward_machine_defaults
+        from ...chat.manager import steward_machine_defaults
         raw = _as_dict(self.session.get("steward_context") or self.session.get("project_context")).get("binding_id")
         self.binding_id = raw if isinstance(raw, str) else None
         self.binding = self._read_binding()
@@ -418,7 +418,7 @@ class NativeHistoryRestoration:
         }
 
     def _working_suffix(self, stored: list[JsonDict], parked: JsonMap) -> list[dict[str, str]] | None:
-        from ...chat_store import TERMINAL_TURN_STATES
+        from ...chat.store import TERMINAL_TURN_STATES
         count, raw_reviews = parked.get("prefix_count"), parked.get("review_turn_ids")
         if (not _is_int(count) or count > len(stored) or _history_digest(stored[:count]) != parked.get("prefix_sha256")
                 or not isinstance(raw_reviews, list) or not all(isinstance(tid, str) for tid in raw_reviews)):
@@ -475,7 +475,7 @@ class NativeHistoryRestoration:
 
     def manager_migration(self, *, refresh: bool) -> bool:
         from ...chat.codex_goal import UPSTREAM_MODE
-        from ...chat_manager import MANAGER_CONTEXT_VERSION, is_manager_channel
+        from ...chat.manager import MANAGER_CONTEXT_VERSION, is_manager_channel
         raw = self.session.get("channel_id")
         return bool(is_manager_channel(raw if isinstance(raw, str) else None) and self.session.get("upstream_mode") != UPSTREAM_MODE
                     and (self.session.get("manager_context_version") != MANAGER_CONTEXT_VERSION or refresh or self.session.get("answer_review") is True))
@@ -495,7 +495,7 @@ class NativeHistoryRestoration:
                     and (self.session.get("last_error_code") == "provider_unavailable" or bool(stored and stored[-1].get("role") == "error")))
 
     def check(self) -> None:
-        from ...chat_manager import steward_machine_defaults
+        from ...chat.manager import steward_machine_defaults
         controller, original, sid = self.controller, self.session, str(self.session["session_id"])
         self.checked = True
         with controller.lock:
@@ -1047,7 +1047,7 @@ class CodexAppServerAdapter:
     def _persisted_thread_observer(*, codex_bin: str, codex_home: Path,
                                    work_dir: Path | None = None) -> Iterator[CodexChatAgentSession]:
         """Initialize a stdio client for persisted item reads."""
-        from ...chat_agent import _reader
+        from ...chat.agent import _reader
         process = subprocess.Popen(
             [codex_bin, "app-server", "--listen", "stdio://"],
             cwd=str(codex_home), env={**os.environ, "CODEX_HOME": str(codex_home)},
@@ -1488,7 +1488,7 @@ def native_runtime_context(controller: ChatRuntimeController, *, goal_id: str | 
                            execution_mode: bool, work_dir: Path | None = None,
                            agent_id: str | None = None) -> NativeRuntimeContextDict:
     """Compose the shared native adapter inputs in their construction owner."""
-    from ...chat_manager import MANAGER_AGENT_GOAL_ID, has_managed_manager_workspace, manager_skill_text
+    from ...chat.manager import MANAGER_AGENT_GOAL_ID, has_managed_manager_workspace, manager_skill_text
 
     runtime_profile = str(manager_profile["runtime_profile"]) if manager_profile else "restricted"
     if (
@@ -1529,7 +1529,7 @@ def start_runtime_adapter(controller: ChatRuntimeController, *, work_dir: Path, 
     """Build the native adapter from already-authorized runtime arguments."""
     from ...chat import coordination as _coordination
     from ...chat.loopx_mode import TOOL as COLLABORATION_TOOL
-    from ...chat_manager import MANAGER_AGENT_GOAL_ID, is_private_global_manager_scope
+    from ...chat.manager import MANAGER_AGENT_GOAL_ID, is_private_global_manager_scope
     from ..manager_context.inspection import CONTEXT_READ_TOOL, READ_TOOL, STEWARD_LEDGER_TOOLS, STEWARD_WORKBENCH_TOOLS
 
     review_context = metadata_review_context or answer_review_context

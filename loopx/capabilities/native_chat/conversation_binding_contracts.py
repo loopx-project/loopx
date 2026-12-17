@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, overload
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 BindingPayload = dict[str, object]
 BindingPayloadView = Mapping[str, object]

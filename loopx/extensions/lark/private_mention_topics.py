@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...capabilities.native_chat.external_mention_recovery import requeue_rejected_mention
-from ...chat_store import _atomic_write_json, _read_json
+from ...chat.store import _atomic_write_json, _read_json
 from ...file_lock import exclusive_file_lock
 from .private_web_projection import _same_fields
 

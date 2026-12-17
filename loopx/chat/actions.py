@@ -9,54 +9,54 @@ import re
 import subprocess
 from typing import Mapping, Protocol, Sequence
 
-from .agent_registry import (
+from ..agent_registry import (
     agent_profile_for_goal,
     registered_agent_ids_for_goal,
 )
-from .capabilities.native_chat.project_context import goal_workspace_labels, resolve_workspace_roots
-from .control_plane.effect_runtime import effect_runtime_request_scope
-from .control_plane.projects.identity import GoalCreationConflictError
-from .control_plane.coordination.new_goal_storage_transport import initialize_goal_storage_target
-from .chat import build_todo_review_preview
-from .chat.action_normalization import ChatActionNormalizationMixin
-from .chat_action_store import (
+from ..capabilities.native_chat.project_context import goal_workspace_labels, resolve_workspace_roots
+from ..control_plane.effect_runtime import effect_runtime_request_scope
+from ..control_plane.projects.identity import GoalCreationConflictError
+from ..control_plane.coordination.new_goal_storage_transport import initialize_goal_storage_target
+from . import build_todo_review_preview
+from .action_normalization import ChatActionNormalizationMixin
+from ..control_plane.collaboration.action_store import (
     ACTION_KINDS as SUPPORTED_ACTION_KINDS,
     ActionConflictError,
     ChatActionStore,
     action_checkpoint_steps,
     is_todo_create_recovery,
 )
-from .chat.goal_lifecycle_actions import ChatGoalLifecycleActionMixin
-from .chat.goal_title_actions import ChatGoalTitleActionMixin
-from .chat.monitor_actions import ChatMonitorActionMixin
-from .chat.proposal_freshness import (
+from .goal_lifecycle_actions import ChatGoalLifecycleActionMixin
+from .goal_title_actions import ChatGoalTitleActionMixin
+from .monitor_actions import ChatMonitorActionMixin
+from .proposal_freshness import (
     capture_monitor_config_digest,
     list_proposals_with_freshness,
     project_proposal_freshness,
 )
-from .chat_store import ChatSessionStore, TERMINAL_TURN_STATES
-from .chat.todo_actions import ChatTodoActionMixin
-from .chat.todo_creation import ChatTodoCreationMixin
-from .chat.todo_source import resolve_chat_todo_source
-from .control_plane.goals.acceptance_actions import GoalAcceptanceActionMixin
-from .control_plane.goals.goal_objective_actions import GoalObjectiveActionMixin
-from .configure_goal import configure_goal
-from .control_plane.goals.configure_goal_service import (
+from .store import ChatSessionStore, TERMINAL_TURN_STATES
+from .todo_actions import ChatTodoActionMixin
+from .todo_creation import ChatTodoCreationMixin
+from .todo_source import resolve_chat_todo_source
+from ..control_plane.goals.acceptance_actions import GoalAcceptanceActionMixin
+from ..control_plane.goals.goal_objective_actions import GoalObjectiveActionMixin
+from ..configure_goal import configure_goal
+from ..control_plane.goals.configure_goal_service import (
     bind_goal_agent_with_global_sync,
     read_goal_agent_binding_with_source_route,
 )
-from .control_plane.runtime.time import now_utc, parse_timestamp
-from .control_plane.scheduler.monitor_todo import monitor_next_due_at
-from .control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted
-from .control_plane.todos.contract import TODO_DECISION_OUTCOME_VALUES
-from .history import load_registry
-from .host_loop_activation import build_host_loop_activation_packet
-from .hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID
-from .paths import resolve_runtime_root
-from .public_safe_text import OPAQUE_ID_PATTERN as _OPAQUE_ID
-from .quota import build_quota_should_run
-from .registry import registry_goals
-from .control_plane.todos.mutation_api import add_goal_todo
+from ..control_plane.runtime.time import now_utc, parse_timestamp
+from ..control_plane.scheduler.monitor_todo import monitor_next_due_at
+from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted
+from ..control_plane.todos.contract import TODO_DECISION_OUTCOME_VALUES
+from ..history import load_registry
+from ..host_loop_activation import build_host_loop_activation_packet
+from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID
+from ..paths import resolve_runtime_root
+from ..public_safe_text import OPAQUE_ID_PATTERN as _OPAQUE_ID
+from ..quota import build_quota_should_run
+from ..registry import registry_goals
+from ..control_plane.todos.mutation_api import add_goal_todo
 
 
 CHAT_ACTION_RESPONSE_SCHEMA_VERSION = "loopx_chat_action_response_v1"
@@ -369,7 +369,7 @@ class ChatActionService(
     def _goal_creation_executor(parameters: Mapping[str, object]) -> str:
         executor = str(parameters.get("agent_id") or "codex")
         if parameters.get("managed_agent_id"):
-            from .capabilities.native_chat.steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+            from ..capabilities.native_chat.steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
 
             if executor not in MANAGED_SESSION_EXECUTOR_HOSTS:
                 raise ValueError("Named Goal members require a supported managed executor")
@@ -709,7 +709,7 @@ class ChatActionService(
     def _apply_goal_create(
         self, proposal_id: str, proposal: dict[str, object], parameters: dict[str, object]
     ) -> dict[str, object]:
-        from .control_plane.effect_runtime import effect_runtime_result
+        from ..control_plane.effect_runtime import effect_runtime_result
 
         def require_first_turn_readback(turn: Mapping[str, object]) -> None:
             plan = effect_runtime_result("presentation.action_review_plan.compile", {
@@ -778,7 +778,7 @@ class ChatActionService(
             result: dict[str, object] = {"ok": True}
         else:
             try:
-                from .bootstrap import bootstrap_project
+                from ..bootstrap import bootstrap_project
 
                 result = bootstrap_project(
                     project=project, creation_operation_id=proposal_id, registry_path=self.registry_path,
@@ -815,7 +815,7 @@ class ChatActionService(
         todo_ids: list[str] = [str(item) for item in raw_todo_ids] if isinstance(raw_todo_ids, Sequence) and not isinstance(raw_todo_ids, (str, bytes)) else []
         creation_execution = _as_dict(creation_plan.get("creationExecution"))
         if creation_execution:
-            from .chat.goal_creation_execution import retain_creation_write_approval
+            from .goal_creation_execution import retain_creation_write_approval
             retain_creation_write_approval(self, proposal_id, creation_execution)
         # Canonical File/SQLite own replay after a committed write loses its
         # response. Historical target-only creation retains its old adapter.
@@ -840,7 +840,7 @@ class ChatActionService(
         completion = _as_dict(completion_plan.get("creationOutcome"))
         completion_progress = _as_dict(completion_plan.get("creationProgress"))
         if completion and not completion_progress.get("completionRecorded"):
-            from .control_plane.goals.acceptance import inspect_goal_acceptance, refine_goal_outcome
+            from ..control_plane.goals.acceptance import inspect_goal_acceptance, refine_goal_outcome
 
             basis = _as_dict(completion_progress.get("completionBasis"))
             if not basis:
@@ -867,7 +867,7 @@ class ChatActionService(
         if agent_id and agent_id not in registered_agent_ids_for_goal(projected):
             raise ValueError("Goal projection did not retain the selected Agent binding")
         from functools import partial
-        from .chat.session_open import read_goal_creation_session, recover_goal_creation_session, require_regular_session_paths, goal_creation_display_message
+        from .session_open import read_goal_creation_session, recover_goal_creation_session, require_regular_session_paths, goal_creation_display_message
 
         turn_store = self._turn_store()
         raw_goal_instance_id = projected.get("goal_instance_id")
@@ -950,7 +950,7 @@ class ChatActionService(
         first_turn_gate: dict[str, object] | None = None
         if open_session and agent_id and self.runtime_controller is not None and turn_result is None:
             try:
-                from .status import collect_status
+                from ..status import collect_status
 
                 caps = self.runtime_controller.capabilities()
                 status_payload = collect_status(
@@ -1025,7 +1025,7 @@ class ChatActionService(
             session = read_original_session(session_id=session_id)
         original_task_request = None
         if session_id and parameters.get("start_execution") is True:
-            from .chat.goal_creation_execution import retain_original_task_request
+            from .goal_creation_execution import retain_original_task_request
             original_task_request = retain_original_task_request(self, proposal_id, session)
         child_gate: dict[str, object] | None = first_turn_gate
         if heartbeat.get("enabled") is True:
@@ -1127,10 +1127,10 @@ class ChatActionService(
     ) -> dict[str, object]:
         """Create each ready lane's first bounded Todo through the Todo owner."""
 
-        from .control_plane.work_items.governed_transition_proposal import (
+        from ..control_plane.work_items.governed_transition_proposal import (
             steward_team_plan_basis_agent,
         )
-        from .control_plane.work_items.team_plan_adapter import settle_team_plan
+        from ..control_plane.work_items.team_plan_adapter import settle_team_plan
 
         goal_id = str(parameters["goal_id"])
         plan = parameters.get("plan")
@@ -1322,10 +1322,10 @@ class ChatActionService(
             # the intent its lanes would advance, so both are bound here and
             # re-read at apply. Binding only the registry let an owner objective
             # change leave a confirmed plan applicable.
-            from .control_plane.work_items.governed_transition_proposal import (
+            from ..control_plane.work_items.governed_transition_proposal import (
                 steward_team_plan_basis_agent,
             )
-            from .control_plane.work_items.team_plan_adapter import (
+            from ..control_plane.work_items.team_plan_adapter import (
                 team_plan_state_fingerprint,
             )
 
@@ -1394,7 +1394,7 @@ class ChatActionService(
             evidence = ["Canonical LoopX User completion dry-run validated this decision."]
             permission = "durable_write"
         elif action_kind == "pr.merge":
-            from .capabilities.native_chat.steward_pr_merge import pr_merge_preview
+            from ..capabilities.native_chat.steward_pr_merge import pr_merge_preview
 
             normalized, evidence, fingerprint = pr_merge_preview(
                 normalized, digest_fn=_digest, runner=subprocess.run
@@ -1568,8 +1568,8 @@ class ChatActionService(
                 raise ProtectedActionGate(str(proposal["action_kind"]), gate={"kind": "authenticated_steward_confirmation_required",
                     "summary": "Confirm this proposal from its original owner private conversation.",
                     "next_action": "Use the exact /confirm command in the originating Bot before it expires."})
-            from .capabilities.native_chat.steward_pr_merge import steward_pr_merge_extra_auth
-            from .control_plane.effect_runtime import effect_runtime_result
+            from ..capabilities.native_chat.steward_pr_merge import steward_pr_merge_extra_auth
+            from ..control_plane.effect_runtime import effect_runtime_result
             runtime_root = resolve_runtime_root(
                 self._registry(), self.runtime_root_override, registry_path=self.registry_path
             ).resolve()
@@ -1638,7 +1638,7 @@ class ChatActionService(
         if action_kind == "monitor.update":
             return self._apply_monitor_update(proposal_id, proposal, parameters)
         if action_kind == "pr.merge":
-            from .capabilities.native_chat.steward_pr_merge import apply_pr_merge
+            from ..capabilities.native_chat.steward_pr_merge import apply_pr_merge
             return apply_pr_merge(
                 self, proposal_id, proposal, parameters,
                 digest_fn=_digest, gate_cls=ProtectedActionGate, runner=subprocess.run,

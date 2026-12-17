@@ -359,7 +359,7 @@ def test_work_finding_receipt_reuses_question_and_compares_before_next_guard(tmp
     from threading import Thread
     from urllib.request import urlopen
 
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     project, runtime, path = setup(tmp_path, active=True)
     turn = "compare-in-this-turn"

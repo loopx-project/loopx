@@ -16,41 +16,41 @@ from typing import Any, Callable, Iterator
 import uuid
 from weakref import WeakValueDictionary
 
-from .chat import (
+from . import (
     require_matching_message_replay,
     resolve_attached_completion_replay,
 )
-from .capabilities.steward_executor.allocation import normalize_manager_executor_allocation
-from .capabilities.native_chat.model_settings import (
+from ..capabilities.steward_executor.allocation import normalize_manager_executor_allocation
+from ..capabilities.native_chat.model_settings import (
     MODEL_SELECTION_UNSET as _MODEL_SELECTION_UNSET, normalize_agent_model_id as normalize_agent_model_id,
     normalize_session_model_settings, session_model_settings_supported, normalize_session_model_changes,
 )
-from .chat.event_cache import ChatEventCache, ChatEventStreamMixin, recover_completing_turns
-from .chat.journal import CachedJournalRows, decode_chat_journal
-from .chat.ingress import (
+from .event_cache import ChatEventCache, ChatEventStreamMixin, recover_completing_turns
+from .journal import CachedJournalRows, decode_chat_journal
+from .ingress import (
     ChatIngressStore,
     SESSION_QUEUE_MAX_PENDING as SESSION_QUEUE_MAX_PENDING,
     SESSION_QUEUE_TTL_SECONDS as SESSION_QUEUE_TTL_SECONDS,
 )
-from .chat.ingress_common import (
+from .ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     ChatTurnPreconditionFailed,
     QueuedTurnAttachmentRecoveryError,
 )
-from .chat.ingress_discovery import admission_turn_rows
-from .control_plane.chat_turn_acceptance import (
+from .ingress_discovery import admission_turn_rows
+from ..control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
     plan_managed_turn_acceptance,
 )
-from .control_plane.collaboration.source_chat_observation import (
+from ..control_plane.collaboration.source_chat_observation import (
     CHAT_SESSION_SCHEMA_VERSION as CHAT_SESSION_SCHEMA_VERSION,
     CHAT_TURN_SCHEMA_VERSION as CHAT_TURN_SCHEMA_VERSION,
     _opaque_id as _opaque_id,
     _read_json as _read_json,
 )
-from .control_plane.runtime.time import chronology_key
-from .file_lock import exclusive_file_lock, try_exclusive_file_lock, write_json_atomic
+from ..control_plane.runtime.time import chronology_key
+from ..file_lock import exclusive_file_lock, try_exclusive_file_lock, write_json_atomic
 
 
 CHAT_STORE_SCHEMA_VERSION = "loopx_chat_store_v1"
@@ -360,13 +360,13 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             in {"live_steering", "session_queue", "claim_wait", "reply_readback"}
         }
         if project_context is not None:
-            from .control_plane.effect_runtime import effect_runtime_result
+            from ..control_plane.effect_runtime import effect_runtime_result
             selected = effect_runtime_result("collaboration.project.session_identity", {"context": project_context})
             if goal_id is not None or goal_instance_id is not None or channel_id != selected["channel_id"] or normalized_mode != CHAT_SESSION_MODE_MANAGED:
                 raise ValueError("ordinary project Sessions require their exact channel and no Goal")
             project_context = selected["context"]
         if steward_context is not None:
-            from .control_plane.effect_runtime import effect_runtime_result
+            from ..control_plane.effect_runtime import effect_runtime_result
             selected = effect_runtime_result("collaboration.steward.session_identity", {"context": steward_context})
             if (project_context is not None or goal_id != "loopx-manager" or goal_instance_id is not None
                     or channel_id != selected["channel_id"] or normalized_mode != CHAT_SESSION_MODE_MANAGED):
@@ -386,7 +386,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             requested_model=requested_agent_model_id, requested_effort=requested_agent_reasoning_effort,
         )
         if codex_chat_configuration is not None:
-            from .capabilities.native_chat.machine_defaults import normalize_codex_chat_defaults
+            from ..capabilities.native_chat.machine_defaults import normalize_codex_chat_defaults
             if agent_id != "codex" or normalized_mode != CHAT_SESSION_MODE_MANAGED:
                 raise ValueError("Codex defaults require a managed Codex Session")
             codex_chat_configuration = normalize_codex_chat_defaults(codex_chat_configuration)
@@ -397,7 +397,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             field="channel_id",
         )
         if managed_agent_id is not None:
-            from .control_plane.collaboration import conversation_scope
+            from ..control_plane.collaboration import conversation_scope
             if not managed_workspace_path or not Path(managed_workspace_path).is_absolute() or conversation_scope({"goal_id": normalized_goal_id, "managed_agent_id": managed_agent_id,
                     "channel_id": normalized_channel_id, "session_mode": normalized_mode,
                     "project_context": project_context, "steward_context": steward_context})["kind"] != "owner_goal":
@@ -405,7 +405,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         elif managed_workspace_path is not None:
             raise ValueError("a managed workspace requires its registered Agent identity")
         if managed_subscription is not None:
-            from .capabilities.native_chat.managed_subscription import binding
+            from ..capabilities.native_chat.managed_subscription import binding
             if (not managed_agent_id or agent_id != "codex" or not codex_home
                     or normalized_mode != CHAT_SESSION_MODE_MANAGED or executor_endpoint_id not in (None, "codex")):
                 raise ValueError("A subscription requires a managed Codex Agent.")
@@ -448,7 +448,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             "last_activity_at": now,
         }
         if initial_worktree is not None:
-            from .capabilities.native_chat.managed_worktree import bind_initial_worktree
+            from ..capabilities.native_chat.managed_worktree import bind_initial_worktree
 
             bind_initial_worktree(self, payload, session_id, initial_worktree)
         session_dir = self._session_dir(token)
@@ -568,7 +568,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     or changes["answer_review"] and payload.get("steward_context") is None):
                 raise ValueError("answer review requires a bound steward and a boolean adapter marker")
             if {"native_working_checkpoint", "parked_native_working"} & changes.keys():
-                from .capabilities.native_chat.codex_adapter import validate_native_working_update
+                from ..capabilities.native_chat.codex_adapter import validate_native_working_update
                 active_id = payload.get("active_turn_id") if changes.get("parked_native_working") is not None else None
                 validate_native_working_update(payload, changes, expected_thread=expected_upstream_thread_id,
                                                active=self.load_turn(session_id, active_id) if active_id else None)
@@ -634,7 +634,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 if type(version) is not int or version < 1:
                     raise ValueError("coordination context version must be a positive integer")
             if "goal_id" in changes:
-                from .chat_manager import MANAGER_AGENT_GOAL_ID
+                from .manager import MANAGER_AGENT_GOAL_ID
                 if _session_channel(payload) != "manager" or changes["goal_id"] != MANAGER_AGENT_GOAL_ID:
                     raise ValueError("only the owner manager may migrate to global identity")
             if "upstream_thread_id" in changes:
@@ -944,7 +944,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     for row in rows
                 )
                 if origin == "manager_followup" and not source_still_live:
-                    from .capabilities.native_chat.session_archive_read import archived_message
+                    from ..capabilities.native_chat.session_archive_read import archived_message
 
                     existing = archived_message(session_dir, session_dir.name, payload["message_id"])
                     if existing is not None:
@@ -1012,7 +1012,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         if len(matches) == 1:
             return deepcopy(matches[0])
         if not matches and include_archived:
-            from .capabilities.native_chat.session_archive_read import archived_message
+            from ..capabilities.native_chat.session_archive_read import archived_message
 
             session_dir = self._session_dir(session_id)
             archived = archived_message(session_dir, session_dir.name, message_id)
@@ -1628,7 +1628,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 raise ValueError("completing chat turn requires a response")
             scheduled_request = scheduled_task_completion_request(turn)
             if scheduled_request is not None:
-                from .capabilities.native_chat.steward_turn_common import committed_steward_result_matches_request
+                from ..capabilities.native_chat.steward_turn_common import committed_steward_result_matches_request
 
                 native = response["native_loopx"]
                 if coordination_runtime_root is None or not committed_steward_result_matches_request(
@@ -1642,8 +1642,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             completed_at = str(turn.get("completed_at") or utc_now())
             attachments = response.get("attachments")
             if attachments:
-                from .chat.attachments import local_goal_reply_route
-                from .control_plane.collaboration import conversation_scope
+                from .attachments import local_goal_reply_route
+                from ..control_plane.collaboration import conversation_scope
                 session = self.load_session(session_id) or {}
                 if not local_goal_reply_route(session, turn, scope_kind=conversation_scope(session)["kind"]):
                     attachments = None
@@ -1660,7 +1660,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         if coordination_runtime_root is not None and turn.get("origin") == "web" and not turn.get("loopx_execution"):
             # Observe committed transcript rows only, after releasing the turn lock.
             with suppress(Exception):
-                from .capabilities.turn_memory.hooks import capture_direct_chat
+                from ..capabilities.turn_memory.hooks import capture_direct_chat
 
                 capture_direct_chat(
                     coordination_runtime_root, self.load_session(session_id) or {}, turn,
@@ -1784,7 +1784,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
     def handoff_managed_session(self, expected: dict[str, Any], receiver: dict[str, Any]) -> dict[str, Any]:
         """Publish only the idle snapshot checked before opening the receiver."""
-        from .capabilities.native_chat.managed_handoff import replacement_session
+        from ..capabilities.native_chat.managed_handoff import replacement_session
 
         sid = expected["session_id"]
         with self._locked_session_path(sid, "handoff_managed_session") as path:
@@ -1848,7 +1848,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             return self._event_flush_locks.setdefault(key, threading.Lock())
 
     def public_session(self, payload: dict[str, Any]) -> dict[str, Any]:
-        from .capabilities.native_chat.managed_subscription import binding
+        from ..capabilities.native_chat.managed_subscription import binding
         session_mode = str(payload.get("session_mode") or CHAT_SESSION_MODE_MANAGED)
         # A receiver can append a result without changing the execution state.
         # Observe the transcript independently of updated_at, without reading it
@@ -1962,7 +1962,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         archive_id: str | None = None,
     ) -> dict[str, Any]:
         """Archive older messages and terminal turns cleanly outside ``turns/``."""
-        from .capabilities.native_chat.session_archive import archive_session_history
+        from ..capabilities.native_chat.session_archive import archive_session_history
 
         return archive_session_history(
             self,

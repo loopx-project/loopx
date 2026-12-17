@@ -9,7 +9,7 @@ import pytest
 
 from test_todo_source_runtime_route import GOAL, routed, seed  # noqa: F401 - shared isolated provider fixture
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 

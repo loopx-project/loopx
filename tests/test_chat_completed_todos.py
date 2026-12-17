@@ -12,7 +12,7 @@ from loopx.chat.completed_todos import (
     _verify_goal_result_page,
     completed_todo_rows,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import encode_metadata_value
 from tests.control_plane.canonical_authority_fixture import (
     advance_canonical_fixture_authority,

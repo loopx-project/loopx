@@ -18,8 +18,8 @@ from .steward_commands import native_command, native_goal_source
 from .steward_turn_common import committed_steward_result_matches_request
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
-    from ...chat_store import ChatSessionStore
+    from ...chat.runtime import ChatRuntimeController
+    from ...chat.store import ChatSessionStore
 
 
 def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[str, Any] | None:

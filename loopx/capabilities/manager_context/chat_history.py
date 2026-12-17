@@ -71,7 +71,7 @@ def open_steward_page(controller, render, result, selected, recheck):
 
 def manager_tail_marker(store, session_id, session, selection, *, bindings=None) -> ManagerTail | None:
     """Invalidate an open manager tail without reading its messages. Never a history proof."""
-    from ...chat_manager import MANAGER_AGENT_GOAL_ID, MANAGER_CHANNEL_ID
+    from ...chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_CHANNEL_ID
 
     if (session.get("goal_id") != MANAGER_AGENT_GOAL_ID or session.get("session_id") != session_id
             or session.get("managed_agent_id") is not None or session.get("status") == "closed"
