@@ -48,5 +48,6 @@
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
   "agents.scope.evaluate",
-  "status.diagnose_projection.project"
+  "status.diagnose_projection.project",
+  "quota.blocked_transition_notice.evaluate"
 ]

@@ -442,6 +442,13 @@ export function createEffectRuntimeHandlers(
       "quota.slot_preview.evaluate",
       lazyHandler(() => import("./quota/slot_preview_policy.ts"), ({evaluateSlotPreviewPolicy}) => evaluateSlotPreviewPolicy),
     ],
+    [
+      "quota.blocked_transition_notice.evaluate",
+      lazyHandler(
+        () => import("./quota/blocked_transition_notice_policy.ts"),
+        ({evaluateBlockedTransitionNoticePolicy}) => evaluateBlockedTransitionNoticePolicy,
+      ),
+    ],
     ["quota.spend.commit", lazyHandler(() => import("./quota/spend_commit.ts"), ({evaluateQuotaSpendCommit}) => evaluateQuotaSpendCommit)],
     ["quota.void.commit", lazyHandler(() => import("./quota/void_commit.ts"), ({evaluateQuotaVoidCommit}) => evaluateQuotaVoidCommit)],
     ["quota.settlement.read", lazyHandler(() => import("./quota/settlement_readback.ts"), ({readQuotaSettlement}) => readQuotaSettlement)],
