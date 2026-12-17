@@ -829,7 +829,11 @@ export async function readCodexSubagentHistory(
 
   const maxEvents = Math.max(1, Math.min(1000, opts.maxEvents ?? MAX_CODEX_HISTORY_EVENTS));
   const threadId = opts.threadId ?? conversationId;
-  const rawEvents: StoredEvent[] = [];
+  // Bounded ring buffer: cap retained events in memory during streaming parse.
+  const ring = new Array<StoredEvent | undefined>(maxEvents);
+  let ringHead = 0;
+  let ringCount = 0;
+  let totalEvents = 0;
   let turnIndex = 0;
   let currentTurnId: string | null = null;
   let lastTs = new Date(0).toISOString();
@@ -838,7 +842,15 @@ export async function readCodexSubagentHistory(
   let wrongSession = false;
 
   const push = (type: EventType, data: Record<string, unknown>, ts: string) => {
-    rawEvents.push({ threadId, seq: 0, turnId: currentTurnId, type, ts, data });
+    const ev: StoredEvent = { threadId, seq: 0, turnId: currentTurnId, type, ts, data };
+    totalEvents++;
+    if (ringCount < maxEvents) {
+      ring[(ringHead + ringCount) % maxEvents] = ev;
+      ringCount++;
+    } else {
+      ring[ringHead] = ev;
+      ringHead = (ringHead + 1) % maxEvents;
+    }
   };
 
   const closeTurn = (ts: string) => {
@@ -922,7 +934,7 @@ export async function readCodexSubagentHistory(
           }
         } else if (type === 'function_call' || type === 'custom_tool_call') {
           const name = typeof payload.name === 'string' && payload.name ? payload.name : 'tool';
-          const callId = safeCallId(payload.call_id ?? payload.callId ?? payload.id) ?? `codex-call-${rawEvents.length}`;
+          const callId = safeCallId(payload.call_id ?? payload.callId ?? payload.id) ?? `codex-call-${totalEvents}`;
           if (!currentTurnId) startTurn('', ts);
           const parsedArgs = parseJsonValue(payload.arguments ?? payload.args);
           const input = typeof parsedArgs === 'string'
@@ -966,8 +978,19 @@ export async function readCodexSubagentHistory(
   if (wrongSession) return { events: [], truncated: false, unavailable: 'session_mismatch' };
   if (!opts.running && currentTurnId) closeTurn(lastTs);
 
-  const truncated = rawEvents.length > maxEvents;
-  const boundedEvents = (truncated ? rawEvents.slice(-maxEvents) : rawEvents).map((ev, index) => ({
+  const truncated = totalEvents > maxEvents;
+  const ordered: StoredEvent[] = [];
+  for (let i = 0; i < ringCount; i++) {
+    const ev = ring[(ringHead + i) % maxEvents];
+    if (ev) ordered.push(ev);
+  }
+  let start = 0;
+  if (truncated) {
+    while (start < ordered.length && (ordered[start]!.type === 'tool.end' || ordered[start]!.type === 'tool.update')) {
+      start++;
+    }
+  }
+  const boundedEvents = ordered.slice(start).map((ev, index) => ({
     ...ev,
     seq: index + 1,
   }));

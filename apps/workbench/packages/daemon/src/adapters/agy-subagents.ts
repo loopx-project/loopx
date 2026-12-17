@@ -473,14 +473,27 @@ export async function readAgySubagentHistory(
 
   const maxEvents = Math.max(1, Math.min(1000, opts.maxEvents ?? MAX_SUBAGENT_HISTORY_EVENTS));
   const threadId = opts.threadId ?? conversationId;
-  const rawEvents: StoredEvent[] = [];
+  // Bounded ring buffer: retain only the most recent maxEvents during streaming so
+  // very long transcripts never grow unboundedly in memory.
+  const ring = new Array<StoredEvent | undefined>(maxEvents);
+  let ringHead = 0;
+  let ringCount = 0;
+  let totalEvents = 0;
   let turnIndex = 0;
   let currentTurnId: string | null = null;
   let pendingTools: PendingHistoryTool[] = [];
   let lastTs = new Date(0).toISOString();
 
   const push = (type: EventType, data: Record<string, unknown>, ts: string) => {
-    rawEvents.push({ threadId, seq: 0, turnId: currentTurnId, type, ts, data });
+    const ev: StoredEvent = { threadId, seq: 0, turnId: currentTurnId, type, ts, data };
+    totalEvents++;
+    if (ringCount < maxEvents) {
+      ring[(ringHead + ringCount) % maxEvents] = ev;
+      ringCount++;
+    } else {
+      ring[ringHead] = ev;
+      ringHead = (ringHead + 1) % maxEvents;
+    }
   };
 
   const closeTurn = (ts: string) => {
@@ -619,8 +632,20 @@ export async function readAgySubagentHistory(
 
   if (!opts.running && currentTurnId) closeTurn(lastTs);
 
-  const truncated = rawEvents.length > maxEvents;
-  const boundedEvents = (truncated ? rawEvents.slice(-maxEvents) : rawEvents).map((ev, index) => ({
+  const truncated = totalEvents > maxEvents;
+  const ordered: StoredEvent[] = [];
+  for (let i = 0; i < ringCount; i++) {
+    const ev = ring[(ringHead + i) % maxEvents];
+    if (ev) ordered.push(ev);
+  }
+  // When truncated mid-tool, drop leading orphan tool.end/tool.update events that lack a matching tool.start.
+  let start = 0;
+  if (truncated) {
+    while (start < ordered.length && (ordered[start]!.type === 'tool.end' || ordered[start]!.type === 'tool.update')) {
+      start++;
+    }
+  }
+  const boundedEvents = ordered.slice(start).map((ev, index) => ({
     ...ev,
     seq: index + 1,
   }));
