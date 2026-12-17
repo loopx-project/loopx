@@ -135,6 +135,20 @@ def _max_iso_timestamp(first: str | None, second: str | None) -> str | None:
     return first if first_dt >= second_dt else second
 
 
+def _is_non_symlink_dir(path: Path) -> bool:
+    try:
+        return not path.is_symlink() and path.is_dir()
+    except OSError:
+        return False
+
+
+def _is_non_symlink_file(path: Path) -> bool:
+    try:
+        return not path.is_symlink() and path.is_file()
+    except OSError:
+        return False
+
+
 def _safe_conversation_dir(brain_root: Path, thread_id: str) -> Path | None:
     try:
         normalized = normalize_thread_id(thread_id)
@@ -147,9 +161,9 @@ def _safe_conversation_dir(brain_root: Path, thread_id: str) -> Path | None:
     except OSError:
         return None
     candidate = brain_root / normalized
-    if candidate.is_symlink():
-        return None
     try:
+        if candidate.is_symlink():
+            return None
         resolved_candidate = Path(os.path.realpath(candidate))
     except OSError:
         return None
@@ -160,9 +174,9 @@ def _safe_conversation_dir(brain_root: Path, thread_id: str) -> Path | None:
 
 def _read_tail_lines(path: Path, *, root: Path, max_bytes: int) -> tuple[str, list[str]]:
     """Read bounded JSONL tail lines safely without following symlinks."""
-    if path.is_symlink():
-        return "unrecognized", []
     try:
+        if path.is_symlink():
+            return "unrecognized", []
         resolved_root = Path(os.path.realpath(root))
         resolved_path = Path(os.path.realpath(path))
         if not resolved_path.is_relative_to(resolved_root):
@@ -412,7 +426,7 @@ def observe_antigravity_threads(
         if brain_root is None
         else brain_root
     )
-    brain_exists = resolved_brain.is_dir() and not resolved_brain.is_symlink()
+    brain_exists = _is_non_symlink_dir(resolved_brain)
 
     ls_endpoint: tuple[str, str] | None = None
     if _allow_live_ls_probe(
@@ -526,10 +540,10 @@ def observe_antigravity_thread_execution_identity(
         if brain_root is None
         else brain_root
     )
-    if not resolved_brain.is_dir() or resolved_brain.is_symlink():
+    if not _is_non_symlink_dir(resolved_brain):
         return {"status": "unavailable", "reason": "host_store_unavailable"}
     conv_dir = _safe_conversation_dir(resolved_brain, normalized)
-    if conv_dir is None or not conv_dir.is_dir():
+    if conv_dir is None or not _is_non_symlink_dir(conv_dir):
         return {"status": "unavailable", "reason": "session_not_found"}
     transcript_activity, latest_model, current_turn_model = _inspect_transcript_tail(
         conv_dir, brain_root=resolved_brain
@@ -649,15 +663,19 @@ def installed_antigravity_watchdogs(
         if launch_agents_dir is None
         else launch_agents_dir
     )
-    if directory is None or not directory.is_dir() or directory.is_symlink():
+    if directory is None or not _is_non_symlink_dir(directory):
         return {}
 
     effective_home = Path.home() if user_home is None else user_home
     default_state_dir = str((effective_home.expanduser() / ".loopx/host-state/antigravity").resolve())
 
     placements: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for plist_path in sorted(directory.glob("com.loopx.agy-watchdog.*.plist")):
-        if plist_path.is_symlink() or not plist_path.is_file():
+    try:
+        plist_paths = sorted(directory.glob("com.loopx.agy-watchdog.*.plist"))
+    except OSError:
+        return {}
+    for plist_path in plist_paths:
+        if not _is_non_symlink_file(plist_path):
             continue
         try:
             if plist_path.stat().st_size > 256 * 1024:
@@ -1104,7 +1122,7 @@ def _inspect_hooks_antigravity_watchdogs(
     from .hooks_sync import _PLACEHOLDER_CONVERSATION_ID, is_loopx_managed_hooks_entry
 
     effective_platform = sys.platform if platform is None else platform
-    if effective_platform != "darwin" or not hooks_config_path.is_file() or hooks_config_path.is_symlink():
+    if effective_platform != "darwin" or not _is_non_symlink_file(hooks_config_path):
         return [], []
     try:
         raw = json.loads(hooks_config_path.read_text(encoding="utf-8"))
@@ -1309,7 +1327,7 @@ def _read_watchdog_confirmed_deliveries(
     conversation_id: str,
 ) -> list[tuple[float, str]]:
     """Read host-recorded watchdog sends bound to ``(goal_id, agent_id, conversation_id)``."""
-    if not state_dir.is_dir() or state_dir.is_symlink():
+    if not _is_non_symlink_dir(state_dir):
         return []
     key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()
     state_file = state_dir / f"{key}.json"
@@ -1436,7 +1454,7 @@ def antigravity_delivery_evidence(
         if brain_root is None
         else brain_root
     )
-    if not resolved_brain.is_dir() or resolved_brain.is_symlink():
+    if not _is_non_symlink_dir(resolved_brain):
         return {}
 
     evidence: dict[HostDeliveryScope, str | None] = {}
@@ -1446,7 +1464,7 @@ def antigravity_delivery_evidence(
         if entry is None:
             continue
         conv_dir = _safe_conversation_dir(resolved_brain, thread_id)
-        if conv_dir is None or not conv_dir.is_dir():
+        if conv_dir is None or not _is_non_symlink_dir(conv_dir):
             continue
         deliveries = _read_watchdog_confirmed_deliveries(
             Path(str(entry["state_dir"])),

@@ -966,6 +966,58 @@ def test_doctor_survives_unreadable_antigravity_skill_root(
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_antigravity_thread_activity_helpers_survive_unreadable_paths(
+    tmp_path: Path,
+) -> None:
+    from loopx.hosts.agy import thread_activity
+
+    locked_parent = tmp_path / "locked-parent"
+    hooks_file = locked_parent / "hooks.json"
+    launch_agents = locked_parent / "LaunchAgents"
+    state_dir = locked_parent / "watchdog-state"
+    brain_root = locked_parent / "brain"
+    conv_dir = brain_root / "conv-123"
+    launch_agents.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    conv_dir.mkdir(parents=True)
+    hooks_file.write_text('{"loopx":{"Stop":[]}}\n', encoding="utf-8")
+
+    # Symlink rejection remains fail-closed even when readable.
+    symlink_hooks = tmp_path / "hooks-link.json"
+    symlink_hooks.symlink_to(hooks_file)
+    assert thread_activity._inspect_hooks_antigravity_watchdogs(
+        symlink_hooks, platform="darwin"
+    ) == ([], [])
+
+    locked_parent.chmod(0o000)
+    try:
+        assert thread_activity._inspect_hooks_antigravity_watchdogs(
+            hooks_file, platform="darwin"
+        ) == ([], [])
+        assert (
+            thread_activity.inspect_antigravity_watchdog_states(
+                launch_agents_dir=launch_agents
+            )
+            == {}
+        )
+        assert (
+            thread_activity._read_watchdog_confirmed_deliveries(
+                state_dir,
+                goal_id="goal-1",
+                agent_id="agent-1",
+                conversation_id="conv-123",
+            )
+            == []
+        )
+        assert thread_activity.observe_antigravity_thread_execution_identity(
+            "conv-123", brain_root=brain_root
+        ) == {"status": "unavailable", "reason": "host_store_unavailable"}
+        assert thread_activity._safe_conversation_dir(brain_root, "conv-123") is None
+    finally:
+        locked_parent.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
 def test_doctor_and_skill_readback_helpers_survive_unreadable_targets(tmp_path: Path) -> None:
     from loopx import skill_install_readback
 
