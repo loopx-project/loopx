@@ -615,10 +615,11 @@ export class LoopxService implements LoopxHooks {
     if (unrestrictedExecutor && !owner) throw new HttpError(403, 'Owner access required');
     if (input.unrestrictedExecutor !== unrestrictedExecutor) throw new HttpError(400, 'Executor consent mismatch', { code: 'launch_owner_mismatch' });
     const reviewed = unrestrictedExecutor ? { unrestrictedExecutor, ...launchSelection(input) } : undefined;
-    const permissionAllowed = reviewed
+    const isReviewedOar = Boolean(reviewed && unrestrictedExecutor === goalAgentId);
+    const permissionAllowed = isReviewedOar
       ? permission === 'workspace_auto' || permission === 'full_access'
       : permission === 'workspace_auto';
-    if (managed && ((!reviewed && !this.supportsManaged(input.agent, goalAgentId)) || !permissionAllowed
+    if (managed && ((!isReviewedOar && !this.supportsManaged(input.agent, goalAgentId)) || !permissionAllowed
         || !fitsManagedObjective(objective, completion, boundary))) {
       throw new HttpError(400, 'This Goal needs a Workbench conversation', { code: 'managed_launch_unavailable' });
     }

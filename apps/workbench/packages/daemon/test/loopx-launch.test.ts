@@ -1197,6 +1197,7 @@ test('reviewed OAR executors allow full_access auto-continue while codex, read_o
           [agent, { id: agent, capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
           [`${agent}-other`, { id: agent, capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
           ['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+          ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
         ]) as never,
         dirs: { all: () => [root] } as never,
         cli: { command: [process.execPath, fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url))], registry },
@@ -1220,13 +1221,27 @@ test('reviewed OAR executors allow full_access auto-continue while codex, read_o
     ]) {
       await rejects(service.preview({ ...request, ...patch }, undefined, true), 400);
     }
-    // Critical invariant: codex must NEVER allow full_access managed launch, even for owner.
+    // Critical invariant: codex and unsupported agents must NEVER allow full_access managed launch,
+    // even for owner or with a forged unrestrictedExecutor ID.
     for (const isOwner of [false, true]) {
       await rejects(service.preview({
         agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex task',
         executionOwner: 'core_turn',
       }, undefined, isOwner), 400);
+      await rejects(service.preview({
+        agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex forged',
+        executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId,
+      }, undefined, isOwner), 400);
+      await rejects(service.preview({
+        agent: 'claude', cwd: granted, permission: 'full_access', objective: 'Claude forged',
+        executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId,
+      }, undefined, isOwner), 400);
     }
+    // Wrong OAR executor/agent pairing is rejected with launch_owner_mismatch.
+    await rejects(service.preview({
+      ...request,
+      unrestrictedExecutor: goalAgentId === 'pi' ? 'agy-cli' : 'pi',
+    }, undefined, true), 400);
     const preview = await service.preview(request, undefined, true);
     assert.equal(preview.permission, 'full_access');
     assert.equal(preview.executionOwner, 'core_turn');
