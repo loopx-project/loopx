@@ -260,9 +260,33 @@ def test_ark_ma_http_client_self_hosted_requires_action_continuation_and_permiss
         server.server_close()
 
 
-def test_ark_ma_http_client_clears_stale_requires_action_and_respects_timeout_env(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "prior_stamp",
+    [
+        None,
+        "2026-12-10T07:59:59Z",
+        "2026-12-10T08:00:00Z",
+        "2026-12-10T08:00:00.000Z",
+    ],
+)
+def test_ark_ma_http_client_clears_stale_requires_action_and_respects_timeout_env(
+    tmp_path: Path, prior_stamp: str | None
+) -> None:
     posted_types: list[str] = []
     events: list[dict[str, Any]] = [
+        {
+            "id": "prior",
+            "type": "user.message",
+            "content": [{"type": "text", "text": "prior"}],
+            **({"created_at": prior_stamp} if prior_stamp is not None else {}),
+        },
+        {
+            "id": "call-old-orphaned",
+            "type": "agent.tool_use",
+            "name": "read",
+            "input": {"path": "file.txt"},
+            **({"created_at": prior_stamp} if prior_stamp is not None else {}),
+        },
         {
             "id": "sevt-stale-ra",
             "type": "session.status_idle",

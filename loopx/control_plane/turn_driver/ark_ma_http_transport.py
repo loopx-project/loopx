@@ -398,6 +398,58 @@ def _segment_order_hint(segment: Sequence[Mapping[str, Any]]) -> bool | None:
     return _check_subsegment(subsegment)
 
 
+def _requires_action_order_hint(segment: Sequence[Mapping[str, Any]]) -> bool | None:
+    """Infer descending (True) vs ascending (False) from requires_action -> referenced tool_use order."""
+    def _check_chunk(chunk: Sequence[Mapping[str, Any]]) -> bool | None:
+        id_positions: dict[str, int] = {}
+        for idx, item in enumerate(chunk):
+            ev_id = str(item.get("id") or "").strip()
+            if ev_id and ev_id not in id_positions:
+                id_positions[ev_id] = idx
+        for req_idx, item in enumerate(chunk):
+            if not _is_requires_action_idle_event(item):
+                continue
+            reason = item.get("stop_reason")
+            raw_ids = reason.get("event_ids") if isinstance(reason, Mapping) else None
+            if not isinstance(raw_ids, list):
+                continue
+            for raw_ref in raw_ids:
+                ref_id = str(raw_ref or "").strip()
+                call_idx = id_positions.get(ref_id)
+                if call_idx is not None and call_idx != req_idx:
+                    return req_idx < call_idx
+        return None
+
+    subsegment: list[Mapping[str, Any]] = []
+    for item in segment:
+        if str(item.get("type") or "") == "user.message":
+            hint = _check_chunk(subsegment)
+            if hint is not None:
+                return hint
+            subsegment = []
+        else:
+            subsegment.append(item)
+    return _check_chunk(subsegment)
+
+
+def _events_order_is_descending(events: Sequence[Mapping[str, Any]]) -> bool:
+    """Determine whether an event page is descending using timestamps, terminal hints, or tool-pause causality."""
+    if len(events) < 2:
+        return True
+    ts_desc = _timestamp_order_is_descending(events)
+    if ts_desc is not None:
+        return ts_desc
+    seg_hint = _segment_order_hint(events)
+    if seg_hint is not None:
+        return seg_hint
+    ra_hint = _requires_action_order_hint(events)
+    if ra_hint is not None:
+        return ra_hint
+    first_instant = _parse_event_created_at_utc(events[0].get("created_at"))
+    last_instant = _parse_event_created_at_utc(events[-1].get("created_at"))
+    return False if (first_instant is not None and last_instant is not None) else True
+
+
 def _anchor_page_is_descending(
     events: Sequence[Mapping[str, Any]],
     *,
@@ -799,11 +851,7 @@ class ArkMaHttpClient:
     def _latest_event_needs_pre_interrupt(events: Sequence[Mapping[str, Any]]) -> bool:
         if not events:
             return False
-        ts_desc = _timestamp_order_is_descending(events)
-        if ts_desc is None and len(events) >= 2:
-            first_instant = _parse_event_created_at_utc(events[0].get("created_at"))
-            last_instant = _parse_event_created_at_utc(events[-1].get("created_at"))
-            ts_desc = False if (first_instant is not None and last_instant is not None and _segment_order_hint(events) is not True) else True
+        ts_desc = _events_order_is_descending(events)
         latest = events[-1] if (len(events) >= 2 and ts_desc is False) else events[0]
         ev_type = str(latest.get("type") or "").strip()
         if ev_type in {
@@ -895,11 +943,7 @@ class ArkMaHttpClient:
         }
         latest_prior_id: str | None = None
         if prior_events:
-            ts_desc = _timestamp_order_is_descending(prior_events)
-            if ts_desc is None and len(prior_events) >= 2:
-                first_instant = _parse_event_created_at_utc(prior_events[0].get("created_at"))
-                last_instant = _parse_event_created_at_utc(prior_events[-1].get("created_at"))
-                ts_desc = False if (first_instant is not None and last_instant is not None and _segment_order_hint(prior_events) is not True) else True
+            ts_desc = _events_order_is_descending(prior_events)
             raw_latest = (
                 prior_events[-1].get("id")
                 if len(prior_events) >= 2 and ts_desc is False
