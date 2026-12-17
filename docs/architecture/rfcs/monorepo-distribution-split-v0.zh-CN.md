@@ -733,6 +733,29 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    [公开发布流程](../../../.github/workflows/release-artifacts.yml)、
    [制品校验](../../../scripts/release_artifacts.py)
 
+   **D1 证据与待评审建议。** 当前 Core wheel 只声明 `standard` extra，未内置
+   Node 可执行文件。[解析器](../../../loopx/control_plane/runtime/node_probe.py)
+   优先使用 `LOOPX_NODE_BIN`，显式路径无效时拒绝回退。未指定时先查 PATH，
+   再查当前解释器的脚本目录。
+
+   在 2.4.3 本地打包实验中，通用 Core wheel 为 16.9 MB。将 Node 24.21.0
+   放在伴包私有目录时，各平台 wheel 分别为 39.3 MB（macOS arm64）、
+   44.3 MB（Linux arm64）和 35.0 MB（Windows x64）。macOS 和 Linux 已运行
+   该运行时，Windows 只验证了跨目标选包和文件。安装到共享脚本目录会覆盖
+   已有的 `node` 命令，卸载时该命令也被删除。在 macOS 同时提供同版本的
+   通用和内置 Node 的 Core wheel 时，uv 安装裸 Core 也选中了内置版本。
+
+   **发布缺口。** 用本地测试 wheel 和源码包验证时，若仅由 Core 的 `runtime`
+   extra 固定伴包版本，缺少伴包仍能通过拆包摘要校验，随后离线选装失败。
+   将伴包制品放入同一目录又会触发额外文件检查。Meta 的条件依赖被拒绝。
+   改成无条件依赖虽能通过校验，但每次安装 Meta 都会装入伴包。
+
+   对于选项 (c)，建议评审同版平台伴包方案。通过 `LOOPX_NODE_BIN` 显式选择
+   私有可执行文件，区分 Node 版本与发行包版本。将可选制品与 Meta 必装清单
+   分开校验。M3 前需证明裸 Core 和 Meta 都不安装该伴包，各支持平台选装时
+   均能解析到已校验的匹配 wheel，且卸载后原有命令保留。切换后还应核实运行中
+   的可执行文件，探测新二进制不会重启已有服务。D1 仍待决策。
+
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
 3. **D3 — shim 存活期。** 负责人：发布负责人。选项：一个 minor 版本（建议）或两个。截止：M1。
 4. **D4 — 索引位置。** 本 RFC 列在"控制面内核、状态与迁移"还是"运行时、Capability 与协作集成"。建议：内核章节，因为预算测试与 `loopx-core` 边界由内核负责。

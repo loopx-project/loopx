@@ -1019,6 +1019,37 @@ diaries in this RFC.
    [public release workflow](../../../.github/workflows/release-artifacts.yml),
    [artifact verifier](../../../scripts/release_artifacts.py)
 
+   **D1 evidence and proposal for review.** The current Core wheel exposes
+   only the `standard` extra. It contains no Node executable. The
+   [resolver](../../../loopx/control_plane/runtime/node_probe.py) honors
+   `LOOPX_NODE_BIN` first and fails closed on an invalid explicit path.
+   Otherwise it checks PATH, then the interpreter's scripts directory.
+
+   Local 2.4.3 packaging trials with Node 24.21.0 measured a 16.9 MB
+   universal Core wheel and separate private runtime wheels of 39.3 MB
+   (macOS arm64), 44.3 MB (Linux arm64) and 35.0 MB (Windows x64).
+   macOS and Linux ran the runtime. Windows only passed cross-target
+   selection and file checks. Installing into the shared scripts directory
+   overwrote a pre-existing `node` command and uninstall removed it. With
+   universal and bundled Core wheels at the same version, uv selected the
+   bundled wheel even for bare Core on macOS.
+
+   **Release gap.** With local fixture wheels and sdists, pinning a helper
+   only under the Core `runtime` extra let the split checksum check pass
+   without the helper. The offline extra install then failed. Adding the
+   helper artifacts to that directory failed the unexpected-file check.
+   A conditional Meta pin was rejected. An unconditional pin passed but
+   installed the helper with every Meta install.
+
+   For option (c), consider a same-release platform companion with a private
+   executable selected explicitly through `LOOPX_NODE_BIN`. Keep the Node
+   version separate from the package version. Verify its optional artifacts
+   separately from Meta's required inventory. Before M3, demonstrate that
+   bare Core and Meta omit the companion, the extra resolves a matching
+   verified wheel on each supported platform, and removing it preserves
+   existing commands. Check the running executable after a switch, since
+   probing a new binary does not restart an existing service. D1 stays open.
+
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep
    only capabilities that the Turn driver, quota or heartbeat prompt require at
