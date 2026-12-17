@@ -359,6 +359,8 @@ docs/             安装与 Core 连接指南
 
 ## 研究捕获
 
+[设置 Goal 的 PR 评审策略](docs/goal-review-policy.md)：读取 Core 的有效规则，预览并明确确认同一机器上的 Goal 覆盖。
+
 [查看单个 Goal 的逐 Turn 用量](docs/research-turn-usage.md)：按输入或观测耗时找到 Turn，再读取其限域计数证据。
 
 ## 开发
