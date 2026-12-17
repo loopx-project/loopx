@@ -1250,8 +1250,16 @@ def execute_steward_turn(
             DEFAULT_ARK_MA_CLI_ENV,
             DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV,
         )
-        args.ark_ma_agent_id = os.environ.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or None
-        args.ark_ma_environment_id = os.environ.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or None
+        args.ark_ma_agent_id = (
+            adapter.ark_agent_id
+            if isinstance(adapter, ArkMaChatAdapter) and adapter.ark_agent_id
+            else (os.environ.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or None)
+        )
+        args.ark_ma_environment_id = (
+            adapter.environment_id
+            if isinstance(adapter, ArkMaChatAdapter) and adapter.environment_id
+            else (os.environ.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or None)
+        )
         args.ark_ma_base_url = os.environ.get(DEFAULT_ARK_MA_BASE_URL_ENV) or None
         args.ark_ma_cli = os.environ.get(DEFAULT_ARK_MA_CLI_ENV) or None
     if managed_native:
