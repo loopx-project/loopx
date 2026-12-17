@@ -1233,8 +1233,16 @@ test('reviewed OAR executors allow full_access auto-continue while codex, read_o
         executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId,
       }, undefined, isOwner), 400);
       await rejects(service.preview({
+        agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex same-id forged',
+        executionOwner: 'core_turn', unrestrictedExecutor: 'codex',
+      }, undefined, isOwner), 400);
+      await rejects(service.preview({
         agent: 'claude', cwd: granted, permission: 'full_access', objective: 'Claude forged',
         executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId,
+      }, undefined, isOwner), 400);
+      await rejects(service.preview({
+        agent: 'claude', cwd: granted, permission: 'full_access', objective: 'Claude same-id forged',
+        executionOwner: 'core_turn', unrestrictedExecutor: 'claude-code',
       }, undefined, isOwner), 400);
     }
     // Wrong OAR executor/agent pairing is rejected with launch_owner_mismatch.
