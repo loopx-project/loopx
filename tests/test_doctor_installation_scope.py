@@ -570,15 +570,18 @@ def test_collect_companion_distribution_diagnostics_covers_all_core_companions(
 
 
 @pytest.mark.parametrize(
-    ("version_header", "lookup_fails"),
+    ("damaged", "lookup_fails", "reason"),
     [
-        pytest.param(b"Version: \xff\n", False, id="non-utf8"),
-        pytest.param(b"Version: \xff\n", True, id="non-utf8-fails-during-lookup"),
-        pytest.param(b"", False, id="missing-version"),
+        pytest.param("companion", False, "invalid_companion_metadata", id="non-utf8"),
+        pytest.param("companion", True, "invalid_companion_metadata", id="non-utf8-lookup"),
+        pytest.param("missing", False, "invalid_companion_metadata", id="missing-version"),
+        pytest.param("core", False, "invalid_core_metadata", id="core-non-utf8"),
+        pytest.param("core", True, "invalid_core_metadata", id="core-non-utf8-lookup"),
+        pytest.param("record", False, "missing_files", id="invalid-record-path"),
     ],
 )
-def test_installed_companion_with_invalid_version_is_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version_header: bytes, lookup_fails: bool,
+def test_installed_companion_with_unverifiable_metadata_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damaged: str, lookup_fails: bool, reason: str,
 ) -> None:
     from types import SimpleNamespace
 
@@ -592,6 +595,7 @@ def test_installed_companion_with_invalid_version_is_disabled(
     companion = "loopx-capability-issue-fix"
     companion_info = tmp_path / "loopx_capability_issue_fix-2.4.1.dist-info"
     companion_info.mkdir()
+    version_header = b"" if damaged == "missing" else b"Version: 2.4.1\n"
     (companion_info / "METADATA").write_bytes(b"Name: loopx-capability-issue-fix\n" + version_header)
     # Keep the mandatory Core pin intact when isolating a damaged version header.
     with (companion_info / "METADATA").open("ab") as metadata:
@@ -600,17 +604,24 @@ def test_installed_companion_with_invalid_version_is_disabled(
     member.parent.mkdir(parents=True)
     member.touch()
     (companion_info / "RECORD").write_text(f"{member.relative_to(tmp_path).as_posix()},,\n", encoding="utf-8")
+    broken = "loopx-core" if damaged == "core" else companion
+    if damaged in {"core", "companion"}:
+        info = core_info if damaged == "core" else companion_info
+        (info / "METADATA").write_bytes(f"Name: {broken}\n".encode() + b"Version: \xff\n")
+    if damaged == "record":
+        with (companion_info / "RECORD").open("ab") as stream:
+            stream.write(b"loopx/invalid\x00.py,,\n")
     installed = {"loopx-core": PathDistribution(core_info), companion: PathDistribution(companion_info)}
 
     def lookup(name: str) -> PathDistribution:
         if name not in installed:
             raise PackageNotFoundError(name)
-        if lookup_fails and name == companion:
+        if lookup_fails and name == broken:
             installed[name].read_text("METADATA")
         return installed[name]
 
     def discover(*, name: str) -> list[PathDistribution]:
-        assert name == companion
+        assert name == broken
         return [installed[name]]
 
     monkeypatch.setattr(python_install_owner, "distribution", lookup)
@@ -623,12 +634,22 @@ def test_installed_companion_with_invalid_version_is_disabled(
     )
     assert state["installed"] is True
     assert state["ready"] is False
-    assert state["version"] is None
-    assert state["reasons"] == ["invalid_companion_metadata"]
+    assert state["version"] == (None if damaged in {"companion", "missing"} else "2.4.1")
+    assert state["core_version"] == (None if damaged == "core" else "2.4.1")
+    assert state["reason"] == reason
+    if damaged == "record":
+        assert "RECORD" in state["missing_resources"]
+    else:
+        assert state["reasons"] == [reason]
+    if damaged == "core":
+        for installation_only in (False, True):
+            report = doctor.collect_doctor(deep=True, installation_only=installation_only)
+            assert not report["ok"] and report["checks"][0]["id"] == reason
+            assert "loopx-core" in doctor.render_doctor_markdown(report)
     packet = catalog.build_capability_catalog_packet()
     capability = next(row for row in packet["capabilities"] if row["id"] == "issue-fix")
     provider = next(row for row in packet["providers"] if row["id"] == companion)
-    assert provider["unavailable_reason"] == "invalid_companion_metadata"
+    assert provider["unavailable_reason"] == reason
     assert capability["provider_id"] == companion
     assert capability["provider_state"] == {
         "declared": True, "installed": True, "enabled": True, "ready": False,

@@ -26,10 +26,32 @@ from typing import Any
 CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
 
 
+def _lookup_distribution(name: str) -> tuple[Distribution | None, bool]:
+    """Return the installation and whether metadata failed during lookup."""
+    try:
+        return distribution(name), False
+    except PackageNotFoundError:
+        return None, False
+    except (OSError, UnicodeError):
+        # Python 3.15 can read metadata while selecting a distribution.
+        # Discovery can still identify the installation by location.
+        return next(iter(Distribution.discover(name=name)), None), True
+
+
+def core_distribution_version(core: Distribution) -> str | None:
+    """An unreadable or absent version cannot establish a release match."""
+    try:
+        return core.version or None
+    except (OSError, UnicodeError, KeyError):
+        return None
+
+
 def active_core_distribution() -> Distribution | None:
     """Identify Core from the active package location, including meta installs."""
     try:
-        core = distribution("loopx-core")
+        core, _ = _lookup_distribution("loopx-core")
+        if core is None:
+            return None
         installed = Path(core.locate_file("loopx/python_install_owner.py")).resolve()
     except (PackageNotFoundError, OSError, RuntimeError):
         return None
@@ -198,6 +220,9 @@ def distribution_recorded_files(installed: Distribution) -> list[tuple[str, Path
     for row in rows:
         if not row or not row[0]:
             continue
+        # An invalid path makes the ownership manifest unverifiable.
+        if "\x00" in row[0]:
+            return None
         item = PackagePath(row[0])
         item.dist = installed
         entries.append((item.as_posix(), distribution_record_path(item)))
@@ -256,20 +281,9 @@ def inspect_builtin_capability_distribution(
             "unowned_modules": [],
             "unowned_resources": [],
         }
-    try:
-        core_version: str | None = distribution("loopx-core").version
-    except PackageNotFoundError:
-        core_version = None
-    metadata_unreadable = False
-    try:
-        implementation = distribution(distribution_name)
-    except PackageNotFoundError:
-        implementation = None
-    except (OSError, UnicodeError):
-        # Python 3.15 can read metadata while selecting a distribution.
-        # Discovery confirms installation without requiring readable metadata.
-        implementation = next(iter(Distribution.discover(name=distribution_name)), None)
-        metadata_unreadable = True
+    core, invalid_core = _lookup_distribution("loopx-core")
+    core_version = core_distribution_version(core) if core is not None and not invalid_core else None
+    implementation, metadata_unreadable = _lookup_distribution(distribution_name)
     if implementation is None:
         return {
             "distribution": distribution_name,
@@ -341,7 +355,9 @@ def inspect_builtin_capability_distribution(
                 unowned_resources.append(resource)
 
     reasons: list[str] = []
-    if core_version is None:
+    if invalid_core or (core is not None and not core_version):
+        reasons.append("invalid_core_metadata")
+    elif core_version is None:
         reasons.append("core_distribution_missing")
     elif version is not None and version != core_version:
         reasons.append("version_mismatch")
