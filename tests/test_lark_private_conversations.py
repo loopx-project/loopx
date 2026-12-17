@@ -3039,7 +3039,7 @@ def test_ordinary_group_flat_layout_and_three_point_voice_discipline(fast_ordina
         assert runtime.wait_for_turn(session_id=t_row["session_id"], turn_id=t_row["turn_id"], timeout_sec=10)["status"] == "interrupted"
 
 
-@pytest.mark.parametrize("case", ["antigravity_running", "codex_idle"])
+@pytest.mark.parametrize("case", ["antigravity_running", "antigravity_idle", "codex_idle"])
 def test_resolve_private_steward_lane_auto_forks_when_antigravity_lobby_cascade_still_running(
     tmp_path, monkeypatch, case: str
 ) -> None:
@@ -3078,7 +3078,11 @@ def test_resolve_private_steward_lane_auto_forks_when_antigravity_lobby_cascade_
         probed.append(cascade_id)
         return case == "antigravity_running"
 
-    monkeypatch.setattr(antigravity_adapter, "probe_cascade_running", fake_probe)
+    monkeypatch.setattr(
+        antigravity_adapter, "probe_cascade_running",
+        lambda *_args, **_kwargs: pytest.fail("lane observation must not require the Workspace adapter"),
+    )
+    monkeypatch.setattr("loopx.capabilities.native_chat.antigravity_discovery.probe_cascade_running", fake_probe)
     event = {
         "chat_id": "oc_chat_1",
         "chat_type": "p2p",

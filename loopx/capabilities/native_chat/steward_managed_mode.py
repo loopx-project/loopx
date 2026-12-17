@@ -19,6 +19,7 @@ from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_
 from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
+from ...turn_identity import MANAGED_OPERATION_ID_RE
 from .managed_worktree import observed_worktree, renew_binding, verified_worktree
 
 
@@ -452,7 +453,8 @@ def managed_session_identity(controller: Any, *, goal_id: str, agent_id: str, wo
 def registered_managed_session_identity(*, registry_path: Path, goal_id: str, agent_id: str,
                                        session: dict[str, Any] | None = None,
                                        workspace: Path | None = None,
-                                       opening_worktree: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                                       opening_worktree: Mapping[str, Any] | None = None,
+                                       handoff: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Observe existing registration; the typed owner admits the exact binding."""
     from .conversation_bindings import ChatConversationBindings
     native_goal = load_goal_from_registry(registry_path, goal_id)
@@ -462,6 +464,7 @@ def registered_managed_session_identity(*, registry_path: Path, goal_id: str, ag
         "goal_active": bool(native_goal and native_goal.get("status") == "active" and not goal_is_stopped(native_goal)),
         "managed_agent_id": agent_id, "workspace_path": str(workspace.resolve()) if workspace else (goal or {}).get("workspace_path"),
         **({"opening_worktree": opening_worktree} if opening_worktree is not None else {}),
+        **({"handoff": handoff} if handoff is not None else {}),
         **({"session": session} if session is not None else {})})
 
 
@@ -542,7 +545,7 @@ class ManagedSessionTurn:
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
-        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
+        if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("operation_id must be a bounded public token")
         session = self.store.load_session(session_id)
         if not session:
@@ -668,13 +671,22 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
+        from ...extensions.lark.joined_chat_speak_policy import JOINED_CHAT_WILDCARD_ROUTE
+
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
         route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+
+        def _valid_route(candidate: object) -> bool:
+            return isinstance(candidate, str) and (
+                candidate == JOINED_CHAT_WILDCARD_ROUTE
+                or bool(re.fullmatch(route_pattern, candidate))
+            )
+
         normalized_routes: list[str] = []
         seen: set[str] = set()
         if reply_route is not None:
-            if not isinstance(reply_route, str) or not re.fullmatch(route_pattern, reply_route) or not continue_goal:
+            if not _valid_route(reply_route) or not continue_goal:
                 raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
             seen.add(reply_route)
             normalized_routes.append(reply_route)
@@ -682,7 +694,7 @@ class ManagedSessionTurn:
             if not isinstance(reply_routes, (list, tuple)):
                 raise ValueError("reply_routes must be a list of configured route keys")
             for item in reply_routes:
-                if not isinstance(item, str) or not re.fullmatch(route_pattern, item) or not continue_goal:
+                if not _valid_route(item) or not continue_goal:
                     raise ValueError("reply_routes requires an enabled continuation and exact configured route keys")
                 if item not in seen:
                     seen.add(item)
@@ -749,7 +761,7 @@ class ManagedSessionTurn:
                 result.update(continuation=continuation_status(self.controller, session),
                               reply_route=routes[0] if routes else None, reply_routes=routes)
         if operation_id is not None:
-            if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
+            if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
                 raise ValueError("invalid operation identity")
             # Readback of an accepted/unknown request is not another execution.
             result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id))
@@ -831,11 +843,12 @@ class ManagedSessionTurn:
 
     def _completed_task_turn(self, actor: dict[str, Any], source: dict[str, Any]) -> dict[str, Any] | None:
         completion_key = source.get("completion_turn_key")
-        operation = re.fullmatch(r"managed-session\.([A-Za-z0-9._:-]{1,100})",
-            completion_key if isinstance(completion_key, str) else "")
-        if operation is None:
+        if not isinstance(completion_key, str) or not completion_key.startswith("managed-session."):
             return None
-        turn = self.store.turn_for_client(actor["session_id"], "managed." + operation[1])
+        operation = completion_key.removeprefix("managed-session.")
+        if not MANAGED_OPERATION_ID_RE.fullmatch(operation):
+            return None
+        turn = self.store.turn_for_client(actor["session_id"], "managed." + operation)
         if not isinstance(turn, dict):
             return None
         saved = turn.get("loopx_request")

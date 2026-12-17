@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,25 +107,139 @@ def git_text(repo: Path, *args: str, check: bool = True) -> str:
     )
 
 
+def expand_user_path(raw: str | Path, *, field: str) -> Path:
+    """Expand ``~`` safely without leaking local paths or raising raw RuntimeError."""
+
+    text = os.fspath(raw) if isinstance(raw, Path) else str(raw)
+    if "\0" in text:
+        raise RepositoryChangeWindowError(f"{field} must not contain NUL bytes")
+    if not text.strip():
+        raise RepositoryChangeWindowError(f"{field} must not be empty")
+    try:
+        return Path(text).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RepositoryChangeWindowError(
+            f"{field} could not resolve user home directory"
+        ) from exc
+
+
+def read_bounded_regular_file_bytes(
+    path: Path,
+    *,
+    field: str,
+    max_bytes: int,
+) -> bytes | None:
+    """Read a regular file up to ``max_bytes`` without blocking on POSIX FIFOs.
+
+    Returns ``None`` only when ``path`` is truly absent (not a dangling symlink).
+    """
+
+    try:
+        lstat_result = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError as exc:
+        raise RepositoryChangeWindowError(
+            f"{field} has a non-directory parent path"
+        ) from exc
+    except OSError as exc:
+        raise RepositoryChangeWindowError(f"{field} cannot be accessed") from exc
+
+    if stat.S_ISLNK(lstat_result.st_mode):
+        try:
+            os.stat(path)
+        except FileNotFoundError as exc:
+            raise RepositoryChangeWindowError(
+                f"{field} is a dangling symlink"
+            ) from exc
+        except OSError as exc:
+            raise RepositoryChangeWindowError(f"{field} cannot be accessed") from exc
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except IsADirectoryError as exc:
+        raise RepositoryChangeWindowError(f"{field} must be a regular file") from exc
+    except OSError as exc:
+        raise RepositoryChangeWindowError(f"{field} cannot be opened") from exc
+
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise RepositoryChangeWindowError(f"{field} must be a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        chunk_size = 65536
+        while total <= max_bytes:
+            remaining = max_bytes + 1 - total
+            chunk = os.read(fd, min(chunk_size, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise RepositoryChangeWindowError(
+                f"{field} exceeds maximum size of {max_bytes} bytes"
+            )
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _git_path_line(repo: Path, *args: str) -> str:
+    return (
+        git(repo, *args, check=True)
+        .stdout.decode("utf-8", errors="replace")
+        .rstrip("\r\n")
+    )
+
+
 def repository_root(repo_path: str | Path) -> Path:
-    requested = Path(repo_path).expanduser().resolve()
-    return Path(git_text(requested, "rev-parse", "--show-toplevel")).resolve()
+    expanded = expand_user_path(repo_path, field="repo_path")
+    try:
+        lstat_result = os.lstat(expanded)
+    except FileNotFoundError as exc:
+        raise RepositoryChangeWindowError("repo_path does not exist") from exc
+    except NotADirectoryError as exc:
+        raise RepositoryChangeWindowError(
+            "repo_path has a non-directory parent path"
+        ) from exc
+    except OSError as exc:
+        raise RepositoryChangeWindowError("repo_path cannot be accessed") from exc
+
+    if stat.S_ISLNK(lstat_result.st_mode):
+        try:
+            target_stat = os.stat(expanded)
+        except FileNotFoundError as exc:
+            raise RepositoryChangeWindowError("repo_path is a dangling symlink") from exc
+        except OSError as exc:
+            raise RepositoryChangeWindowError("repo_path cannot be accessed") from exc
+    else:
+        target_stat = lstat_result
+
+    if not stat.S_ISDIR(target_stat.st_mode):
+        raise RepositoryChangeWindowError("repo_path must be a directory")
+
+    requested = expanded.resolve()
+    return Path(_git_path_line(requested, "rev-parse", "--show-toplevel")).resolve()
 
 
 def repository_common_dir(repo: Path, *, require_commit: bool = False) -> Path:
     if require_commit:
-        output = git_text(repo, "rev-parse", "--git-common-dir", "--verify", "HEAD^{commit}")
+        output = _git_path_line(repo, "rev-parse", "--git-common-dir", "--verify", "HEAD^{commit}")
         directory, separator, _head = output.rpartition("\n")
         if not separator or not directory:
             raise RepositoryChangeWindowError("git omitted the repository common directory")
     else:
-        directory = git_text(repo, "rev-parse", "--git-common-dir")
-    raw = Path(directory.strip())
+        directory = _git_path_line(repo, "rev-parse", "--git-common-dir")
+    raw = Path(directory.rstrip("\r\n"))
     return (raw if raw.is_absolute() else repo / raw).resolve()
 
 
 def repository_git_dir(repo: Path) -> Path:
-    raw = Path(git_text(repo, "rev-parse", "--git-dir"))
+    raw = Path(_git_path_line(repo, "rev-parse", "--git-dir"))
     return (raw if raw.is_absolute() else repo / raw).resolve()
 
 

@@ -410,9 +410,10 @@ def _render_markdown(payload: dict[str, Any]) -> str:
         lines.append(f"- stopped: `{stop.get('stopped')}` ({'; '.join(stop.get('reasons', [])) or 'not yet'})")
         expedition = packet.get("next_expedition")
         if expedition:
-            lines.append(
-                f"- next expedition: {expedition['question_id']} — {expedition['text']}"
-            )
+            if expedition.get("kind") == "contradiction_resolution":
+                lines.append(f"- next expedition: {expedition['text']}. {expedition['guidance']}")
+            else:
+                lines.append(f"- next expedition: {expedition['question_id']} — {expedition['text']}")
         guidance = packet.get("terminal_guidance")
         if guidance:
             lines.append(

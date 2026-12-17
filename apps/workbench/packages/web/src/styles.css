@@ -7722,6 +7722,38 @@ div.file-card:hover { background: var(--surface); }
   white-space: nowrap;
 }
 
+/* Several waiting messages collapse to this one row on a phone; the count is the detail at a glance. */
+.queue-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  text-align: left;
+}
+
+.queue-summary svg {
+  flex: none;
+  margin-left: auto;
+  color: var(--faint);
+}
+
+@media (max-width: 640px) {
+  /* Expanded, the queue scrolls inside the composer instead of pushing the conversation away. */
+  .queue.queue-expanded {
+    max-height: min(34dvh, 300px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
 .model-queue-item {
   border: 1px solid var(--border);
 }

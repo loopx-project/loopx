@@ -2,6 +2,7 @@
  * Confirmed final input and explicit native-hook continuity assumptions remain
  * distinct; successful capture handoff alone is never retained-input proof. */
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
+import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {canonicalAuthorityJson, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
@@ -643,24 +644,46 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
   return contextProjectionChanges(source, result, values);
 }
 
+/** An oversized mandatory list can move to a pinned read, never to optional
+ * history. Incomplete coverage still requires every outcome before work. */
+function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
+  const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
+  const sources = jsonObject(channel?.work_context)?.sources;
+  if (!Array.isArray(sources)) return [];
+  return sources.flatMap((value, index) => {
+    const source = jsonObject(value), content = jsonObject(source?.content);
+    const requirements = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements);
+    if (source?.source !== "goal_acceptance" || source.ordering !== "before_work"
+        || content?.status !== "loaded" || content.ok === false || content.read_complete === false
+        || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
+        || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
+        || bytes(requirements.outcomes) <= 64_000) return [];
+    const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/"
+      + index + "/content/goal_acceptance_contract/outcome_requirements/outcomes";
+    return [{index, selector}];
+  });
+}
+
 /** Hosts may confirm final-input retention, or explicitly select the native
  * hook delivery assumption. These bases are distinct; neither grants authority. */
 export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: readonly string[] = []): JsonObject {
   const values: ProjectionSourceValues = new WeakMap();
   const delivery = encodeContextDelivery(request, legacyQuotaFields, values);
-  if (request.surface === "managed_model_input" && request.include_initial_read_plan === true
-      && delivery.mode === "full") {
+  if (request.surface === "managed_model_input" && request.include_initial_read_plan === true) {
     // The saved request wraps an already projected Quota view. Keep the same
     // source and obligations as its initial reader. Never edit the baseline.
-    const packet = jsonObject(jsonObject(delivery.context)?.request);
+    const packet = jsonObject(jsonObject(request.context)?.request);
     const task = jsonObject(packet?.task_context);
+    const reads = requiredOutcomeReads(task);
+    const plan: JsonObject = {};
+    if (reads.length) plan.required_outcomes = reads;
     const details = jsonObject(task?.context_details);
     const source = details && supportingIndexSource(details);
     if (details && source && source.path && source.path === details.path && source.sha256 === details.sha256
         && typeof source.sha256 === "string" && BARE_SHA256_PATTERN.test(source.sha256)) {
-      delivery.initial_read_plan = {supporting_pointer_list:
-        "/" + ["request", "task_context", ...UNREAD_INDEX_PATH, "pointers"].join("/")};
+      plan.supporting_pointer_list = "/" + ["request", "task_context", ...UNREAD_INDEX_PATH, "pointers"].join("/");
     }
+    if (reads.length || (delivery.mode === "full" && plan.supporting_pointer_list)) delivery.initial_read_plan = plan;
   }
   return publish(request, delivery, values);
 }

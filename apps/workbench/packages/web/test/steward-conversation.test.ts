@@ -16,6 +16,8 @@ const {
   ManagerError,
   detectStewardHostContainer,
   openManagerSession,
+  readManagerSessionSnapshot,
+  refreshManagerTail,
   selectUnconfiguredStewardAutoRecovery,
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
@@ -1975,4 +1977,265 @@ test('a live steward answer follows the tail without pulling a reader out of an 
   assert.equal(scroller.scrollTop, 4300);
   await act(async () => { toggle().props.onClick(); });
   assert.equal(resize, undefined);
+});
+
+for (const channel of ['manager', 'manager.external.native.owner.lobby'])
+test(`settled board refreshes follow only the visible manager tail, retaining drafts and leaving older reading alone (${channel})`, async ctx => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  ctx.after(() => {
+    if (ui) act(() => ui.unmount());
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  let visible = 'visible';
+  let now = 10_000;
+  ctx.mock.method(Date, 'now', () => now);
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    get visibilityState() { return visible; }, addEventListener() {}, removeEventListener() {},
+  } });
+  ctx.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'document', prior);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  const marker = 'a'.repeat(64);
+  const session = { session_id: 'main', channel_id: channel, goal_id: 'loopx-manager', status: 'ready' };
+  const record = (n: number) => ({ role: 'agent', message_id: 'm' + n, text: 'Report ' + n });
+  const initial = Array.from({ length: 30 }, (_, i) => record(i + 1));
+  const page = (n: number) => ({ ok: true, session, manager_tail: marker,
+    message_page: { order: 'tail', offset: n - 30, total: n },
+    messages: n === 30 ? initial : [...initial.slice(1), record(n)],
+  });
+  const reads: (string | null)[] = [];
+  const streams: string[] = [];
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  let pending!: (response: Response) => void;
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (String(path).endsWith('/sessions')) return json({ session_id: 'main' });
+    const pathname = new URL(String(path), location.origin).pathname;
+    if (pathname.endsWith('/events')) {
+      streams.push(pathname);
+      return new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+      } }));
+    }
+    assert.match(path, /sessions\/main\?message_limit=30&message_order=tail$/);
+    reads.push(new Headers(init.headers).get('X-LoopX-If-Manager-Tail'));
+    if (reads.length === 1) return json(page(30));
+    return new Promise<Response>(resolve => { pending = resolve; });
+  });
+  const box = { scrollHeight: 500, clientHeight: 200, scrollTop: 300,
+    getBoundingClientRect: () => ({ top: 0, bottom: 0 }),
+    style: { setProperty() {}, getPropertyValue: () => '0' } };
+  let followed = 0;
+  let anchored = false;
+  const onRefreshSurface = () => {};
+  const view = () => createElement(StewardPage, { token: 'global', failure: null, onRefreshSurface,
+    surface: { generatedAt: String(now), inlineCards: [], inProgress: [], stewardReviewing: [], concerns: [], followups: [],
+      counts: { needsYou: 0, inProgress: 0, stewardReviewing: 0, openConcerns: 0, dueFollowups: 0 } },
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(view(), { createNodeMock: () => ({ ...box, get scrollTop() { return box.scrollTop; },
+      getBoundingClientRect() {
+        if (anchored) { box.scrollTop = 222; anchored = false; }
+        return box.getBoundingClientRect();
+      },
+      scrollIntoView() { followed++; box.scrollTop = 300; } }) });
+    await tick();
+  });
+  const pulse = async () => { now += 4000; await act(async () => { ui.update(view()); await tick(); }); };
+  const finish = async (body: object) => { await act(async () => { pending(json(body)); await tick(); }); };
+  const editor = () => ui.root.findByType('textarea').props;
+  await act(async () => { editor().onChange({ target: { value: 'Not sent' } }); });
+  visible = 'hidden';
+  await pulse();
+  visible = 'visible';
+  box.scrollTop = 175;
+  await pulse();
+  assert.deepEqual(reads, [null]);
+  box.scrollTop = 300;
+  await pulse();
+  await pulse();
+  assert.deepEqual(reads, [null, marker]);
+  await finish({ ok: true, session_id: 'main', unchanged_manager_tail: marker });
+  await pulse();
+  await finish({ ...page(31), session: { ...session, session_id: 'other' } });
+  await pulse();
+  box.scrollTop = 175;
+  await finish(page(31));
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Report 31/);
+  box.scrollTop = 300;
+  const priorScrolls = followed;
+  await pulse();
+  anchored = true;
+  await finish(page(31));
+  anchored = false;
+  assert.match(JSON.stringify(ui.toJSON()), /Report 31/);
+  assert.ok(followed > priorScrolls, 'the last message changed even though there are still 30 rows');
+  assert.equal(editor().value, 'Not sent');
+  await pulse();
+  await finish({ ...page(32), active_turn: { turn_id: 'incoming', events_url: '/api/chat/sessions/other/turns/incoming/events' } });
+  assert.equal(streams.length, 0);
+  await pulse();
+  await finish({ ...page(31), active_turn: { turn_id: 'incoming', status: 'running' } });
+  assert.equal(streams.length, 1);
+  await pulse();
+  assert.equal(reads.length, 7);
+  await act(async () => { stream.close(); await tick(); });
+  const whenSettling = followed;
+  anchored = true;
+  const successor = {
+    ...page(32), manager_tail: 'b'.repeat(64),
+    session: { ...session, status: 'busy', active_turn_id: 'successor' },
+    active_turn: { turn_id: 'successor', status: 'running' },
+  };
+  await finish(successor);
+  anchored = false;
+  assert.match(JSON.stringify(ui.toJSON()), /Report 32/);
+  assert.ok(followed > whenSettling);
+  assert.deepEqual(streams, [
+    '/api/loopx/api/chat/sessions/main/turns/incoming/events',
+    '/api/loopx/api/chat/sessions/main/turns/successor/events',
+  ]);
+  const readsDuringStream = reads.length;
+  await pulse();
+  assert.equal(reads.length, readsDuringStream);
+  await act(async () => { stream.close(); await tick(); });
+  // A delayed release can still list the stream we just finished.
+  await finish(successor);
+  assert.equal(streams.length, 2);
+  await pulse();
+  assert.equal(reads.at(-1), successor.manager_tail);
+  await finish(page(33));
+  assert.match(JSON.stringify(ui.toJSON()), /Report 33/);
+  assert.equal(editor().value, 'Not sent');
+});
+
+
+test('settlement never follows an external turn from a different session or mismatched stream', async ctx => {
+  const session = { session_id: 'main', channel_id: 'manager', status: 'busy', active_turn_id: 'next' };
+  const active = { turn_id: 'next', status: 'running' };
+  const source = { ok: true, messages: [], session, active_turn: active };
+  for (const body of [
+    { ...source, session: { ...session, session_id: 'other' } },
+    { ...source, session: { ...session, active_turn_id: 'another' } },
+    { ...source, active_turn: { ...active, events_path: '/api/chat/sessions/other/turns/next/events' } },
+  ]) {
+    const request = ctx.mock.method(globalThis, 'fetch', async () => json(body));
+    await assert.rejects(readManagerSessionSnapshot(undefined, 'main', undefined, { afterTurnId: 'previous' }),
+      (error: unknown) => error instanceof ManagerError && error.status === 409);
+    request.mock.restore();
+  }
+});
+
+test('bound steward refreshes require a current Core marker for this session', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'manager.external.native.owner.lobby', goal_id: 'loopx-manager' };
+  const marker = 'b'.repeat(64);
+  const page = { session, ok: true, manager_tail: marker, messages: [] };
+  const signal = new AbortController().signal;
+  let body: unknown;
+  ctx.mock.method(globalThis, 'fetch', async () => json(body));
+  for (body of [
+    { ...page, manager_tail: undefined },
+    { ...page, manager_tail: 'invalid' },
+    { ...page, session: { ...session, session_id: 'other' } },
+    { ...page, session: { ...session, goal_id: 'project' } },
+    { ...page, session: { ...session, managed_agent_id: 'member' } },
+    { ...page, session: { ...session, status: 'closed' } },
+  ]) assert.equal(await refreshManagerTail(undefined, 'lobby', signal, marker), null);
+  body = page;
+  assert.equal((await refreshManagerTail(undefined, 'lobby', signal))?.managerTail, marker);
+  body = { ...page, manager_tail: undefined, session: { ...session, channel_id: 'manager' } };
+  assert.ok(await refreshManagerTail(undefined, 'lobby', signal), 'legacy local managers stay compatible');
+});
+
+test('only a verified private first page can open the steward when the binding changes during a read', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'private', goal_id: 'loopx-manager', status: 'ready' };
+  const page = { ok: true, session, messages: [{ role: 'agent', text: 'Draft review' }] };
+  const target = { ok: true, session_id: 'lobby', binding_id: 'active' };
+  let selected: unknown = target;
+  let response: unknown = page;
+  const seen: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    const path = url.split('/').at(-1)!.split('?')[0];
+    seen.push(path);
+    if (path === 'sessions') return json({ session_id: session.session_id, session });
+    if (path === 'app-steward') return json(selected);
+    return json(response);
+  });
+  response = { ...page, manager_tail: 'b'.repeat(64) };
+  assert.equal((await openManagerSession('reader')).messages[0].text, 'Draft review');
+  assert.deepEqual(seen.splice(0), ['sessions', 'lobby']);
+  response = page;
+  assert.equal((await openManagerSession('reader')).messages[0].text, 'Draft review');
+  assert.deepEqual(seen.splice(0), ['sessions', 'lobby', 'app-steward']);
+  for (selected of [{ ...target, binding_id: null }, { ...target, session_id: 'other' }, { ok: false }]) {
+    await assert.rejects(openManagerSession('reader'), ManagerError);
+  }
+  selected = target;
+  for (const change of [{ session_id: 'other' }, { channel_id: 'manager' }, { goal_id: 'other' }, { status: 'closed' }]) {
+    response = { ...page, session: { ...session, ...change }, manager_tail: 'b'.repeat(64) };
+    await assert.rejects(openManagerSession('reader'), ManagerError);
+  }
+});
+
+test('a stale retry cannot replace another reader or release its first-page priority', async ctx => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const reads: ((value: Response) => void)[] = [];
+  const ready: string[] = [];
+  let attempt = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/sessions')) return ++attempt === 1
+      ? new Response('{}', { status: 503 }) : json({ session_id: 'main' });
+    if (url.includes('/sessions/main?')) return new Promise<Response>(resolve => reads.push(resolve));
+    return json({});
+  });
+  const page = (user: string) => createElement(StewardPage, { token: user, failure: null, onOpened: () => ready.push(user) });
+  const response = (text: string) => json({ messages: [{ role: 'agent', text }] });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(page('first'), { createNodeMock: () => ({ scrollIntoView() {} }) }); await tick(); });
+  ctx.after(async () => { await act(async () => ui.unmount()); });
+  assert.deepEqual(ready, ['first'], 'an open error releases the board');
+  await act(async () => { ui.root.findByProps({ className: 'steward-chat-failure-actions' }).findAllByType('button')[0].props.onClick(); await tick(); });
+  await act(async () => { ui.update(page('second')); await tick(); });
+  assert.equal(reads.length, 2);
+  assert.deepEqual(ready, ['first']);
+  await act(async () => { reads[1](response('Current answer')); await tick(); });
+  await act(async () => { reads[0](response('Stale answer')); await tick(); });
+  assert.deepEqual(ready, ['first', 'second']);
+  assert.match(JSON.stringify(ui.toJSON()), /Current answer/);
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Stale answer/);
+});
+
+test('an opted-in private open adopts one verified page, cursor and stream without a second fetch', async ctx => {
+  const session = { session_id: 'lobby', channel_id: 'private', goal_id: 'loopx-manager', status: 'ready' };
+  const marker = 'a'.repeat(64);
+  const page = {
+    ok: true, manager_tail: marker, session, messages: [{ role: 'agent', text: 'Check the appendix' }],
+    active_turn: { turn_id: 'review', status: 'running' },
+    message_page: { offset: 1, total: 2, prev_cursor: 'older', next_cursor: null, order: 'tail' },
+  };
+  let history: unknown = page;
+  const requests: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    assert.equal(init?.method, 'POST');
+    assert.equal(new Headers(init?.headers).get('X-LoopX-Manager-Tail'), '30');
+    requests.push(url);
+    return json({ ok: true, session_id: 'lobby', session, history });
+  });
+  const opened = await openManagerSession('reader');
+  assert.equal(opened.sessionId, 'lobby');
+  assert.equal(opened.messages[0].text, 'Check the appendix');
+  assert.equal(opened.activeTurn?.turnId, 'review');
+  assert.equal(opened.historyPage?.prevCursor, 'older');
+  assert.equal(opened.managerTail, marker);
+  assert.equal(requests.length, 1);
+  for (history of [
+    null, { ...page, manager_tail: undefined }, { ...page, session: { ...session, channel_id: 'other' } },
+    { ...page, session: { ...session, session_id: 'other' } },
+    { ...page, messages: Array(31).fill(page.messages[0]) },
+    { ...page, active_turn: { turn_id: 'review', events_path: '/api/chat/sessions/other/turns/review/events' } },
+  ]) await assert.rejects(openManagerSession('reader'), ManagerError);
 });

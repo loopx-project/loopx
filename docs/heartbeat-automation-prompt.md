@@ -733,7 +733,13 @@ Full, compact, brief and thin generated bodies retain this same stop clause.
 If the tool is unavailable or the result does not confirm the current heartbeat
 stopped, leave that outcome unresolved; do not claim success, retry, change the
 RRULE as fallback, or perform new work/spend. Output still follows the user
-notification contract. An App-owned wake may already have invoked the model
+notification contract. When the user clicks Stop in Codex App, Codex records
+`turn_aborted` (`reason=interrupted`) on the thread rollout; on the immediately
+following scheduled heartbeat wake, `quota should-run --codex-app` observes that
+interrupt, suppresses unsettled-turn recovery and new work, and emits
+`pause_cause=host_turn_interrupted` with `scheduler_hint.action=stop_until_explicit_resume`
+so the agent pauses the heartbeat once until an explicit user message or
+heartbeat resume. An App-owned wake may already have invoked the model
 before it reaches this guard. Regenerating a body does not update an existing
 installed automation: apply the new body through the existing host update flow,
 retain its identity, and read back its prompt/status. Otherwise call it only when

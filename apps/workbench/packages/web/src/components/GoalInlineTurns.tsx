@@ -117,6 +117,7 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
   const finished = item.status === 'verified' || item.status === 'completed';
   const running = item.status === 'running';
   const [expanded, setExpanded] = useState(false);
+  const idleLabel = task?.stateKey === 'unseen_done' ? 'mainConv.dock.status.unseen_done' : 'view.childTaskReportStatus.idle';
   const number = item.turnNumber;
   const thread = item.threadId || task?.task.threadId;
   const phase = item.phase;
@@ -150,7 +151,7 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
             <span className="turn-status">
               {item.status === 'verified' && <IconCheckCircle size={13} />}
               {item.status === 'needs_user' && <IconAlertTriangle size={13} />}{recovery || t(item.status === 'idle'
-                ? 'view.childTaskReportStatus.idle' : item.status === 'user_intervened'
+                ? idleLabel : item.status === 'user_intervened'
                   ? 'mainConv.dock.status.user_intervened' : `turns.${item.status}`)}
             </span>
           </span>

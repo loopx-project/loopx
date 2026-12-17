@@ -12,6 +12,7 @@ from ..runtime import default_extension_state_file, resolve_extension_activation
 from . import LARK_EXTENSION_ID, LARK_INBOX_READ_PERMISSION, LARK_REPLY_PERMISSION, goal_inbox_config
 from .event_inbox import load_lark_event_inbox_config
 from .inbox_reply import send_lark_inbox_message
+from .outbound import present_lark_conversation_text
 from .private_json import write_private_json_atomic
 from .routed_inbox import resolve_routed_lark_inbox_route
 
@@ -108,10 +109,11 @@ def deliver_managed_session_report_to_lark(
         return {"ok": True, "reused": True, "receipt": existing}
 
     send_fn = sender or send_lark_inbox_message
+    presented_body = present_lark_conversation_text(body)
     result = send_fn(
         project=target["project"],
         config_path=target["config_path"],
-        text=body,
+        text=presented_body,
         content_format="markdown",
         delivery_id=delivery_id,
         short_message_limit=None,

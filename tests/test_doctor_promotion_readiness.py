@@ -299,3 +299,35 @@ def test_latest_promotion_readiness_degrades_on_mid_stream_oserror(
     assert result["source"] == "goal_run_history_legacy"
     assert result["goal_id"] == "goal-fallback"
     assert result["recommended_action"] == "Legacy fallback after mid-read error."
+
+
+@pytest.mark.parametrize("extra", [set(), {"second_token"}])
+def test_promotion_scan_skips_unrelated_unicode_but_keeps_escaped_tokens(
+    tmp_path: Path, monkeypatch, extra: set[str],
+) -> None:
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    token = PROMOTION_READINESS_CLASSIFICATION
+    index = tmp_path / "index.jsonl"
+    unrelated = json.dumps({"classification": "progress", "summary": "进入下一步"})
+    escaped = "".join(f"\\u{ord(char):04X}" for char in token)
+    rows = [
+        unrelated,
+        '{"classification":"' + escaped + '","sequence":1}',
+        '{"classification":"other","summary":"' + token + '"}',
+        '{"classification":"' + token + '","sequence":2}',
+        '{"classification":"' + token + '"',
+    ]
+    index.write_text("\n".join(rows), encoding="utf-8")
+
+    decoded: list[str] = []
+    loads = json.loads
+
+    def observe(line: str):
+        decoded.append(line.rstrip())
+        return loads(line)
+
+    monkeypatch.setattr(readiness.json, "loads", observe)
+    matches = list(readiness._promotion_readiness_rows(index, {token} | extra))
+    assert [row["sequence"] for row in matches] == [1, 2]
+    assert unrelated not in decoded

@@ -1,0 +1,232 @@
+/* Quoting a picture: the corner pill on images, note thumbnails in the composer and in sent messages, and the full-size view's quote button. */
+
+.img-frame {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  isolation: isolate;
+}
+
+/* A lone answer picture keeps the width its figure had before the quote frame wrapped it. */
+.file-images.is-single > .img-frame {
+  max-width: min(360px, 100%);
+}
+
+.file-images.is-single > .img-frame > .file-image {
+  max-width: 100%;
+}
+
+.img-frame.is-quoted > .img-open,
+.img-open.is-quoted {
+  border-color: var(--positive);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--positive) 22%, transparent);
+}
+
+.img-quoted-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--positive);
+  color: var(--on-color);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--lightbox) 35%, transparent);
+  pointer-events: none;
+}
+
+.img-quote-bar {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid color-mix(in srgb, var(--on-color) 18%, transparent);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--lightbox) 74%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--lightbox) 28%, transparent);
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+  pointer-events: none;
+}
+
+.img-frame:hover .img-quote-bar,
+.img-frame:focus-within .img-quote-bar,
+.img-frame.is-quoted .img-quote-bar {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+/* The pill's own buttons, independent of the picture button they sit beside. */
+.img-quote-bar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--on-color);
+  cursor: pointer;
+  overflow: visible;
+  transition: background 0.12s ease;
+}
+
+.img-quote-bar button:hover {
+  background: color-mix(in srgb, var(--on-color) 18%, transparent);
+}
+
+.img-quote-bar button.quoted {
+  background: var(--positive);
+  color: var(--on-color);
+}
+
+/* Inline Markdown web/data images wrapped in an image frame */
+.markdown .img-frame > button.md-image-open {
+  display: block;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.markdown .img-frame > button.md-image-open img {
+  display: block;
+  max-width: 100%;
+  border-radius: 0;
+}
+
+/* Touch and narrow screens: the quote pill stays on large pictures, with the download left to the full-size view. */
+@media (hover: none), (max-width: 720px) {
+  .img-quote-bar {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+    left: 8px;
+    bottom: 8px;
+    padding: 2px;
+  }
+
+  .img-quote-bar button.img-dl-btn {
+    display: none;
+  }
+
+  .img-quote-bar button {
+    width: 34px;
+    height: 34px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .img-quote-bar {
+    transition: none;
+  }
+}
+
+/* Composer & SentNotes thumbnail strip */
+.note-strip.has-thumb {
+  align-items: center;
+}
+
+.note-thumb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--muted);
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.note-thumb:disabled {
+  cursor: default;
+}
+
+.note-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.note-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+}
+
+.note-edit-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.note-edit-input {
+  width: 100%;
+  height: 26px;
+  margin-top: 2px;
+  padding: 0 7px;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+@media (max-width: 720px) {
+  .note-edit-btn {
+    width: 32px;
+    height: 32px;
+  }
+}
+
+/* Lightbox toolbar quote button */
+.lightbox-bar .lightbox-quote {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  padding: 0 11px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.lightbox-bar .lightbox-quote.quoted {
+  color: var(--positive);
+}

@@ -31,6 +31,8 @@ def _cli_executable() -> list[str]:
 def _isolated_env(home_dir: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
+    # A checkout above the fixture must not turn a plain project into a Git workspace.
+    env["GIT_CEILING_DIRECTORIES"] = str(home_dir.parent.resolve())
     env.pop("LOOPX_REGISTRY", None)
     env.pop("LOOPX_RUNTIME_ROOT", None)
     return env

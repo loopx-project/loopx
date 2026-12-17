@@ -38,6 +38,7 @@ export function askedText(text: string): string {
   text = text.replace(/(?:^|\n\n)(?:<loopx-context(?:\s+kind="[a-z-]+")?>[\s\S]*?<\/loopx-context>|<((?:loochat|calli)-[a-z-]+)>[\s\S]*?<\/\1>)(?=\n|$)/g, '');
   const lines = text.split('\n');
   const quoted: string[] = [];
+  const quotedImages: string[] = [];
   const comments: string[] = [];
   let inNote = false;
   let i = 0;
@@ -47,10 +48,14 @@ export function askedText(text: string): string {
     if (/^\[注释 \d+\]$/.test(line.trim())) inNote = true;
     else if (line.startsWith('>')) quoted.push(line.replace(/^>\s?/, '').trim());
     else if (inNote && line.startsWith('评论：')) comments.push(line.slice('评论：'.length).trim());
+    else if (inNote && line.startsWith('图片：')) {
+      const ref = line.slice('图片：'.length).trim();
+      if (ref) quotedImages.push(ref.startsWith('attachment:') ? '图片' : (ref.split(/[\\/]/).pop() || '图片'));
+    }
     // A note on a file names it on its own line; the passage and comment are what was asked.
     else if (inNote && (line.startsWith('文件：') || /^来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history \S+ --turn \S+ 读$/.test(line))) continue;
     else break;
   }
   const body = lines.slice(i).join('\n').trim();
-  return body || comments.find(Boolean) || quoted.filter(Boolean).join(' ') || text.trim();
+  return body || comments.find(Boolean) || quoted.filter(Boolean).join(' ') || quotedImages.join(' ') || text.trim();
 }

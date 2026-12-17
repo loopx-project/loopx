@@ -16,6 +16,7 @@ from ...control_plane.turn_driver.loop_controller import (
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
 from ...hosts.codex_rollout_file import codex_thread_idle_during
+from ...turn_identity import MANAGED_OPERATION_ID_RE
 from .steward_commands import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
@@ -42,6 +43,31 @@ def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
     return execution.get("result_kind") in ("validation_failed", "writeback_failed")
 
 
+def _retry_across_executors(
+    store: Any, actor: Mapping[str, Any], original: Mapping[str, Any], current: Mapping[str, Any],
+) -> bool:
+    """Recognize an adjacent recorded transition, including after subsequent handoffs."""
+    from .steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+
+    if original.get("actor") != actor or {**original, "host": current.get("host")} != current:
+        return False
+    session = store.load_session(actor["session_id"]) or {}
+    chain = [*(session.get("upstream_context_history") or []), session]
+    hosts = [MANAGED_SESSION_EXECUTOR_HOSTS.get(row.get("agent_id")) for row in chain]
+    return any(source and target and (source, target) == (original.get("host"), current.get("host"))
+               for source, target in zip(hosts, hosts[1:]))
+
+
+def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
+    if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
+        return False
+    native = completed_native_execution(turn) or {}
+    return (turn.get("status") == "interrupted" or (
+        native.get("ok") is False and native.get("error_code") in (None, "action_selection_required")
+        and isinstance(native.get("agent_selection"), Mapping)
+        and native["agent_selection"].get("todo_id") is None))
+
+
 def retry_candidate(
     store: Any, actor: Mapping[str, Any], operation: str, prior: Mapping[str, Any],
     recover: Recover | None,
@@ -49,8 +75,10 @@ def retry_candidate(
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
     preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
-    if not preparing and (prior.get("status") != "completed" or native.get("ok") is not False
-            or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
+    selecting = _unbound_choice(operation, prior)
+    if not preparing and not selecting and (prior.get("status") != "completed" or native.get("ok") is not False
+            or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
+                                                 "stale_goal_authority")
                     or native.get("result_kind") == "host_failure")):
         return None, prior
     if operation.endswith((ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)):
@@ -66,7 +94,7 @@ def retry_candidate(
         retry = operation + suffix
         existing = store.turn_for_client(actor["session_id"], "managed." + retry)
         if existing is None:
-            if recover and len(retry) <= 100 and all(recover(key, turn) for key, turn in attempts):
+            if recover and MANAGED_OPERATION_ID_RE.fullmatch(retry) and all(recover(key, turn) for key, turn in attempts):
                 return retry, previous
             return None, previous
         expected = {**previous["loopx_request"], "turn_instance_id": "managed-session." + retry}
@@ -79,11 +107,21 @@ def retry_candidate(
             original = retained_choice_owner(store, store.load_session(actor["session_id"]) or {}, actor, previous)
             if original != actor and expected.get("actor") == original:
                 expected["actor"] = actor
+        actual = existing.get("loopx_request")
+        receiver_choice = selecting and existing.get("status") == "completed" and _unbound_choice(retry, existing)
+        across = ((actual != expected or receiver_choice) and isinstance(actual, Mapping) and operation.startswith("advancement.")
+                and previous.get("_automatic_continuation") is True and existing.get("_automatic_continuation") is True
+                and _retry_across_executors(store, actor, expected, actual))
+        if across and isinstance(actual, Mapping):
+            expected["host"] = actual["host"]
         if (existing.get("session_id") != actor["session_id"] or existing.get("origin") != "native_loopx"
                 or existing.get("client_turn_id") != "managed." + retry or existing.get("loopx_request") != expected):
             raise ValueError("the prior managed retry has a different original request")
-        if (suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX and existing.get("status") == "failed"
-                and existing.get("error_code") == "model_auth_unavailable"):
+        # A handoff can consume the first retry before the receiver has
+        # picked a Todo. Both attempts must independently pass admission.
+        auth_failed = existing.get("status") == "failed" and existing.get("error_code") == "model_auth_unavailable"
+        if suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX and (
+                (receiver_choice and across) or auth_failed):
             attempts.append((retry, existing))
             continue
         existing_native = completed_native_execution(existing) or {}
@@ -124,12 +162,17 @@ def _unmodified_turn_start(result: Mapping[str, Any]) -> bool:
     )
 
 
-def _only_selection_or_preparation(events: list[Any], result: Mapping[str, Any]) -> bool:
+def _only_selection_or_preparation(
+    events: list[Any], result: Mapping[str, Any], *, interrupted: bool = False,
+) -> bool:
+    tail = (["turn.interrupt_requested", "native_loopx.result", "turn.interrupted"] if interrupted
+            else ["native_loopx.result", "turn.completed"])
     return (
         [event.get("kind") for event in events]
-        == ["turn.queued", "agent.phase", "manager.context", "native_loopx.result", "turn.completed"]
+        == ["turn.queued", "agent.phase", "manager.context", *tail]
+        and (not interrupted or all(events[i].get("payload") == {} for i in (0, 3, 5)))
         and all(row.get("sequence") == i and row.get("event_id") == str(i)
-                for i, row in enumerate(events, 1))
+                and "step_outcomes" not in row for i, row in enumerate(events, 1))
         and isinstance(events[1].get("payload"), Mapping)
         and events[1]["payload"].get("phase") == "manager_context"
         and events[-2].get("payload") == result
@@ -174,6 +217,55 @@ def _settled_selection_events(
     )
 
 
+def _refused_launch_facts(
+    registry: Path, root: Path, request: Mapping[str, Any], key: str,
+) -> dict[str, Any] | None:
+    """Correlate a refused launch with its exact Turn and independent settlement readback."""
+    from ...cli_commands.turn_settlement_probes import read_original_settlement
+    from ...control_plane.effect_program import SettlementIdentity
+    from ...control_plane.turn_driver.journal_store import (
+        find_loopx_turn_keys_by_instance, load_turn_journal, turn_journal_path,
+    )
+
+    actor = request["actor"]
+    goal, agent = actor["goal_id"], actor["agent_id"]
+    instance = request["turn_instance_id"]
+    try:
+        keys = find_loopx_turn_keys_by_instance(
+            root, goal_id=goal, agent_id=agent, turn_instance_ids=[instance, instance + ".replan"],
+        )
+        if keys != {instance: key, instance + ".replan": None}:
+            return None
+        journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
+        if (not journal or journal["turn_key"] != key or journal["host"]["kind"] != request["host"]
+                or journal["host"]["executable"] != "built-in" or journal.get("host_attempt_usage") != {}):
+            return None
+        plan = journal["plan"]
+        bound = SettlementIdentity(goal, agent, request["todo_id"], instance)
+        if (plan["transaction"]["settlement_plan"]["identity"] != bound.as_dict()
+                or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+            return None
+        evidence = read_original_settlement(
+            runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=bound,
+        )
+        if evidence.identity.value != bound or evidence.replay_phase is None:
+            return None
+        return {
+            "turn_key": key, "attempts": journal["host_attempt_count"],
+            "result_present": any(k in journal for k in (
+                "host_result", "host_failure", "host_session_candidate", "native_revert_anchor",
+                "task_validation", "receipt", "effect_attempts", "settlement_result", "controller_observation",
+            )),
+            "settlement_phase": evidence.replay_phase.value,
+            "recorded": any(row is not None for row in (
+                evidence.writeback_run, evidence.writeback_event, evidence.spend_run, evidence.spend_event,
+                evidence.completion_event, evidence.supersede_event,
+            )),
+        }
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+        return None
+
+
 def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
@@ -199,45 +291,89 @@ def recovery_probe(
             request["idle_delegation"] = evidence
         if actor != request["actor"]:
             return False
-        if prior.get("loopx_request") != request:
+        submitted = prior.get("loopx_request")
+        if not isinstance(submitted, Mapping):
+            return False
+        if submitted != request and not _retry_across_executors(service.store, actor, submitted, request):
             # Re-observe the registered checkout. The prior request stays
             # untouched so the admission owner can compare both identities.
             original = retained_choice_owner(service.store, service.store.load_session(sid) or {}, actor, prior)
-            if prior.get("loopx_request") != {**request, "actor": original}:
+            if submitted != {**request, "actor": original}:
                 return False
         events = service.store.recovery_events(
             sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
         )
         preparing = prior.get("status") == "failed"
+        interrupted = prior.get("status") == "interrupted"
         native = (prior.get("response") or {}).get("native_loopx") or {}
+        if interrupted:
+            if (not choices or prior.get("response") is not None or len(events) != 6
+                    or not isinstance(events[-2].get("payload"), Mapping)):
+                return False
+            native = events[-2]["payload"]
+        # The selector may have recorded a model start and its cadence.
+        # Never classify that as zero writes or fabricate a completed reply.
+        selection_only = bool(choices and native.get("agent_selection") and set(native) <= {
+            "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
+            "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
+            "action_portfolio",
+        } and native.get("error_code") in (None, "action_selection_required"))
+        refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
+                   and not preparing and choices is None and watch is None and obligation is None)
         # A missing/extra event or any upstream start leaves the original attempt in place.
         if preparing:
             kinds = [e.get("kind") for e in events]
             if (prior.get("response") is not None or kinds != ["turn.queued", "turn.failed"]
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
-        elif (not _only_selection_or_preparation(events, native)
-              or classify_native_payload_effects(native) != "zero_write" or not _unmodified_turn_start(native)
-              or events[-1].get("payload") != {"response": prior.get("response")}):
+        elif (not _only_selection_or_preparation(events, native, interrupted=interrupted)
+              or (not selection_only and (interrupted
+                  or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")))
+              or not _unmodified_turn_start(native)
+              or (not interrupted and events[-1].get("payload") != {"response": prior.get("response")})):
             return False
-        _, root = native_goal_source(service.controller, actor["goal_id"])
+        registry, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:
             return False
         key = native.get("resume_turn_key")
-        journal = _inspect_turn_native_journals(root, actor=actor, turn=prior,
-            attempt_turn_instance_id=request["turn_instance_id"], primary_resume_keys=[key] if key else [],
-            replan_resume_keys=[], exact_attempt=True)
+        launch = None
+        if refused:
+            if (not isinstance(key, str) or registry is None or
+                    (launch := _refused_launch_facts(registry, root, request, key)) is None):
+                return False
+            journal = "unknown"  # Never reclassify an interrupted journal as a terminal failure.
+        else:
+            journal = _inspect_turn_native_journals(root, actor=actor, turn=prior,
+                attempt_turn_instance_id=request["turn_instance_id"], primary_resume_keys=[key] if key else [],
+                replan_resume_keys=[], exact_attempt=True)
         inspection = None
         idle_thread = None
-        if obligation and journal == "zero_write" and key:
+        if key and (launch or (obligation and journal == "zero_write")):
             inspection = inspect_loopx_turn_journal(root, goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], turn_key=key, retry_failed=True)
             session = service.store.load_session(sid) or {}
             thread, home = session.get("upstream_thread_id"), session.get("codex_home")
+            preceding = None
+            if launch:
+                # A warm adapter may not need preparation on this Turn. In that
+                # case bind its adjacent reply to the last completed native task.
+                anchor = prior
+                if "native_context_preparation" not in prior:
+                    anchor = service.store.previous_reply_turn(sid, before_turn_id=prior["turn_id"]) or {}
+                    preceding = anchor.get("upstream_turn_id")
+                    if anchor.get("status") != "completed" or not isinstance(preceding, str) or not preceding:
+                        return False
+                prepared = anchor.get("native_context_preparation")
+                if (not isinstance(prepared, Mapping)
+                        or prepared.get("schema_version") != "codex_native_context_preparation_v0"
+                        or prepared.get("planned_method") != "thread/resume"):
+                    return False
+                launch["source_thread_id"] = prepared.get("source_thread_id")
             start, end = parse_timestamp(prior.get("created_at")), parse_timestamp(prior.get("completed_at"))
             try:
                 if (thread and home and start and end and codex_thread_idle_during(
-                        Path(home), thread_id=thread, started_at=start, completed_at=end)):
+                        Path(home), thread_id=thread, started_at=start, completed_at=end,
+                        preceding_turn_id=preceding)):
                     idle_thread = thread
             except (OSError, ValueError):
                 # Rotation, a partial write or a read timeout leaves dispatch unknown.
@@ -245,18 +381,31 @@ def recovery_probe(
         # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
         observed = {key: prior.get(key) for key in (
             "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
-            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code",
+            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code", "completed_at",
         )}
         observed["has_error"] = prior.get("error") is not None
         # Retaining an ambiguous wait and authorizing a retry require
         # different evidence. Do not infer automatic origin from a caller ID.
         if "_automatic_continuation" in prior:
             observed["automatic_advancement"] = prior["_automatic_continuation"] is True
-        observed["response"] = None if preparing else {"native_loopx": {k: native[k] for k in (
+        projected = {k: native[k] for k in (
             "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
-        ) if k in native}}
+            "selection_required", "turn_instance_id",
+        ) if k in native}
+        observed["response"] = None if preparing or interrupted else {"native_loopx": projected}
+        source = None
+        if selection_only and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
+            source_operation = operation.removesuffix(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+            first = service.store.turn_for_client(sid, "managed." + source_operation)
+            if not first or not _unbound_choice(source_operation, first):
+                return False
+            source = {k: first.get(k) for k in (
+                "session_id", "client_turn_id", "origin", "loopx_request", "completed_at")}
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
+            **({"selection_source": source} if source else {}),
+            **({"selection_event": projected} if selection_only else {}),
+            **({"refused_launch": launch, "observation": native.get("journal_observation")} if launch else {}),
             "before_start": True, "journal": journal, "inspection": inspection, "obligation": obligation,
             "idle_thread": idle_thread})
         return result.get("retry_allowed") is True
@@ -610,9 +759,22 @@ def next_replan_attempt(
             if not completed or not execution:
                 return None, None
             observation = None
+            stop_observation = None
             if _review_needs_journal(execution):
                 observation = _journal_observation(service.controller, actor, previous, execution, review=True)
-            waits.append(ScheduledTurnCheck(execution, review_observation=observation))
+            elif (
+                execution.get("status") == "stopped"
+                and isinstance(execution.get("effects"), Mapping)
+                and execution["effects"].get("state_written") is True
+            ):
+                stop_observation = _journal_observation(service.controller, actor, previous, execution)
+            waits.append(
+                ScheduledTurnCheck(
+                    execution,
+                    stop_observation=stop_observation,
+                    review_observation=observation,
+                )
+            )
             ends.append(completed.timestamp())
             attempt += 1
         checks = scheduled_turn_followups(
@@ -748,6 +910,8 @@ def held_choice_ids(
         if execution.get("status") == "stopped":
             proof = stopped_turn_observation(controller, owner, turn, execution)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
+        elif execution.get("status") == "failed":
+            stopped.append(ScheduledTurnCheck(execution))
     return {
         item["exclude_todo_id"] for item in scheduled_turn_followups(guard, stopped, actor=actor)
         if "exclude_todo_id" in item
