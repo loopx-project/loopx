@@ -81,11 +81,14 @@ export interface AcceptanceTreeReadArbiter {
 export function createAcceptanceTreeReadArbiter(): AcceptanceTreeReadArbiter {
   let latestReadId = 0;
   let actionEpoch = 0;
+  let actionsInFlight = 0;
   return {
     beginRead: () => ({ id: ++latestReadId, actionEpoch }),
-    beginAction: () => { actionEpoch++; },
-    endAction: () => { actionEpoch++; },
-    canClear: attempt => attempt.id === latestReadId && attempt.actionEpoch === actionEpoch,
+    beginAction: () => { actionsInFlight++; actionEpoch++; },
+    endAction: () => { actionsInFlight = Math.max(0, actionsInFlight - 1); actionEpoch++; },
+    canClear: attempt => actionsInFlight === 0
+      && attempt.id === latestReadId
+      && attempt.actionEpoch === actionEpoch,
   };
 }
 

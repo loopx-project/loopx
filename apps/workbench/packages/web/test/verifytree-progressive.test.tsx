@@ -103,6 +103,7 @@ test('progressive card keeps failures and guidance actionable while passing gate
       { ...gate('g.fail.two', 'failed', 'Crash replay'), counterexampleRef: 'counterexample: case-42' },
       gate('g.open', 'unverified', 'Latency budget'),
       ...Array.from({ length: 5 }, (_, i) => gate(`g.pass.${i}`, 'passed', `Passing check ${i}`)),
+      { ...gate('g.owner.passed', 'passed', 'Already approved owner gate'), tier: 'owner_gated' },
     ],
     turnGuidance: {
       kind: 'blocked_m1_prerequisite',
@@ -125,6 +126,8 @@ test('progressive card keeps failures and guidance actionable while passing gate
     assert.doesNotMatch(text(bar), /ABBA/, 'sampling jargon is not pinned to the first row');
     assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-passed' }).props.open, false);
     assert.equal(card.findByProps({ className: 'acceptance-tree-gates is-priority' }).findAllByType('li').length, 2);
+    assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-passed-gates' }).findAllByType('li').length, 6);
+    assert.equal(card.findAllByProps({ 'data-gate-id': 'g.owner.passed' }).length, 1, 'a passed owner gate is not duplicated in priority');
     assert.match(text(card), /先修复前置检查/);
 
     await act(async () => {
@@ -327,6 +330,181 @@ test('GoalDetails ignores an empty refresh that started before Run Tree returned
     assert.match(text(renderer!.root), /145 req\/s/);
   } finally {
     await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('arbiter revokes an explicit empty clear when a write starts or is still in flight', () => {
+  const arbiter = createAcceptanceTreeReadArbiter();
+  const retryThenWrite = arbiter.beginRead();
+  arbiter.beginAction();
+  assert.equal(arbiter.canClear(retryThenWrite), false, 'write in flight blocks the earlier retry');
+  arbiter.endAction();
+  assert.equal(arbiter.canClear(retryThenWrite), false, 'write completion also invalidates the earlier retry');
+
+  arbiter.beginAction();
+  const retryDuringWrite = arbiter.beginRead();
+  assert.equal(arbiter.canClear(retryDuringWrite), false, 'a retry started during a write cannot clear while it is pending');
+  arbiter.endAction();
+  assert.equal(arbiter.canClear(retryDuringWrite), false, 'the completed write still invalidates that retry');
+});
+
+function treeWithMetricTitle(revision: number, best: number, title: string) {
+  const raw = rawTree(revision, best);
+  return { ...raw, metrics: [{ ...raw.metrics[0]!, title }] };
+}
+
+test('a late write from Goal A cannot write its tree, notice, or reload into Goal B', async () => {
+  const savedFetch = globalThis.fetch;
+  let resolvePostA: ((response: Response) => void) | null = null;
+  let postStarted = false;
+  let renderer: ReactTestRenderer | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('goal-acceptance')) {
+      if (init?.method === 'POST') {
+        postStarted = true;
+        return new Promise<Response>(resolve => { resolvePostA = resolve; });
+      }
+      const target = new URL(url, 'http://loopx.test').searchParams.get('goal_id');
+      const raw = target === 'gB' ? treeWithMetricTitle(1, 220, 'B metric') : treeWithMetricTitle(1, 100, 'A metric');
+      return Response.json({
+        ok: true, goal_id: target, provider_revision: `r-${target}`,
+        goal_acceptance_contract: { acceptance_tree: raw },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+  try {
+    await act(async () => {
+      renderer = create(<GoalAcceptance token="tok" goal={goal({ goalId: 'gA', title: 'Goal A' })} />);
+      await tick(); await tick();
+    });
+    assert.match(text(renderer!.root), /A metric/);
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' }).props.onClick();
+      await tick();
+    });
+    assert.equal(postStarted, true);
+
+    await act(async () => {
+      renderer!.update(<GoalAcceptance token="tok" goal={goal({ goalId: 'gB', title: 'Goal B' })} />);
+      await tick(); await tick();
+    });
+    assert.match(text(renderer!.root), /B metric/);
+
+    await act(async () => {
+      resolvePostA!(Response.json({
+        ok: true, goal_id: 'gA', provider_revision: 'rA2',
+        goal_acceptance_contract: { acceptance_tree: treeWithMetricTitle(2, 145, 'A metric') },
+      }));
+      await tick(); await tick();
+    });
+    const shown = text(renderer!.root);
+    assert.match(shown, /B metric/);
+    assert.doesNotMatch(shown, /A metric/);
+    assert.doesNotMatch(shown, /treeRan|已执行 AcceptanceTree/);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+  }
+});
+
+/** Initial acceptance succeeds but the plan read fails, exposing the retry button. */
+function installPlanRetryFetch(options: { holdRetryGet: boolean; holdRunPost: boolean }) {
+  let planCalls = 0;
+  let gets = 0;
+  let resolveRetryGet: (() => void) | null = null;
+  let resolveRunPost: (() => void) | null = null;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/api/actions')) {
+      planCalls++;
+      return planCalls === 1 ? Response.json({ error: 'unavailable' }, { status: 502 }) : Response.json({ proposals: [] });
+    }
+    if (init?.method === 'POST' && url.includes('goal-acceptance')) {
+      const respond = () => Response.json({
+        ok: true, goal_id: 'g', provider_revision: 'r2',
+        goal_acceptance_contract: { acceptance_tree: rawTree(2, 145) },
+      });
+      if (!options.holdRunPost) return respond();
+      return new Promise<Response>(resolve => { resolveRunPost = () => resolve(respond()); });
+    }
+    if (url.includes('goal-acceptance')) {
+      gets++;
+      if (gets === 2 && options.holdRetryGet) {
+        return new Promise<Response>(resolve => {
+          resolveRetryGet = () => resolve(Response.json({
+            ok: true, goal_id: 'g', provider_revision: 'r1-empty',
+            goal_acceptance_contract: {},
+          }));
+        });
+      }
+      return Response.json({
+        ok: true, goal_id: 'g', provider_revision: `r${gets}`,
+        goal_acceptance_contract: { acceptance_tree: rawTree(1, 100) },
+      });
+    }
+    return Response.json({ proposals: [] });
+  };
+  return {
+    resolveRetryGet: () => resolveRetryGet?.(),
+    resolveRunPost: () => resolveRunPost?.(),
+  };
+}
+
+async function renderWithFailedPlan(rendererRef: { current: ReactTestRenderer | undefined }) {
+  await act(async () => {
+    rendererRef.current = create(<GoalAcceptance token="tok" goal={goal()} />);
+    await tick(); await tick();
+  });
+  const alert = rendererRef.current!.root.findAllByProps({ role: 'alert' })
+    .find(node => text(node).includes(t('loopx.accept.plan.unavailable')));
+  assert.ok(alert, 'plan retry is available');
+  return alert!.findByType('button');
+}
+
+test('an empty retry response cannot clear the tree after a write starts, before that write settles', async () => {
+  const savedFetch = globalThis.fetch;
+  const control = installPlanRetryFetch({ holdRetryGet: true, holdRunPost: true });
+  const rendererRef: { current: ReactTestRenderer | undefined } = { current: undefined };
+  try {
+    const retry = await renderWithFailedPlan(rendererRef);
+    await act(async () => { retry.props.onClick(); await tick(); });
+    await act(async () => {
+      rendererRef.current!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' }).props.onClick();
+      await tick();
+    });
+    await act(async () => {
+      control.resolveRetryGet();
+      await tick(); await tick();
+    });
+    assert.match(text(rendererRef.current!.root), /100 req\/s/, 'empty retry response is rejected while the write is pending');
+    await act(async () => {
+      control.resolveRunPost();
+      await tick(); await tick();
+    });
+    assert.match(text(rendererRef.current!.root), /145 req\/s/);
+  } finally {
+    await act(async () => rendererRef.current?.unmount());
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('a retry started during a pending write cannot clear the valid tree with an immediate empty read', async () => {
+  const savedFetch = globalThis.fetch;
+  installPlanRetryFetch({ holdRetryGet: false, holdRunPost: true });
+  const rendererRef: { current: ReactTestRenderer | undefined } = { current: undefined };
+  try {
+    const retry = await renderWithFailedPlan(rendererRef);
+    await act(async () => {
+      rendererRef.current!.root.findByProps({ 'data-testid': 'run-acceptance-tree-btn' }).props.onClick();
+      await tick();
+    });
+    await act(async () => { retry.props.onClick(); await tick(); await tick(); });
+    assert.match(text(rendererRef.current!.root), /100 req\/s/);
+  } finally {
+    await act(async () => rendererRef.current?.unmount());
     globalThis.fetch = savedFetch;
   }
 });

@@ -22,6 +22,7 @@ import {
   runGoalAcceptanceTree,
   type AcceptanceOperation,
   type AcceptanceStatus,
+  type AcceptanceTreeReadArbiter,
   type AcceptanceTreeView,
   type Contract,
   type GateNodeView,
@@ -537,7 +538,8 @@ export function AcceptanceTreeAdaptiveCard({
   const { passed, failed, total } = gateCounts(tree);
   const discuss = useTreeDiscuss(onAskSteward);
   const pendingId = tree.pendingOwnerGate?.gateId;
-  const priorityGates = tree.gates.filter(gate => gate.verdict === 'failed' || gate.id === pendingId || gate.tier === 'owner_gated');
+  const priorityGates = tree.gates.filter(gate => gate.verdict !== 'passed'
+    && (gate.verdict === 'failed' || gate.id === pendingId || gate.tier === 'owner_gated'));
   const priorityIds = new Set(priorityGates.map(gate => gate.id));
   const openGates = tree.gates.filter(gate => gate.verdict !== 'passed' && !priorityIds.has(gate.id));
   const passedGates = tree.gates.filter(gate => gate.verdict === 'passed');
@@ -919,6 +921,7 @@ function useAcceptance(token: string | undefined, goalId: string) {
       failed: false,
     }));
   }, []);
+  const isCurrentScope = useCallback((expected: string) => scopeRef.current === expected, []);
   useEffect(() => {
     let alive = true, timer: ReturnType<typeof setTimeout>;
     const controller = new AbortController();
@@ -929,7 +932,9 @@ function useAcceptance(token: string | undefined, goalId: string) {
     }
     const once = async () => {
       const attempt = arbiter.beginRead();
-      const allowEmptyTree = allowEmptyNextRead.current && arbiter.canClear(attempt);
+      // Consume the explicit-retry intent now, but decide whether it may clear when
+      // the response lands: a write started meanwhile revokes that permission.
+      const explicitEmptyClear = allowEmptyNextRead.current;
       allowEmptyNextRead.current = false;
       const [readResult, planResult] = await Promise.allSettled([
         readAcceptance(token, goalId, controller.signal),
@@ -939,7 +944,9 @@ function useAcceptance(token: string | undefined, goalId: string) {
       if (readResult.status === 'fulfilled') {
         const incoming = readResult.value;
         setState(prev => ({
-          readback: mergeAcceptanceReadback(prev.readback, incoming, { allowEmptyTree }),
+          readback: mergeAcceptanceReadback(prev.readback, incoming, {
+            allowEmptyTree: explicitEmptyClear && arbiter.canClear(attempt),
+          }),
           plan: planResult.status === 'fulfilled' ? planResult.value : null,
           planFailed: planResult.status === 'rejected',
           failed: false,
@@ -965,6 +972,8 @@ function useAcceptance(token: string | undefined, goalId: string) {
     }, []),
     applyReadback,
     arbiter,
+    scope,
+    isCurrentScope,
   };
 }
 
@@ -976,7 +985,7 @@ type Pending = { kind: 'verify' | 'clear-checks' } | { kind: 'adopt' };
 export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskSteward }: {
   token: string | undefined; goal: LoopxGoal; readOnly?: boolean; focus?: HomeTarget['acceptance']; onAskSteward?: (draft: string) => void;
 }) {
-  const { readback, plan, planFailed, failed, reload, applyReadback, arbiter } = useAcceptance(token, goal.goalId);
+  const { readback, plan, planFailed, failed, reload, applyReadback, arbiter, scope, isCurrentScope } = useAcceptance(token, goal.goalId);
   const observation: Observation | null = goal.acceptance?.goalId === goal.goalId ? goal.acceptance : null;
   const contract: Contract | null = readback?.contract ?? observation?.contract ?? null;
   const treeView = resolveAcceptanceTreeView(contract);
@@ -985,7 +994,13 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const flight = useRef(false);
-  useEffect(() => { setPending(null); setError(''); setNotice(''); }, [goal.goalId, readOnly]);
+  useEffect(() => {
+    flight.current = false;
+    setBusy(false);
+    setPending(null);
+    setError('');
+    setNotice('');
+  }, [goal.goalId, token, readOnly]);
   const active = (contract?.lifecycleState ?? 'active') === 'active' && goal.activationState === 'active';
   const writable = !readOnly && readback !== null && !failed && active;
   // A poll must not transfer an open confirmation to another revision or proposal.
@@ -995,79 +1010,102 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
   const ownCriteria = checks ? criterionStates(checks).filter(c => !outcomeReqs.some(r => r.id === c.id && r.description === c.description)) : [];
   const outcomeStates = new Map(checks ? criterionStates(checks).map(c => [c.id, c.state]) : []);
 
+  const beginWrite = () => {
+    const writeScope = scope;
+    const writeArbiter = arbiter;
+    flight.current = true;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    writeArbiter.beginAction();
+    return {
+      arbiter: writeArbiter,
+      current: () => isCurrentScope(writeScope),
+    };
+  };
+  const endWrite = (write: { arbiter: AcceptanceTreeReadArbiter; current: () => boolean }, clearPending = false) => {
+    write.arbiter.endAction();
+    if (!write.current()) return;
+    flight.current = false;
+    setBusy(false);
+    if (clearPending) setPending(null);
+    reload();
+  };
+
   const run = async (action: Pending['kind']) => {
     if (flight.current || !writable) return;
-    flight.current = true; setBusy(true); setError(''); setNotice('');
-    arbiter.beginAction();
+    const write = beginWrite();
     try {
       if (action === 'adopt') {
         if (!plan) return;
         await adoptPlan(token, plan.proposalId);
       } else {
         const updated = await operateAcceptance(token, goal.goalId, action as AcceptanceOperation, readback!.providerRevision);
+        if (!write.current()) return;
         applyReadback(updated);
       }
-      setNotice(action === 'clear-checks' ? t('loopx.accept.cleared') : action === 'adopt' ? t('loopx.accept.adopted') : t('loopx.accept.verified'));
+      if (write.current()) {
+        setNotice(action === 'clear-checks' ? t('loopx.accept.cleared') : action === 'adopt' ? t('loopx.accept.adopted') : t('loopx.accept.verified'));
+      }
     } catch {
-      setError(t('loopx.accept.unconfirmed'));
+      if (write.current()) setError(t('loopx.accept.unconfirmed'));
     } finally {
-      arbiter.endAction();
-      flight.current = false; setBusy(false); setPending(null); reload();
+      endWrite(write, true);
     }
   };
 
   const handleResolveOwnerGate = async (decision: 'approve' | 'reject') => {
     if (flight.current || !writable || !readback) return;
-    flight.current = true; setBusy(true); setError(''); setNotice('');
-    arbiter.beginAction();
+    const providerRevision = readback.providerRevision;
+    const write = beginWrite();
     try {
-      const updated = await resolveTreeOwnerGate(token, goal.goalId, decision, readback.providerRevision);
+      const updated = await resolveTreeOwnerGate(token, goal.goalId, decision, providerRevision);
+      if (!write.current()) return;
       applyReadback(updated);
       setNotice(t('loopx.accept.tree.ownerGateResolved'));
     } catch {
-      setError(t('loopx.accept.unconfirmed'));
+      if (write.current()) setError(t('loopx.accept.unconfirmed'));
     } finally {
-      arbiter.endAction();
-      flight.current = false; setBusy(false); reload();
+      endWrite(write);
     }
   };
 
   const handleBindMountedPacks = async () => {
     if (flight.current || !writable || !readback) return;
-    flight.current = true; setBusy(true); setError(''); setNotice('');
-    arbiter.beginAction();
+    const providerRevision = readback.providerRevision;
+    const write = beginWrite();
     try {
-      const updated = await bindMountedVerifyTreePacks(token, goal.goalId, readback.providerRevision);
+      const updated = await bindMountedVerifyTreePacks(token, goal.goalId, providerRevision);
+      if (!write.current()) return;
       applyReadback(updated);
       setNotice(t('loopx.accept.tree.packsBound'));
     } catch {
-      setError(t('loopx.accept.unconfirmed'));
+      if (write.current()) setError(t('loopx.accept.unconfirmed'));
     } finally {
-      arbiter.endAction();
-      flight.current = false; setBusy(false); reload();
+      endWrite(write);
     }
   };
 
   const handleRunTree = async (options: { run_mounted_packs?: boolean; pack_ids?: string[] } = {}) => {
     if (flight.current || !writable || !readback) return;
-    flight.current = true; setBusy(true); setError(''); setNotice('');
-    arbiter.beginAction();
+    const providerRevision = readback.providerRevision;
+    const write = beginWrite();
     try {
-      const updated = await runGoalAcceptanceTree(token, goal.goalId, readback.providerRevision, options);
+      const updated = await runGoalAcceptanceTree(token, goal.goalId, providerRevision, options);
+      if (!write.current()) return;
       applyReadback(updated);
       setNotice(t('loopx.accept.tree.treeRan'));
     } catch {
-      setError(t('loopx.accept.unconfirmed'));
+      if (write.current()) setError(t('loopx.accept.unconfirmed'));
     } finally {
-      arbiter.endAction();
-      flight.current = false; setBusy(false); reload();
+      endWrite(write);
     }
   };
 
   const gaps = observation?.gaps ?? [], guards = observation?.guards ?? [];
   const hasObservationContent = Boolean(gaps.length || guards.length || observation?.nextAction);
   const loading = !readback && !failed;
-  const showUnconfigured = readback !== null && !treeView && !plan && !checks && outcomeReqs.length === 0
+  const showUnconfigured = !treeView && !plan && !checks && outcomeReqs.length === 0
     && !hasObservationContent;
   const region = useRef<HTMLElement>(null);
   const gateId = !contract?.acceptanceTree && focus && 'gateId' in focus ? focus.gateId : null;
