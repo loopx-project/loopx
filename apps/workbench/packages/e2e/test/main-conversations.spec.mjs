@@ -846,3 +846,48 @@ test('a single loop message becomes an unsent quote for the same Goal, with regi
   assert.equal(await draft.inputValue(), '');
   assert.equal(fakeCore.state.stewardTurns.length, prior);
 });
+
+test('the original Goal conversation keeps refreshing after a partial delivery', async () => {
+  const scope = await launch('发布前核对预览');
+  const goal = fakeCore.state.goals.get(scope.goalId);
+  goal.members = ['layout', 'review'];
+  const review = {schema_version: 'collaboration_request_readback_v0', goal_id: scope.goalId,
+    request_id: 'mobile', agent_id: 'review', decision: 'adopt', read_status: 'supplied',
+    brief: {purpose: '核对手机预览与操作按钮'}, request_revision: 2,
+    returns: [{phase: 'conclusion', request_revision: 2, status: 'delivered', has_remaining_work: true}]};
+  const layout = {...review, request_id: 'desktop', agent_id: 'layout', brief: {purpose: '核对桌面预览'},
+    returns: [{phase: 'conclusion', request_revision: 2, status: 'delivered'}]};
+  const cancelled = {...review, request_id: 'old-mobile', brief: {purpose: '检查已停用的旧版手机页面'},
+    request_control: {request_id: 'old-mobile', revision: 2, control_state: 'cancelled'}, returns: []};
+  goal.messages = [
+    {role: 'user', message_id: 'question', text: '请分别核对桌面和手机上的预览效果。'},
+    {role: 'agent', message_id: 'answer', text: '已委派预览核对。', collaborations: [layout, review, cancelled]},
+    {role: 'agent', message_id: 'progress', text: '手机预览已检查，操作按钮还在核对。'},
+  ];
+  const turns = fakeCore.state.stewardTurns.length;
+  await openLoop(page, scope);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const receipts = page.locator('.steward-delegations');
+  await receipts.getByText('已采纳', {exact: true}).first().waitFor({timeout: 12_000});
+  if (shotDir) {
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({width, height: 844});
+      // The compact header can still cover the composer during a viewport transition.
+      await page.locator('.steward-composer textarea').click({trial: true});
+      await snap('delegation-' + width);
+    }
+    await page.setViewportSize({width: 1280, height: 844});
+  }
+  assert.equal(await receipts.getByText('已取消', {exact: true}).count(), 1);
+  assert.equal(await receipts.getByText('已回传', {exact: true}).count(), 1);
+  const opens = fakeCore.state.stewardOpens.length;
+  const draft = page.locator('.steward-composer textarea');
+  await draft.fill('保留这段草稿');
+  review.returns.push({phase: 'conclusion', request_revision: 2, status: 'delivered', result_key: 'conclusion-00000001'});
+  goal.messages.push({role: 'agent', message_id: 'final', text: '手机上的操作按钮已核对。'});
+  await page.getByText('手机上的操作按钮已核对。', {exact: true}).waitFor({timeout: 23_000});
+  assert.equal(await receipts.getByText('已回传', {exact: true}).count(), 2);
+  assert.equal(await draft.inputValue(), '保留这段草稿');
+  assert.equal(fakeCore.state.stewardOpens.length, opens);
+  assert.equal(fakeCore.state.stewardTurns.length, turns);
+});
