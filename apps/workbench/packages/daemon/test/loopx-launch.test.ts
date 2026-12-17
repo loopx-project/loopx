@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -488,6 +488,59 @@ test('a relative registry lane cache is scoped by its actual CWD after a data-di
     for (const [key, value] of Object.entries(saved)) {
       const name = key === 'cwd' ? 'LOOPX_WORKBENCH_LOOPX_CWD'
         : key === 'registry' ? 'LOOPX_WORKBENCH_LOOPX_REGISTRY' : 'LOOPX_WORKBENCH_LOOPX_CMD';
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test('a late previous-Core confirmation cannot survive a switch and a current-Core refusal', async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'loopx-late-lane-'));
+  const registryA = join(stateRoot, 'a', 'registry.global.json');
+  const registryB = join(stateRoot, 'b', 'registry.global.json');
+  mkdirSync(join(stateRoot, 'a')); mkdirSync(join(stateRoot, 'b'));
+  writeFileSync(registryA, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+    coordination: { registered_agents: ['claude-code'] } }] }));
+  writeFileSync(registryB, JSON.stringify({ goals: [{ id: 'g-a', repo: granted, bindFailure: 'exit',
+    coordination: { registered_agents: ['claude-code'] } }] }));
+  const { service, cli, manager } = harness('none', { registry: registryA, dataDir: join(stateRoot, 'data') });
+  Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
+  service.bindings.set('race', { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null,
+    goalInstanceId: null, workspace: granted, permission: 'workspace_auto', basis: 'workbench', source: 'launch' });
+  const fake = cli.command[1]!;
+  const marker = join(stateRoot, 'a-started');
+  const delayed = join(stateRoot, 'delayed-a.mjs');
+  writeFileSync(delayed, `import { writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { spawnSync } from 'node:child_process';
+writeFileSync(${JSON.stringify(marker)}, 'started');
+await sleep(500);
+const result = spawnSync(process.execPath, [${JSON.stringify(fake)}, ...process.argv.slice(2)], { stdio: 'inherit' });
+process.exit(result.status ?? 1);
+`);
+  const saved = {
+    cmd: process.env.LOOPX_WORKBENCH_LOOPX_CMD,
+    registry: process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY,
+  };
+  process.env.LOOPX_WORKBENCH_LOOPX_CMD = 'python3 -m loopx.cli';
+  process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = registryA;
+  cli.command = [process.execPath, delayed];
+  try {
+    const first = service.context('race');
+    for (let i = 0; i < 50 && !existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(existsSync(marker), true);
+    cli.registry = registryB;
+    cli.command = [process.execPath, fake];
+    process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = registryB;
+    const second = await service.context('race');
+    assert.doesNotMatch(second, /todo claim|todo complete/);
+    await first;
+    assert.equal(service.bindings.get('race')?.coreBinding, undefined);
+    assert.equal(service.bindings.get('race')?.coreRegistry, undefined);
+    assert.doesNotMatch(await service.context('race'), /todo claim|todo complete/);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      const name = key === 'registry' ? 'LOOPX_WORKBENCH_LOOPX_REGISTRY' : 'LOOPX_WORKBENCH_LOOPX_CMD';
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }

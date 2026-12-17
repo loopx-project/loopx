@@ -463,9 +463,14 @@ export class LoopxService implements LoopxHooks {
     if (!binding) return '';
     const sessionRetrievalEnabled = this.manager?.references.isSessionRetrievalEnabled() === true;
     const opts = { sessionRetrievalEnabled, coreCli: sessionCoreCli(this.cli) };
-    await this.coreLane(threadId, binding);
-    // A stale Core confirmation may have been cleared during revalidation.
-    const current = this.bindings.get(threadId) ?? binding;
+    const registry = coreRegistryIdentity(this.cli);
+    await this.coreLane(threadId, binding, registry);
+    // Never render a confirmation produced by a different Core, even if an
+    // older request completed after this service switched registries.
+    const stored = this.bindings.get(threadId) ?? binding;
+    const current = stored.coreBinding && stored.coreRegistry !== registry
+      ? { ...stored, coreBinding: undefined }
+      : stored;
     try { return goalContextBlock(current, await this.states.get(current.goalId), undefined, opts); }
     catch (err) { return goalContextBlock(current, null, err instanceof Error ? err.message : String(err), opts); }
   }
@@ -479,14 +484,16 @@ export class LoopxService implements LoopxHooks {
    * for the registry that recorded it: switching Core with the same Goal id must reconfirm. A
    * conversation Core manages or hands off executes nothing and is never bound.
    */
-  private coreLane(threadId: string, binding: LoopxBinding): Promise<LoopxBinding | null> {
-    const registry = coreRegistryIdentity(this.cli);
+  private coreLane(threadId: string, binding: LoopxBinding, registry: string): Promise<LoopxBinding | null> {
     if (binding.coreBinding && binding.coreRegistry === registry) return Promise.resolve(null);
     if (binding.coreBinding) {
       this.bindings.update(threadId, { coreBinding: undefined, coreRegistry: undefined });
       binding = this.bindings.get(threadId) ?? { ...binding, coreBinding: undefined, coreRegistry: undefined };
     }
     if (binding.goalMissing || binding.managedLaunch || binding.handoff) return Promise.resolve(null);
+    const laneIdentity = [
+      binding.goalId, binding.goalAgentId, binding.managedAgentId ?? '', binding.workspace, binding.permission,
+    ].join('\0');
     const laneKey = `${threadId}\0${registry}`;
     const refused = this.laneRefusals.get(laneKey);
     if (refused !== undefined && Date.now() - refused < LANE_RETRY_MS) return Promise.resolve(null);
@@ -495,8 +502,14 @@ export class LoopxService implements LoopxHooks {
       read = recordWorkbenchThreadBinding(this.cli, binding.goalId, threadId, binding.managedAgentId || binding.goalAgentId)
         .then(result => {
           if (result.status !== 'recorded') { this.laneRefusals.set(laneKey, Date.now()); return null; }
-          if (this.bindings.get(threadId)?.goalId !== binding.goalId) return null;
-          this.bindings.update(threadId, { coreBinding: laneOf(result), coreRegistry: registry || undefined });
+          const current = this.bindings.get(threadId);
+          const currentIdentity = current && [
+            current.goalId, current.goalAgentId, current.managedAgentId ?? '', current.workspace, current.permission,
+          ].join('\0');
+          // A late reply from the previous Core or an obsolete binding version
+          // must not become this conversation's current write authority.
+          if (coreRegistryIdentity(this.cli) !== registry || currentIdentity !== laneIdentity) return null;
+          this.bindings.update(threadId, { coreBinding: laneOf(result), coreRegistry: registry });
           return this.bindings.get(threadId);
         })
         .finally(() => { this.laneReads.delete(laneKey); });
