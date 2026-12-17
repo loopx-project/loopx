@@ -355,6 +355,16 @@ def _is_descending_by_timestamp(events: Sequence[Mapping[str, Any]], *, default:
     return default
 
 
+def _is_requires_action_idle_event(item: Mapping[str, Any]) -> bool:
+    ev_type = str(item.get("type") or "").strip()
+    reason = item.get("stop_reason")
+    return (
+        ev_type in {"session.status_idle", "session.thread_status_idle"}
+        and isinstance(reason, Mapping)
+        and str(reason.get("type") or "").strip() == "requires_action"
+    )
+
+
 def _segment_order_hint(segment: Sequence[Mapping[str, Any]]) -> bool | None:
     """Infer descending (True) vs ascending (False) within a single user.message turn."""
     def _check_subsegment(chunk: Sequence[Mapping[str, Any]]) -> bool | None:
@@ -362,7 +372,11 @@ def _segment_order_hint(segment: Sequence[Mapping[str, Any]]) -> bool | None:
         agent_idx: int | None = None
         for idx, item in enumerate(chunk):
             ev_type = str(item.get("type") or "")
-            if idle_idx is None and ev_type in _TERMINAL_TURN_EVENT_TYPES:
+            if (
+                idle_idx is None
+                and ev_type in _TERMINAL_TURN_EVENT_TYPES
+                and not _is_requires_action_idle_event(item)
+            ):
                 idle_idx = idx
             elif agent_idx is None and (
                 ev_type.startswith("agent.") or ev_type == "user.tool_result"
@@ -808,12 +822,10 @@ class ArkMaHttpClient:
 
     @staticmethod
     def _is_requires_action_event(item: Mapping[str, Any]) -> bool:
-        ev_type = str(item.get("type") or "").strip()
         reason = item.get("stop_reason")
         return (
-            ev_type in {"session.status_idle", "session.thread_status_idle"}
+            _is_requires_action_idle_event(item)
             and isinstance(reason, Mapping)
-            and str(reason.get("type") or "").strip() == "requires_action"
             and isinstance(reason.get("event_ids"), list)
         )
 

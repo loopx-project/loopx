@@ -2781,12 +2781,14 @@ def test_ark_ma_resume_continues_past_resolved_requires_action_and_truncates_bef
 @pytest.mark.parametrize("ts_mode", ["missing", "equal"])
 @pytest.mark.parametrize("order", ["descending", "ascending"])
 @pytest.mark.parametrize("later_turn_completed", [True, False])
+@pytest.mark.parametrize("later_turn_with_tool", [False, True])
 def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinct_timestamps(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ts_mode: str,
     order: str,
     later_turn_completed: bool,
+    later_turn_with_tool: bool,
 ) -> None:
     """First turn + later turn on the same page with absent or equal timestamps must recover ANSWER_TWO cleanly."""
     from loopx.capabilities.native_chat.steward_managed_mode import (
@@ -2805,7 +2807,8 @@ def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinc
     project_root.mkdir()
     registry_path = tmp_path / "registry.json"
     later_label = "done" if later_turn_completed else "running"
-    goal_id = f"goal-first-later-{ts_mode}-{order}-{later_label}"
+    tool_label = "tool" if later_turn_with_tool else "plain"
+    goal_id = f"goal-first-later-{ts_mode}-{order}-{later_label}-{tool_label}"
     agent_id = "worker-first-later"
     registry_path.write_text(
         json.dumps(
@@ -2832,7 +2835,7 @@ def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinc
         agent_id=agent_id,
         workspace=project_root,
     )
-    upstream_sid = f"sid-first-later-{ts_mode}-{order}-{later_label}"
+    upstream_sid = f"sid-first-later-{ts_mode}-{order}-{later_label}-{tool_label}"
     poll_state = {"event_polls": 0, "user_posts": 0}
 
     def _stamp(item: dict[str, Any]) -> dict[str, Any]:
@@ -2848,6 +2851,34 @@ def test_ark_ma_reattach_first_turn_with_later_turn_on_same_page_without_distinc
         _stamp({"id": "evt-u-3", "type": "user.message", "content": [{"type": "text", "text": "third"}]}),
         _stamp({"id": "evt-msg-3", "type": "agent.message", "content": [{"type": "text", "text": "THIRD"}]}),
     ]
+    if later_turn_with_tool:
+        chron.extend(
+            [
+                _stamp(
+                    {
+                        "id": "evt-tool-3",
+                        "type": "agent.custom_tool_use",
+                        "name": "bash",
+                        "input": {"command": "echo hi"},
+                    }
+                ),
+                _stamp(
+                    {
+                        "id": "evt-req-3",
+                        "type": "session.status_idle",
+                        "stop_reason": {"type": "requires_action", "event_ids": ["evt-tool-3"]},
+                    }
+                ),
+                _stamp(
+                    {
+                        "id": "evt-res-3",
+                        "type": "user.tool_result",
+                        "custom_tool_use_id": "evt-tool-3",
+                        "content": [{"type": "text", "text": "hi"}],
+                    }
+                ),
+            ]
+        )
     if later_turn_completed:
         chron.append(_stamp({"id": "evt-idle-3", "type": "session.status_idle", "stop_reason": {"type": "end_turn"}}))
 
