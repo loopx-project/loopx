@@ -352,9 +352,13 @@ supervisor. The public `loopx.file_lock` API remains the owner of private
 provider-state locking and atomic writes. Neither import grants work authority.
 
 Ark and MemT use these two public modules for their host integration. The
-import ratchet records both edges for each host. Finance and JEV still have
-private imports tracked as migration debt. Candidate construction,
-acceptance, process lifetime and locking stay with their existing owners.
+import ratchet records both edges for each host. Candidate construction, acceptance,
+process lifetime and locking stay with their existing owners.
+
+Finance value discovery uses the [public presentation API](../../reference/extensions.md#presentation-surfaces)
+for validator discovery, local-path classification and reading an exact published
+projection. The renderer checks the requested Goal before preparing a card.
+JEV still imports private progress-review, acceptance and effect-runtime modules.
 
 The independently installed Codex provider-routing host uses
 `loopx.extensions.chat_service_guard` for its existing authorized restart of
@@ -766,7 +770,7 @@ write access to the temporary workspace.
 | Kernel-only install without Node | Install only the Core wheel. With Node unavailable and no running Effect runtime, run `loopx --help` and `loopx status --format json` in a fresh project and with a valid empty registry | Help and status exit 0. Status reports zero goals, `node_unavailable` and no projection envelope | Full Goal status and projection cache operations still require the Effect runtime |
 | Effectful command without Node fails typed | Same runtime conditions, using `loopx --format json connect --project . --no-global-sync` in a clean project | `node_unavailable` diagnostic, non-zero exit, and no registry creation | A prompt-only command can complete without entering the Effect runtime |
 | Absent capability package = off state | install `loopx-core` only; `loopx capability list` | capability reported unavailable, core commands unaffected | — |
-| No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. Ark and MemT use the supported public host interfaces. Finance and JEV retain pinned migration debt. Acceptance requires retiring private imports alongside a passing ratchet |
+| No kernel truth duplicated | import-boundary tests + review of `packages/*/src` for kernel-private imports; interim guard: `tests/architecture/test_package_kernel_import_ratchet.py` pins every `loopx.*` import under `packages/*/src`, fails on an unreviewed new edge, and requires a retired edge to lower the pin in the same PR | zero private-kernel violations | Static imports only. Ark and MemT use the supported public host interfaces. Finance uses the public presentation API. JEV retains pinned private imports. Acceptance requires retiring private imports alongside a passing ratchet |
 | Meta-package parity | `pip install loopx` then existing full smoke | identical to pre-split smoke | — |
 
 On `3ddee5c862`, both unfiltered status reads in the [installed Core regression](../../../tests/test_core_distribution.py)
