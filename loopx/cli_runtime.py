@@ -199,7 +199,10 @@ def build_cli_parser(
         "--cli-bin", dest="control_cli_bin", type=validate_cli_bin,
         help="Preserve this executable name/path in generated control commands; does not execute it or change permissions.",
     )
-    return parser, parser.add_subparsers(dest="command", required=True)
+    # Only the selected root lacks the full command list. Its children use
+    # the canonical grammar and can render their own errors without a reparse.
+    child_class = LoopXArgumentParser if parser_class is _SelectedArgumentParser else parser_class
+    return parser, parser.add_subparsers(dest="command", required=True, parser_class=child_class)
 
 
 def user_supplied_registry(argv: list[str] | None) -> bool:
