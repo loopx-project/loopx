@@ -300,7 +300,8 @@ export class AgentHandoff {
         if (stamp?.trim() && !checkpoint.receiverUpdatedAt) checkpoint = save({ ...checkpoint, receiverUpdatedAt: stamp });
         const guarded = await this.core.prepare(checkpoint);
         if (destination) {
-          requireHandoff(guarded && !view.native.continuation_paused, 'prepare');
+          requireHandoff(guarded, 'launch_guard');
+          requireHandoff(!view.native.continuation_paused, 'prepare');
           await this.preflight(manager, (await this.core.options(origin.goalId)).destinations, destination);
         }
         if (guarded || checkpoint.guardLaunch) {

@@ -1165,6 +1165,22 @@ for (const autoContinue of [false, true]) test('attached transfer preserves proo
   assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 1, 1, Number(autoContinue)]);
 });
 
+test('an older Core keeps the source bound and a retry reuses the same verified reader', async t => {
+  const { facts, manager, call, selection, registryGoal } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: false, paused: false });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination };
+  assert.equal((await call(request)).code, 'handoff_launch_guard');
+  assert.notEqual(registryGoal().released, true);
+  assert.deepEqual([facts.turns, facts.prepares, facts.transfers, facts.enables], [1, 1, 0, 0]);
+  // Count the replacement Core's preparation independently of the old process.
+  facts.prepares = 0;
+  facts.guarded = true;
+  const result = await call(request);
+  assert.equal(result.handoff.phase, 'completed');
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers], [1, 1, 1]);
+});
+
 test('attached handoff checks receiver consent, models and live availability before retiring the reader', async t => {
   const { facts, manager, call, selection, registryGoal } = await setup(t);
   Object.assign(facts, { transfer: true, guarded: true, paused: false });
