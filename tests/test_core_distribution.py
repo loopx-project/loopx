@@ -182,6 +182,24 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
     assert offenders == []
 
 
+def test_installed_core_checks_queue_source_without_workspace(core_python, tmp_path):
+    script = '''
+import sys
+from loopx.capabilities.native_chat.queued_admission import unbound_input_source_denial
+
+assert unbound_input_source_denial({}) is None
+assert unbound_input_source_denial({"steward_context": {}})
+for audience in ("bound_owner", "bound_group"):
+    assert unbound_input_source_denial({"project_context": {"audience": audience}})
+assert "loopx.chat" not in sys.modules
+'''
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path,
+        env=_environment(core_python), capture_output=True, text=True, timeout=45,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 def test_installed_core_retains_module_imports_without_optional_wheels(core_python, tmp_path):
     script = '''
 import importlib, importlib.metadata as m
