@@ -863,7 +863,15 @@ def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, 
     original = cli(runtime, "task-lease", "acquire", *target, "--owner", agent,
                    "--idempotency-key", "managed-session.earlier")["lease"]
     before = capture.read_bytes()
-    for _ in range(2):
+    for wake in range(2):
+        # No explicit selection or receipt links this heartbeat to the prior
+        # execution. It must wait just like the managed continuation.
+        guard = cli(runtime, "quota", "should-run", "--goal-id", owner["goal_id"], "--agent-id", agent,
+                    "--runtime-profile", "codex_app_heartbeat", "--context-delivery", "off",
+                    "--turn-instance-id", f"independent-{wake}")
+        assert not guard["should_run"] and not guard["normal_delivery_allowed"]
+        assert not guard["interaction_contract"]["agent_channel"]["delivery_allowed"]
+        assert "lease_proof" not in (guard.get("execution_preparation") or {})
         assert continuation.advance_idle_session(service, actor) is None
     assert capture.read_bytes() == before
     assert cli(runtime, "task-lease", "inspect", *target)["lease"] == original

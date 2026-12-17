@@ -70,6 +70,7 @@ def project_selected_todo_execution_preparation(
     agent_id: str | None,
     registry_path: Path | None = None,
     workspace_path: Path | None = None,
+    unbound_turn_instance_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Read the selected Todo's canonical lease and project one preparation step.
 
@@ -97,6 +98,8 @@ def project_selected_todo_execution_preparation(
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         facts = _unavailable_facts(goal_id=goal_id, todo_id=todo_id, agent_id=safe_agent_id)
+    if unbound_turn_instance_id is not None:
+        facts["unbound_turn_instance_id"] = unbound_turn_instance_id
     return _project_execution_facts(facts)
 
 
@@ -750,7 +753,7 @@ def guard_first_writeback_execution(
             if not planning_only:
                 snapshot = _read_execution_snapshot(
                     runtime_root, goal_id, todo_id,
-                    **({"include_takeover_basis": True} if expected_writeback_source is not None else {}),
+                    include_takeover_basis=expected_writeback_source is not None,
                 )
                 if snapshot is None:
                     raise RefreshTaskLeaseUnavailable("The selected Todo's execution authority could not be read.")
@@ -807,6 +810,7 @@ def apply_selected_todo_execution_preparation(
     obligation: dict[str, Any] | None = None,
     recommendation: dict[str, Any] | None = None,
     receipt_bound: bool = False,
+    unbound_turn_instance_id: str | None = None,
 ) -> None:
     selected = payload.get("selected_todo")
     fallback = payload.get("scoped_user_gate_fallback")
@@ -853,6 +857,7 @@ def apply_selected_todo_execution_preparation(
         agent_id=agent_id,
         registry_path=Path(raw_registry) if isinstance(raw_registry, str) and raw_registry else None,
         workspace_path=workspace_path,
+        unbound_turn_instance_id=unbound_turn_instance_id,
     )
     # Existing receipt-bound recovery predates this projection and may be
     # reconstructed without canonical lease authority in synthetic/legacy
