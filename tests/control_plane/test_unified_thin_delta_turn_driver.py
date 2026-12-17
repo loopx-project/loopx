@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,6 +38,153 @@ def _fixture_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _read_pinned_selection(command, selector):
+    current = command
+    data = bytearray()
+    pin = command[command.index("--capture-sha256") + 1]
+    for i in range(10):
+        assert current[current.index("--select") + 1] == selector
+        assert current[current.index("--capture-sha256") + 1] == pin
+        page = json.loads(subprocess.check_output(current, text=True))
+        if i == 0:
+            digest = page["selection_sha256"]
+        else:
+            assert current[current.index("--selection-sha256") + 1] == digest
+        assert page["ok"] and page["sha256"] == pin and page["selection_sha256"] == digest
+        assert page["offset"] == len(data)
+        data.extend(page["content"].encode())
+        if page["eof"]:
+            break
+        current = shlex.split(page["next_command"])
+    assert i > 0 and page["eof"] and len(data) == page["total_bytes"]
+    assert hashlib.sha256(data).hexdigest() == digest
+    selected = json.loads(data)["selections"][0]
+    assert selected["pointer"] == selector
+    return selected["value"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
+def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    outcomes = [{"id": f"criterion-{n}", "objective": "核对" * 950, "revision": n}
+                for n in range(34)]
+    source = {"source": "goal_acceptance", "ordering": "before_work", "content": {
+        "status": "loaded", "outcome_context": {"coverage_complete": False},
+        "goal_acceptance_contract": {"goal_objective": "Do not publish.",
+            "outcome_requirements": {"schema_version": "loopx_goal_outcomes_v0", "outcomes": outcomes,
+                                     "revision": 8, "acceptance_gaps": ["still open"]}}}}
+    packet = {"turn_key": "example", "detail_ref": {"context_read": "read original"},
+        "task_context": {"selected_todo": {"todo_id": "one"},
+        "interaction_contract": {"agent_channel": {"work_context": {"sources": [
+            {"source": "selected_todo", "content": {"text": "Check status only."}}, source]}}}}}
+    before = copy.deepcopy(packet)
+    # Leave enough stable text for an unchanged delta to beat a fresh opening.
+    instructions = "Use current work. " * 275 + "\n"
+    full = instructions + "Turn request:\n" + json.dumps(packet, ensure_ascii=False,
+        separators=(",", ":"), sort_keys=True)
+    assert len(full.encode()) > 185000
+
+    def deliver(host, *, epoch="start", remote=False, capture="initial"):
+        render = managed_session_model_delivery(root=tmp_path / "delivery", host=host,
+            native_session="thread", session_id="member", identity={"goal_id": "g", "agent_id": "a"},
+            policy={"type": "readOnly"}, capture_id=f"{host}-{epoch}-{capture}", epoch=epoch, remote_sandbox=remote)
+        return render(instructions, packet, full)
+
+    for host, epoch in (("oar", "start"), ("codex", "start"), ("oar", "reset")):
+        shown = deliver(host, epoch=epoch)
+        assert len(shown.encode()) < 10000
+        wire = json.loads(shown.split("Turn request:\n", 1)[1])
+        sources = wire["task_context"]["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+        requirements = sources[1]["content"]["goal_acceptance_contract"]["outcome_requirements"]
+        assert "outcomes" not in requirements and sources[1]["ordering"] == "before_work"
+        args = shlex.split(requirements.pop("read_before_work_command"))
+        assert args[args.index("--select") + 1] == (
+            "/request/task_context/interaction_contract/agent_channel/work_context/sources/1/"
+            "content/goal_acceptance_contract/outcome_requirements/outcomes")
+        path = Path(args[args.index("--capture-file") + 1])
+        digest = args[args.index("--capture-sha256") + 1]
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+        assert json.loads(path.read_bytes())["request"] == before
+        assert "before work" in requirements.pop("read_instruction")
+        selector = args[args.index("--select") + 1]
+        requirements["outcomes"] = (
+            _read_pinned_selection(args, selector) if (host, epoch) == ("oar", "start") else outcomes
+        )
+        assert packet == before == wire
+        warm = deliver(host, epoch=epoch, capture="next")
+        header, delta = warm.split("\n", 1)
+        assert f"--select {selector}" in header and "Before work" in header
+        assert json.loads(delta)["mode"] == "delta"
+    assert deliver("remote", remote=True) == full
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    assert deliver("off") == full
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
+def test_managed_opening_recovers_only_the_index_from_the_current_quota_file(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    index = {
+        "source": {"path": "goal.json", "sha256": "a" * 64},
+        "coverage_confirmed": False, "read_before_dependent_work": True,
+        "source_blocks": ["/work/selected"],
+        "pointers": [f"/work/criteria/{item}/review/evidence" for item in range(2400)],
+    }
+    details = {"instruction": "Consult original evidence before dependent work.",
+        **index["source"], "unread_context_index": index}
+    packet = {"turn_key": "example", "detail_ref": {"context_read": "read original"},
+        "task_context": {"goal_boundary": {"requires_parent_approval": ["publish"]},
+            "context_details": details, "selected_todo": {"todo_id": "one", "text": "Stop before publishing."}}}
+    instructions = "Use the selected Todo.\n"
+
+    def deliver(n, *, epoch="start", remote=False):
+        before = copy.deepcopy(packet)
+        render = managed_session_model_delivery(root=tmp_path / "delivery", host="codex",
+            native_session="thread", session_id="agent", identity={"goal_id": "g", "agent_id": "a"},
+            policy={"type": "readOnly"}, capture_id=f"capture-{n}", epoch=epoch, remote_sandbox=remote)
+        full = instructions + "Turn request:\n" + json.dumps(packet, ensure_ascii=False,
+            separators=(",", ":"), sort_keys=True)
+        shown = render(instructions, packet, full)
+        assert packet == before
+        return full, shown
+
+    def check_opening(n, epoch):
+        full, shown = deliver(n, epoch=epoch)
+        assert len(shown.encode()) < len(full.encode()) - 2000
+        assert shown.startswith(instructions + "Turn request:\n")
+        received = json.loads(shown.split("Turn request:\n", 1)[1])
+        presented = received["task_context"]["context_details"]["unread_context_index"]
+        assert "pointers" not in presented
+        command = shlex.split(presented.pop("pointers_command"))
+        selector = "/request/task_context/context_details/unread_context_index/pointers"
+        assert command[command.index("--select") + 1] == selector
+        presented["pointers"] = _read_pinned_selection(command, selector)
+        assert received == packet
+        return command
+
+    first = check_opening(1, "start")
+    _, warm = deliver(2)
+    assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
+    index["pointers"][-1] = "/work/criteria/new/review/evidence"
+    reset = check_opening(3, "compacted")
+    assert first != reset
+    for i, unexpected in enumerate([{"future_gate": True}, {"coverage_confirmed": True},
+            {"source": {"path": "other", "sha256": "b" * 64}}, {"pointers": [None]},
+            {"pointers": ["/small"]}]):
+        details["unread_context_index"] = {**index, **unexpected}
+        full, shown = deliver(10 + i, epoch=f"unknown-{i}")
+        assert full == shown
+    details["unread_context_index"] = index
+    full, shown = deliver("remote", remote=True)
+    assert full == shown
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    full, shown = deliver("off")
+    assert full == shown
 
 
 def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path, monkeypatch):
@@ -120,7 +268,12 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     guard = json.loads(project_host_interaction(json.dumps({"ok": True, "interaction_contract": {}})))
     vision = guard["interaction_contract"]["mcp_channel"]["vision_authoring"]
     worker_prompt, _ = prepare_codex_cli_input(req1)
-    _, _, assessment = prepare_codex_controller_input(req1)
+    dispatch, _, assessment = prepare_codex_controller_input(req1)
+    for entry in (inline_prompt, prompt1, worker_prompt, dispatch):
+        assert "todo add/update/claim/complete" in entry
+        assert "Leave the selected Todo" in entry
+        assert "todo complete" in entry and "refresh-state" in entry
+        assert "spend-slot" in entry and "scheduler ack/fail" in entry
     for delivered in (prompt1, worker_prompt, assessment):
         assert f"total <={vision['total_text_limit']}" in delivered
         patch = vision["fields"]["vision_patch"]

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {resolveQuotaRunDecision} from "../../loopx/control_plane/quota/run_decision.ts";
+import {replanFollowup, resolveQuotaRunDecision} from "../../loopx/control_plane/quota/run_decision.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/quota_run_decision.json", import.meta.url), "utf8"));
@@ -11,6 +11,21 @@ for (const scenario of fixture.cases) {
       {...fixture.base_result, ...scenario.expected});
   });
 }
+
+test("periodic replan work resumes only for the same receipt obligation", () => {
+  const work = {
+    bound: "chosen", phase: "open", binding: "heartbeat_receipt",
+    candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
+    lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
+    receipt_action: "normal_run", receipt_delivery: true, replan_obligation_id: "current",
+  };
+  for (const id of ["current", "previous", null]) {
+    const result = resolveQuotaRunDecision({...fixture.base_facts, replan_required: true, replan_applies: true,
+      periodic_replan_work: {...work, receipt_replan_obligation_id: id}});
+    assert.equal(result.normal_delivery_allowed, id === "current");
+    assert.equal(result.replan_decision_allowed, id !== "current");
+  }
+});
 
 test("malformed admission facts cannot manufacture a runnable decision", () => {
   for (const patch of [{normal_delivery_allowed: "true"}, {replan_applies: null},
@@ -72,3 +87,30 @@ for (const scenario of [
     assert.deepEqual(decision.goal_route_hint_override, scenario.expected);
   });
 }
+
+test("Quota distinguishes new replan evidence from quiet waits and repeated rejections", () => {
+  const decision = {
+    effective_action: "autonomous_replan_required", should_run: true, scheduler_hint: {action: "run_now"},
+    autonomous_replan_obligation: {obligation_id: "o", replan_context: {context_id: "new"}},
+    replan_action_packet: {obligation_id: "o", stride_control: {
+      reference_context_id: "new", reference_obligation_id: "o",
+    }},
+  };
+  const rejected = {obligation: "o", deliveredObligation: "o", context: "old", deliveredContext: "old"};
+  assert.deepEqual(replanFollowup(decision, 1, rejected), {recheck_after_seconds: 0});
+  assert.deepEqual(replanFollowup(decision, 1, null), {recheck_after_seconds: 60});
+  for (const prior of [null, rejected]) {
+    assert.deepEqual(replanFollowup(decision, 2, prior), {recheck_after_seconds: 120});
+    assert.deepEqual(replanFollowup(decision, 12, prior), {recheck_after_seconds: 3600});
+    for (const n of [0, null, 1.2, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.deepEqual(replanFollowup(decision, n, prior), {});
+    }
+    for (const patch of [{should_run: false}, {effective_action: "normal_run"}, {scheduler_hint: {action: "wait"}}]) {
+      assert.deepEqual(replanFollowup({...decision, ...patch}, 1, prior), {});
+    }
+  }
+  for (const patch of [{context: "new", deliveredContext: "new"}, {context: "", deliveredContext: ""},
+    {deliveredContext: "other"}, {obligation: "other"}, {deliveredObligation: "other"}]) {
+    assert.deepEqual(replanFollowup(decision, 1, {...rejected, ...patch}), {});
+  }
+});

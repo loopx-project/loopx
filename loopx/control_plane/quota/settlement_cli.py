@@ -21,6 +21,7 @@ from ..work_items.autonomous_replan_obligation import (
 )
 from .effect_program import SettlementIdentity
 from .effective_action import EffectiveAction
+from .states import AutomaticTurnPauseCause
 from .error_codes import HeartbeatReceiptIdentityConflictError
 from .execution_preparation import (
     native_preparation_workspace,
@@ -30,6 +31,8 @@ from .execution_preparation import (
 from .heartbeat_receipt import (
     heartbeat_admission_next_action_details,
     heartbeat_admission_resume_details,
+    heartbeat_interaction_details,
+    heartbeat_plan_identity,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
     upgrade_identityless_heartbeat_receipt,
@@ -46,8 +49,8 @@ from .semantic_replan_guard_merge import (
 from .settlement import (
     QuotaSettlementReadback,
     attach_settlement_progress,
+    attach_settlement_receipt,
     read_heartbeat_settlement,
-    settlement_result_payload,
 )
 from .settlement_workspace_causality import (
     build_delivery_workspace_causality,
@@ -101,8 +104,7 @@ def reconcile_existing_heartbeat_receipt(
         rollout_todo_id = existing_todo_id
         rollout_replan_obligation_id = existing_replan_obligation_id
     else:
-        rollout_todo_id = quota_rollout_todo_id(payload, args)
-        rollout_replan_obligation_id = quota_rollout_replan_obligation_id(
+        rollout_todo_id, rollout_replan_obligation_id = quota_rollout_settlement_binding(
             payload, args
         )
     if rollout_todo_id or rollout_replan_obligation_id:
@@ -291,14 +293,6 @@ def render_existing_heartbeat_receipt_payload(
     }
 
 
-def quota_rollout_todo_id(
-    payload: Mapping[str, object],
-    args: argparse.Namespace,
-) -> str | None:
-    todo_id, _ = quota_rollout_settlement_binding(payload, args)
-    return todo_id
-
-
 def quota_rollout_settlement_binding(
     payload: Mapping[str, object],
     args: argparse.Namespace,
@@ -327,6 +321,16 @@ def quota_rollout_settlement_binding(
         # Its receipt grants no replan or Todo settlement identity on replay.
         return None, None
 
+    if (
+        getattr(args, "quota_command", None) == "should-run"
+        and payload.get("effective_action") == EffectiveAction.QUOTA_SKIP.value
+        and payload.get("pause_cause") == AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED.value
+        and payload.get("should_run") is False
+    ):
+        # A Codex App Stop interrupt preempts any carried-over --todo-id choice.
+        # Keep the pause receipt identity-less so it never claims a Todo binding.
+        return None, None
+
     explicit_todo_id = normalize_todo_id(getattr(args, "todo_id", None))
     explicit_replan_obligation_id = normalize_todo_replan_obligation_id(
         getattr(args, "replan_obligation_id", None)
@@ -346,10 +350,7 @@ def quota_rollout_settlement_binding(
         # settlement authority.
         return None, None
 
-    interaction = mapping_or_empty(payload.get("interaction_contract"))
-    cli_channel = mapping_or_empty(interaction.get("cli_channel"))
-    settlement_plan = mapping_or_empty(cli_channel.get("settlement_plan"))
-    identity = mapping_or_empty(settlement_plan.get("identity"))
+    identity = heartbeat_plan_identity(payload)
     planned_todo_id = normalize_todo_id(identity.get("todo_id"))
     planned_replan_obligation_id = normalize_todo_replan_obligation_id(
         identity.get("replan_obligation_id")
@@ -370,14 +371,6 @@ def quota_rollout_settlement_binding(
 
     replan_packet = mapping_or_empty(payload.get("replan_action_packet"))
     return None, normalize_todo_replan_obligation_id(replan_packet.get("obligation_id"))
-
-
-def quota_rollout_replan_obligation_id(
-    payload: Mapping[str, object],
-    args: argparse.Namespace,
-) -> str | None:
-    _, replan_obligation_id = quota_rollout_settlement_binding(payload, args)
-    return replan_obligation_id
 
 
 def _cli_rollout_details(
@@ -463,8 +456,7 @@ def quota_rollout_details(
     details: dict[str, object] = {
         "command": "quota",
         "quota_command": getattr(args, "quota_command", ""),
-        "ok": bool(payload.get("ok")),
-        "should_run": bool(payload.get("should_run")),
+        **heartbeat_interaction_details(payload),
         "appended": bool(payload.get("appended")),
         "slots": payload.get("slots") or "",
         "source": payload.get("source") or "",
@@ -484,10 +476,6 @@ def quota_rollout_details(
             if isinstance(settlement_identity, Mapping)
             else ""
         ),
-        "interaction_mode": interaction.get("mode") or "",
-        "must_attempt_work": bool(agent_channel.get("must_attempt")),
-        "delivery_allowed": bool(agent_channel.get("delivery_allowed")),
-        "quiet_noop_allowed": bool(agent_channel.get("quiet_noop_allowed")),
         "closeout_required": closeout_required,
     }
     runtime_profile = scheduler_runtime_profile_for_execution_context(scheduler_execution_context)
@@ -632,12 +620,9 @@ def attach_spend_settlement_result(
         goal_ref=goal_ref,
     )
     settlement_result = readback.identity if readback.identity.value is None else readback.settlement
-    payload["settlement_result"] = settlement_result_payload(settlement_result)
-    if settlement_result.failure is not None:
-        payload["ok"] = False
-        payload["receipt_repair_required"] = True
-        payload["reason"] = settlement_result.failure.reason
-    elif payload.get("receipt_repair_required"):
-        payload["receipt_repair_required"] = False
-        payload["receipt_repaired"] = True
+    attach_settlement_receipt(
+        payload, settlement_result,
+        repair_requested=bool(payload.get("receipt_repair_required")),
+        failure_field="reason",
+    )
     return readback

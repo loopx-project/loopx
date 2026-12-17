@@ -154,7 +154,7 @@ export interface LoopxStatus {
 }
 
 /** Why no status is shown. The three states a person can tell apart. */
-export type LoopxStatusFailure = { kind: 'not-connected' } | { kind: 'unavailable'; detail: string } | { kind: 'bad-data'; detail: string };
+export type LoopxStatusFailure = { kind: 'not-connected' } | { kind: 'unavailable'; detail: string; retryable?: boolean } | { kind: 'bad-data'; detail: string };
 
 export type LoopxStatusState =
   | { state: 'loading' }
@@ -535,27 +535,50 @@ async function addGoalActivity(goals: LoopxGoal[], host: string, headers: Record
 }
 
 /** Fetch and classify. 404 means the proxy is not serving the core yet; that is a state, not an error. */
-export async function fetchLoopxStatus(options: { url?: string; token?: string; hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxStatus> {
+export async function fetchLoopxStatus(options: {
+  url?: string; token?: string; hostId?: string | null; signal?: AbortSignal;
+  directoryRead?: string;
+  onDirectory?: (status: LoopxStatus) => void;
+} = {}): Promise<LoopxStatus> {
   const headers: Record<string, string> = {};
   if (options.token) headers.Authorization = `Bearer ${options.token}`;
   const activityPath = loopxApiPath('/api/loopx/goal-surfaces', options.hostId);
-  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), { headers, signal: options.signal, priority: 'low' });
+  // Fetch can fail before headers or while consuming the body. Keep this
+  // classification local to I/O so malformed data never enables recovery.
+  const readFailed = (error: unknown): never => {
+    options.signal?.throwIfAborted();
+    if (error instanceof TypeError) throw new LoopxStatusError('unavailable', error.message, true);
+    throw error;
+  };
+  const response = await fetch(options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId), {
+    headers: options.directoryRead ? { ...headers, 'X-LoopX-Directory-Read': options.directoryRead } : headers,
+    signal: options.signal, priority: 'low',
+  }).catch(readFailed);
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 401) throw new LoopxStatusError('unavailable', 'the LoopX core rejected the token');
   if (response.status === 502) {
     // The proxy's own word for "the Python service is down"; keep it, it says more than the status code.
     const body = await response.json().catch(() => null);
-    throw new LoopxStatusError('unavailable', body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : 'the LoopX core service is down');
+    const detail = body && typeof body === 'object' && 'error' in body
+      ? String((body as { error: unknown }).error) : 'the LoopX core service is down';
+    throw new LoopxStatusError('unavailable', detail, true);
   }
-  if (!response.ok) throw new LoopxStatusError('unavailable', `status answered ${response.status}`);
+  if (!response.ok) throw new LoopxStatusError('unavailable', `status answered ${response.status}`, response.status >= 500);
   let status: LoopxStatus;
   try {
-    status = parseLoopxStatus(await response.json());
+    status = parseLoopxStatus(await response.json().catch(readFailed));
   } catch (error) {
     options.signal?.throwIfAborted();
+    if (error instanceof LoopxStatusError) throw error;
     throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error));
   }
-  if (!options.url) {
+  if (!options.url && status.goals.length) {
+    options.signal?.throwIfAborted();
+    if (options.onDirectory) {
+      options.onDirectory(status);
+      // Activity enriches rows in place. Never mutate the snapshot already shown.
+      status = { ...status, goals: status.goals.map(goal => ({ ...goal })) };
+    }
     // Older hubs may not serve local activity. The scoped Core rows remain usable.
     await addGoalActivity(status.goals, activityPath, headers, options.signal).catch(() => {});
     options.signal?.throwIfAborted();
@@ -564,13 +587,18 @@ export async function fetchLoopxStatus(options: { url?: string; token?: string; 
 }
 
 export class LoopxStatusError extends Error {
-  constructor(readonly kind: LoopxStatusFailure['kind'], detail: string) {
+  constructor(readonly kind: LoopxStatusFailure['kind'], detail: string, readonly retryable?: boolean) {
     super(detail);
   }
 }
 
 export function loopxFailureOf(error: unknown): LoopxStatusFailure {
-  if (error instanceof LoopxStatusError) return { kind: error.kind, detail: error.message };
+  if (error instanceof LoopxStatusError) {
+    if (error.kind === 'unavailable' && error.retryable) {
+      return { kind: error.kind, detail: error.message, retryable: true };
+    }
+    return { kind: error.kind, detail: error.message };
+  }
   return { kind: 'unavailable', detail: error instanceof Error ? error.message : String(error) };
 }
 

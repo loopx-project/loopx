@@ -75,6 +75,11 @@ def build_projection(monkeypatch, *, age=None, binding=False, status="open",
     ({"task_class": "continuous_monitor", "age": 1}, "monitoring"),
     ({"task_class": "continuous_monitor", "age": 48}, "monitoring"),
     ({"status": "deferred", "age": 1}, "waiting"),
+    ({"status": "deferred", "task_class": "continuous_monitor", "age": 1}, "waiting"),
+    ({"status": "deferred", "task_class": "blocker", "age": 1}, "waiting"),
+    ({"status": "deferred", "facts": {"lane": "live"}}, "executing"),
+    ({"status": "deferred", "facts": {"lane": "absent", "managed_session_active": True}}, "executing"),
+    ({"status": "deferred", "facts": {"lane": "foreign_host"}}, "unknown"),
     # Execution facts decide `executing` and `unknown`, whatever the Todo age.
     ({"age": 30, "facts": {"lane": "live"}}, "executing"),
     ({"age": 30, "facts": {"lane": "absent", "delegation_worker_active": True}}, "executing"),
@@ -130,6 +135,37 @@ def test_unrelated_blocked_activity_does_not_change_current_work(monkeypatch):
     assert row["current_todo"]["todo_id"] == "todo_peer"
     assert row["blocked_on"]["todo_id"] == "todo_blocked"
     assert row["state"] == "launchable"
+
+
+def test_deferred_todo_does_not_outrank_open_monitor_or_blocked(monkeypatch):
+    deferred_p0 = {
+        "todo_id": "todo_deferred_p0",
+        "goal_id": GOAL,
+        "role": "agent",
+        "claimed_by": "peer",
+        "status": "deferred",
+        "priority": "P0",
+        "task_class": "advancement_task",
+        "resume_when": "pr_merged:#42",
+        "updated_at": NOW.isoformat(),
+    }
+    packet, _ = build_projection(
+        monkeypatch,
+        task_class="continuous_monitor",
+        extra_todos=[deferred_p0],
+    )
+    row = packet["agents"][0]
+    assert row["current_todo"]["todo_id"] == "todo_peer"
+    assert row["state"] == "monitoring"
+
+    blocked_packet, _ = build_projection(
+        monkeypatch,
+        status="blocked",
+        extra_todos=[deferred_p0],
+    )
+    blocked_row = blocked_packet["agents"][0]
+    assert blocked_row["current_todo"]["todo_id"] == "todo_peer"
+    assert blocked_row["state"] == "blocked"
 
 
 # --- facts collected from the real runtime layout ---------------------------

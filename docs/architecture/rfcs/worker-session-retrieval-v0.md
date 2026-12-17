@@ -305,7 +305,7 @@ A backend implements a read-only `SessionRetrievalProvider` SPI receiving a vali
 
 Three candidate provider profiles (none privileged in the core contract, and **at most one historical-index provider active per `(scope, source_class)` route** so competing index rules never execute concurrently on one query):
 
-1. **Workbench daemon / SQLite profile**: wraps the daemon's opt-in unit-scoped session store, incremental sequence watermark, and CJK/ASCII gram index (`local_indexed_history` + `live_host_observation`), keeping socket credentials out of LoopX state and preserving the baseline SQLite schema untouched until explicitly enabled.
+1. **Workbench daemon / SQLite profile**: wraps the daemon's opt-in unit-scoped session store, incremental sequence watermark, and compact turn summaries with Unicode substring matching (`local_indexed_history` + `live_host_observation`), keeping socket credentials out of LoopX state and preserving the baseline SQLite schema untouched until explicitly enabled.
 2. **Host session-adapter profile**: resolves host-local `(goal_id, agent_id, todo_id, binding_ref)` session bindings and returns bounded, redacted excerpts (`live_host_observation`) without exposing local filesystem paths.
 3. **Out-of-process external historical-index profile (e.g., `packages/loopx-obelisk` / OpenViking, default-off)**: may plug into `SessionRetrievalProvider` for `local_indexed_history` or `external_historical_recall` strictly via an **out-of-process CLI JSON / protocol boundary** (never reading external `.obelisk` SQLite files directly, never sharing SQLite schemas, and never vendoring AGPL-3.0 code into LoopX, per [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) §3 and [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)). Each side owns its own SQLite storage while unifying only the SPI input/output contract. Regardless of which provider answers, the LoopX policy layer uniformly enforces `worker_session_scope_v0` (never widening teammate inspection into full cross-task archive access), preview-first gating, output caps (420 chars/hit, 3.4k chars/search, 8k max `read_slice`), redaction, receipts, `session_ref` deduplication, and single-provider routing per source class.
 
@@ -348,6 +348,35 @@ This proposal is purely additive and default-off. No existing schema, file store
 - **Default-off storage hygiene:** Disabled providers must not create derived index tables, mutate existing host/Workbench SQLite schemas, or inject prompt hints until explicitly opted in.
 - **Explicit coverage degradation & uptake measurement:** Stale indexes, unindexed backlogs, or missing lineage fields surface `coverage_state=partial`, `stale_index`, or `unauthorized_source` rather than pretending `no_matches` means no work occurred. Milestone M2 evaluations must track caller **uptake rate** alongside dead-end repetition and token/call cost.
 - **Read-only diagnostics:** Future Milestone M1 providers must expose a side-effect-free `doctor` check verifying provider reachability and scope enforcement without modifying sessions or spending quota.
+
+### Workbench manual retrieval candidate
+
+The daemon's built-in `workbench-session-store` serves Controller → Worker and Agent Handoff. Set `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` on the daemon and restart it. Set it to `0` and restart to disable. With the variable absent, the hub preference applies and defaults off. In an authorized Goal main conversation, run the following commands, substituting the returned references.
+
+```sh
+loopx-context session locate --scope workers
+loopx-context session locate --scope workers --execute
+loopx-context session timeline --binding-ref "$BINDING_REF" --execute
+loopx-context session search --binding-ref "$BINDING_REF" --exit-code 1 --execute
+loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
+```
+
+- For a handoff use `--scope handover` on every call. Recheck authorization and the snapshot ceiling on each read. The native `session REF operation` route retains its own credentials. Never retry a denied call on the other route.
+- Each timeline row and search hit carries its own target, session and event references. Use the row’s `binding_ref` when present, otherwise its `session_ref`, together with its `event_ref`. Exit-only searches can link directly to a tool. Combined filters apply to the whole turn and may match different tools, so expand the turn to verify the relationship. A zero-result `budget_truncated` receipt is inconclusive. Narrow the scope or resume indexing before concluding that evidence is absent. A tool reference returns only that tool, even when several exits occur in one turn. An unknown tool yields no content. If `read-slice` returns `partial` and `budget_truncated` without a slice, repeat the same authorized request at the same offset to finish scanning. Continue with the returned `next_offset` until null, keeping the reference fixed. For an oversized fixed turn, a partial slice reports the retained prefix length in `total_chars`. When `next_offset` is null but `truncated` is true, narrow to a tool reference to read omitted output. A positive page budget is only capped from above. Restart live reads if the underlying output changes.
+- A successful rerun is advisory evidence. Revalidate against the current revision before closing a failure. An active retry, unrelated success or missing numeric exit cannot establish a successful rerun.
+- Enabled Workbench dispatches, supervised retries and rework record an opaque binding at launch. The dispatch task is the request. A digest of the task criteria and submitted prompt identifies its revision. The session generation identifies the observed host session at admission, or a fresh launch epoch when no native ID exists. Each admission receives its own attempt ID. These are Workbench identities. They do not certify an external Core attempt or later native resumption.
+- Use the selected `binding_ref` from `locate` for every page. A unique `session_ref` plus `session_generation` can also select an attempt. Disambiguate with `--attempt-id` when a generation has multiple attempts. An ambiguous thread read returns `multiple_bindings`. Narrow a truncated discovery with a target or `--request-id`. Mismatched selectors, Goal lifetime changes and out-of-snapshot bindings must fail before reading content.
+- The admission table stores identifiers, digests and model metadata locally, with cascading deletion alongside the task or thread. Retrieval never backfills prior launches. Unverified historical threads retain `partial` coverage. Disabling retrieval leaves prior local records in place. Automatic retrieval remains off pending independent evaluation.
+
+#### Same-Goal peer lookup
+
+In Workbench, attach the source conversation as a reference to the receiving Goal conversation. With retrieval enabled, use `loopx-context session locate --scope peers --execute` there. Continue with `session search --scope peers --session-ref "$SESSION_REF" --query TEXT --execute`, keeping the peer scope and any selected binding on every page. A grant in the other direction is independent. No leader or Team collaboration toggle is required.
+
+Both conversations must have a current Workbench or Core binding to the same Goal and nonempty instance ID. The Goal socket authenticates the reader. Only directly referenced sources are eligible, with the existing snapshot ceiling or live pointer semantics. No implicit access to siblings, ancestors, forks, or unrelated workers. A changed lifetime invalidates a prior peer lookup. A quoted message alone grants no thread access.
+
+#### Query costs and coverage
+
+Keep incremental structured indexing for repeated cross-turn queries. Filter authorized summaries by literal terms before limiting candidates. Workbench maintains no separate character postings. Words such as “passed” in assistant prose confer no ranking bonus. A short completed turn beyond the current scan window can be read directly by sequence without advancing the historical watermark. Stream replacements and long turns retain bounded incremental replay. A partial miss does not prove absence.
 
 ## 11. Normative delivery plan
 

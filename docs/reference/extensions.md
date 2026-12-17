@@ -362,6 +362,24 @@ the probe runs shows in the result as well as in `list`. Activation state contai
 validated manifest snapshots and revision ids in the private LoopX runtime
 root; it does not contain provider output or credentials.
 
+A disabled extension still declares its capabilities. Before switching to a
+Core that predates a declaration, remove the corresponding registration while
+the current CLI is available. Keep the reviewed manifest and follow the
+capability's instructions for removing any incompatible settings first.
+
+```sh
+loopx extension disable example-provider --execute
+loopx extension uninstall example-provider
+loopx extension uninstall example-provider --execute
+```
+
+The preview identifies the registered revision. Execution rechecks that the
+extension is disabled under the state lock. It removes that entry, including
+its revision history and doctor proofs. The command never runs the provider,
+uninstalls a package, deletes private data or revokes separate machine grants.
+Review retained grants before reinstalling. Use `extension install` with the
+reviewed manifest to register the provider again.
+
 Standalone extensions use the same managed command shape as built-in
 capabilities: LoopX accepts a bounded request, previews by default, executes
 only with `--execute`, and returns a structured receipt. The v0 invocation
@@ -850,8 +868,9 @@ questions in order:
    independent product contract. If an existing
    capability already owns that contract, add the implementation to
    `loopx/capabilities/<existing-capability>/` instead of creating a sibling.
-2. **Must LoopX core always ship and maintain the implementation?** If yes, it
-   may be a built-in capability. A new built-in needs a stable id, a real
+2. **Which installation must supply it?** Check [distribution ownership](../development/README.md#distribution-ownership)
+   before moving an import or shared helper. A built-in capability can ship
+   its implementation in an optional wheel. A new built-in needs a stable id, a real
    entrypoint or protocol call site, focused validation, and catalog
    registration.
 3. **Does the implementation need independent installation, enablement,

@@ -156,6 +156,17 @@ def _original_route(root, row, session_id, channel_id, source_store):
     return is_source_chat_host(root, route, source_store)
 
 
+def _return_replies(request, state, statuses):
+    """Join delivery times to validated revisions from this same Inbox read."""
+    if "request_control" not in request:
+        return statuses
+    revisions = {row["result_key"]: row["request_revision"] for row in state.get("result_revisions") or []}
+    return [
+        {**reply, "request_revision": revisions.get(reply.get("result_key", reply["phase"]))}
+        for reply in statuses
+    ]
+
+
 def query(
     root,
     registry_path,
@@ -299,7 +310,7 @@ def query(
                 item["linked_activity"] = work["linked_activity"]
             if work["evidence_unavailable"]:
                 item["evidence_unavailable"] = True
-            item["return_replies"] = return_statuses
+            item["return_replies"] = _return_replies(row, state, return_statuses)
             if owner_scope:
                 item["decision"]["reason"] = decision.get("reason")
             else:
@@ -328,10 +339,6 @@ def query(
                     item["request_control"] = None
                     item["read"] = {"status": "unavailable", "at": None}
                     item["decision"] = {"status": "unavailable", "at": None}
-                revisions = controlled.get("result_revisions")
-                for reply in item["return_replies"]:
-                    key = reply.get("result_key", reply["phase"])
-                    reply["request_revision"] = next((value["request_revision"] for value in revisions or [] if value["result_key"] == key), None)
             projected.append(item)
     return {
         "source": "manager_context_receipts_and_core_todos",
@@ -490,7 +497,8 @@ def record_followup(root, registry, *, session, request, scope, source_store):
                    "decision": current.get("decision") or {"status": decision.get("decision"), "at": decision.get("decided_at")},
                    "request_revision": current.get("request_revision"), "request_control": state.get("request_control_view"),
                    "inbox_state": state.get("kind"), "agenda": facts["agenda_items"][0],
-                   "remaining_work": state.get("remaining_work"), "return_replies": facts["return_items"][0]}
+                   "remaining_work": state.get("remaining_work"),
+                   "return_replies": _return_replies(original, state, facts["return_items"][0])}
             goals = [{"goal_id": goal_id, "attention": [item for item in core.values() if item]}]
             observation = _observe_delegations(root, session, [row], _now(), {}, goals)
             if not any(item.get("followup_key") == key and item.get("auto_nudge_eligible") is True

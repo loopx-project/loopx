@@ -1,0 +1,20 @@
+{
+  "removal": {
+    "extend_scope": false,
+    "before_change": true,
+    "during_change": false,
+    "blocked_publications": 0,
+    "after_restore": true,
+    "publications": 1,
+    "replay_publications": 0
+  },
+  "replacement": {
+    "extend_scope": true,
+    "before_change": true,
+    "during_change": false,
+    "blocked_publications": 0,
+    "after_restore": true,
+    "publications": 1,
+    "replay_publications": 0
+  }
+}

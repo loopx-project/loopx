@@ -121,7 +121,7 @@ test('peekCachedPage separates tab memory from persisted storage and watchHistor
   // Fresh Api instance (simulating F5 reload): memory is empty, storage hits synchronously.
   let fetchCalls = 0;
   const freshApi = {
-    demo: false,
+    demo: false, ownsLoginCache: true,
     host: null,
     historyPage: async (): Promise<HistoryPage> => {
       fetchCalls++;
@@ -164,7 +164,7 @@ test('watchHistory evicts stale storage entry on 404', async () => {
   assert.ok(cachedHistoryPage(null, id));
 
   const api = {
-    demo: false,
+    demo: false, ownsLoginCache: true,
     host: null,
     historyPage: async (): Promise<HistoryPage> => {
       throw new ApiError('thread not found', {}, 404);
@@ -182,8 +182,8 @@ test('watchHistory evicts stale storage entry on 404', async () => {
 });
 
 test('forgetStoredHistoryPage isolates hosts and removes both chain variants', async () => {
-  const apiLocal = { demo: false, host: null, historyPage: async () => makePage('same-id', 1) } as unknown as Api;
-  const apiRemote = { demo: false, host: 'mac', historyPage: async () => makePage('same-id', 9) } as unknown as Api;
+  const apiLocal = { demo: false, ownsLoginCache: true, host: null, historyPage: async () => makePage('same-id', 1) } as unknown as Api;
+  const apiRemote = { demo: false, ownsLoginCache: true, host: 'mac', historyPage: async () => makePage('same-id', 9) } as unknown as Api;
   await historyPage(apiLocal, 'same-id', undefined, undefined, false);
   await historyPage(apiLocal, 'same-id', undefined, undefined, true);
   await historyPage(apiRemote, 'same-id', undefined, undefined, false);

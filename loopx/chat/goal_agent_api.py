@@ -98,6 +98,12 @@ def handle_register_goal_agent(handler: Any) -> None:
     )
 
 
+def managed_history_query(handler: ChatRequestHandler) -> dict[str, list[str]]:
+    """Map the exact member's opening preference to the standard history reader."""
+    limits = handler.headers.get_all("X-LoopX-Managed-History-Limit", [])
+    return {"message_limit": limits, "message_order": ["tail"]} if limits else {}
+
+
 def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str, list[str]]) -> None:
     # Agent registration is distinct from the executor's agent_id. Reuse Core's exact identity admission.
     from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity

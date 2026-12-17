@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { imagePathNote } from '../src/attachments.js';
+import { CodexAppServerAdapter } from '../src/adapters/codex.js';
+import { Store } from '../src/store.js';
+import { Workdirs } from '../src/workdirs.js';
+import { ThreadManager } from '../src/threads.js';
+import { AttachmentStore, imagePathNote } from '../src/attachments.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
 import { HttpError } from '../src/errors.js';
@@ -23,9 +27,12 @@ let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: bo
 const sessionId = '5'.repeat(32);
 let server: Server;
 let core: URL;
-const agy = { agent_id: 'agy-cli', adapter_kind: 'oar_runtime', source: 'builtin_oar', trust_scope: 'unrestricted_native',
+const oarEndpoint = (agent_id: string) => ({
+  agent_id, adapter_kind: 'oar_runtime', source: 'builtin_oar', trust_scope: 'unrestricted_native',
   managed_session_supported: true, managed_unrestricted_available: true, available: false, tool_calls: true,
-  unavailable_reason: 'oar_read_only_unavailable' };
+  unavailable_reason: 'oar_read_only_unavailable',
+});
+const agy = oarEndpoint('agy-cli');
 let endpoint = agy;
 let mode = 'confirmed';
 
@@ -36,15 +43,17 @@ before(async () => {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
     const send = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     const url = req.url ?? '';
-    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint,
+    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint, oarEndpoint('pi'), oarEndpoint('opencode'),
       { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
     if (url.startsWith('/api/chat/sessions')) {
-      const goal_id = [...proposals.values()].at(-1).normalized_parameters.goal_id;
-      if ([...proposals.values()].at(-1).normalized_parameters.agent_id === 'agy-cli') {
-        const member = [...proposals.values()].at(-1).normalized_parameters.managed_agent_id ?? 'agy-cli';
+      const latestParams = [...proposals.values()].at(-1).normalized_parameters;
+      const goal_id = latestParams.goal_id;
+      const oarExecutor = ['agy-cli', 'pi', 'opencode'].includes(latestParams.agent_id) ? latestParams.agent_id : null;
+      if (oarExecutor) {
+        const member = latestParams.managed_agent_id ?? oarExecutor;
         const address = { session_id: sessionId, managed_agent_id: member, goal_id, goal_instance_id: 'v1' };
-        const session = { ...address, updated_at: 'initial', channel_id: 'agent.' + member, agent_id: 'agy-cli',
-          executor_endpoint_id: mode === 'replacement' ? 'codex' : 'agy-cli', session_mode: 'managed_runtime',
+        const session = { ...address, updated_at: 'initial', channel_id: 'agent.' + member, agent_id: oarExecutor,
+          executor_endpoint_id: mode === 'replacement' ? 'codex' : oarExecutor, session_mode: 'managed_runtime',
           agent_model_id: 'gemini', agent_reasoning_effort: null, continue_goal: receiver.enabled, status: 'ready', active_turn_id: null };
         const ok = { ...address, ok: true };
         if (url.startsWith('/api/chat/sessions?') && mode === 'offline') return send(503, { ok: false });
@@ -59,10 +68,10 @@ before(async () => {
             required_mode: 'unrestricted_explicit', adapter_mode: mode === 'unverified' ? null : 'unrestricted_explicit' } }] : [] });
         if (url === '/api/chat/sessions') {
           receiver.opens++;
-          assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'agy-cli', managed_agent_id: member,
+          assert.deepEqual(body, { mode: 'new', goal_id, agent_id: oarExecutor, managed_agent_id: member,
             if_no_managed_session: { goal_instance_id: 'v1', subscription_slot: null }, agent_model_id: 'gemini' });
           return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', session,
-            agent_id: 'agy-cli', agent_model_id: 'gemini' });
+            agent_id: oarExecutor, agent_model_id: 'gemini' });
         }
         if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200,
           { ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session });
@@ -176,9 +185,9 @@ function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Man
   return Object.assign(m, { api });
 }
 
-function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean; global?: boolean; bindFailure?: 'exit' | 'readback' } = {}) {
-  const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), opts.global ? 'registry.global.json' : 'registry.json');
-  writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+function harness(fail: Manager['fail'] = 'none', opts: { dirs?: Workdirs; registry?: string; dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean; global?: boolean; bindFailure?: 'exit' | 'readback' } = {}) {
+  const registry = opts.registry ?? join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), opts.global ? 'registry.global.json' : 'registry.json');
+  if (!opts.registry) writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
     coordination: { registered_agents: ['codex', 'writer'] }, bindFailure: opts.bindFailure,
     ...(opts.automaticContext ? { policy: { context_strategy: { mode: 'auto' } } } : {}) }] }));
   const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
@@ -191,7 +200,7 @@ function harness(fail: Manager['fail'] = 'none', opts: { dataDir?: string; manag
       ['agy-other', { id: 'agy', capabilities: { permissionModes: [] } }],
       ['codex-custom', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
       ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
-    dirs: { all: () => [root] } as never,
+    dirs: opts.dirs ?? new Workdirs([root]),
     cli,
   });
   const manager = opts.manager ?? fakeManager(fail);
@@ -301,6 +310,49 @@ test('pictures a launch carries go with its first message for an agent that read
   assert.ok(blind.sent[0]!.text.endsWith(imagePathNote(blind.stored.images)), 'with where the pictures are kept');
 });
 
+test('one join intent survives overlapping attempts, lost responses and restart', async () => {
+  const { service, threads, turns, manager, cli, dataDir } = harness();
+  Object.assign(manager.api as object, { threadView: (id: string) => threads.find(t => t.id === id) });
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'join-attempt-0001', text: 'Review' };
+  await rejects(service.join({ ...input, clientRequestId: '' }), 400);
+  await rejects(service.join({ ...input, cwd: other }), 409, 'workspace_mismatch');
+  const results = await Promise.allSettled([service.join(input), service.join(input)]);
+  const first = results.find(r => r.status === 'fulfilled');
+  assert.ok(first && first.value.turnId);
+  for (const r of results) {
+    if (r.status === 'fulfilled') assert.deepEqual(r.value, first.value);
+    else assert.equal(r.reason.details.code, 'join_unconfirmed');
+  }
+  const restart = harness('none', { manager, dataDir, registry: cli.registry }).service;
+  assert.deepEqual(await restart.join(input), first.value);
+  assert.deepEqual(turns, [first.value.threadId]);
+  assert.equal(threads.length, 1);
+  assert.equal(JSON.parse(readFileSync(cli.registry, 'utf8')).goals[0].coordination.thread_agent_bindings.length, 1);
+  for (const change of [{ text: 'Other' }, { agent: 'codex-custom' }, { managedAgentId: 'writer' }, { model: 'other' }]) {
+    await rejects(restart.join({ ...input, ...change }), 409, 'join_unconfirmed');
+  }
+  await rejects(restart.join({ ...input, permission: 'full_access' }), 409, 'permission_mismatch');
+  await rejects(restart.join({ ...input, cwd: other }), 409, 'workspace_mismatch');
+  const next = await restart.join({ ...input, clientRequestId: 'join-attempt-0002' });
+  assert.notEqual(next.threadId, first.value.threadId);
+  restart.bindings.delete(first.value.threadId);
+  await rejects(restart.join(input), 409, 'join_binding_changed');
+  assert.equal(threads.length, 2);
+  assert.deepEqual(turns, [first.value.threadId, next.threadId]);
+});
+
+test('an interrupted first turn never authorizes another join', async () => {
+  for (const failure of ['before', 'after'] as const) {
+    const { service, manager, cli, dataDir } = harness(failure);
+    const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'join-interrupted', text: 'Review' };
+    await assert.rejects(service.join(input), /agent offline|daemon stopped/);
+    const restart = harness('none', { manager, dataDir, registry: cli.registry }).service;
+    await rejects(restart.join(input), 409, 'join_unconfirmed');
+    assert.equal(manager.threads.length, 1);
+    assert.equal(manager.turns.length, failure === 'before' ? 0 : 1);
+  }
+});
+
 test('each joined Workbench thread is recorded under the matching registered Goal agent', async () => {
   const { service, cli } = harness('none', { global: true });
   const first = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
@@ -348,6 +400,234 @@ test('a missing registry blocks workspace verification, but losing Core after cr
     assert.equal(result.coreBinding.status, 'unavailable');
     assert.equal(result.coreBinding.reason, reason);
     assert.equal(service.bindings.get(result.threadId)?.goalId, 'g-a');
+  }
+});
+
+test('a join after Stop cannot use an active status read started by the Goal bar before Stop', async () => {
+  const { service, cli, threads, turns } = harness();
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'after-stop-retry', text: 'Review' };
+  const original = await service.join({ goalId: input.goalId, agent: input.agent });
+  const active = cli.command;
+  const previous = service.goal(original.threadId, true);
+  // Stopped Goals are still registered but no longer appear in the attention queue.
+  const stopped = { goal_filter: input.goalId, attention_queue: { items: [] },
+    run_history: { goals: [{ id: input.goalId, registry_member: true, activation_state: 'stopped' }] } };
+  cli.command = [process.execPath, '-e', `
+    if (process.argv.includes('status')) console.log(JSON.stringify(${JSON.stringify(stopped)}));
+    else import(require('node:url').pathToFileURL(process.argv[1]));
+  `, '--', active[1]!];
+  await rejects(service.join(input), 409, 'goal_not_active');
+  assert.equal((await previous).freshness, 'fresh');
+  assert.equal(threads.length, 1);
+  assert.deepEqual(turns, []);
+  cli.command = active;
+  const resumed = await service.join(input);
+  assert.equal(threads.length, 2);
+  assert.deepEqual(turns, [resumed.threadId]);
+});
+
+test('a moved Goal cannot lend its previous workspace, member or permission to a new join', async () => {
+  const { service, cli, threads, turns } = harness();
+  const original = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
+  service.bindings.update(original.threadId, { permission: 'workspace_auto', goalInstanceId: 'old' });
+  const registry = JSON.parse(readFileSync(cli.registry, 'utf8'));
+  registry.goals[0].repo = other;
+  writeFileSync(cli.registry, JSON.stringify(registry));
+
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'moved-goal-attempt' };
+  await rejects(service.join({ ...input, permission: 'workspace_auto', text: 'Review' }), 409, 'permission_mismatch');
+  assert.deepEqual(turns, []);
+  assert.equal(threads.length, 1);
+  const opened = await service.join(input);
+  const binding = service.binding(opened.threadId)!;
+  assert.equal(opened.workspace, other);
+  assert.equal(opened.permission, 'read_only');
+  assert.equal(binding.managedAgentId, null);
+  assert.equal(binding.goalInstanceId, null);
+  assert.equal(service.binding(original.threadId)?.permission, 'workspace_auto');
+});
+
+test('a permission reduction during Core lookup takes effect before a join reserves its request', async () => {
+  const { service, threads, turns } = harness();
+  const original = await service.join({ goalId: 'g-a', agent: 'codex' });
+  service.bindings.update(original.threadId, { permission: 'workspace_auto' });
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'permission-race-1', text: 'Review' };
+  const pending = service.join({ ...input, permission: 'workspace_auto' });
+  await service.setGoalPermission('g-a', { permission: 'read_only', threadId: original.threadId,
+    expectedPermission: 'workspace_auto', goalInstanceId: null });
+  await rejects(pending, 409, 'permission_mismatch');
+  assert.deepEqual(turns, []);
+  assert.equal(threads.length, 1);
+  const joined = await service.join(input);
+  assert.equal(joined.permission, 'read_only');
+  assert.deepEqual(turns, [joined.threadId]);
+});
+
+function joinHarness(dirs = new Workdirs([root])) {
+  const { service, dataDir, cli } = harness('none', { dirs });
+  const adapter = new CodexAppServerAdapter(['fixture']);
+  const store = new Store(dataDir);
+  const manager = new ThreadManager(store, new Map([['codex', adapter]]), dirs, new AttachmentStore(dataDir));
+  manager.loopx = service;
+  service.attach(manager);
+  return { service, cli, adapter, manager, store };
+}
+
+test('a newer registry stop blocks both a new join and replay of its receipt', async () => {
+  const { service, cli, manager, store } = joinHarness();
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'registry-stop-retry' };
+  // The status fixture still reports an active Goal. Only the later root lookup sees Stop.
+  const setActivation = (activation_state: string) => {
+    const registry = JSON.parse(readFileSync(cli.registry, 'utf8'));
+    registry.goals[0].activation_state = activation_state;
+    writeFileSync(cli.registry, JSON.stringify(registry));
+  };
+  try {
+    setActivation('stopped');
+    await rejects(service.join(input), 409, 'goal_not_active');
+    assert.equal(store.listThreads().length, 0);
+    assert.deepEqual(service.bindings.threadsOf(input.goalId), []);
+    setActivation('active');
+    const joined = await service.join(input);
+    setActivation('stopped');
+    await rejects(service.join(input), 409, 'goal_not_active');
+    setActivation('active');
+    assert.deepEqual(await service.join(input), joined);
+    assert.deepEqual(store.listThreads().map(t => t.id), [joined.threadId]);
+  } finally {
+    await manager.shutdown();
+    store.close();
+  }
+});
+
+test('a failed catalog lookup allows the same join to retry, but an uncertain store write does not', async () => {
+  const { service, cli, adapter, manager, store } = joinHarness();
+  const input = { goalId: 'g-a', agent: 'codex', model: 'example', clientRequestId: 'catalog-join-retry' };
+  try {
+    const before = readFileSync(cli.registry, 'utf8');
+    let lookups = 0;
+    adapter.models = async () => {
+      if (++lookups === 1) throw new Error('catalog offline');
+      return [{ id: 'example', name: 'Example' }];
+    };
+    await assert.rejects(service.join(input), /catalog offline/);
+    assert.equal(store.listThreads().length, 0);
+    assert.deepEqual(service.bindings.threadsOf(input.goalId), []);
+    assert.equal(readFileSync(cli.registry, 'utf8'), before);
+    const retry = await service.join(input);
+    assert.deepEqual(await service.join(input), retry);
+    assert.equal(lookups, 2);
+    assert.deepEqual(store.listThreads().map(t => t.id), [retry.threadId]);
+
+    const create = store.createThread.bind(store);
+    store.createThread = record => {
+      create(record);
+      throw new Error('store acknowledgement lost');
+    };
+    const unknown = { ...input, clientRequestId: 'uncertain-store-join' };
+    await assert.rejects(service.join(unknown), /store acknowledgement lost/);
+    await rejects(service.join(unknown), 409, 'join_unconfirmed');
+    assert.equal(lookups, 3);
+    assert.equal(store.listThreads().length, 2);
+    assert.deepEqual(service.bindings.threadsOf(input.goalId), [retry.threadId]);
+  } finally {
+    await manager.shutdown();
+    store.close();
+  }
+});
+
+test('removing a project during model discovery prevents a Goal join until the directory is restored', async () => {
+  const dirs = new Workdirs([]);
+  const { service, cli, adapter, manager, store } = joinHarness(dirs);
+  const input = { goalId: 'g-a', agent: 'codex', model: 'example', clientRequestId: 'removed-project-retry' };
+  try {
+    manager.addWorkdir(granted);
+    const before = readFileSync(cli.registry, 'utf8');
+    let lookups = 0;
+    adapter.models = async () => {
+      if (++lookups === 1) manager.removeWorkdir(granted);
+      return [{ id: 'example', name: 'Example' }];
+    };
+    await rejects(service.join(input), 400, 'workspace_not_granted');
+    assert.equal(lookups, 1);
+    assert.deepEqual(store.listThreads(), []);
+    assert.deepEqual(service.bindings.threadsOf(input.goalId), []);
+    assert.equal(readFileSync(cli.registry, 'utf8'), before);
+
+    manager.addWorkdir(granted);
+    const retry = await service.join(input);
+    assert.equal(retry.permission, 'read_only');
+    assert.deepEqual(await service.join(input), retry);
+    assert.equal(lookups, 2);
+    assert.deepEqual(store.listThreads().map(t => t.id), [retry.threadId]);
+  } finally {
+    await manager.shutdown();
+    store.close();
+  }
+});
+
+test('a Goal join cannot follow a replacement directory to another allowed project', async () => {
+  const { service, cli, adapter, manager, store } = joinHarness();
+  try {
+    const project = mkdtempSync(join(root, 'joining-'));
+    const registry = JSON.parse(readFileSync(cli.registry, 'utf8'));
+    registry.goals[0].repo = project;
+    writeFileSync(cli.registry, JSON.stringify(registry));
+    adapter.models = async () => {
+      renameSync(project, project + '-old');
+      symlinkSync(other, project, 'junction');
+      return [{ id: 'example', name: 'Example' }];
+    };
+    await rejects(service.join({ goalId: 'g-a', agent: 'codex', model: 'example' }), 409, 'workspace_mismatch');
+    assert.deepEqual(store.listThreads(), []);
+    assert.deepEqual(service.bindings.threadsOf('g-a'), []);
+  } finally {
+    await manager.shutdown();
+    store.close();
+  }
+});
+
+test('joins recheck permissions and receiver after model discovery, before storing a thread', async () => {
+  for (const { permission, drift } of [
+    { permission: 'workspace_auto', drift: null },
+    { permission: undefined, drift: null },
+    { permission: undefined, drift: { managedAgentId: 'writer' } },
+    { permission: undefined, drift: { goalInstanceId: 'replacement' } },
+  ]) {
+    const { service, cli, adapter, manager, store } = joinHarness();
+    try {
+      const base = { goalId: 'g-a', agent: 'codex' };
+      const original = await service.join(base);
+      const change = (expectedPermission: string, permission: string) => service.setGoalPermission('g-a', {
+        threadId: original.threadId, expectedPermission, permission,
+      });
+      await change('read_only', 'workspace_auto');
+      const before = readFileSync(cli.registry, 'utf8');
+      let lookups = 0;
+      adapter.models = async () => {
+        if (++lookups === 1) {
+          if (drift) service.bindings.update(original.threadId, drift);
+          else await change('workspace_auto', 'read_only');
+        }
+        return [{ id: 'example', name: 'Example' }];
+      };
+      const input = { ...base, model: 'example', clientRequestId: 'model-discovery-join' };
+      await rejects(service.join({ ...input, permission }), 409, drift ? 'join_binding_changed' : 'permission_mismatch');
+      assert.equal(lookups, 1);
+      assert.deepEqual(store.listThreads().map(t => t.id), [original.threadId]);
+      assert.deepEqual(service.bindings.threadsOf(base.goalId), [original.threadId]);
+      assert.equal(readFileSync(cli.registry, 'utf8'), before);
+      const retry = await service.join(input);
+      assert.equal(retry.permission, drift ? 'workspace_auto' : 'read_only');
+      assert.equal(service.binding(retry.threadId)?.managedAgentId, drift?.managedAgentId ?? null);
+      assert.equal(service.binding(retry.threadId)?.goalInstanceId, drift?.goalInstanceId ?? null);
+      assert.deepEqual(await service.join(input), retry);
+      assert.equal(lookups, 2);
+      assert.equal(store.listThreads().length, 2);
+    } finally {
+      await manager.shutdown();
+      store.close();
+    }
   }
 });
 
@@ -850,4 +1130,54 @@ test('replaying an unrestricted launch checks the current receiver without wakin
   assert.equal(receiver.opens, 1);
   assert.equal(receiver.enables, 1);
   assert.deepEqual(turns, []);
+});
+
+test('pi and opencode default accounts support reviewed managed launch while named accounts stay excluded', async () => {
+  for (const agent of ['pi', 'opencode'] as const) {
+    mode = 'confirmed';
+    receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false };
+    const dataDir = mkdtempSync(join(tmpdir(), `loopx-oar-${agent}-`));
+    const manager = fakeManager();
+    const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), 'registry.json');
+    writeFileSync(registry, JSON.stringify({ goals: [] }));
+    const makeService = () => {
+      const svc = new LoopxService({
+        dataDir, core,
+        adapters: new Map([
+          [agent, { id: agent, capabilities: { permissionModes: [] } }],
+          [`${agent}-other`, { id: agent, capabilities: { permissionModes: [] } }],
+        ]) as never,
+        dirs: { all: () => [root] } as never,
+        cli: { command: [process.execPath, fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url))], registry },
+      });
+      svc.attach(manager.api as never);
+      return svc;
+    };
+    const service = makeService();
+    assert.equal(service.capabilities(true).find(a => a.agent === agent)?.reviewedLaunch?.executorId, agent);
+    assert.ok(!service.capabilities(true).find(a => a.agent === `${agent}-other`)?.reviewedLaunch);
+    assert.ok(!service.capabilities(false).some(a => a.reviewedLaunch));
+    const request = { agent, cwd: granted, permission: 'workspace_auto', objective: `Run ${agent} task`,
+      executionOwner: 'core_turn', unrestrictedExecutor: agent, model: 'gemini' };
+    await rejects(service.preview(request), 403);
+    await rejects(service.preview({ ...request, agent: `${agent}-other` }, undefined, true), 400);
+    await rejects(service.preview({ ...request, unrestrictedExecutor: undefined }, undefined, true), 400);
+    const { proposalId } = await service.preview(request, undefined, true);
+    const input = { ...request, proposalId };
+    const opened = await service.apply(input, true);
+    assert.equal(service.binding(opened.threadId)?.goalAgentId, agent);
+    assert.equal(service.binding(opened.threadId)?.managedAgentId, agent);
+    assert.equal(service.binding(opened.threadId)?.managedLaunch?.confirmed, true);
+    assert.equal(receiver.opens, 1);
+    assert.equal(receiver.enables, 1);
+    // Restart replay keeps owner & executor guards intact for non-agy reviewed executors.
+    const restart = makeService();
+    await rejects(restart.apply(input), 403);
+    await rejects(restart.apply({ ...input, unrestrictedExecutor: undefined }, true), 409);
+    await rejects(restart.apply({ ...input, agent: 'agy' }, true), 409);
+    const replay = await restart.apply(input, true);
+    assert.equal(replay.threadId, opened.threadId);
+    assert.equal(replay.reused, true);
+    assert.equal('delivery' in replay && replay.delivery === 'uncertain', false);
+  }
 });

@@ -387,6 +387,15 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
         install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
     )
 
+    record = next(site.glob("loopx_workspace-*.dist-info/RECORD"))
+    original = record.read_bytes()
+    record.write_bytes(original + b"loopx/broken\x00path.py,,\n")
+    assert not install_owner.builtin_capability_installed(
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
+    )
+    assert "package_fingerprint" not in manifest.release_runtime_identity()
+    record.write_bytes(original)
+
     bundle_manifest = site / "loopx/web/chat/bundle-manifest.json"
     bundle_manifest.unlink()
     assert all(p.as_posix() != "loopx/web/chat/bundle-manifest.json" for p in workspace.files or ())

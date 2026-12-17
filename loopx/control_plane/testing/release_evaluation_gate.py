@@ -13,7 +13,7 @@ from pathlib import Path
 from ...public_safe_text import find_private_text_match, find_public_safe_local_path
 from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.public_safety import validate_public_safe_value
-from .release_metadata import checkout_release_metadata
+from .release_metadata import checkout_release_metadata, read_release_json
 
 
 HORIZON_SCHEMA_VERSION = "loopx_commander_horizon_v0"
@@ -118,12 +118,12 @@ def _load_json_object(path: Path, *, label: str) -> dict[str, object]:
     if not path.is_file():
         raise ValueError(f"missing required {label} file: {path.name}")
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = read_release_json(path)
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"unreadable {label} JSON in {path.name}") from exc
     if not isinstance(loaded, dict):
         raise ValueError(f"{label} must be a JSON object")
-    return {str(k): v for k, v in loaded.items()}
+    return loaded
 
 
 def _as_float(value: object, *, field: str) -> float:
@@ -993,8 +993,8 @@ def _validate_source_and_git(
     *,
     expected_version: str,
     candidate_source: Mapping[str, object] | None,
-    repo_root: Path | None,
-    verify_git_tags: bool,
+    tag_repo: Path | None,
+    tag_objects: Mapping[tuple[str, str], str] | None,
     enforce_clean_gate: bool,
     issues: list[str],
 ) -> None:
@@ -1044,31 +1044,31 @@ def _validate_source_and_git(
         if enforce_clean_gate and candidate_source.get("git_dirty") is True:
             issues.append("candidate_source_git_dirty")
 
-    if verify_git_tags and repo_root is not None:
-        _verify_git_tag_objects(repo_root, tag=tag, commit=commit, tree=tree, issues=issues)
+    if tag_repo is not None:
+        objects = tag_objects if tag_objects is not None else _git_tag_objects(tag_repo, [tag])
+        for kind, expected in (("commit", commit), ("tree", tree)):
+            if objects.get((tag, kind)) != expected:
+                issues.append(f"git_tag_{kind}_mismatch:{tag}")
 
 
-def _verify_git_tag_objects(
-    repo_root: Path,
-    *,
-    tag: str,
-    commit: str,
-    tree: str,
-    issues: list[str],
-) -> None:
-    for ref, expected, code in (
-        (f"refs/tags/{tag}^{{commit}}", commit, f"git_tag_commit_mismatch:{tag}"),
-        (f"refs/tags/{tag}^{{tree}}", tree, f"git_tag_tree_mismatch:{tag}"),
-    ):
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", ref],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-        )
-        if proc.returncode != 0 or proc.stdout.strip().lower() != expected:
-            issues.append(code)
+def _git_tag_objects(repo_root: Path, tags: Sequence[str]) -> dict[tuple[str, str], str]:
+    """Resolve both peeled IDs in one Git process per audit, never across audits."""
+    # Only version tags can enter the line-delimited batch protocol.
+    keys = [
+        (tag, kind)
+        for tag in tags if tag.startswith("v") and _SEMVER_RE.fullmatch(tag[1:])
+        for kind in ("commit", "tree")
+    ]
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "--batch-check=%(objectname)"],
+        input="".join(f"refs/tags/{tag}^{{{kind}}}\n" for tag, kind in keys),
+        capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    rows = proc.stdout.splitlines()
+    if proc.returncode or len(rows) != len(keys):
+        return {}
+    # A missing object still occupies its own row.
+    return {key: oid for key, oid in zip(keys, rows, strict=True) if _HEX_SHA_RE.fullmatch(oid)}
 
 
 def _validate_major_promotion_gate(
@@ -1327,8 +1327,8 @@ def _validate_evaluation_against_specs(
     candidate_source: Mapping[str, object] | None = None,
     prior_evaluation: Mapping[str, object] | None = None,
     prior_major_for_gate: int | None = None,
-    repo_root: Path | None = None,
-    verify_git_tags: bool = False,
+    tag_repo: Path | None = None,
+    tag_objects: Mapping[tuple[str, str], str] | None = None,
     enforce_clean_gate: bool = True,
     disk_archived_specs: Mapping[str, _RubricSpec] | None = None,
 ) -> list[str]:
@@ -1347,8 +1347,8 @@ def _validate_evaluation_against_specs(
         evaluation,
         expected_version=expected_version,
         candidate_source=candidate_source,
-        repo_root=repo_root,
-        verify_git_tags=verify_git_tags,
+        tag_repo=tag_repo,
+        tag_objects=tag_objects,
         enforce_clean_gate=enforce_clean_gate,
         issues=issues,
     )
@@ -1499,8 +1499,7 @@ def validate_evaluation_document(
         candidate_source=candidate_source,
         prior_evaluation=prior_evaluation,
         prior_major_for_gate=prior_major_for_gate,
-        repo_root=repo_root,
-        verify_git_tags=verify_git_tags,
+        tag_repo=repo_root if verify_git_tags else None,
         enforce_clean_gate=enforce_clean_gate,
         disk_archived_specs=disk_specs,
     )
@@ -1623,8 +1622,6 @@ def validate_release_evaluation_gate(
                 candidate_source=None,
                 prior_evaluation=None,
                 prior_major_for_gate=None,
-                repo_root=None,
-                verify_git_tags=False,
                 enforce_clean_gate=parse_semver_tuple(prior_expected_ver) >= (2, 3, 0),
                 disk_archived_specs=disk_specs,
             )
@@ -1643,8 +1640,7 @@ def validate_release_evaluation_gate(
             candidate_source=None,
             prior_evaluation=None,
             prior_major_for_gate=None,
-            repo_root=repo_root,
-            verify_git_tags=verify_git_tags,
+            tag_repo=repo_root if verify_git_tags else None,
             enforce_clean_gate=parse_semver_tuple(parent_version) >= (2, 3, 0),
             disk_archived_specs=disk_specs,
         )
@@ -1668,8 +1664,7 @@ def validate_release_evaluation_gate(
             candidate_source=candidate_source,
             prior_evaluation=prior_eval,
             prior_major_for_gate=prior_major,
-            repo_root=repo_root,
-            verify_git_tags=verify_git_tags,
+            tag_repo=repo_root if verify_git_tags else None,
             enforce_clean_gate=True,
             disk_archived_specs=disk_specs,
         )
@@ -1773,6 +1768,8 @@ def validate_evaluation_ledger_tree(
     all_issues.update(parity_issues_by_file)
 
     prior_eval: Mapping[str, object] | None = None
+    tag_repo = repo_root if verify_git_tags else None
+    tag_objects = _git_tag_objects(tag_repo, [p.stem for p in history_files]) if tag_repo else None
     for path in history_files:
         version = path.stem.removeprefix("v")
         payload = _load_json_object(path, label=path.name)
@@ -1786,8 +1783,8 @@ def validate_evaluation_ledger_tree(
             candidate_source=None,
             prior_evaluation=prior_eval,
             prior_major_for_gate=None,
-            repo_root=repo_root,
-            verify_git_tags=verify_git_tags,
+            tag_repo=tag_repo,
+            tag_objects=tag_objects,
             enforce_clean_gate=parsed >= (2, 3, 0),
             disk_archived_specs=disk_specs,
         )
@@ -1811,8 +1808,6 @@ def validate_evaluation_ledger_tree(
             candidate_source=None,
             prior_evaluation=None,
             prior_major_for_gate=None,
-            repo_root=repo_root,
-            verify_git_tags=False,
             enforce_clean_gate=parse_semver_tuple(current_ver) >= (2, 3, 0),
             disk_archived_specs=disk_specs,
         )

@@ -9,7 +9,7 @@ AGENT_TURN_RECALL_SCHEMA_VERSION = "agent_turn_recall_v0"
 AGENT_TURN_RECALL_SURFACE_ID = "agent_workflow.turn_admission"
 RECALL_DISTRIBUTION = "loopx-capability-agent-turn-recall"
 RECALL_INSTALL_HINT = f"Install the matching {RECALL_DISTRIBUTION} wheel in this Core environment."
-RECALL_MODULES = (f"{__package__}.cli", f"{__package__}.core")
+RECALL_MODULES = (f"{__package__}.cli", f"{__package__}.core", f"{__package__}.turn_memory")
 
 
 def inspect_agent_turn_recall_distribution(

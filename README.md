@@ -13,7 +13,7 @@ Keep working in your agent or let LoopX run the next turn. Open **[Workbench](ap
 
 [![Local-first state](https://img.shields.io/badge/local--first-state-brightgreen.svg)](docs/public-private-boundary.md) [![Loop Agents](https://img.shields.io/badge/status-loop%20agents%20supported-brightgreen.svg)](docs/product/release-readiness.md) [![GitHub contributors](https://img.shields.io/github/contributors-anon/loopx-project/loopx?color=blue)](https://github.com/loopx-project/loopx/graphs/contributors) [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/XmGgQyCFZd) [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/loopx-project/loopx)
 
-[Get started](#quick-start) · [Why LoopX](#why-loopx) · [24/7 Always-On](#always-on-agents) · [See it in action](#see-loopx-in-action) · [Evidence](#evidence) · [Contribute](#contributing) · [Docs](https://loopx-project.github.io/loopx/docs/) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
+[Get started](#quick-start) · [Why LoopX](#why-loopx) · [24/7 Always-On](#always-on-agents) · [See it in action](#see-loopx-in-action) · [Evidence](#evidence) · [Contribute](#contributing) · [Website](https://loopx-project.github.io/loopx/) · [Docs](https://loopx-project.github.io/loopx/docs/) · [Blog](https://loopx-project.github.io/loopx/blog/) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
 </div>
 
@@ -67,6 +67,7 @@ run? [Choose a task below](#try-loopx).
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
+- **2026-12-15 · [LoopX 2.4.3 with Workbench](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)** — [Open a managed conversation](https://github.com/loopx-project/loopx/pull/11386) at the latest message and [switch executors](https://github.com/loopx-project/loopx/pull/11383) without losing your draft. Desktop includes Workbench. For a CLI-only install, [add Workbench separately](docs/product/releases/v2.4.3.md#install-and-update).
 - **2026-12-07 · 🌳 [Verify Tree connects user goals to tests](docs/architecture/rfcs/ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.md)** — What if LoopX deducts quota but the reply gets lost? [See the test](https://github.com/loopx-project/loopx/blob/c995763a0876e1a33d8169069a21b89535b38a7c/tests/verify_tree/test_nextgen_quota_settlement_tree.py#L631-L650) that retries the same request and checks that the turn counts only once.
 - **2026-12-06 · 🖥️ [LoopX Workbench in 2.4.2](https://github.com/loopx-project/loopx/releases/tag/v2.4.2)** — Open a Goal’s main conversation, review an agent’s proposed actions, and follow the same Todo through to its report. [Start Workbench](apps/workbench/README.md#统一启动命令).
 - **2026-11-01 · 📘 [Progressive context delivery for 24/7 agents](https://loopx-project.github.io/loopx/blog/context-delivery/)** — Compaction-cycle structured deltas and progressive views cut control-plane bytes across 213 model-facing wakes (`32.5%` single-layer progressive view; `3.0%` body / `5.0%` CLI stacked first-read entry across 112 in-cycle continuations) while preserving lossless baseline recovery.
