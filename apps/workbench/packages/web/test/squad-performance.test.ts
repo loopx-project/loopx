@@ -51,3 +51,31 @@ test('missing observations do not hide coverage or contribute invented savings',
   assert.equal(stats[0].worse,1);
   assert.equal(stats[0].measured,1);
 });
+
+test('lesson recommendations require distinct task evidence, not repeated launches or token savings', () => {
+  const assess = (values: number[], repeated = false) => {
+    const runs = values.flatMap((value,i) => {
+      const basis = 'task-' + i;
+      const task = repeated ? 'single' : basis;
+      return [{...sample('on-'+i,true,value),basis,task}, {...sample('base-'+i,false,1),basis,task}];
+    });
+    return lessonResults(pairRuns(runs),'uncached')[0].advice;
+  };
+  assert.equal(assess([2,2]),'insufficient');
+  assert.equal(assess([2,2,2],true),'insufficient');
+  assert.equal(assess([2,1,2]),'keep');
+  assert.equal(assess([1,1,1]),'watch');
+  assert.equal(assess([0,0,1]),'retire');
+  assert.equal(assess([0,2,2]),'watch');
+  assert.equal(assess([0,2,0]),'watch');
+});
+
+test('repeated runs of the same task cannot outvote two ties', () => {
+  const runs = [2,2,1,1].flatMap((value,i) => {
+    const basis = i < 2 ? 'repeat' : 'distinct-'+i, task = basis;
+    return [{...sample('on-'+i,true,value),basis,task}, {...sample('base-'+i,false,1),basis,task}];
+  });
+  const [result] = lessonResults(pairRuns(runs),'total');
+  assert.equal(result.distinct,3);
+  assert.equal(result.advice,'watch');
+});

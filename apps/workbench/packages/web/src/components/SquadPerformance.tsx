@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { redactRawPathsInText } from '../loopx/scope-paths';
+import { LessonReview } from './LessonReview';
 import { t } from '../i18n';
 import { squadPerformance } from '../loopx/manager';
 import { coverage, lessonResults, pairRuns, teamUsage, type SquadReport, type SquadRun, type UsageReading } from '../loopx/squad-performance';
@@ -39,13 +39,13 @@ function Run({run, field, reference}: {run: SquadRun; field: keyof UsageReading;
       <IconChevron size={16} open={expanded}/>
     </button>
     {expanded && <div className="gp-detail">
-      <small>{t('gp.version')} {run.version}　{reference ? t('gp.paired',reference) : t('gp.alone')}</small>
+      <small>{t('gp.version')} {run.version.slice(0,12)}　{reference ? t('gp.paired',reference) : t('gp.alone')}</small>
       <div><b>{t('gp.lead')}</b><span>{t('gp.budget')} {number(run.budget_used)}</span><b>{number(run.lead?.[field] ?? null)}</b></div>
       {run.members.map(m => <div key={m.agent}>
         <b>{m.agent}</b>
         <span>{m.operations !== 1 ? t('gp.operations',m.operations) : t(m.accepted ? 'loopx.lead.verified' : 'gp.unverified')}
           {' · '}{m.coverage ? m.coverage.covered + '/' + m.coverage.possible : t('gp.noCoverage')}
-          {m.lesson && <small>{t(m.forwarded === true ? 'gp.sent' : 'gp.unknown')} · {m.lesson}</small>}
+          {m.lesson && <small>{t(m.forwarded === true ? 'gp.sent' : 'gp.unknown')} · {m.lesson.slice(0,12)}</small>}
         </span>
         <b>{number(m.usage?.[field] ?? null)}</b>
       </div>)}
@@ -53,7 +53,7 @@ function Run({run, field, reference}: {run: SquadRun; field: keyof UsageReading;
   </div>;
 }
 
-function Overview({report}: {report: SquadReport}) {
+function Overview({report, session, token}: {report: SquadReport; session?: string; token?: string}) {
   const [field, setField] = useState<keyof UsageReading>('uncached');
   const pairs = pairRuns(report.runs);
   const methods = lessonResults(pairs, field);
@@ -83,11 +83,8 @@ function Overview({report}: {report: SquadReport}) {
         </div>
         <p>{t('gp.method')}</p>
         <h4>{t('gp.lessons')}</h4>
-        {methods.map(m => <div className="gp-method" key={JSON.stringify([m.agent,m.role,m.id])}>
-          <div><strong>{m.agent} · {redactRawPathsInText(m.role || m.id)}</strong><small>{m.id}</small></div>
-          <span>{t('gp.results',m.better,m.same,m.worse)}</span>
-          <b>Token {m.measured === m.better + m.same + m.worse && m.off > 0 ? percent((m.on/m.off-1)*100) : '—'}</b>
-        </div>)}
+        {methods.map(m => <LessonReview key={JSON.stringify([m.agent,m.role,m.id])} item={m} token={token} session={session}
+          delta={m.measured === m.better + m.same + m.worse && m.off > 0 ? percent((m.on/m.off-1)*100) : '—'}/>)}
         <p>{t('gp.caution')}</p>
       </> : <p>{t('gp.needPair')}</p>}
       <h4>{t('gp.recent',report.runs.length)}</h4>
@@ -124,6 +121,6 @@ export function SquadPerformance({token, session, name}: {token?: string; sessio
     </div>
     {pending && !report && <p role="status">{t('common.loading')}</p>}
     {failed && <p role="alert">{t('gp.failed')}</p>}
-    {report && <Overview report={report}/>}
+    {report && <Overview key={retry} token={token} session={session} report={report}/>}
   </section>;
 }

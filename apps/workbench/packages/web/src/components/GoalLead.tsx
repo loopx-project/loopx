@@ -172,7 +172,8 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
     const settings = {agent_id:agent, token_budget:amount};
     if (!prepared) { void read({operation:'configure',settings}); return; }
     const operation = resume ? 'resume' : 'start';
-    const template = operation === 'start' && squad ? {squad_id:squad.id} : {};
+    const template = operation === 'start' && squad
+      ? {squad_id:squad.id, paused_agents:squad.paused_agents} : {};
     const key = JSON.stringify([session,operation,settings,template]);
     if (retry.current?.key !== key) retry.current = {key,id:crypto.randomUUID()};
     void read({operation,operation_id:retry.current.id,settings,...template});

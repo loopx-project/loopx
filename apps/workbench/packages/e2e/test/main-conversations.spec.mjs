@@ -1243,6 +1243,11 @@ test('squad templates carry reviewed methods into a new Goal only after checking
           lesson:methods[row.agent_id], finding:'not shared', role:row.agent_id,
         })}]});
       }
+      if (body.operation === 'set_lesson_paused') {
+        assert.equal(body.agent_id, 'split');
+        saved[0].paused_agents = body.paused ? ['split'] : [];
+        return respond({ok:true,session_id:session,squads:saved});
+      }
       if (body.operation.endsWith('_squads') || body.operation.endsWith('_squad')) {
         if (body.operation === 'save_squad') {
           assert.deepEqual(Object.keys(body).sort(), ['members','name','operation']);
@@ -1292,9 +1297,15 @@ test('squad templates carry reviewed methods into a new Goal only after checking
   assert.equal(saved[0].members[0].lesson, edited);
   assert.doesNotMatch(JSON.stringify(saved), /not shared|bindings.json|todo_id/);
   await open(1);
+  await button('管理经验').click();
+  await page.locator('.gl-action').filter({hasText:'split'}).getByRole('button',{name:'停用这条经验'}).click();
+  await button('确认停用').click();
+  await button('恢复这条经验').waitFor();
   await button('载入战队').click();
   const selected = page.locator('.gs-selected');
   await selected.getByText(edited).waitFor();
+  await selected.getByText(/本轮不会传递/).waitFor();
+  assert.doesNotMatch(await selected.innerText(),/用同一小计/);
   await button('保存协调员并核对成员').click();
   await selected.getByRole('alert').waitFor();
   assert.ok(await button('启动带队').isDisabled());
@@ -1321,6 +1332,7 @@ test('squad templates carry reviewed methods into a new Goal only after checking
   await page.locator('.gs-applied').waitFor();
   assert.equal(launches.length,1);
   assert.equal(launches[0].squad_id,saved[0].id);
+  assert.deepEqual(launches[0].paused_agents,['split']);
   assert.deepEqual(launches[0].settings,{agent_id:'lead',token_budget:90000});
   assert.doesNotMatch(JSON.stringify(launches), /lesson|members|workspace/);
   await button('战队模板').click();
@@ -1343,25 +1355,40 @@ test('squad performance loads only on demand and compares matched runs without l
   const name = '回归核验组';
   const sample = (index, learned, covered) => ({
     id: 'run-' + index, goal:'checkout-' + index, version:'v' + index,
-    basis:index < 3 ? 'pair-one' : 'pair-two', started:'2026-01-01T0' + index + ':00:00Z',
-    seconds:[0,200,156,172,206][index], budget_used:19000,
+    task:'task-' + Math.ceil(index/2), basis:'pair-' + Math.ceil(index/2), started:'2026-01-01T0' + index + ':00:00Z',
+    seconds:[0,200,156,172,206,181,202][index], budget_used:19000,
     lead:{total:600000,uncached:40000},
     members:members.slice(1).map((agent,j) => ({
       agent, role:j ? '合单核验':'门槛核验', accepted:true, operations:1,
       forwarded:learned ? true : null, lesson:learned ? ['sample-a','sample-b'][j] : null,
-      coverage:{basis:'checks',possible:6,covered: j ? 5 : covered},
+      coverage:{basis:'checks',possible:6,covered: j ? (learned ? 3 : 5) : covered},
       usage:{total:200000 + j*10000,uncached:(learned ? 30000:35000) + j*10000},
     })),
   });
-  const runs = [sample(4,false,5),sample(3,true,6),sample(2,true,6),sample(1,false,5)];
+  const runs = [sample(4,false,5),sample(3,true,6),sample(2,true,6),sample(1,false,5),sample(6,true,5),sample(5,false,5)];
   let reads = 0;
+  const changes = [];
+  const templates = [2,3,6].map(i => ({
+    id:'v'+i, name,source_goal:'sample',coordinator:'lead',budget:92000,
+    members:[{agent_id:'edge',role:'门槛核验',lesson:'检查优惠后的金额。'},
+      {agent_id:'split',role:'合单核验',lesson:'按常见客单价取整抽样。'}],
+  }));
   await page.route('**/api/chat/sessions/' + session_id + '/loopx', async route => {
     if (route.request().method() === 'GET') return route.fulfill({json:{
       ok:true,session_id,enabled:true,conversation_busy:false,recovery_required:false,paused:false,
       settings:{agent_id:'lead',token_budget:92000,execution_config:'bindings.json'},squad_name:name,
       members:[],deliveries:[],registered_agents:members,native:{status:'complete',tokensUsed:19000},
     }});
-    assert.deepEqual(route.request().postDataJSON(),{operation:'squad_performance'});
+    const body = route.request().postDataJSON();
+    if (body.operation === 'list_squads') return route.fulfill({json:{ok:true, session_id, squads:templates}});
+    if (body.operation === 'set_lesson_paused') {
+      assert.equal(body.agent_id,'split');
+      assert.ok(templates.some(s => s.id===body.squad_id));
+      changes.push(body.paused);
+      for (const item of templates) item.paused_agents = body.paused ? ['split'] : [];
+      return route.fulfill({json:{ok:true,session_id,squads:templates}});
+    }
+    assert.deepEqual(body,{operation:'squad_performance'});
     reads++;
     if (reads===1) return route.fulfill({status:503,json:{}});
     return route.fulfill({json:{ok:true,session_id,name,skipped:0,truncated:false,runs}});
@@ -1376,9 +1403,25 @@ test('squad performance loads only on demand and compares matched runs without l
   await button('战队效能').click();
   await page.locator('.gp [role=alert]').waitFor();
   await page.locator('.gp .gt-toggle').click();
-  await page.getByText('2 组可比任务').waitFor();
+  await page.getByText('3 组可比任务').waitFor();
   assert.match(await page.locator('.gp-method').first().innerText(),/2 提升/);
   assert.match(await page.locator('.gp-measure').last().innerText(),/110,000/);
+  await page.getByText('推荐保留',{exact:true}).waitFor();
+  await page.getByText('建议停用',{exact:true}).click();
+  await page.getByText('按常见客单价取整抽样。',{exact:true}).waitFor();
+  assert.equal(await page.locator('.gl-pair').count(),3);
+  await button('停用这条经验').click();
+  await button('取消').click();
+  assert.deepEqual(changes,[]);
+  await button('停用这条经验').click();
+  await button('确认停用').click();
+  await button('恢复这条经验').waitFor();
+  assert.deepEqual(changes,[true]);
+  await button('恢复这条经验').click();
+  await button('确认恢复').click();
+  await button('停用这条经验').waitFor();
+  assert.deepEqual(changes,[true,false]);
+  await page.getByText('建议停用',{exact:true}).click();
   await button('含缓存命中').click();
   assert.match(await page.locator('.gp-measure').last().innerText(),/1,010,000/);
   await page.locator('.gp-run button').nth(1).click();

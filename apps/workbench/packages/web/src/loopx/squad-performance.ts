@@ -12,6 +12,7 @@ export interface MemberReading {
 export interface SquadRun {
   id: string;
   goal: string;
+  task?: string;
   started: string;
   version: string;
   basis: string;
@@ -35,7 +36,7 @@ function member(m: MemberReading) {
       && m.coverage.covered <= m.coverage.possible));
 }
 function run(r: SquadRun) {
-  return r && text(r.id) && text(r.basis) && text(r.version) && text(r.goal)
+  return r && text(r.id) && text(r.basis) && text(r.version) && text(r.goal) && (r.task === undefined || text(r.task))
     && text(r.started) && Number.isFinite(Date.parse(r.started)) && Number.isFinite(r.seconds) && r.seconds >= 0
     && usage(r.lead) && (r.budget_used === null || count(r.budget_used))
     && Array.isArray(r.members) && r.members.length > 0 && r.members.every(member)
@@ -80,27 +81,64 @@ export function pairRuns(runs: SquadRun[]): RunPair[] {
     on.slice(0,off.length).map((withLessons,i) => ({withLessons,baseline:off[i]})));
 }
 
+interface LessonDelta {
+  agent: string;
+  id: string;
+  role: string;
+  on: number;
+  off: number;
+  measured: number;
+  better: number;
+  same: number;
+  worse: number;
+  comparisons: {
+    id: string; basis: string; version: string; withGoal: string; baseline: string;
+    before: number; after: number; possible: number;
+  }[];
+}
+
+// Repeated pairs for one task are useful context but cannot create more votes.
+// A reversal anywhere is grounds for review, even if a majority points one way.
+function assess(item: LessonDelta) {
+  const bases = new Set(item.comparisons.map(c => c.basis));
+  const improved = new Set(item.comparisons.filter(c => c.after > c.before).map(c => c.basis));
+  const declined = new Set(item.comparisons.filter(c => c.after < c.before).map(c => c.basis));
+  const advice: 'insufficient' | 'keep' | 'retire' | 'watch' = bases.has('legacy') || bases.size < 3 ? 'insufficient'
+    : improved.size >= 2 && !declined.size ? 'keep'
+    : declined.size >= 2 && !improved.size ? 'retire' : 'watch';
+  return {...item, distinct:bases.size, advice};
+}
+
+export type LessonResult = ReturnType<typeof assess>;
+
 export function lessonResults(pairs: RunPair[], field: keyof UsageReading) {
-  const lessons = new Map<string, {agent:string; id:string; role:string; on:number; off:number; measured:number; better:number; same:number; worse:number}>();
+  const lessons = new Map<string, LessonDelta>();
   for (const {withLessons,baseline} of pairs) {
     for (const m of withLessons.members) {
       if (!m.lesson || !m.forwarded || !m.coverage) continue;
-      const other = baseline.members.find(b => b.agent === m.agent)?.coverage;
-      if (!other || other.basis !== m.coverage.basis) continue;
+      const other = baseline.members.find(b => b.agent === m.agent);
+      if (!other?.coverage || other.coverage.basis !== m.coverage.basis) continue;
       const key = JSON.stringify([m.agent,m.role,m.lesson]);
-      const item = lessons.get(key) ?? {agent:m.agent, id:m.lesson, role:m.role, on:0, off:0, measured:0, better:0, same:0, worse:0};
-      const baseUsage = baseline.members.find(b => b.agent === m.agent)?.usage;
-      if (m.usage && baseUsage) {
+      const item: LessonDelta = lessons.get(key) ?? {
+        agent:m.agent, id:m.lesson, role:m.role, on:0, off:0, measured:0,
+        better:0, same:0, worse:0, comparisons:[],
+      };
+      if (m.usage && other.usage) {
         item.on += m.usage[field];
-        item.off += baseUsage[field];
+        item.off += other.usage[field];
         item.measured++;
       }
-      const diff = m.coverage.covered - other.covered;
+      const diff = m.coverage.covered - other.coverage.covered;
       if (diff > 0) item.better++;
       else if (diff < 0) item.worse++;
       else item.same++;
+      item.comparisons.push({
+        id:withLessons.id, basis: withLessons.task ?? "legacy",
+        version:withLessons.version, withGoal:withLessons.goal, baseline:baseline.goal,
+        before:other.coverage.covered, after:m.coverage.covered, possible:m.coverage.possible,
+      });
       lessons.set(key,item);
     }
   }
-  return [...lessons.values()];
+  return [...lessons.values()].map(assess);
 }
