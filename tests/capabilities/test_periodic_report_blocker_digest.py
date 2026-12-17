@@ -695,7 +695,6 @@ def test_blocker_digest_respects_goal_acceptance_guard_for_executable_agent_todo
     """An open agent todo held by goal_acceptance_guard must not be counted as executable."""
     import hashlib
 
-    from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.local_authority import (
         read_canonical_todo_fields_if_promoted,
     )
