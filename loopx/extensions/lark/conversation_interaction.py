@@ -166,6 +166,7 @@ def deliver_lark_markdown_reply(
     text: str,
     finalize_reactions: bool = True,
     acknowledge: bool = False,
+    record_event_receipt: bool = True,
     delivery_id: str | None = None,
     reply_placement: str | None = None,
     runner: CommandRunner | None = None,
@@ -195,6 +196,7 @@ def deliver_lark_markdown_reply(
             delivery_attempt_recorder=delivery_attempt_recorder,
             short_message_limit=None,
             finalize_reactions=finalize_reactions,
+            record_event_receipt=record_event_receipt,
         )
         if repairs:
             result["rich_text_repairs"] = repairs

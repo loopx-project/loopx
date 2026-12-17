@@ -431,6 +431,7 @@ class ArkMaChatAdapter:
         read_only_tools: bool = False,
         disable_tools: bool = False,
         content_blocks: Sequence[Mapping[str, Any]] | None = None,
+        pending_queue_notice: Callable[[], str | None] | None = None,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
@@ -508,6 +509,7 @@ class ArkMaChatAdapter:
                     launch_guard=self._launch_guard,
                     tool_receipt_dir=self.tool_receipt_dir,
                     content_blocks=content_blocks,
+                    pending_queue_notice=None if disable_tools else pending_queue_notice,
                 )
             elif isinstance(self.client, ArkMaSubprocessClient):
                 if content_blocks:
@@ -757,6 +759,7 @@ class ArkMaChatAdapter:
         policy: Mapping[str, object],
         *,
         disable_tools: bool = False,
+        pending_queue_notice: Callable[[], str | None] | None = None,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
         on_usage_observed: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -770,6 +773,7 @@ class ArkMaChatAdapter:
             raw_prompt=True,
             read_only_tools=disclosure.get("admittedWriteScope") == "read_only_advisory",
             disable_tools=disable_tools,
+            pending_queue_notice=pending_queue_notice,
             on_usage=on_usage or on_usage_observed,
         )
 

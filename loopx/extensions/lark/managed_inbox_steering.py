@@ -40,15 +40,22 @@ from .conversation_interaction import (
     steering_feedback_finalizes_reactions,
 )
 from .event_inbox import (
+    acknowledge_lark_event_inbox,
     inspect_lark_event_inbox,
     is_lark_event_inbox_processed,
     load_lark_event_inbox_config,
     read_captured_material_review_event,
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN
-from .inbox_reply import CommandRunner, _default_runner
+from .inbox_reply import (
+    REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
+    CommandRunner,
+    _default_runner,
+    read_verified_reply_receipt,
+)
 from .joined_chat_speak_policy import (
     JOINED_CHAT_WILDCARD_ROUTE,
+    consume_dynamic_joined_inbox_ack_pending,
     is_dynamic_joined_inbox_outbound_allowed,
     is_joined_inbox_message_idle_eligible,
     is_joined_chat_route_key,
@@ -509,6 +516,44 @@ def _running_turn_actor(
     return None
 
 
+def _ack_if_verified_reply_exists(
+    *,
+    project: Path,
+    config_path: str | Path,
+    message_id: str,
+) -> bool:
+    """ACK one message on a failed/timed-out Turn strictly when a verified reply receipt exists."""
+    try:
+        inbox_cfg = load_lark_event_inbox_config(project=project, config_path=config_path)
+        observation = read_verified_reply_receipt(inbox_cfg, message_id)
+    except (OSError, ValueError, TypeError):
+        return False
+    if observation.get("status") != "sent_verified":
+        return False
+    receipt_payload = observation.get("receipt")
+    if (
+        not isinstance(receipt_payload, Mapping)
+        or receipt_payload.get("receipt_purpose") != REPLY_RECEIPT_PURPOSE_FINAL_ANSWER
+    ):
+        return False
+    try:
+        receipt = acknowledge_lark_event_inbox(
+            project=project,
+            config_path=config_path,
+            message_ids=[message_id],
+            execute=True,
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+    if receipt.get("ok") is True:
+        try:
+            consume_dynamic_joined_inbox_ack_pending(inbox_cfg, source_message_ids=[message_id])
+        except (OSError, ValueError, TypeError):
+            pass
+        return True
+    return False
+
+
 def _reconcile_existing_ingress_if_settled(
     service: Any,
     *,
@@ -565,6 +610,30 @@ def _reconcile_existing_ingress_if_settled(
         fallback_session=session,
         runner=runner,
     )
+    target_turn = existing_turn
+    if target_turn is None and target_turn_id:
+        store = getattr(service, "store", None) or getattr(
+            getattr(service, "controller", None), "store", None
+        )
+        load_turn = getattr(store, "load_turn", None)
+        if callable(load_turn):
+            loaded = load_turn(str(actor["session_id"]), target_turn_id)
+            if isinstance(loaded, Mapping):
+                target_turn = loaded
+    if (
+        isinstance(target_turn, Mapping)
+        and str(target_turn.get("status") or "") in _FAILED_TURN_STATUSES
+        and not is_lark_event_inbox_processed(
+            project=project,
+            config_path=config_path,
+            message_id=message_id,
+        )
+    ):
+        _ack_if_verified_reply_exists(
+            project=project,
+            config_path=config_path,
+            message_id=message_id,
+        )
 
 
 def _session_live_steering_unsupported(
@@ -783,6 +852,7 @@ def steer_running_inbox(
                         text=format_steering_feedback_text(action="queued"),
                         finalize_reactions=steering_feedback_finalizes_reactions(action="queued"),
                         acknowledge=False,
+                        record_event_receipt=False,
                         delivery_id=f"steer-receipt:{ingress}",
                         runner=runner,
                         fail_open=True,
@@ -845,6 +915,7 @@ def steer_running_inbox(
                     text=format_steering_feedback_text(action="delivered"),
                     finalize_reactions=steering_feedback_finalizes_reactions(action="delivered"),
                     acknowledge=False,
+                    record_event_receipt=False,
                     delivery_id=f"steer-receipt:{ingress}",
                     runner=runner,
                     fail_open=True,
@@ -1340,7 +1411,7 @@ def cleanup_failed_managed_inbox_mention_turn(
     turn: Mapping[str, Any],
     runner: CommandRunner | None = None,
 ) -> list[dict[str, Any]]:
-    """Clear active `OnIt` reactions on failed/interrupted Turns without ACKing."""
+    """Clear active `OnIt` reactions on failed/timed-out Turns; ACK only when a verified reply receipt exists."""
     runtime_root = _managed_delivery_root(controller)
     session_id = str(session.get("session_id") or "")
     turn_id = str(turn.get("turn_id") or "")
@@ -1381,6 +1452,11 @@ def cleanup_failed_managed_inbox_mention_turn(
                 continue
             project = Path(str(entry.get("project") or ""))
             config_path = Path(str(entry.get("config_path") or ""))
+            acked_verified_reply = _ack_if_verified_reply_exists(
+                project=project,
+                config_path=config_path,
+                message_id=message_id,
+            )
             cleanup = finalize_feedback(
                 project=project,
                 config_path=config_path,
@@ -1390,6 +1466,8 @@ def cleanup_failed_managed_inbox_mention_turn(
             )
             cleanup_ok = _reaction_cleanup_verified(cleanup)
             entry["reaction_cleanup_verified"] = cleanup_ok
+            if acked_verified_reply:
+                entry["acknowledged_verified_reply"] = True
             if cleanup_ok:
                 entry["status"] = "failed_cleaned"
             else:
@@ -1401,6 +1479,7 @@ def cleanup_failed_managed_inbox_mention_turn(
                     "route": str(entry.get("route") or ""),
                     "message_id": message_id,
                     "status": entry["status"],
+                    "acknowledged_verified_reply": acked_verified_reply,
                     "reaction_cleanup_verified": cleanup_ok,
                     "cleanup": cleanup,
                 }
