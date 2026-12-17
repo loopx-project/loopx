@@ -273,6 +273,8 @@ def test_socket_disconnect_during_response_does_not_emit_secondary_503() -> None
     errors: list[tuple[str, int]] = []
 
     class DummySnapshotHandler:
+        headers: dict[str, str] = {}
+        _render_history = ChatRequestHandler._render_history
         path = "/api/chat/sessions/s1?message_limit=200"
 
         class server:

@@ -395,7 +395,7 @@ def _apply_selected_todo_guards(
     that selection while the policy route is recomputed with any resulting repair.
     """
 
-    # Replan owns this Turn without selecting a delivery Todo. Both guard
+    # Only standalone replanning skips selected-Todo guards. Both guard
     # helpers can fall back to a recommendation when given no selection.
     if (
         route.replan_decision_allowed
@@ -744,6 +744,7 @@ def build_quota_should_run(
     receipt_bound_terminal_phase: ReceiptBoundTerminalPhase | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_replan_guard_scoped: bool = False,
+    receipt_event: Mapping[str, Any] | None = None,
     receipt_bound_replan_execution_pending: bool = False,
     receipt_bound_successor_replan: bool = False,
     receipt_bound_guard_recorded_at: str | None = None,
@@ -865,6 +866,22 @@ def build_quota_should_run(
                 "todo_items": prepared.agent_todo_planning_source_items,
                 "replan_obligation": prepared.replan_obligation,
                 "acceptance_gaps": prepared.goal_frontier_projection.get("acceptance_gaps"),
+            }
+        if prepared.replan_obligation:
+            candidate = prepared.receipt_bound_agent_next_action or prepared.requested_action_candidate or {}
+            details = (receipt_event or {}).get("details") or {}
+            prepared.periodic_replan_work = {
+                "requested": prepared.requested_action_todo_id,
+                "bound": receipt_bound_todo_id,
+                "phase": receipt_bound_replay_phase,
+                "receipt_action": (receipt_event or {}).get("status"),
+                "receipt_delivery": details.get("delivery_allowed"),
+                "lease_required": details.get("prepared_lease_required"),
+                "claim_epoch": details.get("claim_lease_epoch"),
+                "receipt_replan_obligation_id": details.get("semantic_replan_obligation_id"),
+                "candidate": {key: candidate.get(key) for key in ("todo_id", "task_class", "status")},
+                "lane": (prepared.work_lane_contract or {}).get("lane"),
+                "monitor_only": prepared.agent_monitor_only,
             }
         route = _resolve_quota_should_run_route(prepared)
         route = _apply_selected_todo_guards(

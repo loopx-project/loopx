@@ -71,6 +71,8 @@ def _isolated_env(
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
     env["USERPROFILE"] = str(home_dir)
+    # A checkout above the fixture must not turn a plain project into a Git workspace.
+    env["GIT_CEILING_DIRECTORIES"] = str(home_dir.parent.resolve())
     env["LOOPX_USAGE_PING"] = "0"
     for key in (
         "LOOPX_REGISTRY",
@@ -1382,14 +1384,24 @@ def _exec_vt05(root: Path) -> dict[str, Any]:
     }
 
 
-@pytest.fixture(scope="module")
+def _scenario_scope(*, fixture_name: str, config: pytest.Config) -> str:
+    # Every xdist worker collects the full module before receiving its slice.
+    # Only a single runner may start all selected chains ahead of its first test.
+    return "function" if getattr(config, "workerinput", {}).get("workercount", 1) > 1 else "module"
+
+
+@pytest.fixture(scope=_scenario_scope)
 def _vt_scenarios(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[dict[str, Future[dict[str, Any]]]]:
     """Run selected independent VerifyTree CLI chains concurrently in isolated workspaces."""
     base = tmp_path_factory.mktemp("vt_coord_hooks_w15")
-    selected = {item.name for item in request.session.items}
+    selected = (
+        {request.node.name}
+        if request.scope == "function"
+        else {item.name for item in request.session.items if item.parent is request.node}
+    )
     jobs: dict[str, tuple[Any, tuple[Any, ...]]] = {}
     if "test_vt_coord_hook_01_local_coordination_todo_lease_lifecycle" in selected:
         jobs["vt01"] = (_exec_vt01, (base / "vt01",))

@@ -305,7 +305,7 @@ loopx --format json worker-session-retrieval read-slice \
 
 三种候选 provider profile（核心契约不对任一实现设特权，且**同一 `(scope, source_class)` 路由下至多激活一个历史索引 provider**，避免两套检索规则在同一查询上并行竞争）：
 
-1. **Workbench daemon / SQLite profile**：封装 daemon 显式 opt-in 的单元作用域会话存储、增量序号水位与中英文 gram 索引（`local_indexed_history` + `live_host_observation`），不将 socket 凭据写入 LoopX 状态，且在未显式启用前保持既有 SQLite schema 原样不变。
+1. **Workbench daemon / SQLite profile**：封装 daemon 显式 opt-in 的单元作用域会话存储、增量序号水位与支持 Unicode 子串匹配的紧凑轮次摘要（`local_indexed_history` + `live_host_observation`），不将 socket 凭据写入 LoopX 状态，且在未显式启用前保持既有 SQLite schema 原样不变。
 2. **Host session 适配器 profile**：解析按 `(goal_id, agent_id, todo_id, binding_ref)` 键控的本地会话绑定，返回有界、脱敏片段（`live_host_observation`），不在公开输出中暴露本地路径。
 3. **独立进程外部历史索引 profile（如 `packages/loopx-obelisk` / OpenViking，默认关闭）**：后续可通过**独立进程 CLI JSON / 协议边界**作为 `local_indexed_history` 或 `external_historical_recall` 来源类的 `SessionRetrievalProvider` 接入（绝不直接读取外部 `.obelisk` SQLite 文件，不共享表结构，也不将 AGPL-3.0 代码 vendor 进 LoopX，遵守 [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) §3 与 [`openviking_session_memory_adapter_v0`](../../reference/protocols/openviking-session-memory-adapter-v0.md)）。双方各自维护独立的 SQLite，仅统一 SPI 输入输出契约。无论接入哪一 provider，均由 LoopX 策略层统一强制把关 `worker_session_scope_v0`（Lead 查看 teammate 的权限绝不扩大为读取对方完整历史归档）、默认 preview-first、输出预算封顶（单条 420 字符、单次搜索 3.4k 字符、`read_slice` 上限 8k 字符）、脱敏、回执、基于 `session_ref` 的重复会话识别以及每种来源单一 provider 选路。
 
@@ -348,6 +348,35 @@ loopx --format json worker-session-retrieval read-slice \
 - **默认关闭的存储零侵入：** 未显式启用前，provider 不得创建派生索引表、修改既有 host/Workbench SQLite schema，也不得注入主控提示词。
 - **显式覆盖度降级与调用采纳率（uptake）度量：** 索引过期、积压未索引或历史谱系字段缺失时，必须上报 `coverage_state=partial`、`stale_index` 或 `unauthorized_source`，禁止用 `no_matches` 掩盖未覆盖事实。Milestone M2 端到端评估除重复死路率与 token/调用成本外，还须度量调用方的**主动检索率（uptake rate）**。
 - **只读诊断：** 未来 Milestone M1 provider 必须提供无副作用的 `doctor` 检查，验证连通性与作用域隔离而不修改会话或消耗 quota。
+
+### Workbench 手动检索候选实现
+
+守护进程内置的 `workbench-session-store` 支持主控读取 Worker 和交接后回查。在守护进程设置 `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 后重启即可启用，改为 `0` 并重启可关闭。未设置时沿用 Hub 偏好，默认关闭。在已获授权的 Goal 主会话中，使用前一步返回的引用依次执行以下命令。
+
+```sh
+loopx-context session locate --scope workers
+loopx-context session locate --scope workers --execute
+loopx-context session timeline --binding-ref "$BINDING_REF" --execute
+loopx-context session search --binding-ref "$BINDING_REF" --exit-code 1 --execute
+loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVENT_REF" --offset 0 --max-chars 64 --execute
+```
+
+- 交接场景每次调用均指定 `--scope handover`。每次读取重新核验授权与快照上界。原生 `session REF operation` 保持独立鉴权，任一路拒绝后禁止换路重试。
+- 时间线和搜索结果的每一条都带上目标、会话和事件引用。用同一条的 `binding_ref`（缺少时使用 `session_ref`）配合 `event_ref` 回读。单独按退出码搜索可直接定位工具。组合条件按整轮匹配，可能分别命中不同工具，需展开整轮核实关联。结果为零且回执为 `budget_truncated` 时，先缩小范围或继续追平索引，不能据此判定证据不存在。工具引用只返回该工具，即使同轮有多个退出码也须指向匹配工具。未知工具不返回内容。若 `read-slice` 返回 `partial` 和 `budget_truncated` 且尚无切片，保持授权引用和偏移不变，重复请求直至扫描完成。保持引用不变，按返回的 `next_offset` 续读至空值。固定快照的整轮输出过大时，部分切片的 `total_chars` 只统计保留的前缀。若 `next_offset` 为空且 `truncated` 为真，请改用单个工具引用读取省略的输出。显式正数预算只封顶、不抬底。实时输出发生变化时重新读取。
+- 成功重跑仅供参考，关闭故障前须按当前版本复验。仍在运行、无关成功或缺少数值退出码都不能证明重跑成功。
+- 开启后，Workbench 在派发、监督重试和返工实际启动时记录不透明绑定。请求对应派发任务，任务验收条件和提交提示的摘要标识请求版本。会话代次取启动时观测到的宿主会话标识的摘要，尚无原生标识时为本次启动单独分配代次。每次启动都有独立尝试 ID。这些标识只证明 Workbench 的派发关系，不能证明外部 Core 的执行尝试或后续原生会话恢复。
+- 每页都携带 `locate` 返回的同一个 `binding_ref`。也可以用唯一匹配的 `session_ref` 与 `session_generation` 选择尝试。同一代次有多次尝试时加 `--attempt-id`。线程读取有歧义时返回 `multiple_bindings`。发现结果截断时用目标或 `--request-id` 缩小范围。选择器冲突、Goal 生命周期变化或引用超出快照时，须在读取内容前拒绝。
+- 本地启动记录表只保存标识、摘要和模型元数据，随任务或线程级联删除。检索不追补过去的启动记录，无法核验的历史线程保持 `partial`。关闭功能保留已有本地记录。独立评测前保持自动检索关闭。
+
+#### 同 Goal 的 Peer 检索
+
+在 Workbench 将来源对话作为会话引用附到接收方的 Goal 对话。启用检索后，在接收方运行 `loopx-context session locate --scope peers --execute`，再用 `session search --scope peers --session-ref "$SESSION_REF" --query TEXT --execute` 搜索。每页都保留 Peer 作用域和已选的执行绑定。反向读取需独立授权，无需 Leader 或开启 Team 协作。
+
+两边都必须有 Workbench 或 Core 维护的有效绑定，Goal 和非空实例 ID 必须一致。Goal 套接字验证读取方。只能读取直接引用的来源，沿用已有快照上界或实时指针语义。不会自动开放同级线程、前任、分叉或其他 Worker。生命周期变化后原 Peer 查询失效。只引用一条消息不授予整段会话的读取权。
+
+#### 查询开销与覆盖范围
+
+跨轮反复检索保留增量结构化索引。在授权范围内按字面词过滤摘要，再限制候选数。Workbench 不单独维护字符倒排表。助手回答中的“通过”等措辞不参与加分。遇到超出当前扫描窗口、已结束的短轮次，可以按序号直读，不推进历史索引水位。流式替换和长轮次仍按预算增量回放。部分覆盖时未命中不能证明历史中没有该证据。
 
 ## 11. 规范性交付计划
 

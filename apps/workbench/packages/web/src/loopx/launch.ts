@@ -1,3 +1,4 @@
+import type { HandoffDestination, TransferSelection } from '../../../daemon/src/adapters/loopx/handoff-destination';
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
 import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
@@ -6,6 +7,7 @@ import { getLoopxHostId, loopxApiPath } from './host-url';
 export type GoalPermission = LoopxBinding['permission'];
 
 export interface AgentHandoff {
+  destination?: TransferSelection;
   phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
   autoContinue?: boolean;
   subscriptionSlot?: string;
@@ -24,6 +26,7 @@ export interface HandoffCadence {
 }
 
 export interface AgentHandoffPreview {
+  destinations?: HandoffDestination[];
   subscriptionSlots?: string[];
   cadence: HandoffCadence;
   agentId: string;
@@ -158,8 +161,8 @@ export function attachedSlice(token: string, threadId: string, event: number, of
 const handoffPath = (threadId: string) => `/api/loopx/agent-handoff/${encodeURIComponent(threadId)}`;
 export const previewAgentHandoff = (token: string, threadId: string, signal: AbortSignal) =>
   call<AgentHandoffPreview>(token, handoffPath(threadId), undefined, signal);
-export const applyAgentHandoff = (token: string, threadId: string, input: { revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
-  call<{ handoff: AgentHandoff }>(token, handoffPath(threadId), input);
+export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
+  call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
 
 export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal, hostId?: string | null) =>
   call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal, hostId).then((r) => r.agents);

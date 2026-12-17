@@ -1,6 +1,6 @@
 import { readReferences, type ContextReference } from './context-references';
 import type { AgentMention } from './api';
-import type { Note } from './timeline';
+import type { Note, NoteImage } from './timeline';
 
 /** The person backed out before sending; the draft remains, with no delivery failure. */
 export class SendCancelled extends Error {}
@@ -52,16 +52,29 @@ export const MAX_DRAFTS = 50;
 
 type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
 
+function readNoteImage(value: unknown): NoteImage | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const v = value as { kind?: unknown; path?: unknown; id?: unknown; url?: unknown };
+  if (v.kind === 'file' && typeof v.path === 'string' && v.path) return { kind: 'file', path: v.path };
+  if (v.kind === 'attachment' && typeof v.id === 'string' && v.id) return { kind: 'attachment', id: v.id };
+  if (v.kind === 'url' && typeof v.url === 'string' && /^https?:\/\//i.test(v.url)) return { kind: 'url', url: v.url };
+  return undefined;
+}
+
 function readNotes(value: { notes?: unknown; quote?: unknown }): StoredDraft['notes'] {
   if (Array.isArray(value.notes)) {
     return value.notes
-      .filter((n): n is { quote: string; comment?: unknown; file?: unknown; reference?: unknown; source?: { threadId?: unknown; turnId?: unknown; elsewhere?: unknown } } => !!n && typeof n.quote === 'string')
-      .map((n) => ({
-        quote: n.quote, comment: typeof n.comment === 'string' ? n.comment : '',
-        ...(typeof n.file === 'string' && n.file ? { file: n.file } : {}),
-        ...(typeof n.source?.threadId === 'string' && typeof n.source.turnId === 'string' ? { source: { threadId: n.source.threadId, turnId: n.source.turnId, ...(n.source.elsewhere === true ? { elsewhere: true } : {}) } } : {}),
-        ...(readReferences([n.reference])[0] ? { reference: readReferences([n.reference])[0] } : {}),
-      }));
+      .filter((n): n is { quote: string; comment?: unknown; file?: unknown; image?: unknown; reference?: unknown; source?: { threadId?: unknown; turnId?: unknown; elsewhere?: unknown } } => !!n && typeof n.quote === 'string')
+      .map((n) => {
+        const image = readNoteImage(n.image);
+        return {
+          quote: n.quote, comment: typeof n.comment === 'string' ? n.comment : '',
+          ...(typeof n.file === 'string' && n.file ? { file: n.file } : {}),
+          ...(image ? { image } : {}),
+          ...(typeof n.source?.threadId === 'string' && typeof n.source.turnId === 'string' ? { source: { threadId: n.source.threadId, turnId: n.source.turnId, ...(n.source.elsewhere === true ? { elsewhere: true } : {}) } } : {}),
+          ...(readReferences([n.reference])[0] ? { reference: readReferences([n.reference])[0] } : {}),
+        };
+      });
   }
   // Drafts saved before notes held a single quote.
   return typeof value.quote === 'string' ? [{ quote: value.quote, comment: '' }] : [];
@@ -130,7 +143,7 @@ export function writeDraft(storage: Storage, key: string, draft: { text: string;
       text: draft.text,
       ...(draft.references?.length ? { references: draft.references } : {}),
       ...(draft.mentions?.length ? { mentions: draft.mentions } : {}),
-      notes: draft.notes.map(({ quote, comment, file, source, reference }) => ({ quote, comment, ...(file ? { file } : {}), ...(source ? { source } : {}), ...(reference ? { reference } : {}) })),
+      notes: draft.notes.map(({ quote, comment, file, image, source, reference }) => ({ quote, comment, ...(file ? { file } : {}), ...(image ? { image } : {}), ...(source ? { source } : {}), ...(reference ? { reference } : {}) })),
       at: now,
       ...(draft.sending !== undefined ? { sending: draft.sending } : {}),
     };

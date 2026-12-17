@@ -88,6 +88,9 @@ def dispatch_turn_context_hooks(
     """Invoke and validate registered turn-context hooks without gating work."""
 
     invoke = effect_runtime_result_fn or effect_runtime_result
+    # Bind every producer to the same intact decision. Publishing an earlier
+    # receipt here would invalidate the sealed source for later contributors.
+    readbacks: dict[str, object] = {}
     contributions: list[dict[str, object]] = []
     failures: list[dict[str, str]] = []
     seen_hooks: set[str] = set()
@@ -143,7 +146,7 @@ def dispatch_turn_context_hooks(
                     contribution.pop("readback"),
                     error_message="turn context validation returned invalid readback",
                 )
-                payload.update(readback)
+                readbacks.update(readback)
                 if (
                     contribution.get("context_fields")
                     or contribution.get("instructions")
@@ -157,6 +160,7 @@ def dispatch_turn_context_hooks(
                         "error_code": "context_hook_failed",
                     }
                 )
+    payload.update(readbacks)
     if contributions:
         payload["turn_context_contributions"] = contributions
     if failures:
