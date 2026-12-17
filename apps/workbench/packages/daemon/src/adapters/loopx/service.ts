@@ -178,6 +178,7 @@ export class LoopxService implements LoopxHooks {
    */
   private readonly launching = new Map<string, Promise<unknown>>();
   private readonly activating = new Map<string, Promise<unknown>>();
+  private readonly activatingLocked = new Set<string>();
   private readonly previews = new Map<string, { managed: boolean; managedAgentId?: string; reviewed?: { unrestrictedExecutor: string; model?: string; effort?: string }; goalId: string; agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean; fullObjective?: string }>();
   private readonly runningControllerLaunches = new Set<string>();
 
@@ -239,7 +240,7 @@ export class LoopxService implements LoopxHooks {
       canHandoff: Boolean(binding.handoff || (!binding.goalMissing && candidate)) };
   }
 
-  handoffLocked(id: string): boolean { return !!this.bindings.get(id)?.managedLaunch || this.handoffs.locked(id); }
+  handoffLocked(id: string): boolean { return !!this.bindings.get(id)?.managedLaunch || this.handoffs.locked(id) || this.activatingLocked.has(id); }
 
   info(threadId: string, scanned?: SessionLoopx): SessionLoopx | null {
     const b = this.bindings.get(threadId);
@@ -786,128 +787,135 @@ export class LoopxService implements LoopxHooks {
       throw new HttpError(409, 'Conversation is currently busy', { code: 'handoff_busy' });
     }
 
-    let selected = launchSelection(input);
-    if (selected.model !== undefined || selected.effort !== undefined) {
-      await manager.validateThreadModel(thread.agent, selected, !!unrestrictedExecutor);
-    } else {
-      const threadModel = typeof thread.model === 'string' && thread.model.trim() ? thread.model.trim() : undefined;
-      const threadEffort = typeof thread.effort === 'string' && thread.effort.trim() ? thread.effort.trim() : undefined;
-      if (threadModel || threadEffort) {
-        const candidate = {
-          ...(threadModel ? { model: threadModel } : {}),
-          ...(threadEffort ? { effort: threadEffort } : {}),
-        };
-        const ok = await manager.validateThreadModel(thread.agent, candidate, !!unrestrictedExecutor).then(() => true, () => false);
-        if (ok) {
-          selected = candidate;
-        } else if (threadModel && threadEffort) {
-          const modelOk = await manager.validateThreadModel(thread.agent, { model: threadModel }, !!unrestrictedExecutor).then(() => true, () => false);
-          if (modelOk) selected = { model: threadModel };
+    // Hold the thread lock synchronously before any await so no local turn, permission
+    // change, or history sync can race against Core session creation.
+    this.activatingLocked.add(threadId);
+    try {
+      let selected = launchSelection(input);
+      if (selected.model !== undefined || selected.effort !== undefined) {
+        await manager.validateThreadModel(thread.agent, selected, !!unrestrictedExecutor);
+      } else {
+        const threadModel = typeof thread.model === 'string' && thread.model.trim() ? thread.model.trim() : undefined;
+        const threadEffort = typeof thread.effort === 'string' && thread.effort.trim() ? thread.effort.trim() : undefined;
+        if (threadModel || threadEffort) {
+          const candidate = {
+            ...(threadModel ? { model: threadModel } : {}),
+            ...(threadEffort ? { effort: threadEffort } : {}),
+          };
+          const ok = await manager.validateThreadModel(thread.agent, candidate, !!unrestrictedExecutor).then(() => true, () => false);
+          if (ok) {
+            selected = candidate;
+          } else if (threadModel && threadEffort) {
+            const modelOk = await manager.validateThreadModel(thread.agent, { model: threadModel }, !!unrestrictedExecutor).then(() => true, () => false);
+            if (modelOk) selected = { model: threadModel };
+          }
         }
       }
-    }
 
-    const managedAgentId = binding.managedAgentId ?? binding.goalAgentId;
-    let resolvedGoalInstanceId: string | null;
-    try {
-      const statusPayload = await coreJson<{
-        run_history?: {
-          goals?: Array<{
-            id?: string;
-            status?: string;
-            activation_state?: string;
-            registry_member?: boolean;
-            goal_instance_id?: string | null;
-            coordination?: { registered_agents?: unknown };
-            registered_agents?: unknown;
-            zcode_goal_eligible_agent_ids?: unknown;
-          }>;
-        };
-      }>(`/status.json?goal_id=${encodeURIComponent(binding.goalId)}`, { redirect: 'error', timeoutMs: 10_000 }, this.core);
-      const matches = (Array.isArray(statusPayload?.run_history?.goals) ? statusPayload.run_history.goals : [])
-        .filter(g => g && g.id === binding.goalId && g.registry_member !== false && g.status !== 'legacy-runtime');
-      if (matches.length !== 1) {
-        throw new HttpError(404, 'LoopX 核心里没有这个 Goal', { code: 'goal_not_found' });
+      const managedAgentId = binding.managedAgentId ?? binding.goalAgentId;
+      let resolvedGoalInstanceId: string | null;
+      try {
+        const statusPayload = await coreJson<{
+          run_history?: {
+            goals?: Array<{
+              id?: string;
+              status?: string;
+              activation_state?: string;
+              registry_member?: boolean;
+              goal_instance_id?: string | null;
+              coordination?: { registered_agents?: unknown };
+              registered_agents?: unknown;
+              zcode_goal_eligible_agent_ids?: unknown;
+            }>;
+          };
+        }>(`/status.json?goal_id=${encodeURIComponent(binding.goalId)}`, { redirect: 'error', timeoutMs: 10_000 }, this.core);
+        const matches = (Array.isArray(statusPayload?.run_history?.goals) ? statusPayload.run_history.goals : [])
+          .filter(g => g && g.id === binding.goalId && g.registry_member !== false && g.status !== 'legacy-runtime');
+        if (matches.length !== 1) {
+          throw new HttpError(404, 'LoopX 核心里没有这个 Goal', { code: 'goal_not_found' });
+        }
+        const goal = matches[0]!;
+        const activation = typeof goal.activation_state === 'string' ? goal.activation_state.trim().toLowerCase() : '';
+        const goalStatus = typeof goal.status === 'string' ? goal.status.trim().toLowerCase() : '';
+        if (activation !== 'active' && (activation || goalStatus !== 'active')) {
+          throw inactiveGoal(activation || goalStatus || 'unknown');
+        }
+        if (goalStatus && goalStatus !== 'active') {
+          throw inactiveGoal(goalStatus);
+        }
+        const rawRegistered = Array.isArray(goal.coordination?.registered_agents)
+          ? goal.coordination.registered_agents
+          : Array.isArray(goal.registered_agents)
+            ? goal.registered_agents
+            : Array.isArray(goal.zcode_goal_eligible_agent_ids)
+              ? goal.zcode_goal_eligible_agent_ids
+              : [];
+        const registeredAgents = rawRegistered
+          .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+          .map(a => a.trim());
+        if (!registeredAgents.includes(managedAgentId)) {
+          throw new HttpError(409, `Agent ${managedAgentId} is not registered on this Goal`, { code: 'agent_not_registered' });
+        }
+        const statusInstanceId = goal.goal_instance_id === undefined
+          ? undefined
+          : (typeof goal.goal_instance_id === 'string' && goal.goal_instance_id.trim() ? goal.goal_instance_id.trim() : null);
+        if (binding.goalInstanceId !== null && statusInstanceId !== undefined && statusInstanceId !== binding.goalInstanceId) {
+          throw new HttpError(409, 'Goal instance does not match this conversation', { code: 'managed_receiver' });
+        }
+        await this.resolveGoalWorkspace(binding.goalId, [binding.workspace], { requireActive: true });
+        await this.sessions.executor(unrestrictedExecutor);
+        if (binding.goalInstanceId !== null) {
+          resolvedGoalInstanceId = binding.goalInstanceId;
+        } else if (statusInstanceId !== undefined) {
+          resolvedGoalInstanceId = statusInstanceId;
+        } else {
+          resolvedGoalInstanceId = await this.sessions.goalInstanceId(binding.goalId, managedAgentId);
+        }
+      } catch (err) {
+        return this.fail(err);
       }
-      const goal = matches[0]!;
-      const activation = typeof goal.activation_state === 'string' ? goal.activation_state.trim().toLowerCase() : '';
-      const goalStatus = typeof goal.status === 'string' ? goal.status.trim().toLowerCase() : '';
-      if (activation !== 'active' && (activation || goalStatus !== 'active')) {
-        throw inactiveGoal(activation || goalStatus || 'unknown');
-      }
-      if (goalStatus && goalStatus !== 'active') {
-        throw inactiveGoal(goalStatus);
-      }
-      const rawRegistered = Array.isArray(goal.coordination?.registered_agents)
-        ? goal.coordination.registered_agents
-        : Array.isArray(goal.registered_agents)
-          ? goal.registered_agents
-          : Array.isArray(goal.zcode_goal_eligible_agent_ids)
-            ? goal.zcode_goal_eligible_agent_ids
-            : [];
-      const registeredAgents = rawRegistered
-        .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
-        .map(a => a.trim());
-      if (!registeredAgents.includes(managedAgentId)) {
-        throw new HttpError(409, `Agent ${managedAgentId} is not registered on this Goal`, { code: 'agent_not_registered' });
-      }
-      const statusInstanceId = goal.goal_instance_id === undefined
-        ? undefined
-        : (typeof goal.goal_instance_id === 'string' && goal.goal_instance_id.trim() ? goal.goal_instance_id.trim() : null);
-      if (binding.goalInstanceId !== null && statusInstanceId !== undefined && statusInstanceId !== binding.goalInstanceId) {
-        throw new HttpError(409, 'Goal instance does not match this conversation', { code: 'managed_receiver' });
-      }
-      await this.resolveGoalWorkspace(binding.goalId, [binding.workspace], { requireActive: true });
-      await this.sessions.executor(unrestrictedExecutor);
-      if (binding.goalInstanceId !== null) {
-        resolvedGoalInstanceId = binding.goalInstanceId;
-      } else if (statusInstanceId !== undefined) {
-        resolvedGoalInstanceId = statusInstanceId;
-      } else {
-        resolvedGoalInstanceId = await this.sessions.goalInstanceId(binding.goalId, managedAgentId);
-      }
-    } catch (err) {
-      return this.fail(err);
-    }
 
-    if (this.bindings.get(threadId) !== binding) {
-      throw new HttpError(409, 'Goal conversation binding changed', { code: 'managed_receiver' });
-    }
-    if (!manager.handoffIdle(threadId)) {
-      throw new HttpError(409, 'Conversation is currently busy', { code: 'handoff_busy' });
-    }
+      if (this.bindings.get(threadId) !== binding) {
+        throw new HttpError(409, 'Goal conversation binding changed', { code: 'managed_receiver' });
+      }
+      if (!manager.handoffIdle(threadId)) {
+        throw new HttpError(409, 'Conversation is currently busy', { code: 'handoff_busy' });
+      }
 
-    let openedSessionId: string | undefined;
-    try {
-      const opened = await this.sessions.start(
-        {
-          source: { goalId: binding.goalId, agentId: managedAgentId, goalInstanceId: resolvedGoalInstanceId },
-          ...selected,
-          ...(unrestrictedExecutor ? { unrestrictedExecutor } : {}),
-        },
-        sessionId => {
-          openedSessionId = sessionId;
-          this.bindings.update(threadId, {
-            managedAgentId,
-            goalInstanceId: resolvedGoalInstanceId,
-            managedLaunch: { sessionId },
-            firstMessage: undefined,
-          });
-          manager.announceLoopx(threadId);
-        },
-      );
-      this.bindings.update(threadId, { managedLaunch: { sessionId: opened, confirmed: true } });
-      manager.autoHandover.setOverride(threadId, false);
-      manager.announceLoopx(threadId);
-      this.inlineTurns.changed(binding.goalId);
-      return { threadId, goalId: binding.goalId, managedAgentId, sessionId: opened };
-    } catch (err) {
-      if (openedSessionId) {
+      let openedSessionId: string | undefined;
+      try {
+        const opened = await this.sessions.start(
+          {
+            source: { goalId: binding.goalId, agentId: managedAgentId, goalInstanceId: resolvedGoalInstanceId },
+            ...selected,
+            ...(unrestrictedExecutor ? { unrestrictedExecutor } : {}),
+          },
+          sessionId => {
+            openedSessionId = sessionId;
+            this.bindings.update(threadId, {
+              managedAgentId,
+              goalInstanceId: resolvedGoalInstanceId,
+              managedLaunch: { sessionId },
+              firstMessage: undefined,
+            });
+            manager.announceLoopx(threadId);
+          },
+        );
+        this.bindings.update(threadId, { managedLaunch: { sessionId: opened, confirmed: true } });
         manager.autoHandover.setOverride(threadId, false);
+        manager.announceLoopx(threadId);
         this.inlineTurns.changed(binding.goalId);
-        return { threadId, goalId: binding.goalId, managedAgentId, sessionId: openedSessionId, delivery: 'uncertain' as const };
+        return { threadId, goalId: binding.goalId, managedAgentId, sessionId: opened };
+      } catch (err) {
+        if (openedSessionId) {
+          manager.autoHandover.setOverride(threadId, false);
+          this.inlineTurns.changed(binding.goalId);
+          return { threadId, goalId: binding.goalId, managedAgentId, sessionId: openedSessionId, delivery: 'uncertain' as const };
+        }
+        return this.fail(err);
       }
-      return this.fail(err);
+    } finally {
+      this.activatingLocked.delete(threadId);
     }
   }
 

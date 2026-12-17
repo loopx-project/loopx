@@ -667,3 +667,44 @@ test('HTTP POST /api/loopx/launch/activate/:threadId allows permanent owner toke
     httpServer.close();
   }
 });
+
+test('activateManagedLaunch holds handoffLocked synchronously across async Core calls and releases on pre-open failure', async () => {
+  coreState = defaultCoreState();
+  const { service } = makeHarness({
+    threads: [{ id: 't-lock', agent: 'codex', cwd: workspace, model: null, effort: null, status: 'idle' }],
+  });
+  service.bindings.set('t-lock', workbenchBinding());
+
+  // 1. Pre-open failure (existing Core session) holds lock while in flight and releases cleanly afterwards
+  coreState.existingSessions = true;
+  coreState.delayCreateMs = 0;
+  let observedLockedDuringPreOpen = false;
+  // Use a slow validateThreadModel hook to observe synchronous lock acquisition before any Core open
+  const manager = (service as unknown as { manager: { validateThreadModel: () => Promise<void> } }).manager;
+  let releaseValidate!: () => void;
+  const validateGate = new Promise<void>(r => { releaseValidate = r; });
+  const origValidate = manager.validateThreadModel;
+  manager.validateThreadModel = async () => {
+    observedLockedDuringPreOpen = service.handoffLocked('t-lock');
+    await validateGate;
+  };
+  assert.equal(service.handoffLocked('t-lock'), false);
+  const failedAttempt = service.activateManagedLaunch('t-lock', { model: 'gpt-5' }, true);
+  // Give microtask a tick to enter activateManagedLaunchOnce and reach validateThreadModel
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(service.handoffLocked('t-lock'), true);
+  assert.equal(observedLockedDuringPreOpen, true);
+  releaseValidate();
+  await assert.rejects(() => failedAttempt, (err: unknown) => err instanceof HttpError && err.status === 409);
+  assert.equal(service.handoffLocked('t-lock'), false);
+
+  // 2. Successful activation keeps handoffLocked true throughout and permanently via managedLaunch
+  coreState.existingSessions = false;
+  coreState.delayCreateMs = 25;
+  manager.validateThreadModel = origValidate;
+  const okAttempt = service.activateManagedLaunch('t-lock', {}, true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(service.handoffLocked('t-lock'), true);
+  await okAttempt;
+  assert.equal(service.handoffLocked('t-lock'), true);
+});
