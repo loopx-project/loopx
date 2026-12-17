@@ -76,6 +76,27 @@ def inspect_cli_compatibility_distribution(
     return state
 
 
+def split_cli_command_order() -> tuple[str, ...]:
+    """Use only an intact wheel index. Older installations retain the full parser."""
+    try:
+        files = distribution(CLI_COMPAT_DISTRIBUTION).files or ()
+        for item in files:
+            if item.as_posix() != "loopx/cli-command-order.json":
+                continue
+            if item.hash is None or item.hash.mode != "sha256":
+                return ()
+            content = distribution_record_path(item).read_bytes()
+            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=")
+            if digest.decode("ascii") != item.hash.value:
+                return ()
+            names = json.loads(content)
+            if isinstance(names, list) and all(isinstance(n, str) and n for n in names):
+                return tuple(names)
+    except (OSError, PackageNotFoundError, ValueError, csv.Error):
+        pass
+    return ()
+
+
 def split_cli_compatibility_ready() -> bool:
     return bool(inspect_cli_compatibility_distribution()["ready"])
 
