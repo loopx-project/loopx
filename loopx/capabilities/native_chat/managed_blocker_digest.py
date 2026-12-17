@@ -45,6 +45,7 @@ class BlockerDigestDeliverer(Protocol):
         goal_id: str,
         window_id: str,
         digest: Mapping[str, object],
+        history_start_at: str | None = None,
     ) -> Mapping[str, object]: ...
 
 
@@ -229,12 +230,14 @@ class ManagedSessionBlockerDigest:
             }, True
 
         deliverer = self._deliver_fn or _default_goal_channel_deliverer()
+        history_start_at = str(window.get("due_at") or "").strip() or None
         delivery_result = deliverer(
             registry_path=registry_path,
             runtime_root=runtime_root,
             goal_id=goal_id,
             window_id=window_id,
             digest=digest,
+            history_start_at=history_start_at,
         )
         message_id = str(delivery_result.get("message_id") or "").strip()
         if (

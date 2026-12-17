@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ...capabilities.periodic_report.adapters import ARTIFACT_SCHEMA, PeriodicReportAdapterRegistry
+from ...control_plane.digest_envelope import ENVELOPED_SHA256_PATTERN, sha256_envelope
 from ...presentation.public_safety import redact_public_text
 from .cli_transport import CommandRunner, default_subprocess_runner
 from .goal_channel_contracts import (
@@ -80,6 +81,7 @@ def deliver_blocker_digest_to_goal_channel(
     goal_id: str,
     window_id: str,
     digest: Mapping[str, object],
+    history_start_at: str | None = None,
     execute: bool = True,
     runner: CommandRunner = default_subprocess_runner,
     sink_id: str = BLOCKER_DIGEST_DELIVERY_SINK_ID,
@@ -98,8 +100,8 @@ def deliver_blocker_digest_to_goal_channel(
     if not content:
         raise ValueError("blocker digest markdown content is required")
     digest_sha256 = str(digest.get("digest_sha256") or "").strip()
-    if not digest_sha256.startswith("sha256:"):
-        raise ValueError("blocker digest digest_sha256 is required")
+    if not ENVELOPED_SHA256_PATTERN.fullmatch(digest_sha256):
+        raise ValueError("blocker digest digest_sha256 must be a valid sha256 envelope")
 
     locale = str(digest.get("locale") or "en").strip().lower()
     anti_fatigue = digest.get("anti_fatigue")
@@ -121,7 +123,11 @@ def deliver_blocker_digest_to_goal_channel(
         )
         footer = _DIGEST_FOOTER_EN
     title = redact_public_text(raw_title, limit=72)
-    history_start_at = str(digest.get("generated_at") or "").strip() or None
+    resolved_history_start = str(
+        history_start_at or digest.get("generated_at") or ""
+    ).strip()
+    if not resolved_history_start:
+        raise ValueError("blocker digest history_start_at or generated_at is required")
 
     binding = _resolve_bound_goal_channel(
         registry_path=registry_path,
@@ -133,7 +139,7 @@ def deliver_blocker_digest_to_goal_channel(
         binding=binding,
         binding_lock_path=default_goal_channel_binding_path(registry_path),
         target_lock_path=default_goal_channel_target_path(runtime_root),
-        history_start_at=history_start_at,
+        history_start_at=resolved_history_start,
         resolve_current_binding=lambda: _resolve_bound_goal_channel(
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -157,7 +163,7 @@ def deliver_blocker_digest_to_goal_channel(
         digest_sha256=digest_sha256,
         content=content,
     )
-    content_digest = "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
+    content_digest = sha256_envelope(content.encode("utf-8"))
     artifact_id = f"blocker_digest_{window_id.removeprefix('cadence_')[:24]}"
     result = registry.deliver(
         sink_id,

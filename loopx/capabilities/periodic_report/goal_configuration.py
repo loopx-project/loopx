@@ -116,8 +116,10 @@ def normalize_blocker_digest_options(value: object) -> dict[str, Any]:
             raise TypeError("blocker_digest.owner_routing must be an object")
         routing: dict[str, str] = {}
         for key, owner in raw_routing.items():
-            clean_key = str(key or "").strip()
-            clean_owner = str(owner or "").strip()
+            if not isinstance(key, str) or not isinstance(owner, str):
+                raise ValueError("blocker_digest.owner_routing entries must be non-empty strings")
+            clean_key = key.strip()
+            clean_owner = owner.strip()
             if not clean_key or not clean_owner or len(clean_owner) > 64:
                 raise ValueError("blocker_digest.owner_routing entries must be non-empty strings")
             routing[clean_key] = clean_owner

@@ -57,6 +57,7 @@ _PRIVATE_IPV4_RE = re.compile(
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)\b(bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;]+)"
 )
+_LARK_AT_TAG_RE = re.compile(r"</?at\b[^>]*>", re.IGNORECASE)
 
 
 def _parse_iso_utc(raw: object) -> datetime | None:
@@ -128,7 +129,8 @@ def _normalize_owner_routing(raw: Mapping[str, str] | None) -> dict[str, str]:
 
 
 def _scrub_text(raw: object, *, limit: int) -> str:
-    text = " ".join(str(raw or "").split())
+    text = _LARK_AT_TAG_RE.sub(" ", str(raw or ""))
+    text = " ".join(text.split())
     if not text:
         return ""
     text = _PRIVATE_IPV4_RE.sub("<private-host-redacted>", text)
@@ -328,6 +330,7 @@ def _compute_items_digest(
                 "title": entry["title"],
                 "reason": entry["reason"],
                 **({"next_action": entry["next_action"]} if entry.get("next_action") else {}),
+                **({"owner": entry["owner"]} if entry.get("owner") else {}),
             }
             for entry in ordered_agent_blockers
         ],
@@ -339,6 +342,7 @@ def _compute_items_digest(
                 "title": entry["title"],
                 "reason": entry["reason"],
                 **({"next_action": entry["next_action"]} if entry.get("next_action") else {}),
+                **({"owner": entry["owner"]} if entry.get("owner") else {}),
             }
             for entry in ordered_user_gates
         ],

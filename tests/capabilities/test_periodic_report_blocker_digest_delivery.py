@@ -385,9 +385,16 @@ def test_managed_session_blocker_digest_zero_llm_multi_day_folding_and_empty_sup
         goal_id: str,
         window_id: str,
         digest: Any,
+        history_start_at: str | None = None,
     ) -> dict[str, Any]:
         call_index = len(delivered_calls) + 1
-        delivered_calls.append({"window_id": window_id, "digest": dict(digest)})
+        delivered_calls.append(
+            {
+                "window_id": window_id,
+                "digest": dict(digest),
+                "history_start_at": history_start_at,
+            }
+        )
         return {
             "status": "sent",
             "message_id": f"om_digest_{call_index}",
@@ -538,12 +545,25 @@ def test_lark_blocker_digest_delivery_adapter_uses_goal_channel_session(
         "markdown": "### 周期卡点汇总\n\n- [P0] 等待审批",
         "anti_fatigue": {"collapsed": False, "unchanged_streak": 1},
     }
+    captured_sessions: list[_FakeDeliverySession] = []
+
+    class _CapturingDeliverySession(_FakeDeliverySession):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            captured_sessions.append(self)
+
+    monkeypatch.setattr(
+        "loopx.extensions.lark.blocker_digest_delivery.GoalChannelMessageDeliverySession",
+        _CapturingDeliverySession,
+    )
+
     result = deliver_blocker_digest_to_goal_channel(
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=goal_id,
         window_id="cadence_" + "b" * 64,
         digest=digest,
+        history_start_at="2026-12-17T01:30:00Z",
         execute=True,
     )
     assert result["status"] == "sent"
@@ -552,3 +572,203 @@ def test_lark_blocker_digest_delivery_adapter_uses_goal_channel_session(
     assert result["goal_channel_verified"] is True
     assert result["sender_identity_verified"] is True
     assert [c["op"] for c in recorded_calls] == ["resolve", "verify", "send", "readback"]
+    assert captured_sessions[0].kwargs["history_start_at"] == "2026-12-17T01:30:00Z"
+
+    with pytest.raises(ValueError, match="history_start_at or generated_at"):
+        deliver_blocker_digest_to_goal_channel(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            window_id="cadence_" + "b" * 64,
+            digest={**digest, "generated_at": ""},
+            execute=True,
+        )
+
+    with pytest.raises(ValueError, match="valid sha256 envelope"):
+        deliver_blocker_digest_to_goal_channel(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            window_id="cadence_" + "b" * 64,
+            digest={**digest, "digest_sha256": "sha256:short"},
+            execute=True,
+        )
+
+
+def test_retry_anchors_history_start_at_to_immutable_window_due_at(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    created = add_goal_todo(**common, role="agent", priority="P0", text="Await retry-safe delivery")
+    update_goal_todo(
+        **common,
+        todo_id=created["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Temporary delivery readback timeout",
+    )
+
+    class _FakeStore:
+        def get_session(self, sid: str) -> dict[str, Any] | None:
+            if sid == _SESSION_ID:
+                return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
+            return None
+
+    class _FakeController:
+        store = _FakeStore()
+
+        def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("blocker-digest must never submit an LLM turn")
+
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_blocker_digest.admit_idle_request",
+        lambda _service, _sid, _aid: {
+            "actor": {
+                "goal_id": goal_id,
+                "agent_id": "worker-alpha",
+                "registry_path": str(registry_path),
+                "runtime_root": str(runtime_root),
+            }
+        },
+    )
+
+    attempts: list[dict[str, Any]] = []
+
+    def _flaky_deliver(
+        *,
+        registry_path: Path,
+        runtime_root: Path,
+        goal_id: str,
+        window_id: str,
+        digest: Any,
+        history_start_at: str | None = None,
+    ) -> dict[str, Any]:
+        attempts.append(
+            {
+                "window_id": window_id,
+                "generated_at": digest["generated_at"],
+                "history_start_at": history_start_at,
+            }
+        )
+        if len(attempts) == 1:
+            return {
+                "status": "sent",
+                "message_id": "om_unverified_1",
+                "readback_verified": False,
+                "goal_channel_verified": True,
+                "sender_identity_verified": True,
+            }
+        return {
+            "status": "sent",
+            "message_id": "om_verified_retry_1",
+            "readback_verified": True,
+            "goal_channel_verified": True,
+            "sender_identity_verified": True,
+        }
+
+    runner = ManagedSessionBlockerDigest(_FakeController(), deliver_fn=_flaky_deliver)  # type: ignore[arg-type]
+
+    # Attempt 1 at 09:35 Asia/Shanghai (01:35 UTC) fails readback verification -> retains pending window.
+    with pytest.raises(RuntimeError, match="retaining pending cadence window"):
+        runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc))
+
+    # Attempt 2 at 09:42 Asia/Shanghai (01:42 UTC) retries the SAME pending window with immutable due_at (01:30 UTC).
+    receipt, mutated = runner.deliver_due(
+        _SESSION_ID,
+        now=datetime(2026, 12, 14, 1, 42, tzinfo=timezone.utc),
+    )
+    assert mutated is True
+    assert receipt["message_id"] == "om_verified_retry_1"
+    assert len(attempts) == 2
+    assert attempts[0]["window_id"] == attempts[1]["window_id"]
+    assert attempts[0]["generated_at"] == "2026-12-14T01:35:00Z"
+    assert attempts[1]["generated_at"] == "2026-12-14T01:42:00Z"
+    assert attempts[0]["history_start_at"] == "2026-12-14T01:30:00Z"
+    assert attempts[1]["history_start_at"] == "2026-12-14T01:30:00Z"
+
+
+def test_mention_tags_stripped_owner_change_unfolds_and_routing_rejects_non_strings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    created = add_goal_todo(
+        **common,
+        role="agent",
+        priority="P0",
+        text='Fix <at id="all"></at> prod TLS gate',
+    )
+    todo_id = created["todo"]["todo_id"]
+    update_goal_todo(
+        **common,
+        todo_id=todo_id,
+        role="agent",
+        status="blocked",
+        reason='Need <at user_id="ou_123">Alice</at> sign-off',
+    )
+
+    first = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now="2026-12-17T02:00:00Z",
+        locale="en",
+        group_by_owner=True,
+        default_fallback_owner='<at id="all">OnCall</at>',
+        owner_routing={todo_id: '<at user_id="ou_456">Owner A</at>'},
+    )
+    assert "<at" not in first["markdown"].lower()
+    assert "</at>" not in first["markdown"].lower()
+    assert "Owner A" in first["markdown"]
+    assert "Alice" in first["markdown"]
+
+    reassigned = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now="2026-12-18T02:00:00Z",
+        locale="en",
+        group_by_owner=True,
+        owner_routing={todo_id: "Owner B"},
+    )
+    assert reassigned["digest_sha256"] != first["digest_sha256"]
+    unfolded = apply_blocker_digest_anti_fatigue(
+        reassigned,
+        previous_digest_sha256=first["digest_sha256"],
+        previous_unchanged_streak=3,
+        collapse_after_runs=3,
+    )
+    assert unfolded["anti_fatigue"]["collapsed"] is False
+    assert unfolded["anti_fatigue"]["unchanged_streak"] == 1
+
+    with pytest.raises(ValueError, match="owner_routing entries must be non-empty strings"):
+        normalize_configuration(
+            {
+                "enabled": True,
+                "profile_preset": "blocker-digest",
+                "route_ref": f"managed-session:{_SESSION_ID}",
+                "timezone": "Asia/Shanghai",
+                "schedule": {
+                    "schema_version": "periodic_report_schedule_v0",
+                    "schedule_id": "weekday-morning",
+                    "rrule": "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=30",
+                    "timezone": "Asia/Shanghai",
+                },
+                "blocker_digest": {"owner_routing": {"todo_1": 123}},
+            }
+        )
