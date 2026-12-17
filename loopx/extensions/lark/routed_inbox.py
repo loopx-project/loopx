@@ -27,11 +27,15 @@ from .event_inbox import (
 from .inbox_reply import read_verified_reply_receipt
 from .joined_chat_speak_policy import (
     JOINED_CHAT_WILDCARD_ROUTE,
+    SPEAK_POLICY_READ_ONLY_ALERT,
     consume_dynamic_joined_inbox_ack_pending,
     has_authorized_pending_joined_message,
+    is_dynamic_joined_inbox_mention,
+    is_dynamic_joined_inbox_outbound_allowed,
     is_joined_chat_route_key,
     is_route_authorized_by_session,
     list_authorized_joined_chat_routes,
+    list_joined_chat_routes,
 )
 
 
@@ -141,6 +145,54 @@ def _routed_inbox_instruction(
     )
 
 
+def _select_bounded_routed_items(
+    static_items: Sequence[dict[str, Any]],
+    joined_items: Sequence[dict[str, Any]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Select up to ``limit`` items without letting one noisy joined group starve other routes."""
+    cap = max(1, min(int(limit), 100))
+
+    def _chrono_key(item: Mapping[str, Any]) -> tuple[str, str]:
+        return (str(item.get("create_time") or ""), str(item.get("message_id") or ""))
+
+    priority_items = sorted(
+        [
+            *static_items,
+            *(item for item in joined_items if item.get("outbound_reply_allowed") is True),
+        ],
+        key=_chrono_key,
+    )
+    selected: list[dict[str, Any]] = priority_items[:cap]
+    remaining = cap - len(selected)
+    if remaining > 0:
+        by_route: dict[str, list[dict[str, Any]]] = {}
+        for item in joined_items:
+            if item.get("outbound_reply_allowed") is True:
+                continue
+            by_route.setdefault(str(item.get("route_key") or ""), []).append(item)
+        for queue in by_route.values():
+            queue.sort(key=_chrono_key)
+        route_order = sorted(by_route, key=lambda rk: _chrono_key(by_route[rk][0]))
+        round_idx = 0
+        while remaining > 0:
+            progressed = False
+            for rk in route_order:
+                queue = by_route[rk]
+                if round_idx < len(queue):
+                    selected.append(queue[round_idx])
+                    remaining -= 1
+                    progressed = True
+                    if remaining == 0:
+                        break
+            if not progressed:
+                break
+            round_idx += 1
+    selected.sort(key=_chrono_key)
+    return selected
+
+
 def inspect_routed_lark_event_inbox(
     *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
@@ -155,8 +207,11 @@ def inspect_routed_lark_event_inbox(
             material_only=material_only,
         )
     root, routes = _collector_routes(project=project, config_path=config_path)
-    items: list[dict[str, Any]] = []
+    static_items: list[dict[str, Any]] = []
+    joined_items: list[dict[str, Any]] = []
     statuses: list[dict[str, Any]] = []
+    joined_routes: list[dict[str, Any]] = []
+    joined_statuses: list[dict[str, Any]] = []
     for route in routes:
         route_key = str(route["route_key"])
         status = inspect_lark_event_inbox(
@@ -176,38 +231,121 @@ def inspect_routed_lark_event_inbox(
                     )
                 if isinstance(guidance, Mapping):
                     item["reply_guidance"] = dict(guidance)
-                items.append(item)
-    items.sort(
-        key=lambda item: (
-            str(item.get("create_time") or ""),
-            str(item.get("message_id") or ""),
-        )
+                static_items.append(item)
+    if not material_only:
+        joined_routes = list_joined_chat_routes(project=root, config_path=config_path)
+        for dyn in joined_routes:
+            dyn_route_key = str(dyn["route_key"])
+            dyn_ref = str(dyn["event_inbox_config_ref"])
+            speak_policy = str(dyn.get("speak_policy") or "observe_only")
+            allow_proactive = dyn.get("allow_proactive_speak_requests", True) is True
+            try:
+                dyn_inbox_cfg = load_lark_event_inbox_config(project=root, config_path=dyn_ref)
+                status = inspect_lark_event_inbox(
+                    project=root,
+                    config_path=dyn_ref,
+                    limit=100,
+                    material_only=False,
+                )
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+            joined_statuses.append(status)
+            guidance = status.get("reply_guidance")
+            for raw_item in status.get("items") or []:
+                if isinstance(raw_item, Mapping):
+                    item = dict(raw_item)
+                    if item.get("route_key") != dyn_route_key:
+                        raise ValueError(
+                            "routed Lark inbox item route_key must match its configured route"
+                        )
+                    outbound_allowed = (
+                        speak_policy != SPEAK_POLICY_READ_ONLY_ALERT
+                        and is_dynamic_joined_inbox_outbound_allowed(
+                            dyn_inbox_cfg,
+                            source_event=item,
+                            source_message_id=str(item.get("message_id") or ""),
+                        )
+                    )
+                    item["joined_chat_speak_policy"] = speak_policy
+                    item["outbound_reply_allowed"] = outbound_allowed
+                    if outbound_allowed and isinstance(guidance, Mapping):
+                        item["reply_guidance"] = {
+                            **dict(guidance),
+                            "speak_policy": speak_policy,
+                            "outbound_reply_allowed": True,
+                        }
+                    else:
+                        if speak_policy == SPEAK_POLICY_READ_ONLY_ALERT:
+                            proactive_speak_request_allowed = False
+                            mention_speak_request_allowed = False
+                        else:
+                            proactive_speak_request_allowed = allow_proactive
+                            mention_speak_request_allowed = is_dynamic_joined_inbox_mention(
+                                dyn_inbox_cfg, source_event=item
+                            )
+                        speak_request_allowed = (
+                            proactive_speak_request_allowed or mention_speak_request_allowed
+                        )
+                        if speak_policy == SPEAK_POLICY_READ_ONLY_ALERT:
+                            instruction = (
+                                "Read-only alert group: observe for context and settle silently "
+                                "via `loopx lark-inbox material-review` or `ack`; never reply "
+                                "or request speak grant."
+                            )
+                        elif speak_request_allowed:
+                            instruction = (
+                                "Observe-only joined group: review on turn start and settle "
+                                "silently via `loopx lark-inbox material-review` or `ack`; "
+                                "outbound reply requires Owner speak-grant approval."
+                            )
+                        else:
+                            instruction = (
+                                "Observe-only joined group (proactive speak requests disabled): "
+                                "review on turn start and settle silently via "
+                                "`loopx lark-inbox material-review` or `ack`; "
+                                "speak-grant requests require an explicit bot mention."
+                            )
+                        item["reply_guidance"] = {
+                            "enabled": False,
+                            "speak_policy": speak_policy,
+                            "outbound_reply_allowed": False,
+                            "speak_request_allowed": speak_request_allowed,
+                            "proactive_speak_request_allowed": proactive_speak_request_allowed,
+                            "mention_speak_request_allowed": mention_speak_request_allowed,
+                            "instruction": instruction,
+                        }
+                    joined_items.append(item)
+    all_statuses = [*statuses, *joined_statuses]
+    bounded = _select_bounded_routed_items(static_items, joined_items, limit=limit)
+    pending_count = sum(int(status.get("pending_count") or 0) for status in all_statuses)
+    joined_pending_count = sum(
+        int(status.get("pending_count") or 0) for status in joined_statuses
     )
-    bounded = items[: max(1, min(int(limit), 100))]
-    pending_count = sum(int(status.get("pending_count") or 0) for status in statuses)
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_projection_v1",
-        "enabled": all(status.get("enabled") is True for status in statuses),
+        "enabled": all(status.get("enabled") is True for status in all_statuses),
         "configured": True,
         "capture_scope": "configured_chat_all",
         "thread_complete": all(
-            status.get("thread_complete") is True for status in statuses
+            status.get("thread_complete") is True for status in all_statuses
         ),
         "route_count": len(routes),
+        "joined_route_count": len(joined_routes),
         "routes_with_pending_count": sum(
-            int(status.get("pending_count") or 0) > 0 for status in statuses
+            int(status.get("pending_count") or 0) > 0 for status in all_statuses
         ),
         "pending_count": pending_count,
+        "joined_pending_count": joined_pending_count,
         "captured_count": sum(
-            int(status.get("captured_count") or 0) for status in statuses
+            int(status.get("captured_count") or 0) for status in all_statuses
         ),
         "returned_count": len(bounded),
         "processed_count": sum(
-            int(status.get("processed_count") or 0) for status in statuses
+            int(status.get("processed_count") or 0) for status in all_statuses
         ),
         "invalid_count": sum(
-            int(status.get("invalid_count") or 0) for status in statuses
+            int(status.get("invalid_count") or 0) for status in all_statuses
         ),
         "items": bounded,
         "local_private_content_returned": bool(bounded),
@@ -398,14 +536,27 @@ def _routed_urgency(
         for route in routes
     ]
     projections = [projection for _, projection in route_projections]
+    joined_routes = list_joined_chat_routes(project=root, config_path=config_path)
+    joined_projections: list[dict[str, Any]] = []
+    for dyn in joined_routes:
+        try:
+            joined_projections.append(
+                project_lark_event_inbox_urgency(
+                    project=root,
+                    config_path=dyn["event_inbox_config_ref"],
+                )
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            continue
+    all_projections = [*projections, *joined_projections]
     oldest_values = [
         str(projection.get("oldest_pending_at"))
-        for projection in projections
+        for projection in all_projections
         if projection.get("oldest_pending_at")
     ]
     age_values = [
         int(projection["oldest_pending_age_seconds"])
-        for projection in projections
+        for projection in all_projections
         if projection.get("oldest_pending_age_seconds") is not None
     ]
     count_fields = (
@@ -442,15 +593,25 @@ def _routed_urgency(
             projection.get("material_review_due") is True for projection in projections
         )
     )
+    joined_pending_count = sum(
+        int(projection.get("pending_count") or 0) for projection in joined_projections
+    )
     result: dict[str, Any] = {
         "schema_version": "lark_event_inbox_urgency_v1",
-        "enabled": all(projection.get("enabled") is True for projection in projections),
+        "enabled": all(projection.get("enabled") is True for projection in all_projections),
         "thread_complete": all(
-            projection.get("thread_complete") is True for projection in projections
+            projection.get("thread_complete") is True for projection in all_projections
         ),
         "route_count": len(routes),
+        "joined_route_count": len(joined_routes),
+        "joined_routes_with_pending_count": sum(
+            int(projection.get("pending_count") or 0) > 0
+            for projection in joined_projections
+        ),
+        "joined_pending_count": joined_pending_count,
         "routes_with_pending_count": sum(
-            int(projection.get("pending_count") or 0) > 0 for projection in projections
+            int(projection.get("pending_count") or 0) > 0
+            for projection in all_projections
         ),
         "oldest_pending_at": min(oldest_values) if oldest_values else None,
         "oldest_pending_age_seconds": max(age_values) if age_values else None,
@@ -474,6 +635,7 @@ def _routed_urgency(
             for field in count_fields
         }
     )
+    result["pending_count"] = int(result.get("pending_count") or 0) + joined_pending_count
     return result
 
 
@@ -492,6 +654,7 @@ def settle_routed_lark_event_inbox_material_review(
         project=project,
         config_path=config_path,
         message_id=message_id,
+        include_observe_only=True,
     )
     return settle_lark_event_inbox_material_review(
         project=project,
@@ -509,6 +672,7 @@ def resolve_routed_lark_inbox_config(
     config_path: str | Path,
     message_id: str,
     include_ack_pending: bool = False,
+    include_observe_only: bool = False,
 ) -> str:
     """Resolve one message to exactly one inbox without exposing route identity."""
 
@@ -519,6 +683,7 @@ def resolve_routed_lark_inbox_config(
         config_path,
         message_id,
         include_ack_pending=include_ack_pending,
+        include_observe_only=include_observe_only,
     )
     if len(matches) != 1:
         raise ValueError("message id must resolve to exactly one configured Lark inbox route")
@@ -531,6 +696,7 @@ def _scan_routed_inbox_matches(
     message_id: str,
     *,
     include_ack_pending: bool = False,
+    include_observe_only: bool = False,
 ) -> tuple[list[str], int, int]:
     if lark_inbox_config_kind(project=project, config_path=config_path) == "inbox":
         return [str(config_path)], 1, 0
@@ -554,35 +720,41 @@ def _scan_routed_inbox_matches(
         elif state == "readable":
             matches.append(str(route["event_inbox_config_ref"]))
     seen_refs = set(matches)
-    for dyn in list_authorized_joined_chat_routes(
-        project=project,
-        config_path=config_path,
-        include_ack_pending=include_ack_pending,
-    ):
+    dynamic_routes = (
+        list_joined_chat_routes(project=project, config_path=config_path)
+        if include_observe_only
+        else list_authorized_joined_chat_routes(
+            project=project,
+            config_path=config_path,
+            include_ack_pending=include_ack_pending,
+        )
+    )
+    for dyn in dynamic_routes:
         dyn_ref = str(dyn.get("event_inbox_config_ref") or "").strip()
         if not dyn_ref or dyn_ref in seen_refs:
             continue
-        policy = str(dyn.get("speak_policy") or "")
-        approved_ids = {
-            str(m)
-            for m in (dyn.get("approved_message_ids") or [])
-            if isinstance(m, str) and m
-        }
-        ack_pending_ids = (
-            {
+        if not include_observe_only:
+            policy = str(dyn.get("speak_policy") or "")
+            approved_ids = {
                 str(m)
-                for m in (dyn.get("ack_pending_message_ids") or [])
+                for m in (dyn.get("approved_message_ids") or [])
                 if isinstance(m, str) and m
             }
-            if include_ack_pending
-            else set()
-        )
-        if (
-            policy not in {"reply_on_mention", "full_participant"}
-            and message_id not in approved_ids
-            and message_id not in ack_pending_ids
-        ):
-            continue
+            ack_pending_ids = (
+                {
+                    str(m)
+                    for m in (dyn.get("ack_pending_message_ids") or [])
+                    if isinstance(m, str) and m
+                }
+                if include_ack_pending
+                else set()
+            )
+            if (
+                policy not in {"reply_on_mention", "full_participant"}
+                and message_id not in approved_ids
+                and message_id not in ack_pending_ids
+            ):
+                continue
         try:
             dyn_inbox = load_lark_event_inbox_config(project=project, config_path=dyn_ref)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -609,12 +781,14 @@ def _message_inbox_configs(
     message_id: str,
     *,
     include_ack_pending: bool = False,
+    include_observe_only: bool = False,
 ) -> list[str]:
     matches, _, unreadable = _scan_routed_inbox_matches(
         project,
         config_path,
         message_id,
         include_ack_pending=include_ack_pending,
+        include_observe_only=include_observe_only,
     )
     return [] if unreadable else matches
 
@@ -625,7 +799,12 @@ def read_routed_material_review(*, project: str | Path, config_path: str | Path,
     if not MESSAGE_ID_PATTERN.fullmatch(message):
         raise ValueError("material review requires a valid Lark message id")
     if route_key is None:
-        matches, available, unreadable = _scan_routed_inbox_matches(project, config_path, message)
+        matches, available, unreadable = _scan_routed_inbox_matches(
+            project,
+            config_path,
+            message,
+            include_observe_only=True,
+        )
         if unreadable:
             return {"ok": False, "schema_version": "lark_material_review_readback_v0",
                     "status": "readback_unavailable", "write_performed": False}
@@ -639,7 +818,12 @@ def read_routed_material_review(*, project: str | Path, config_path: str | Path,
                     "status": status, "write_performed": False}
         selected = matches[0]
     else:
-        selected = resolve_routed_lark_inbox_route(project=project, config_path=config_path, route_key=route_key)
+        selected = resolve_routed_lark_inbox_route(
+            project=project,
+            config_path=config_path,
+            route_key=route_key,
+            include_observe_only=True,
+        )
     try:
         config = load_lark_event_inbox_config(project=project, config_path=selected)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -652,6 +836,7 @@ def resolve_routed_lark_inbox_route(
     project: str | Path,
     config_path: str | Path,
     route_key: str | None,
+    include_observe_only: bool = False,
 ) -> str:
     """Resolve one explicit top-level route without exposing its target."""
 
@@ -668,9 +853,14 @@ def resolve_routed_lark_inbox_route(
         if str(route["route_key"]) == requested
     ]
     if not matches and is_joined_chat_route_key(requested):
+        candidates = (
+            list_joined_chat_routes(project=project, config_path=config_path)
+            if include_observe_only
+            else list_authorized_joined_chat_routes(project=project, config_path=config_path)
+        )
         matches = [
             str(dyn["event_inbox_config_ref"])
-            for dyn in list_authorized_joined_chat_routes(project=project, config_path=config_path)
+            for dyn in candidates
             if str(dyn["route_key"]) == requested
         ]
     if not requested or len(matches) != 1:
@@ -704,6 +894,7 @@ def acknowledge_routed_lark_event_inbox(
             config_path=config_path,
             message_id=message_id,
             include_ack_pending=True,
+            include_observe_only=True,
         )
         grouped.setdefault(route_config, []).append(message_id)
     receipts = []

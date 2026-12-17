@@ -255,6 +255,7 @@ def resolve_ark_ma_client_from_env(
     env: str | None = None,
     profile: str | None = None,
     base_url: str | None = None,
+    use_model_auth: bool | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> ArkMaClient | None:
     """Build the configured Ark MA transport client (HTTP BYOK or CLI subprocess).
@@ -262,14 +263,24 @@ def resolve_ark_ma_client_from_env(
     Prefers direct HTTP when ``base_url`` (or ``LOOPX_ARK_MA_BASE_URL``) and its
     platform API key env var are present and either no CLI executable is set or
     request-level BYOK model headers (``LOOPX_ARK_MA_MODEL_AUTH_ENV``) are used.
+    When ``use_model_auth is False``, request-level BYOK model auth headers are
+    suppressed so the agent uses its platform-native model configuration.
     """
     source = environ if environ is not None else os.environ
     resolved_base_url = (base_url or source.get(DEFAULT_ARK_MA_BASE_URL_ENV) or "").strip()
     api_key_env = (source.get(DEFAULT_ARK_MA_API_KEY_ENV_VAR) or DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV).strip()
     api_key_present = bool(source.get(api_key_env, "").strip())
-    model_auth_env = (source.get(DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR) or "").strip() or None
-    model_auth_header = (source.get(DEFAULT_ARK_MA_MODEL_AUTH_HEADER_ENV) or DEFAULT_ARK_MA_MODEL_AUTH_HEADER).strip()
-    model_auth_prefix = source.get(DEFAULT_ARK_MA_MODEL_AUTH_PREFIX_ENV)
+    model_auth_env = (
+        None
+        if use_model_auth is False
+        else ((source.get(DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR) or "").strip() or None)
+    )
+    model_auth_header = (
+        DEFAULT_ARK_MA_MODEL_AUTH_HEADER
+        if use_model_auth is False
+        else (source.get(DEFAULT_ARK_MA_MODEL_AUTH_HEADER_ENV) or DEFAULT_ARK_MA_MODEL_AUTH_HEADER).strip()
+    )
+    model_auth_prefix = None if use_model_auth is False else source.get(DEFAULT_ARK_MA_MODEL_AUTH_PREFIX_ENV)
     if model_auth_prefix is None:
         model_auth_prefix = "Bearer "
     beta_header = source.get(DEFAULT_ARK_MA_BETA_HEADER_ENV)
@@ -517,6 +528,7 @@ def run_ark_ma_turn_host(
     profile: str | None = None,
     vault_ids: Sequence[str] = (),
     base_url: str | None = None,
+    use_model_auth: bool | None = None,
     cli_executable: str | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     client: ArkMaClient | None = None,
@@ -582,6 +594,8 @@ def run_ark_ma_turn_host(
         "base_url": base_url or "",
         "vault_ids": list(normalized_vaults),
     }
+    if use_model_auth is not None:
+        profile_payload["use_model_auth"] = use_model_auth
     profile_digest = hashlib.sha256(json.dumps(profile_payload, sort_keys=True).encode("utf-8")).hexdigest()
     if session_action == "resume" and (
         binding is None or binding.get("session_profile_digest") != profile_digest
@@ -601,6 +615,7 @@ def run_ark_ma_turn_host(
             env=clean_env,
             profile=profile,
             base_url=base_url,
+            use_model_auth=use_model_auth,
         )
         if resolved_client is None:
             raise ValueError(
@@ -765,14 +780,25 @@ def build_ark_ma_turn_host_runner(
     on_event_summary: Callable[[ArkMaTurnEventSummary], None] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Create a ``host_runner`` callable for ``loopx turn run-once --host ark-managed-agent``."""
-    ark_agent_id = str(getattr(args, "ark_ma_agent_id", None) or "").strip()
+    from .ark_ma_machine_config import resolve_ark_ma_agent_binding
+
+    explicit_vault_ids = getattr(args, "ark_ma_vault_id", None)
+    binding = resolve_ark_ma_agent_binding(
+        runtime_root,
+        managed_agent_id=getattr(args, "agent_id", None),
+        ark_agent_id=getattr(args, "ark_ma_agent_id", None),
+        environment_id=getattr(args, "ark_ma_environment_id", None),
+        vault_ids=tuple(explicit_vault_ids) if explicit_vault_ids else None,
+    )
+    ark_agent_id = str(binding.ark_agent_id or "").strip()
     if not ark_agent_id:
         raise ValueError("--ark-ma-agent-id is required when --host ark-managed-agent is selected")
-    environment_id = getattr(args, "ark_ma_environment_id", None)
+    environment_id = binding.environment_id
     env = getattr(args, "ark_ma_env", None)
     profile = getattr(args, "ark_ma_profile", None)
     base_url = getattr(args, "ark_ma_base_url", None)
-    vault_ids = tuple(getattr(args, "ark_ma_vault_id", None) or ())
+    vault_ids = binding.vault_ids
+    use_model_auth = binding.use_model_auth
     cli_executable = getattr(args, "ark_ma_cli", None)
     timeout_seconds = getattr(args, "timeout_seconds", None)
 
@@ -797,6 +823,7 @@ def build_ark_ma_turn_host_runner(
             profile=profile,
             base_url=base_url,
             vault_ids=vault_ids,
+            use_model_auth=use_model_auth,
             cli_executable=cli_executable,
             goal_admission=admission,
             timeout_seconds=timeout_seconds,
