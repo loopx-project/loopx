@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { StewardTaskRecord, Thread } from '../src/api';
 import type { ManagerDelegation } from '../src/loopx/manager';
-import { deriveGoalDispatchedAgents as derive, extractHostSubagentsFromEvents as extract,
+import { buildCoreTaskDispatches, deriveGoalDispatchedAgents as derive, extractHostSubagentsFromEvents as extract,
   filterDockDispatchedEntries, filterSidebarDispatchedEntries, isAsyncSubagentHost } from '../src/loopx/goal-dispatch-activity';
 import { parseLoopxStatus, type HostTurnThread } from '../src/loopx/status';
 import type { StoredEvent } from '../src/timeline';
@@ -272,4 +272,31 @@ test('one attached native role can be live while its local shell is idle; preser
   assert.equal(project([{ ...source, loopx: { ...source.loopx!, attachedAgentId: null } }], live).length, 1);
   const transferred = { ...source, loopx: { ...source.loopx, handoff: { phase: 'completed' } } } as Thread;
   assert.equal(project([transferred], live).length, 1);
+});
+
+test('Core task channels become exact live, follow-up, completed and failed entries without inventing liveness', () => {
+  const tasks = [
+    { id: 'todo-run', title: 'Run the independent repair', owner: 'worker-a', state: 'open', evidence: null, note: null, updatedAt: at },
+    { id: 'todo-wait', title: 'Review the returned patch', owner: 'worker-b', state: 'open', evidence: null, note: null, updatedAt: at },
+    { id: 'todo-done', title: 'Finish the release note', owner: 'worker-a', state: 'done', evidence: 'Release note verified', note: null, completedAt: at, updatedAt: at },
+  ] as any;
+  const sessions = [
+    { sessionId: 's-run', todoId: 'todo-run', goalId, agentId: 'worker-a', status: 'ready', activeTurnId: 'turn-run', updatedAt: at, channelId: 'task.todo-run' },
+    { sessionId: 's-wait', todoId: 'todo-wait', goalId, agentId: 'worker-b', status: 'ready', activeTurnId: null, updatedAt: at, channelId: 'task.todo-wait' },
+    { sessionId: 's-done', todoId: 'todo-done', goalId, agentId: 'worker-a', status: 'ready', activeTurnId: null, updatedAt: at, channelId: 'task.todo-done' },
+  ];
+  const taskDispatches = buildCoreTaskDispatches(tasks, sessions);
+  const summary = derive({ goalId, taskDispatches });
+  const rows = summary.entries.filter(entry => entry.source === 'core_task');
+  assert.deepEqual(rows.map(row => [row.target.kind, row.state, row.live, row.active]), [
+    ['task', 'running', true, true],
+    ['task', 'delivered', false, true],
+    ['task', 'completed', false, false],
+  ]);
+  assert.deepEqual(rows.map(row => row.target), [
+    { kind: 'task', goalId, todoId: 'todo-run', sessionId: 's-run' },
+    { kind: 'task', goalId, todoId: 'todo-wait', sessionId: 's-wait' },
+    { kind: 'task', goalId, todoId: 'todo-done', sessionId: 's-done' },
+  ]);
+  assert.equal(rows.find(row => row.target.kind === 'task' && row.target.todoId === 'todo-done')?.summary, 'Release note verified');
 });

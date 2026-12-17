@@ -760,6 +760,36 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-dispatched h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font-size: 14px; }
 .gs-dispatched h3 span { padding: 1px 6px; background: var(--goal-wash); border-radius: var(--goal-radius); font-size: 12px; }
 .gs-dispatched .wb-dispatch-row + .wb-dispatch-row { border-top: 1px solid var(--goal-line); }
+
+.gs-dispatched.gs-task-dispatched { padding: 0; border: 0; border-radius: 0; margin: 2px 0 10px; }
+.gs-task-line { display: flex; align-items: center; gap: 6px; min-height: 32px; min-width: 0; }
+.gs-task-counts { display: flex; align-items: center; flex: none; gap: 2px; }
+.gs-task-count { display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; line-height: 16px; white-space: nowrap; cursor: default; }
+button.gs-task-count { cursor: pointer; }
+button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
+.gs-task-count-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex: none; }
+.gs-task-count.is-running { color: var(--goal-violet); }
+.gs-task-count.is-failed { color: var(--danger); }
+.gs-task-count.is-completed { color: var(--muted); }
+.gs-task-peek { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; text-align: start; cursor: pointer; }
+.gs-task-peek:hover { background: var(--goal-wash); color: var(--text); }
+.gs-task-peek > span { flex: none; color: var(--muted); }
+.gs-task-peek > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--text); }
+.gs-task-peek.is-return > span { color: var(--positive); }
+.gs-task-expand { display: grid; place-items: center; flex: none; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.gs-task-expand:hover { background: var(--goal-wash); color: var(--text); }
+.gs-task-expanded { padding-top: 4px; border-top: 1px solid var(--goal-line); }
+.gs-task-expanded .wb-dispatch-row + .wb-dispatch-row { border-top: 0; }
+.gs-task-expanded .wb-dispatch-row { min-height: 32px; }
+.gs-task-expanded .wb-dispatch-task-row { width: 100%; padding: 4px 6px; border: 0; border-radius: 7px; background: transparent; text-align: start; cursor: pointer; }
+.gs-task-expanded .wb-dispatch-task-row:hover { background: var(--goal-wash); }
+.gs-task-expanded .wb-dispatch-task-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.gs-task-expanded .wb-dispatch-task-agent { flex: none; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.gs-task-expanded .wb-dispatch-note { flex: 1 1 120px; }
+.gs-task-other { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--goal-line); }
+@container dispatch (max-width: 560px) {
+  .gs-task-peek { display: none; }
+}
 @container dispatch (max-width: 380px) {
   .gs-dispatched .wb-dispatch-row { flex-wrap: wrap; gap: 2px 5px; padding-block: 4px; }
   .gs-dispatched .wb-dispatch-name { flex: 1 1 48px; }
