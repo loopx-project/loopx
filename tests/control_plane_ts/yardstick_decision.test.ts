@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {normalizeWorkYardstickDecision, normalizeWorkYardstickCapture, projectWorkYardstickPresentation,
   projectWorkYardstickCue} from "../../loopx/control_plane/work_items/yardstick_decision.ts";
 import {validateWorkYardstickContinuation} from "../../loopx/control_plane/work_items/yardstick_source.ts";
@@ -14,6 +15,28 @@ const authoritative = {metric: "quality", unit: "points", higher_is_better: true
   comparison_scope: "validation:fixed", input_revision: "inputs-v1", evaluation_ref: "evaluator:outcome-v1"};
 const proxy = {...authoritative, metric: "screening", evaluation_ref: "evaluator:local-v1"};
 const questionBasis = {authoritative, acceptance_ref: "acceptance:task", verification: {evaluation_ref: "evaluator:holdout", threshold: 90}};
+
+interface CandidateObservation {
+  candidate_ref: string;
+  value: number;
+  evidence_ref: string;
+}
+interface ComparisonSide {
+  preferred_candidate_ref: string | null;
+  previous_best: CandidateObservation;
+  latest: CandidateObservation;
+}
+interface SearchComparison {
+  goal: ComparisonSide;
+  proxy?: ComparisonSide;
+  proxy_order_reversed: boolean;
+  guidance: string;
+}
+
+function asObject(value: unknown): JsonObject {
+  assert.ok(value !== null && typeof value === "object" && !Array.isArray(value));
+  return value as JsonObject;
+}
 
 test("a reversal follows its opening question or shared criterion and every original comparison dimension", () => {
   const question = {question_ref: "first", decision_ref: "continuation", meta_goal: {measurement_basis: questionBasis}};
@@ -206,13 +229,13 @@ test("goal and proxy join the same two candidates regardless of declared order a
     {...timeProxy, value: 4, candidate_ref: "candidate:b", evidence_ref: "result:screen-b"},
     {...timeProxy, value: 2, candidate_ref: "candidate:a", evidence_ref: "result:screen-a"},
   ]};
-  const project = (row = measured) => projectWorkYardstickCue({...binding, enabled: true, findings: [row],
-    measurement_feedback: projectExploreMeasurementFeedback([row])})!.search_comparison;
-  const result = project();
+  const project = (row: JsonObject = measured): SearchComparison | undefined => projectWorkYardstickCue({...binding, enabled: true, findings: [row],
+    measurement_feedback: projectExploreMeasurementFeedback([row])})!.search_comparison as SearchComparison | undefined;
+  const result = project()!;
   assert.equal(result.goal.preferred_candidate_ref, "candidate:b");
   assert.equal(result.goal.previous_best.value, 0);
-  assert.equal(result.proxy.preferred_candidate_ref, "candidate:a");
-  assert.equal(result.proxy.latest.evidence_ref, "result:screen-a");
+  assert.equal(result.proxy!.preferred_candidate_ref, "candidate:a");
+  assert.equal(result.proxy!.latest.evidence_ref, "result:screen-a");
   assert.equal(result.proxy_order_reversed, true);
   assert.match(result.guidance, /comparison base when available/);
   assert.match(result.guidance, /continuing, a different mechanism or a compatible combination/);
@@ -227,12 +250,12 @@ test("goal and proxy join the same two candidates regardless of declared order a
     measurements: measured.measurements.map((row, index) => index === changeIndex ? {...row, ...changed} : row)});
   assert.equal(project(observations(1, {value: null})), undefined);
   assert.equal(project(observations(1, {evaluation_ref: "evaluator:other"})), undefined);
-  assert.equal(project(observations(2, {candidate_ref: "candidate:unrelated"})).proxy, undefined);
-  assert.equal(project(observations(2, {comparison_scope: "validation:other"})).proxy, undefined);
-  assert.equal(project(observations(2, {input_revision: "other-inputs"})).proxy, undefined);
+  assert.equal(project(observations(2, {candidate_ref: "candidate:unrelated"}))!.proxy, undefined);
+  assert.equal(project(observations(2, {comparison_scope: "validation:other"}))!.proxy, undefined);
+  assert.equal(project(observations(2, {input_revision: "other-inputs"}))!.proxy, undefined);
 
   const cap = project({...measured, measurements: measured.measurements.map((row, index) =>
-    index < 2 ? {...row, value: 10} : row)});
+    index < 2 ? {...row, value: 10} : row)})!;
   assert.equal(cap.goal.preferred_candidate_ref, null);
   assert.equal(cap.proxy_order_reversed, false);
   assert.match(cap.guidance, /goal results tie under this scope/);
@@ -269,13 +292,13 @@ test("goal and proxy join the same two candidates regardless of declared order a
   for (const rows of [[siblingSecond, measured], [screenOnly, siblingSecond, measured]]) {
     const feedback = projectExploreMeasurementFeedback(rows);
     const cue = projectWorkYardstickCue({...binding, enabled: true, findings: rows, measurement_feedback: feedback})!;
-    const comparison = cue.search_comparison as Record<string, any>;
+    const comparison = cue.search_comparison as SearchComparison;
     assert.equal(comparison.goal.previous_best.candidate_ref, "candidate:b");
     assert.equal(comparison.goal.latest.candidate_ref, "candidate:c");
     assert.equal(comparison.goal.preferred_candidate_ref, "candidate:b");
-    assert.equal(comparison.proxy.previous_best.candidate_ref, "candidate:b");
-    assert.equal(comparison.proxy.latest.candidate_ref, "candidate:c");
-    assert.equal(comparison.proxy.preferred_candidate_ref, "candidate:c");
+    assert.equal(comparison.proxy!.previous_best.candidate_ref, "candidate:b");
+    assert.equal(comparison.proxy!.latest.candidate_ref, "candidate:c");
+    assert.equal(comparison.proxy!.preferred_candidate_ref, "candidate:c");
     assert.equal(comparison.proxy_order_reversed, true);
     assert.match(comparison.guidance, /proxy reverses the observed goal order/);
   }
@@ -299,10 +322,10 @@ test("a current decision can reuse explicitly cited measurements written before 
       {...preview, value: 98, candidate_ref: "candidate:sibling", evidence_ref: cited[2]!},
       {...preview, value: 99, candidate_ref: "candidate:uncited", evidence_ref: "result:preview-uncited"},
     ]};
-  const project = (row = recorded, current = source) => projectWorkYardstickCue({...binding, enabled: true,
+  const project = (row: JsonObject = recorded, current: JsonObject = source): SearchComparison => projectWorkYardstickCue({...binding, enabled: true,
     findings: [current, row], cited_sources: [{source_finding_id: current.finding_id,
-      source_snapshot: current.work_yardstick.source_snapshot, findings: [row]}],
-    measurement_feedback: projectExploreMeasurementFeedback([current, row])})!.search_comparison;
+      source_snapshot: asObject(current.work_yardstick).source_snapshot, findings: [row]}],
+    measurement_feedback: projectExploreMeasurementFeedback([current, row])})!.search_comparison as SearchComparison;
   const comparison = project();
   assert.equal(comparison.goal.preferred_candidate_ref, "candidate:a");
   assert.equal(comparison.proxy?.preferred_candidate_ref, "candidate:b");
@@ -327,7 +350,7 @@ test("a current decision can reuse explicitly cited measurements written before 
   assert.deepEqual(after.search_comparison, comparison);
   const unknown = projectWorkYardstickCue({...binding, enabled: true,
     findings: [source, recorded], cited_sources: [{...citedSource, findings: [{...recorded, recorded_order: undefined}]}]})!;
-  assert.equal(unknown.search_comparison.proxy, undefined);
+  assert.equal((unknown.search_comparison as SearchComparison).proxy, undefined);
   const historical = {...source, work_yardstick: {decision: declared, binding}};
   assert.equal(project(recorded, historical).proxy, undefined,
     "Historical captures without a frozen source must not acquire later citations");
@@ -342,8 +365,9 @@ test("the settlement freezes and verifies the original canonical event prefix", 
   const events = [{goal_id: binding.goal_id, event_id: "original-a"}, {goal_id: binding.goal_id, event_id: "original-b"}];
   const params = {enabled: true, decision, binding, findings: [], source_events: events};
   const first = validateWorkYardstickContinuation(params);
-  assert.equal(first.source_snapshot.event_count, 2);
-  assert.equal(first.source_snapshot.event_ids_sha256,
+  const firstSnapshot = asObject(first.source_snapshot);
+  assert.equal(firstSnapshot.event_count, 2);
+  assert.equal(firstSnapshot.event_ids_sha256,
     "9c39bca70a9d3a82756b561afab02853c5bfdc2f2a2e404d1a9c045093817a0d");
   const appended = {...params, source_events: [...events, {goal_id: binding.goal_id, event_id: "late"}], source_snapshot: first.source_snapshot};
   assert.deepEqual(validateWorkYardstickContinuation(appended), first);
@@ -394,29 +418,31 @@ test("one optional attachment reaches an ordinary task context without creating 
     plan: {}, projection: {nodes: [], findings: [finding]}, todo_id: binding.todo_id, focus_todo: todo};
   const project = (source: JsonObject) => projectExploreTurnContext(source, yardstick);
   const off = project(params);
-  assert.equal(Object.hasOwn(off.graph, "work_yardsticks"), false);
+  assert.equal(Object.hasOwn(asObject(off.graph), "work_yardsticks"), false);
   const on = project({...params, yardstick_enabled: true, work_todos: [todo]});
-  assert.equal(on.graph.work_yardsticks[0].source_finding_id, finding.finding_id);
-  assert.equal(on.graph.work_yardsticks[0].cue, decision.next_action.reason);
-  assert.equal(Object.hasOwn(on.graph.work_yardsticks[0], "authoritative"), false);
-  assert.deepEqual(on.graph.work_yardsticks[0].counterevidence_refs, finding.evidence_refs);
+  const onGraph = asObject(on.graph);
+  const onYardstick = asObject((onGraph.work_yardsticks as unknown[])[0]);
+  assert.equal(onYardstick.source_finding_id, finding.finding_id);
+  assert.equal(onYardstick.cue, decision.next_action.reason);
+  assert.equal(Object.hasOwn(onYardstick, "authoritative"), false);
+  assert.deepEqual(onYardstick.counterevidence_refs, finding.evidence_refs);
   const detail = project({...params, yardstick_enabled: true, work_todos: [todo], result_node: "question"});
-  assert.deepEqual(detail.graph.work_yardsticks[0].authoritative, authoritative);
+  assert.deepEqual(asObject((asObject(detail.graph).work_yardsticks as unknown[])[0]).authoritative, authoritative);
   assert.deepEqual(on.harness, off.harness);
-  assert.equal(on.graph.work_yardstick_capture.optional, true);
+  assert.equal(asObject(onGraph.work_yardstick_capture).optional, true);
   const measured = {...finding, measurements: [
     {...authoritative, value: 10, candidate_ref: "candidate:a", evidence_ref: "result:goal-a"},
     {...authoritative, value: 20, candidate_ref: "candidate:b", evidence_ref: "result:goal-b"},
     {...proxy, value: 8, candidate_ref: "candidate:b", evidence_ref: "result:screen-b"},
     {...proxy, value: 9, candidate_ref: "candidate:a", evidence_ref: "result:screen-a"},
   ]};
-  const reversedCompact = project({...params, projection: {nodes: [], findings: [measured]},
-    yardstick_enabled: true, work_todos: [todo]}).graph.work_yardsticks[0];
+  const reversedCompact = asObject((asObject(project({...params, projection: {nodes: [], findings: [measured]},
+    yardstick_enabled: true, work_todos: [todo]}).graph).work_yardsticks as unknown[])[0]);
   assert.equal(reversedCompact.comparison_candidate_ref, "candidate:b");
   assert.equal(reversedCompact.proxy_order_reversed, true);
   // Unknown or unowned work cannot adopt a shared question's decision.
-  assert.equal(Object.hasOwn(project({...params, yardstick_enabled: true,
-    work_todos: [{...todo, claimed_by: "peer"}]}).graph, "work_yardsticks"), false);
+  assert.equal(Object.hasOwn(asObject(project({...params, yardstick_enabled: true,
+    work_todos: [{...todo, claimed_by: "peer"}]}).graph), "work_yardsticks"), false);
 });
 
 
@@ -453,15 +479,16 @@ test("different proxy workloads retain their revisions and compare the same decl
   const project = (row = measured) => projectWorkYardstickCue({...binding, enabled: true, findings: [row],
     measurement_feedback: projectExploreMeasurementFeedback([row])})!;
   const cue = project();
-  assert.equal(cue.search_comparison.goal.preferred_candidate_ref, "archive:a");
-  assert.equal(cue.search_comparison.proxy.preferred_candidate_ref, "archive:b");
-  assert.equal(cue.search_comparison.proxy_order_reversed, true);
-  assert.equal(cue.authoritative.input_revision, "task:full-v2");
-  assert.equal(cue.proxy.input_revision, "dataset:small-proxy-v3");
+  const comparison = cue.search_comparison as SearchComparison;
+  assert.equal(comparison.goal.preferred_candidate_ref, "archive:a");
+  assert.equal(comparison.proxy!.preferred_candidate_ref, "archive:b");
+  assert.equal(comparison.proxy_order_reversed, true);
+  assert.equal(asObject(cue.authoritative).input_revision, "task:full-v2");
+  assert.equal(asObject(cue.proxy).input_revision, "dataset:small-proxy-v3");
   // Different granularity is retained as evidence and is never automatically aliased.
   const unpaired = {...measured, measurements: measured.measurements.map((row, index) =>
     index > 1 ? {...row, candidate_ref: row.candidate_ref.replace("archive:", "candidate:")} : row)};
-  assert.equal(project(unpaired).search_comparison.proxy, undefined);
+  assert.equal((project(unpaired).search_comparison as SearchComparison).proxy, undefined);
   assert.equal(projectExploreMeasurementFeedback([unpaired]).length, 2);
   assert.equal(projectWorkYardstickCue({...binding, enabled: false, findings: [measured]}), null);
 });
@@ -480,10 +507,10 @@ test("late graph delivery cannot turn an old primary into a new decision's uncit
     evidence_refs: ["result:late"], measurements: [
       {...authoritative, value: 100, candidate_ref: "candidate:late", evidence_ref: "result:late"},
     ]};
-  const project = (row = plain, source = current, cited_sources: unknown[] = []) => projectWorkYardstickCue({
+  const project = (row: JsonObject = plain, source: JsonObject = current, cited_sources: unknown[] = []): SearchComparison => projectWorkYardstickCue({
     ...binding, enabled: true, findings: [source, row], cited_sources,
     measurement_feedback: projectExploreMeasurementFeedback([source, row]),
-  })!.search_comparison;
+  })!.search_comparison as SearchComparison;
   const expected = project().goal;
   assert.equal(expected.preferred_candidate_ref, "candidate:a");
   for (const timestamp of ["2026-01-01T00:00:00Z", finding.last_updated_at, "invalid", ""]) {

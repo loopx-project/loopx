@@ -175,7 +175,7 @@ test("complete producer and Host preserve action semantics when diagnostic lanes
   assert.deepEqual(turnEnvelopeActionSignatureDocument(current), turnEnvelopeActionSignatureDocument(legacy));
   assert.deepEqual(evaluateTurnEnvelope({operation: "compose_complete", payload: complete, scheduler_execution_args: ""}), complete);
   const host = evaluateTurnEnvelope({operation: "host_dispatch_context", payload: complete, envelope: current});
-  assert.equal(host.primary_action, (source.interaction_contract as JsonObject).agent_channel.primary_action);
+  assert.equal(host.primary_action, ((source.interaction_contract as JsonObject).agent_channel as JsonObject).primary_action);
   assert.deepEqual(host.work_identity, {goal_id: "goal-turn-envelope", agent_id: "agent-ts", todo_id: "todo-1"});
   assert.equal(Object.hasOwn(evaluateTurnEnvelope({operation: "host_context", payload: complete, envelope: current}),
     "work_identity"), false);
@@ -639,8 +639,8 @@ test("complete validation and replan reads preserve the original shared source",
   const original = structuredClone(source);
   const contract = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
   assert.deepEqual(source, original, "composition must not erase the caller's original authoring or evidence");
-  assert.ok(contract.replan_action_packet.writeback_contract.vision_authoring_ref);
-  assert.equal(contract.agent_todo_summary.first_open_items_ref, "$.agent_todo_summary.first_executable_items");
+  assert.ok(((contract.replan_action_packet as JsonObject).writeback_contract as JsonObject).vision_authoring_ref);
+  assert.equal((contract.agent_todo_summary as JsonObject).first_open_items_ref, "$.agent_todo_summary.first_executable_items");
   const before = structuredClone(contract);
   for (let i = 0; i < 2; i++) {
     evaluateTurnEnvelope({operation: "complete_consumer", payload: contract});
@@ -1790,7 +1790,11 @@ test("warning accounting converges across decimal-width and ratio boundaries", (
     const source = payload();
     source.goal_boundary = { execution_profile: { padding: "界".repeat(size) } };
     const envelope = buildTurnEnvelope({ payload: source, scheduler_execution_args: "" });
-    const metric = envelope.compaction as Record<string, any>;
+    const metric = envelope.compaction as {
+      envelope_utf8_bytes: unknown;
+      envelope_json_bytes: unknown;
+      warning: { section_bytes: Record<string, number>; excess_bytes: unknown };
+    };
     const bytes = Buffer.byteLength(JSON.stringify(envelope), "utf8");
     assert.equal(metric.envelope_utf8_bytes, bytes);
     assert.equal(metric.envelope_json_bytes, [...JSON.stringify(envelope)].length);

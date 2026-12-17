@@ -340,8 +340,8 @@ test("only a conversation-origin accepted result leaves a wake intent for the ex
   // An ordinary CLI/MCP delegation has no conversation. It must keep the
   // transition it always had: no intent, no wake state, no widened readback.
   const conversationless = transitionDelegationObservation({from: "turn_returned", to: "accepted", ...acceptedFacts});
-  assert.deepEqual(conversationless, {status: "accepted"});
   assert.equal(conversationless.wake_intent, undefined);
+  assert.deepEqual(conversationless, {status: "accepted"});
 
   // With an originating conversation the intent is produced and pinned to it.
   const accepted = transitionDelegationObservation({from: "turn_returned", to: "accepted", ...acceptedFacts,

@@ -152,7 +152,7 @@ for (const waitKind of ["completion", "future_date"] as const) test(`pending can
 
 test("completion wait appearing during renewal cancels delegated Host", async t => {
   const {root, store, lease, renewalResultPath} = await delegatedCompletionWaitFixture(t, 12);
-  const leaseExpiryMs = Date.parse(lease.lease.expires_at);
+  const leaseExpiryMs = Date.parse(String(lease.lease.expires_at));
   const marker = join(root, "host-heartbeat");
   let spawned = 0;
   let hostPid: number | null = null;
