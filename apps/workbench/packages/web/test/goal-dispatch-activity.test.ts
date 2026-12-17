@@ -40,7 +40,10 @@ test('delegation state comes exclusively from decision, receipt, and return stat
     [{}, 'delivered', true, false], [{ decision: 'not_recorded', readStatus: 'supplied' }, 'read', true, false],
     [{ decision: 'adopt' }, 'adopted', true, true], [{ decision: 'defer' }, 'deferred', false, false],
     [{ decision: 'reject' }, 'rejected', false, false], [{ returnStatus: 'queued' }, 'returning', true, true],
+    [{ returnStatus: 'delivered', decision: 'adopt', hasRemainingWork: true }, 'adopted', true, true],
     [{ returnStatus: 'delivered', decision: 'adopt' }, 'returned', false, false],
+    [{ requestCancelled: true, decision: 'adopt' }, 'cancelled', false, false],
+    [{ requestCancelled: true, decision: 'adopt', returnStatus: 'delivered' }, 'cancelled', false, false],
     [{ returnStatus: 'unavailable', decision: 'adopt' }, 'unknown', false, false],
     [{ decision: 'unavailable' }, 'unknown', false, false], [{ decision: 'adopt later' }, 'unknown', false, false],
   ];
