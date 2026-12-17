@@ -795,21 +795,27 @@ class ArkMaHttpClient:
         )
 
     @staticmethod
+    def _is_requires_action_event(item: Mapping[str, Any]) -> bool:
+        ev_type = str(item.get("type") or "").strip()
+        reason = item.get("stop_reason")
+        return (
+            ev_type in {"session.status_idle", "session.thread_status_idle"}
+            and isinstance(reason, Mapping)
+            and str(reason.get("type") or "").strip() == "requires_action"
+            and isinstance(reason.get("event_ids"), list)
+        )
+
+    @staticmethod
     def _collect_requires_action_ids(
         item: Mapping[str, Any],
         *,
         submitted_ids: set[str],
         target_ids: list[str],
     ) -> bool:
-        ev_type = str(item.get("type") or "").strip()
-        reason = item.get("stop_reason")
-        if (
-            ev_type not in {"session.status_idle", "session.thread_status_idle"}
-            or not isinstance(reason, Mapping)
-            or str(reason.get("type") or "").strip() != "requires_action"
-            or not isinstance(reason.get("event_ids"), list)
-        ):
+        if not ArkMaHttpClient._is_requires_action_event(item):
             return False
+        reason = item.get("stop_reason")
+        assert isinstance(reason, Mapping)
         for raw_tid in reason["event_ids"]:
             if isinstance(raw_tid, str):
                 clean_tid = raw_tid.strip()
@@ -1116,25 +1122,40 @@ class ArkMaHttpClient:
         requires_action_ids: list[str] = []
         saw_non_action_terminal = False
         terminal_seen = False
-        for item in recent_events:
-            if str(item.get("type") or "").strip() == "user.tool_result":
-                raw_tid = item.get("tool_use_id")
-                if isinstance(raw_tid, str) and raw_tid.strip():
-                    submitted_tool_use_ids.add(raw_tid.strip())
+
+        # Bound the current turn chronologically from its anchor through its first
+        # true (non-requires_action) terminal event so later turns present on the
+        # same page never leak into tool deduplication, callbacks, or reduction.
+        turn_slice: list[dict[str, Any]] = []
+        slice_anchor_seen = anchor_seen
         for item in recent_events:
             ev_id = str(item.get("id") or "")
             if ev_id and ev_id in seen_ids:
                 continue
+            ev_type = str(item.get("type") or "").strip()
             if anchor_event_id and ev_id == anchor_event_id:
-                anchor_seen = True
-            elif anchor_event_id is None and str(item.get("type") or "").strip() == "user.message":
-                anchor_seen = True
+                slice_anchor_seen = True
+            elif anchor_event_id is None and ev_type == "user.message":
+                slice_anchor_seen = True
+            if not slice_anchor_seen:
+                continue
+            turn_slice.append(item)
+            if ev_type in _TERMINAL_TURN_EVENT_TYPES and not self._is_requires_action_event(item):
+                break
+
+        anchor_seen = slice_anchor_seen
+        for item in turn_slice:
+            if str(item.get("type") or "").strip() == "user.tool_result":
+                raw_tid = item.get("tool_use_id")
+                if isinstance(raw_tid, str) and raw_tid.strip():
+                    submitted_tool_use_ids.add(raw_tid.strip())
+
+        for item in turn_slice:
+            ev_id = str(item.get("id") or "")
             if ev_id and ev_id in emitted_ids:
                 continue
             if ev_id:
                 emitted_ids.add(ev_id)
-            if not anchor_seen:
-                continue
             collected.append(item)
             if on_event is not None:
                 on_event(item)
@@ -1150,7 +1171,12 @@ class ArkMaHttpClient:
                 ):
                     terminal_seen = True
                     saw_non_action_terminal = True
-                elif (not has_tool_executor) or len(requires_action_ids) > before_len:
+                    break
+                reason = item.get("stop_reason")
+                has_empty_action_ids = isinstance(reason, Mapping) and not reason.get("event_ids")
+                if len(requires_action_ids) > before_len or (
+                    not has_tool_executor and has_empty_action_ids
+                ):
                     terminal_seen = True
         return anchor_seen, terminal_seen, requires_action_ids, saw_non_action_terminal
 
