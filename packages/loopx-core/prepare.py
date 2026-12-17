@@ -19,6 +19,7 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 EXCLUDED_TREES = ("loopx/web/", "loopx/canary/")
 CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
 CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
+CORE_ZCODE_IMAGES = "loopx/hosts/zcode_goal_mode/images/*.png"
 META_SOURCE_PACKAGE = "loopx-meta"
 CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
@@ -184,6 +185,7 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
                    path.suffix in SOURCE_SUFFIXES
                    or path == CORE_METER_WORKER
                    or path.is_relative_to(CORE_METER_ASSETS)
+                   or path.match(CORE_ZCODE_IMAGES)
                )
                and path not in optional
                and path.as_posix() != "loopx/cli.py"
@@ -245,6 +247,7 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         manifest += "graft loopx/web/chat\n"
     elif distribution == "loopx-core":
         manifest += f"include {CORE_METER_WORKER.as_posix()}\ngraft {CORE_METER_ASSETS.as_posix()}\n"
+        manifest += f"include {CORE_ZCODE_IMAGES}\n"
     elif distribution == CLI_COMPAT_DISTRIBUTION:
         manifest += "include VERSION requires-release.txt\n"
     (output / "MANIFEST.in").write_text(manifest, encoding="utf-8")

@@ -209,6 +209,13 @@ def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
     )
     assert isolated.returncode == 0, isolated.stdout + isolated.stderr
 
+    for resource in (
+        "loopx/canary/module_metric_baseline.json",
+        "loopx/capabilities/reward_memory/OUTBOUND.md",
+        "loopx/capabilities/reward_memory/OUTBOUND.zh-CN.md",
+    ):
+        assert packaged[resource] == (ROOT / resource).read_bytes()
+
     plain_text = "# Plain Handoff\n\nVerify installed wheel restores plain markdown.\n"
     oversized_text = "\n".join([
         "# Fragmented Handoff",
