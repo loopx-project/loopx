@@ -257,8 +257,9 @@ def test_captured_context_reaches_actual_host_without_readmission(tmp_path, monk
         dispatch, controller_schema, assessment = prepare_codex_controller_input(request)
         assert schema == controller_schema
         assert "replan_successor_json" in schema["required"]
-        assert "Use validated_completion when" not in dispatch
+        assert "validated_completion requires" not in dispatch
         for result_prompt in (ordinary, assessment):
+            assert "validated_completion requires all selected Todo requirements met" in result_prompt
             assert 'replan_successor_json=""' in result_prompt
             assert "result_kind=replan_required" in result_prompt
             assert "next_action" in result_prompt

@@ -18,6 +18,7 @@ import ast
 import hashlib
 import json
 import shlex
+import shutil
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -42,13 +43,83 @@ from .event_inbox import (
     inspect_lark_event_inbox,
     is_lark_event_inbox_processed,
     load_lark_event_inbox_config,
+    read_captured_material_review_event,
 )
-from .inbox_reply import CommandRunner
+from .identity_shapes import LARK_MESSAGE_ID_PATTERN
+from .inbox_reply import CommandRunner, _default_runner
+from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_caption, private_message_images
 from .private_json import write_private_json_atomic
 from .routed_inbox import resolve_routed_lark_inbox_route
 
 _DELIVERY_BINDING_SCHEMA_VERSION = "lark_managed_steering_delivery_v0"
 _FAILED_TURN_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
+_SESSION_IMAGE_ATTACHMENT_ADAPTERS = frozenset(
+    {"codex_app_server", "antigravity", "ark_managed_agent"}
+)
+
+
+def _extract_group_mention_image_attachments(
+    item: Mapping[str, Any],
+    *,
+    project: Path,
+    config_path: str | Path,
+    session: Mapping[str, Any],
+    live_adapter: object | None = None,
+    runner: CommandRunner | None = None,
+) -> tuple[Mapping[str, Any], list[dict[str, Any]] | None]:
+    """Download bounded Lark image attachments for group mentions on multimodal sessions."""
+    adapter_kind = str(session.get("adapter_kind") or "").strip()
+    if adapter_kind not in _SESSION_IMAGE_ATTACHMENT_ADAPTERS:
+        return item, None
+    if adapter_kind == "ark_managed_agent":
+        from ...chat.ark_ma_chat_adapter import ark_ma_supports_image_attachments
+
+        if not ark_ma_supports_image_attachments(adapter=live_adapter):
+            return item, None
+    content = str(item.get("content") or "")
+    message_type = str(item.get("message_type") or "").strip().lower()
+    if message_type != "image" and not _LARK_IMAGE_PATTERN.search(content):
+        return item, None
+    message_id = str(item.get("message_id") or "").strip()
+    if not message_id:
+        return item, None
+    try:
+        source = load_lark_event_inbox_config(project=project, config_path=config_path)
+    except (OSError, ValueError):
+        return item, None
+    reply_cfg = source.get("reply")
+    if not isinstance(reply_cfg, Mapping):
+        return item, None
+    profile = str(reply_cfg.get("sender_profile") or "").strip()
+    if not profile:
+        return item, None
+    cli_bin = str(reply_cfg.get("cli_bin") or "").strip() or (shutil.which("lark-cli") or "lark-cli")
+
+    def image_runner(args: list[str], cwd: Path, _timeout: int) -> Mapping[str, Any]:
+        if runner is not None:
+            try:
+                return runner(args, cwd=cwd)  # type: ignore[call-arg]
+            except TypeError:
+                return runner(args)
+        return _default_runner(args, cwd=cwd)
+
+    try:
+        normalized_text, attachments = private_message_images(
+            content=content,
+            message_type=message_type or "post",
+            message_id=message_id,
+            profile=profile,
+            cli_bin=cli_bin,
+            runner=image_runner,
+        )
+    except (OSError, ValueError):
+        return item, None
+    if not attachments:
+        return item, None
+    updated = dict(item)
+    updated["content"] = normalized_text
+    updated["attachment_count"] = max(int(item.get("attachment_count") or 0), len(attachments))
+    return updated, attachments
 
 
 def _enrolled(service: Any, actor: Mapping[str, Any], route: str) -> dict[str, Any]:
@@ -338,7 +409,7 @@ def _resolve_route_inbox(
     service: Any,
     actor: Mapping[str, Any],
     route: str,
-) -> tuple[Path, Path, Mapping[str, Any], Path, Path] | None:
+) -> tuple[Path, Path, Mapping[str, Any], Path, str] | None:
     registry, runtime = native_goal_source(service.controller, actor["goal_id"])
     goal, project, _ = resolve_goal_project_route(
         registry_path=registry, goal_id=actor["goal_id"]
@@ -477,7 +548,7 @@ def steer_running_inbox(
     prev_snapshot = previous[2] if previous and previous[0] == tid else None
     observations[sid] = (tid, tick + 5, prev_snapshot)
 
-    route_targets: list[tuple[str, Path, Path, Mapping[str, Any], Path, Path, Path, int]] = []
+    route_targets: list[tuple[str, Path, Path, Mapping[str, Any], Path, str, Path, int]] = []
     for route in routes:
         try:
             resolved = _resolve_route_inbox(service, actor, route)
@@ -549,15 +620,6 @@ def steer_running_inbox(
                 runner=runner,
                 fail_open=True,
             )
-            message = format_mention_steering_message(
-                item,
-                route=route,
-                registry_path=registry,
-                runtime_root=runtime,
-                goal_id=str(actor["goal_id"]),
-                agent_id=str(actor["agent_id"]),
-                agent_scoped=agent_scoped,
-            )
             adapter_map = getattr(service.controller, "adapters", None)
             live_adapter = adapter_map.get(sid) if isinstance(adapter_map, Mapping) else None
             adapter_caps = live_adapter.capabilities() if live_adapter is not None and hasattr(live_adapter, "capabilities") else None
@@ -565,15 +627,40 @@ def steer_running_inbox(
                 str(current.get("adapter_kind") or "") == "ark_managed_agent"
                 or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
             )
+            effective_item: Mapping[str, Any] = item
+            mention_attachments: list[dict[str, Any]] | None = None
+            if live_steering_unsupported:
+                effective_item, mention_attachments = _extract_group_mention_image_attachments(
+                    item,
+                    project=project,
+                    config_path=ref,
+                    session=current,
+                    live_adapter=live_adapter,
+                    runner=runner,
+                )
+            message = format_mention_steering_message(
+                effective_item,
+                route=route,
+                registry_path=registry,
+                runtime_root=runtime,
+                goal_id=str(actor["goal_id"]),
+                agent_id=str(actor["agent_id"]),
+                agent_scoped=agent_scoped,
+            )
             if live_steering_unsupported:
                 try:
+                    enqueue_kwargs: dict[str, Any] = {
+                        "session_id": sid,
+                        "client_turn_id": ingress,
+                        "message": message,
+                        "work_dir": Path(str(actor.get("workspace_path") or project)),
+                        "objective": "Handle a queued group mention on the bound Inbox route.",
+                        "origin": "lark",
+                    }
+                    if mention_attachments:
+                        enqueue_kwargs["attachments"] = mention_attachments
                     queued_turn, created = service.controller.enqueue_turn(
-                        session_id=sid,
-                        client_turn_id=ingress,
-                        message=message,
-                        work_dir=Path(str(actor.get("workspace_path") or project)),
-                        objective="Handle a queued group mention on the bound Inbox route.",
-                        origin="lark",
+                        **enqueue_kwargs,
                     )
                 except Exception:
                     finalize_feedback(
@@ -754,8 +841,18 @@ def deliver_idle_mention(
             runner=runner,
             fail_open=True,
         )
-        message = format_mention_steering_message(
+        adapter_map = getattr(service.controller, "adapters", None)
+        live_adapter = adapter_map.get(sid) if isinstance(adapter_map, Mapping) else None
+        effective_item, mention_attachments = _extract_group_mention_image_attachments(
             item,
+            project=project,
+            config_path=ref,
+            session=current,
+            live_adapter=live_adapter,
+            runner=runner,
+        )
+        message = format_mention_steering_message(
+            effective_item,
             route=route,
             registry_path=registry,
             runtime_root=runtime,
@@ -764,14 +861,18 @@ def deliver_idle_mention(
             agent_scoped=agent_scoped,
         )
         try:
-            turn, created = service.controller.enqueue_turn(
-                session_id=sid,
-                client_turn_id=ingress,
-                message=message,
-                work_dir=Path(str(actor["workspace_path"])),
-                objective="Handle a direct group mention on the bound Inbox route.",
-                origin="lark",
-            )
+            enqueue_kwargs = {
+                "session_id": sid,
+                "client_turn_id": ingress,
+                "message": message,
+                "work_dir": Path(str(actor["workspace_path"])),
+                "objective": "Handle a direct group mention on the bound Inbox route.",
+                "origin": "lark",
+            }
+            if mention_attachments:
+                enqueue_kwargs["attachments"] = mention_attachments
+            turn: dict[str, Any]
+            turn, created = service.controller.enqueue_turn(**enqueue_kwargs)
         except Exception:
             finalize_feedback(
                 project=project,
@@ -926,6 +1027,31 @@ def _extract_turn_response_markdown(response: object) -> str:
     return text
 
 
+def _capture_delivered_mentions(
+    root: Path, session: Mapping[str, Any], delivery: Mapping[str, Any],
+    mentions: list[tuple[Path, str]], answer: str,
+) -> None:
+    """Read only verified, delivered mentions. A live steer may belong to an unrelated host turn."""
+    from ...capabilities.turn_memory.hooks import capture, chat_binding
+
+    if delivery.get("goal_id") != session.get("goal_id") or delivery.get("agent_id") != session.get("managed_agent_id"):
+        return
+    binding = chat_binding(root, session, "lark_mention")
+    if not binding:
+        return
+    # The inbox keeps transport image keys even after the host receives the attachments.
+    reply = private_message_caption(answer)
+    for inbox, message_id in mentions:
+        if not LARK_MESSAGE_ID_PATTERN.fullmatch(message_id):
+            continue
+        _, event = read_captured_material_review_event(inbox / f"{message_id}.json", message_id)
+        if event and event.get("content") and not event.get("historical_context_only"):
+            capture(
+                binding, turn=message_id, session=str(session["session_id"]),
+                inbound=private_message_caption(event["content"]), outbound=reply,
+            )
+
+
 def finalize_managed_inbox_mention_turn(
     controller: Any,
     *,
@@ -964,6 +1090,7 @@ def finalize_managed_inbox_mention_turn(
         results: list[dict[str, Any]] = []
         mutated = False
         answer_text = _extract_turn_response_markdown(response)
+        mentions: list[tuple[Path, str]] = []
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
@@ -1062,6 +1189,8 @@ def finalize_managed_inbox_mention_turn(
                 fail_open=True,
             )
             reply_verified = bool(delivery.get("reply_verified") is True)
+            if reply_verified and isinstance(config.get("inbox_path"), Path):
+                mentions.append((config["inbox_path"], message_id))
             cleanup_ok = bool(
                 delivery.get("ok") is True
                 and delivery.get("reaction_cleanup_verified", True) is True
@@ -1094,7 +1223,12 @@ def finalize_managed_inbox_mention_turn(
                 write_private_json_atomic(path, binding)
             except OSError:
                 pass
-        return results
+    if mentions:
+        try:
+            _capture_delivered_mentions(runtime_root, session, binding, mentions, answer_text)
+        except Exception:  # Optional memory cannot revoke a delivered reply.
+            pass
+    return results
 
 
 def cleanup_failed_managed_inbox_mention_turn(

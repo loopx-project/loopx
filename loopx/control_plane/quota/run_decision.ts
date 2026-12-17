@@ -19,6 +19,7 @@ interface RunFacts {
   workspace_guard: JsonObject | null;
   automation_prompt_upgrade: JsonObject | null;
   automation_prompt_upgrade_required: boolean;
+  periodic_replan_work: JsonObject | null;
   replan_required: boolean;
   replan_applies: boolean;
   replan_execution_pending: boolean;
@@ -76,6 +77,7 @@ function decodeRunFacts(params: JsonObject): RunFacts {
     workspace_guard: optionalRecord(params.workspace_guard, "workspace_guard"),
     automation_prompt_upgrade: optionalRecord(params.automation_prompt_upgrade, "automation_prompt_upgrade"),
     automation_prompt_upgrade_required: requireBoolean(params.automation_prompt_upgrade_required, "automation_prompt_upgrade_required"),
+    periodic_replan_work: optionalRecord(params.periodic_replan_work, "periodic_replan_work"),
     replan_required: requireBoolean(params.replan_required, "replan_required"),
     replan_applies: requireBoolean(params.replan_applies, "replan_applies"),
     replan_execution_pending: params.replan_execution_pending === undefined ? false
@@ -180,6 +182,34 @@ export function replanFollowup(decision: JsonObject, attempt: number | null, rej
   return {recheck_after_seconds: 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6))};
 }
 
+// A periodic replan can share a Turn with a chosen Todo. The replan still needs
+// a semantic checkpoint. Selection, workspace and lease checks govern execution.
+function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boolean {
+  const work = facts.periodic_replan_work;
+  const candidate = jsonObject(work?.candidate);
+  if (!work || !candidate || decision.effective_action !== EffectiveAction.NORMAL_RUN
+      || facts.state !== "eligible" || facts.quota_focus_wait || facts.capability_monitor_fallback
+      || facts.task_orchestration_contract || facts.replan_settlement_pending
+      || work.monitor_only !== false || work.lane !== "advancement_task"
+      || candidate.task_class !== "advancement_task" || candidate.status !== "open"
+      || typeof candidate.todo_id !== "string" || !candidate.todo_id.trim()
+      || typeof work.replan_obligation_id !== "string" || !work.replan_obligation_id.trim()
+      || !Array.isArray(work.triggers) || work.triggers.length !== 1
+      || work.triggers[0] !== "periodic_review_due") return false;
+  if (work.bound === null) {
+    return !facts.replan_execution_pending && work.requested === candidate.todo_id
+      && work.binding === null && work.phase === null && work.receipt_action === null;
+  }
+  // A normal admission awaiting its projected claim must re-enter preparation.
+  // Neither a planning-only receipt nor the claim itself grants execution.
+  const claimPending = work.receipt_delivery === false && work.lease_required === true
+    && typeof work.claim_epoch === "number" && Number.isSafeInteger(work.claim_epoch) && work.claim_epoch > 0;
+  return work.bound === candidate.todo_id && work.phase === "open" && work.binding === "heartbeat_receipt"
+    && work.receipt_action === EffectiveAction.NORMAL_RUN
+    && work.receipt_replan_obligation_id === work.replan_obligation_id
+    && (claimPending || (work.receipt_delivery === true && !facts.replan_execution_pending));
+}
+
 function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
   const inboxPriority = facts.inbox_reply_due || facts.inbox_material_review_due;
   const replanSelected = !inboxPriority && facts.replan_required && facts.replan_applies
@@ -187,7 +217,10 @@ function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
   const quotaExhausted = facts.state === "throttled" || (facts.quota_allowed_slots !== null
     && facts.quota_spent_slots !== null && facts.quota_spent_slots >= facts.quota_allowed_slots);
   const budgetAllowsReplan = !quotaExhausted || facts.replan_execution_pending || facts.replan_settlement_pending;
-  decision.replan_decision_allowed = replanSelected && budgetAllowsReplan;
+  const combined = replanSelected && !quotaExhausted && allowsPeriodicReplanWork(facts, decision);
+  decision.replan_decision_allowed = replanSelected && budgetAllowsReplan && !combined;
+  if (combined) decision.reason = "Review the current evidence and record the required stride decision. "
+    + "If the selected Todo remains appropriate, execute and validate it in this Turn before one semantic closeout.";
   if (replanSelected && !budgetAllowsReplan) {
     clearExecutionLanes(decision);
     decision.should_run = false;

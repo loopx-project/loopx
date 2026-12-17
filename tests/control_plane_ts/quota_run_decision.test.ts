@@ -12,6 +12,21 @@ for (const scenario of fixture.cases) {
   });
 }
 
+test("periodic replan work resumes only for the same receipt obligation", () => {
+  const work = {
+    bound: "chosen", phase: "open", binding: "heartbeat_receipt",
+    candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
+    lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
+    receipt_action: "normal_run", receipt_delivery: true, replan_obligation_id: "current",
+  };
+  for (const id of ["current", "previous", null]) {
+    const result = resolveQuotaRunDecision({...fixture.base_facts, replan_required: true, replan_applies: true,
+      periodic_replan_work: {...work, receipt_replan_obligation_id: id}});
+    assert.equal(result.normal_delivery_allowed, id === "current");
+    assert.equal(result.replan_decision_allowed, id !== "current");
+  }
+});
+
 test("malformed admission facts cannot manufacture a runnable decision", () => {
   for (const patch of [{normal_delivery_allowed: "true"}, {replan_applies: null},
     {workspace_guard: "not a guard"}, {quota_focus_wait: 1}, {reason: null},

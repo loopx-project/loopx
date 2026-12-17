@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from hashlib import sha256
 import json
 import os
@@ -130,17 +131,28 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
     """Use Quota's opening plan against this invocation's committed recovery."""
     plan = prepared.initial_read_plan or {}
     selector = plan.get("supporting_pointer_list")
+    required = plan.get("required_outcomes", [])
     recovery = prepared.delivery.get("recovery") or {}
-    if (not selector or not prepared.published_natively or not recovery.get("command")
+    if (not (selector or required) or not prepared.published_natively or not recovery.get("command")
             or plan.get("capture") != {k: recovery.get(k) for k in ("path", "sha256")}):
         return full
-    task = packet["task_context"]
-    details = task["context_details"]
-    index = dict(details["unread_context_index"])
-    index.pop("pointers")
-    index["pointers_command"] = recovery["command"] + " --select " + selector
-    opening = {**packet, "task_context": {**task, "context_details": {
-        **details, "unread_context_index": index}}}
+    opening = deepcopy(dict(packet))
+    task = opening["task_context"]
+    command = recovery["command"] + " --select "
+    if selector:
+        index = task["context_details"]["unread_context_index"]
+        index.pop("pointers")
+        index["pointers_command"] = command + selector
+    for read in required:
+        sources = task["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+        content = sources[read["index"]]["content"]
+        requirements = content["goal_acceptance_contract"]["outcome_requirements"]
+        count = len(requirements.pop("outcomes"))
+        requirements["read_before_work_command"] = command + read["selector"]
+        requirements["read_instruction"] = (
+            f"Read all {count} outcomes before work. Follow next_command through EOF. "
+            "If the pinned read fails, stop dependent work and report the missing evidence."
+        )
     shown = instructions + "Turn request:\n" + json.dumps(
         opening, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return shown if len(shown.encode()) < len(full.encode()) else full
@@ -199,6 +211,14 @@ def managed_session_model_delivery(
                     "Use only this Turn's readers for offloaded sources and staged review. "
                     "Return the required result JSON.\n"
                 )
+            required = (prepared.initial_read_plan or {}).get("required_outcomes")
+            if not remote_sandbox and required:
+                selectors = ", ".join("--select " + read["selector"] for read in required)
+                warm_header = warm_header.rstrip() + (
+                    " Before work, recover any missing required outcomes with recovery.command "
+                    f"({selectors}). Follow next_command through EOF. Stop dependent work if unavailable.\n"
+                )
+                full = _managed_opening(prepared, instructions, packet, full)
             warm = warm_header + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
             return warm if len(warm.encode()) < len(full.encode()) else full
         except (OSError, ValueError, KeyError, QuotaDecisionTransportError):

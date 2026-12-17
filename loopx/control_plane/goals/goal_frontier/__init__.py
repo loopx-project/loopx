@@ -97,6 +97,7 @@ from .projection import (
     build_vision_continuation_audit as build_vision_continuation_audit,
     build_vision_gap_judge as build_vision_gap_judge,
     compact_replan_obligation as compact_replan_obligation,
+    frontier_user_open_count,
     safe_non_negative_int as safe_non_negative_int,
 )
 from .replan_rules import (
@@ -527,7 +528,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             ready_deferred_successor_count=_ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id),
             successor_vision_required=successor_vision_required,
             blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
-            user_open_count=_open_todo_count(user_todo_summary),
+            user_open_count=frontier_user_open_count(user_todo_summary),
             succession_gap_count=len(succession_gap_items),
             succession_gap_acknowledged=_succession_gap_acknowledged(succession_gap_items, latest_replan_ack),
             vision_gap_acknowledged=(

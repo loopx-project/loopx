@@ -119,10 +119,13 @@ class ManagedHistory:
             digits = operation[len(base) + len(marker):]
             self.last_ordinal[base] = max(self.last_ordinal.get(base, (0, "")), (len(digits), digits))
 
+    def has_later_attempt(self, base: str, step: int) -> bool:
+        digits = str(step)
+        return self.last_ordinal.get(base, (0, "")) > (len(digits), digits)
+
     def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
         """A later slot or an existing retry rules out a fresh dispatch."""
-        digits = str(step)
-        return self.last_ordinal.get(base, (0, "")) > (len(digits), digits) or any(
+        return self.has_later_attempt(base, step) or any(
             "managed." + candidate + suffix in self.progress for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES
         )
 
