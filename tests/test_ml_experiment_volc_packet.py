@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -262,6 +265,45 @@ def test_generic_domain_state_path_groups_packs_by_goal(tmp_path) -> None:
     rows = [json.loads(line) for line in ml_path.read_text(encoding="utf-8").splitlines()]
     assert result["status"] == "inserted"
     assert rows[0]["domain_state_key"]["row_id"] == "row-1"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_inherited_replacement_cannot_overwrite_next_owner(tmp_path):
+    # Fork only from a single-threaded interpreter, never from the pytest worker.
+    subprocess.run(
+        [sys.executable, "-c",
+         "import runpy, sys; from pathlib import Path; "
+         "runpy.run_path(sys.argv[1])['_check_lock_handoff'](Path(sys.argv[2]))",
+         __file__, str(tmp_path / "ledger.jsonl")],
+        check=True, timeout=30,
+    )
+
+
+def _check_lock_handoff(path):
+    reader, writer = os.pipe()
+    with locked_domain_state_jsonl(path) as replace:
+        pid = os.fork()
+        if pid == 0:
+            os.close(writer)
+            if os.read(reader, 1) != b"x":
+                os._exit(2)
+            try:
+                replace([{"id": "stale"}])
+            except RuntimeError:
+                os._exit(0)
+            except BaseException:
+                os._exit(2)
+            os._exit(1)
+        os.close(reader)
+    try:
+        with locked_domain_state_jsonl(path) as current:
+            current([{"id": "current"}])
+        os.write(writer, b"x")
+    finally:
+        os.close(writer)
+        _, status = os.waitpid(pid, 0)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"id": "current"}
+    assert status == 0
 
 
 def test_domain_state_replacement_is_bound_to_its_lock(tmp_path):

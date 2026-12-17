@@ -51,18 +51,18 @@ def default_domain_state_file_path(
 def locked_domain_state_jsonl(
     path: Path, *, agent_id: str | None = None, operation: str | None = None,
 ) -> Iterator[Callable[[list[dict[str, Any]]], None]]:
-    """Hold a ledger for read, replacement and readback in the calling thread.
+    """Hold a ledger for read, replacement and readback in the calling process and thread.
 
     Callers combining ledgers acquire locks in their established order and
     recheck the input snapshot before replacing the complete set of rows.
     """
     path = path.expanduser().absolute()
     with exclusive_file_lock(path, agent_id=agent_id, operation=operation):
-        owner = threading.get_ident()
+        owner = (os.getpid(), threading.get_ident())
         active = True
 
         def replace(rows: list[dict[str, Any]]) -> None:
-            if not active or threading.get_ident() != owner:
+            if not active or (os.getpid(), threading.get_ident()) != owner:
                 raise RuntimeError("domain-state replacement requires its active lock")
             payload = "".join(
                 json.dumps(row, sort_keys=True, ensure_ascii=False) + os.linesep
