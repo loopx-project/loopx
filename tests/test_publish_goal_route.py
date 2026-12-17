@@ -161,25 +161,65 @@ def test_a_goal_whose_project_is_gone_is_refused_and_the_rest_are_published(serv
     assert "source_registry" not in entry(served_registry, "gone")
 
 
-def test_a_project_registry_under_another_runtime_root_is_left_alone(served, tmp_path):
+def project_registry_of(project: Path, runtime_root: Path, goals: list[dict]) -> Path:
+    project_registry = project / ".loopx" / "registry.json"
+    project_registry.parent.mkdir(parents=True, exist_ok=True)
+    project_registry.write_text(json.dumps({
+        "schema_version": "0.1", "common_runtime_root": str(runtime_root), "goals": goals,
+    }))
+    return project_registry
+
+
+# The same checkout can be connected to another Core runtime root. With the same
+# Goal id, that registry's entry carries that runtime's members.
+@pytest.mark.parametrize("goals", [
+    [{"id": "earlier", "repo": "{project}"}],
+    [{"id": "legacy", "repo": "{project}", "coordination": {"registered_agents": ["reviewer"]}}],
+], ids=["another-goal", "the-same-goal"])
+def test_a_project_registry_under_another_runtime_root_is_left_alone(served, tmp_path, goals):
     served_registry, project, runtime = served
     legacy(served_registry, project, runtime, "legacy")
-    other_runtime = tmp_path / "other-runtime"
-    project_registry = project / ".loopx" / "registry.json"
-    project_registry.write_text(json.dumps({
-        "schema_version": "0.1", "common_runtime_root": str(other_runtime),
-        "goals": [{"id": "earlier", "repo": str(project)}],
-    }))
+    project_registry = project_registry_of(
+        project, tmp_path / "other-runtime", [goal | {"repo": str(project)} for goal in goals],
+    )
     before = project_registry.read_text()
+    served_before = entry(served_registry, "legacy")
 
     code, preview = publish("--goal-id", "legacy", served_registry=served_registry, runtime=runtime)
     assert code == 1 and "routes its Goals to" in preview["results"][0]["error"]
+    # A refused preview is never published: the other runtime's entry is not copied here.
     code, published = publish(
         "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
     )
     assert code == 1 and published["written"] is False
+    assert "routes its Goals to" in published["results"][0]["error"]
     assert project_registry.read_text() == before
-    assert "source_registry" not in entry(served_registry, "legacy")
+    assert entry(served_registry, "legacy") == served_before
+
+
+def test_a_previewed_route_is_refused_once_its_project_registry_moves_to_another_runtime_root(served, tmp_path):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    project_registry = project_registry_of(project, runtime, [
+        {"id": "legacy", "repo": str(project), "coordination": {"registered_agents": ["claude-code"]}},
+    ])
+    code, preview = publish("--goal-id", "legacy", served_registry=served_registry, runtime=runtime)
+    assert code == 0 and preview["ok"] is True and preview["results"][0]["action"] == "kept-existing"
+
+    # The checkout is then served by a Core under another runtime root.
+    project_registry.write_text(json.dumps(
+        json.loads(project_registry.read_text()) | {"common_runtime_root": str(tmp_path / "other-runtime")}
+    ))
+    before = project_registry.read_text()
+    served_before = entry(served_registry, "legacy")
+
+    code, published = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 1 and published["written"] is False
+    assert "routes its Goals to" in published["results"][0]["error"]
+    assert project_registry.read_text() == before
+    assert entry(served_registry, "legacy") == served_before
 
 
 def test_one_project_directory_must_own_every_named_goal(served, tmp_path):

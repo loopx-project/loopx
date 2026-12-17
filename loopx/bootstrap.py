@@ -849,13 +849,16 @@ def publish_project_route(
     action = "kept-existing"
     with project_registry_transaction(project_registry, operation="publish_project_route", create=dict) as transaction:
         current = transaction.payload_copy()
+        # An existing entry and a new one share this check. The preview refuses a
+        # project registry that routes its Goals to another runtime root, and the
+        # sync below would otherwise copy that runtime's entry into this one.
+        require_same_runtime(current)
         existing = find_registry_goal(current, goal_id)
         if existing is not None:
             require_same_goal(existing)
         elif declared:
             raise ValueError(f"{goal_id}: the declared source registry has no entry for this Goal")
         else:
-            require_same_runtime(current)
             current.setdefault("schema_version", "0.1")
             current["updated_at"] = now_iso().split("T")[0]
             if runtime_root:

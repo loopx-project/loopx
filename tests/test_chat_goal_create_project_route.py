@@ -127,6 +127,27 @@ def test_creation_leaves_a_foreign_project_entry_alone(served):
     assert entry(served_registry)["id"] == "route"
 
 
+def test_a_project_entry_under_another_runtime_root_blocks_the_route_and_keeps_the_roster(served, tmp_path):
+    service, served_registry, project, _ = served
+    # The same checkout, earlier connected to another Core runtime, holds this Goal id with
+    # that runtime's members. Publishing here would copy them into the roster being created.
+    foreign = {"id": "route", "repo": str(project), "coordination": {"registered_agents": ["reviewer"]}}
+    project_registry = project / ".loopx" / "registry.json"
+    project_registry.parent.mkdir()
+    project_registry.write_text(json.dumps({
+        "schema_version": "0.1", "common_runtime_root": str(tmp_path / "other-runtime"), "goals": [foreign],
+    }))
+
+    with pytest.raises(ProtectedActionGate) as refused:
+        create(service)
+    assert refused.value.gate["kind"] == "goal_bootstrap_blocked"
+    assert "routes its Goals to" in refused.value.gate["summary"]
+    assert entry(project_registry) == foreign
+    created = entry(served_registry)
+    assert created["coordination"]["registered_agents"] == ["claude-code"]
+    assert "source_registry" not in created
+
+
 def test_a_project_registry_service_keeps_its_single_registry(served):
     service, served_registry, project, _ = served
     # The same creation through a project registry needs no second route.
