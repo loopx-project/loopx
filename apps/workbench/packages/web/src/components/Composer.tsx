@@ -55,6 +55,18 @@ import {
 } from './icons';
 import { t } from '../i18n';
 
+/** The App's send handlers are mutually exclusive; voice must not inherit a stale dispatch mode. */
+export function composerSendRoute(input: {
+  controllerTurn: boolean;
+  voiceActive: boolean;
+  dispatchActive: boolean;
+}): 'controller' | 'voice' | 'dispatch' | 'ordinary' {
+  if (input.controllerTurn) return 'controller';
+  if (input.voiceActive) return 'voice';
+  if (input.dispatchActive) return 'dispatch';
+  return 'ordinary';
+}
+
 /** A passage noted for the next message. The id ties it to its highlight in the conversation. */
 export interface DraftNote extends Note {
   id: string;

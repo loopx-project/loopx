@@ -187,6 +187,9 @@ export async function dispatchInlineTask(input: {
       target, token, signal, { todo: attempt.todo, operation: attempt.operation }, true,
       () => { checkHost(); writePending(key, attempt); },
     );
+    // The final response may arrive after the user switched machines. Do not clear the recovery
+    // record or report success for a dispatch whose initiating host is no longer selected.
+    checkHost();
     if (!receipt?.turnId) throw new InlineDispatchError('start_unavailable');
     writePending(key, null);
     return {

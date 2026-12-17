@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { startDaemon, launchBrowser, openUi } from '../harness.mjs';
+import { startDaemon, launchBrowser, openUi, api } from '../harness.mjs';
 
 // The packaged web and daemon are real; the Core Goal record and the member transcript are synthetic.
 // A conversation opened in the Goal reader is laid out and titled like any conversation.
@@ -29,7 +29,7 @@ const messages = Array.from({ length: 30 }, (_, index) => ({
 }));
 
 before(async () => {
-  core = createServer((req, res) => {
+  core = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     res.setHeader('Content-Type', 'application/json');
     if (url.pathname === '/status.json') {
@@ -46,6 +46,32 @@ before(async () => {
       res.end(JSON.stringify({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages }));
     } else if (url.pathname === `/api/chat/sessions/${quietSession.session_id}`) {
       res.end(JSON.stringify({ ok: true, schema_version: 'loopx_chat_store_v1', session: quietSession, messages: [] }));
+    } else if (url.pathname.endsWith('/native-turn')) {
+      if (req.method === 'GET') {
+        res.end(JSON.stringify({ ok: true, session_id: session.session_id, managed_agent_id: session.managed_agent_id,
+          registered_agents: [session.managed_agent_id], available: true, turn: null }));
+      } else {
+        const body = await readBody(req);
+        dispatchPosts.push({ kind: 'native-turn', path: url.pathname, body });
+        if (failNativePosts > 0) {
+          failNativePosts -= 1;
+          res.statusCode = 503;
+          res.end(JSON.stringify({ ok: false, error: 'synthetic temporary submission failure' }));
+        } else {
+          res.statusCode = 202;
+          res.end(JSON.stringify(dispatchTurn(body)));
+        }
+      }
+    } else if (url.pathname === '/api/chat/todo/dry-run' && req.method === 'POST') {
+      const body = await readBody(req);
+      dispatchPosts.push({ kind: 'dry-run', path: url.pathname, body });
+      res.end(JSON.stringify({ ok: true, dry_run: true, preview_id: 'preview-e2e' }));
+    } else if (url.pathname === '/api/chat/todo/apply' && req.method === 'POST') {
+      const body = await readBody(req);
+      dispatchPosts.push({ kind: 'apply', path: url.pathname, body });
+      res.end(JSON.stringify({ ok: true, applied: true, todo: {
+        todo_id: 'todo-e2e-1', goal_id: goal.id, text: body.text, status: 'open', role: 'agent', claimed_by: body.claimed_by,
+      } }));
     } else if (url.pathname === `/api/chat/sessions/${quietSession.session_id}/turns` && req.method === 'POST') {
       // A typed message is accepted at once and its turn ends without a reply; the transcript stays empty.
       let body = '';
@@ -109,6 +135,23 @@ async function layout(page) {
 const columnWidths = {};
 /** What the synthetic Core was asked to send, oldest first. */
 const sent = [];
+const dispatchPosts = [];
+let failNativePosts = 0;
+const readBody = req => new Promise(resolve => {
+  let body = '';
+  req.on('data', chunk => { body += chunk; });
+  req.on('end', () => {
+    try { resolve(body ? JSON.parse(body) : {}); } catch { resolve({}); }
+  });
+});
+const dispatchTurn = (body, status = 'queued') => ({
+  ok: true, session_id: session.session_id, created: true, turn: {
+    session_id: session.session_id, turn_id: `turn-dispatched-${dispatchPosts.length}`, status,
+    origin: 'native_loopx', loopx_execution: true, client_turn_id: `managed.${body.operation_id}`,
+    loopx_request: { actor: { goal_id: goal.id, session_id: session.session_id, agent_id: session.managed_agent_id,
+      goal_instance_id: null }, operation: 'native_turn', todo_id: body.todo_id },
+  },
+});
 
 for (const [device, viewport] of [['desktop', { width: 1280, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
   test(`a member conversation in the Goal reader reads like any conversation (${device})`, async t => {
@@ -240,3 +283,101 @@ for (const [device, viewport] of [['desktop', { width: 1280, height: 900 }], ['p
     assert.deepEqual(errors, []);
   });
 }
+
+test('member dispatch creates one Todo and retries only the uncertain native turn', async t => {
+  dispatchPosts.length = 0;
+  failNativePosts = 1;
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + goal.id + '/conversations');
+  const composer = page.locator('form.original-composer');
+  await composer.waitFor({ timeout: 15_000 });
+  await composer.locator('.original-dispatch-toggle').click();
+  await composer.locator('textarea').fill('E2E: retry an uncertain task turn');
+  await composer.locator('button[type="submit"]').click();
+  await composer.locator('[role="alert"]').waitFor({ timeout: 15_000 });
+  assert.deepEqual(dispatchPosts.map(post => post.kind), ['dry-run', 'apply', 'native-turn']);
+
+  await composer.locator('button[type="submit"]').click();
+  await composer.locator('.original-dispatch-receipt').waitFor({ timeout: 15_000 });
+  assert.deepEqual(dispatchPosts.map(post => post.kind), ['dry-run', 'apply', 'native-turn', 'native-turn'],
+    'the retained Todo and operation are reused instead of creating a second task');
+  const [first, second] = dispatchPosts.filter(post => post.kind === 'native-turn');
+  assert.equal(first.path, `/api/chat/sessions/${session.session_id}/native-turn`);
+  assert.equal(second.path, first.path);
+  assert.equal(first.body.todo_id, 'todo-e2e-1');
+  assert.equal(second.body.todo_id, first.body.todo_id);
+  assert.equal(second.body.operation_id, first.body.operation_id);
+  assert.equal(dispatchPosts.find(post => post.kind === 'apply').body.claimed_by, session.managed_agent_id);
+  assert.equal(await composer.locator('textarea').inputValue(), '');
+  assert.deepEqual(errors, []);
+});
+
+async function openBoundThread(page, thread, permission) {
+  const binding = {
+    goalId: goal.id, goalTitle: goal.display_name, goalAgentId: 'pi', managedAgentId: session.managed_agent_id,
+    goalInstanceId: null, workspace: daemon.workdir, permission, basis: 'workbench', source: 'synthetic-e2e',
+    nativeHistory: false, canHandoff: false,
+  };
+  await page.route(/\/api\/threads(?:\/[^/?]+)?(?:\?.*)?$/, async route => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    const payload = await response.json();
+    const inject = row => row && row.id === thread.id ? { ...row, loopx: binding } : row;
+    const json = Array.isArray(payload) ? payload.map(inject)
+      : Array.isArray(payload?.threads) ? { ...payload, threads: payload.threads.map(inject) }
+        : inject(payload);
+    await route.fulfill({ response, json });
+  });
+  await openUi(page, daemon);
+  await page.goto(`${daemon.base}/#/thread/${thread.id}`);
+  await page.getByTestId('composer-plus-btn').waitFor({ timeout: 15_000 });
+}
+
+test('the ordinary Goal composer dispatches to the verified member Session', async t => {
+  dispatchPosts.length = 0;
+  failNativePosts = 0;
+  const created = await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({
+    agent: 'pi', cwd: daemon.workdir, title: 'Ordinary Goal dispatch',
+  }) });
+  assert.equal(created.status, 201);
+  const thread = await created.json();
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await openBoundThread(page, thread, 'workspace');
+  await page.getByTestId('composer-plus-btn').click();
+  await page.getByTestId('composer-menu-dispatch').click();
+  await page.locator('.composer-box textarea').fill('E2E: dispatch from an ordinary conversation');
+  await page.locator('.composer-box .send-btn').click();
+  await page.getByTestId('dispatch-receipt-open').waitFor({ timeout: 15_000 });
+  assert.deepEqual(dispatchPosts.map(post => post.kind), ['dry-run', 'apply', 'native-turn']);
+  const turn = dispatchPosts.find(post => post.kind === 'native-turn');
+  assert.equal(turn.path, `/api/chat/sessions/${session.session_id}/native-turn`);
+  assert.equal(turn.body.todo_id, 'todo-e2e-1');
+  assert.equal(dispatchPosts.find(post => post.kind === 'apply').body.claimed_by, session.managed_agent_id);
+  assert.deepEqual(errors, []);
+});
+
+test('a read-only Goal binding cannot enable ordinary composer dispatch', async t => {
+  dispatchPosts.length = 0;
+  const created = await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({
+    agent: 'pi', cwd: daemon.workdir, title: 'Read-only Goal dispatch',
+  }) });
+  const thread = await created.json();
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  t.after(() => context.close());
+  const page = await context.newPage();
+  await openBoundThread(page, thread, 'read_only');
+  await page.getByTestId('composer-plus-btn').click();
+  const dispatch = page.getByTestId('composer-menu-dispatch');
+  await dispatch.waitFor({ timeout: 5_000 });
+  assert.equal(await dispatch.isDisabled(), true);
+  assert.equal(dispatchPosts.length, 0);
+});

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { ComposerMenu } from '../src/components/ComposerMenu.js';
+import { composerSendRoute } from '../src/components/Composer.js';
 
 const baseProps = {
   commands: [],
@@ -80,4 +81,11 @@ test('ordinary non-Goal composers do not show the dispatch item', async () => {
   });
   assert.equal(renderer.root.findAllByProps({ 'data-testid': 'composer-menu-dispatch' }).length, 0);
   renderer.unmount();
+});
+
+test('voice and controller input cannot be captured by a stale Goal dispatch mode', () => {
+  assert.equal(composerSendRoute({ controllerTurn: false, voiceActive: true, dispatchActive: true }), 'voice');
+  assert.equal(composerSendRoute({ controllerTurn: true, voiceActive: true, dispatchActive: true }), 'controller');
+  assert.equal(composerSendRoute({ controllerTurn: false, voiceActive: false, dispatchActive: true }), 'dispatch');
+  assert.equal(composerSendRoute({ controllerTurn: false, voiceActive: false, dispatchActive: false }), 'ordinary');
 });

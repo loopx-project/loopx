@@ -42,6 +42,21 @@ test('inline dispatch requires a writable Goal member binding', () => {
   assert.equal(canDispatchInline(null), false);
 });
 
+test('a read-only binding is rejected before directory or Todo requests', async () => {
+  const previousFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => { requests += 1; return new Response('unexpected'); }) as typeof fetch;
+  try {
+    await assert.rejects(dispatchInlineTask({
+      token: undefined, binding: binding({ permission: 'read_only' }), text: '不得写入',
+      signal: new AbortController().signal,
+    }), assertCode('read_only'));
+    assert.equal(requests, 0);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
 test('an explicit completed handoff wins over the launch session pointer', () => {
   assert.equal(explicitCoreSessionId(binding({
     handoff: { phase: 'completed', sessionId: 'handoff-session' },
@@ -194,6 +209,7 @@ for (const [pending, sent, kept] of [
   ['apply', ['host-a:dry-run', 'host-a:apply'], 1],
   ['session', ['host-a:dry-run', 'host-a:apply'], 1],
   ['nativeTurn', ['host-a:dry-run', 'host-a:apply'], 1],
+  ['nativePost', ['host-a:dry-run', 'host-a:apply', 'host-a:native-turn'], 1],
 ] as const) {
   test(`a machine switch while the ${pending} reply is pending cancels the rest of the dispatch`, async t => {
     setLoopxHostId('host-a');

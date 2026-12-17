@@ -79,7 +79,7 @@ import { newerBuildAvailable } from './version';
 import { AppearancePanel } from './components/AppearancePanel';
 import { ActionSheet, type SheetTarget } from './components/ActionSheet';
 import { ArchivePanel } from './components/ArchivePanel';
-import { Composer, prefillComposerDraft, replaceAutomaticComposerReference, useDraftKeys, type DraftNote } from './components/Composer';
+import { Composer, composerSendRoute, prefillComposerDraft, replaceAutomaticComposerReference, useDraftKeys, type DraftNote } from './components/Composer';
 import { quoteMarkdown } from './clipboard';
 import { HandToAssistant, type MessageSnapshot } from './components/MessageActions';
 import { pendingThreadReference, type ContextReference } from './context-references';
@@ -1033,6 +1033,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const baseTitle = useRef(document.title);
 
   const voice = useVoiceSession(api, isOptimisticThreadId(selectedId) ? null : selectedId, hostId);
+  useEffect(() => {
+    // Starting voice is a different input mode; do not resume an earlier Goal dispatch after it ends.
+    if (voice.state.active) setDispatchActive(false);
+  }, [voice.state.active]);
   const displayEvents = useMemo(() => mergeOptimisticEvents(events, optimistic.turns, selectedId), [events, optimistic.turns, selectedId]);
   const timeline = useMemo(() => buildCachedTimeline(displayEvents,
     voice.state.messagesThreadId === selectedId ? voice.state.messages : []),
@@ -4012,8 +4016,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       void reloadTodos();
     }
   };
-  const dispatchComposer = !controller.turn && !draftMain && !draftTeam && Boolean(binding?.goalId);
+  const dispatchComposer = !controller.turn && !draftMain && !draftTeam && !voice.state.active && Boolean(binding?.goalId);
   const dispatchSendActive = dispatchComposer && dispatchActive;
+  const composerSendKind = composerSendRoute({
+    controllerTurn: Boolean(controller.turn), voiceActive: voice.state.active, dispatchActive: dispatchSendActive,
+  });
   // The conversation's turns, for naming the section each change belongs to in the diff dialog.
   const turnOrder = useMemo(() => {
     const seen = new Set<string>();
@@ -5329,7 +5336,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}
           delivery={controller.delivery}
           placeholder={dispatchSendActive ? t('dispatch.placeholder') : controller.turn ? t(controller.canSend ? 'loopx.controller.placeholder' : 'loopx.controller.readOnly') : externalAppDriven && activeAgentInfo?.capabilities.cliInstall && !('configuredExecutable' in activeAgentInfo.capabilities.cliInstall) ? t('agentInstall.externalAppPlaceholder', activeAgentInfo.capabilities.cliInstall.name) : voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : selectedMainGoalId ? t('mainConv.continueLoop') : t('app.placeholder.continue')) : draftMain ? t('mainConv.draftPlaceholder') : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
-          onSend={controller.turn ? async (text, images, mentions, videos = [], _created, refs, identity) => {
+          onSend={composerSendKind === 'controller' ? async (text, images, mentions, videos = [], _created, refs, identity) => {
             try {
               if (images.length || mentions?.length || videos.length || refs?.length) throw new Error(t('loopx.controller.textOnly'));
               await controller.send(text, identity);
@@ -5337,10 +5344,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               handleError(error);
               throw error;
             }
-          } : voice.state.active ? async (text, images, _mentions, videos = []) => {
+          } : composerSendKind === 'voice' ? async (text, images, _mentions, videos = []) => {
             try { await voice.appendText(text, images.map(img => ({ data: img.data, mimeType: img.mimeType })), await Promise.all(videos.map(async video => (await api.uploadVideo(selectedId!, video.file)).id))); }
             catch (error) { handleError(error); throw error; }
-          } : dispatchSendActive ? dispatchSend : send}
+          } : composerSendKind === 'dispatch' ? dispatchSend : send}
           referenceSource={!controller.turn && !demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.forkedFrom ?? selected?.handover?.sourceId } : undefined}
           reference={messageReference?.scope === composerScope ? messageReference : null}
           onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
