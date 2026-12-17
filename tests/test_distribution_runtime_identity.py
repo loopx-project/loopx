@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from email.message import Message
 import json
 import os
 from pathlib import Path
@@ -292,10 +293,14 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
     store_file = package / "chat_store.py"
     store_file.write_text("store")
     store_item = SimpleNamespace(as_posix=lambda: "loopx/chat_store.py", locate=lambda: store_file)
+    metadata = Message()
+    metadata["Name"] = install_owner.WORKSPACE_DISTRIBUTION
+    metadata["Version"] = manifest.__version__
+    metadata["Requires-Dist"] = f"loopx-core=={manifest.__version__}"
     workspace = SimpleNamespace(
         name=install_owner.WORKSPACE_DISTRIBUTION,
         version=manifest.__version__,
-        metadata={"Version": manifest.__version__},
+        metadata=metadata,
         files=[asset, store_item],
         read_text=lambda _name: None,
     )
@@ -346,8 +351,9 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     def _make_dist(name: str, owned: list[str]):
         dist_info = site / f"{name.replace('-', '_')}-{manifest.__version__}.dist-info"
         dist_info.mkdir(parents=True, exist_ok=True)
+        requires = f"Requires-Dist: loopx-core=={manifest.__version__}\n" if name == install_owner.WORKSPACE_DISTRIBUTION else ""
         (dist_info / "METADATA").write_text(
-            f"Metadata-Version: 2.1\nName: {name}\nVersion: {manifest.__version__}\n",
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {manifest.__version__}\n{requires}",
             encoding="utf-8",
         )
         (dist_info / "RECORD").write_text(
