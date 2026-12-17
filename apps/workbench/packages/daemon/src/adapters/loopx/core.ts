@@ -152,18 +152,21 @@ export function laneOf(result: JoinCoreBindingResult): Omit<JoinCoreBindingResul
   return { status, agentId, ...(reason ? { reason } : {}) };
 }
 
+/** Canonical identity for a registry used by persisted Core-scoped state. */
+export function coreRegistryIdentity(cli: Pick<LoopxCli, 'registry' | 'cwd'>): string {
+  const registry = cli.registry ?? '';
+  if (!registry) return '';
+  const absolute = isAbsolute(registry) ? registry : resolve(cli.cwd ?? process.cwd(), registry);
+  try { return realpathSync(absolute); }
+  catch { return resolve(absolute); }
+}
+
 function sameRegistryPath(left: string, leftCwd: string | undefined, right: string, rightCwd: string | undefined): boolean {
-  const absolute = (value: string, cwd: string | undefined): string | null => {
-    if (isAbsolute(value)) return value;
-    // The shim resolves a relative registry after its own `cd`; without the
-    // corresponding base we cannot prove that both sides name the same Core.
-    return cwd ? resolve(cwd, value) : null;
-  };
-  const leftAbsolute = absolute(left, leftCwd);
-  const rightAbsolute = absolute(right, rightCwd);
-  if (!leftAbsolute || !rightAbsolute) return false;
-  try { return realpathSync(leftAbsolute) === realpathSync(rightAbsolute); }
-  catch { return leftAbsolute === rightAbsolute; }
+  // The shim resolves a relative registry after its own `cd`; without the
+  // corresponding base we cannot prove that both sides name the same Core.
+  if ((!isAbsolute(left) && !leftCwd) || (!isAbsolute(right) && !rightCwd)) return false;
+  return coreRegistryIdentity({ registry: left, cwd: leftCwd })
+    === coreRegistryIdentity({ registry: right, cwd: rightCwd });
 }
 
 /** Whether `loopx` on a hosted session's PATH reaches the same Core registry as the service. */

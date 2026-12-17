@@ -12,7 +12,7 @@ import { Workdirs } from '../src/workdirs.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore, imagePathNote } from '../src/attachments.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
-import { workspaceRef } from '../src/adapters/loopx/core.js';
+import { coreRegistryIdentity, workspaceRef } from '../src/adapters/loopx/core.js';
 import { HttpError } from '../src/errors.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 
@@ -444,6 +444,52 @@ process.exit(run.status ?? 1);`);
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
+    }
+  }
+});
+
+test('a relative registry lane cache is scoped by its actual CWD after a data-dir restart', async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'loopx-relative-core-'));
+  const cwdA = join(stateRoot, 'runtime-a'), cwdB = join(stateRoot, 'runtime-b');
+  mkdirSync(cwdA); mkdirSync(cwdB);
+  const registryName = 'registry.global.json';
+  const goal = { id: 'g-a', repo: granted, coordination: { registered_agents: ['claude-code'] } };
+  writeFileSync(join(cwdA, registryName), JSON.stringify({ goals: [goal] }));
+  writeFileSync(join(cwdB, registryName), JSON.stringify({ goals: [goal] }));
+  const dataDir = join(stateRoot, 'data');
+  const previous = new LoopxBindings(join(dataDir, 'loopx-threads.json'));
+  const lane = { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null, goalInstanceId: null,
+    workspace: granted, permission: 'workspace_auto' as const, basis: 'workbench' as const, source: 'launch' as const };
+  previous.set('reused', {
+    ...lane, coreBinding: { status: 'recorded', agentId: 'claude-code' },
+    coreRegistry: coreRegistryIdentity({ registry: registryName, cwd: cwdA }),
+  });
+
+  const { service, cli, manager } = harness('none', { registry: join(cwdB, registryName), dataDir });
+  Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
+  cli.registry = registryName;
+  cli.cwd = cwdB;
+  const saved = {
+    cmd: process.env.LOOPX_WORKBENCH_LOOPX_CMD,
+    registry: process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY,
+    cwd: process.env.LOOPX_WORKBENCH_LOOPX_CWD,
+  };
+  process.env.LOOPX_WORKBENCH_LOOPX_CMD = cli.command.join(' ');
+  process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = registryName;
+  process.env.LOOPX_WORKBENCH_LOOPX_CWD = cwdB;
+  try {
+    const block = await service.context('reused');
+    assert.match(block, /`loopx todo claim --goal-id g-a/);
+    assert.equal(service.bindings.get('reused')?.coreRegistry,
+      coreRegistryIdentity({ registry: registryName, cwd: cwdB }));
+    assert.deepEqual(JSON.parse(readFileSync(join(cwdB, registryName), 'utf8')).goals[0].coordination.thread_agent_bindings,
+      [{ host_surface: 'workbench', thread_id: 'reused', agent_id: 'claude-code' }]);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      const name = key === 'cwd' ? 'LOOPX_WORKBENCH_LOOPX_CWD'
+        : key === 'registry' ? 'LOOPX_WORKBENCH_LOOPX_REGISTRY' : 'LOOPX_WORKBENCH_LOOPX_CMD';
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
     }
   }
 });

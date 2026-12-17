@@ -10,7 +10,7 @@ import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, sessionCoreCli, laneOf, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, coreRegistryIdentity, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, sessionCoreCli, laneOf, workspaceRef, type GoalDraft } from './core.js';
 import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
@@ -480,7 +480,7 @@ export class LoopxService implements LoopxHooks {
    * conversation Core manages or hands off executes nothing and is never bound.
    */
   private coreLane(threadId: string, binding: LoopxBinding): Promise<LoopxBinding | null> {
-    const registry = this.cli.registry ?? '';
+    const registry = coreRegistryIdentity(this.cli);
     if (binding.coreBinding && binding.coreRegistry === registry) return Promise.resolve(null);
     if (binding.coreBinding) {
       this.bindings.update(threadId, { coreBinding: undefined, coreRegistry: undefined });
@@ -1040,7 +1040,7 @@ export class LoopxService implements LoopxHooks {
       manager.autoHandover.setOverride(thread.id, false);
       const coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
       if (coreBinding.status === 'recorded') {
-        this.bindings.update(thread.id, { coreBinding: laneOf(coreBinding), coreRegistry: this.cli.registry });
+        this.bindings.update(thread.id, { coreBinding: laneOf(coreBinding), coreRegistry: coreRegistryIdentity(this.cli) });
       }
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
       const receipt = { threadId: thread.id, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };

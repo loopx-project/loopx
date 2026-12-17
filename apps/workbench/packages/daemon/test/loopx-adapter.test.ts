@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding } from '../src/adapters/loopx/binding.js';
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
-import { boundedVisibleText, defaultGoalTitle, goalCreateRequest, goalLocale, sessionCoreCli, workspaceRef } from '../src/adapters/loopx/core.js';
+import { boundedVisibleText, coreRegistryIdentity, defaultGoalTitle, goalCreateRequest, goalLocale, sessionCoreCli, workspaceRef } from '../src/adapters/loopx/core.js';
 import { GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
@@ -180,6 +180,8 @@ test('the Goal context teaches the LoopX commands the conversation can run', () 
   const withoutCwd: NodeJS.ProcessEnv = { ...relativeEnv };
   delete withoutCwd.LOOPX_WORKBENCH_LOOPX_CWD;
   assert.equal(sessionCoreCli(relativeCli, withoutCwd), false);
+  assert.notEqual(coreRegistryIdentity(relativeCli), coreRegistryIdentity({ ...relativeCli, cwd: '/runtime-b' }));
+  assert.equal(coreRegistryIdentity(relativeCli), coreRegistryIdentity({ ...relativeCli }));
 });
 
 test('the core review request opens no session and uses the dashboard\'s workspace token', () => {

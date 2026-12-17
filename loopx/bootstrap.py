@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from collections.abc import Mapping
 from contextlib import nullcontext
 from uuid import uuid4
@@ -783,6 +784,25 @@ def _same_route(path: str, target: Path) -> bool:
 PUBLISH_GOAL_ROUTE_COMMAND = "loopx --registry @host-global publish-goal-route"
 
 
+def publish_goal_route_command(
+    registry_path: Path | str | None = None,
+    *,
+    runtime_root: Path | str | None = None,
+    goal_id: str | None = None,
+    execute: bool = False,
+) -> str:
+    """Build a copy-paste repair command pinned to the caller's actual route."""
+    tokens = ["loopx", "--registry", shlex.quote(str(registry_path or "@host-global"))]
+    if runtime_root is not None:
+        tokens.extend(["--runtime-root", shlex.quote(str(runtime_root))])
+    tokens.append("publish-goal-route")
+    if goal_id:
+        tokens.extend(["--goal-id", shlex.quote(str(goal_id))])
+    if execute:
+        tokens.append("--execute")
+    return " ".join(tokens)
+
+
 def publish_project_route(
     *,
     project: Path,
@@ -895,11 +915,15 @@ def publish_project_route(
         written = written or global_sync.get("wrote") is True
     published = result(action, written=written, global_sync=global_sync)
     if not declared and global_sync.get("ok") is not True:
+        repair_command = publish_goal_route_command(
+            global_registry_path(runtime_root) if runtime_root else None,
+            runtime_root=runtime_root, goal_id=goal_id, execute=True,
+        )
         # The project entry is durable; the Goal stays without a route until a retry syncs it.
         published.update(
             ok=False, partial_write=written, project_written=project_written,
             error=str(global_sync.get("error") or "the shared registry projection was not updated"),
-            recommended_action=f"rerun `{PUBLISH_GOAL_ROUTE_COMMAND} --goal-id {goal_id} --execute`",
+            recommended_action=f"rerun `{repair_command}`",
         )
         if sync_uncertain:
             published["write_uncertain"] = True
@@ -994,6 +1018,11 @@ def publish_goal_routes(
             published = publish_project_route(
                 project=target, goal=goal, runtime_root=runtime_root, dry_run=not execute,
             )
+            if published.get("recommended_action"):
+                repair_command = publish_goal_route_command(
+                    registry_path, runtime_root=runtime_root, goal_id=goal_id, execute=True,
+                )
+                published["recommended_action"] = f"rerun `{repair_command}`"
             if declared and published.get("action") == "kept-existing":
                 published["action"] = "already-routed"
             results.append(published)

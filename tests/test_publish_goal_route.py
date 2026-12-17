@@ -5,8 +5,11 @@ threads cannot bind to it and ``/loopx`` reads it as orphaned. The command appen
 such Goal to the registry of its project, and the ordinary sync records the route.
 """
 import json
+import os
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -127,12 +130,23 @@ def test_the_bind_refusal_names_a_repair_command_the_cli_accepts(served):
         registry_path=served_registry, runtime_root=runtime,
     )
     program, *tokens = shlex.split(re.search(r"`(loopx [^`]+)`", refused["error"]).group(1))
-    assert program == "loopx" and tokens[:3] == ["--registry", "@host-global", "publish-goal-route"]
-    # The host selector resolves through this test's runtime root; the subcommand takes the rest.
-    code, published = run_json_cli_inprocess(
-        *tokens[2:], "--execute", registry_path=Path(tokens[1]), runtime_root=runtime,
+    assert program == "loopx"
+    assert tokens[:5] == [
+        "--registry", str(served_registry), "--runtime-root", str(runtime), "publish-goal-route",
+    ]
+    # Execute the hint itself. No test-only registry/runtime arguments are added,
+    # so a non-default runtime cannot silently fall back to the host default.
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(repo_root), LOOPX_USAGE_PING="0")
+    completed = subprocess.run(
+        [sys.executable, "-m", "loopx.cli", *tokens, "--execute"],
+        cwd=repo_root, env=env, text=True, capture_output=True, timeout=120,
     )
-    assert code == 0 and published["ok"] is True and published["routed_goal_ids"] == ["hinted"], published
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "Goal Routes" in completed.stdout and "hinted" in completed.stdout
+    assert entry(served_registry, "hinted")["source_registry"] == str(
+        (project / ".loopx" / "registry.json").resolve()
+    )
 
 
 def test_without_goal_ids_every_unrouted_goal_is_selected_once(served):
@@ -314,6 +328,9 @@ def test_a_sync_exception_keeps_the_durable_project_write_and_is_retryable(serve
     assert row["partial_write"] is True
     assert row["write_uncertain"] is True
     assert "shared registry sync failed" in row["error"]
+    assert str(served_registry) in row["recommended_action"]
+    assert f"--runtime-root {runtime}" in row["recommended_action"]
+    assert "@host-global" not in row["recommended_action"]
     assert entry(project_registry, "legacy")["id"] == "legacy"
     assert "source_registry" not in entry(served_registry, "legacy")
 
