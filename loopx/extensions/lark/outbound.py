@@ -50,7 +50,13 @@ def expected_lark_mention_identities(text: str) -> dict[str, str]:
     expected: dict[str, str] = {}
     for match in AT_MENTION_PATTERN.finditer(text):
         identity = match.group("identity").strip()
-        identity_kind = match.group("kind").lower()
+        declared_kind = match.group("kind").lower()
+        if declared_kind == "user_id" and identity.startswith("ou_"):
+            identity_kind = "open_id"
+        elif declared_kind == "user_id" and identity.startswith("on_"):
+            identity_kind = "union_id"
+        else:
+            identity_kind = declared_kind
         existing = expected.get(identity)
         if existing is not None and existing != identity_kind:
             raise ValueError("Lark mention identity kind is ambiguous")
