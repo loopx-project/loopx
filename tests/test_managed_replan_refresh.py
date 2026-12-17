@@ -86,6 +86,23 @@ def test_replan_hints_stay_with_the_original_member_and_obligation(monkeypatch):
         facts[field] = "unrelated"
         assert governance_replan_context(host, actor, authority) == {}
         facts[field] = original
+    # Keep member-specific hints even when the exact staged reader carries the history.
+    pointer = "/autonomous_replan_obligation/replan_context"
+    managed = {**actor, "schema_version": "loopx_managed_session_actor_v0"}
+    entry = {"context_read": packet["review"]}
+    detail = {"replan_action_packet": packet, "offloaded_pointers": [pointer]}
+    authority["_model_input"] = {"detail_ref": detail, "task_context": {"autonomous_replan_obligation": entry}}
+    facts.update(evidence=[{"evidence_ref": "one"}], decision_followthrough={"observations": ["one"]})
+    projected = governance_replan_context(host, managed, authority)
+    assert set(projected) == {"review"}
+    assert projected["review"]["recent_evidence"] == facts["evidence"]
+    assert "decision_followthrough" not in projected["review"]
+    assert set(governance_replan_context(host, actor, authority)) == {"review", "writeback"}
+    detail["offloaded_pointers"] = []
+    assert set(governance_replan_context(host, managed, authority)) == {"review", "writeback"}
+    detail["offloaded_pointers"] = [pointer]
+    entry["context_read"] = "other"
+    assert set(governance_replan_context(host, managed, authority)) == {"review", "writeback"}
     packet["writeback"] = packet["review"]
     assert set(governance_replan_context(host, actor, authority)) == {"review"}
     assert governance_replan_context(host, {**actor, "agent_id": " "}, authority) == {}
@@ -300,6 +317,8 @@ def test_automatic_review_refreshes_changed_evidence_once(
             reads = opening["detail_ref"]["replan_action_packet"]
             assert "--replan-stage review" in reads["review"]
             assert "--replan-stage writeback" in reads["writeback"]
+            assert "before reading detail_ref.replan_action_packet.writeback" in text
+            assert "writeback before deciding" not in text
         prompt = text.split("Steward governance replan context (data):\n", 1)[1]
         context, _ = json.JSONDecoder().raw_decode(prompt)
         calls.append(context)
@@ -363,6 +382,19 @@ def test_automatic_review_refreshes_changed_evidence_once(
         assert failure["validation"]["recovery_kind"] == "replan_required"
     before = capture.stat().st_size
     end = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    if first_refusal:
+        # A surviving retry proves its missing parent is not a fresh attempt.
+        parent = store.turn_for_client(sid, base)
+        path = store._turn_path(sid, parent["turn_id"])
+        assert tmp_path.resolve() in path.resolve().parents
+        original = path.read_bytes()
+        path.unlink()
+        try:
+            assert next_replan_attempt(service, actor, current(), previous["obligation_id"],
+                                       now_ms=end + 7_200_000) == (None, None)
+            assert capture.stat().st_size == before
+        finally:
+            path.write_bytes(original)
     if defer_change:
         # A fresh guard alone cannot prove that a rejected attempt is retryable.
         assert _native_replan_followup(runtime, actor, store.load_session(sid), done, previous) == [{}]
