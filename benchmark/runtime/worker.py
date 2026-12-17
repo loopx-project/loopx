@@ -1362,6 +1362,11 @@ def main(argv: list[str] | None = None) -> int:
         raise KeyboardInterrupt("worker cancelled")
 
     signal.signal(signal.SIGTERM, cancelled)
+    # A background shell can pass SIG_IGN through exec, even to the host's
+    # new session. Restore the normal CLI disposition before spawning it so
+    # the process group can receive the reaper's graceful interrupt.
+    if os.name == "posix" and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     if (os.name == "posix" and os.environ.get("LOOPX_CHECKPOINT_REQUEST")
             and os.environ.get("LOOPX_EXECUTION_MODE", "heartbeat") == "heartbeat"):
         # This entrypoint owns one disposable worker process. Its native Host
