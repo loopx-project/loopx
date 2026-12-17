@@ -17,7 +17,6 @@ from ...control_plane.content_digest import (
 )
 from .item_lifecycle import (
     ALLOWED_ITEM_KINDS,
-    ALLOWED_ITEM_STATES,
     _ITEM_KEYS,
     _TOKEN_RE,
     _require_item,
@@ -92,38 +91,20 @@ _NON_INTAKE_LEGACY_EVIDENCE_KEYS = frozenset(
         "verified_at",
     }
 )
-_NON_INTAKE_STATUS_WORDS = frozenset(
+_LEGACY_STATUS_FORMAT_RE = re.compile(r"^[a-z0-9]+(?:[_ -]+[a-z0-9]+)*$")
+_ALLOWED_LEGACY_INTAKE_STATUSES = frozenset(
     {
-        "approve",
-        "approved",
-        "archive",
-        "archived",
-        "cancel",
-        "canceled",
-        "cancelled",
-        "close",
-        "closed",
-        "complete",
-        "completed",
-        "deliver",
-        "delivered",
-        "done",
-        "drop",
-        "dropped",
-        "posted",
-        "publish",
-        "published",
-        "readback",
-        "reject",
-        "rejected",
-        "retire",
-        "retired",
-        "sent",
-        "skip",
-        "skipped",
-        "supersede",
-        "superseded",
-        "verified",
+        "captured",
+        "draft",
+        "draft_only",
+        "draft_ready",
+        "draft_skeleton_ready",
+        "idea",
+        "intake",
+        "new",
+        "outline_ready",
+        "pending_draft",
+        "queued_intake",
     }
 )
 
@@ -358,18 +339,21 @@ def _reject_non_intake_legacy_hints(
         return
     if not isinstance(raw_status, str) or not raw_status.strip():
         raise ValueError("legacy status must be a non-empty string when present")
+    lowered_status = raw_status.strip().lower()
+    if _LEGACY_STATUS_FORMAT_RE.fullmatch(lowered_status) is None:
+        raise ValueError(
+            "legacy record status is unrecognized or non-ASCII; only known initial intake statuses may enter captured"
+        )
     normalized_status = "_".join(
-        tok for tok in _TOKEN_SPLIT_RE.split(raw_status.strip().lower()) if tok
+        tok for tok in _TOKEN_SPLIT_RE.split(lowered_status) if tok
     )
     if expected_state is not None:
         if normalized_status != expected_state:
             raise ValueError("legacy status conflicts with canonical lifecycle state")
         return
-    non_intake_canonical_states = ALLOWED_ITEM_STATES - {"captured", "draft"}
-    status_words = set(normalized_status.split("_")) if normalized_status else set()
-    if normalized_status in non_intake_canonical_states or (status_words & _NON_INTAKE_STATUS_WORDS):
+    if normalized_status not in _ALLOWED_LEGACY_INTAKE_STATUSES:
         raise ValueError(
-            "legacy record status indicates prior lifecycle or terminal state; provide validated lifecycle fields"
+            "legacy record status is not an allowed initial intake status; provide validated lifecycle fields"
         )
 
 

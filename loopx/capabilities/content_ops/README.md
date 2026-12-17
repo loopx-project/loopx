@@ -350,9 +350,12 @@ loopx content-ops item-normalize \
 distinct `source_refs` differing only in trailing `-._:` characters), recovers
 complete unversioned lifecycle items (including terminal `skipped` /
 `superseded` states) through the canonical lifecycle validator without
-reopening them as `captured` or inferring approval authority, rejects ambiguous
-lifecycle/delivery records, colliding normalized references, and local
-filesystem paths fail-closed, keeps raw draft prose and local paths out of
-canonical `content_ops_item_v0` state, retains unpromoted or transformed raw
-fields in the optional `0600` sidecar, refuses to overwrite existing files, and
-never grants publication or external write authority.
+reopening them as `captured` or inferring approval authority, restricts
+explicit legacy `status` values on fresh intake records to an explicit initial
+intake allowlist (rejecting unknown, non-ASCII, camelCase, or post-intake
+statuses and unverified delivery evidence fail-closed), rejects colliding
+normalized references and local filesystem paths fail-closed, keeps raw draft
+prose and local paths out of canonical `content_ops_item_v0` state, retains
+unpromoted or transformed raw fields in the optional `0600` sidecar, refuses to
+overwrite existing files, and never grants publication or external write
+authority.

@@ -904,3 +904,125 @@ def test_ambiguous_lifecycle_or_delivery_records_fail_closed(
     assert audit["invalid_item_count"] == 1
     assert audit["projection_ready"] is False
     assert audit["projection"] is None
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "should_accept"),
+    [
+        ("draft_skeleton_ready", True),
+        ("captured", True),
+        ("draft", True),
+        ("published", False),
+        ("已发布", False),
+        ("已跳过", False),
+        ("readbackVerified", False),
+        ("deliveryReady", False),
+        ("unknown_custom_phase", False),
+        ("---", False),
+    ],
+)
+def test_explicit_legacy_status_uses_closed_intake_allowlist_across_cli_commands(
+    tmp_path: Path,
+    raw_status: str,
+    should_accept: bool,
+) -> None:
+    queue_dir = tmp_path / "queue"
+    out_dir = tmp_path / "out"
+    queue_dir.mkdir()
+    out_dir.mkdir()
+
+    src_file = queue_dir / "one.json"
+    src_file.write_text(
+        json.dumps(
+            {
+                "item_id": "sample",
+                "channel": "web",
+                "created_at": "2026-12-10T00:00:00Z",
+                "status": raw_status,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_item = out_dir / "sample.item.json"
+    out_sidecar = out_dir / "sample.sidecar.json"
+
+    inv_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "queue-inventory",
+            "--items-dir",
+            str(queue_dir),
+            "--allow-legacy-compat",
+            "--generated-at",
+            "2026-12-10T01:00:00Z",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    inv_payload = json.loads(inv_proc.stdout)
+
+    norm_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "item-normalize",
+            "--input-json",
+            str(src_file),
+            "--output-item-json",
+            str(out_item),
+            "--sidecar-json",
+            str(out_sidecar),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    if should_accept:
+        assert inv_proc.returncode == 0, (inv_proc.stdout, inv_proc.stderr)
+        assert inv_payload["ok"] is True
+        assert inv_payload["invalid_item_count"] == 0
+        assert inv_payload["projection"]["items"][0]["state"] == "captured"
+        assert norm_proc.returncode == 0, (norm_proc.stdout, norm_proc.stderr)
+        assert out_item.exists() and out_sidecar.exists()
+
+        qs_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "content-ops",
+                "queue-status",
+                "--item-json",
+                str(out_item),
+                "--generated-at",
+                "2026-12-10T01:00:00Z",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert qs_proc.returncode == 0, (qs_proc.stdout, qs_proc.stderr)
+        assert json.loads(qs_proc.stdout)["projection"]["items"][0]["state"] == "captured"
+    else:
+        assert inv_proc.returncode == 1
+        assert inv_payload["ok"] is False
+        assert inv_payload["invalid_item_count"] == 1
+        assert inv_payload["projection_ready"] is False
+        assert inv_payload["projection"] is None
+        assert norm_proc.returncode == 1
+        assert not out_item.exists()
+        assert not out_sidecar.exists()
