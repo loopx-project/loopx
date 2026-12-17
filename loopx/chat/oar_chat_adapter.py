@@ -508,6 +508,13 @@ class OarChatAdapter:
                 with self.lock:
                     if self._oar_session_key == session_key:
                         self._unhealthy = True
+            if prompt_result.get("failure") == "input_too_large":
+                raise _oar_chat_error(
+                    self.display_name,
+                    f"{self.display_name} rejected the input before starting the turn.",
+                    error_code="input_too_large",
+                    action="Reduce the initial context and retry.",
+                )
             reason = str(prompt_result.get("reason") or code or "prompt rejected")
             raise _oar_chat_error(
                 self.display_name,

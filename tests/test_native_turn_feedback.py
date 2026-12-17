@@ -13,6 +13,14 @@ from loopx.capabilities.native_chat.turn_feedback import (
 from loopx.chat_server import ChatRequestHandler
 
 
+def test_confirmed_oversize_refusal_is_distinct_from_a_model_failure():
+    result = {"ok": False, "error_code": "input_too_large",
+              "effects": {"host_invoked": True, "state_written": False}}
+    assert incomplete_turn_feedback(result) == "请求超过执行器的输入上限，模型尚未启动。未写回任务状态。"
+    result.update(error_code="protocol_error", error="input_too_large")
+    assert "尚未启动" not in incomplete_turn_feedback(result)
+
+
 def test_failed_binding_with_unknown_effects_never_claims_saved_state():
     result = {
         "ok": False,
@@ -208,6 +216,8 @@ def test_session_snapshot_resolves_store_load_turn_lazily(tmp_path: Path):
 
     class Handler:
         path = "/api/chat/sessions/s1?message_limit=200"
+        headers = {}
+        _render_history = ChatRequestHandler._render_history
 
         class server:
             registry_path = tmp_path / "registry.json"

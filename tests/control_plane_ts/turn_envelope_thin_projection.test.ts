@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { canonicalHash } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
 
 import { evaluateTurnEnvelope } from "../../loopx/control_plane/quota/turn_envelope.ts";
 import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../../loopx/control_plane/work_items/stride_policy.ts";
@@ -485,7 +486,8 @@ test("only a journal-bound pair of readers can replace duplicate replan instruct
     }
     const review = (view.autonomous_replan_obligation as Obj).replan_context as Obj;
     return {view: view.replan_action_packet as Obj, digests: result.model_context_section_digests as Obj,
-      core: review.core_goal as Obj, sources: channel(view).sources as Obj[],
+      core: review?.core_goal as Obj, sources: channel(view).sources as Obj[],
+      obligation: view.autonomous_replan_obligation as Obj, readers: detail.replan_action_packet as Obj,
       stage: (stage: string, outcome_ref?: string) => evaluateTurnEnvelope({operation: "replan_view", payload: decision,
         stage, source_hash, captured_decision_path: path, ...(outcome_ref ? {outcome_ref} : {})})};
   };
@@ -540,6 +542,28 @@ test("only a journal-bound pair of readers can replace duplicate replan instruct
   assert.deepEqual(indexed.stage("acceptance", workRef).outcome, other);
   const directory = indexed.stage("review").acceptance_index as Obj;
   assert.deepEqual(new Set((directory.outcomes as Obj[]).map(row => row.outcome_ref)), new Set([coreRef, workRef]));
+  // A large UTF-8 review must not ride along with its mandatory reader.
+  // Losing either bound stage must put the inline facts back.
+  const large = {...fixture.context, evidence: [{evidence_ref: "e2", summary: "验".repeat(12_000)}]};
+  const heavy = {...fixture, context: large};
+  const bound = {...packet, stride_control: strideControlContract(large, obligation_id)};
+  const compact = project(bound, undefined, true, heavy);
+  assert.deepEqual(compact.obligation, {schema_version: "autonomous_replan_obligation_v0",
+    required: true, obligation_id, context_read: compact.readers.review});
+  assert.match(String(compact.digests["/autonomous_replan_obligation/replan_context"]), /^[a-f0-9]{16}$/);
+  assert.deepEqual(compact.stage("review").evidence, [{evidence_ref: "e2"}]);
+  assert.equal(compact.digests["/autonomous_replan_obligation/replan_context"], canonicalHash(large).slice(7, 23));
+  assert.deepEqual(compact.stage("acceptance", coreRef).outcome, outcome);
+  assert.deepEqual(compact.stage("writeback").stride_control, indexed.stage("writeback").stride_control);
+  for (const fallback of [
+    project(bound, undefined, false, heavy),
+    project(bound, readers => {delete readers.writeback;}, true, heavy),
+    project(bound, readers => {readers.review = String(readers.review).replace(path, "other");}, true, heavy),
+    project({...bound, stride_control: {...bound.stride_control, extra_rule: true}}, undefined, true, heavy),
+  ]) {
+    assert.deepEqual((fallback.obligation.replan_context as Obj).evidence, large.evidence);
+    assert.equal(fallback.obligation.context_read, undefined);
+  }
   const bad = project(staged, readers => {delete readers.writeback;}, true, fixture);
   assert.equal(bad.core.outcome_requirements_index, undefined);
   assert.equal((bad.sources[0].content as Obj).outcome_requirements_index, undefined);
