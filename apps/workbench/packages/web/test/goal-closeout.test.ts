@@ -8,6 +8,7 @@ import { parseGoalTasks, type GoalTasks } from '../src/loopx/tasks';
 import type { LoopxGoal } from '../src/loopx/status';
 import type { Thread } from '../src/api';
 import { t } from '../src/i18n';
+import { setLoopxHostId } from '../src/loopx/host-url';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -67,6 +68,7 @@ test('a Goal awaits acceptance exactly when a bound conversation sits in 待验�
   assert.equal(goalAwaitingAcceptance([{ ...reviewThread, status: 'running' } as unknown as Thread]), false, 'still working');
   assert.equal(goalAwaitingAcceptance([{ ...reviewThread, report: { stage: 'blocked', note: '', at } } as unknown as Thread]), false);
   assert.equal(goalAwaitingAcceptance([]), false);
+  assert.equal(goalAwaitingAcceptance([{ ...reviewThread, doneAt: at, report: null } as unknown as Thread]), true, 'chat acceptance of the only review thread must keep the Core closeout entry');
 });
 
 test('a closeout completes open work only; monitors, blocked and archived rows stay', () => {
@@ -149,6 +151,240 @@ test('a failed completion stops the closeout before the Goal is touched', async 
     assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.closeout.failed', 'not allowed')));
   } finally {
     await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+
+/** Route a (possibly machine-proxied) mock URL to its unprefixed loopx path. */
+function loopxRoute(path: string): string {
+  const at = path.indexOf('/loopx/');
+  return at >= 0 ? path.slice(at) : path;
+}
+
+test('a gated preview without error text never completes a Todo or reaches the stop step', async (ctx) => {
+  installMinimalDom(ctx);
+  const saved = globalThis.fetch;
+  const calls: Array<{ seq: number; path: string; body: Record<string, unknown> | null }> = [];
+  let seq = 0;
+  globalThis.fetch = async (input, init) => {
+    const path = String(input);
+    const route = loopxRoute(path);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+    calls.push({ seq: ++seq, path, body });
+    if (route.includes('/api/actions/preview')) {
+      return Response.json(body?.action_kind === 'todo.update'
+        ? { proposal: { proposal_id: 'pt', action_kind: 'todo.update', status: 'gated', validation_evidence: [] } }
+        : lifecycleProposal);
+    }
+    if (route.includes('/api/actions/')) return Response.json(todoApplied);
+    return Response.json(scoped);
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalCloseout, { token: 'tok', goalId: 'g', goalTitle: goal.title, threads: [reviewThread] })); });
+    await tick();
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-closeout-btn' }).props.onClick(); await tick(); });
+    const confirmLabel = t('loopx.closeout.action');
+    let confirm = renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!;
+    for (let i = 0; i < 50 && confirm.props.disabled; i++) { await tick(); confirm = renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!; }
+    await act(async () => { confirm.props.onClick(); for (let i = 0; i < 10; i++) await tick(); });
+    assert.ok(!calls.some(call => /\/actions\/[^/]+\/apply$/.test(loopxRoute(call.path))), 'nothing is applied behind a gated preview');
+    assert.ok(!calls.some(call => (call.body as { action_kind?: string } | null)?.action_kind === 'goal.lifecycle'), 'the stop step is never reached');
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.closeout.failed', 'gated')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('a failed plan read disables confirmation until a freshly displayed list is confirmed', async (ctx) => {
+  installMinimalDom(ctx);
+  const saved = globalThis.fetch;
+  const calls: Array<{ seq: number; path: string; body: Record<string, unknown> | null }> = [];
+  let seq = 0;
+  let statusReads = 0;
+  let releaseRetry: (() => void) | null = null;
+  const retryGate = new Promise<void>(resolve => { releaseRetry = resolve; });
+  globalThis.fetch = async (input, init) => {
+    const path = String(input);
+    const route = loopxRoute(path);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+    calls.push({ seq: ++seq, path, body });
+    if (route.includes('/loopx/status.json')) {
+      statusReads += 1;
+      if (statusReads === 1) return Response.json({ error: 'unavailable' }, { status: 502 });
+      if (statusReads === 2) { await retryGate; return Response.json(scoped); }
+      return Response.json(scoped);
+    }
+    if (route.includes('/api/actions/preview')) {
+      return Response.json(body?.action_kind === 'todo.update'
+        ? { proposal: { proposal_id: 'pt', action_kind: 'todo.update', status: 'preview_ready', validation_evidence: [] } }
+        : lifecycleProposal);
+    }
+    if (route.includes('/api/actions/')) return Response.json(todoApplied);
+    return Response.json(scoped);
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalCloseout, { token: 'tok', goalId: 'g', goalTitle: goal.title, threads: [reviewThread] })); });
+    await tick();
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-closeout-btn' }).props.onClick(); await tick(); });
+    const confirmLabel = t('loopx.closeout.action');
+    const confirmButton = () => renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!;
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.closeout.planUnavailable')));
+    assert.equal(confirmButton().props.disabled, true, 'a failed read leaves confirmation disabled');
+    const before = calls.length;
+    await act(async () => { confirmButton().props.onClick(); await tick(); });
+    assert.equal(calls.length, before, 'a disabled confirmation sends nothing');
+    await act(async () => { renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(t('common.retry'))).at(-1)!.props.onClick(); });
+    assert.equal(confirmButton().props.disabled, true, 'confirmation stays disabled while the fresh list is loading');
+    await act(async () => { releaseRetry!(); for (let i = 0; i < 10; i++) await tick(); });
+    assert.equal(confirmButton().props.disabled, false, 'the freshly displayed list enables confirmation');
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp('写报告'), 'the freshly displayed list is shown');
+    const writes = calls.length;
+    await act(async () => { confirmButton().props.onClick(); for (let i = 0; i < 10; i++) await tick(); });
+    assert.ok(calls.length > writes, 'the re-confirmation on the displayed list writes');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
+test('a machine switch after the first apply stops the whole batch: zero further requests', async (ctx) => {
+  installMinimalDom(ctx);
+  const saved = globalThis.fetch;
+  setLoopxHostId('A');
+  const calls: Array<{ seq: number; path: string }> = [];
+  let seq = 0;
+  let applyCount = 0;
+  let releaseApply1: (() => void) | null = null;
+  const apply1Gate = new Promise<void>(resolve => { releaseApply1 = resolve; });
+  let apply1Held = false;
+  globalThis.fetch = async (input, init) => {
+    const path = String(input);
+    const route = loopxRoute(path);
+    calls.push({ seq: ++seq, path });
+    if (route.includes('/api/actions/preview')) {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+      return Response.json(body?.action_kind === 'todo.update'
+        ? { proposal: { proposal_id: 'pt', action_kind: 'todo.update', status: 'preview_ready', validation_evidence: [] } }
+        : lifecycleProposal);
+    }
+    if (route.includes('/api/actions/')) {
+      applyCount += 1;
+      if (applyCount === 1 && !apply1Held) { apply1Held = true; await apply1Gate; }
+      return Response.json(todoApplied);
+    }
+    return Response.json(scoped);
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalCloseout, { token: 'tok', goalId: 'g', goalTitle: goal.title, threads: [reviewThread] })); });
+    await tick();
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-closeout-btn' }).props.onClick(); await tick(); });
+    const confirmLabel = t('loopx.closeout.action');
+    let confirm = renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!;
+    for (let i = 0; i < 50 && confirm.props.disabled; i++) { await tick(); confirm = renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!; }
+    let apply1Seen = false;
+    await act(async () => { confirm.props.onClick(); for (let i = 0; i < 80; i++) { if (apply1Held) { apply1Seen = true; break; } await tick(); } });
+    assert.ok(apply1Seen, 'the first apply is in flight');
+    setLoopxHostId('B');
+    const countAtSwitch = calls.length;
+    const appliedAtSwitch = applyCount;
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    releaseApply1!();
+    await act(async () => { for (let i = 0; i < 30; i++) await tick(); });
+    assert.equal(calls.length, countAtSwitch, 'zero requests are sent after the machine switch');
+    assert.equal(applyCount, appliedAtSwitch, 'no further apply is dispatched');
+    assert.ok(calls.every(call => call.path.includes('/api/hosts/A/proxy/')), 'every sent request stayed on machine A');
+  } finally {
+    globalThis.fetch = saved;
+    setLoopxHostId(null);
+  }
+});
+
+test('without a machine switch the whole batch completes on the captured machine', async (ctx) => {
+  installMinimalDom(ctx);
+  const saved = globalThis.fetch;
+  setLoopxHostId('A');
+  const calls: Array<{ seq: number; path: string }> = [];
+  let seq = 0;
+  globalThis.fetch = async (input, init) => {
+    const path = String(input);
+    const route = loopxRoute(path);
+    calls.push({ seq: ++seq, path });
+    if (route.includes('/api/actions/preview')) {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+      return Response.json(body?.action_kind === 'todo.update'
+        ? { proposal: { proposal_id: 'pt', action_kind: 'todo.update', status: 'preview_ready', validation_evidence: [] } }
+        : lifecycleProposal);
+    }
+    if (route.includes('/api/actions/')) return Response.json(todoApplied);
+    return Response.json(scoped);
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalCloseout, { token: 'tok', goalId: 'g', goalTitle: goal.title, threads: [reviewThread] })); });
+    await tick();
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-closeout-btn' }).props.onClick(); await tick(); });
+    const confirmLabel = t('loopx.closeout.action');
+    let confirm = renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!;
+    for (let i = 0; i < 50 && confirm.props.disabled; i++) { await tick(); confirm = renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!; }
+    await act(async () => { confirm.props.onClick(); for (let i = 0; i < 20; i++) await tick(); });
+    const applies = calls.filter(call => /\/actions\/[^/]+\/apply$/.test(loopxRoute(call.path)));
+    assert.equal(applies.length, 3, 'two Todos and the Goal stop were applied');
+    assert.ok(calls.every(call => call.path.includes('/api/hosts/A/proxy/')), 'everything stayed on machine A');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+    setLoopxHostId(null);
+  }
+});
+
+test('unmounting right after confirmation cancels every unsent step, including the stop', async (ctx) => {
+  installMinimalDom(ctx);
+  const saved = globalThis.fetch;
+  const calls: Array<{ seq: number; path: string }> = [];
+  let seq = 0;
+  let applyHeld = false;
+  let releaseApply: (() => void) | null = null;
+  const applyGate = new Promise<void>(resolve => { releaseApply = resolve; });
+  globalThis.fetch = async (input, init) => {
+    const path = String(input);
+    const route = loopxRoute(path);
+    calls.push({ seq: ++seq, path });
+    if (route.includes('/api/actions/preview')) {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+      return Response.json(body?.action_kind === 'todo.update'
+        ? { proposal: { proposal_id: 'pt', action_kind: 'todo.update', status: 'preview_ready', validation_evidence: [] } }
+        : lifecycleProposal);
+    }
+    if (route.includes('/api/actions/')) {
+      if (!applyHeld) { applyHeld = true; await applyGate; }
+      return Response.json(todoApplied);
+    }
+    return Response.json(scoped);
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalCloseout, { token: 'tok', goalId: 'g', goalTitle: goal.title, threads: [reviewThread] })); });
+    await tick();
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'goal-closeout-btn' }).props.onClick(); await tick(); });
+    const confirmLabel = t('loopx.closeout.action');
+    let confirm = renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!;
+    for (let i = 0; i < 50 && confirm.props.disabled; i++) { await tick(); confirm = renderer!.root.findAll(node => node.type === 'button' && (node.children as string[]).includes(confirmLabel)).at(-1)!; }
+    let applySeen = false;
+    await act(async () => { confirm.props.onClick(); for (let i = 0; i < 80; i++) { if (applyHeld) { applySeen = true; break; } await tick(); } });
+    assert.ok(applySeen, 'the first apply is in flight');
+    const countAtUnmount = calls.length;
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    releaseApply!();
+    await act(async () => { for (let i = 0; i < 30; i++) await tick(); });
+    assert.equal(calls.length, countAtUnmount, 'unmount sends nothing further, including the stop');
+  } finally {
     globalThis.fetch = saved;
   }
 });

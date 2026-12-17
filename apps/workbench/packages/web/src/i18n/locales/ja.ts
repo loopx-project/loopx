@@ -3750,6 +3750,7 @@ export const ja: Messages = {
   'loopx.closeout.confirmBody': (todos: number, kept: number) => `この Goal の未完了 Todo ${todos} 件を完了にし、Goal を停止します${kept ? `。ブロック・延期・監視の Todo ${kept} 件は残ります` : ''}。停止は「目標を管理」から再開できます。`,
   'loopx.closeout.moreTodos': (n: number) => `ほか ${n} 件の Todo`,
   'loopx.closeout.done': '検収済みです。この Goal は完了しました。',
+  'loopx.closeout.interrupted': (applied: number, total: number) => `${total} 件中 ${applied} 件を適用した後に中断しました（マシンまたはページが変わりました）。残りは送信していません。再確認すると最新のリストを読み込み直します。`,
   'loopx.closeout.failed': (detail: string) => `完了処理が完了しませんでした：${detail}`,
   'loopx.closeout.planUnavailable': 'Todo 一覧を今読み取れません。後でもう一度お試しください。',
   'loopx.closeout.summary': (title: string) => `検収済み：Goal「${title}」を完了にする`,

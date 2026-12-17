@@ -3752,6 +3752,7 @@ export const zh = {
   'loopx.closeout.confirmBody': (todos: number, kept: number) => `将完成该 Goal 的 ${todos} 个未完成待办，并把 Goal 置为暂停结项${kept ? `；${kept} 个阻塞、延期或监视待办保留` : ''}。暂停可在“管理目标”里恢复。`,
   'loopx.closeout.moreTodos': (n: number) => `以及其余 ${n} 个待办`,
   'loopx.closeout.done': '验收通过，本 Goal 已结项。',
+  'loopx.closeout.interrupted': (applied: number, total: number) => `结项在第 ${applied}/${total} 项后中断（机器或页面已切换），其余操作未执行。重新确认前会先读取最新清单。`,
   'loopx.closeout.failed': (detail: string) => `结项没有完成：${detail}`,
   'loopx.closeout.planUnavailable': '待办列表暂时读不到，可稍后重试。',
   'loopx.closeout.summary': (title: string) => `验收通过，结项 Goal「${title}」`,

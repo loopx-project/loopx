@@ -3754,6 +3754,7 @@ export const en: Messages = {
   'loopx.closeout.confirmBody': (todos: number, kept: number) => `This completes the Goal's ${todos} open Todos and stops the Goal${kept ? `; ${kept} blocked, deferred or monitor Todos stay` : ''}. Stopping is reversible under "Manage goal".`,
   'loopx.closeout.moreTodos': (n: number) => `and ${n} more Todos`,
   'loopx.closeout.done': 'Accepted. This Goal is closed out.',
+  'loopx.closeout.interrupted': (applied: number, total: number) => `The closeout stopped after ${applied}/${total} Todos (the machine or page changed); nothing further was sent. Confirming again re-reads the latest list first.`,
   'loopx.closeout.failed': (detail: string) => `The closeout did not complete: ${detail}`,
   'loopx.closeout.planUnavailable': 'The Todo list could not be read right now; try again later.',
   'loopx.closeout.summary': (title: string) => `Accepted; close out Goal "${title}"`,

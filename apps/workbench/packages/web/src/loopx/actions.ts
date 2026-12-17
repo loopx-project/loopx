@@ -440,8 +440,8 @@ function parseLifecycleProposal(raw: unknown): LifecycleProposal {
   };
 }
 
-async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(loopxApiPath(path), {
+async function call<T>(token: string | undefined, path: string, init: RequestInit = {}, hostId?: string | null): Promise<T> {
+  const res = await fetch(loopxApiPath(path, hostId), {
     ...init,
     headers: {
       Authorization: `Bearer ${token ?? ''}`,
@@ -747,7 +747,7 @@ export async function previewLifecycle(
   token: string | undefined,
   goalId: string,
   operation: LifecycleOperation,
-  options: { summary: string; signal?: AbortSignal; sourceFingerprint?: string },
+  options: { summary: string; signal?: AbortSignal; sourceFingerprint?: string; hostId?: string | null },
 ): Promise<LifecycleProposal> {
   const envelope = await call<{ proposal?: unknown }>(token, '/api/loopx/api/actions/preview', {
     method: 'POST',
@@ -763,16 +763,17 @@ export async function previewLifecycle(
       },
       idempotency_key: makeIdempotencyKey(),
     }),
-  });
+  }, options.hostId);
   return parseLifecycleProposal(envelope.proposal);
 }
 
 /** Apply a previewed transition. A stale or gated proposal comes back as an error, never as success. */
-export async function applyLifecycle(token: string | undefined, proposalId: string): Promise<LifecycleProposal> {
+export async function applyLifecycle(token: string | undefined, proposalId: string, opts: { hostId?: string | null; signal?: AbortSignal } = {}): Promise<LifecycleProposal> {
   const envelope = await call<{ proposal?: unknown }>(
     token,
     `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`,
-    { method: 'POST', body: '{}' },
+    { method: 'POST', body: '{}', signal: opts.signal },
+    opts.hostId,
   );
   return parseLifecycleProposal(envelope.proposal);
 }
