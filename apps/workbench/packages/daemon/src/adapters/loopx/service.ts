@@ -127,6 +127,7 @@ const LANE_RETRY_MS = 60_000;
 function laneBindingVersion(binding: LoopxBinding): string {
   return [
     binding.goalId, binding.goalAgentId, binding.managedAgentId ?? '', binding.workspace, binding.permission,
+    binding.goalMissing ? 'goal-missing' : '', binding.managedLaunch ? 'managed' : '', binding.handoff ? 'handoff' : '',
   ].join('\0');
 }
 

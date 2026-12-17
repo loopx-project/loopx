@@ -608,7 +608,7 @@ test('a delayed Goal-state read cannot render a lane after the binding version c
   service.bindings.set('state-race', { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null,
     goalInstanceId: null, workspace: granted, permission: 'workspace_auto', basis: 'workbench', source: 'launch',
     coreBinding: { status: 'recorded', agentId: 'claude-code' }, coreRegistry: registryA,
-    coreBindingVersion: ['g-a', 'claude-code', '', granted, 'workspace_auto'].join('\0') });
+    coreBindingVersion: ['g-a', 'claude-code', '', granted, 'workspace_auto', '', '', ''].join('\0') });
   const states = (service as unknown as { states: { get: (goalId: string) => Promise<unknown> } }).states;
   const originalGet = states.get.bind(states);
   let releaseRead: () => void = () => {};
@@ -625,7 +625,7 @@ test('a delayed Goal-state read cannot render a lane after the binding version c
   try {
     const pending = service.context('state-race');
     await new Promise(resolve => setTimeout(resolve, 50));
-    service.bindings.update('state-race', { goalAgentId: 'reviewer' });
+    service.bindings.update('state-race', { goalAgentId: 'reviewer', managedLaunch: {} });
     releaseRead();
     const block = await pending;
     assert.doesNotMatch(block, /todo claim|todo complete/);
@@ -647,7 +647,7 @@ test('converting a conversation to Core-managed clears its recorded lane without
     coordination: { registered_agents: ['claude-code'] } }] }));
   const { service, manager } = harness('none', { registry });
   Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
-  const version = ['g-a', 'claude-code', '', granted, 'workspace_auto'].join('\0');
+  const version = ['g-a', 'claude-code', '', granted, 'workspace_auto', '', '', ''].join('\0');
   service.bindings.set('managed-race', { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null,
     goalInstanceId: null, workspace: granted, permission: 'workspace_auto', basis: 'workbench', source: 'launch',
     coreBinding: { status: 'recorded', agentId: 'claude-code' }, coreRegistry: registry,
@@ -657,6 +657,41 @@ test('converting a conversation to Core-managed clears its recorded lane without
   assert.equal(service.bindings.get('managed-race')?.coreRegistry, undefined);
   assert.equal(service.bindings.get('managed-race')?.coreBindingVersion, undefined);
 });
+
+for (const mode of ['managed', 'handoff'] as const) {
+  test(`a ${mode} transition during a delayed bind invalidates the old confirmation`, async () => {
+    const stateRoot = mkdtempSync(join(tmpdir(), `loopx-${mode}-bind-race-`));
+    const registry = join(stateRoot, 'registry.global.json');
+    writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+      coordination: { registered_agents: ['claude-code'] } }] }));
+    const { service, cli, manager } = harness('none', { registry, dataDir: join(stateRoot, 'data') });
+    Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
+    service.bindings.set('transition-race', { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null,
+      goalInstanceId: null, workspace: granted, permission: 'workspace_auto', basis: 'workbench', source: 'launch' });
+    const fake = cli.command[1]!;
+    const marker = join(stateRoot, 'bind-started');
+    const delayed = join(stateRoot, 'delayed-bind.mjs');
+    writeFileSync(delayed, `import { writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { spawnSync } from 'node:child_process';
+if (process.argv.includes('bind-agent-thread')) {
+  writeFileSync(${JSON.stringify(marker)}, 'started');
+  await sleep(400);
+}
+const result = spawnSync(process.execPath, [${JSON.stringify(fake)}, ...process.argv.slice(2)], { stdio: 'inherit' });
+process.exit(result.status ?? 1);
+`);
+    cli.command = [process.execPath, delayed];
+    const pending = service.context('transition-race');
+    for (let i = 0; i < 50 && !existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(existsSync(marker), true);
+    service.bindings.update('transition-race', mode === 'managed' ? { managedLaunch: {} } : { handoff: {} as never });
+    await pending;
+    assert.equal(service.bindings.get('transition-race')?.coreBinding, undefined);
+    assert.equal(service.bindings.get('transition-race')?.coreRegistry, undefined);
+    assert.equal(service.bindings.get('transition-race')?.coreBindingVersion, undefined);
+  });
+}
 
 test('unverified or failed Core writes keep a usable local chat without claiming registration', async () => {
   for (const bindFailure of ['exit', 'readback'] as const) {
