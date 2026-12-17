@@ -12,12 +12,13 @@ import { isOptimisticThreadId } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
-import { channelRows, childTaskReportSummary, withNotes, type Note, type NoteSource } from '../timeline';
+import { channelRows, childTaskReportSummary, noteImageKey, noteImageLabel, withNotes, type Note, type NoteSource } from '../timeline';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
 import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
 import { GoalCard } from './GoalCard';
 import { Lightbox } from './Lightbox';
+import { NoteImageThumb, type NoteImageLoaders } from './NoteImageThumb';
 import { VideoPreview } from './VideoPreview';
 import { isPlayable, isSupportedVideo, MAX_UPLOADS, MAX_VIDEOS, prepareFile, prepareVideo, type PreparedVideo } from '../videos';
 import {
@@ -329,6 +330,8 @@ interface Props {
   onNotesChange?: (notes: DraftNote[]) => void;
   /** Resolve provenance only when the pasted quote belongs to this machine. */
   quoteSource?: (threadId: string, turnId: string, host?: string | null) => NoteSource | undefined;
+  /** Loaders for previewing quoted image thumbnails inside `.notes`. */
+  noteImages?: NoteImageLoaders;
   /** The thread's latest message from the user, as it was sent; null when there is none or it is not known yet. */
   lastSent?: { turnId: string; text: string } | null;
 }
@@ -405,6 +408,7 @@ export function Composer({
   note,
   onNoteConsumed,
   onNotesChange,
+  noteImages,
   quoteSource,
   lastSent = null,
   delivery,
@@ -439,6 +443,13 @@ export function Composer({
   // Waiting messages being taken back into the box, hidden before the thread list catches up.
   const [taking, setTaking] = useState<string[]>([]);
   const queued = useMemo(() => taking.length ? queuedProp.filter(q => !taking.includes(q.id)) : queuedProp, [queuedProp, taking]);
+  // On a phone several waiting rows can take over the space reserved for the conversation. They
+  // start as one summary row; a failed message keeps the list open because its recovery is urgent.
+  const [queueOpen, setQueueOpen] = useState(false);
+  useEffect(() => { setQueueOpen(false); }, [draftKey]);
+  useEffect(() => { if (queued.length <= 1) setQueueOpen(false); }, [queued.length]);
+  const queueHasError = queued.some(q => q.error);
+  const compactQueue = narrow && queued.length > 1 && !queueHasError;
   useEffect(() => {
     setTaking(current => current.length && current.some(id => !queuedProp.some(q => q.id === id)) ? current.filter(id => queuedProp.some(q => q.id === id)) : current);
   }, [queuedProp]);
@@ -453,6 +464,10 @@ export function Composer({
   const [catalog, setCatalog] = useState<'all' | 'actions' | 'skills'>('all');
   /** A picture being looked at full size before it goes out. */
   const [preview, setPreview] = useState<PreparedImage | null>(null);
+  /** A quoted image thumbnail opened full size from `.notes`. */
+  const [notePreview, setNotePreview] = useState<{ noteId: string; url: string; name: string } | null>(null);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingComment, setEditingComment] = useState('');
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -612,6 +627,7 @@ export function Composer({
   const referencePending = () => referencePaste.isPending() || pickerPending.current || attachedReferences(draftRef.current.references ?? [], draftRef.current.notes).some(value => value.pending);
   useLayoutEffect(() => {
     setReferenceSignal(0); setReferenceQuery(''); setPickerPending(false);
+    setEditingNoteId(null); setNotePreview(null);
     referenceMention.current = null;
   }, [scope]);
   const chooseReference = (reference: ContextReference) => {
@@ -657,13 +673,15 @@ export function Composer({
   }, [text]);
   useEffect(() => { setActive(0); }, [addQuery, addOpen]);
 
-  // A passage noted out of a message joins the others. Keyed on the nonce: the same passage can be noted twice.
+  // A passage or image noted out of a message joins the others. Keyed on the nonce: the same passage can be noted twice.
   useEffect(() => {
     if (!note) return;
     const { nonce: _nonce, ...added } = note;
     const current = draftRef.current;
+    const dupImage = added.image && !added.comment.trim()
+      && current.notes.some((existing) => existing.image && !existing.comment.trim() && noteImageKey(existing.image) === noteImageKey(added.image!));
     if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) onError(t('references.limit', 12));
-    else if (!current.notes.some(existing => existing.id === added.id)) updateDraft({ notes: [...current.notes, added] });
+    else if (!dupImage && !current.notes.some(existing => existing.id === added.id)) updateDraft({ notes: [...current.notes, added] });
     onNoteConsumed?.(added.id);
     ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1500,8 +1518,14 @@ export function Composer({
           )}
 
           {queued.length > 0 && (
-            <div className="queue" aria-label={t('composer.queued')}>
-              {queued.map((q) => (
+            <div className={`queue${narrow && queued.length > 1 && (queueOpen || queueHasError) ? ' queue-expanded' : ''}`} aria-label={t('composer.queued')}>
+              {compactQueue && (
+                <button type="button" className="queue-summary" aria-expanded={queueOpen} onClick={() => setQueueOpen((open) => !open)}>
+                  <span className="queue-text">{t('composer.queueCount', queued.length)}</span>
+                  <IconChevron size={14} open={queueOpen} />
+                </button>
+              )}
+              {(!compactQueue || queueOpen) && queued.map((q) => (
                 <div key={q.id} className="queue-entry">
                 <div className="queue-item">
                   <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.error ? 'composer.notSent' : 'composer.queue')}</span>
@@ -1569,27 +1593,93 @@ export function Composer({
           <ReferenceChips references={references} onRemove={id => updateDraft({ references: (draftRef.current.references ?? []).filter(value => value.id !== id) })} />
           {notes.length > 0 && (
             <div className="notes" aria-label={t('composer.notes', notes.length)}>
-              {notes.map((n, i) => (
-                <div key={n.id} className="note-strip">
+              {notes.map((n, i) => {
+                const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
+                const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+                const editing = editingNoteId === n.id;
+                const commitComment = () => {
+                  const trimmed = editingComment.trim();
+                  setEditingNoteId(null);
+                  if (trimmed === n.comment) return;
+                  updateDraft({ notes: draftRef.current.notes.map((value) => (value.id === n.id ? { ...value, comment: trimmed } : value)) });
+                };
+                return (
+                <div key={n.id} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
                   <span className="note-num">{i + 1}</span>
+                  {n.image && (
+                    <NoteImageThumb
+                      image={n.image}
+                      loadFile={noteImages?.loadFile}
+                      loadImage={noteImages?.loadImage}
+                      onOpen={(url, name) => setNotePreview({ noteId: n.id, url, name })}
+                    />
+                  )}
                   <span className="note-body">
-                    {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                    <span className="note-quote" title={n.quote}>
-                      {n.quote}
+                    {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
+                    <span className="note-quote" title={n.quote || imgLabel}>
+                      {n.quote || imgLabel}
                     </span>
-                    {n.comment && <span className="note-comment">{n.comment}</span>}
+                    {editing ? (
+                      <input
+                        autoFocus
+                        type="text"
+                        className="note-edit-input"
+                        value={editingComment}
+                        placeholder={t('composer.noteCommentPlaceholder')}
+                        aria-label={t('composer.editNoteComment')}
+                        onChange={(e) => setEditingComment(e.target.value)}
+                        onBlur={commitComment}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !isImeComposing(e)) {
+                            e.preventDefault();
+                            commitComment();
+                            ref.current?.focus();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingNoteId(null);
+                            ref.current?.focus();
+                          }
+                        }}
+                      />
+                    ) : (
+                      n.comment && <span className="note-comment">{n.comment}</span>
+                    )}
                   </span>
+                  {n.image && (
+                    <button
+                      type="button"
+                      className="note-edit-btn"
+                      aria-label={t('composer.editNoteComment')}
+                      title={t('composer.editNoteComment')}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (editing) {
+                          commitComment();
+                        } else {
+                          setEditingNoteId(n.id);
+                          setEditingComment(n.comment);
+                        }
+                      }}
+                    >
+                      <IconEdit size={13} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="quote-remove"
                     aria-label={t('composer.removeNote', i + 1)}
                     title={t('composer.removeNoteTitle')}
-                    onClick={() => updateDraft({ notes: draftRef.current.notes.filter(value => value.id !== n.id) })}
+                    onClick={() => {
+                      if (editingNoteId === n.id) setEditingNoteId(null);
+                      if (notePreview?.noteId === n.id) setNotePreview(null);
+                      updateDraft({ notes: draftRef.current.notes.filter(value => value.id !== n.id) });
+                    }}
                   >
                     <IconClose size={13} />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -1758,6 +1848,7 @@ export function Composer({
       {collaboration?.(mention => chooseMention(mention, false), mentions, addRef, collaborationSignal)}
       {videoPreview && <VideoPreview url={videoPreview.previewUrl} name={videoPreview.name} onClose={() => setVideoPreview(null)} />}
       {preview && <Lightbox url={preview.previewUrl} name={preview.name} onClose={() => setPreview(null)} />}
+      {notePreview && <Lightbox url={notePreview.url} name={notePreview.name} onClose={() => setNotePreview(null)} />}
     </div>
   );
 }

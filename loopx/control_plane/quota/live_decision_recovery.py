@@ -20,6 +20,7 @@ from .live_decision_contracts import (
     BoundedResearchFrontierProjector,
     BuildSchedulerHintFn,
     HostObservationResolver,
+    HostTurnInterruptObserver,
     LoadAppSchedulerStateFn,
     ReadHeartbeatSettlementFn,
 )
@@ -31,6 +32,61 @@ from .live_decision_replan import (
     resolve_host_rrule_and_automation,
 )
 from .settlement import QuotaSettlementReadback
+
+
+def _codex_app_bound_thread_ids(
+    registered_goal: Mapping[str, object] | None,
+    *,
+    agent_id: str | None,
+) -> tuple[str, ...]:
+    coordination = (
+        registered_goal.get("coordination")
+        if isinstance(registered_goal, Mapping)
+        else None
+    )
+    raw_bindings = (
+        coordination.get("thread_agent_bindings")
+        if isinstance(coordination, Mapping)
+        else None
+    )
+    if not isinstance(raw_bindings, list):
+        return ()
+    target_agent = str(agent_id or "").strip()
+    threads: list[str] = []
+    for entry in raw_bindings:
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("host_surface") or "").strip() != "codex-app":
+            continue
+        entry_agent = str(entry.get("agent_id") or "").strip()
+        if target_agent and entry_agent and entry_agent != target_agent:
+            continue
+        thread_id = str(entry.get("thread_id") or "").strip()
+        if thread_id and thread_id not in threads:
+            threads.append(thread_id)
+    return tuple(threads)
+
+
+def observe_codex_app_host_turn_interrupt(
+    *,
+    codex_app_host: bool,
+    registered_goal: Mapping[str, object] | None,
+    agent_id: str | None,
+    observer: HostTurnInterruptObserver | None = None,
+) -> dict[str, object] | None:
+    """Return a public-safe Codex App Stop observation when the wake follows Stop."""
+
+    if not codex_app_host:
+        return None
+    if observer is None:
+        from ...codex_app_thread_activity import observe_codex_app_heartbeat_interrupt
+
+        observer = observe_codex_app_heartbeat_interrupt
+    bound_threads = _codex_app_bound_thread_ids(registered_goal, agent_id=agent_id)
+    observation = observer(bound_thread_ids=bound_threads)
+    if isinstance(observation, Mapping) and observation.get("status") == "interrupted":
+        return dict(observation)
+    return None
 
 
 def resolve_live_decision_preflight(
@@ -240,27 +296,50 @@ def run_remote_authority_wait_preflight(
     apply_recovery_fn: ApplyUnsettledRecoveryFn,
     build_scheduler_hint_fn: BuildSchedulerHintFn,
     load_scheduler_state_fn: LoadAppSchedulerStateFn,
+    host_turn_interrupt: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object] | None, dict[str, object], bool, bool]:
     """Run hard-pause check and recovery preflight for remote-authority wait decisions."""
 
     from ...quota import _build_quota_plan_for_goal
     from .decision_summary import quota_plan_items
     from .should_run import build_quota_paused_should_run_payload
-    from .states import quota_item_is_paused
+    from .states import AutomaticTurnPauseCause, quota_item_is_paused
 
     plan, health_ok = _build_quota_plan_for_goal(status_payload, goal_id=goal_id)
     item = next(
         (row for row in quota_plan_items(plan) if row.get("goal_id") == goal_id),
         None,
     )
-    if item is not None and quota_item_is_paused(item):
+    host_interrupted = (
+        item is not None
+        and not quota_item_is_paused(item)
+        and isinstance(host_turn_interrupt, Mapping)
+        and host_turn_interrupt.get("status") == "interrupted"
+    )
+    if item is not None and (quota_item_is_paused(item) or host_interrupted):
+        paused_item = (
+            {
+                **item,
+                "quota": {
+                    **(
+                        cast(dict[str, object], item.get("quota"))
+                        if isinstance(item.get("quota"), dict)
+                        else {}
+                    ),
+                    "state": "paused",
+                    "pause_cause": AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED.value,
+                },
+            }
+            if host_interrupted
+            else item
+        )
         paused = cast(
             dict[str, object],
             build_quota_paused_should_run_payload(
                 status_payload,
                 safe_goal_id=goal_id,
                 requested_agent_id=agent_id,
-                item=item,
+                item=paused_item,
                 plan=plan,
                 goal_health_ok=health_ok,
                 include_scheduler_detail=include_scheduler_detail,
@@ -269,6 +348,7 @@ def run_remote_authority_wait_preflight(
                 resolved_scheduler_context=scheduler_context,
                 runtime_root=runtime_root,
                 goal_ref=goal_ref,
+                host_turn_interrupt=host_turn_interrupt if host_interrupted else None,
             ),
         )
         return paused, paused, False, False

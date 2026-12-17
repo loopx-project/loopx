@@ -39,6 +39,11 @@ into a LoopX-governed visible goal loop.
   `lease_cas_mismatch`) are preserved as the tool result.
 - **Goal loop** — on every `agent_settled`, the extension probes
   `loopx quota should-run --runtime-profile generic_cli` for the bound goal.
+  For a file-backed response, Pi verifies the reader and SHA-256 digest.
+  A captured-file delta must point to the same current recovery file as the
+  navigation response. Pi reads that full decision and leaves the baseline
+  untouched. A mismatched binding or an existing work receipt cannot start
+  another Turn. The generic CLI probe remains stateless by default.
   LoopX decides whether to continue (the heartbeat task_body is injected as a
   follow-up), wait with scheduler-hint backoff (unchanged-poll limits apply), or
   stop at a validated terminal no-follow-up. Probe failures fail closed with a

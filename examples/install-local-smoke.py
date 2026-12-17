@@ -225,7 +225,7 @@ def assert_release_snapshot_source_fallback(root: Path) -> None:
 
 
 def _remove_install_fixture(root: Path) -> None:
-    """Delete the independent npm trees after the fixture's runtimes have stopped."""
+    """Delete disjoint release subtrees after the fixture's runtimes have stopped."""
     if sys.platform != "darwin" or not shutil.rmtree.avoids_symlink_attacks:
         remove_owned_tree(root)
         return
@@ -250,26 +250,32 @@ def _remove_install_fixture(root: Path) -> None:
             with os.scandir(parent) as entries:
                 return [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
 
-        releases = open_directory(None, root, "home", ".local", "share", "loopx", "releases")
-        packages: list[tuple[int, str]] = []
-        if releases is not None:
-            locations = (("apps", "workbench"), ("loopx", "control_plane", "oar"))
-            for release in directory_names(releases):
-                for location in locations:
-                    modules = open_directory(releases, release, *location, "node_modules")
-                    if modules is None:
-                        continue
-                    for package in directory_names(modules):
-                        if not package.startswith("@"):
-                            packages.append((modules, package))
-                            continue
-                        scope = open_directory(modules, package)
-                        if scope is not None:
-                            packages.extend((scope, name) for name in directory_names(scope))
+        # Partition at the two dependency trees. Queue siblings (including
+        # source and docs) alongside packages, never a parent and its child.
+        subtrees: list[tuple[int, str]] = []
 
-        if packages:
+        def partition(parent: int, path: tuple[str, ...]) -> None:
+            for name in directory_names(parent):
+                child = path + (name,)
+                if child not in branches and not (path in locations and name.startswith("@")):
+                    subtrees.append((parent, name))
+                    continue
+                directory = open_directory(parent, name)
+                if directory is not None:
+                    partition(directory, child)
+
+        locations = (("apps", "workbench", "node_modules"), ("loopx", "control_plane", "oar", "node_modules"))
+        branches = {path[:i] for path in locations for i in range(1, len(path) + 1)}
+        releases = open_directory(None, root, "home", ".local", "share", "loopx", "releases")
+        if releases is not None:
+            for release in directory_names(releases):
+                directory = open_directory(releases, release)
+                if directory is not None:
+                    partition(directory, ())
+
+        if subtrees:
             with ThreadPoolExecutor(max_workers=8) as pool:
-                removals = [pool.submit(shutil.rmtree, name, dir_fd=parent) for parent, name in packages]
+                removals = [pool.submit(shutil.rmtree, name, dir_fd=parent) for parent, name in subtrees]
                 for removal in removals:
                     removal.result()
     remove_owned_tree(root)
@@ -335,7 +341,12 @@ def main() -> int:
             "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
             "LOOPX_BIN_DIR": str(bin_dir),
             "LOOPX_SHELL_PROFILE": str(profile),
+            # A custom temporary HOME can trigger automatic macOS app installation.
+            "LOOPX_INSTALL_DESKTOP_APP": "0",
             "LOOPX_INSTALL_SKILL": "1",
+            # These three installs qualify CLI wrappers and skill lifecycles.
+            # The release host lane separately builds and starts Workbench.
+            "LOOPX_INSTALL_WORKBENCH": "0",
             "LOOPX_PROMOTE_DEFAULT": "1",
             "LOOPX_PYTHON": sys.executable,
             "LOOPX_USAGE_PING": "0",

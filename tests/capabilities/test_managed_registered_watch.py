@@ -687,3 +687,150 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
 
     cand, settled = retry_candidate(_StubStore(), actor, expected_operation, prior_lock_turn, None)
     assert cand is None and settled == retry_cf_turn
+
+
+def test_monitor_only_peer_runs_due_watch_alongside_unclaimed_advancement_and_opens_next_window(
+    steward, tmp_path, monkeypatch,  # noqa: F811
+):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    store, runtime, _, _, binding, _, _ = steward
+    initial, managed = original(steward)
+    storage(runtime, "sqlite")
+    plan = managed.prepare(binding["binding_id"], session_id=initial)["plan"]
+    employee = managed.prepare(
+        binding["binding_id"],
+        session_id=initial,
+        expected_plan_id=plan["plan_id"],
+        execute=True,
+    )["actor"]
+    goal, agent = employee["goal_id"], "monitor-peer"
+    registry = json.loads(runtime.registry_path.read_text())
+    current = next(g for g in registry["goals"] if g["id"] == goal)
+    current["coordination"]["registered_agents"].append(agent)
+    current["coordination"]["agent_work_modes"] = {agent: "monitor_only"}
+    runtime.registry_path.write_text(json.dumps(registry))
+
+    workspace = Path(load_goal_from_registry(runtime.registry_path, goal)["repo"])
+    fake = Path(runtime.codex_bin)
+    answer = {
+        "result_kind": "wait",
+        "classification": "review",
+        "summary": "No new alert transitions observed.",
+        "next_action": "Wait for the next 30m watch window.",
+    }
+    fake.write_text(
+        fake.read_text().replace(
+            '"message": "Runtime response."',
+            '"message": ' + repr(json.dumps(answer)),
+        )
+    )
+    session = runtime.open_session(
+        goal_id=goal,
+        agent_id="codex",
+        work_dir=workspace,
+        objective="Monitor read-only alert feed",
+        channel_id=f"goal.{goal}",
+        mode="new",
+        managed_agent_id=agent,
+    )[0]
+    sid = session["session_id"]
+
+    # An unclaimed P1 advancement task on the same shared Goal must not starve the monitor_only peer.
+    cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        goal,
+        "--role",
+        "agent",
+        "--priority",
+        "P1",
+        "--text",
+        "Unclaimed shared-goal engineering task.",
+        "--execute",
+    )
+    watch_item = cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        goal,
+        "--role",
+        "agent",
+        "--priority",
+        "P1",
+        "--text",
+        "Poll read-only alert feed every 30m.",
+        "--claimed-by",
+        agent,
+        "--task-class",
+        "continuous_monitor",
+        "--action-kind",
+        "monitor",
+        "--target-key",
+        "alert-feed-watch",
+        "--watch-only",
+        "--cadence",
+        "30m",
+        "--next-due-at",
+        (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat(),
+        "--execute",
+    )
+
+    service = ManagedSessionTurn(runtime)
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    row = next(t for t in StewardMonitor(runtime).todos(actor) if t["todo_id"] == watch_item["todo_id"])
+    source = managed_watch.watch_source(row, agent)
+    assert source is not None
+
+    _, guard = continuation.check_continuation(service, actor, (), session=runtime.store.load_session(sid))
+    assert guard["effective_action"] == "monitor_due"
+    assert guard["should_run"] is True
+    assert guard["selected_todo"]["todo_id"] == watch_item["todo_id"]
+
+    # Window 1 dispatches and settles cleanly under monitor_due.
+    changed = pump_steward_monitors(runtime)
+    watch_turns = [t for t in changed if t.get("session_id") == sid]
+    assert len(watch_turns) == 1
+    done = finish(runtime, watch_turns[0])
+    assert done["status"] == "completed"
+    native = done["response"]["native_loopx"]
+    assert native["ok"] is True
+    assert native["result_kind"] == "wait"
+
+    # Before cadence elapses, observation_window schedules the next window via closedWatch(monitor_due).
+    _, guard_after = continuation.check_continuation(service, actor, (), session=runtime.store.load_session(sid))
+    assert guard_after["effective_action"] == "monitor_due"
+    operation, due = managed_watch.observation_window(service, actor, source, guard_after)
+    assert operation is None and due is not None
+
+    # Once cadence elapses, closedWatch accepts monitor_due and opens Window 2.
+    monkeypatch.setattr(managed_watch, "now_utc", lambda: due + timedelta(seconds=1))
+    next_operation, next_due = managed_watch.observation_window(service, actor, source, guard_after)
+    assert next_operation is not None and next_due is None
+
+    # Fail-closed: monitor_due paired with an advancement_task must never dispatch.
+    fake_service = Mock()
+    fake_service.store = runtime.store
+    fake_service.controller = runtime
+    monkeypatch.setattr(
+        continuation,
+        "check_continuation",
+        lambda *_args, **_kwargs: (
+            actor,
+            {
+                "should_run": True,
+                "effective_action": "monitor_due",
+                "selected_todo": {
+                    "todo_id": "todo_fake_adv",
+                    "task_class": "advancement_task",
+                    "claimed_by": agent,
+                    "status": "open",
+                },
+            },
+        ),
+    )
+    assert continuation.advance_idle_session(fake_service, actor) is None
+    fake_service.submit.assert_not_called()

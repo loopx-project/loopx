@@ -3,6 +3,7 @@ import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireJsonObject, requireStringLiteral } from "../runtime_decode.ts";
+import { isCanonicalTodoId } from "../todos/identity.ts";
 import { CONVERSATION_ENTRY_SCHEMA, receiverDecision, sameRequest, workspaceRef } from "./semantic_request.ts";
 import {requestRevisionReceiptContext} from "./request_control.ts";
 
@@ -180,8 +181,9 @@ export function latestReceiverResult(results: ReturnType<typeof collaborationRes
 
 /**
  * Bind receiver choices to the complete items handed to this invocation. No
- * model field can supply the recipient, destination, Todo ID or revision.
- * The existing writers still check the live request and Goal lifetime.
+ * model field can supply the recipient, destination or revision. Proposed
+ * Todo IDs are references only. The same Core writer as the attached CLI
+ * checks the live request, Goal lifetime and ownership of the entire set.
  */
 export function planReceiverActions(params: JsonObject): JsonObject {
   const invalid = (): never => { throw new EffectRuntimeRequestError("invalid receiver action"); };
@@ -208,7 +210,7 @@ export function planReceiverActions(params: JsonObject): JsonObject {
         || peers.has(id + ":" + key)) return invalid();
     peers.set(id + ":" + key, token);
   }
-  const keys = ["request_id", "decision", "reason", "link_current_todo", "phase", "reply_text", "remaining_work"];
+  const keys = ["request_id", "decision", "reason", "link_current_todo", "related_todo_ids", "phase", "reply_text", "remaining_work"];
   function bounded(value: unknown, max: number) {
     if (typeof value !== "string" || !value.trim() || [...value].length > max || /[\uD800-\uDFFF]/u.test(value)) return invalid();
     return value.trim();
@@ -240,9 +242,13 @@ export function planReceiverActions(params: JsonObject): JsonObject {
     } else if (row.inbox_state !== "awaiting_conclusion" || !decision || input.decision !== undefined
         || input.reason !== undefined) return invalid();
     if (input.link_current_todo !== undefined && typeof input.link_current_todo !== "boolean") return invalid();
-    if (input.link_current_todo) {
-      if (decision !== "adopt" || !params.todo_id || row.request_revision != null) return invalid();
-      action.todo_id = params.todo_id;
+    if (input.link_current_todo || input.related_todo_ids !== undefined) {
+      if (decision !== "adopt" || row.request_revision != null || params.committed !== true) return invalid();
+      if (input.link_current_todo && input.related_todo_ids !== undefined) return invalid();
+      const ids = input.link_current_todo ? [params.todo_id] : input.related_todo_ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 16 || new Set(ids).size !== ids.length
+          || !ids.every(id => typeof id === "string" && isCanonicalTodoId(id))) return invalid();
+      action.related_todo_ids = ids;
     }
     if (input.phase !== undefined || input.reply_text !== undefined) {
       if (input.phase !== "conclusion" && (input.phase !== "decision" || row.source_kind === "peer")) return invalid();
@@ -259,7 +265,7 @@ export function planReceiverActions(params: JsonObject): JsonObject {
       if (typeof key !== "string" || !(key === "conclusion" || UPDATE_KEY.test(key))) return invalid();
       action.expected_previous_result_key = key;
     }
-    if (!action.phase && !action.decision && !action.todo_id) return invalid();
+    if (!action.phase && !action.decision && !action.related_todo_ids) return invalid();
     return action;
   });
   return {actions};

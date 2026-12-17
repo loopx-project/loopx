@@ -213,7 +213,8 @@ export function GoalsPage({
             const Status = BUCKET_ICONS[bucket];
             const disambiguator = duplicateSuffixes.get(item.goal.goalId);
             const relTime = item.updatedAt ? timeAgo(item.updatedAt, now) : '';
-            const progress = item.progress && item.progress.total >= 2 ? item.progress : null;
+            const progress = item.progress && (item.progressBasis === 'acceptance' ? item.progress.total >= 1 : item.progress.total >= 2)
+              ? item.progress : null;
             const status = (item.isPaused && item.bucket !== 'done') || item.status?.tone === 'issue' || item.status?.tone === 'deleted'
               ? item.status?.label : null;
             const singleTask = item.progress?.total === 1 && !item.progress.done && !isPlaceholderGoalText(item.goal.objective);
@@ -230,11 +231,14 @@ export function GoalsPage({
                     <strong className="goals-row-title" title={item.title}>{item.title}</strong>
                     {disambiguator && <span className="goals-row-disambig">{disambiguator}</span>}
                   </span>
-                  {(status || summary || progress) && <span className="goals-row-meta" data-dispatch={item.goal.executionTasks ? true : undefined}>
+                  {(status || summary || progress || item.localDispatchSummary) && <span className="goals-row-meta" data-dispatch={item.goal.executionTasks ? true : undefined}>
                     {status && <span>{status}</span>}
                     {summary && <span className="goals-meta-summary" title={summary}>{summary}</span>}
+                    {item.localDispatchSummary && item.localDispatchSummary !== summary &&
+                      <span className="goals-meta-dispatch">{item.localDispatchSummary}</span>}
                     {progress && <span className="goals-meta-progress"
-                      aria-label={t(item.goal.executionTasks ? 'loopx.delivery.ratio' : 'loopx.overview.todoProgress', progress.done, progress.total)}>
+                      aria-label={t(item.progressBasis === 'acceptance' ? 'loopx.accept.tree.gatesSummary'
+                        : item.progressBasis === 'dispatch' ? 'loopx.delivery.ratio' : 'loopx.overview.todoProgress', progress.done, progress.total)}>
                       {progress.done}/{progress.total}
                       <span className="goals-micro" aria-hidden="true">
                         {progressSegments(progress.done, progress.total, 6).map((done, i) =>

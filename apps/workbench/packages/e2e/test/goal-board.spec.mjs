@@ -98,6 +98,74 @@ async function shot(page, name) {
 }
 const noOverflow = async page => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
 
+for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
+  const view = mobile ? 'phone' : 'desktop';
+  test(`Goal sidebar keeps the first conversation usable during a directory outage (${view}, ${theme})`, async t => {
+    const page = await pageFor(t, mobile, theme);
+    page.setDefaultTimeout(8000);
+    let offline = true;
+    await page.route('**/api/loopx/status.json*', route => {
+      if (!offline || new URL(route.request().url()).searchParams.has('goal_id')) return route.continue();
+      return route.fulfill({ status: 503, json: { error: 'loopx_core_unavailable' } });
+    });
+    await page.route('**/api/loopx/capabilities', route => route.fulfill({ status: 503, json: {} }));
+    await page.goto(daemon.base + '/#/thread/' + plain.id);
+    await page.reload();
+    if (mobile) await page.locator('.menu-btn[aria-expanded="false"]').tap();
+    await page.getByTestId('sidebar-seg-loop').click();
+    const retry = page.locator('.sidebar .external-error[role="alert"] button');
+    await retry.waitFor();
+    const group = page.locator('[data-loop-goal="paused"]');
+    const add = group.locator('.loop-goal-add');
+    await add.scrollIntoViewIfNeeded();
+    assert.equal(await add.getAttribute('aria-disabled'), 'true');
+    if (mobile) {
+      const box = await add.boundingBox();
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+      await group.locator('.loop-goal-add:focus').waitFor();
+    } else {
+      await group.locator('.loop-goal-title').focus();
+      await page.keyboard.press('Tab');
+      assert.ok(await group.locator('.loop-goal-rename:focus').count());
+      await page.keyboard.press('Escape');
+    }
+    const reason = group.locator('.loop-goal-reason');
+    await reason.waitFor();
+    assert.equal((await reason.innerText()).trim(), await add.getAttribute('aria-description'));
+    assert.equal(await group.locator('.thread-row.active').count(), 0);
+    await shot(page, `sidebar-outage-${view}-${theme}`);
+
+    // A locator click could wait out an overlay or scroll the target before clicking.
+    const first = group.locator('.loop-goal-members .thread-item').first();
+    const { x, y, hit } = await first.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      return { x, y, hit: button.contains(document.elementFromPoint(x, y)) };
+    });
+    assert.ok(hit, 'the first conversation owns its center even with the disabled action focused');
+    if (mobile) await page.touchscreen.tap(x, y);
+    else await page.mouse.click(x, y);
+    await page.locator('.topbar-title').filter({ hasText: paused.title }).waitFor();
+    if (mobile) await page.locator('.menu-btn[aria-expanded="false"]').tap();
+    await group.locator(`.thread-row.active[data-thread-id="${paused.id}"]`).waitFor();
+    offline = false;
+    if (mobile) await retry.tap();
+    else await retry.click();
+    await retry.waitFor({ state: 'hidden' });
+    const active = page.locator('[data-loop-goal="proposal"]');
+    const capabilityRetry = active.locator('.loop-goal-reason button');
+    await active.locator('.loop-goal-add').focus();
+    await capabilityRetry.waitFor();
+    await page.keyboard.press('Tab');
+    assert.ok(await capabilityRetry.evaluate(button => button === document.activeElement));
+    const retried = page.waitForRequest('**/api/loopx/capabilities');
+    if (mobile) await capabilityRetry.tap();
+    else await page.keyboard.press('Enter');
+    await retried;
+    await noOverflow(page);
+  });
+}
+
 test('an unmatched host turn stays inline and a replaced Goal module cannot blank the workspace', async t => {
   const now = new Date().toISOString();
   goals[0].host_thread_activity = {

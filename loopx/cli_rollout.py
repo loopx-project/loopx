@@ -14,6 +14,28 @@ from .rollout_event_log import (
 )
 
 
+def turn_rollout_identity_fields(
+    *,
+    goal_ref: Mapping[str, object] | None,
+    include_todo: bool,
+    include_status: bool = False,
+) -> list[str]:
+    """Use the same receipt key for first delivery and Turn recovery.
+
+    Callers select the scope explicitly. A heartbeat can carry a Todo without
+    being keyed by it, and only distinct outcomes within a Turn need status.
+    """
+    fields = ["goal_id", "event_kind", "agent_id"]
+    if include_todo:
+        fields.append("todo_id")
+    fields.append("run_id")
+    if goal_ref is not None:
+        fields.append("goal_ref")
+    if include_status:
+        fields.append("status")
+    return fields
+
+
 def append_cli_rollout_event(
     payload: dict[str, object],
     *,

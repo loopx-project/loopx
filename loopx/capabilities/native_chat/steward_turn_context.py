@@ -444,7 +444,14 @@ def build_steward_turn_prompt(
 
     # Portfolio evidence keeps its original reader and original grant;
     # it is data alongside the signed native work, never a new actor.
-    if governance_work:
+    single_goal_managed = (
+        actor.get("schema_version") == "loopx_managed_session_actor_v0"
+        and not steward_advancement
+    )
+    # Only the text-only Steward needs a reduced governance packet. A managed
+    # agent is asked to read work sources even during an automatic review.
+    # Keep the same checked Core projection, reader and continuity as a Todo.
+    if governance_work and not single_goal_managed:
         from .steward_monitor import governance_turn_prompt_authority
 
         prompt = str(
@@ -470,10 +477,6 @@ def build_steward_turn_prompt(
             ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION,
         )
 
-        single_goal_managed = (
-            actor.get("schema_version") == "loopx_managed_session_actor_v0"
-            and not steward_advancement
-        )
         is_ark_ma_host = str(request.get("host") or "") == ARK_MA_HOST_KIND
         remote_ma_host = (
             remote_only_sandbox
@@ -483,7 +486,7 @@ def build_steward_turn_prompt(
         prompt = str(
             render_prompt(
                 authority,
-                allow_completion=bool(managed_turn_active or steward_advancement),
+                allow_completion=not governance_work and bool(managed_turn_active or steward_advancement),
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
                 inline_provenance_note=remote_ma_host,
                 detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION if remote_ma_host else None,
@@ -590,6 +593,20 @@ def finalize_steward_execution_response(
             for item in handoffs if isinstance(handoffs, list) else [handoffs]:
                 if not as_mapping(item).get("followup_key"):
                     raise ValueError("delegation follow-through cannot dispatch a fresh request")
+        if handoffs:
+            # Chat publishes after settlement, possibly to multiple recipients.
+            # Keep the original source on this execution only, outside the response.
+            controller = host.controller
+            target = source.get("target_key")
+
+            def handoff_allowed() -> bool:
+                try:
+                    live = require_followup_source(native_agent_todos(controller, actor), monitor_id, actor["agent_id"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    return False
+                return live.get("target_key") == target
+
+            host.handoff_allowed = handoff_allowed
     raw_user_actions = steward_actions_state.get("user_actions")
     typed_user_actions: list[dict[str, str]] = (
         [

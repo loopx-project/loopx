@@ -18,6 +18,7 @@ import {
   parseExploreFindingSections,
   projectExploreHistory,
   type ExploreHistoryEvent,
+  type ExploreHistoryNode,
   type RawExploreMeasurement,
   type TimelineNode,
   type TimelinePhase,
@@ -99,36 +100,40 @@ function formatInlineMeasurement(m: RawExploreMeasurement): string {
   return `${m.metric}: ${val}${m.unit ? ` ${m.unit}` : ''}${m.candidate_ref ? ` (${m.candidate_ref})` : ''}`;
 }
 
-function extractExecutionSummary(raw: unknown): {
-  executedMethod: string;
-  plannedMethod: string;
-  changeReason: string | null;
-  elapsedSeconds: number;
-  limitSeconds: number;
-  budgetPct: number | null;
-  iterations: number | null;
-  stopReason: string;
-  candidateShaShort: string;
-} | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obs = raw as Record<string, unknown>;
-  if (obs.schema_version !== 'explore_execution_observation_v0') return null;
-  const elapsed = typeof obs.elapsed_seconds === 'number' && Number.isFinite(obs.elapsed_seconds) ? obs.elapsed_seconds : null;
-  const limit = typeof obs.limit_seconds === 'number' && Number.isFinite(obs.limit_seconds) ? obs.limit_seconds : null;
-  if (elapsed === null || limit === null) return null;
-  const budgetPct = limit > 0 ? Math.round((elapsed / limit) * 100) : null;
-  const sha = typeof obs.candidate_sha256 === 'string' ? obs.candidate_sha256.slice(0, 12) : '';
-  return {
-    executedMethod: typeof obs.executed_method_id === 'string' ? obs.executed_method_id : '',
-    plannedMethod: typeof obs.planned_method_id === 'string' ? obs.planned_method_id : '',
-    changeReason: typeof obs.change_reason === 'string' && obs.change_reason ? obs.change_reason : null,
-    elapsedSeconds: elapsed,
-    limitSeconds: limit,
-    budgetPct,
-    iterations: typeof obs.search_iterations === 'number' ? obs.search_iterations : null,
-    stopReason: typeof obs.stop_reason === 'string' ? obs.stop_reason : '',
-    candidateShaShort: sha,
-  };
+function executionSummary(obs: NonNullable<ExploreHistoryEvent['execution_observation']>): string {
+  const { elapsed_seconds: elapsed, limit_seconds: limit, stop_reason: stop } = obs;
+  const unknown = t('loopx.research.unmeasured');
+  const seconds = (value: unknown) => typeof value === 'number' ? value + 's' : unknown;
+  const pct = typeof elapsed === 'number' && typeof limit === 'number' && limit > 0
+    ? Math.round((elapsed / limit) * 100) : null;
+  return t(
+    'loopx.research.timeline.budgetShareValue',
+    seconds(elapsed), seconds(limit), Number.isFinite(pct) ? pct : null,
+    obs.executed_method_id, typeof stop === 'string' ? stop : unknown,
+  );
+}
+
+export function ExecutionObservationRow({ observation }: {
+  observation: NonNullable<ExploreHistoryEvent['execution_observation']>;
+}) {
+  return (
+    <div>
+      <dt>{t('loopx.research.timeline.budgetShareLabel')}</dt>
+      <dd>
+        {executionSummary(observation)}
+        {observation.change_reason && <div>{observation.change_reason}</div>}
+        <details>
+          <summary>{t('loopx.research.timeline.executionDetails')}</summary>
+          <div>{t('loopx.research.timeline.plannedMethod', observation.planned_method_id)}</div>
+          <div>{t('loopx.research.timeline.iterations', typeof observation.search_iterations === 'number'
+            ? String(observation.search_iterations) : t('loopx.research.unmeasured'))}</div>
+          <div>{t('loopx.research.timeline.inputRevisionBadge', observation.input_revision)}</div>
+          <div>SHA-256 · {observation.candidate_sha256}</div>
+          {observation.result_ref && <div>{t('loopx.research.timeline.resultRef', observation.result_ref)}</div>}
+        </details>
+      </dd>
+    </div>
+  );
 }
 
 function extractWorkYardstickNextAction(raw: unknown): {
@@ -286,7 +291,7 @@ export function GoalResearchTimeline({
     .map(id => timeline.nodes.get(id)?.node ?? history.nodes.find(n => n.id === id))
     .filter((n): n is NonNullable<typeof n> => Boolean(n));
   const selectedDecisionEvent = selectedEventId
-    ? ((history.events.find(ev => ev.event_id === selectedEventId) as ExploreHistoryEvent | undefined) ?? null)
+    ? (history.events.find(ev => ev.event_id === selectedEventId) ?? null)
     : null;
   const standaloneDecisionEvent =
     selectedDecisionEvent && !selectedNodes.some(n => n.id === selectedDecisionEvent.node_id)
@@ -294,11 +299,11 @@ export function GoalResearchTimeline({
       : null;
 
   const renderFindingDetail = (
-    finding: ExploreHistoryEvent,
+    finding: ExploreHistoryNode['latest'],
     options: { superseded?: boolean; selectedDecision?: boolean; standalone?: boolean } = {},
   ) => {
     const sections = parseExploreFindingSections(finding.summary);
-    const execObs = extractExecutionSummary(finding.execution_observation);
+    const execObs = finding.execution_observation;
     const wyNext = extractWorkYardstickNextAction(finding.work_yardstick);
     const proxyMeasurements = (finding.measurements ?? []) as RawExploreMeasurement[];
     const nativeMeasurements = (finding.yardstick_measurements ?? []) as RawExploreMeasurement[];
@@ -380,21 +385,7 @@ export function GoalResearchTimeline({
                 <dd>{nativeMeasurements.map(formatInlineMeasurement).join(' · ')}</dd>
               </div>
             )}
-            {execObs && (
-              <div>
-                <dt>{t('loopx.research.timeline.budgetShareLabel')}</dt>
-                <dd>
-                  {t(
-                    'loopx.research.timeline.budgetShareValue',
-                    execObs.elapsedSeconds,
-                    execObs.limitSeconds,
-                    execObs.budgetPct ?? 0,
-                    execObs.executedMethod,
-                    execObs.stopReason,
-                  )}
-                </dd>
-              </div>
-            )}
+            {execObs && <ExecutionObservationRow observation={execObs} />}
             {wyNext && (
               <div>
                 <dt>{t('loopx.research.timeline.nextDecisionLabel')}</dt>
@@ -845,7 +836,7 @@ export function GoalResearchTimeline({
 
             {selectedNodes.map(node => {
               const latestFindingIds = new Set(node.findings.map(f => f.event_id));
-              const supersededFindings = (node.revisions as unknown as ExploreHistoryEvent[]).filter(
+              const supersededFindings = node.revisions.filter(
                 ev => ev.event_kind === 'finding' && !latestFindingIds.has(ev.event_id),
               );
               const earlierNodeStates = node.updates.slice(0, -1);
@@ -884,7 +875,7 @@ export function GoalResearchTimeline({
                       selectedDecision: true,
                     })}
 
-                  {(node.findings as unknown as ExploreHistoryEvent[]).map(finding =>
+                  {node.findings.map(finding =>
                     renderFindingDetail(finding, {
                       superseded: false,
                       selectedDecision: selectedDecisionEvent?.event_id === finding.event_id,

@@ -727,6 +727,11 @@ def test_product_cli_checkpoint_three_command_example_round_trip(
     assert schema["required_fields"][0] == "input_digest"
     assert schema["fields"]["input_digest"]["optional"] is False
     example = dict(schema["example"])
+    # The example itself reaches the real preview and apply paths below.
+    # It should model one verified outcome without reserving testing for later.
+    first, = example["todos"]
+    assert first["action_kind"] == "implement"
+    assert "verify" in first["text"] and "feedback" in first["text"]
     assert example["input_digest"] == packet["input_digest"]
     example["expected_provider_revision"] = packet["goal_acceptance"]["provider_revision"]
 

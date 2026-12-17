@@ -6,7 +6,6 @@ reuse inbox request and exact Goal-instance admission, never Todo authority.
 
 from __future__ import annotations
 
-from pathlib import Path
 
 from ...control_plane.todos.list_readback import list_goal_todos
 from ..runtime.public_safety import public_safe_compact_text
@@ -30,13 +29,12 @@ def _request_todos(scope, root, original, todo_ids, *, cached_todos=None):
         return _core_todos(scope.registry_path, root, scope.goal_id, todo_ids=todo_ids, cached_todos=cached_todos)
 
     from ..coordination.local_authority import LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted
-    from ..projects.registry_codec import load_project_registry
+    from .goal_instance_scope import registered_request_root
 
     ref = original.get("goal_ref")
-    configured = load_project_registry(scope.registry_path).get("common_runtime_root")
-    if (not ref or ref != scope.current_goal_ref or not isinstance(configured, str)
-            or not configured or Path(configured).expanduser().resolve() != root.resolve()):
+    if not ref or ref != scope.current_goal_ref:
         raise ValueError("original request Goal authority is unavailable")
+    registered_request_root(scope.registry_path, root)
     # Exact snapshots include completed work. Missing IDs remain unknown.
     if cached_todos is not None:
         return cached_todos

@@ -324,7 +324,7 @@ def main() -> int:
     assert payload["interface_budget"]["mode"] == "full", payload
     assert "full" not in default_payload, default_payload
     assert "full" not in payload, payload
-    assert "Observed capabilities -> `--available-capability`; never user gates." in thin_task, thin_task
+    assert "Observed→--available-capability; no user gates." in thin_task, thin_task
     assert payload["quota_guard_command"] == (
         'loopx --format json --registry "$HOME/.loopx/registry.global.json" '
         'quota should-run --goal-id public-heartbeat-goal '
@@ -590,8 +590,8 @@ def main() -> int:
         "calls/writeback ≠ completion. Correct locally; obey projected replan/stop, never wake counts",
         "Task-scoped coordination grants no authority over other agents",
         "Keep scope in this prompt, not todo metadata",
-        "Normal turns use CLI `interaction_contract`; use `loopx-project` for "
-        "lifecycle/registry and `loopx-self-repair` for runtime/projection drift",
+        "Normal turns use CLI `interaction_contract`. Lifecycle/registry→`loopx-project`, "
+        "runtime/projection drift→`loopx-self-repair`",
         "use selection_command when required",
         "heartbeat-prequota",
         'loopx --format json --registry "$HOME/.loopx/registry.global.json" quota should-run '
@@ -601,7 +601,7 @@ def main() -> int:
         "Due/peer work is not a user prompt",
         "Missing NOTIFY action:",
         "user Todo unprojected",
-        "Observed capabilities -> `--available-capability`; never user gates",
+        "Observed→--available-capability; no user gates",
         "host_action=pause_or_delete_current_heartbeat: automation_update pause current heartbeat once",
         "Else RRULE/projected-fallback_hint/ack/fail",
         "Exact monitor settlement=no refresh/spend",
@@ -609,7 +609,7 @@ def main() -> int:
         "unchanged->truthful --vision-unchanged-reason",
         "re-enter as instructed, do/verify authorized work.",
         "`agent_read_required`",
-        "drain/read/triage before work; settle/ACK",
+        "drain/read/triage pre-work; settle/ACK",
         "P0 blocked: admitted P1/P2; no wait spend",
         "No learning queue unless asked",
         "Destructive Git/production requires explicit authorization",
@@ -678,7 +678,7 @@ def main() -> int:
     ):
         assert phrase in brief_task, phrase
     assert re.search(
-        r"(?:Run assignment and guard as separate statements in one shell|Separate assignment and guard in one shell)",
+        r"(?:Run assignment and guard as separate statements in one shell|Assign then guard in-shell)",
         brief_task,
     )
     assert re.search(r"Retry a failed receipt with its same id|retry with the same id on failure", brief_task)
@@ -703,8 +703,8 @@ def main() -> int:
     thin_task = normalized(str(thin_payload["task_body"]))
     for phrase in (
         "Advance `public-heartbeat-goal` from /tmp/public-heartbeat-goal/ACTIVE_GOAL_STATE.md",
-        "Normal turns use CLI `interaction_contract`; use `loopx-project` for "
-        "lifecycle/registry and `loopx-self-repair` for runtime/projection drift",
+        "Normal turns use CLI `interaction_contract`. Lifecycle/registry→`loopx-project`, "
+        "runtime/projection drift→`loopx-self-repair`",
         "use selection_command when required",
         "quota should-run",
         "`user_channel.notify` controls OUTPUT only: NOTIFY=show",

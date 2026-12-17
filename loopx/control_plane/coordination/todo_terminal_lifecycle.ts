@@ -1,6 +1,7 @@
 import {ClaimWorkspaceMismatch, claimExecutionReference, claimExecutionProof, type ClaimWorkspaceObserver} from "./claim_execution.ts";
 import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
 import {claimExecutionRecovery} from "./claim_execution_recovery.ts";
+import {actorlessHardLeaseRecovery} from "./task_lease_proof.ts";
 import {executeCoordinationTodoClaim} from "./todo_claim.ts";
 import {HANDOFF_MODE_RETIRED_REASON} from "./handoff_mode_policy.ts";
 import {planUserCompletion, requireCompletionDecisionOutcome} from "../todos/user_completion.ts";
@@ -1058,6 +1059,12 @@ export async function executeCoordinationTodoTerminalLifecycle(
           reason_code: preview.reason_code, reason: typeof preview.reason === "string"
             ? preview.reason : "Task preparation is not currently available."};
       }
+    } else if ((input.command === "complete" || input.command === "supersede") &&
+        handoffMode === "hard_lease" && authorityTodo.role === "agent" &&
+        input.actor_agent_id === null && normalized.claim_operation_id === undefined &&
+        input.lease_idempotency_key === null && input.lease_expected_version === null &&
+        authority.code === "handoff_mode_requires_lease") {
+      recovery = actorlessHardLeaseRecovery(input.registered_agents);
     }
     return terminalFailure(
       authority.code,

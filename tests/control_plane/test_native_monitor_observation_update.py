@@ -6,7 +6,7 @@ import pytest
 from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from test_native_monitor_poll import _canonical, GOAL_ID, AGENT_ID
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
-from loopx.control_plane.todos.monitor_metadata import MonitorPollObservation
+from loopx.control_plane.todos.update_intent import MonitorPollObservation
 from loopx.todos import update_goal_todo, complete_goal_todo
 
 

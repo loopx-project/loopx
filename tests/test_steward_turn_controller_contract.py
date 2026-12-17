@@ -179,6 +179,7 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
         "loopx/capabilities/native_chat/steward_reports.py",
         "loopx/capabilities/native_chat/session_calendar_tasks.py",
         "loopx/extensions/lark/steward_reports.py",
+        "loopx/extensions/managed_delivery.py",
     ]
     probe_errors, caller_errors = _run_mypy_contract_probe(
         tmp_path,
@@ -226,6 +227,7 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
     assert caller_errors["loopx/capabilities/native_chat/steward_reports.py"] == []
     assert caller_errors["loopx/capabilities/native_chat/session_calendar_tasks.py"] == []
     assert caller_errors["loopx/extensions/lark/steward_reports.py"] == []
+    assert caller_errors["loopx/extensions/managed_delivery.py"] == []
     assert sum(len(lines) for lines in caller_errors.values()) <= 40
 
 
@@ -465,7 +467,8 @@ def test_paused_monitor_cannot_publish_an_in_flight_followup(tmp_path: Path, mon
 
     store = ChatSessionStore(tmp_path / "chat")
     host = StewardTurnHost(ChatRuntimeController(store=store, codex_bin="codex"))
-    monkeypatch.setattr(steward_commands, "native_agent_todos", lambda *_: [source])
+    todos = [source]
+    monkeypatch.setattr(steward_commands, "native_agent_todos", lambda *_: todos)
     actions: dict[str, object] = {"monitor_id": "watch", "context_handoff": {"goal_id": "site", "agent_id": "writer"}}
 
     def publish() -> dict[str, object]:
@@ -480,7 +483,18 @@ def test_paused_monitor_cannot_publish_an_in_flight_followup(tmp_path: Path, mon
     with pytest.raises(ValueError, match="cannot dispatch a fresh request"):
         publish()
     actions["context_handoff"] = {"goal_id": "site", "agent_id": "writer", "followup_key": "a" * 64 + ".1.in_flight"}
-    assert publish()["context_handoff"] == actions["context_handoff"]
+    response = publish()
+    assert response["context_handoff"] == actions["context_handoff"]
+    assert "handoff_allowed" not in response
+    allowed = host.handoff_allowed
+    assert allowed is not None and allowed()
+    for change in ({"claimed_by": "someone"}, {"target_key": "other"}, {"status": "paused"}):
+        todos[:] = [{**source, **change}]
+        assert not allowed()
+    todos.clear()
+    assert not allowed()
+    todos.append(source)
+    assert allowed()
     source["status"] = "paused"
     with pytest.raises(ValueError, match="no longer active"):
         publish()
