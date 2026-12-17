@@ -59,15 +59,21 @@ def _ark_ma_chat_error(
     *,
     error_code: str = "ark_ma_turn_failed",
     action: str | None = None,
+    failure_kind: str | None = None,
+    terminal_error_type: str | None = None,
 ) -> CodexChatAgentError:
-    return CodexChatAgentError(
+    error = CodexChatAgentError(
         summary,
         error_code=error_code,
+        failure_kind=failure_kind,
         gate=_host_tool_gate(
             summary,
             action or "Check the Ark Managed Agent configuration and credentials, then retry.",
         ),
     )
+    if terminal_error_type is not None:
+        error.native_error_info = {"terminal_error_type": terminal_error_type}
+    return error
 
 
 def ark_ma_chat_readiness(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -301,7 +307,10 @@ class ArkMaChatAdapter:
                 self._unhealthy = True
                 if exc.failure_kind == "executor_timeout":
                     raise CodexChatTimeoutError(str(exc), gate=None) from exc
-                raise _ark_ma_chat_error(f"Failed to create Ark Managed Agent session: {exc}") from exc
+                raise _ark_ma_chat_error(
+                    f"Failed to create Ark Managed Agent session: {exc}",
+                    failure_kind=exc.failure_kind,
+                ) from exc
             self.session_id = _extract_created_session_id(created)
             self._unhealthy = False
             return self.session_id
@@ -420,7 +429,10 @@ class ArkMaChatAdapter:
         except ArkMaClientError as exc:
             if exc.failure_kind == "executor_timeout":
                 raise CodexChatTimeoutError(str(exc), gate=None) from exc
-            raise _ark_ma_chat_error(f"Ark Managed Agent turn failed: {exc}") from exc
+            raise _ark_ma_chat_error(
+                f"Ark Managed Agent turn failed: {exc}",
+                failure_kind=exc.failure_kind,
+            ) from exc
         finally:
             with self.lock:
                 if self._active_cancel is cancel_event:
@@ -449,6 +461,7 @@ class ArkMaChatAdapter:
             raise _ark_ma_chat_error(
                 f"Ark Managed Agent reported session error ({summary.terminal_error_type}): {detail}",
                 error_code="ark_ma_session_error",
+                terminal_error_type=summary.terminal_error_type,
             )
         raw_text = summary.assistant_text.strip()
         if not raw_text:

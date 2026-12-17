@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from decimal import Decimal
-import re
 from typing import Any
 
 from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
@@ -29,19 +28,39 @@ HOST_FAILURE_KINDS = frozenset(
         "unknown",
     }
 )
-_SAFE_ERROR_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
-_ARK_MA_SESSION_ERROR_RE = re.compile(
-    r"^Ark Managed Agent reported session error \(([A-Za-z0-9_.-]{1,64})\):"
+_NON_RETRYABLE_OUTER_ERROR_CODES = frozenset(
+    {
+        "interrupted",
+        "oar_abort_unconfirmed",
+        "oar_session_busy",
+        "protocol_error",
+    }
 )
 _CHAT_ERROR_CODE_FAILURE_KINDS: dict[str, str] = {
     "agent_endpoint_unavailable": "contract_rejected",
     "ark_ma_not_configured": "contract_rejected",
     "ark_ma_transport_not_configured": "contract_rejected",
+    "hard_timeout": "executor_timeout",
+    "idle_timeout": "executor_timeout",
     "native_goal_adapter_mismatch": "contract_rejected",
     "session_closed": "session_missing",
     "session_not_found": "session_missing",
     "transport_disconnected": "transport_lost",
 }
+_KNOWN_CHAT_ERROR_CODES = frozenset(
+    HOST_FAILURE_KINDS
+    | _NON_RETRYABLE_OUTER_ERROR_CODES
+    | frozenset(_CHAT_ERROR_CODE_FAILURE_KINDS)
+    | frozenset(
+        {
+            "ark_ma_empty_response",
+            "ark_ma_session_error",
+            "ark_ma_turn_failed",
+            "host_gate",
+            "runtime_error",
+        }
+    )
+)
 _ARK_MA_TERMINAL_ERROR_FAILURE_KINDS: dict[str, str] = {
     "auth_failed": "auth_failed",
     "authentication_error": "auth_failed",
@@ -299,31 +318,46 @@ def classify_host_runner_exception(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, BuiltInHostError):
         return exc.reason, exc.failure_kind
     exc_name = type(exc).__name__
-    causal_kind = _causal_failure_kind(exc)
     raw_code = getattr(exc, "error_code", None)
-    safe_code = (
-        raw_code.strip().lower()
-        if isinstance(raw_code, str) and _SAFE_ERROR_TOKEN_RE.fullmatch(raw_code.strip().lower())
-        else None
-    )
+    normalized_code = raw_code.strip().lower() if isinstance(raw_code, str) else ""
+    safe_code = normalized_code if normalized_code in _KNOWN_CHAT_ERROR_CODES else None
+    reason = f"{exc_name}:{safe_code}" if safe_code is not None else exc_name
+
+    if safe_code in _NON_RETRYABLE_OUTER_ERROR_CODES:
+        return reason, "unknown"
+
+    if safe_code == "ark_ma_session_error":
+        native_info = getattr(exc, "native_error_info", None)
+        raw_terminal = (
+            native_info.get("terminal_error_type")
+            if isinstance(native_info, Mapping)
+            else None
+        )
+        if isinstance(raw_terminal, str):
+            terminal_token = raw_terminal.strip().lower()
+            mapped_terminal = _ARK_MA_TERMINAL_ERROR_FAILURE_KINDS.get(terminal_token)
+            if mapped_terminal is not None:
+                return f"{exc_name}:{safe_code}:{terminal_token}", mapped_terminal
+        return reason, "unknown"
+
+    if safe_code is not None and safe_code in HOST_FAILURE_KINDS:
+        return reason, safe_code
+
+    direct_kind = getattr(exc, "failure_kind", None)
+    if isinstance(direct_kind, str) and direct_kind in HOST_FAILURE_KINDS and direct_kind != "unknown":
+        return reason, direct_kind
+
     is_timeout = (
         isinstance(exc, TimeoutError)
         or exc_name == "CodexChatTimeoutError"
         or getattr(exc, "native_routing_timeout", False) is True
     )
-    if safe_code == "ark_ma_session_error":
-        match = _ARK_MA_SESSION_ERROR_RE.match(str(exc))
-        if match is not None:
-            terminal_token = match.group(1).lower()
-            mapped_terminal = _ARK_MA_TERMINAL_ERROR_FAILURE_KINDS.get(terminal_token)
-            if mapped_terminal is not None:
-                return f"{exc_name}:{safe_code}:{terminal_token}", mapped_terminal
-        return f"{exc_name}:{safe_code}", causal_kind or ("executor_timeout" if is_timeout else "unknown")
-    reason = f"{exc_name}:{safe_code}" if safe_code is not None else exc_name
-    if causal_kind is not None:
-        return reason, causal_kind
     if is_timeout:
         return reason, "executor_timeout"
     if safe_code is not None and safe_code in _CHAT_ERROR_CODE_FAILURE_KINDS:
         return reason, _CHAT_ERROR_CODE_FAILURE_KINDS[safe_code]
+    if safe_code == "ark_ma_turn_failed":
+        causal_kind = _causal_failure_kind(exc)
+        if causal_kind is not None:
+            return reason, causal_kind
     return reason, "unknown"
