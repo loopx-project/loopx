@@ -22,7 +22,7 @@ import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalProgressHero } from './GoalProgressHero';
 import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
-import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
+import { createAcceptanceTreeReadArbiter, readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
@@ -154,6 +154,7 @@ function GoalOverviewRead({
   const [liveTree, setLiveTree] = useState<OverviewLiveTreeSnapshot | null>(null);
   const [gateError, setGateError] = useState('');
   const gateFlight = useRef(false);
+  const treeReadArbiter = useRef(createAcceptanceTreeReadArbiter());
   const goalIdRef = useRef(goalId);
   const canWrite = useRef(writable ? refreshKey : null);
   canWrite.current = writable ? refreshKey : null;
@@ -166,6 +167,7 @@ function GoalOverviewRead({
   const parentTree = parentContract ? resolveAcceptanceTreeView(parentContract) : null;
   useEffect(() => {
     goalIdRef.current = goalId;
+    treeReadArbiter.current = createAcceptanceTreeReadArbiter();
     return () => { goalIdRef.current = ''; };
   }, [goalId]);
   useEffect(() => {
@@ -213,6 +215,7 @@ function GoalOverviewRead({
     const targetGoalId = goalId;
     const expectedGateId = overviewTree.pendingOwnerGate.gateId;
     gateFlight.current = true;
+    treeReadArbiter.current.beginAction();
     setGateBusy(true);
     setGateError('');
     try {
@@ -237,6 +240,7 @@ function GoalOverviewRead({
     } catch {
       if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
     } finally {
+      treeReadArbiter.current.endAction();
       gateFlight.current = false;
       setGateBusy(false);
     }
@@ -245,6 +249,7 @@ function GoalOverviewRead({
     if (gateFlight.current || !writable || !overviewTree) return;
     const targetGoalId = goalId;
     gateFlight.current = true;
+    treeReadArbiter.current.beginAction();
     setTreeRunning(true);
     setGateError('');
     try {
@@ -265,6 +270,7 @@ function GoalOverviewRead({
     } catch {
       if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
     } finally {
+      treeReadArbiter.current.endAction();
       gateFlight.current = false;
       setTreeRunning(false);
     }
@@ -274,11 +280,15 @@ function GoalOverviewRead({
     onRefresh?.();
     if ((liveTree && liveTree.goalId === goalId) || overviewTree) {
       const targetGoalId = goalId;
+      const attempt = treeReadArbiter.current.beginRead();
       setGateError('');
       void readAcceptance(token, targetGoalId)
         .then(readback => {
           if (goalIdRef.current !== targetGoalId) return;
           const fresh = readback.contract?.acceptanceTree ?? null;
+          // A slow empty refresh from before a run/decision must never erase the valid tree
+          // that the mutation just returned. Non-empty revisions still merge monotonically.
+          if (!fresh && !treeReadArbiter.current.canClear(attempt)) return;
           setLiveTree(prev =>
             mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fresh, {
               allowClear: true,

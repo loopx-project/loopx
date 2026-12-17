@@ -1767,7 +1767,11 @@ test('a ready event replaces the review layout with native ratchet and pack widg
   assert.match(card.props.className, /is-compact/);
   assert.match(card.findByProps({ className: 'curve-ratchet' }).props.d, /^M .* H .* V /);
   assert.equal(card.findAllByType('circle').length, 3);
-  assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-gates' }).findAllByType('li').length, 4);
+  const gateGroups = card.findByProps({ 'data-testid': 'acceptance-tree-gates' });
+  assert.equal(gateGroups.findAllByType('li').length, 7, 'all gates remain reachable through progressive disclosure');
+  assert.equal(card.findByProps({ className: 'acceptance-tree-gates is-priority' }).findAllByType('li').length, 1);
+  assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-passed' }).props.open, false);
+  assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-passed-gates' }).findAllByType('li').length, 6);
   assert.ok(says(card).includes(t('loopx.accept.tree.badgeAbba')));
   assert.ok(says(card).includes(t('loopx.accept.tree.m1Voided', 1)));
   assert.match(says(card), /Review threshold/);
