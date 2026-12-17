@@ -1011,6 +1011,8 @@ class ArkMaHttpClient:
         remaining_fn: Callable[[], float | None],
         anchor_event_id: str | None = None,
         tool_receipt_store: _ArkMaToolReceiptStore | None = None,
+        pending_queue_notice: Callable[[], str | None] | None = None,
+        last_injected_notice: list[str] | None = None,
     ) -> tuple[bool, str | None]:
         pending_uses: list[dict[str, Any]] = []
         for tid in requires_action_ids:
@@ -1108,6 +1110,24 @@ class ArkMaHttpClient:
         ):
             return False, None
         remaining_fn()
+        injected_notice = ""
+        if pending_queue_notice is not None and tool_results:
+            try:
+                raw_notice = pending_queue_notice()
+            except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+                raw_notice = None
+            if cancel_event is not None and cancel_event.is_set():
+                self._interrupt_within_deadline(
+                    session_id, session_thread_id=session_thread_id, deadline=deadline
+                )
+                return False, None
+            clean_notice = raw_notice.strip() if isinstance(raw_notice, str) else ""
+            prev_notice = last_injected_notice[0] if last_injected_notice else ""
+            if clean_notice and clean_notice != prev_notice:
+                content = tool_results[-1].get("content")
+                if isinstance(content, list):
+                    content.append({"type": "text", "text": clean_notice})
+                    injected_notice = clean_notice
         for prev_ev in collected:
             prev_id = str(prev_ev.get("id") or "")
             if prev_id:
@@ -1126,6 +1146,8 @@ class ArkMaHttpClient:
             deadline=deadline,
         )
         submitted_tool_use_ids.update(pending_ids)
+        if injected_notice and last_injected_notice is not None:
+            last_injected_notice[0] = injected_notice
         tr_data = tr_posted.get("data")
         new_anchor: str | None = None
         if isinstance(tr_data, list) and tr_data and isinstance(tr_data[0], dict):
@@ -1265,6 +1287,7 @@ class ArkMaHttpClient:
         launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
         tool_receipt_dir: Path | None = None,
         content_blocks: Sequence[Mapping[str, Any]] | None = None,
+        pending_queue_notice: Callable[[], str | None] | None = None,
     ) -> list[dict[str, Any]]:
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ArkMaClientError(
@@ -1313,6 +1336,7 @@ class ArkMaHttpClient:
             tool_executor=tool_executor,
             max_tool_rounds=max_tool_rounds,
             tool_receipt_store=_ArkMaToolReceiptStore(tool_receipt_dir) if tool_receipt_dir is not None else None,
+            pending_queue_notice=pending_queue_notice,
         )
 
     def resume_turn_events(
@@ -1389,6 +1413,8 @@ class ArkMaHttpClient:
         on_anchor: Callable[[str], None] | None,
         anchor_event_id: str | None = None,
         tool_receipt_store: _ArkMaToolReceiptStore | None = None,
+        pending_queue_notice: Callable[[], str | None] | None = None,
+        last_injected_notice: list[str] | None = None,
     ) -> tuple[bool, str | None]:
         if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
             raise ArkMaClientError(
@@ -1411,6 +1437,8 @@ class ArkMaHttpClient:
             remaining_fn=remaining_fn,
             anchor_event_id=anchor_event_id,
             tool_receipt_store=tool_receipt_store,
+            pending_queue_notice=pending_queue_notice,
+            last_injected_notice=last_injected_notice,
         )
         if resumed and new_anchor and on_anchor is not None:
             on_anchor(new_anchor)
@@ -1434,6 +1462,7 @@ class ArkMaHttpClient:
         tool_executor: Callable[[Mapping[str, Any], float | None], tuple[str, bool]] | None,
         max_tool_rounds: int | None,
         tool_receipt_store: _ArkMaToolReceiptStore | None = None,
+        pending_queue_notice: Callable[[], str | None] | None = None,
     ) -> list[dict[str, Any]]:
         last_activity = time.monotonic()
 
@@ -1476,6 +1505,7 @@ class ArkMaHttpClient:
         emitted_ids: set[str] = set()
         tool_use_by_id: dict[str, dict[str, Any]] = {}
         submitted_tool_use_ids: set[str] = set()
+        last_injected_notice: list[str] = [""]
         tool_rounds = 0
         round_start_idx = 0
         anchor_seen = False
@@ -1544,6 +1574,8 @@ class ArkMaHttpClient:
                     on_anchor=on_anchor,
                     anchor_event_id=anchor_event_id,
                     tool_receipt_store=tool_receipt_store,
+                    pending_queue_notice=pending_queue_notice,
+                    last_injected_notice=last_injected_notice,
                 )
                 if not resumed:
                     return collected
@@ -1622,6 +1654,8 @@ class ArkMaHttpClient:
                         on_anchor=on_anchor,
                         anchor_event_id=anchor_event_id,
                         tool_receipt_store=tool_receipt_store,
+                        pending_queue_notice=pending_queue_notice,
+                        last_injected_notice=last_injected_notice,
                     )
                     if not resumed:
                         return collected
