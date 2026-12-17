@@ -22,7 +22,6 @@ from .steward_monitor_turns import (
     StewardReleaseLeaseFn,
     _coerce_dict,
     is_exhausted_zero_write_followup_todo,
-    is_terminal_rearmable_followup_todo,
     read_steward_monitor_scope,
     steward_monitor_snapshot_path,
 )
@@ -554,17 +553,9 @@ def rearm_exhausted_followup_if_needed(
     journal_root, journal_root_failed = resolve_followup_journal_runtime_root(controller, actor)
     if journal_root_failed:
         return False
-    eligible = is_exhausted_zero_write_followup_todo(
-        controller.store, actor, followup, runtime_root=journal_root
-    )
-    if not eligible and allow_terminal_rearm:
-        eligible = is_terminal_rearmable_followup_todo(
-            controller.store,
-            actor,
-            followup,
-            runtime_root=journal_root,
-        )
-    if not eligible:
+    if not is_exhausted_zero_write_followup_todo(
+        controller.store, actor, followup, runtime_root=journal_root, allow_terminal_rearm=allow_terminal_rearm,
+    ):
         return False
     rearm_key = f"rearm-followup.{poll_turn_instance_id}"
     rearm_note = f"rearm-followup:{poll_turn_instance_id}"
