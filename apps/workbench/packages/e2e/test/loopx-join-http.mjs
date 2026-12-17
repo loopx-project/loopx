@@ -13,6 +13,7 @@ const manager = {
     threads.push(thread);
     return thread;
   },
+  threadView: id => threads.find(thread => thread.id === id),
   announceLoopx: () => {},
   autoHandover: { setOverride: () => {} },
 };

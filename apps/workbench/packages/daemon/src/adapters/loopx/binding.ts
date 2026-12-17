@@ -103,8 +103,23 @@ export class LoopxBindings {
     const permission = matches.reduce((level, b) =>
       exceedsGoalPermission(level, b.permission) ? b.permission : level, first.permission);
     const sameAgent = matches.every(b => b.goalAgentId === first.goalAgentId && b.managedAgentId === first.managedAgentId);
-    return { goalInstanceId: first.goalInstanceId, permission, goalAgentId: first.goalAgentId,
+    return { workspace: first.workspace, goalInstanceId: first.goalInstanceId, permission, goalAgentId: first.goalAgentId,
       managedAgentId: sameAgent ? first.managedAgentId : null };
+  }
+
+  /** A directory refresh changes only titles. Persist once before readers see any changes. */
+  syncTitles(titles: ReadonlyMap<string, string>): string[] {
+    const changed: string[] = [];
+    let next: Map<string, LoopxBinding> | undefined;
+    for (const [id, binding] of this.map) {
+      const title = titles.get(binding.goalId);
+      if (title === undefined || title === binding.goalTitle) continue;
+      next ??= new Map(this.map);
+      next.set(id, { ...binding, goalTitle: title });
+      changed.push(id);
+    }
+    if (next) this.save(next);
+    return changed;
   }
 
   byProposal(proposalId: string): string | null {

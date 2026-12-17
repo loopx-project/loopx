@@ -246,13 +246,29 @@ def test_oar_session_host_survives_wheel_install_and_offline_sdist_rebuild(check
     with (checkout / "pyproject.toml").open("a") as configuration:
         configuration.write(f'"{package}"={json.dumps(data.get(package, []))}\n')
         configuration.write('"*"=["*.ts", "*.json", "*.js", "*.mjs"]\n')
-    # Keep the small, qualified frontend while using real runtime/client sources.
-    shutil.copytree(ROOT / "loopx", checkout / "loopx", dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "web", "node_modules"))
+    # Keep the real daemon and its TS imports. Rebuilding unrelated Python
+    # capabilities in every wheel and sdist can exhaust the test timeout.
+    plane = Path("loopx/control_plane")
+    shutil.copytree(ROOT / plane, checkout / plane, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("*.py", "__pycache__", "*.pyc", "node_modules"))
     for name in ("package.json", "package-lock.json", "MANIFEST.in"):
         shutil.copyfile(ROOT / name, checkout / name)
     resources = [
+        Path("loopx/__init__.py"),
+        Path("loopx/file_lock.py"),
+        Path("loopx/extensions/__init__.py"),
+        Path("loopx/extensions/process_runtime.py"),
+        Path("loopx/hosts/__init__.py"),
         Path("loopx/hosts/oar_client.py"),
+        Path("loopx/hosts/oar_deadline.py"),
+        Path("loopx/hosts/oar_distribution.py"),
+        plane / "__init__.py",
+        plane / "runtime/__init__.py",
+        plane / "runtime/file_paths.py",
+        plane / "runtime/node_probe.py",
+        plane / "runtime/private_permissions.py",
+        plane / "turn_driver/__init__.py",
+        plane / "turn_driver/windows_host_job.py",
         *(path.relative_to(ROOT) for path in (ROOT / "loopx/control_plane/oar").glob("*.ts")),
     ]
     assert Path("loopx/control_plane/oar/session_host_server.ts") in resources
@@ -322,7 +338,7 @@ import sys
 import loopx
 from loopx.hosts.oar_client import OarSessionClient, collect_oar_runtime_readiness, oar_package_manifest_path
 assert Path(loopx.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-assert oar_package_manifest_path().is_relative_to(Path(sys.prefix))
+assert oar_package_manifest_path().resolve().is_relative_to(Path(sys.prefix).resolve())
 assert collect_oar_runtime_readiness()["ready"] is True
 client = OarSessionClient(runtime_dir=Path(sys.prefix) / "oar-host")
 try:

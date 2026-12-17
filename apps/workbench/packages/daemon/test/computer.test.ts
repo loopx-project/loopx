@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { browserTestBlocker } from '../../../scripts/browser-preflight.mjs';
 import { BrowserComputer, browserExecutable } from '../src/browser-computer.js';
 import { codexComputerTool } from '../src/adapters/codex-computer.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
@@ -16,7 +17,24 @@ import { Workdirs } from '../src/workdirs.js';
 import { BorrowingService } from '../src/borrowing.js';
 
 const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures/fake-codex.mjs');
-const browserTest = { skip: browserExecutable() ? false : 'Chrome/Chromium is required for browser execution tests' };
+const browser = browserExecutable();
+const blocker = browser && browserTestBlocker();
+const browserTest = { skip: browser ? blocker : 'Chrome/Chromium is required for browser execution tests' };
+if (blocker && process.env.CI) test('CI must be able to run installed Chrome', () => assert.fail(blocker));
+
+test('browser preflight never probes other platforms or treats a failed check as permission', () => {
+  for (const platform of ['linux', 'win32']) {
+    assert.equal(browserTestBlocker(platform, () => assert.fail('unexpected probe')), false);
+  }
+  assert.equal(browserTestBlocker('darwin', () => ({ status: 0, stdout: 'ok\n' })), false);
+  for (const service of ['com.apple.windowserver.active', 'com.apple.coreservices.launchservicesd']) {
+    assert.match(browserTestBlocker('darwin', () => ({ status: 0, stdout: service })), /unavailable/);
+  }
+  for (const result of [{ status: 1 }, { status: null, error: new Error('timeout') }, { status: 0, stdout: '' }, { status: 0, stdout: 'unexpected' }]) {
+    assert.throws(() => browserTestBlocker('darwin', () => result), /Cannot check/);
+  }
+});
+
 async function target() {
   const submitted: string[] = [];
   const server = createServer((req, res) => {
@@ -98,7 +116,7 @@ test('borrowed Codex dynamic tools execute real browser actions and persist a ve
   } finally { await service.dispose(); await manager.shutdown(); store.close(); await site.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-for (const mode of ['no-evidence', 'wrong-turn', 'slow']) test(`Codex computer ${mode} cannot report a verified result`, browserTest, async () => {
+for (const mode of ['no-evidence', 'wrong-turn', 'slow']) test(`Codex computer ${mode} cannot report a verified result`, mode === 'slow' ? browserTest : {}, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-computer-rpc-')), site = await target();
   const adapter = new CodexAppServerAdapter([process.execPath, fixture], { FAKE_CODEX_COMPUTER: mode });
   const events: EmittedEvent[] = [];
