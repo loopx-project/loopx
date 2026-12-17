@@ -358,7 +358,6 @@ process lifetime and locking stay with their existing owners.
 Finance value discovery uses the [public presentation API](../../reference/extensions.md#presentation-surfaces)
 for validator discovery, local-path classification and reading an exact published
 projection. The renderer checks the requested Goal before preparing a card.
-JEV still imports private progress-review, acceptance and effect-runtime modules.
 
 The independently installed Codex provider-routing host uses
 `loopx.extensions.chat_service_guard` for its existing authorized restart of
@@ -376,6 +375,19 @@ exists. A pending ingress receipt reserves external input before the provider
 delivers it, so it is not a Turn, and the guard does not read the ingress
 receipt ledger. A pending `loopx_queue` or `loopx_inbox` receipt therefore
 passes through, while a queued Turn is refused with `chat_work_pending`.
+
+JEV declares the `loopx` distribution as its installation dependency.
+Its review adapter uses the supported `loopx.extensions.progress_review`
+API for typed triggers, receipt writing, completion requirements, criterion
+basis and evidence scope. Core retains the existing receipt and TypeScript
+decision owners. Observation grants no authority to settle a Turn or acknowledge
+an obligation. JEV may use the seven pinned private imports in
+`loopx_jev._review` only for a Core without the public API. The active Core declares the
+expected exports in `loopx.extensions.PROGRESS_REVIEW_EXPORTS`. A missing
+module fails import if the declaration or the active wheel's RECORD identifies
+the API. Deep Doctor checks that the module loads and exposes every required
+name, even if its RECORD entry was removed. Retire those pins
+when support for pre-API releases ends.
 
 The stdio relay cancels its owned process group on parent EOF, SIGTERM or
 SIGINT and waits for the existing supervisor's cleanup before exiting. POSIX
