@@ -116,6 +116,7 @@ CAPABILITY_ENTRY_MODULES = {
     RECALL_DISTRIBUTION: {
         Path("loopx/capabilities/agent_turn_recall/cli.py"),
         Path("loopx/capabilities/agent_turn_recall/core.py"),
+        Path("loopx/capabilities/agent_turn_recall/turn_memory.py"),
     },
     PR_REVIEW_DISTRIBUTION: {
         Path("loopx/cli_commands/pr_review.py"),

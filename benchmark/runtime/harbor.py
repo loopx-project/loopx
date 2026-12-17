@@ -30,6 +30,7 @@ from .codex import (
     LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV,
     aggregate_control_telemetry,
     format_frontier_allowlist_env,
+    write_native_model_route,
     normalize_claim_ttl_seconds,
     read_wake_receipts,
     resolve_benchmark_frontier_allowlist,
@@ -37,6 +38,7 @@ from .codex import (
 )
 from .layout import _ROOT, _SRC, _CONTROL, _CODEX_HOME, _REGISTRY, _LOOPX_RUNTIME
 from .scheduler import phase_work_reserve
+from .source import NATIVE_GOAL_SOURCE_PATHS
 
 
 _PYTHON = f"{_ROOT}/python"
@@ -53,18 +55,6 @@ _WORKER_MODULE = "benchmark.runtime.worker"
 _WAKE_LOG_DIR = "/logs/agent/wakes"
 _GOAL_ID = "benchmark-goal"
 _AGENT_ID = "benchmark-agent"
-
-
-# Non-LoopX workers stage only these paths; keep this list closed over the
-# native Host and process-cleanup imports (see the staged-source test).
-NATIVE_GOAL_SOURCE_PATHS = (
-    "benchmark/runtime",
-    "loopx/capabilities/benchmark_toolkit/native_codex_goal.py",
-    "loopx/capabilities/benchmark_toolkit/native_codex_process.py",
-    "loopx/control_plane/turn_driver/codex_stdio.py",
-    "loopx/extensions/process_runtime.py",
-    "loopx/hosts/codex_exec.py",
-)
 
 
 class BenchmarkCodex(CodexOffline):
@@ -289,6 +279,11 @@ class BenchmarkCodex(CodexOffline):
                 await self.exec_as_root(environment, command=(
                     f"tar -xf {_ROOT}/runner.tar -C {_SRC} && rm {_ROOT}/runner.tar"
                 ), timeout_sec=180)
+            if paths:
+                # The native worker has no Node or LoopX control plane. Qualify
+                # its actual provider-stripped model here, before task execution.
+                route = write_native_model_route(Path(directory), self._worker_model_env())
+                await environment.upload_file(route, f"{_SRC}/benchmark/runtime/{route.name}")
         return head
 
     async def _install_research_entrypoint(self, environment, name: str, module: str,
@@ -769,10 +764,6 @@ class BenchmarkCodex(CodexOffline):
                 # Always set "off"|"auto" explicitly so container-inherited "auto" cannot leak into an off trial.
                 LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: self.execution.context_strategy_mode,
                 "CODEX_BIN": "/usr/local/bin/codex",
-                "MODEL_NAME": (self.model_name or "").split("/", 1)[-1],
-                "REASONING_EFFORT": str(
-                    self._resolved_flags.get("reasoning_effort", "max")
-                ),
                 "OPENAI_BASE_URL": self._get_env("OPENAI_BASE_URL") or "",
                 "OPENAI_API_KEY": self._get_env("OPENAI_API_KEY") or "",
                 "CODEX_WIRE_API": self._get_env("CODEX_WIRE_API") or "responses",
@@ -787,6 +778,16 @@ class BenchmarkCodex(CodexOffline):
                 ),
             }
         )
+        env.update(self._worker_model_env())
+        return env
+
+    def _worker_model_env(self) -> dict[str, str]:
+        env = {
+            "MODEL_NAME": (self.model_name or "").split("/", 1)[-1],
+            "REASONING_EFFORT": str(
+                self._resolved_flags.get("reasoning_effort", "max")
+            ),
+        }
         effective_workload = (
             self.workload_class
             or (self._get_env(LOOPX_BENCHMARK_WORKLOAD_CLASS_ENV) or "").strip()

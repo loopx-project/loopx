@@ -604,6 +604,7 @@ def load_repository_review_profile_from_git(
         cwd=str(repo_root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     if proc.returncode != 0:

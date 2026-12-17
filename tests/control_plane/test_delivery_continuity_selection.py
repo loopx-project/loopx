@@ -144,6 +144,26 @@ def test_same_turn_receipt_still_outranks_cross_heartbeat_continuity() -> None:
     assert "delivery_continuity" not in packet
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_visible_prior_work_must_still_be_executable(monkeypatch, available):
+    from loopx.control_plane.quota import should_run_packet
+
+    project = should_run_packet.build_agent_lane_next_action
+
+    def leased_prior(**options):
+        # A lease excludes the prior Todo, even if a preference requests it.
+        options.pop("selected_todo_override", None)
+        return project(**options) if available else None
+
+    monkeypatch.setattr(should_run_packet, "build_agent_lane_next_action", leased_prior)
+    packet = build_quota_should_run(_status(), goal_id=GOAL_ID, agent_id=AGENT_ID)
+    assert "delivery_continuity" not in packet
+    if available:
+        assert packet["selected_todo"]["todo_id"] == QUEUE_HEAD_TODO_ID
+    else:
+        assert "selected_todo" not in packet
+
+
 def test_empty_agent_lane_does_not_call_delivery_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

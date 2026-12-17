@@ -2025,7 +2025,7 @@ export class StewardSupervisionService {
               this.grantFingerprint(live.grant) !== this.grantFingerprint(admitted.grant)) {
               throw new HttpError(403, 'supervision_not_authorized');
             }
-          });
+          }, authorizedTask);
           this.opts.dispatch.markTaskReworkRunning(authorizedTask.id, sent.turnId ?? row.last_turn_id);
           retriedThreadIds.add(thread.id);
           result.retriesTriggered += 1;
@@ -2590,7 +2590,7 @@ export class StewardSupervisionService {
       }
     }
 
-    let dispatched: { commit: () => void; checkResponse: () => void } | null = null;
+    let dispatched: { summary: string; commit: () => void; checkResponse: () => void } | null = null;
     let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
       if (task.readonly) throw new HttpError(409, 'readonly_task');
@@ -2665,12 +2665,13 @@ export class StewardSupervisionService {
               threadId,
               message: reworkPrompt,
               expectedLastTurnId: latestTurnId,
-            }, assertReworkActive);
+            }, assertReworkActive, task);
             // Admission ran immediately before turn.started. A later parent rebind must
             // block the response without erasing the already dispatched round.
             if (!sent.turnId || this.opts.store.latestStartedTurn(threadId)?.turnId !== sent.turnId) {
               assertReworkActive();
             }
+            const reworkSummary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
             const commit = () => {
               if (this.isTaskReviewInactive(task.id)) throw new HttpError(409, 'task_review_inactive');
               this.assertTaskReviewLifecycle(task.id);
@@ -2678,18 +2679,18 @@ export class StewardSupervisionService {
               sup.rework_count = round;
               sup.escalated_at = null;
               sup.review_status = 'rework_requested';
+              sup.last_summary = reworkSummary;
               sup.last_reviewed_turn_id = latestTurnId;
-              sup.last_summary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
               sup.last_findings_json = JSON.stringify(findings);
               sup.updated_at = nowIso;
               this.upsertTaskSup(sup);
-              this.logEvent('review_rework_sent', sup.last_summary, {
+              this.logEvent('review_rework_sent', reworkSummary, {
                 taskId: task.id,
                 threadId,
                 turnId: sent.turnId ?? latestTurnId,
               });
             };
-            dispatched = { commit, checkResponse: assertReworkActive };
+            dispatched = { summary: reworkSummary, commit, checkResponse: assertReworkActive };
           } catch (err) {
             assertReworkActive();
             // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
@@ -2761,7 +2762,7 @@ export class StewardSupervisionService {
       verdict,
       blockingCount: findings.filter((f) => f.severity === 'blocking').length,
       findings,
-      summary: sup.last_summary ?? summary,
+      summary: dispatched?.summary ?? sup.last_summary ?? summary,
       gitEvidence,
       closeout,
       reviewerThreadId,

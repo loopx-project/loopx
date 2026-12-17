@@ -32,6 +32,11 @@
   min-height: 31px; padding: 0 11px; border-radius: var(--radius-pill);
   background: var(--goal-text); color: var(--goal-paper); font-size: 13px;
 }
+/* On the compact managed-session view the reader's own "advance" action is the single primary CTA. */
+.topbar .goal-reader-chat.ghost {
+  background: var(--goal-paper); color: var(--goal-text);
+  border: 1px solid var(--goal-line); font-weight: 500;
+}
 .main > .scroller:has(> .managed-goal-page .gs-bar) { background: var(--goal-paper); padding: 0; }
 .main .managed-goal-page:has(.gs-bar) { max-width: 720px; padding: 14px 16px 32px; }
 .main .managed-goal-page .goal-details:has(.gs-bar) { margin: 0; }

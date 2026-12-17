@@ -2887,6 +2887,38 @@ test('main handoff replay key stays unused if the Goal changes during agent sele
   }
 });
 
+test('successive owner reworks return and persist feedback from their own round', async () => {
+  const h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
+  try {
+    const main = await h.bindMainThread('goal_original');
+    const original = { ...h.loopx.bindings.get(main.id)!, goalInstanceId: 'ginst_' + 'a'.repeat(32) };
+    h.loopx.bindings.set(main.id, original);
+    const route = { channel: 'main_conversation', goalId: original.goalId, parentThreadId: main.id, originId: main.id };
+    const supervision = h.ledger.supervision;
+    h.workerAdapter.enqueue(async (_input, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: 'Updated parser. Tests pass.' } });
+      return { stopReason: 'end_turn' };
+    });
+    const { task } = await h.ledger.dispatch.sessionHandoff({
+      mode: 'spawn', agent: 'codex', cwd: h.ws, title: 'Parser', objective: 'Update parser',
+      doneWhen: ['tests pass'], returnRoute: route,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    for (const feedback of ['Cover empty input', 'Cover invalid encoding']) {
+      h.workerAdapter.enqueue(async () => ({ stopReason: 'end_turn' }));
+      const review = await supervision.resolveEscalatedReview(task.id, 'rework', feedback);
+      assert.ok(review.summary.endsWith(feedback));
+      await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    }
+    const history = supervision.listTaskReviews(task.id);
+    assert.deepEqual(history.map(r => r.round), [2, 1]);
+    assert.ok(history[0].summary.endsWith('Cover invalid encoding'));
+    assert.ok(history[1].summary.endsWith('Cover empty input'));
+  } finally {
+    await h.close(true);
+  }
+});
+
 test('parent replacement at turn.started cannot erase a dispatched rework round', async () => {
   let h = await createWakeHarness({ wakeEnabled: false, supervisionEnabled: false });
   try {
