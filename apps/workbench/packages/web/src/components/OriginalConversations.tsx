@@ -49,7 +49,7 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 import { ConversationImages, OriginalConversationComposer, type ConversationStarter, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
 import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { IconChevron, IconCheck, IconSideChat } from './icons';
+import { IconChevron, IconCheck, IconSideChat, IconCheckCircle } from './icons';
 import { CopyButton } from './CopyButton';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
@@ -412,6 +412,12 @@ function AgentConversations({
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [receipt, setReceipt] = useState<OriginalConversation>();
+  useEffect(() => {
+    if (!receipt) return;
+    const timer = setTimeout(() => setReceipt(undefined), 8_000);
+    return () => clearTimeout(timer);
+  }, [receipt]);
   const [techOpen, setTechOpen] = useState(false);
   const [starter, setStarter] = useState<ConversationStarter | null>(null);
   const [observed, setObserved] = useState<OriginalConversation | null>(null);
@@ -1121,8 +1127,14 @@ function AgentConversations({
         {runAction}
         {active && token && currentRoute && <ManagedExecutorHandoff key={currentRoute.sessionId}
           token={token} source={currentRoute} onPending={setHandoffPending}
+          continuation={<>
+            <span>{t(control.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
+              {control.continueGoal && source?.cadence && ' · ' + cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>
+            {notice && <span>{notice.text}</span>}
+          </>}
           blocked={controlBusy || !!activeTurn || refreshError} onRead={row => {
             handedOff.current = row;
+            setReceipt(row);
             setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false } : prev);
             select(row);
             setObserved(row);
@@ -1201,6 +1213,11 @@ function AgentConversations({
   return <div className="goal-files-reader">
     {/* The transcript scrolls on its own where the composer is pinned below it; see loopx.css. */}
     <div className="original-transcript" ref={transcript} onScroll={followScroll}>
+      {receipt && receipt === selected && canManage && !handoffPending && !refreshError &&
+        currentRoute?.executorId === receipt.executorId && currentRoute?.modelId === receipt.modelId &&
+        <div className="handoff-result" role="status"><IconCheckCircle size={16} />
+          {t('loopx.switch.done')} {[receipt.executorId, receipt.modelId, receipt.effort].filter(Boolean).join(' · ')}
+        </div>}
       {externalThreads.length > 0 && <ul className="goal-files-list" data-external-conversations="true">
         {externalThreads.map((row, index) => {
           const observedTime = formatExternalThreadTime(row);

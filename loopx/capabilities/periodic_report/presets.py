@@ -7,6 +7,11 @@ from .profile import (
     build_periodic_report_activation,
     normalize_periodic_report_profile,
 )
+from .blocker_digest import (
+    BLOCKER_DIGEST_ADAPTER_ID,
+    BLOCKER_DIGEST_SOURCE_ID,
+    BLOCKER_DIGEST_SOURCE_KIND,
+)
 from .project_progress import (
     PROJECT_PROGRESS_ADAPTER_ID,
     PROJECT_PROGRESS_SOURCE_ID,
@@ -16,12 +21,20 @@ from .project_progress import (
 
 WEEKLY_PROGRESS_PRESET_ID = "weekly-progress"
 PORTFOLIO_PROGRESS_PRESET_ID = "portfolio-progress"
-PERIODIC_REPORT_PROFILE_PRESET_IDS = (WEEKLY_PROGRESS_PRESET_ID, PORTFOLIO_PROGRESS_PRESET_ID)
+BLOCKER_DIGEST_PRESET_ID = "blocker-digest"
+PERIODIC_REPORT_PROFILE_PRESET_IDS = (
+    WEEKLY_PROGRESS_PRESET_ID,
+    PORTFOLIO_PROGRESS_PRESET_ID,
+    BLOCKER_DIGEST_PRESET_ID,
+)
 PERIODIC_REPORT_PROFILE_PRESET_ALIASES = {
     "weekly": WEEKLY_PROGRESS_PRESET_ID,
     "weekly-progress": WEEKLY_PROGRESS_PRESET_ID,
     "weekly-report": WEEKLY_PROGRESS_PRESET_ID,
     "portfolio-progress": PORTFOLIO_PROGRESS_PRESET_ID,
+    "blocker-digest": BLOCKER_DIGEST_PRESET_ID,
+    "daily-blocker-digest": BLOCKER_DIGEST_PRESET_ID,
+    "daily-blockers": BLOCKER_DIGEST_PRESET_ID,
 }
 
 _WEEKLY_PROGRESS_PROFILE: dict[str, Any] = {
@@ -86,6 +99,25 @@ def resolve_periodic_report_profile_preset(preset_id: str) -> dict[str, Any]:
         profile["source_bindings"] = [{"source_id": "manager_portfolio",
             "source_kind": "authorized_portfolio_evidence", "adapter_id": "manager_portfolio_v0",
             "provider": {"kind": "builtin"}}]
+    elif canonical == BLOCKER_DIGEST_PRESET_ID:
+        profile["profile_id"] = "blocker_digest"
+        profile["trigger_policy"]["enabled_kinds"] = ["cadence_due", "manual"]
+        profile["source_bindings"] = [
+            {
+                "source_id": BLOCKER_DIGEST_SOURCE_ID,
+                "source_kind": BLOCKER_DIGEST_SOURCE_KIND,
+                "adapter_id": BLOCKER_DIGEST_ADAPTER_ID,
+                "provider": {"kind": "builtin"},
+            }
+        ]
+        profile["renderer_bindings"] = [
+            {
+                "renderer_id": "markdown",
+                "renderer_kind": "markdown",
+                "adapter_id": "markdown_v0",
+                "provider": {"kind": "builtin"},
+            }
+        ]
     return normalize_periodic_report_profile(profile)
 
 
@@ -115,4 +147,12 @@ def build_periodic_report_preset_activation(preset_id: str) -> dict[str, Any]:
             source_scope="original_authorized_local_portfolio",
             original_conversation_required=True,
             source_and_destination_from_original_binding=True)
+    elif profile["profile_id"] == "blocker_digest":
+        activation["interaction_contract"].update(
+            execution_mode="deterministic",
+            llm_turn_required=False,
+            suppress_when_empty_default=True,
+            renderer_adapter_ids=["markdown_v0"],
+            auto_mention_allowed=False,
+        )
     return activation

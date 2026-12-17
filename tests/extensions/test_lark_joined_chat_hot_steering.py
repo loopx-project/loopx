@@ -1475,11 +1475,15 @@ def test_queued_prompt_one_shot_reply_execute_allows_subsequent_ack_and_rejects_
     )
     assert approved_other["ok"] is True
 
-    # 5. Once ACK executes, the temporary ACK binding is cleared; further ACK on a revoked/unapproved chat fails closed.
+    # 5. Once ACK executes, the temporary ACK binding is cleared; re-ACKing an already-settled
+    # observed joined-chat message is idempotent (0 new ACKs) while outbound reply remains blocked.
+    store_after_ack = json.loads(store_path.read_text(encoding="utf-8"))
+    assert store_after_ack["chats"][chat_id].get("ack_pending_message_ids", []) == []
     rc_ae_after, out_ae_after = _run_cli(ack_preview_argv)
-    assert rc_ae_after == 1 and out_ae_after["ok"] is False
+    assert rc_ae_after == 0 and out_ae_after["ok"] is True
+    assert out_ae_after["new_count"] == 0 and out_ae_after["already_acknowledged_count"] == 1
 
-    # 6. Revoking a chat before ACK also fails closed on ACK.
+    # 6. Revoking a chat to read_only_alert blocks any further outbound reply while allowing silent ACK settlement.
     msg_id_2 = "om_ackafter_msg2"
     _run_collector_events(
         tmp_path,
@@ -1525,8 +1529,11 @@ def test_queued_prompt_one_shot_reply_execute_allows_subsequent_ack_and_rejects_
         actor_id="ou_owner_hot0001",
         execute=True,
     )
+    rc_revoked_reply2, out_revoked_reply2 = _run_cli(reply2_argv)
+    assert rc_revoked_reply2 == 1 and out_revoked_reply2["ok"] is False
     rc_revoked_ack2, out_revoked_ack2 = _run_cli(ack2_argv)
-    assert rc_revoked_ack2 == 1 and out_revoked_ack2["ok"] is False
+    assert rc_revoked_ack2 == 0 and out_revoked_ack2["ok"] is True
+    assert is_lark_event_inbox_processed(project=project, config_path=dyn_cfg_path, message_id=msg_id_2) is True
 
 
 def test_owner_mention_fast_track_after_member_mention_produces_zero_stale_speak_cards_after_reply_and_ack(

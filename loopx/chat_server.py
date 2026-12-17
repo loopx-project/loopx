@@ -1980,21 +1980,22 @@ def serve_chat(
         server.background_services.start()
         server.chat_store.start_background_compaction()
 
-    try:
-        if worker_fd is not None:
+    if worker_fd is not None:
+        try:
             serve_generation(server, int(worker_fd), start_services)
-            return
-        start_services()
-        url = f"http://{host}:{port}{DEFAULT_CHAT_PATH}"
-        print(f"Serving LoopX Chat at {url}", flush=True)
-        print(f"Agent boundary: local adapters, project grant {project_workspace_grant}, approval policy never", flush=True)
-        print("Todo writes: preview-locked on loopback", flush=True)
-        if enable_goal_subagent_configuration:
-            print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
-        if open_browser:
-            webbrowser.open(url)
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("Stopping LoopX Chat", flush=True)
-    finally:
-        server.server_close()
+        except KeyboardInterrupt:
+            print("Stopping LoopX Chat", flush=True)
+        finally:
+            server.server_close()
+        return
+    url = f"http://{host}:{port}{DEFAULT_CHAT_PATH}"
+    print(f"Serving LoopX Chat at {url}", flush=True)
+    print(f"Agent boundary: local adapters, project grant {project_workspace_grant}, approval policy never", flush=True)
+    print("Todo writes: preview-locked on loopback", flush=True)
+    if enable_goal_subagent_configuration:
+        print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
+    if open_browser:
+        webbrowser.open(url)
+    from .chat.ark_ma_reattach import run_server_with_ark_ma_lifecycle
+
+    run_server_with_ark_ma_lifecycle(server, start_services)

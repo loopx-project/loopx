@@ -1,7 +1,7 @@
 """IO admission to the existing same-Session queue; Core owns source authority."""
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,7 +25,8 @@ def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
 
 def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, message: str,
                  attachments: list[dict[str, Any]] | None, work_dir: Path | None, objective: str,
-                 origin: str, external_agent_target: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+                 origin: str, external_agent_target: dict[str, Any] | None,
+                 validate_session: Callable[[Mapping[str, object]], None] | None = None) -> tuple[dict[str, Any], bool]:
     session = controller.store.load_session(session_id)
     if session is None or session.get("status") == "closed":
         raise KeyError("chat session was not found")
@@ -75,6 +76,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
             message=message,
             attachments=attachments,
             origin=origin,
+            validate_session=validate_session,
         )
         controller.resume_session_queue(
             session_id=session_id,
