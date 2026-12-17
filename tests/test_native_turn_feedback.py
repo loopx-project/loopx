@@ -52,7 +52,7 @@ def test_a_saved_model_refusal_reply_is_shown_as_recorded():
         "ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "unsupported_model",
         "effects": {"host_invoked": True, "state_written": False},
     })
-    rows = [{"turn_id": "turn", "role": "agent", "text": reply, "message_id": f"managed.turn.completed"}]
+    rows = [{"turn_id": "turn", "role": "agent", "text": reply, "message_id": "managed.turn.completed"}]
 
     def load_turn(*_args):
         raise AssertionError("a reply that already names its cause must not reopen its Turn")
