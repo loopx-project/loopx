@@ -946,6 +946,7 @@ function useAcceptance(token: string | undefined, goalId: string) {
         setState(prev => ({
           readback: mergeAcceptanceReadback(prev.readback, incoming, {
             allowEmptyTree: explicitEmptyClear && arbiter.canClear(attempt),
+            discardStaleRead: arbiter.actionChanged(attempt),
           }),
           plan: planResult.status === 'fulfilled' ? planResult.value : null,
           planFailed: planResult.status === 'rejected',

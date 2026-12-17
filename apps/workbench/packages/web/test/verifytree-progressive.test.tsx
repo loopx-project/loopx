@@ -90,6 +90,9 @@ test('readback merge preserves a valid tree on empty or older responses unless c
 
   const older = readback(tree({ revision: 6 }), 'r6-late');
   assert.equal(mergeAcceptanceReadback(current, older).contract?.acceptanceTree?.revision, 7);
+  const sameRevisionStale = readback(tree({ revision: 7 }), 'r7-stale-get');
+  assert.equal(mergeAcceptanceReadback(current, sameRevisionStale, { discardStaleRead: true }), current,
+    'a stale pre-write GET cannot replace provider/contract fields at the same tree revision');
   const newer = readback(tree({ revision: 8 }), 'r8');
   assert.equal(mergeAcceptanceReadback(current, newer).contract?.acceptanceTree?.revision, 8);
 });
@@ -432,13 +435,17 @@ function installPlanRetryFetch(options: { holdRetryGet: boolean; holdRunPost: bo
     }
     if (url.includes('goal-acceptance')) {
       gets++;
-      if (gets === 2 && options.holdRetryGet) {
-        return new Promise<Response>(resolve => {
-          resolveRetryGet = () => resolve(Response.json({
-            ok: true, goal_id: 'g', provider_revision: 'r1-empty',
-            goal_acceptance_contract: {},
-          }));
+      if (gets === 2) {
+        const empty = () => Response.json({
+          ok: true, goal_id: 'g', provider_revision: 'r1-empty',
+          goal_acceptance_contract: {},
         });
+        if (options.holdRetryGet) {
+          return new Promise<Response>(resolve => {
+            resolveRetryGet = () => resolve(empty());
+          });
+        }
+        return empty();
       }
       return Response.json({
         ok: true, goal_id: 'g', provider_revision: `r${gets}`,

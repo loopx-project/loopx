@@ -76,6 +76,7 @@ export interface AcceptanceTreeReadArbiter {
   beginAction(): void;
   endAction(): void;
   canClear(attempt: AcceptanceTreeReadAttempt): boolean;
+  actionChanged(attempt: AcceptanceTreeReadAttempt): boolean;
 }
 
 export function createAcceptanceTreeReadArbiter(): AcceptanceTreeReadArbiter {
@@ -89,6 +90,7 @@ export function createAcceptanceTreeReadArbiter(): AcceptanceTreeReadArbiter {
     canClear: attempt => actionsInFlight === 0
       && attempt.id === latestReadId
       && attempt.actionEpoch === actionEpoch,
+    actionChanged: attempt => attempt.actionEpoch !== actionEpoch,
   };
 }
 
@@ -96,10 +98,17 @@ export function createAcceptanceTreeReadArbiter(): AcceptanceTreeReadArbiter {
 export function mergeAcceptanceReadback(
   previous: Readback | null,
   incoming: Readback,
-  options: { allowEmptyTree?: boolean } = {},
+  options: { allowEmptyTree?: boolean; discardStaleRead?: boolean } = {},
 ): Readback {
   const previousTree = previous?.contract?.acceptanceTree;
   const nextTree = incoming.contract?.acceptanceTree;
+  // A GET launched before a write may resolve after that write returned. If its tree
+  // is not strictly newer, none of its provider/contract fields may replace the write basis.
+  if (options.discardStaleRead && previous && (!previousTree
+    ? !nextTree
+    : !nextTree || nextTree.revision <= previousTree.revision)) {
+    return previous;
+  }
   const keepPrevious = Boolean(previousTree) && (
     (!nextTree && options.allowEmptyTree !== true)
     || (nextTree !== undefined && previousTree!.revision > nextTree.revision)
