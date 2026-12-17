@@ -47,7 +47,12 @@ from .event_inbox import (
     read_captured_material_review_event,
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN
-from .inbox_reply import CommandRunner, _default_runner, read_verified_reply_receipt
+from .inbox_reply import (
+    REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
+    CommandRunner,
+    _default_runner,
+    read_verified_reply_receipt,
+)
 from .joined_chat_speak_policy import (
     JOINED_CHAT_WILDCARD_ROUTE,
     consume_dynamic_joined_inbox_ack_pending,
@@ -525,6 +530,12 @@ def _ack_if_verified_reply_exists(
         return False
     if observation.get("status") != "sent_verified":
         return False
+    receipt_payload = observation.get("receipt")
+    if (
+        not isinstance(receipt_payload, Mapping)
+        or receipt_payload.get("receipt_purpose") != REPLY_RECEIPT_PURPOSE_FINAL_ANSWER
+    ):
+        return False
     try:
         receipt = acknowledge_lark_event_inbox(
             project=project,
@@ -794,6 +805,7 @@ def steer_running_inbox(
                         text=format_steering_feedback_text(action="queued"),
                         finalize_reactions=steering_feedback_finalizes_reactions(action="queued"),
                         acknowledge=False,
+                        record_event_receipt=False,
                         delivery_id=f"steer-receipt:{ingress}",
                         runner=runner,
                         fail_open=True,
@@ -856,6 +868,7 @@ def steer_running_inbox(
                     text=format_steering_feedback_text(action="delivered"),
                     finalize_reactions=steering_feedback_finalizes_reactions(action="delivered"),
                     acknowledge=False,
+                    record_event_receipt=False,
                     delivery_id=f"steer-receipt:{ingress}",
                     runner=runner,
                     fail_open=True,

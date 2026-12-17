@@ -132,6 +132,332 @@ def test_cleanup_failed_turn_acks_message_when_sent_verified_reply_receipt_exist
     assert project_lark_event_inbox_urgency(project=project, config_path=cfg_path)["reply_due"] is False
 
 
+@pytest.mark.parametrize("failed_status", ["failed", "timed_out", "interrupted"])
+def test_steering_feedback_alone_preserves_unanswered_mentions_across_failed_statuses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_status: str,
+) -> None:
+    """Interim steering notices must not record final-answer receipts or ACK unanswered mentions on failure."""
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
+    from loopx.extensions.lark.inbox_reply import read_verified_reply_receipt
+    from tests.extensions.test_lark_conversation_interaction import (
+        _FakeLarkRunner,
+        _write_multi_route_collector,
+    )
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    runtime.mkdir()
+    collector, inbox_a, inbox_b, _ = _write_multi_route_collector(project)
+    started = datetime.now(timezone.utc) - timedelta(seconds=30)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    for inbox_cfg_path, route_key, mid in [
+        (inbox_a, "group_a", "om_steer_only_a"),
+        (inbox_b, "group_b", "om_steer_only_b"),
+    ]:
+        ingest_lark_event_inbox(
+            project=project,
+            config_path=inbox_cfg_path,
+            events=[
+                {
+                    "schema_version": "lark_event_inbox_event_v0",
+                    "event_id": f"evt_{mid}",
+                    "message_id": mid,
+                    "route_key": route_key,
+                    "chat_type": "group",
+                    "thread_id": f"omt_{mid}",
+                    "sender_type": "user",
+                    "content": "@Context Bot please answer",
+                    "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+                }
+            ],
+            live_received_at_ms=now_ms,
+            execute=True,
+        )
+    monkeypatch.setattr(steering_mod, "native_goal_source", lambda _c, _g: (tmp_path / "reg.json", runtime))
+    monkeypatch.setattr(
+        steering_mod,
+        "resolve_goal_project_route",
+        lambda **_kw: (
+            {"control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(collector)}}},
+            project,
+            None,
+        ),
+    )
+    monkeypatch.setattr(steering_mod, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+
+    session = {
+        "session_id": "sess-steer-fail",
+        "continue_goal": True,
+        "managed_agent_id": "codex",
+        "goal_id": "demo",
+        "active_turn_id": "turn-steer-fail",
+        "continuation_reply_route": "group_a",
+        "continuation_reply_routes": ["group_a", "group_b"],
+    }
+    turn = {
+        "turn_id": "turn-steer-fail",
+        "status": "running",
+        "upstream_turn_id": "up-steer-fail",
+        "started_at": started.isoformat(),
+        "loopx_request": {
+            "work_kind": "native_turn",
+            "actor": {"session_id": "sess-steer-fail", "agent_id": "codex", "goal_id": "demo"},
+        },
+    }
+    receipts: set[str] = set()
+    service = Mock()
+    service.store.load_session.return_value = session
+    service.store.turn_for_client.return_value = None
+    service.store.steering_receipt.side_effect = lambda _sid, cid: (
+        {"status": "delivered", "active_turn_id": "turn-steer-fail"} if cid in receipts else None
+    )
+    service.controller.coordination_runtime_root = runtime
+    service.controller.store = service.store
+
+    def _fake_steer(**kwargs: Any) -> tuple[dict[str, Any], bool]:
+        cid = kwargs["client_ingress_id"]
+        if cid in receipts:
+            return turn, False
+        receipts.add(cid)
+        return turn, True
+
+    service.controller.steer_active_turn.side_effect = _fake_steer
+    runner = _FakeLarkRunner()
+    observations: dict[str, tuple[str, float, Any]] = {}
+
+    steering_mod.steer_running_inbox(service, session, turn, observations, runner=runner)
+    assert len(runner.sent_replies) == 2
+    assert all(r["text"] == "已送达当前回合。" for r in runner.sent_replies)
+
+    # Neither route should have a final-answer receipt recorded from the interim steering notice.
+    for inbox_cfg_path, mid in [(inbox_a, "om_steer_only_a"), (inbox_b, "om_steer_only_b")]:
+        cfg = load_lark_event_inbox_config(project=project, config_path=inbox_cfg_path)
+        assert read_verified_reply_receipt(cfg, mid)["status"] == "pending"
+
+    # Turn ends in failed/timed_out/interrupted without sending any final answer.
+    failed_turn = {**turn, "status": failed_status}
+    service.store.load_turn.return_value = failed_turn
+    steering_mod.cleanup_failed_managed_inbox_mention_turn(
+        service.controller,
+        session=session,
+        turn=failed_turn,
+        runner=runner,
+    )
+    for inbox_cfg_path, route_key, mid in [
+        (inbox_a, "group_a", "om_steer_only_a"),
+        (inbox_b, "group_b", "om_steer_only_b"),
+    ]:
+        assert is_lark_event_inbox_processed(project=project, config_path=inbox_cfg_path, message_id=mid) is False
+        assert project_lark_event_inbox_urgency(project=project, config_path=inbox_cfg_path)["reply_due"] is True
+        # Re-scanning the existing failed turn must also preserve the unanswered mention.
+        steering_mod._reconcile_existing_ingress_if_settled(
+            service,
+            delivery_root=runtime,
+            session=session,
+            actor={"session_id": "sess-steer-fail", "goal_id": "demo", "agent_id": "codex"},
+            route=route_key,
+            message_id=mid,
+            ingress=steering_mod._mention_ingress_id(route_key, mid),
+            project=project,
+            config_path=inbox_cfg_path,
+            existing_turn=failed_turn,
+            existing_receipt={"status": "delivered", "active_turn_id": "turn-steer-fail"},
+            runner=runner,
+        )
+        assert is_lark_event_inbox_processed(project=project, config_path=inbox_cfg_path, message_id=mid) is False
+        assert project_lark_event_inbox_urgency(project=project, config_path=inbox_cfg_path)["reply_due"] is True
+
+
+def test_steering_feedback_followed_by_final_answer_then_timeout_acks_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When steering notice runs first and a real final answer is later sent before timeout, cleanup ACKs."""
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
+    from loopx.extensions.lark.conversation_interaction import deliver_lark_markdown_reply
+    from loopx.extensions.lark.inbox_reply import (
+        REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
+        read_verified_reply_receipt,
+    )
+    from tests.extensions.test_lark_conversation_interaction import (
+        _FakeLarkRunner,
+        _write_multi_route_collector,
+    )
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    runtime.mkdir()
+    collector, inbox_a, _, _ = _write_multi_route_collector(project)
+    started = datetime.now(timezone.utc) - timedelta(seconds=30)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    mid = "om_steer_then_ans"
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_a,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": f"evt_{mid}",
+                "message_id": mid,
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_steer_ans",
+                "sender_type": "user",
+                "content": "@Context Bot summarize findings",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            }
+        ],
+        live_received_at_ms=now_ms,
+        execute=True,
+    )
+    monkeypatch.setattr(steering_mod, "native_goal_source", lambda _c, _g: (tmp_path / "reg.json", runtime))
+    monkeypatch.setattr(
+        steering_mod,
+        "resolve_goal_project_route",
+        lambda **_kw: (
+            {"control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(collector)}}},
+            project,
+            None,
+        ),
+    )
+    monkeypatch.setattr(steering_mod, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+
+    session = {
+        "session_id": "sess-steer-ans",
+        "continue_goal": True,
+        "managed_agent_id": "codex",
+        "goal_id": "demo",
+        "active_turn_id": "turn-steer-ans",
+        "continuation_reply_route": "group_a",
+        "continuation_reply_routes": ["group_a"],
+    }
+    turn = {
+        "turn_id": "turn-steer-ans",
+        "status": "running",
+        "upstream_turn_id": "up-steer-ans",
+        "started_at": started.isoformat(),
+        "loopx_request": {
+            "work_kind": "native_turn",
+            "actor": {"session_id": "sess-steer-ans", "agent_id": "codex", "goal_id": "demo"},
+        },
+    }
+    service = Mock()
+    service.store.load_session.return_value = session
+    service.store.turn_for_client.return_value = None
+    service.store.steering_receipt.return_value = None
+    service.controller.coordination_runtime_root = runtime
+    service.controller.store = service.store
+    service.controller.steer_active_turn.return_value = (turn, True)
+    runner = _FakeLarkRunner()
+
+    # Step 1: Steering notice delivered first without writing an event receipt.
+    steering_mod.steer_running_inbox(service, session, turn, {}, runner=runner)
+    cfg = load_lark_event_inbox_config(project=project, config_path=inbox_a)
+    assert read_verified_reply_receipt(cfg, mid)["status"] == "pending"
+
+    # Step 2: Real final answer delivered (e.g. direct reply before ACK) writes a final_answer receipt.
+    ans_res = deliver_lark_markdown_reply(
+        project=project,
+        config_path=inbox_a,
+        message_id=mid,
+        text="Final verified answer body.",
+        finalize_reactions=True,
+        acknowledge=False,
+        record_event_receipt=True,
+        delivery_id="final-answer-before-timeout",
+        runner=runner,
+    )
+    assert ans_res["reply_verified"] is True
+    obs = read_verified_reply_receipt(cfg, mid)
+    assert obs["status"] == "sent_verified"
+    assert obs["receipt"]["receipt_purpose"] == REPLY_RECEIPT_PURPOSE_FINAL_ANSWER
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id=mid) is False
+
+    # Step 3: Turn times out before explicit ACK -> cleanup sees final_answer receipt and ACKs cleanly.
+    timed_out = {**turn, "status": "timed_out"}
+    service.store.load_turn.return_value = timed_out
+    steering_mod.cleanup_failed_managed_inbox_mention_turn(
+        service.controller,
+        session=session,
+        turn=timed_out,
+        runner=runner,
+    )
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id=mid) is True
+    assert project_lark_event_inbox_urgency(project=project, config_path=inbox_a)["reply_due"] is False
+
+
+def test_legacy_untagged_receipt_fails_closed_until_final_answer_upgrades_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-existing receipts lacking receipt_purpose stay pending on failure until a final answer upgrades them."""
+    from loopx.extensions.lark.event_inbox import external_event_ref
+    from loopx.extensions.lark.inbox_reply import (
+        REPLY_RECEIPT_LEDGER_SCHEMA_VERSION,
+        REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
+        read_verified_reply_receipt,
+    )
+
+    project, cfg_path, runtime_root = _init_inbox(tmp_path)
+    msg_id = "om_legacy_untagged01"
+    _ingest_mention(project, cfg_path, msg_id)
+    inbox_cfg = load_lark_event_inbox_config(project=project, config_path=cfg_path)
+    ledger_path = inbox_cfg["inbox_path"] / "replies" / "receipts.json"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": REPLY_RECEIPT_LEDGER_SCHEMA_VERSION,
+                "receipts": {
+                    msg_id: {
+                        "event_ref": external_event_ref(f"evt_{msg_id}"),
+                        "provider_receipt": "sha256:" + "d" * 64,
+                        "status": "sent_verified",
+                        "message_ref": "om_reply_ambiguous01",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Legacy receipt without receipt_purpose must NOT auto-ACK on failed-turn cleanup.
+    assert steering_mod._ack_if_verified_reply_exists(
+        project=project,
+        config_path=cfg_path,
+        message_id=msg_id,
+    ) is False
+    assert is_lark_event_inbox_processed(project=project, config_path=cfg_path, message_id=msg_id) is False
+    assert project_lark_event_inbox_urgency(project=project, config_path=cfg_path)["reply_due"] is True
+
+    # Once a verified final answer records receipt_purpose="final_answer", it supersedes the legacy entry.
+    assert record_verified_reply_receipt(
+        inbox_cfg,
+        msg_id,
+        event_id=f"evt_{msg_id}",
+        provider_receipt="sha256:" + "e" * 64,
+        reply_message_id="om_reply_final_upgrade01",
+    ) is True
+    obs = read_verified_reply_receipt(inbox_cfg, msg_id)
+    assert obs["status"] == "sent_verified"
+    assert obs["receipt"]["receipt_purpose"] == REPLY_RECEIPT_PURPOSE_FINAL_ANSWER
+    assert obs["receipt"]["message_ref"] == "om_reply_final_upgrade01"
+    assert steering_mod._ack_if_verified_reply_exists(
+        project=project,
+        config_path=cfg_path,
+        message_id=msg_id,
+    ) is True
+    assert is_lark_event_inbox_processed(project=project, config_path=cfg_path, message_id=msg_id) is True
+    assert project_lark_event_inbox_urgency(project=project, config_path=cfg_path)["reply_due"] is False
+
+
 def test_cleanup_failed_turn_does_not_ack_when_no_verified_reply_exists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
