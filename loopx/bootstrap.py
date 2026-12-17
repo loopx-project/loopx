@@ -836,11 +836,14 @@ def publish_project_route(
             )
 
     if dry_run:
-        existing = find_registry_goal(read_json_if_exists(project_registry), goal_id) if project_registry.exists() else None
+        current = read_json_if_exists(project_registry) if project_registry.exists() else {}
+        existing = find_registry_goal(current, goal_id) if project_registry.exists() else None
         if existing is not None:
             require_same_goal(existing)
+        elif declared:
+            raise ValueError(f"{goal_id}: the declared source registry has no entry for this Goal")
         if project_registry.exists():
-            require_same_runtime(read_json_if_exists(project_registry))
+            require_same_runtime(current)
         return result(
             "kept-existing" if existing is not None else "appended",
             global_sync={"enabled": not declared, "dry_run": True, "wrote": False},
@@ -898,24 +901,31 @@ def publish_created_goal_route(
 ) -> dict[str, Any] | None:
     """Publish the project route of a Goal that a creation wrote to the shared registry alone.
 
-    Returns ``None`` when the served registry is a project registry or the Goal already declares
-    its source. Raises ``ValueError`` when the route was not published: the Goal itself stays
-    registered, and a replay of its creation reaches this call again.
+    Returns ``None`` when the served registry is a project registry. An already declared
+    source is validated without syncing and also returns ``None``. Raises ``ValueError``
+    when the route is absent or invalid: the Goal itself stays registered, and a replay of
+    its creation reaches this call again.
     """
     from .control_plane.runtime.runtime_projection_route import registry_is_global
 
     if not registry_is_global(registry_path, runtime_root, registry):
         return None
     goal = next((row for row in registry_goals(registry) if str(row.get("id") or "") == goal_id), None)
-    if goal is None or goal.get("source_registry"):
+    if goal is None:
         return None
+    already_declared = bool(goal.get("source_registry"))
+    if already_declared:
+        declared_path = Path(str(goal["source_registry"])).expanduser()
+        if not declared_path.is_absolute():
+            declared_path = registry_path.parent / declared_path
+        goal = {**goal, "source_registry": str(declared_path)}
     try:
         published = publish_project_route(project=project, goal=goal, runtime_root=runtime_root)
     except (OSError, RuntimeError, ValueError) as exc:
         published = {"ok": False, "error": str(exc)}
     if published.get("ok") is not True:
         raise ValueError(str(published.get("error") or "the project route was not published"))
-    return published
+    return None if already_declared else published
 
 
 def publish_goal_routes(
@@ -954,24 +964,23 @@ def publish_goal_routes(
     for goal_id in selected:
         goal = goals[goal_id]
         declared = str(goal.get("source_registry") or "")
-        declared_path: Path | None = None
         if declared:
             declared_path = Path(declared).expanduser()
             if not declared_path.is_absolute():
                 declared_path = registry_path.parent / declared_path
-        if declared_path is not None and declared_path.exists():
-            results.append({
-                "ok": True, "dry_run": not execute, "goal_id": goal_id,
-                "action": "already-routed", "source_registry": str(declared_path), "written": False,
-            })
-            continue
+            # `publish_project_route` validates the declared entry and its runtime even
+            # when no sync is needed; existence of the file alone is not a valid route.
+            goal = {**goal, "source_registry": str(declared_path)}
         target = project if project is not None else Path(str(goal.get("repo") or ""))
         try:
             if not str(target) or not target.expanduser().is_dir():
                 raise ValueError(f"{goal_id}: project directory does not exist: {target}")
-            results.append(publish_project_route(
+            published = publish_project_route(
                 project=target, goal=goal, runtime_root=runtime_root, dry_run=not execute,
-            ))
+            )
+            if declared and published.get("action") == "kept-existing":
+                published["action"] = "already-routed"
+            results.append(published)
         except (OSError, RuntimeError, ValueError) as exc:
             results.append({
                 "ok": False, "dry_run": not execute, "goal_id": goal_id,

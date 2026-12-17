@@ -53,6 +53,13 @@ def entry(registry: Path, goal_id: str) -> dict:
     return next(row for row in json.loads(registry.read_text())["goals"] if row["id"] == goal_id)
 
 
+def declare_source(served_registry: Path, goal_id: str, project_registry: Path) -> None:
+    registry = json.loads(served_registry.read_text())
+    row = next(row for row in registry["goals"] if row["id"] == goal_id)
+    row["source_registry"] = str(project_registry.resolve())
+    served_registry.write_text(json.dumps(registry))
+
+
 def publish(*args: str, served_registry: Path, runtime: Path) -> tuple[int, dict]:
     return run_json_cli_inprocess(
         "publish-goal-route", *args, registry_path=served_registry, runtime_root=runtime,
@@ -220,6 +227,48 @@ def test_a_previewed_route_is_refused_once_its_project_registry_moves_to_another
     assert "routes its Goals to" in published["results"][0]["error"]
     assert project_registry.read_text() == before
     assert entry(served_registry, "legacy") == served_before
+
+
+def test_a_declared_source_missing_the_goal_is_not_reported_as_already_routed(served):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    project_registry = project_registry_of(project, runtime, [])
+    declare_source(served_registry, "legacy", project_registry)
+    project_before = project_registry.read_bytes()
+    served_before = served_registry.read_bytes()
+
+    for extra in ([], ["--execute"]):
+        code, payload = publish(
+            "--goal-id", "legacy", *extra, served_registry=served_registry, runtime=runtime,
+        )
+        assert code == 1 and payload["ok"] is False
+        assert "declared source registry has no entry" in payload["results"][0]["error"]
+        assert payload["results"][0]["written"] is False
+
+    assert project_registry.read_bytes() == project_before
+    assert served_registry.read_bytes() == served_before
+
+
+def test_a_declared_source_under_another_runtime_is_refused_before_its_existing_entry_is_kept(served, tmp_path):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    foreign = {"id": "legacy", "repo": str(project),
+               "coordination": {"registered_agents": ["reviewer"]}}
+    project_registry = project_registry_of(project, tmp_path / "other-runtime", [foreign])
+    declare_source(served_registry, "legacy", project_registry)
+    project_before = project_registry.read_bytes()
+    served_before = served_registry.read_bytes()
+
+    for extra in ([], ["--execute"]):
+        code, payload = publish(
+            "--goal-id", "legacy", *extra, served_registry=served_registry, runtime=runtime,
+        )
+        assert code == 1 and payload["ok"] is False
+        assert "routes its Goals to" in payload["results"][0]["error"]
+        assert payload["results"][0]["written"] is False
+
+    assert project_registry.read_bytes() == project_before
+    assert served_registry.read_bytes() == served_before
 
 
 def test_one_project_directory_must_own_every_named_goal(served, tmp_path):

@@ -154,7 +154,10 @@ export function laneOf(result: JoinCoreBindingResult): Omit<JoinCoreBindingResul
 
 /** Whether `loopx` on a hosted session's PATH is the daemon's Core rather than another install. */
 export function sessionCoreCli(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(env.LOOPX_WORKBENCH_LOOPX_CMD && env.LOOPX_WORKBENCH_LOOPX_REGISTRY);
+  const command = env.LOOPX_WORKBENCH_LOOPX_CMD?.trim() ?? '';
+  // The shim refuses a bare `loopx` because it would select itself and then falls
+  // through to another install on PATH. Do not advertise Core-only commands in that case.
+  return Boolean(command && env.LOOPX_WORKBENCH_LOOPX_REGISTRY && command.split(/\s+/, 1)[0] !== 'loopx');
 }
 
 /** Only Core can verify the binding in both registries. A failed bind leaves the local chat usable. */

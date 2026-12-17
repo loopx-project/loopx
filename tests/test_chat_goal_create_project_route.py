@@ -148,6 +148,23 @@ def test_a_project_entry_under_another_runtime_root_blocks_the_route_and_keeps_t
     assert "source_registry" not in created
 
 
+def test_creation_replay_revalidates_a_declared_source_entry(served):
+    service, served_registry, project, runtime = served
+    create(service)
+    project_registry = project / ".loopx" / "registry.json"
+    payload = json.loads(project_registry.read_text())
+    payload["goals"] = []
+    project_registry.write_text(json.dumps(payload))
+    served_before = served_registry.read_bytes()
+
+    with pytest.raises(ValueError, match="declared source registry has no entry"):
+        loopx.bootstrap.publish_created_goal_route(
+            registry=json.loads(served_before), registry_path=served_registry,
+            runtime_root=runtime, project=project, goal_id="route",
+        )
+    assert served_registry.read_bytes() == served_before
+
+
 def test_a_project_registry_service_keeps_its_single_registry(served):
     service, served_registry, project, _ = served
     # The same creation through a project registry needs no second route.

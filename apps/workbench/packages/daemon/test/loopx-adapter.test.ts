@@ -161,6 +161,8 @@ test('the Goal context teaches the LoopX commands the conversation can run', () 
   assert.equal(sessionCoreCli({}), false);
   assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'python3 -m loopx.cli' }), false);
   assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'python3 -m loopx.cli', LOOPX_WORKBENCH_LOOPX_REGISTRY: '/r/registry.json' }), true);
+  assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'loopx', LOOPX_WORKBENCH_LOOPX_REGISTRY: '/r/registry.json' }), false);
+  assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'loopx --global-registry', LOOPX_WORKBENCH_LOOPX_REGISTRY: '/r/registry.json' }), false);
 });
 
 test('the core review request opens no session and uses the dashboard\'s workspace token', () => {
