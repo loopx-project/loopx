@@ -205,6 +205,26 @@ def test_a_project_registry_under_another_runtime_root_is_left_alone(served, tmp
     assert entry(served_registry, "legacy") == served_before
 
 
+def test_preview_and_execute_report_the_same_conflict_when_repo_and_runtime_both_differ(served, tmp_path):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    conflicting = {"id": "legacy", "repo": str(tmp_path / "another-project")}
+    project_registry = project_registry_of(project, tmp_path / "other-runtime", [conflicting])
+    before = project_registry.read_bytes()
+    served_before = served_registry.read_bytes()
+
+    code, preview = publish("--goal-id", "legacy", served_registry=served_registry, runtime=runtime)
+    assert code == 1 and preview["results"][0]["written"] is False
+    code, executed = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 1 and executed["results"][0]["written"] is False
+    assert preview["results"][0]["error"] == executed["results"][0]["error"]
+    assert "routes its Goals to" in preview["results"][0]["error"]
+    assert project_registry.read_bytes() == before
+    assert served_registry.read_bytes() == served_before
+
+
 def test_a_previewed_route_is_refused_once_its_project_registry_moves_to_another_runtime_root(served, tmp_path):
     served_registry, project, runtime = served
     legacy(served_registry, project, runtime, "legacy")

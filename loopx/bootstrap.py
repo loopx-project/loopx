@@ -837,13 +837,14 @@ def publish_project_route(
 
     if dry_run:
         current = read_json_if_exists(project_registry) if project_registry.exists() else {}
+        # Keep the same validation order as execute for entries that conflict on
+        # both repo and runtime root.
+        require_same_runtime(current)
         existing = find_registry_goal(current, goal_id) if project_registry.exists() else None
         if existing is not None:
             require_same_goal(existing)
         elif declared:
             raise ValueError(f"{goal_id}: the declared source registry has no entry for this Goal")
-        if project_registry.exists():
-            require_same_runtime(current)
         return result(
             "kept-existing" if existing is not None else "appended",
             global_sync={"enabled": not declared, "dry_run": True, "wrote": False},

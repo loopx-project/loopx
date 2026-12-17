@@ -152,10 +152,18 @@ export function laneOf(result: JoinCoreBindingResult): Omit<JoinCoreBindingResul
   return { status, agentId, ...(reason ? { reason } : {}) };
 }
 
-function sameRegistryPath(left: string, right: string, cwd?: string): boolean {
-  const absolute = (value: string) => isAbsolute(value) ? value : resolve(cwd ?? process.cwd(), value);
-  try { return realpathSync(absolute(left)) === realpathSync(absolute(right)); }
-  catch { return absolute(left) === absolute(right); }
+function sameRegistryPath(left: string, leftCwd: string | undefined, right: string, rightCwd: string | undefined): boolean {
+  const absolute = (value: string, cwd: string | undefined): string | null => {
+    if (isAbsolute(value)) return value;
+    // The shim resolves a relative registry after its own `cd`; without the
+    // corresponding base we cannot prove that both sides name the same Core.
+    return cwd ? resolve(cwd, value) : null;
+  };
+  const leftAbsolute = absolute(left, leftCwd);
+  const rightAbsolute = absolute(right, rightCwd);
+  if (!leftAbsolute || !rightAbsolute) return false;
+  try { return realpathSync(leftAbsolute) === realpathSync(rightAbsolute); }
+  catch { return leftAbsolute === rightAbsolute; }
 }
 
 /** Whether `loopx` on a hosted session's PATH reaches the same Core registry as the service. */
@@ -165,7 +173,7 @@ export function sessionCoreCli(cli: LoopxCli, env: NodeJS.ProcessEnv = process.e
   // The shim refuses a bare `loopx` because it would select itself and then falls
   // through to another install on PATH. Do not advertise Core-only commands in that case.
   if (!command || command.split(/\s+/, 1)[0] === 'loopx' || !registry || !cli.registry) return false;
-  return sameRegistryPath(registry, cli.registry, cli.cwd);
+  return sameRegistryPath(registry, env.LOOPX_WORKBENCH_LOOPX_CWD, cli.registry, cli.cwd);
 }
 
 /** Only Core can verify the binding in both registries. A failed bind leaves the local chat usable. */

@@ -170,6 +170,16 @@ test('the Goal context teaches the LoopX commands the conversation can run', () 
   assert.equal(sessionCoreCli({ ...coreCli, registry: '/other/registry.global.json' }, coreEnv), false);
   assert.equal(sessionCoreCli(coreCli, { ...coreEnv, LOOPX_WORKBENCH_LOOPX_CMD: 'loopx' }), false);
   assert.equal(sessionCoreCli(coreCli, { ...coreEnv, LOOPX_WORKBENCH_LOOPX_CMD: 'loopx --global-registry' }), false);
+  const relativeEnv = {
+    ...coreEnv, LOOPX_WORKBENCH_LOOPX_REGISTRY: 'registry.global.json',
+    LOOPX_WORKBENCH_LOOPX_CWD: '/runtime-a',
+  };
+  const relativeCli = { ...coreCli, registry: 'registry.global.json', cwd: '/runtime-a' };
+  assert.equal(sessionCoreCli(relativeCli, relativeEnv), true);
+  assert.equal(sessionCoreCli({ ...relativeCli, cwd: '/runtime-b' }, relativeEnv), false);
+  const withoutCwd: NodeJS.ProcessEnv = { ...relativeEnv };
+  delete withoutCwd.LOOPX_WORKBENCH_LOOPX_CWD;
+  assert.equal(sessionCoreCli(relativeCli, withoutCwd), false);
 });
 
 test('the core review request opens no session and uses the dashboard\'s workspace token', () => {
