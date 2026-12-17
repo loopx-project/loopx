@@ -317,6 +317,8 @@ def test_automatic_review_refreshes_changed_evidence_once(
             reads = opening["detail_ref"]["replan_action_packet"]
             assert "--replan-stage review" in reads["review"]
             assert "--replan-stage writeback" in reads["writeback"]
+            assert "before reading detail_ref.replan_action_packet.writeback" in text
+            assert "writeback before deciding" not in text
         prompt = text.split("Steward governance replan context (data):\n", 1)[1]
         context, _ = json.JSONDecoder().raw_decode(prompt)
         calls.append(context)
