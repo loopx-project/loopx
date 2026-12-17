@@ -13,6 +13,8 @@ from .runtime import capture
 from .transport import Client
 
 _PROTOCOL = "turn_memory_provider_v1"
+RECALL_DEADLINE_SECONDS = 4.2
+CAPTURE_DEADLINE_SECONDS = 4.5
 
 
 def _string(value: Any) -> str:
@@ -33,7 +35,11 @@ def run(request: dict[str, Any], *, directory: Path) -> dict[str, Any]:
         if len(bytes.fromhex(_string(request[key]))) != 32:
             raise ValueError("invalid identity")
     content = request["content"]
-    client = Client(profile, deadline=time.monotonic() + (1.5 if operation == "recall" else 4.5))
+    client = Client(
+        profile,
+        deadline=time.monotonic()
+        + (RECALL_DEADLINE_SECONDS if operation == "recall" else CAPTURE_DEADLINE_SECONDS),
+    )
     if operation == "recall":
         client.check_scope()
         result = {"items": client.recall(_string(content["query"]))}
