@@ -515,6 +515,43 @@ def test_real_runtime_upgrades_idle_tools_preserves_history_and_completes(
         controller.close()
 
 
+@pytest.mark.parametrize("effort", ["high", None])
+def test_squad_pairing_uses_only_the_observed_turn_settings(mode, monkeypatch, effort):
+    from loopx.chat_runtime import CodexAppServerAdapter
+    from test_chat_codex_goal import Host, begin, complete, end
+
+    service, sid, repo, settings, _ = mode
+    controller = service.controller
+    monkeypatch.setattr(
+        controller, "submit_turn", ChatRuntimeController.submit_turn.__get__(controller)
+    )
+    host = Host(repo, monkeypatch, events=[begin("native-one"), complete, end("native-one")])
+    host.session.resolved_model = "observed-a"
+    host.session.resolved_reasoning_effort = effort
+    monkeypatch.setattr(controller, "_start_adapter", lambda **kw: CodexAppServerAdapter(host.session))
+
+    def report():
+        return service.apply(sid, {"operation": "squad_performance"}, work_dir=repo, objective="")["runs"][0]
+
+    try:
+        apply(mode, "configure", settings=settings)
+        (squad,) = service.apply(sid, {
+            "operation": "save_squad", "name": "QA",
+            "members": [{"agent_id": "reviewer", "role": "QA", "lesson": "Test boundaries"}],
+        }, work_dir=repo, objective="")["squads"]
+        response = apply(mode, "start", settings=settings, squad_id=squad["id"])
+        done = controller.wait_for_turn(session_id=sid, turn_id=response["turn_id"], timeout_sec=30)
+        assert done["status"] == "completed", done
+        before = report()
+        service.store.update_session(sid, agent_model_id="other-b", agent_reasoning_effort="low")
+        after = report()
+        assert before["id"] == after["id"]
+        assert before["basis"] == after["basis"]
+        assert bool(after["basis"]) == bool(effort)
+    finally:
+        controller.close()
+
+
 def test_tool_upgrade_never_replaces_unfinished_native_goal(mode, monkeypatch):
     from loopx.chat_runtime import CodexAppServerAdapter
     from test_chat_codex_goal import Host, native_goal

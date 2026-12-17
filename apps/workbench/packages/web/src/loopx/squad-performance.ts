@@ -15,7 +15,7 @@ export interface SquadRun {
   task?: string;
   started: string;
   version: string;
-  basis: string;
+  basis: string | null;
   seconds: number;
   lead: UsageReading | null;
   budget_used: number | null;
@@ -36,7 +36,7 @@ function member(m: MemberReading) {
       && m.coverage.covered <= m.coverage.possible));
 }
 function run(r: SquadRun) {
-  return r && text(r.id) && text(r.basis) && text(r.version) && text(r.goal) && (r.task === undefined || text(r.task))
+  return r && text(r.id) && (r.basis === null || text(r.basis)) && text(r.version) && text(r.goal) && (r.task === undefined || text(r.task))
     && text(r.started) && Number.isFinite(Date.parse(r.started)) && Number.isFinite(r.seconds) && r.seconds >= 0
     && usage(r.lead) && (r.budget_used === null || count(r.budget_used))
     && Array.isArray(r.members) && r.members.length > 0 && r.members.every(member)
@@ -69,7 +69,7 @@ export type RunPair = {withLessons: SquadRun; baseline: SquadRun};
 export function pairRuns(runs: SquadRun[]): RunPair[] {
   const buckets = new Map<string, {on: SquadRun[]; off: SquadRun[]}>();
   for (const r of [...runs].sort((a,b) => Date.parse(b.started) - Date.parse(a.started))) {
-    if (!coverage(r) || r.members.some(m => m.lesson && m.forwarded !== true)) continue;
+    if (!r.basis || !coverage(r) || r.members.some(m => m.lesson && m.forwarded !== true)) continue;
     const basis = r.members.map(m => [m.agent, m.coverage!.basis, m.coverage!.possible]).sort();
     const key = JSON.stringify([r.basis,basis]);
     const bucket = buckets.get(key) ?? {on:[], off:[]};

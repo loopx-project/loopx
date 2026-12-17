@@ -145,10 +145,15 @@ def _run(mode, session, turn, squad):
         raise ValueError("invalid interval")
     operations = {}
     native = {}
+    lead_settings = set()
     for event in mode.store.events_after(session["session_id"], turn["turn_id"], None):
         data = event["payload"]
         if event["kind"] == "collaboration.execution":
             operations[data["operation_id"]] = data
+        elif event["kind"] == "turn.started":
+            model, effort = data.get("lead_model_id"), data.get("lead_reasoning_effort")
+            known = all(isinstance(v, str) and v.strip() for v in (model, effort))
+            lead_settings.add((model, effort) if known else None)
         elif event["kind"] == "native_goal.status":
             native = data
     if (native.get("status") != "complete" or len(operations) > 32
@@ -172,13 +177,16 @@ def _run(mode, session, turn, squad):
     command = parse_native_goal_command(turn["message"])
     if not command or command.operation != "start" or not command.objective:
         raise ValueError("missing squad objective")
+    # Native goals may span several turns. Legacy, incomplete and mixed
+    # observations are useful history but cannot support a comparison.
+    lead = next(iter(lead_settings)) if len(lead_settings) == 1 else None
+    roster = sorted((m["agent_id"], m["role"]) for m in squad["members"])
     return {
         "task": _digest(command.objective),
         "id": _digest([session["session_id"],turn["turn_id"]]),
         "goal": session["goal_id"], "started": turn["started_at"], "seconds": round(end - start, 2),
         "version": squad["id"], "lead": usage, "budget_used": native.get("tokensUsed"),
-        "basis": _digest([turn["message"], settings["agent_id"], session.get("agent_model_id"),
-                          session.get("agent_reasoning_effort"), sorted((m["agent_id"], m["role"]) for m in squad["members"])]),
+        "basis": _digest([turn["message"], settings["agent_id"], *lead, roster]) if lead else None,
         "members": members,
     }
 

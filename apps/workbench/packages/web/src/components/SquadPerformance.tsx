@@ -39,7 +39,7 @@ function Run({run, field, reference}: {run: SquadRun; field: keyof UsageReading;
       <IconChevron size={16} open={expanded}/>
     </button>
     {expanded && <div className="gp-detail">
-      <small>{t('gp.version')} {run.version.slice(0,12)}　{reference ? t('gp.paired',reference) : t('gp.alone')}</small>
+      <small>{t('gp.version')} {run.version.slice(0,12)}　{reference ? t('gp.paired',reference) : t(run.basis ? 'gp.alone' : 'gp.unknownModel')}</small>
       <div><b>{t('gp.lead')}</b><span>{t('gp.budget')} {number(run.budget_used)}</span><b>{number(run.lead?.[field] ?? null)}</b></div>
       {run.members.map(m => <div key={m.agent}>
         <b>{m.agent}</b>

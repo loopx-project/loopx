@@ -996,6 +996,13 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
         def event_sink(kind: str, payload: dict[str, Any]) -> None:
             if kind == "turn.started" and payload.get("upstream_turn_id"):
+                # A later session model change cannot describe an earlier squad run.
+                if loopx_execution and native_request.get("squad") and isinstance(adapter, CodexAppServerAdapter):
+                    payload = {
+                        **payload,
+                        "lead_model_id": adapter.current_model_id,
+                        "lead_reasoning_effort": adapter.model_settings.get("agent_reasoning_effort"),
+                    }
                 # Bind even if stop won the starting race. This is identity
                 # evidence only: it must not revive an interrupting Core Turn.
                 self.store.update_turn(

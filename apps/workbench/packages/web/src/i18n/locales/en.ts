@@ -3164,6 +3164,7 @@ export const en: Messages = {
   'gp.sent': 'Lesson text sent',
   'gp.unknown': 'Delivery unverified',
   'gp.empty': 'No complete squad runs yet.',
+  'gp.unknownModel': 'Model or reasoning effort missing or inconsistent. Excluded from pairing.',
   'gp.alone': 'No matching pair',
   'gp.failed': 'Performance data unavailable. Refresh to retry.',
   'gp.explain': 'Up to 12 recent runs of this squad name. Coverage reflects checks exercised in accepted reports. Team tokens include lead and members. Missing measurements show —.',

@@ -27,6 +27,14 @@ test('session, identity and counter shape must match before showing any team met
   assert.equal(coverage(r),null);
 });
 
+test('runs without confirmed lead settings stay visible but cannot pair even with each other', () => {
+  const runs = [sample('on',true), sample('off',false)].map(r => ({...r, basis:null}));
+  const report = {ok:true,name:'qa',session_id:'session',skipped:0,truncated:false,runs};
+  assert.ok(isSquadReport(report,'session','qa'));
+  assert.deepEqual(pairRuns(runs),[]);
+  assert.deepEqual(pairRuns([runs[0],sample('other',false)]),[]);
+});
+
 test('a configured method must have been forwarded and compared against exactly one corresponding baseline', () => {
   const r = sample('one', true, 2), base = sample('base',false,1);
   assert.equal(pairRuns([r,base,sample('duplicate-condition',true)]).length,1);
