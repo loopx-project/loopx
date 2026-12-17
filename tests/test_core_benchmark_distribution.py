@@ -37,7 +37,14 @@ def core_python(tmp_path, wheels):
 
 
 def test_benchmark_wheel_owns_execution_and_keeps_the_catalog_in_core(wheels):
+    from loopx.capabilities.benchmark_toolkit.catalog_entry import BENCHMARK_TOOLKIT_STARTUP_MODULES
+
     with ZipFile(wheels[0]) as core, ZipFile(wheels[1]) as toolkit:
+        modules = {
+            name.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+            for name in toolkit.namelist() if name.startswith("loopx/") and name.endswith(".py")
+        }
+        assert set(BENCHMARK_TOOLKIT_STARTUP_MODULES) == modules
         assert not set(core.namelist()) & set(toolkit.namelist())
         assert "loopx/capabilities/benchmark_toolkit/catalog_entry.py" in core.namelist()
         assert "loopx/capabilities/benchmark_toolkit/four_arm_contract.py" in core.namelist()
@@ -222,3 +229,41 @@ print(json.dumps({{"member_path": str(Path(owner.locate_file(member)))}}))
     assert _run(core_python, [*root, "benchmark", "--help"], workspace).returncode == 0
     assert json.loads(_run(core_python, discover, workspace).stdout)["packs"] == []
     assert _python_json(core_python, workspace, _IDENTITY) == healthy_identity
+
+
+def test_toolkit_without_recorded_execution_modules_is_unavailable(core_python, wheels, tmp_path):
+    subprocess.run(
+        ["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
+        check=True, timeout=45,
+    )
+    paths = _python_json(core_python, tmp_path, """import json
+from importlib.metadata import distribution
+owner = distribution("loopx-capability-benchmark-toolkit")
+record, = [f for f in owner.files if f.name == "RECORD"]
+print(json.dumps([str(record.locate()), str(owner.locate_file(""))]))
+""")
+    record, site = map(Path, paths)
+    original = record.read_bytes()
+    detail = ["capability", "show", "benchmark-toolkit", "--format", "json"]
+    command = ["benchmark", "cost-attribution", "--help"]
+    for member in ("__init__.py", "cost_attribution.py", "integrity.py"):
+        relative = "loopx/capabilities/benchmark_toolkit/" + member
+        target = site / relative
+        backup = tmp_path / member
+        try:
+            record.write_bytes(b"".join(
+                line for line in original.splitlines(keepends=True)
+                if not line.startswith(relative.encode() + b",")
+            ))
+            assert record.read_bytes() != original
+            for remove_file in (False, True):
+                if remove_file:
+                    target.rename(backup)
+                state = json.loads(_run(core_python, detail, tmp_path).stdout)["capability"]["provider_state"]
+                assert state["installed"] and not state["ready"]
+                assert "install the matching" in _run(core_python, command, tmp_path, expected=2).stderr.lower()
+        finally:
+            if backup.exists():
+                backup.rename(target)
+            record.write_bytes(original)
+    assert _run(core_python, command, tmp_path).returncode == 0

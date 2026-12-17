@@ -178,6 +178,13 @@ def call(
         return {"returncode": 1, "stdout": "", "stderr": ""}
 
 
+def app_profile_ref(value: object) -> str:
+    profile = str(value or "").strip()
+    if not SAFE_PROFILE_PATTERN.fullmatch(profile):
+        raise ValueError("Lark App reference must be a safe lark-cli profile name")
+    return profile
+
+
 def profile_args(profile: str | None) -> list[str]:
     if not profile:
         return []

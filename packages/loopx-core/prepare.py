@@ -330,6 +330,18 @@ def prepare_cli_compat_source(output: Path, *, repository: Path = REPOSITORY) ->
     if not required <= set(sources):
         raise ValueError("the complete LoopX CLI source is required")
     output = _stage_source(output, repository, CLI_COMPAT_DISTRIBUTION, sources)
+    # Preserve argparse's exact choice order, including aliases. Inspect this
+    # checkout, never a previously installed CLI or its providers.
+    order = subprocess.check_output([sys.executable, "-I", "-S", "-c", """
+import argparse, json, sys
+sys.path.insert(0, ".")
+from loopx.cli import build_parser
+commands = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+print(json.dumps(list(commands.choices)))
+"""], cwd=repository)
+    (output / "loopx/cli-command-order.json").write_text(
+        json.dumps(json.loads(order)), encoding="ascii",
+    )
     _pin_release_dependencies(output, repository, SPLIT_RUNTIME_DISTRIBUTIONS)
     return output
 

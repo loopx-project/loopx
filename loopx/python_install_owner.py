@@ -11,6 +11,7 @@ import base64
 import csv
 import hashlib
 from dataclasses import dataclass
+from functools import cache
 from collections.abc import Callable
 from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution, distributions
 from importlib.util import find_spec
@@ -141,6 +142,27 @@ def inspect_cli_compatibility_distribution(
     return state
 
 
+def split_cli_command_order() -> tuple[str, ...]:
+    """Use only an intact wheel index. Older installations retain the full parser."""
+    try:
+        files = distribution(CLI_COMPAT_DISTRIBUTION).files or ()
+        for item in files:
+            if item.as_posix() != "loopx/cli-command-order.json":
+                continue
+            if item.hash is None or item.hash.mode != "sha256":
+                return ()
+            content = distribution_record_path(item).read_bytes()
+            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=")
+            if digest.decode("ascii") != item.hash.value:
+                return ()
+            names = json.loads(content)
+            if isinstance(names, list) and all(isinstance(n, str) and n for n in names):
+                return tuple(names)
+    except (OSError, PackageNotFoundError, ValueError, csv.Error):
+        pass
+    return ()
+
+
 def split_cli_compatibility_ready() -> bool:
     return bool(inspect_cli_compatibility_distribution()["ready"])
 
@@ -231,6 +253,9 @@ def distribution_recorded_files(installed: Distribution) -> list[tuple[str, Path
             )
             for item in installed.files
         ]
+    # csv accepts NULs, but a recorded path containing one cannot be resolved.
+    if "\x00" in record_text:
+        return None
     try:
         rows = list(csv.reader(record_text.splitlines()))
     except csv.Error:
@@ -340,7 +365,13 @@ def inspect_builtin_capability_distribution(
     editable = bool(editable_flag)
     entries = distribution_recorded_files(implementation)
     package_parent = Path(__file__).resolve().parent.parent
-    recorded = {path.resolve() for _name, path in entries or ()}
+    # RECORD, module origins and resources overlap. Resolve each exact spelling
+    # once per inspection so a later call still observes repairs and removals.
+    @cache
+    def resolved(name: str) -> Path:
+        return Path(name).resolve()
+
+    recorded = {resolved(str(path)) for _name, path in entries or ()}
     missing_recorded_assets: list[str] = []
     unowned_recorded_assets: list[str] = []
     if entries is None:
@@ -352,7 +383,7 @@ def inspect_builtin_capability_distribution(
             target = package_parent / name
             if ".." in Path(name).parts or target.is_symlink() or not target.is_file():
                 missing_recorded_assets.append(name)
-            elif path.resolve() != target.resolve():
+            elif resolved(str(path)) != resolved(str(target)):
                 unowned_recorded_assets.append(name)
 
     missing_modules: list[str] = []
@@ -362,7 +393,7 @@ def inspect_builtin_capability_distribution(
         if spec is None or spec.origin is None or not Path(spec.origin).is_file():
             missing_modules.append(module)
             continue
-        if Path(spec.origin).resolve() not in recorded:
+        if resolved(spec.origin) not in recorded:
             unowned_modules.append(module)
     missing_resources: list[str] = list(missing_recorded_assets)
     unowned_resources: list[str] = list(unowned_recorded_assets)
@@ -371,7 +402,7 @@ def inspect_builtin_capability_distribution(
         if target.is_symlink() or not target.is_file():
             if resource not in missing_resources:
                 missing_resources.append(resource)
-        elif target.resolve() not in recorded:
+        elif resolved(str(target)) not in recorded:
             if resource not in unowned_resources:
                 unowned_resources.append(resource)
 
