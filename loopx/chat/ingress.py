@@ -184,8 +184,10 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     ) -> dict[str, object]:
         return _matched_discovered_turn(session_id, client_id, path, fresh)
 
-    def turn_for_client(self, session_id: str, client_turn_id: str) -> dict[str, object] | None:
-        return _turn_for_client(self, session_id, client_turn_id)
+    def turn_for_client(
+        self, session_id: str, client_turn_id: str, *, observe_client: Callable[[str], None] | None = None,
+    ) -> dict[str, object] | None:
+        return _turn_for_client(self, session_id, client_turn_id, observe_client=observe_client)
 
     def runtime_activation_lock(self) -> AbstractContextManager[Path]:
         return chat_runtime_activation_lock(self.root.parent)
