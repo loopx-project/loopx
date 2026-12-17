@@ -171,6 +171,10 @@ def test_managed_opening_recovers_only_the_index_from_the_current_quota_file(tmp
     _, warm = deliver(2)
     assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
     index["pointers"][-1] = "/work/criteria/new/review/evidence"
+    index["pointers"] = [f"/other/changed/{item}/check/evidence" for item in range(2400)]
+    # Replacing most of the pointer list makes a delta more expensive than
+    # the current indexed opening. Both paths must recover the new values.
+    check_opening("changed", "start")
     reset = check_opening(3, "compacted")
     assert first != reset
     for i, unexpected in enumerate([{"future_gate": True}, {"coverage_confirmed": True},
