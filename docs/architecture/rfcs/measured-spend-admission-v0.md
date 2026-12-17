@@ -221,7 +221,13 @@ the interval-policy reduction rule.
    one Host launch: the quota owner hands out that permit atomically before the
    launch, and a replay whose permit was already issued is refused with
    `spend_launch_already_issued` while the hold stays reserved until settlement
-   or release evidence.
+   or release evidence. Before handing out the permit, the quota owner re-reads
+   the current applicable rules under the same lock and compares their scope
+   set, revisions, windows, units, amounts and modes with the snapshot saved by
+   the original admission. Any change refuses the launch with
+   `spend_launch_policy_changed` while replay still returns the original
+   admission receipt; a historical pending hold with no policy snapshot is
+   refused the same way.
 
 Window rollover ages out settled spend only. A reservation attached to an
 in-flight or unknown launch continues to consume headroom across windows until
@@ -333,7 +339,9 @@ All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
 - Typed reason codes: `spend_ceiling_exceeded`,
   `spend_measurement_unreadable`, `spend_price_unknown`,
   `spend_launch_bound_unit_mismatch`, `spend_launch_bound_unavailable`,
-  `spend_reservation_breach`, `spend_ceiling_conflict`.
+  `spend_launch_already_issued`, `spend_launch_policy_changed`,
+  `spend_reservation_terminal`, `spend_reservation_breach`,
+  `spend_ceiling_conflict`.
 - Operator actions: configure, preview, read, and release a reservation with a
   recorded cannot-spend attestation. No action releases a reservation by age.
 - Denials are idempotent and visible in the existing decision projection so

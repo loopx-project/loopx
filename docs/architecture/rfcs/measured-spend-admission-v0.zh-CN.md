@@ -166,6 +166,9 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
    只有预留仍处于 `reserved` 的重放才能再次启动；已结算、已释放或已超限的预留只作为历史
    回执返回，拒绝再次启动。一笔预留只授权一次 Host 启动：配额持有者在启动前原子发放该许可；
    许可已发放的重放返回 `spend_launch_already_issued` 并保留预留，直到结算或释放证据到达。
+   发放许可前，配额持有者在同一把锁内重读当前适用规则，并把规则范围集合、修订、窗口、单位、
+   额度与模式同原准入保存的快照核对；任何变化都以 `spend_launch_policy_changed` 拒绝启动，
+   重放仍返回原准入回执；缺少策略快照的历史待发预留也同样拒绝。
 
 窗口滚动只老化已结算花费。在途或状态不明启动的预留会跨窗口继续占用余量，直到终态证据
 到达；否则临近边界的启动可能在旧窗口花掉额度，而新窗口又拿同一份余量再放行一次。迟到的
@@ -251,8 +254,9 @@ M1 的声明是随启动器发行的 `loopx_host_bound_capability_v0` JSON 文�
   与最近一次拒绝原因。
 - 类型化原因码：`spend_ceiling_exceeded`、`spend_measurement_unreadable`、
   `spend_price_unknown`、`spend_launch_bound_unit_mismatch`、
-  `spend_launch_bound_unavailable`、`spend_reservation_breach`、
-  `spend_ceiling_conflict`。
+  `spend_launch_bound_unavailable`、`spend_launch_already_issued`、
+  `spend_launch_policy_changed`、`spend_reservation_terminal`、
+  `spend_reservation_breach`、`spend_ceiling_conflict`。
 - 运维动作：配置、预览、读取，以及附带无法再花费声明的预留释放。任何动作都不得按时间
   自动释放预留。
 - 拒绝幂等并出现在现有决策投影中，使下一次唤醒不会盲目撞同一堵墙。

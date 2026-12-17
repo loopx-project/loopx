@@ -36,6 +36,7 @@ export type SpendReason =
   | "spend_launch_bound_unavailable"
   | "spend_launch_bound_replay_mismatch"
   | "spend_launch_already_issued"
+  | "spend_launch_policy_changed"
   | "spend_reservation_terminal"
   | "unconfigured";
 
@@ -80,6 +81,10 @@ type Reservation = {
    * the same reservation for a second Host start even if the readback was
    * lost. Unknown historical records decode as `issued` (fail closed). */
   launch_dispatch: "pending" | "issued";
+  /** The exact ceiling rule set the admission was evaluated against. A pending
+   * permit is only valid while this snapshot still matches the current rules;
+   * a policy change between admit and launch requires a fresh admission. */
+  launch_policy: Record<string, RuleBinding> | null;
 };
 type Store = {
   schema_version: typeof SPEND_CEILING_SCHEMA;
@@ -155,6 +160,7 @@ const SPEND_REASONS = [
   "spend_launch_bound_unavailable",
   "spend_launch_bound_replay_mismatch",
   "spend_launch_already_issued",
+  "spend_launch_policy_changed",
   "spend_reservation_terminal",
   "unconfigured",
 ] as const;
@@ -324,6 +330,39 @@ function ruleBindings(value: unknown): Record<string, RuleBinding> | null {
   return out;
 }
 
+function snapshotRuleBindings(rules: Rule[]): Record<string, RuleBinding> {
+  const out: Record<string, RuleBinding> = {};
+  for (const rule of rules) {
+    out[rule.agent_id ?? ""] = {
+      revision: rule.revision,
+      window: rule.window,
+      unit: rule.unit,
+      amount: rule.amount,
+      mode: rule.mode,
+    };
+  }
+  return out;
+}
+
+function sameRuleBindings(
+  left: Record<string, RuleBinding>,
+  right: Record<string, RuleBinding>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(key => {
+    const a = left[key];
+    const b = right[key];
+    return b !== undefined
+      && a.revision === b.revision
+      && a.window === b.window
+      && a.unit === b.unit
+      && a.amount === b.amount
+      && a.mode === b.mode;
+  });
+}
+
 function assertRuleBindings(
   bindings: Record<string, RuleBinding> | null,
   rules: Rule[],
@@ -416,6 +455,10 @@ function decode(value: unknown, goal: string): Store {
       launch_dispatch: r.launch_dispatch === undefined ? "issued"
         : requireStringLiteral(r.launch_dispatch, ["pending", "issued"] as const,
           "launch_dispatch"),
+      // A reservation written before this snapshot cannot prove which policy
+      // it was admitted against, so begin_launch refuses it (fail closed).
+      launch_policy: r.launch_policy == null
+        ? null : ruleBindings(r.launch_policy),
     };
   });
   return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations,
@@ -586,6 +629,7 @@ const REASON_PRECEDENCE: SpendReason[] = [
   "spend_launch_bound_unavailable",
   "spend_launch_bound_replay_mismatch",
   "spend_launch_already_issued",
+  "spend_launch_policy_changed",
   "spend_reservation_terminal",
   "spend_ceiling_exceeded",
 ];
@@ -877,6 +921,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         decision,
         launch_binding: bounded && bound ? {...bound, advisory: false} : null,
         launch_dispatch: "pending",
+        launch_policy: snapshotRuleBindings(rules),
       };
       store.reservations = [...store.reservations, reservation];
       await atomicWriteJson(path, store);
@@ -899,6 +944,19 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         // arrived. Refusing here keeps the one-launch-per-hold invariant.
         return {...projection(store, s), launch_allowed: false,
           reason_code: "spend_launch_already_issued",
+          reservation: reservationView(reservation)};
+      }
+      const currentPolicy = snapshotRuleBindings(
+        applicableSpendRules(store.rules, reservation.agent_id));
+      if (reservation.launch_policy === null
+        || Object.keys(reservation.launch_policy).length === 0
+        || !sameRuleBindings(reservation.launch_policy, currentPolicy)) {
+        // A replay keeps the original admission receipt, but the policy that
+        // admission was graded against no longer holds. Especially, a soft
+        // admission made while rules were soft must not launch after they
+        // become hard with no executable bound. The caller must re-admit.
+        return {...projection(store, s), launch_allowed: false,
+          reason_code: "spend_launch_policy_changed",
           reservation: reservationView(reservation)};
       }
       reservation.launch_dispatch = "issued";
