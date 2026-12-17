@@ -7,7 +7,7 @@ import pytest
 
 from loopx.control_plane.turn_driver.host_failure import (
     BuiltInHostError, build_host_failure_record, host_failure_retry_available,
-    normalize_host_failure_record,
+    classify_host_runner_exception, normalize_host_failure_record,
 )
 
 
@@ -111,6 +111,79 @@ def test_native_observation_keeps_scope_truth_encoding_and_private_receipt_field
         "not_before": 160 if kind == "provider_capacity" else 100}
     assert "private-provider-sentinel" not in json.dumps(observed)
     assert (receipt, attempt) == before
+
+
+def test_host_runner_classifies_chat_agent_errors_without_leaking_private_text():
+    from loopx.chat_agent import CodexChatTimeoutError
+    from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaClientError
+    from loopx.control_plane.turn_driver.executor import _run_host_runner
+    from loopx.hosts.errors import CodexChatAgentError
+
+    session_err = CodexChatAgentError(
+        "Ark Managed Agent reported session error (model_request_failed_error): private-provider-sentinel /secret/path",
+        error_code="ark_ma_session_error",
+        gate=None,
+    )
+    obs_overloaded = _run_host_runner({}, runner=lambda _req: (_ for _ in ()).throw(session_err))
+    assert obs_overloaded == {
+        "ok": False,
+        "reason": "CodexChatAgentError:ark_ma_session_error:model_request_failed_error",
+        "returncode": None,
+        "failure_kind": "provider_overloaded",
+    }
+    assert "private-provider-sentinel" not in obs_overloaded["reason"]
+    assert build_host_failure_record(obs_overloaded["failure_kind"], attempt=1)["retryable"] is True
+
+    auth_err = CodexChatAgentError(
+        "Ark Managed Agent reported session error (authentication_error): secret-key-leak",
+        error_code="ark_ma_session_error",
+        gate=None,
+    )
+    obs_auth = _run_host_runner({}, runner=lambda _req: (_ for _ in ()).throw(auth_err))
+    assert obs_auth["failure_kind"] == "auth_failed"
+    assert "secret-key-leak" not in obs_auth["reason"]
+    assert build_host_failure_record(obs_auth["failure_kind"], attempt=1)["retryable"] is False
+
+    unlisted_err = CodexChatAgentError(
+        "Ark Managed Agent reported session error (private_custom_token): secret-body",
+        error_code="ark_ma_session_error",
+        gate=None,
+    )
+    obs_unlisted = _run_host_runner({}, runner=lambda _req: (_ for _ in ()).throw(unlisted_err))
+    assert obs_unlisted["reason"] == "CodexChatAgentError:ark_ma_session_error"
+    assert obs_unlisted["failure_kind"] == "unknown"
+    assert "private_custom_token" not in obs_unlisted["reason"]
+
+    timeout_err = CodexChatTimeoutError("private-timeout-detail", gate=None)
+    obs_timeout = _run_host_runner({}, runner=lambda _req: (_ for _ in ()).throw(timeout_err))
+    assert obs_timeout["failure_kind"] == "executor_timeout"
+    assert "private-timeout-detail" not in obs_timeout["reason"]
+
+    try:
+        try:
+            raise ArkMaClientError("private-http-detail", failure_kind="executor_timeout")
+        except ArkMaClientError as cause:
+            raise CodexChatAgentError(
+                "Ark Managed Agent turn failed: private-http-detail",
+                error_code="ark_ma_turn_failed",
+                gate=None,
+            ) from cause
+    except CodexChatAgentError as chained:
+        reason, kind = classify_host_runner_exception(chained)
+        assert reason == "CodexChatAgentError:ark_ma_turn_failed"
+        assert kind == "executor_timeout"
+        assert "private-http-detail" not in reason
+
+    obs_generic = _run_host_runner(
+        {},
+        runner=lambda _req: (_ for _ in ()).throw(RuntimeError("private-runtime-secret")),
+    )
+    assert obs_generic == {
+        "ok": False,
+        "reason": "RuntimeError",
+        "returncode": None,
+        "failure_kind": "unknown",
+    }
 
 
 def test_confirmed_native_success_does_not_require_later_failure_facts():

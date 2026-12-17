@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+import re
 from typing import Any
 
 from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
@@ -28,6 +29,47 @@ HOST_FAILURE_KINDS = frozenset(
         "unknown",
     }
 )
+_SAFE_ERROR_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_ARK_MA_SESSION_ERROR_RE = re.compile(
+    r"^Ark Managed Agent reported session error \(([A-Za-z0-9_.-]{1,64})\):"
+)
+_CHAT_ERROR_CODE_FAILURE_KINDS: dict[str, str] = {
+    "agent_endpoint_unavailable": "contract_rejected",
+    "ark_ma_not_configured": "contract_rejected",
+    "ark_ma_transport_not_configured": "contract_rejected",
+    "native_goal_adapter_mismatch": "contract_rejected",
+    "session_closed": "session_missing",
+    "session_not_found": "session_missing",
+    "transport_disconnected": "transport_lost",
+}
+_ARK_MA_TERMINAL_ERROR_FAILURE_KINDS: dict[str, str] = {
+    "auth_failed": "auth_failed",
+    "authentication_error": "auth_failed",
+    "bad_gateway": "provider_overloaded",
+    "billing_error": "quota_exhausted",
+    "capacity_exhausted": "provider_capacity",
+    "deadline_exceeded": "executor_timeout",
+    "forbidden": "auth_failed",
+    "gateway_timeout": "executor_timeout",
+    "insufficient_quota": "quota_exhausted",
+    "internal_server_error": "provider_overloaded",
+    "model_request_failed_error": "provider_overloaded",
+    "overloaded_error": "provider_overloaded",
+    "permission_error": "auth_failed",
+    "provider_capacity": "provider_capacity",
+    "provider_overloaded": "provider_overloaded",
+    "quota_exhausted": "quota_exhausted",
+    "rate_limit_error": "rate_limited",
+    "rate_limited": "rate_limited",
+    "request_timeout": "executor_timeout",
+    "service_unavailable": "provider_overloaded",
+    "session_closed": "session_missing",
+    "session_not_found": "session_missing",
+    "timeout_error": "executor_timeout",
+    "too_many_requests": "rate_limited",
+    "unauthorized": "auth_failed",
+    "upstream_error": "provider_overloaded",
+}
 class BuiltInHostError(RuntimeError):
     """A public-safe built-in host failure classification."""
 
@@ -235,3 +277,53 @@ def project_host_failure(journal: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(failure, Mapping)
         else {}
     )
+
+
+def _causal_failure_kind(exc: BaseException) -> str | None:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    for _ in range(4):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        candidate = getattr(current, "failure_kind", None)
+        if isinstance(candidate, str) and candidate in HOST_FAILURE_KINDS and candidate != "unknown":
+            return candidate
+        next_exc = current.__cause__ if current.__cause__ is not None else current.__context__
+        current = next_exc if isinstance(next_exc, BaseException) else None
+    return None
+
+
+def classify_host_runner_exception(exc: BaseException) -> tuple[str, str]:
+    """Classify a host-runner exception into a public-safe (reason, failure_kind) pair."""
+    if isinstance(exc, BuiltInHostError):
+        return exc.reason, exc.failure_kind
+    exc_name = type(exc).__name__
+    causal_kind = _causal_failure_kind(exc)
+    raw_code = getattr(exc, "error_code", None)
+    safe_code = (
+        raw_code.strip().lower()
+        if isinstance(raw_code, str) and _SAFE_ERROR_TOKEN_RE.fullmatch(raw_code.strip().lower())
+        else None
+    )
+    is_timeout = (
+        isinstance(exc, TimeoutError)
+        or exc_name == "CodexChatTimeoutError"
+        or getattr(exc, "native_routing_timeout", False) is True
+    )
+    if safe_code == "ark_ma_session_error":
+        match = _ARK_MA_SESSION_ERROR_RE.match(str(exc))
+        if match is not None:
+            terminal_token = match.group(1).lower()
+            mapped_terminal = _ARK_MA_TERMINAL_ERROR_FAILURE_KINDS.get(terminal_token)
+            if mapped_terminal is not None:
+                return f"{exc_name}:{safe_code}:{terminal_token}", mapped_terminal
+        return f"{exc_name}:{safe_code}", causal_kind or ("executor_timeout" if is_timeout else "unknown")
+    reason = f"{exc_name}:{safe_code}" if safe_code is not None else exc_name
+    if causal_kind is not None:
+        return reason, causal_kind
+    if is_timeout:
+        return reason, "executor_timeout"
+    if safe_code is not None and safe_code in _CHAT_ERROR_CODE_FAILURE_KINDS:
+        return reason, _CHAT_ERROR_CODE_FAILURE_KINDS[safe_code]
+    return reason, "unknown"

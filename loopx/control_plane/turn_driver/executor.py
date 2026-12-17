@@ -81,6 +81,7 @@ from .host_binding import (
 from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
+    classify_host_runner_exception,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
 )
@@ -848,7 +849,13 @@ def _run_host_runner(
     except FirstPartyHostRuntimeRejected:
         raise
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
-        return {"ok": False, "reason": type(exc).__name__, "returncode": None}
+        reason, failure_kind = classify_host_runner_exception(exc)
+        return {
+            "ok": False,
+            "reason": reason,
+            "returncode": None,
+            "failure_kind": failure_kind,
+        }
     if not isinstance(value, dict):
         return {"ok": False, "reason": "built-in host result must be one JSON object"}
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(
