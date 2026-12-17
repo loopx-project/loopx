@@ -6,7 +6,6 @@ from typing import Any
 from ...command_invocation import loopx_cli_argv
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
-from .contract import expand_semantic_preference_path
 
 _AGENT_PREFERENCE_FLAG_NAMES = {
     "execute": "--execute",
@@ -48,6 +47,7 @@ def agent_preferences(*, registry_path: Path, runtime_root: Path, goal_id: str,
     if not goal or not goal.get("repo") or not goal.get("state_file"):
         raise ValueError("Agent preferences require a registered Goal with a project and state file")
     from ...paths import registry_project_root
+    from .contract import expand_semantic_preference_path
     project = expand_semantic_preference_path(str(goal["repo"]), label="goal repo")
     state_file = _require_non_blank_text(str(goal["state_file"]), "goal state_file")
     if not project.is_absolute():
@@ -171,6 +171,7 @@ def register_agent_preference_commands(commands, add_format):
 def handle_agent_preferences(args, *, registry_path, runtime_root_arg):
     from ...history import load_registry
     from ...paths import resolve_runtime_root
+    from .contract import expand_semantic_preference_path
     action = args.agent_preference_action
     for attr in _DISALLOWED_ACTION_FLAGS.get(action, ()):
         value = getattr(args, attr, None)
