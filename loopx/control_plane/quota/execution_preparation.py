@@ -71,6 +71,7 @@ def project_selected_todo_execution_preparation(
     registry_path: Path | None = None,
     workspace_path: Path | None = None,
     unbound_turn_instance_id: str | None = None,
+    unbound_preview: bool = False,
 ) -> dict[str, Any] | None:
     """Read the selected Todo's canonical lease and project one preparation step.
 
@@ -98,7 +99,7 @@ def project_selected_todo_execution_preparation(
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         facts = _unavailable_facts(goal_id=goal_id, todo_id=todo_id, agent_id=safe_agent_id)
-    if unbound_turn_instance_id is not None:
+    if unbound_preview or unbound_turn_instance_id is not None:
         facts["unbound_turn_instance_id"] = unbound_turn_instance_id
     return _project_execution_facts(facts)
 
@@ -811,6 +812,7 @@ def apply_selected_todo_execution_preparation(
     recommendation: dict[str, Any] | None = None,
     receipt_bound: bool = False,
     unbound_turn_instance_id: str | None = None,
+    unbound_preview: bool = False,
 ) -> None:
     selected = payload.get("selected_todo")
     fallback = payload.get("scoped_user_gate_fallback")
@@ -858,6 +860,7 @@ def apply_selected_todo_execution_preparation(
         registry_path=Path(raw_registry) if isinstance(raw_registry, str) and raw_registry else None,
         workspace_path=workspace_path,
         unbound_turn_instance_id=unbound_turn_instance_id,
+        unbound_preview=unbound_preview,
     )
     # Existing receipt-bound recovery predates this projection and may be
     # reconstructed without canonical lease authority in synthetic/legacy

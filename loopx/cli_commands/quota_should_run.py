@@ -478,10 +478,8 @@ def execute_quota_should_run(
     execution.heartbeat_receipt_existing = action_selection.receipt
     execution.heartbeat_receipt_existing_status = "replayed"
     execution.heartbeat_receipt_existing_appended = False
-    mutable_should_run = (
-        not getattr(args, "dry_run", False)
-        and not getattr(args, "scheduler_observation", False)
-    )
+    preview = bool(getattr(args, "dry_run", False))
+    mutable_should_run = not preview and not getattr(args, "scheduler_observation", False)
     if (
         mutable_should_run
         and heartbeat_turn_id
@@ -515,6 +513,7 @@ def execute_quota_should_run(
         **({"workspace_path": guard_workspace} if guard_workspace is not None else {}),
         "inline_goal_source": complete_context,
         "available_capabilities": args.available_capabilities,
+        "quota_preview": preview,
         "include_scheduler_detail": "scheduler" in detail_sections,
         "include_agent_todo_detail": "agent-todos" in detail_sections,
         "codex_app_current_rrule": args.app_automation_current_rrule,

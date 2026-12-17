@@ -869,9 +869,13 @@ def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, 
         guard = cli(runtime, "quota", "should-run", "--goal-id", owner["goal_id"], "--agent-id", agent,
                     "--runtime-profile", "codex_app_heartbeat", "--context-delivery", "off",
                     "--turn-instance-id", f"independent-{wake}")
-        assert not guard["should_run"] and not guard["normal_delivery_allowed"]
-        assert not guard["interaction_contract"]["agent_channel"]["delivery_allowed"]
-        assert "lease_proof" not in (guard.get("execution_preparation") or {})
+        dry_run = cli(runtime, "quota", "should-run", "--goal-id", owner["goal_id"], "--agent-id", agent,
+                      "--context-delivery", "off", "--dry-run")
+        _, preview = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
+        for decision in (guard, dry_run, preview):
+            assert not decision["should_run"] and not decision["normal_delivery_allowed"]
+            assert not decision["interaction_contract"]["agent_channel"]["delivery_allowed"]
+            assert "lease_proof" not in (decision.get("execution_preparation") or {})
         assert continuation.advance_idle_session(service, actor) is None
     assert capture.read_bytes() == before
     assert cli(runtime, "task-lease", "inspect", *target)["lease"] == original
@@ -881,3 +885,5 @@ def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, 
     assert task_turn and not task_turn["client_turn_id"].endswith(".precommit-retry")
     result = finish(runtime, task_turn)["response"]["native_loopx"]
     assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    starts = [json.loads(row)["method"] for row in capture.read_bytes()[len(before):].splitlines()]
+    assert starts.count("turn/start") == 1
