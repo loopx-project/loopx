@@ -159,7 +159,7 @@ def resolve_fresh_turn(
                 raise ValueError("The agent's choice no longer matches the current Turn")
             if native_selector and not native_selector.allows(selected):
                 choice.todo_id = None
-                raise TurnChoiceRequired(decision, args.turn_instance_id)
+                raise TurnChoiceRequired(decision, args.turn_instance_id, automatic=bool(native_selector.automatic_ids))
             # Retain a new agent thread before the claim can commit without
             # an acknowledgement. Never replace a prior or explicit fresh session.
             if codex_choice is not None and args.iteration_context == "resume" and codex_choice.previous_binding is None:
@@ -196,7 +196,7 @@ def _native_choice(
     except (TypeError, ValueError, RecursionError):
         # No task was bound. Preserve the same open-choice contract for a
         # bounded retry, without reflecting untrusted answers into diagnostics.
-        raise TurnChoiceRequired(decision, turn_instance_id) from None
+        raise TurnChoiceRequired(decision, turn_instance_id, automatic=bool(selector.automatic_ids)) from None
 
 
 def _selection_admission(
