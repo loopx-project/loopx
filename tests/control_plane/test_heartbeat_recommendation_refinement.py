@@ -3,31 +3,19 @@ from __future__ import annotations
 import pytest
 
 from loopx.control_plane.quota.heartbeat_recommendation import (
-    refine_heartbeat_recommendation,
+    build_heartbeat_recommendation,
 )
-
-BASE_RECOMMENDATION = {
-    "source": "quota.should-run",
-    "recommended_mode": "steering_audit_then_one_step",
-    "notify": "DONT_NOTIFY",
-    "reason": "base recommendation",
-    "spend_policy": "spend after validated writeback",
-}
 
 
 def _refine(**overrides: object) -> dict[str, object]:
-    values: dict[str, object] = {
-        "recommendation": BASE_RECOMMENDATION,
-        "should_run": True,
-        "capability_gate": None,
-        "capability_monitor_fallback": None,
-        "workspace_guard": None,
-        "automation_prompt_upgrade": None,
-        "automation_prompt_upgrade_required": False,
-        "blocked_priority_fallback": None,
-    }
+    # Drive the same single packet as quota should-run, including the base choice.
+    values = dict(
+        goal_id="example", state="eligible", should_run=True, user_todo_summary=None,
+        agent_todo_summary={"open_count": 1}, select_replan_obligation=False,
+        work_lane_contract={"lane": "advancement", "must_attempt_work": True},
+    )
     values.update(overrides)
-    return refine_heartbeat_recommendation(**values)  # type: ignore[arg-type]
+    return build_heartbeat_recommendation({}, **values)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -58,7 +46,8 @@ def test_monitor_fallback_preserves_base_recommendation() -> None:
         capability_monitor_fallback={"selected": True},
     )
 
-    assert recommendation == BASE_RECOMMENDATION
+    assert recommendation["recommended_mode"] == "steering_audit_then_one_step"
+    assert recommendation == _refine()
 
 
 def test_automation_upgrade_overrides_workspace_and_capability_guidance() -> None:
