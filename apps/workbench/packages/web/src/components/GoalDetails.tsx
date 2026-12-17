@@ -649,7 +649,9 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         onRenameGoal={rename}
         onNewConversation={onNewConversation}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
-          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
+          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl,
+            cadence: { api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread, machineAvailable },
+            onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
         feedback={feedback}
         onClassic={() => switchSurface(false)}

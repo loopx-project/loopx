@@ -1024,6 +1024,10 @@ export const ja: Messages = {
   'time.minutesAgo': (n: number) => `${n} 分前`,
   'time.hoursAgo': (n: number) => `${n} 時間前`,
   'time.daysAgo': (n: number) => `${n} 日前`,
+  'time.soon': 'まもなく',
+  'time.inMinutes': (n: number) => `${n} 分後`,
+  'time.inHours': (n: number) => `${n} 時間後`,
+  'time.inDays': (n: number) => `${n} 日後`,
 
   // Terminal sessions to import
   'sessions.untitled': (folder: string) => `${folder} の無題のセッション`,
@@ -3106,11 +3110,12 @@ export const ja: Messages = {
   'loopx.vitalAgentTodos': 'Agent のタスク',
   'loopx.vitalDone': '完了',
   'loopx.vitalWaitingOn': '待ち相手',
-  'loopx.sinceLine': (done: number, decisions: number, blocked: number) => {
+  'loopx.sinceLine': (done: number, decisions: number, blocked: number, results: number) => {
     const parts: string[] = [];
     if (done) parts.push(`新しく完了 ${done}`);
     if (decisions) parts.push(`新しい決定 ${decisions}`);
     if (blocked) parts.push(`新しくブロック ${blocked}`);
+    if (results) parts.push(`結果 ${results} 件`);
     return `前回見てから：${parts.join('、')}`;
   },
   'loopx.objective': '目標',
@@ -3687,6 +3692,22 @@ export const ja: Messages = {
   'loopx.home.live': 'A2UI 標準表示 · 最新データ連携',
   'loopx.home.redraw': '表示を更新',
   'loopx.home.refresh': '入れ替え',
+  'loopx.pulse.label': '長期実行の状態',
+  'loopx.pulse.autoRunning': '自動推進中',
+  'loopx.pulse.autoQueued': '自動ターン待機中',
+  'loopx.pulse.autoTurns': (n: number) => `自動継続 ${n} 回`,
+  'loopx.pulse.autoIdle': '自動ターンはまだありません',
+  'loopx.pulse.noMonitors': '定期モニターなし',
+  'loopx.pulse.monitorsUnscheduled': 'モニター未スケジュール',
+  'loopx.pulse.monitorsDue': (n: number) => n === 1 ? 'モニター期限到達' : `${n} 件のモニターが期限到達`,
+  'loopx.pulse.monitorsDuePartial': (n: number) => n === 1 ? '少なくとも 1 件のモニターが期限到達' : `少なくとも ${n} 件のモニターが期限到達`,
+  'loopx.pulse.monitorsPartial': 'モニター一覧をすべて読み取れていません',
+  'loopx.pulse.monitorsPartialHelp': '今回の Core 読み取りではモニターをすべて取得できませんでした。ここには読み取れた項目のみ表示します。',
+  'loopx.pulse.openTasks': 'タスクページで全件を見る',
+  'loopx.pulse.nextMonitor': (when: string) => `次回モニター ${when}`,
+  'loopx.pulse.allMonitors': (n: number) => `全 ${n} 件のモニターを見る`,
+  'loopx.pulse.addMonitor': '定期モニターを追加',
+  'loopx.pulse.addMonitorPrompt': 'この Goal に定期モニターを追加してください。重要な進捗と停止要因を周期的に確認し、実質的な変化がなければ静かにしています。',
   'loopx.home.turn': (n: number) => `第 ${n} 回`,
   'loopx.home.remaining': (n: number) => `予算残り ${n}%`,
   'loopx.home.monitoring': '計測とワークサーフェスの操作',
@@ -3925,6 +3946,8 @@ export const ja: Messages = {
   'loopx.original.autoContinue': '自動継続',
   'loopx.original.autoContinueOn': '自動継続オン',
   'loopx.original.autoContinueOff': '自動継続オフ',
+  'loopx.original.autoContinueOnShort': '自動継続',
+  'loopx.original.autoContinueOffShort': '継続停止',
   'loopx.original.steer': '実行中に指示',
   'loopx.original.imagesUnavailable': '現在画像を送信できません。画像を削除するとテキストを送信できます。',
   'loopx.original.imageBudget': '1 件のメッセージに添付できる画像は合計 12 MB までです。',
@@ -4512,6 +4535,7 @@ export const ja: Messages = {
   'loopx.handoff.adaptive': '目標のスケジュールに従う',
   'loopx.handoff.minimum': (duration: string) => '最小間隔 ' + duration,
   'loopx.handoff.earliest': (time: string) => '次回実行可能日時 ' + time,
+  'loopx.handoff.nextWakePrefix': '次回',
   'loopx.handoff.cadenceError': '目標の実行間隔を確認できません。再試行してください。',
   'loopx.handoff.activationError': '元のセッションは停止しました。引き継ぎを続けて自動再開の状態を確認してください。',
   'loopx.handoff.preparationError': '作業場所または継続条件を確認できません。目標のリポジトリを確認し、再試行してください。',
@@ -5537,6 +5561,11 @@ export const ja: Messages = {
   'a2ui.synth.openWorkPartial': (shown: number, total: number) => `未完了の作業 · ${shown}／${total} 件表示`,
   'a2ui.synth.monitors': '定期監視',
   'loopx.cadence.title': '自動実行の間隔',
+  'loopx.cadence.presets': 'クイック間隔',
+  'loopx.cadence.presetMinutes': (n: number) => `${n} 分`,
+  'loopx.cadence.presetHours': (n: number) => `${n} 時間`,
+  'loopx.cadence.unlimited': '制限なし',
+  'loopx.cadence.about': '間隔の説明',
   'loopx.cadence.boundary': 'Agent ごとに適用されます。管理対象 Turn は開始前に確認し、他のホストは推奨間隔のみです。予定や次回実行時刻を保証せず、手動実行とより厳しい Agent ルールは変えません。',
   'loopx.cadence.absent': 'Goal の間隔は未設定です。',
   'loopx.cadence.zero': 'Goal の間隔は明示的に 0（制限なし）です。',
