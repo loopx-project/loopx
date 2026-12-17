@@ -144,6 +144,54 @@ def _routed_inbox_instruction(
     )
 
 
+def _select_bounded_routed_items(
+    static_items: Sequence[dict[str, Any]],
+    joined_items: Sequence[dict[str, Any]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Select up to ``limit`` items without letting one noisy joined group starve other routes."""
+    cap = max(1, min(int(limit), 100))
+
+    def _chrono_key(item: Mapping[str, Any]) -> tuple[str, str]:
+        return (str(item.get("create_time") or ""), str(item.get("message_id") or ""))
+
+    priority_items = sorted(
+        [
+            *static_items,
+            *(item for item in joined_items if item.get("outbound_reply_allowed") is True),
+        ],
+        key=_chrono_key,
+    )
+    selected: list[dict[str, Any]] = priority_items[:cap]
+    remaining = cap - len(selected)
+    if remaining > 0:
+        by_route: dict[str, list[dict[str, Any]]] = {}
+        for item in joined_items:
+            if item.get("outbound_reply_allowed") is True:
+                continue
+            by_route.setdefault(str(item.get("route_key") or ""), []).append(item)
+        for queue in by_route.values():
+            queue.sort(key=_chrono_key)
+        route_order = sorted(by_route, key=lambda rk: _chrono_key(by_route[rk][0]))
+        round_idx = 0
+        while remaining > 0:
+            progressed = False
+            for rk in route_order:
+                queue = by_route[rk]
+                if round_idx < len(queue):
+                    selected.append(queue[round_idx])
+                    remaining -= 1
+                    progressed = True
+                    if remaining == 0:
+                        break
+            if not progressed:
+                break
+            round_idx += 1
+    selected.sort(key=_chrono_key)
+    return selected
+
+
 def inspect_routed_lark_event_inbox(
     *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
@@ -158,7 +206,8 @@ def inspect_routed_lark_event_inbox(
             material_only=material_only,
         )
     root, routes = _collector_routes(project=project, config_path=config_path)
-    items: list[dict[str, Any]] = []
+    static_items: list[dict[str, Any]] = []
+    joined_items: list[dict[str, Any]] = []
     statuses: list[dict[str, Any]] = []
     joined_routes: list[dict[str, Any]] = []
     joined_statuses: list[dict[str, Any]] = []
@@ -181,7 +230,7 @@ def inspect_routed_lark_event_inbox(
                     )
                 if isinstance(guidance, Mapping):
                     item["reply_guidance"] = dict(guidance)
-                items.append(item)
+                static_items.append(item)
     if not material_only:
         joined_routes = list_joined_chat_routes(project=root, config_path=config_path)
         for dyn in joined_routes:
@@ -237,15 +286,9 @@ def inspect_routed_lark_event_inbox(
                                 "outbound reply requires Owner speak-grant approval."
                             ),
                         }
-                    items.append(item)
+                    joined_items.append(item)
     all_statuses = [*statuses, *joined_statuses]
-    items.sort(
-        key=lambda item: (
-            str(item.get("create_time") or ""),
-            str(item.get("message_id") or ""),
-        )
-    )
-    bounded = items[: max(1, min(int(limit), 100))]
+    bounded = _select_bounded_routed_items(static_items, joined_items, limit=limit)
     pending_count = sum(int(status.get("pending_count") or 0) for status in all_statuses)
     joined_pending_count = sum(
         int(status.get("pending_count") or 0) for status in joined_statuses

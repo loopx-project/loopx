@@ -555,3 +555,59 @@ def test_cli_drain_settle_and_fail_closed_reply_for_observe_only_joined_chat(
 
     rc_drain2, out_drain2 = _run_cli(["lark-inbox", "drain", "--goal-id", goal_id, "--limit", "20"])
     assert rc_drain2 == 0 and out_drain2["pending_count"] == 0
+
+
+def test_noisy_observe_only_joined_chat_cannot_starve_primary_or_other_joined_chats(
+    tmp_path: Path,
+) -> None:
+    """Fair-share bounded drain guarantees static routes and quieter joined chats are not starved by one noisy chat."""
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project, turn_start_sync_enabled=False)
+
+    noisy_chat = "oc_noisychat00001"
+    quiet_chat = "oc_quietchat00001"
+    events: list[dict[str, Any]] = [
+        {
+            "event_id": f"evt_noisy_{idx:03d}",
+            "message_id": f"om_noisy_{idx:06d}",
+            "chat_id": noisy_chat,
+            "create_time": str(1734005000000 + idx * 1000),
+            "sender_type": "user",
+            "sender_id": "ou_member_noisy1",
+            "content": json.dumps({"text": f"Noisy chat message {idx}"}),
+            "mentions": [],
+        }
+        for idx in range(25)
+    ]
+    # Newer messages in primary static route and a second quieter joined chat must still surface in limit=5!
+    events.extend(
+        [
+            {
+                "event_id": "evt_primary_new1",
+                "message_id": "om_primary_new001",
+                "chat_id": "oc_primarychat001",
+                "create_time": "1734009001000",
+                "sender_type": "user",
+                "sender_id": "ou_member_prim01",
+                "content": json.dumps({"text": "Fresh primary route message"}),
+                "mentions": [],
+            },
+            {
+                "event_id": "evt_quiet_new001",
+                "message_id": "om_quiet_new0001",
+                "chat_id": quiet_chat,
+                "create_time": "1734009002000",
+                "sender_type": "user",
+                "sender_id": "ou_member_quiet1",
+                "content": json.dumps({"text": "Fresh quiet joined chat message"}),
+                "mentions": [],
+            },
+        ]
+    )
+    _run_collector_events(tmp_path, project, cfg, events)
+
+    drained = inspect_routed_lark_event_inbox(project=project, config_path=cfg, limit=5)
+    returned_ids = {item["message_id"] for item in drained["items"]}
+    assert len(drained["items"]) == 5
+    assert "om_primary_new001" in returned_ids
+    assert "om_quiet_new0001" in returned_ids
