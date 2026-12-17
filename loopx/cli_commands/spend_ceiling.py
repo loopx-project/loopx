@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,8 @@ from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_f
 from ..control_plane.quota.usage_summary import build_usage_summary
 from ..control_plane.runtime.time import now_utc, parse_timestamp
 from ..history import load_index_snapshot, load_registry
-from ..paths import resolve_runtime_root
+from ..paths import resolve_runtime_root, validate_goal_id_path_segment
+from ..registry import validated_registry_goals
 
 _LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
     {QUOTA_SLOT_SPENT_CLASSIFICATION, QUOTA_SLOT_VOIDED_CLASSIFICATION}
@@ -430,6 +432,145 @@ def register_spend_ceiling_command(subparsers: Any, add_format: Any) -> None:
     p.add_argument("--launch-bound-readback-id", help="Readback proving the bound was applied.")
 
 
+def _validate_finite_float(flag: str, value: float | None) -> None:
+    if value is not None and not math.isfinite(value):
+        raise ValueError(f"{flag} must be a finite number")
+
+
+def _resolve_spend_ceiling_target(
+    registry_path: Path,
+    goal_id_arg: str,
+    runtime_root_arg: str | None,
+) -> tuple[str, Path]:
+    if not isinstance(goal_id_arg, str) or not goal_id_arg.strip():
+        raise ValueError("goal id is required")
+    if goal_id_arg != goal_id_arg.strip():
+        raise ValueError("goal id must not include leading or trailing whitespace")
+    goal_id = validate_goal_id_path_segment(goal_id_arg)
+    if runtime_root_arg is not None and (
+        not isinstance(runtime_root_arg, str) or not runtime_root_arg.strip()
+    ):
+        raise ValueError("--runtime-root must not be blank")
+    registry = load_registry(registry_path)
+    goals = validated_registry_goals(registry)
+    registered_ids: set[str] = set()
+    for goal in goals:
+        if not isinstance(goal, dict):
+            raise ValueError("registry goals entries must be objects")
+        gid = goal.get("id")
+        if isinstance(gid, str):
+            registered_ids.add(gid)
+    if goal_id not in registered_ids:
+        raise ValueError("spend ceiling requires a registered Goal")
+    if runtime_root_arg is None and "common_runtime_root" in registry:
+        configured_root = registry["common_runtime_root"]
+        if configured_root is not None and (
+            not isinstance(configured_root, str) or not configured_root.strip()
+        ):
+            raise ValueError("registry common_runtime_root must be a non-empty string")
+    root = resolve_runtime_root(
+        registry, runtime_root_arg, registry_path=registry_path
+    )
+    return goal_id, root
+
+
+def _select_spend_ceiling_operation(args: argparse.Namespace) -> str:
+    configuring = (
+        args.amount is not None
+        or args.remove
+        or args.unit is not None
+        or args.mode is not None
+        or args.window is not None
+    )
+    has_config_only_flags = (
+        args.execute
+        or args.approve_reduction
+        or args.owner_reference is not None
+        or args.expected_revision is not None
+        or args.unknown_spend is not None
+    )
+    has_admission_or_settlement_flags = any(
+        value is not None
+        for value in (
+            args.request_id,
+            args.run_id,
+            args.actual_amount,
+            args.terminal_evidence,
+            args.observed_amount,
+            args.observed_unit,
+            args.coverage,
+            args.launch_bound_amount,
+            args.launch_bound_unit,
+            args.launch_bound_source,
+            args.launch_bound_readback_id,
+        )
+    )
+    operations = [
+        name for name in ("preview", "admit", "settle", "release") if getattr(args, name)
+    ]
+    if len(operations) > 1:
+        raise ValueError("choose one of --preview, --admit, --settle or --release")
+    operation_flag = operations[0] if operations else None
+    if operation_flag in {"settle", "release"}:
+        if configuring or has_config_only_flags:
+            raise ValueError("--settle and --release do not configure policy")
+        if args.request_id is None:
+            raise ValueError(f"--{operation_flag} requires --request-id")
+        if operation_flag == "settle" and args.actual_amount is None:
+            raise ValueError("--settle requires --actual-amount")
+        if operation_flag == "settle" and args.run_id is None:
+            raise ValueError("--settle requires --run-id")
+        if args.terminal_evidence is None:
+            raise ValueError(f"--{operation_flag} requires --terminal-evidence")
+        return operation_flag
+    if operation_flag in {"preview", "admit"}:
+        if configuring or has_config_only_flags:
+            raise ValueError(
+                f"--{args.admit and 'admit' or 'preview'} does not configure policy; "
+                "drop the configuration flags"
+            )
+        if (args.observed_amount is None) != (args.observed_unit is None):
+            raise ValueError("--observed-amount and --observed-unit go together")
+        if args.admit and args.request_id is None:
+            raise ValueError("--admit requires --request-id")
+        bound_flags = (
+            args.launch_bound_amount,
+            args.launch_bound_source,
+            args.launch_bound_readback_id,
+        )
+        if any(v is not None for v in bound_flags) and not all(
+            v is not None for v in bound_flags
+        ):
+            raise ValueError("a launch bound requires amount, source and readback id")
+        return operation_flag
+    if configuring:
+        if has_admission_or_settlement_flags:
+            raise ValueError(
+                "configuration cannot be combined with admission or settlement flags"
+            )
+        if args.amount is None and not args.remove:
+            raise ValueError("configuration requires --amount or --remove")
+        for name, value in (
+            ("--unit", args.unit),
+            ("--mode", args.mode),
+            ("--window", args.window),
+        ):
+            if args.amount is not None and value is None:
+                raise ValueError(f"configuration requires {name}")
+        if args.owner_reference is None:
+            raise ValueError("configuration requires --owner-reference")
+        if args.expected_revision is None:
+            raise ValueError("configuration requires --expected-revision from readback")
+        return "configure"
+    if has_config_only_flags:
+        raise ValueError("configuration flags require a ceiling change")
+    if has_admission_or_settlement_flags:
+        raise ValueError(
+            "admission and settlement flags require --preview, --admit, --settle or --release"
+        )
+    return "read"
+
+
 def handle_spend_ceiling_command(
     args: argparse.Namespace,
     *,
@@ -441,77 +582,22 @@ def handle_spend_ceiling_command(
     if args.command != "spend-ceiling":
         return None
     try:
-        registry = load_registry(registry_path)
-        if args.goal_id not in {g.get("id") for g in registry.get("goals", [])}:
-            raise ValueError("spend ceiling requires a registered Goal")
-        root = resolve_runtime_root(
-            registry, runtime_root_arg, registry_path=registry_path
+        for flag, value in (
+            ("--amount", args.amount),
+            ("--actual-amount", args.actual_amount),
+            ("--observed-amount", args.observed_amount),
+            ("--launch-bound-amount", args.launch_bound_amount),
+        ):
+            _validate_finite_float(flag, value)
+        goal_id, root = _resolve_spend_ceiling_target(
+            registry_path,
+            args.goal_id,
+            runtime_root_arg,
         )
-        configuring = (
-            args.amount is not None
-            or args.remove
-            or args.unit is not None
-            or args.mode is not None
-            or args.window is not None
-        )
-        operations = [name for name in ("preview", "admit", "settle", "release") if getattr(args, name)]
-        if len(operations) > 1:
-            raise ValueError("choose one of --preview, --admit, --settle or --release")
-        operation_flag = operations[0] if operations else None
-        if operation_flag in {"settle", "release"}:
-            if configuring:
-                raise ValueError("--settle and --release do not configure policy")
-            if args.request_id is None:
-                raise ValueError(f"--{operation_flag} requires --request-id")
-            if operation_flag == "settle" and args.actual_amount is None:
-                raise ValueError("--settle requires --actual-amount")
-            if operation_flag == "settle" and args.run_id is None:
-                raise ValueError("--settle requires --run-id")
-            if args.terminal_evidence is None:
-                raise ValueError(f"--{operation_flag} requires --terminal-evidence")
-            operation = operation_flag
-        elif operation_flag in {"preview", "admit"}:
-            if configuring or args.execute:
-                raise ValueError(
-                    f"--{args.admit and 'admit' or 'preview'} does not configure policy; "
-                    "drop the configuration flags"
-                )
-            if (args.observed_amount is None) != (args.observed_unit is None):
-                raise ValueError("--observed-amount and --observed-unit go together")
-            if args.admit and args.request_id is None:
-                raise ValueError("--admit requires --request-id")
-            bound_flags = (
-                args.launch_bound_amount,
-                args.launch_bound_source,
-                args.launch_bound_readback_id,
-            )
-            if any(v is not None for v in bound_flags) and not all(
-                v is not None for v in bound_flags
-            ):
-                raise ValueError("a launch bound requires amount, source and readback id")
-            operation = operation_flag or "preview"
-        elif configuring:
-            if args.amount is None and not args.remove:
-                raise ValueError("configuration requires --amount or --remove")
-            for name, value in (
-                ("--unit", args.unit),
-                ("--mode", args.mode),
-                ("--window", args.window),
-            ):
-                if args.amount is not None and value is None:
-                    raise ValueError(f"configuration requires {name}")
-            if args.owner_reference is None:
-                raise ValueError("configuration requires --owner-reference")
-            if args.expected_revision is None:
-                raise ValueError("configuration requires --expected-revision from readback")
-            operation = "configure"
-        else:
-            if args.execute or args.approve_reduction:
-                raise ValueError("configuration flags require a ceiling change")
-            operation = "read"
+        operation = _select_spend_ceiling_operation(args)
         payload: dict[str, Any] = {
             "runtime_root": str(root),
-            "goal_id": args.goal_id,
+            "goal_id": goal_id,
             "agent_id": args.agent_id,
             "operation": operation,
             "execute": args.execute,
@@ -544,7 +630,7 @@ def handle_spend_ceiling_command(
             else:
                 readback = effect_runtime_result(
                     "quota.spend_ceiling.manage",
-                    {"runtime_root": str(root), "goal_id": args.goal_id,
+                    {"runtime_root": str(root), "goal_id": goal_id,
                      "agent_id": args.agent_id, "operation": "read"},
                     retry_safe=True,
                 )
@@ -554,7 +640,7 @@ def handle_spend_ceiling_command(
                 if rules:
                     rule_unit = str(rules[0].get("unit"))
                     observations, visible = _observe_admission(
-                        root, args.goal_id, rules, tracked
+                        root, goal_id, rules, tracked
                     )
                     payload["observations"] = observations
                     payload["rule_bindings"] = _rule_bindings(rules)
@@ -565,7 +651,7 @@ def handle_spend_ceiling_command(
                         readback.get("settlement_revision") or 0
                     )
                 else:
-                    visible = _visible_run_usage(root, args.goal_id, tracked)
+                    visible = _visible_run_usage(root, goal_id, tracked)
                 if visible:
                     payload["visible_run_usage"] = visible
             if args.launch_bound_amount is not None:
@@ -589,7 +675,7 @@ def handle_spend_ceiling_command(
                 payload["run_id"] = args.run_id
                 readback = effect_runtime_result(
                     "quota.spend_ceiling.manage",
-                    {"runtime_root": str(root), "goal_id": args.goal_id,
+                    {"runtime_root": str(root), "goal_id": goal_id,
                      "agent_id": args.agent_id, "operation": "read"},
                     retry_safe=True,
                 )
@@ -602,11 +688,11 @@ def handle_spend_ceiling_command(
                     # Settle releases a hold only from the same view that
                     # grades the aggregate; otherwise it stays held.
                     observations, visible = _observe_admission(
-                        root, args.goal_id, rules, tracked
+                        root, goal_id, rules, tracked
                     )
                     payload["observations"] = observations
                 else:
-                    visible = _visible_run_usage(root, args.goal_id, tracked)
+                    visible = _visible_run_usage(root, goal_id, tracked)
                 if visible:
                     payload["visible_run_usage"] = visible
         result = effect_runtime_result(
