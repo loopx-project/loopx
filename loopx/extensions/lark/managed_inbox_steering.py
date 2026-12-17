@@ -567,6 +567,25 @@ def _reconcile_existing_ingress_if_settled(
     )
 
 
+def _session_live_steering_unsupported(
+    controller: Any,
+    session: Mapping[str, Any],
+    session_id: str,
+) -> tuple[Any, bool]:
+    adapter_map = getattr(controller, "adapters", None)
+    live_adapter = adapter_map.get(session_id) if isinstance(adapter_map, Mapping) else None
+    adapter_caps = (
+        live_adapter.capabilities()
+        if live_adapter is not None and hasattr(live_adapter, "capabilities")
+        else None
+    )
+    unsupported = (
+        str(session.get("adapter_kind") or "") == "ark_managed_agent"
+        or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
+    )
+    return live_adapter, unsupported
+
+
 def steer_running_inbox(
     service: Any,
     session: Mapping[str, Any],
@@ -574,6 +593,7 @@ def steer_running_inbox(
     observations: dict[str, tuple[str, float, Any]],
     *,
     runner: CommandRunner | None = None,
+    queue_only: bool = False,
 ) -> None:
     """Convert fresh bound-route @mentions into native `steer_active_turn` input."""
     routes = authorized_continuation_reply_routes(session)
@@ -588,6 +608,10 @@ def steer_running_inbox(
         return
     actor, request = actor_info
     sid, tid = str(actor["session_id"]), str(turn["turn_id"])
+    if queue_only:
+        _, precheck_unsupported = _session_live_steering_unsupported(service.controller, session, sid)
+        if not precheck_unsupported:
+            return
     previous = observations.get(sid)
     tick = time.monotonic()
     if previous and previous[0] == tid and tick < previous[1]:
@@ -643,6 +667,8 @@ def steer_running_inbox(
             existing_turn = service.store.turn_for_client(sid, ingress)
             existing_receipt = service.store.steering_receipt(sid, ingress)
             if existing_turn is not None or existing_receipt is not None:
+                if queue_only:
+                    continue
                 _reconcile_existing_ingress_if_settled(
                     service,
                     delivery_root=delivery_root,
@@ -658,6 +684,11 @@ def steer_running_inbox(
                     runner=runner,
                 )
                 continue
+            live_adapter, live_steering_unsupported = _session_live_steering_unsupported(
+                service.controller, current, sid
+            )
+            if queue_only and not live_steering_unsupported:
+                continue
             emit_received_feedback(
                 project=project,
                 config_path=ref,
@@ -671,13 +702,6 @@ def steer_running_inbox(
                 message_id=message_id,
                 runner=runner,
                 fail_open=True,
-            )
-            adapter_map = getattr(service.controller, "adapters", None)
-            live_adapter = adapter_map.get(sid) if isinstance(adapter_map, Mapping) else None
-            adapter_caps = live_adapter.capabilities() if live_adapter is not None and hasattr(live_adapter, "capabilities") else None
-            live_steering_unsupported = (
-                str(current.get("adapter_kind") or "") == "ark_managed_agent"
-                or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
             )
             effective_item: Mapping[str, Any] = item
             mention_attachments: list[dict[str, Any]] | None = None
@@ -700,6 +724,18 @@ def steer_running_inbox(
                 agent_scoped=agent_scoped,
             )
             if live_steering_unsupported:
+                def _validate_enqueue_session(live_session: Mapping[str, object]) -> None:
+                    if (
+                        live_session.get("continue_goal") is not True
+                        or str(live_session.get("active_turn_id") or "") != tid
+                        or not is_route_authorized_by_session(
+                            route, authorized_continuation_reply_routes(live_session)
+                        )
+                    ):
+                        raise ValueError(
+                            "managed continuation route or active turn changed before queue commit"
+                        )
+
                 try:
                     enqueue_kwargs: dict[str, Any] = {
                         "session_id": sid,
@@ -708,6 +744,7 @@ def steer_running_inbox(
                         "work_dir": Path(str(actor.get("workspace_path") or project)),
                         "objective": "Handle a queued group mention on the bound Inbox route.",
                         "origin": "lark",
+                        "validate_session": _validate_enqueue_session,
                     }
                     if mention_attachments:
                         enqueue_kwargs["attachments"] = mention_attachments
@@ -750,7 +787,7 @@ def steer_running_inbox(
                         runner=runner,
                         fail_open=True,
                     )
-                if target_turn_id:
+                if target_turn_id and not queue_only:
                     _reconcile_turn_binding_if_terminal(
                         service.controller,
                         session_id=sid,
