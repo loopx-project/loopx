@@ -179,6 +179,7 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
         "loopx/capabilities/native_chat/steward_reports.py",
         "loopx/capabilities/native_chat/session_calendar_tasks.py",
         "loopx/extensions/lark/steward_reports.py",
+        "loopx/extensions/managed_delivery.py",
     ]
     probe_errors, caller_errors = _run_mypy_contract_probe(
         tmp_path,
@@ -226,6 +227,7 @@ def test_real_controller_protocol_and_four_callers_mypy_contract(tmp_path: Path)
     assert caller_errors["loopx/capabilities/native_chat/steward_reports.py"] == []
     assert caller_errors["loopx/capabilities/native_chat/session_calendar_tasks.py"] == []
     assert caller_errors["loopx/extensions/lark/steward_reports.py"] == []
+    assert caller_errors["loopx/extensions/managed_delivery.py"] == []
     assert sum(len(lines) for lines in caller_errors.values()) <= 40
 
 

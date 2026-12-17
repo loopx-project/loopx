@@ -1,7 +1,9 @@
 # Agent Turn Recall for LoopX Core
 
 This optional wheel supplies the existing built-in Agent Turn Recall command and
-implementation. It is built from the same checkout as `loopx-core` and requires
+implementation. It also provides the optional [turn memory](../../loopx/capabilities/turn_memory/README.md)
+query and dispatch code. The extension and its service are installed separately.
+It is built from the same checkout as `loopx-core` and requires
 that exact Core version. Install the two wheels in one isolated environment.
 The ordinary `loopx` wheel supplies its own bundled recall implementation and
 uses a separate environment.

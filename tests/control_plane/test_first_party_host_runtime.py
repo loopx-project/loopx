@@ -129,6 +129,53 @@ def test_legacy_launch_stale_registry_requires_fresh_plan_without_rewriting_iden
     assert registry.read_bytes() == changed
 
 
+@pytest.mark.parametrize("mirror", [False, True])
+def test_launch_rechecks_current_work_without_coupling_unrelated_goals(tmp_path: Path, mirror: bool) -> None:
+    source = (tmp_path / "source.json").resolve()
+    source.write_text(json.dumps({"schema_version": "0.2", "goals": [{"id": "release"}]}))
+    registry = source
+    if mirror:
+        registry = (tmp_path / "global.json").resolve()
+        registry.write_text(json.dumps({"schema_version": "0.2", "goals": [
+            {"id": "release", "source_registry": str(source)},
+        ]}))
+    checked = []
+    current = {"should_run": True, "status_health_ok": True, "effective_action": "normal_run"}
+
+    def recheck(path):
+        checked.append(path)
+        return {"planned_effective_action": "normal_run", "current": current}
+
+    admission = FirstPartyHostGoalAdmission.for_plan(
+        registry_path=registry, goal_id="release", planned_goal_ref=None, agent_id="worker",
+    ).with_launch_decision(recheck)
+    for path in dict.fromkeys((source, registry)):
+        with project_registry_transaction(path, operation="fixture_new_goal") as transaction:
+            payload = transaction.payload_copy()
+            payload["goals"][0]["display_name"] = "Renamed"
+            payload["goals"].append({"id": "other"})
+            transaction.commit(payload)
+    changed = source.read_bytes()
+    with admission.launch_lifetime(operation="fixture_launch"):
+        assert checked == ([source, registry] if mirror else [source])
+    assert source.read_bytes() == changed
+    current["should_run"] = False
+    with pytest.raises(FirstPartyHostRuntimeRejected, match="goal_launch_not_allowed"):
+        with admission.launch_lifetime(operation="fixture_hold"):
+            pytest.fail("fresh Quota refusal cannot be overridden")
+    current["should_run"] = True
+    for key in ("common_runtime_root", "repo", "quota"):
+        payload = json.loads(changed)
+        if key == "common_runtime_root":
+            payload[key] = str(tmp_path / "other")
+        else:
+            payload["goals"][0][key] = {"compute": 0} if key == "quota" else "moved"
+        source.write_text(json.dumps(payload))
+        with pytest.raises(FirstPartyHostRuntimeRejected, match="stale_goal_authority"):
+            with admission.launch_lifetime(operation="fixture_changed"):
+                pytest.fail("the original work can no longer start")
+
+
 def test_legacy_launch_serializes_with_the_activation_registry_writer(tmp_path: Path) -> None:
     registry = tmp_path / "registry.json"
     with project_registry_transaction(registry, operation="fixture_create", create=lambda: {

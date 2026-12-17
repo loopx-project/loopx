@@ -1,7 +1,7 @@
 /**
  * Login through a link (`?token=<token>` / `#token=<token>`): the link carries a temporary token the daemon
  * issued (see the daemon's LinkTokens). The bootstrap script (`/bootstrap.js`, loaded from index.html)
- * runs before anything renders, keeps the token where the app keeps its credential, and scrubs the address bar
+ * runs before anything renders, hands the token to the app once, and scrubs the address bar
  * at once — the token then never reaches history, bookmarks or a copied link.
  *
  * The rest of this module talks to the daemon about what the current credential is: the sidebar's
@@ -9,7 +9,7 @@
  * login page can tell an expired link from a mistyped token.
  */
 
-import { saveToken } from './api';
+import { loadToken, saveToken } from './api';
 
 /** Persona's rule, kept and taught hash routing: the token sits in the real query (`?token=<token>`),
  * in the fragment's own query (`#/goals?token=<token>`), or bare in the fragment (`#token=<token>`, which never
@@ -33,29 +33,25 @@ export function takeLinkToken(href: string): { token: string; rest: string } | n
   return { token, rest: u.pathname + u.search + hash };
 }
 
-/** Runs before the app: keep the token, scrub the bar. Returns what happened, for the log only. */
-export function captureLinkToken(href: string = location.href): 'kept' | 'none' | 'dropped' {
-  const found = takeLinkToken(href);
-  if (!found) return 'none';
-  // An empty `?token=` (a link that was scrubbed and then shared) must not erase a working login.
-  if (!found.token) return 'dropped';
-  try {
-    saveToken(found.token);
-  } catch {
-    return 'dropped';
-  }
-  history.replaceState(null, '', found.rest || location.pathname);
-  return 'kept';
+/** The first document and later same-tab navigations always enter with the link's scope.
+ * Use the incoming credential even if both storage APIs are unavailable. */
+export function takeInitialLogin(): string {
+  const bootstrap = window as Window & { takeWorkbenchLogin?: () => string };
+  const token = typeof bootstrap.takeWorkbenchLogin === 'function' ? bootstrap.takeWorkbenchLogin() : '';
+  if (!token) return captureLinkToken() || loadToken();
+  saveToken(token);
+  return token;
 }
 
-// Loopback only controls the import affordance. It never grants access.
-export function canImportLocalLogin(origin: string): boolean {
-  try {
-    const url = new URL(origin);
-    return (url.protocol === 'http:' || url.protocol === 'https:')
-      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  } catch { return false; }
+export function captureLinkToken(href: string = location.href): string {
+  const found = takeLinkToken(href);
+  if (!found?.token) return '';
+  history.replaceState(history.state, '', found.rest || location.pathname);
+  saveToken(found.token);
+  return found.token;
 }
+
+export { canImportLocalLogin, savedLocalLogin } from './login-storage';
 
 /** Read only a user-selected Workbench .env. Never evaluate shell syntax,
  * infer a token from other keys, or send the file to the daemon. */

@@ -253,7 +253,8 @@ def test_edgebench_cli_persists_native_outcome_even_when_transport_exits_zero(tm
 def test_docker_collection_preserves_real_worker_outcome(tmp_path, goal, turn, expected_status):
     from benchmark.edgebench.run import _result_status, _write_native_final_result
     from benchmark.runtime.sforge_backend import RecordingDockerBackend
-    from benchmark.runtime.harbor import NATIVE_GOAL_SOURCE_PATHS
+    from benchmark.runtime.source import NATIVE_GOAL_SOURCE_PATHS
+    from benchmark.runtime.codex import write_native_model_route
     from sforge.harness.run_agent import RunResult
 
     # The production worker really spawns a stdio app-server; only inference is
@@ -287,6 +288,8 @@ def test_docker_collection_preserves_real_worker_outcome(tmp_path, goal, turn, e
                "LOOPX_WAKE_LOG_DIR": "/logs/agent/wakes", "CODEX_BIN": "/tmp/codex",
                "MODEL_NAME": "fixture", "REASONING_EFFORT": "high", "PYTHONPATH": "/tmp/source",
                "OPENAI_BASE_URL": "http://localhost:8123/v1", "OPENAI_API_KEY": "fixture-key"}
+        route = write_native_model_route(tmp_path, env)
+        backend.copy_to_container(handle, route, PurePosixPath("/tmp/source/benchmark/runtime") / route.name)
         backend.execution_command = "python3 -m benchmark.runtime.worker"
         observed = backend.exec_run_with_timeout(handle, ["/bin/bash", "-c", backend.execution_command],
                                                 environment=env, timeout=30, user="root")

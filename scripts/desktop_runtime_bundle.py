@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tarfile
 import io
-import importlib.util
 import tomllib
 import tempfile
 
@@ -23,6 +22,7 @@ from loopx.file_lock import exclusive_file_lock
 from loopx.hosts.oar_distribution import OAR_DIRECTORY, committed_oar_inputs, prepared_oar_bundle
 from scripts.qualify_runtime_artifact import observe_default_contract
 from scripts.runtime_artifact import PATHS as RUNTIME_SOURCE_PATHS
+from scripts.runtime_artifact import changed_frontend_input
 
 
 _ARCHIVE_NAME = "runtime-source.tar.gz"
@@ -103,26 +103,9 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
         raise RuntimeError(
             "frontend build belongs to another source revision; rebuild before desktop packaging"
         )
-    # The contract delegates its digest shape to the shared owner; this build runs from a
-    # checkout, where LoopX may not be installed, so the root has to be importable first.
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    spec = importlib.util.spec_from_file_location(
-        "chat_contract", root / "loopx/presentation/chat_bundle.py"
-    )
-    contract = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(contract)
-    for name in manifest["source_files"]:
-        committed = subprocess.check_output(
-            ["git", "show", f"{revision}:{name}"], cwd=root
-        )
-        if (
-            contract.source_digest(Path(name), committed)
-            != manifest["source_files"][name]
-        ):
-            raise RuntimeError(
-                f"desktop build input differs from committed source: {name}"
-            )
+    changed = changed_frontend_input(root, revision, manifest["source_files"])
+    if changed is not None:
+        raise RuntimeError(f"desktop build input differs from committed source: {changed}")
     rebuilt = staging / "runtime-source.staged.tar.gz"
     with (
         prepared_oar_bundle(root) as npm_bundle,

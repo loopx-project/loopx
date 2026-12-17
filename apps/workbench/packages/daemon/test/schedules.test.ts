@@ -292,6 +292,43 @@ test('schedules: same mode keeps one thread; rebinding adopts the new thread', a
   assert.equal(patched.threadId, other.id);
 });
 
+for (const mode of ['new', 'same']) {
+  test(`schedules: an editor save without a bound thread runs in the edited directory (${mode})`, async () => {
+    const dir = mkdtempSync(join(workroot, 'next-'));
+    const s = await createSchedule({ ...scheduleBody, mode, enabled: false });
+    // The editor sends an explicit null rather than omitting threadId.
+    const body = { ...scheduleBody, mode, cwd: dir, threadId: null };
+    const path = `/api/schedules/${s.id}`;
+    const saved = await api(path, { method: 'PATCH', body: JSON.stringify(body) });
+    assert.equal(saved.status, 200);
+    assert.equal(((await saved.json()) as ScheduleJson).cwd, dir);
+    assert.equal(store.getSchedule(s.id)?.cwd, dir);
+
+    assert.equal((await api(`${path}/run`, { method: 'POST' })).status, 202);
+    const run = await settle(s.id);
+    assert.equal(run?.status, 'done');
+    assert.ok(run?.threadId);
+    assert.equal(store.getThread(run.threadId)?.cwd, dir);
+  });
+}
+
+test('schedules: binding owns the directory; unbinding validates an edit before saving', async () => {
+  const thread = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const s = await createSchedule({ ...scheduleBody, cwd: mkdtempSync(join(workroot, 'old-')), mode: 'same', enabled: false });
+  const patch = (fields: Record<string, unknown>) =>
+    api(`/api/schedules/${s.id}`, { method: 'PATCH', body: JSON.stringify(fields) });
+  const missing = join(workroot, 'missing');
+  assert.equal((await patch({ threadId: thread.id, cwd: missing })).status, 200);
+  assert.equal(store.getSchedule(s.id)?.cwd, workroot);
+  assert.equal((await patch({ threadId: null, cwd: missing })).status, 400);
+  assert.equal(store.getSchedule(s.id)?.threadId, thread.id);
+  assert.equal(store.getSchedule(s.id)?.cwd, workroot);
+
+  assert.equal((await patch({ threadId: null })).status, 200);
+  assert.equal(store.getSchedule(s.id)?.threadId, null);
+  assert.equal(store.getSchedule(s.id)?.cwd, workroot);
+});
+
 test('schedules: a previous run still going means the next one is skipped', async () => {
   const s = await createSchedule({ ...scheduleBody, name: '慢任务' });
   hold();

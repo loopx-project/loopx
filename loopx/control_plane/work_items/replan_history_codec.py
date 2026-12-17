@@ -10,12 +10,9 @@ import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal
 
-from ..effect_program import SettlementIdentity
 from ..effect_runtime import MAX_REQUEST_BYTES, EffectRuntimeRejected, effect_runtime_result
 from ..runtime.time import now_utc, parse_timestamp
 from ..goals.goal_vision_policy import (
@@ -37,24 +34,6 @@ REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS = {
 }
 
 
-# Request-local evidence, never a stored trigger. Both the dry run and the real
-# Turn rebuild it, then Quota independently verifies the original settlement.
-_progress_ends: ContextVar[tuple[Path, str | None, tuple[SettlementIdentity, ...]] | None] = ContextVar(
-    "bounded_progress_ends", default=None,
-)
-
-
-@contextmanager
-def bounded_progress_review(
-    runtime_root: Path, instance: str | None, ends: tuple[SettlementIdentity, ...],
-) -> Iterator[None]:
-    token = _progress_ends.set((runtime_root.resolve(), instance, ends))
-    try:
-        yield
-    finally:
-        _progress_ends.reset(token)
-
-
 def effective_turn_cadence_context(
     goal: dict[str, Any],
     runtime_root: Path | None,
@@ -67,17 +46,11 @@ def effective_turn_cadence_context(
     """Encode a Goal whose live cadence was resolved by the caller."""
     profile = goal.get("execution_profile") or {}
     threshold = profile.get("replan_after_effective_turns")
-    scope = _progress_ends.get()
     if goal_ref is None and goal.get("goal_instance_id"):
         goal_ref = {"goal_id": goal["id"], "goal_instance_id": goal["goal_instance_id"]}
-    ends = ()
-    if (scope and runtime_root is not None and scope[0] == runtime_root.resolve()
-            and scope[1] == (goal_ref or {}).get("goal_instance_id")):
-        ends = tuple(end for end in scope[2] if end.goal_id == goal.get("id"))
-    if threshold is None and not ends:
+    if threshold is None:
         return None
-    if threshold is not None:
-        threshold = normalize_effective_turn_replan_threshold(threshold)
+    threshold = normalize_effective_turn_replan_threshold(threshold)
     if runtime_root is None or not goal.get("id"):
         raise ValueError("effective Turn cadence requires the Goal settlement runtime")
     return {
@@ -85,7 +58,6 @@ def effective_turn_cadence_context(
         "goal_ref": goal_ref,
         "source_admission": source_admission,
         "threshold": threshold,
-        **({"bounded_progress": ends} if ends else {}),
         "settlement_source": {
             "runtime_root": str(runtime_root.resolve()),
             "goal_id": goal["id"],
@@ -347,23 +319,10 @@ def project_replan_history(
         # settlement owner instead of a second expiry policy or bridge call.
         params["retry_observed_at"] = now_utc().isoformat()
     if effective_turn_cadence is not None:
-        ends = [
-            {"turn_instance_id": end.turn_instance_id, "todo_id": end.todo_id, "effect_id": end.effect_id}
-            for end in effective_turn_cadence.get("bounded_progress", ())
-            if end.agent_id == params["agent_id"] and operation in {"all", "periodic"}
-        ]
-        if ends:
-            params["bounded_progress"] = ends
-        threshold = effective_turn_cadence["threshold"]
-        if threshold is not None:
-            params["periodic_threshold"] = threshold
-            params["settlement_source"] = effective_turn_cadence["settlement_source"]
-        elif ends:
-            # Older Goals still count public runs. Verify only the supplied
-            # checkpoints against Quota, preserving the existing cadence.
-            params["settlement_source"] = {**effective_turn_cadence["settlement_source"], "checkpoints_only": True}
+        params["periodic_threshold"] = effective_turn_cadence["threshold"]
+        params["settlement_source"] = effective_turn_cadence["settlement_source"]
     try:
-        if effective_turn_cadence is None or "settlement_source" not in params:
+        if effective_turn_cadence is None:
             result = project_replan_request(params)
         else:
             result = _project_admitted_replan_request(params, effective_turn_cadence)

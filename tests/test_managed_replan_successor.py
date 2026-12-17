@@ -12,7 +12,7 @@ from loopx.control_plane.runtime.time import parse_timestamp
 from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, managed_fixture
-from test_managed_replan_refresh import _decision
+from test_managed_replan_refresh import _decision, _native_replan_followup
 
 steward = steward_fixture
 
@@ -80,20 +80,18 @@ def test_successor_excludes_only_its_own_staging_from_review(steward, tmp_path, 
         assert successor["status"] == "deferred"
         monkeypatch.setattr(turn_run_once, "materialize_replan_successor_before_refresh", materialize)
         end = int(parse_timestamp(settled["completed_at"]).timestamp() * 1000)
-        now = end + 59_999
-        monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now * 1_000_000))
-        assert continuation.advance_idle_session(service, actor) is None
-        status = continuation.continuation_status(runtime, steward[0].load_session(sid))
-        assert status["next_eligible_at_ms"] == end + 60_000
-        now += 1
         snapshot = continuation.check_continuation(service, actor, (), session=steward[0].load_session(sid))[1]
         obligation = snapshot["replan_action_packet"]["obligation_id"]
         _assert_rejected_writeback(runtime, actor, settled, snapshot, obligation)
+        assert _native_replan_followup(runtime, actor, steward[0].load_session(sid), settled,
+                                       snapshot["replan_action_packet"]) == [{"recheck_after_seconds": 0}]
+        assert next_replan_attempt(service, actor, snapshot, obligation, now_ms=end) == (
+            pending["client_turn_id"].removeprefix("managed.") + ".review.1", None)
         retry = continuation.advance_idle_session(service, actor)
         assert retry and retry["client_turn_id"] == pending["client_turn_id"] + ".review.1"
         reviewed = finish(runtime, retry)["response"]["native_loopx"]
         assert reviewed["status"] == "committed" and reviewed["quota_slot_spend_count"] == 1
-        assert next_replan_attempt(service, actor, snapshot, obligation, now_ms=now + 7_200_000) == (None, None)
+        assert next_replan_attempt(service, actor, snapshot, obligation, now_ms=end + 7_200_000) == (None, None)
         assert len(reviews) == 2 and reviews[0] != reviews[1]
         rows = cli(runtime, "todo", "list", "--goal-id", owner["goal_id"])["todos"]
         assert [(t["todo_id"], t["status"]) for t in rows if t.get("target_key") == "follow-up-verification"] == [
@@ -128,7 +126,7 @@ def _assert_rejected_writeback(runtime, actor, settled, snapshot, obligation):
         refused.append(ScheduledTurnCheck({**execution, "settlement_result": altered},
                                           review_observation=proof))
     checks = scheduled_turn_followups(snapshot, [original, *refused], actor=actor, obligation=obligation, wait_count=1)
-    assert checks == [{"recheck_after_seconds": 60}] + [{}] * len(refused)
+    assert checks == [{"recheck_after_seconds": 0}] + [{}] * len(refused)
 
 
 def test_create_preview_keeps_independent_semantic_refusals():

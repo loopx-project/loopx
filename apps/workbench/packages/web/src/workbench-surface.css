@@ -2396,6 +2396,18 @@
   color: #ffffff;
   font-weight: 600;
 }
+.wb-sup-pill.is-progress.is-live:not(.is-active) {
+  background: var(--loopx-blue-soft, rgba(47, 91, 211, 0.12));
+  color: var(--loopx-blue, #2f5bd3);
+}
+.wb-sup-pill.is-active .sidebar-ws-dot.is-running {
+  background: currentColor;
+}
+.wb-sup-head-title { display: inline-flex; align-items: center; gap: 8px; }
+.wb-sup-head-count {
+  display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px;
+  border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: 11px; font-variant-numeric: tabular-nums;
+}
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .wb-sup-pill-btn {
@@ -3431,11 +3443,36 @@
   color: var(--muted);
 }
 
-.wb-sup-pill.is-done.is-active {
-  border-color: var(--border-strong);
-  color: var(--text);
-  background: var(--surface);
+.wb-sup-pill.is-done {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
 }
+
+.wb-sup-pill.is-done:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.wb-sup-pill.is-done.is-active {
+  border-color: transparent;
+  color: var(--bg);
+  background: var(--text);
+  font-weight: 600;
+}
+
+/* A failure stays legible on the closed pill instead of hiding inside "Completed". */
+.wb-sup-pill.is-done.has-failure {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--border));
+}
+.wb-sup-fail-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+.wb-sup-pill-fail { color: var(--danger); font-weight: 650; }
+.wb-sup-pill.is-done.has-failure.is-active {
+  color: var(--bg);
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+}
+.wb-sup-pill.is-done.has-failure.is-active .wb-sup-pill-fail { color: color-mix(in srgb, var(--danger) 70%, var(--bg)); }
 
 .wb-sup-pill.is-unseen {
   background: color-mix(in srgb, var(--positive, #2f7d5b) 12%, var(--surface));
@@ -5003,14 +5040,14 @@
 .loop-goal-rename:hover { color: var(--text); background: var(--hover); }
 .loop-goal-rename:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (hover: hover) and (pointer: fine) {
-  .loop-goal-rename { opacity: 0; }
-  .loop-goal-heading:hover .loop-goal-rename, .loop-goal-heading:focus-within .loop-goal-rename { opacity: 1; }
+  .loop-goal-rename, .loop-goal-add { opacity: 0; }
+  .loop-goal-heading:hover .loop-goal-rename, .loop-goal-heading:focus-within .loop-goal-rename,
+  .loop-goal-heading:hover .loop-goal-add, .loop-goal-heading:focus-within .loop-goal-add { opacity: 1; }
 }
-.loop-goal-heading:hover .loop-goal-add, .loop-goal-heading:focus-within .loop-goal-add,
-.compact .loop-goal-add, .compact .loop-goal-rename { opacity: 1; }
-@media (hover: none), (pointer: coarse), (max-width: 640px) {
-  .loop-goal-heading .loop-goal-add, .loop-goal-heading .loop-goal-rename { width: 32px; height: 32px; opacity: 1; }
+@media (hover: none), (pointer: coarse) {
+  .loop-goal-rename, .loop-goal-add { display: none; }
 }
+.compact .loop-goal-rename, .compact .loop-goal-add { display: none; }
 .loop-goal-toggle, .loop-goal-title {
   min-height: 32px;
   border: 0;
@@ -5070,6 +5107,24 @@
   cursor: pointer;
 }
 .loop-goal-dispatch-row:hover, .loop-goal-dispatch-row[aria-current="page"] { background: var(--hover); }
+.loop-goal-members .loop-goal-dispatch-row { min-height: 36px; padding: 6px 10px; border-radius: 10px; }
+.wb-managed-chip {
+  display: inline-grid; place-items: center; flex: 0 0 18px; width: 18px; height: 18px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2);
+  color: var(--accent); font-size: 13px; font-weight: 700; line-height: 1;
+}
+.wb-managed-chip.is-sub {
+  background: color-mix(in srgb, var(--positive, #16a34a) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--positive, #16a34a) 26%, var(--border));
+  color: var(--positive, #16a34a);
+  font-size: 11px;
+}
+.wb-managed-chip.is-live { border-color: color-mix(in srgb, var(--loopx-blue, #2f5bd3) 36%, var(--border)); color: var(--loopx-blue, #2f5bd3); }
+.wb-managed-chip.is-error {
+  background: var(--danger-bg, color-mix(in srgb, var(--danger) 12%, var(--surface)));
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--border)); color: var(--danger);
+}
+.wb-dispatch-state.is-live { color: var(--loopx-blue, #2f5bd3); font-weight: 550; }
 .loop-host-turn > summary::-webkit-details-marker { display: none; }
 .loop-host-turn[open] > summary > svg { transform: rotate(90deg); }
 .loop-host-turn > small {
@@ -5089,16 +5144,34 @@
   text-overflow: ellipsis;
 }
 .wb-dispatch-row .wb-dispatch-name { flex: 0 1 auto; font-weight: 550; }
+/* One dock item is one quiet horizontal line: chip, title, tag, status, chevron. */
+.wb-dispatch-row.wb-dock-item {
+  display: flex; align-items: center; gap: 8px; min-height: 40px;
+  padding: 4px 8px 4px 10px; border-radius: 10px; transition: background 0.12s ease;
+}
+.wb-dispatch-row.wb-dock-item:hover { background: var(--hover); }
+.wb-dock-item-main { display: flex; align-items: baseline; gap: 8px; flex: 1 1 auto; min-width: 0; }
+.wb-dock-item-main .wb-dispatch-name { flex: 0 1 auto; min-width: 0; font-size: 13px; font-weight: 560; color: var(--text); }
+.wb-dock-item-main .wb-dispatch-note { flex: 1 1 0; min-width: 0; }
+.wb-dispatch-row.is-settled { color: var(--muted); }
 .wb-dispatch-note { flex: 1 2 80px; color: var(--muted); font-size: 12px; }
 .wb-dispatch-state, .wb-dispatch-source { flex: none; color: var(--muted); white-space: nowrap; }
 .wb-dispatch-state { margin-inline-start: auto; font-size: 12px; }
-.wb-dispatch-source { font-size: 11px; background: var(--surface-2); border-radius: var(--radius-xs); padding: 1px 5px; }
-.wb-dispatch-row .icon-btn { flex: none; width: 28px; height: 28px; }
+.wb-dispatch-source { font-size: 11px; font-weight: 600; background: var(--surface-2); border-radius: 6px; padding: 1.5px 6px; }
+.wb-dispatch-source.is-core { background: var(--loopx-blue-soft, rgba(47, 91, 211, 0.12)); color: var(--loopx-blue, #2f5bd3); }
+.wb-dispatch-source.is-sub { background: color-mix(in srgb, var(--positive, #16a34a) 12%, var(--surface)); color: var(--positive, #16a34a); }
+/* Inside the dock the title already carries the meaning, so the tag stays a quiet neutral hint. */
+.wb-dock-item .wb-dispatch-source.is-core, .wb-dock-item .wb-dispatch-source.is-sub { background: var(--surface-2); color: var(--muted); }
+.wb-dispatch-source.is-error { background: var(--danger-bg, color-mix(in srgb, var(--danger) 12%, var(--surface))); color: var(--danger); }
+.wb-dispatch-state.is-error { color: var(--danger); }
+.wb-dock-item-action {
+  flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px;
+  padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--faint);
+}
+.wb-dock-item-action:hover { color: var(--text); background: var(--hover); }
+.wb-dispatch-row .icon-btn { flex: none; width: 26px; height: 26px; }
 .wb-dispatch-row .is-idle { background: var(--faint); }
-.wb-dispatch-issue { color: var(--warn); font-size: 12px; }
-.wb-sup-pills:has(.is-dispatched) { flex-wrap: wrap; }
-.wb-sup-pill.is-dispatched { min-width: 0; max-width: 100%; }
-.wb-sup-pill.is-dispatched.is-active .sidebar-ws-dot.is-running { background: currentColor; }
+.wb-dispatch-issue { color: var(--warn); font-size: 12px; padding: 6px 12px 0; }
 @media (prefers-reduced-motion: reduce) {
-  .wb-dispatch-row .is-live, .is-dispatched .is-running, .loop-goal .sidebar-ws-dot.is-running { animation: none; }
+  .wb-dispatch-row .is-live, .wb-sup-pill .is-running, .loop-goal .sidebar-ws-dot.is-running { animation: none; }
 }
