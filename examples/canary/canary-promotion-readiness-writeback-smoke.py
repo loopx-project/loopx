@@ -111,6 +111,7 @@ def main() -> int:
             "HOME": str(home),
             "CODEX_HOME": str(home / ".codex"),
             "LOOPX_BIN_DIR": str(home / ".local" / "bin"),
+            "LOOPX_INSTALL_DESKTOP_APP": "0",
             "LOOPX_INSTALL_SKILL": "0",
             "LOOPX_INSTALL_WORKBENCH": "0",
             "LOOPX_PROMOTE_DEFAULT": "1",

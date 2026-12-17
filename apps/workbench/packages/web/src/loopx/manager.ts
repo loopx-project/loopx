@@ -17,7 +17,7 @@ export interface ChatImage {
 
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
-  origin?: 'native_loopx';
+  origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
   returnedResult?: { key: string; revision: number };
   images?: ChatImage[];
@@ -42,9 +42,11 @@ export interface ManagerDelegation {
   returnedRevision?: number;
   resultKey?: string;
   decisionReason?: string;
-  partial?: boolean;
-  cancelled?: boolean;
   unavailable?: boolean;
+  hasRemainingWork?: boolean;
+  requestRevision?: number;
+  requestCancelled?: boolean;
+  awaitingReconciliation?: boolean;
 }
 
 function objectRow(value: unknown): Record<string, unknown> {
@@ -61,32 +63,40 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       || typeof row.agent_id !== 'string' || !row.agent_id
       || typeof row.goal_id !== 'string' || !row.goal_id || (goalId && row.goal_id !== goalId)) continue;
     const purpose = objectRow(row.brief).purpose;
+    const control = objectRow(row.request_control);
+    const revision = typeof row.request_revision === 'number' && Number.isSafeInteger(row.request_revision)
+      && row.request_revision > 0 ? row.request_revision : undefined;
+    const cancelled = control.control_state === 'cancelled' && control.request_id === row.request_id
+      && revision !== undefined && control.revision === revision;
     const returns = Array.isArray(row.returns) ? row.returns.map(objectRow) : [];
     const conclusion = returns.filter(reply => reply.phase === 'conclusion'
       && (row.request_revision === undefined
         ? reply.request_revision === undefined || reply.request_revision === 1
         : reply.request_revision === row.request_revision && Number.isInteger(row.request_revision))).at(-1);
-    const revision = row.request_revision === undefined ? 1 : row.request_revision;
-    const control = objectRow(row.request_control);
+    const effectiveRevision = row.request_revision === undefined ? 1 : revision;
     const route = objectRow(row.control_route);
     const unavailable = row.control_route != null && (route.available !== true || route.goal_id !== row.goal_id
       || route.agent_id !== row.agent_id || route.request_id !== row.request_id);
     const open = row.request_control == null || (control.request_id === row.request_id
-      && control.revision === revision && control.control_state === 'open');
+      && control.revision === effectiveRevision && control.control_state === 'open');
     const resultKey = conclusion?.result_key === undefined ? 'conclusion' : conclusion.result_key;
-    const cancelled = control.request_id === row.request_id && control.revision === revision && control.control_state === 'cancelled';
     out.set(row.request_id, {
       requestId: row.request_id, goalId: row.goal_id, agentId: row.agent_id,
       purpose: typeof purpose === 'string' ? purpose : '',
       readStatus: typeof row.read_status === 'string' ? row.read_status : 'unavailable',
       decision: typeof row.decision === 'string' ? row.decision : 'unavailable',
+      ...(revision !== undefined ? { requestRevision: revision } : {}),
+      ...(cancelled ? { requestCancelled: true } : {}),
+      // These delivery states can still settle. Preserve any error in the visible status.
+      ...(conclusion?.status === 'admitted' || conclusion?.status === 'retry_pending'
+        || conclusion?.status === 'verification_required' ? { awaitingReconciliation: true } : {}),
+      ...(conclusion?.has_remaining_work === true && !conclusion.error ? { hasRemainingWork: true } : {}),
       ...(typeof row.decision_reason === 'string' && row.decision_reason && {decisionReason: row.decision_reason}),
-      ...(cancelled ? {cancelled: true} : (!open || unavailable) ? {unavailable: true} : {}),
-      ...(conclusion?.has_remaining_work === true && {partial: true}),
-      ...(open && !unavailable && typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0
+      ...(!cancelled && (!open || unavailable) && {unavailable:true}),
+      ...(open && !unavailable && effectiveRevision !== undefined
         && typeof resultKey === 'string' && resultKey.length > 0
         && conclusion?.status === 'delivered' && !conclusion.error && !conclusion.has_remaining_work
-        ? {returnedRevision: revision, resultKey} : {}),
+        ? {returnedRevision: effectiveRevision, resultKey} : {}),
       returnStatus: conclusion && !conclusion.error && typeof conclusion.status === 'string'
         ? conclusion.status : conclusion ? 'unavailable' : null,
     });
@@ -138,7 +148,10 @@ export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null
   if (!messages) return false;
   return messages.slice(-DEFAULT_MANAGER_HISTORY_LIMIT).some(message => message.delegations?.some(item => {
     if (item.goalId !== goalId) return false;
-    if (item.returnStatus !== null) return item.returnStatus === 'queued';
+    // Cancellation stops new work, but an already queued reply can still reach this conversation.
+    if (item.returnStatus === 'queued' || item.awaitingReconciliation) return true;
+    if (item.requestCancelled) return false;
+    if (item.returnStatus !== null) return item.returnStatus === 'delivered' && item.hasRemainingWork === true;
     return item.decision === 'pending' || item.decision === 'not_recorded'
       || item.decision === 'adopt' || item.decision === 'defer';
   }));
@@ -175,6 +188,19 @@ export interface ManagerAdapter {
   available: boolean;
   unavailableReason: string | null;
   executable: string | null;
+  environmentVariable?: string | null;
+  /** OAR runtimes: installed, but ordinary Chat stays fail-closed; managed Goal sessions only. */
+  managedGoalOnly?: boolean;
+}
+
+/** Why this adapter cannot take the steward channel right now, for honest disabled rows. */
+export function managerAdapterBlock(adapter: ManagerAdapter):
+  { kind: 'managedGoalOnly' } | { kind: 'notInstalled'; executable: string } | { kind: 'needEnv'; variable: string } | { kind: 'unavailable' } | null {
+  if (adapter.available) return null;
+  if (adapter.managedGoalOnly) return { kind: 'managedGoalOnly' };
+  if (adapter.unavailableReason === 'executable_not_found') return { kind: 'notInstalled', executable: adapter.executable ?? '' };
+  if (adapter.unavailableReason === 'api_key_not_set') return { kind: 'needEnv', variable: adapter.environmentVariable ?? '' };
+  return { kind: 'unavailable' };
 }
 
 export interface ManagerCapabilities {
@@ -366,6 +392,8 @@ export async function readManagerCapabilities(
         available: row.available === true,
         unavailableReason: typeof row.unavailable_reason === 'string' ? row.unavailable_reason : null,
         executable: typeof row.executable === 'string' ? row.executable : null,
+        environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
+        managedGoalOnly: row.source === 'builtin_oar',
       });
     }
     const excluded = failedAgentId ?? selectedAgentId;
@@ -564,6 +592,12 @@ export function mergeManagerMessages(
   return [...preservedOlder, ...latest];
 }
 
+function newerControl(candidate: ManagerDelegation, current: ManagerDelegation): boolean {
+  const revision = current.requestRevision ?? 1;
+  return !!candidate.requestRevision && (candidate.requestRevision > revision
+    || (candidate.requestRevision === revision && !!candidate.requestCancelled && !current.requestCancelled));
+}
+
 /** Prepend an older history page ahead of currently displayed messages without duplicates. */
 export function prependOlderManagerMessages(
   older: readonly ManagerMessage[],
@@ -573,7 +607,40 @@ export function prependOlderManagerMessages(
   if (older.length === 0) return [...current];
   const currentIds = new Set(current.map(item => item.id).filter(Boolean));
   const uniqueOlder = older.filter(item => !item.id || !currentIds.has(item.id));
-  return [...uniqueOlder, ...current];
+  return reconcileDelegationControls([...uniqueOlder, ...current]);
+}
+
+// Foreground reads and older pages can finish out of order. Only the original
+// Turn and recipient can supply a newer control for the same request.
+function reconcileDelegationControls(
+  messages: ManagerMessage[],
+  previous?: readonly ManagerMessage[] | null,
+): ManagerMessage[] {
+  if (!messages.some(message => message.delegations?.length)) return messages;
+  const controls = new Map<string, ManagerDelegation>();
+  for (const page of [messages, previous]) {
+    for (const message of page ?? []) {
+      for (const item of message.delegations ?? []) {
+        if (!message.turnId || !item.requestRevision) continue;
+        const key = delegationKey(message, item);
+        const prior = controls.get(key);
+        if (!prior || newerControl(item, prior)) controls.set(key, item);
+      }
+    }
+  }
+  if (!controls.size) return messages;
+  return messages.map(message => {
+    if (!message.delegations) return message;
+    const delegations = message.delegations.map(item => {
+      const control = controls.get(delegationKey(message, item));
+      if (!control || !newerControl(control, item)) return item;
+      // Cancellation does not settle a return that was already in flight.
+      return control.requestRevision === (item.requestRevision ?? 1)
+        ? { ...item, requestCancelled: true, returnedRevision: undefined, resultKey: undefined }
+        : control;
+    });
+    return { ...message, delegations };
+  });
 }
 
 function appendUniqueMessages(
@@ -611,10 +678,11 @@ export function reconcileManagerSnapshot(state: {
   snapshotMessages: readonly ManagerMessage[];
   snapshotHistoryPage: ManagerHistoryPage | null;
 }): ManagerHistoryReconcileResult {
-  const { existing, currentHistoryPage, gap, expandedOlder, snapshotMessages, snapshotHistoryPage } = state;
+  const { existing, currentHistoryPage, gap, expandedOlder, snapshotHistoryPage } = state;
+  const snapshotMessages = reconcileDelegationControls([...state.snapshotMessages], existing);
   if (!expandedOlder || !existing || existing.length === 0) {
     return {
-      messages: [...snapshotMessages],
+      messages: snapshotMessages,
       historyPage: snapshotHistoryPage,
       gap: null,
       expandedOlder: false,
@@ -644,7 +712,7 @@ export function reconcileManagerSnapshot(state: {
     const prefixStartInLatest = findOverlapIndex(snapshotMessages, prefix[0]);
     if (prefixStartInLatest >= 0) {
       return {
-        messages: [...snapshotMessages],
+        messages: snapshotMessages,
         historyPage: snapshotHistoryPage,
         gap: null,
         expandedOlder: true,
@@ -680,7 +748,7 @@ export function reconcileManagerSnapshot(state: {
       };
     }
     return {
-      messages: [...snapshotMessages],
+      messages: snapshotMessages,
       historyPage: snapshotHistoryPage,
       gap: null,
       expandedOlder: false,
@@ -699,7 +767,7 @@ export function reconcileManagerSnapshot(state: {
   const existingStartInLatest = findOverlapIndex(snapshotMessages, existing[0]);
   if (existingStartInLatest >= 0) {
     return {
-      messages: [...snapshotMessages],
+      messages: snapshotMessages,
       historyPage: snapshotHistoryPage,
       gap: null,
       expandedOlder: true,
@@ -719,7 +787,7 @@ export function reconcileManagerSnapshot(state: {
   }
 
   return {
-    messages: [...snapshotMessages],
+    messages: snapshotMessages,
     historyPage: snapshotHistoryPage,
     gap: null,
     expandedOlder: false,
@@ -908,6 +976,25 @@ function chatImages(raw: unknown): ChatImage[] {
   });
 }
 
+function delegationKey(message: ManagerMessage, item: ManagerDelegation): string {
+  return JSON.stringify([message.turnId, item.goalId, item.requestId, item.agentId]);
+}
+
+/** Keep the visible card on the original message when expanding history across a returned result. */
+export function managerCardMessages(messages: ManagerMessage[]): ManagerMessage[] {
+  const updates = new Map<string, ManagerDelegation>();
+  for (const message of messages) {
+    if (message.origin !== 'manager_followup') continue;
+    for (const item of message.delegations ?? []) updates.set(delegationKey(message, item), item);
+  }
+  if (!updates.size) return messages;
+  return messages.map(message => {
+    if (!message.delegations) return message;
+    if (message.origin === 'manager_followup') return { ...message, delegations: [] };
+    return { ...message, delegations: message.delegations.map(item => updates.get(delegationKey(message, item)) ?? item) };
+  });
+}
+
 export function parseManagerHistory(raw: unknown, { goalId, includeImages = false }: { goalId?: string; includeImages?: boolean } = {}): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
@@ -917,8 +1004,9 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
     const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
-    const delegations = readDelegations(record, goalId);
     const delivery = objectRow(record.return_delivery);
+    const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
+    const delegations = readDelegations(followup ? delivery : record, goalId);
     const revision = delivery.request_revision === undefined ? 1 : delivery.request_revision;
     const key = delivery.result_key === undefined ? 'conclusion' : delivery.result_key;
     const returnedResult = role === 'agent' && delivery.schema_version === 'manager_return_delivery_status_v0'
@@ -932,6 +1020,7 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
       ...(delegations.length ? {delegations} : {}),
       ...(returnedResult && {returnedResult}),
       ...(images.length ? { images } : {}),
+      ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,

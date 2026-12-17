@@ -143,8 +143,12 @@ class TurnHostReplayRequest:
         self.checked_wire = wire
         return checked
 
-    def recorded(self, plan: Mapping[str, Any], *, stopped: bool) -> dict[str, Any]:
-        if not stopped or self.checked_wire is None or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION:
+    def recorded(self, plan: Mapping[str, Any], *, journal_status: object) -> dict[str, Any]:
+        if (
+            journal_status not in ("stopped", "committed")
+            or self.checked_wire is None
+            or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION
+        ):
             return build_loopx_turn_host_request(plan)
         # Assemble under the journal lock, keeping the live context projection.
         request = _assemble_loopx_turn_host_request(plan)

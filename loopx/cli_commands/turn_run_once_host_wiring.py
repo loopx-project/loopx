@@ -107,7 +107,27 @@ def resolve_turn_host_execution_binding(
             return native_host_runner(request, lambda: native_admission.launch_lifetime(
                 operation="native_conversation_turn_launch"))
 
-        host_runner = LocalChatHostRunner(run_native_host)
+        native_remediate = getattr(native_host_runner, "remediate_contract", None)
+        remediate_native_host = None
+        if callable(native_remediate):
+            def remediate_native_host(
+                request: Mapping[str, Any],
+                rejected_result: Mapping[str, Any],
+                remediation: str,
+            ) -> dict[str, Any] | None:
+                return native_remediate(
+                    request,
+                    rejected_result,
+                    remediation,
+                    lambda: native_admission.running_lifetime(
+                        operation="native_conversation_turn_launch"
+                    ),
+                )
+
+        host_runner = LocalChatHostRunner(
+            run_native_host,
+            remediate_contract=remediate_native_host,
+        )
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":
         if role_preview is not None:
@@ -210,6 +230,14 @@ def resolve_turn_host_execution_binding(
             ark_ma_turn_session_file,
             build_ark_ma_turn_host_runner,
         )
+        from ..control_plane.turn_driver.ark_ma_machine_config import resolve_ark_ma_agent_binding
+
+        resolved_ark_binding = resolve_ark_ma_agent_binding(
+            runtime_root,
+            managed_agent_id=getattr(args, "agent_id", None),
+            ark_agent_id=getattr(args, "ark_ma_agent_id", None),
+            environment_id=getattr(args, "ark_ma_environment_id", None),
+        )
 
         def _observe_ark_summary(summary: Any) -> None:
             if observe_usage is None:
@@ -235,7 +263,7 @@ def resolve_turn_host_execution_binding(
                 session_scope=session_scope,
                 session_file=ark_ma_turn_session_file(
                     getattr(args, "ark_ma_env", None),
-                    str(getattr(args, "ark_ma_agent_id", None) or ""),
+                    str(resolved_ark_binding.ark_agent_id or ""),
                 ),
                 include_native_session_digest=True,
                 **({"work_contract": payload["work_contract"]} if "work_contract" in payload

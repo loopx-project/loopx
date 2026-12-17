@@ -21,9 +21,9 @@ export function sameReturn(a: Receipt, b: Receipt | undefined) {
 }
 
 function teamState(item: Receipt) {
-  if (item.cancelled) return 'cancelled';
+  if (item.requestCancelled) return 'cancelled';
   if (item.unavailable) return 'unknown';
-  if (item.partial) return 'partial';
+  if (item.hasRemainingWork) return 'partial';
   return delegationState(item);
 }
 

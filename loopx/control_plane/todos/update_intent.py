@@ -7,7 +7,24 @@ the Markdown path while its siblings use the provider transaction.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass(frozen=True)
+class MonitorPollObservation:
+    """One observation, reduced against the Todo state under its writer lock."""
+
+    generated_at: str
+    result_hash: str
+    material_change: bool
+    monitor_effect_id: str | None = None
+    target_key: str | None = None
+    cadence: str | None = None
+    next_due_at: str | None = None
+
+
+MonitorMetadataInput = dict[str, Any] | MonitorPollObservation | None
 
 
 def build_canonical_update_intent(

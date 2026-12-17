@@ -33,9 +33,7 @@ from ..control_plane.turn_driver.ark_ma_turn_host import (
     DEFAULT_ARK_MA_BASE_URL_ENV,
     DEFAULT_ARK_MA_CLI_ENV,
     DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV,
-    DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV,
     DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR,
-    DEFAULT_ARK_MA_VAULT_IDS_VAR,
     _extract_created_session_id,
     reduce_ark_ma_turn_events,
     resolve_ark_ma_client_from_env,
@@ -43,6 +41,10 @@ from ..control_plane.turn_driver.ark_ma_turn_host import (
 from ..control_plane.turn_driver.ark_ma_self_hosted_tools import (
     build_workspace_self_hosted_tool_executor,
     self_hosted_tools_enabled,
+)
+from ..control_plane.turn_driver.ark_ma_machine_config import (
+    has_configured_ark_ma_agent_bindings,
+    resolve_ark_ma_agent_binding,
 )
 
 EventSink = Callable[[str, dict[str, Any]], None]
@@ -52,6 +54,30 @@ ARK_MA_CHAT_ADAPTER_KIND = "ark_managed_agent"
 ARK_MA_CHAT_DISPLAY_NAME = "Ark Managed Agent"
 DEFAULT_ARK_MA_TIMEOUT_SECONDS_ENV = "LOOPX_ARK_MA_TIMEOUT_SECONDS"
 DEFAULT_ARK_MA_IDLE_TIMEOUT_SECONDS_ENV = "LOOPX_ARK_MA_IDLE_TIMEOUT_SECONDS"
+ARK_MA_UPSTREAM_TURN_PREFIX = "arkma:"
+
+
+class ArkMaShutdownDetachedError(Exception):
+    """Raised internally when Core detaches from an active remote Ark MA turn for restart."""
+
+
+def format_ark_ma_upstream_turn_id(session_id: str, anchor_event_id: str) -> str:
+    """Encode a restart-reattachable Ark MA turn anchor into ``upstream_turn_id``."""
+    return f"{ARK_MA_UPSTREAM_TURN_PREFIX}{session_id.strip()}:{anchor_event_id.strip()}"
+
+
+def parse_ark_ma_upstream_turn_id(raw: object) -> tuple[str, str] | None:
+    """Parse a persisted ``arkma:<session_id>:<anchor_event_id>`` identifier."""
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value.startswith(ARK_MA_UPSTREAM_TURN_PREFIX):
+        return None
+    remainder = value[len(ARK_MA_UPSTREAM_TURN_PREFIX):]
+    session_id, sep, anchor_event_id = remainder.partition(":")
+    if not sep or not session_id.strip() or not anchor_event_id.strip():
+        return None
+    return session_id.strip(), anchor_event_id.strip()
 
 
 def _ark_ma_chat_error(
@@ -59,31 +85,63 @@ def _ark_ma_chat_error(
     *,
     error_code: str = "ark_ma_turn_failed",
     action: str | None = None,
+    failure_kind: str | None = None,
+    terminal_error_type: str | None = None,
 ) -> CodexChatAgentError:
-    return CodexChatAgentError(
+    error = CodexChatAgentError(
         summary,
         error_code=error_code,
+        failure_kind=failure_kind,
         gate=_host_tool_gate(
             summary,
             action or "Check the Ark Managed Agent configuration and credentials, then retry.",
         ),
     )
+    if terminal_error_type is not None:
+        error.native_error_info = {"terminal_error_type": terminal_error_type}
+    return error
 
 
-def ark_ma_chat_readiness(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+def ark_ma_chat_readiness(
+    environ: Mapping[str, str] | None = None,
+    *,
+    runtime_root: Path | None = None,
+    managed_agent_id: str | None = None,
+) -> dict[str, Any]:
     """Live readiness probe for the Ark Managed Agent chat endpoint (default-off)."""
     source = environ if environ is not None else os.environ
-    agent_id = (source.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or "").strip()
-    if not agent_id:
-        return {
-            "available": False,
-            "unavailable_reason": "ark_ma_not_configured",
-            "environment_variable": DEFAULT_ARK_MA_AGENT_ID_ENV,
-        }
+    use_model_auth: bool | None = None
+    clean_managed_agent = (managed_agent_id or "").strip() or None
+    if clean_managed_agent is not None:
+        binding = resolve_ark_ma_agent_binding(
+            runtime_root,
+            managed_agent_id=clean_managed_agent,
+            environ=source,
+        )
+        agent_id = (binding.ark_agent_id or "").strip()
+        use_model_auth = binding.use_model_auth
+        if not agent_id:
+            return {
+                "available": False,
+                "unavailable_reason": "ark_ma_not_configured",
+                "environment_variable": DEFAULT_ARK_MA_AGENT_ID_ENV,
+            }
+    else:
+        agent_id = (source.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or "").strip()
+        if not agent_id and not has_configured_ark_ma_agent_bindings(runtime_root, environ=source):
+            return {
+                "available": False,
+                "unavailable_reason": "ark_ma_not_configured",
+                "environment_variable": DEFAULT_ARK_MA_AGENT_ID_ENV,
+            }
     base_url = (source.get(DEFAULT_ARK_MA_BASE_URL_ENV) or "").strip()
     api_key_env = (source.get(DEFAULT_ARK_MA_API_KEY_ENV_VAR) or DEFAULT_ARK_MA_DEFAULT_API_KEY_ENV).strip()
     api_key_present = bool(source.get(api_key_env, "").strip())
-    model_auth_env = (source.get(DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR) or "").strip()
+    model_auth_env = (
+        ""
+        if use_model_auth is False
+        else (source.get(DEFAULT_ARK_MA_MODEL_AUTH_ENV_VAR) or "").strip()
+    )
     if base_url and api_key_present:
         if model_auth_env and not source.get(model_auth_env, "").strip():
             return {
@@ -170,6 +228,9 @@ class ArkMaChatAdapter:
     idle_timeout_sec: float | None = 600.0
     client: ArkMaClient | None = None
     self_hosted_tools: bool = False
+    default_read_only_tools: bool = False
+    default_read_only_bash_prefixes: tuple[str, ...] = ()
+    tool_receipt_dir: Path | None = None
     adapter_kind: str = ARK_MA_CHAT_ADAPTER_KIND
     context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     resolved_model: str | None = field(default=None, init=False)
@@ -180,6 +241,7 @@ class ArkMaChatAdapter:
     _closed: bool = field(default=False, init=False, repr=False)
     _unhealthy: bool = field(default=False, init=False, repr=False)
     _active_cancel: threading.Event | None = field(default=None, init=False, repr=False)
+    _active_detach: threading.Event | None = field(default=None, init=False, repr=False)
     _launch_guard: Callable[[], AbstractContextManager[None]] | None = field(default=None, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -205,6 +267,8 @@ class ArkMaChatAdapter:
         work_dir: Path,
         resume_thread_id: str | None = None,
         context_summary: str = "",
+        managed_agent_id: str | None = None,
+        runtime_root: Path | None = None,
         ark_agent_id: str | None = None,
         environment_id: str | None = None,
         vault_ids: Sequence[str] | None = None,
@@ -212,26 +276,32 @@ class ArkMaChatAdapter:
         idle_timeout_sec: float | None = 600.0,
         client: ArkMaClient | None = None,
         self_hosted_tools: bool | None = None,
+        default_read_only_tools: bool | None = None,
+        default_read_only_bash_prefixes: Sequence[str] | None = None,
         environ: Mapping[str, str] | None = None,
+        tool_receipt_dir: Path | None = None,
     ) -> "ArkMaChatAdapter":
         source = environ if environ is not None else os.environ
-        resolved_agent_id = (ark_agent_id or source.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or "").strip()
+        binding = resolve_ark_ma_agent_binding(
+            runtime_root,
+            managed_agent_id=managed_agent_id,
+            ark_agent_id=ark_agent_id,
+            environment_id=environment_id,
+            vault_ids=vault_ids,
+            environ=source,
+        )
+        resolved_agent_id = (binding.ark_agent_id or "").strip()
         if not resolved_agent_id:
             raise _ark_ma_chat_error(
                 f"Ark Managed Agent requires {DEFAULT_ARK_MA_AGENT_ID_ENV} to be configured.",
                 error_code="ark_ma_not_configured",
             )
-        resolved_env_id = (
-            environment_id
-            if environment_id is not None
-            else (source.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or "").strip() or None
+        resolved_env_id = binding.environment_id
+        resolved_vaults = binding.vault_ids
+        resolved_client = client or resolve_ark_ma_client_from_env(
+            use_model_auth=binding.use_model_auth,
+            environ=source,
         )
-        resolved_vaults = (
-            tuple(v.strip() for v in vault_ids if isinstance(v, str) and v.strip())
-            if vault_ids is not None
-            else _parse_vault_ids(source.get(DEFAULT_ARK_MA_VAULT_IDS_VAR))
-        )
-        resolved_client = client or resolve_ark_ma_client_from_env(environ=source)
         if resolved_client is None:
             raise _ark_ma_chat_error(
                 "Ark Managed Agent transport is not configured.",
@@ -251,6 +321,21 @@ class ArkMaChatAdapter:
                 bool(self_hosted_tools)
                 if self_hosted_tools is not None
                 else self_hosted_tools_enabled(source)
+            ),
+            default_read_only_tools=(
+                bool(default_read_only_tools)
+                if default_read_only_tools is not None
+                else binding.read_only_tools
+            ),
+            default_read_only_bash_prefixes=(
+                tuple(str(item).strip() for item in default_read_only_bash_prefixes if str(item).strip())
+                if default_read_only_bash_prefixes is not None
+                else binding.read_only_bash_prefixes
+            ),
+            tool_receipt_dir=(
+                Path(tool_receipt_dir)
+                if tool_receipt_dir is not None
+                else (Path(runtime_root) / "chat" / "ark-ma-tool-receipts" if runtime_root is not None else None)
             ),
         )
         if resume_thread_id and resume_thread_id.strip():
@@ -301,7 +386,10 @@ class ArkMaChatAdapter:
                 self._unhealthy = True
                 if exc.failure_kind == "executor_timeout":
                     raise CodexChatTimeoutError(str(exc), gate=None) from exc
-                raise _ark_ma_chat_error(f"Failed to create Ark Managed Agent session: {exc}") from exc
+                raise _ark_ma_chat_error(
+                    f"Failed to create Ark Managed Agent session: {exc}",
+                    failure_kind=exc.failure_kind,
+                ) from exc
             self.session_id = _extract_created_session_id(created)
             self._unhealthy = False
             return self.session_id
@@ -341,6 +429,7 @@ class ArkMaChatAdapter:
         *,
         raw_prompt: bool = False,
         read_only_tools: bool = False,
+        disable_tools: bool = False,
         content_blocks: Sequence[Mapping[str, Any]] | None = None,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -353,8 +442,10 @@ class ArkMaChatAdapter:
             else _turn_prompt(message, context_summary=self.context_summary)
         )
         cancel_event = threading.Event()
+        detach_event = threading.Event()
         with self.lock:
             self._active_cancel = cancel_event
+            self._active_detach = detach_event
 
         def emit(kind: str, payload: dict[str, Any]) -> None:
             if event_sink is not None and not cancel_event.is_set():
@@ -372,17 +463,37 @@ class ArkMaChatAdapter:
             elif ev_type == "span.model_request_start":
                 emit("agent.phase", {"phase": "reasoning", "label": "正在推理"})
 
+        def on_anchor(anchor_event_id: str) -> None:
+            emit(
+                "turn.started",
+                {"upstream_turn_id": format_ark_ma_upstream_turn_id(session_id, anchor_event_id)},
+            )
+
+        effective_read_only = bool(read_only_tools or self.default_read_only_tools)
+        executor_kwargs: dict[str, Any] = {
+            "work_dir": self.work_dir,
+            "read_only": effective_read_only,
+        }
+        if self.default_read_only_bash_prefixes:
+            executor_kwargs["read_only_bash_prefixes"] = self.default_read_only_bash_prefixes
         try:
             assert self.client is not None
             if isinstance(self.client, ArkMaHttpClient):
-                executor = (
-                    build_workspace_self_hosted_tool_executor(
-                        work_dir=self.work_dir,
-                        read_only=read_only_tools,
-                    )
-                    if self.self_hosted_tools
-                    else None
-                )
+                if self.self_hosted_tools and disable_tools:
+                    def _disabled_tool_executor(
+                        tool_use: Mapping[str, Any], _timeout: float | None
+                    ) -> tuple[str, bool]:
+                        tool_name = str(tool_use.get("name") or "tool")
+                        return (
+                            f"Tool execution ({tool_name}) is disabled during contract reformatting. "
+                            "Return ONLY the reformatted JSON object using already-verified evidence.",
+                            True,
+                        )
+                    executor = _disabled_tool_executor
+                elif self.self_hosted_tools:
+                    executor = build_workspace_self_hosted_tool_executor(**executor_kwargs)
+                else:
+                    executor = None
                 events = self.client.send_turn_events(
                     session_id=session_id,
                     text=prompt,
@@ -390,9 +501,12 @@ class ArkMaChatAdapter:
                     timeout_seconds=self.timeout_sec,
                     idle_timeout_seconds=self.idle_timeout_sec,
                     on_event=on_stream_event,
+                    on_anchor=on_anchor,
                     cancel_event=cancel_event,
+                    detach_event=detach_event,
                     tool_executor=executor,
                     launch_guard=self._launch_guard,
+                    tool_receipt_dir=self.tool_receipt_dir,
                     content_blocks=content_blocks,
                 )
             elif isinstance(self.client, ArkMaSubprocessClient):
@@ -420,12 +534,133 @@ class ArkMaChatAdapter:
         except ArkMaClientError as exc:
             if exc.failure_kind == "executor_timeout":
                 raise CodexChatTimeoutError(str(exc), gate=None) from exc
-            raise _ark_ma_chat_error(f"Ark Managed Agent turn failed: {exc}") from exc
+            raise _ark_ma_chat_error(
+                f"Ark Managed Agent turn failed: {exc}",
+                failure_kind=exc.failure_kind,
+            ) from exc
         finally:
             with self.lock:
                 if self._active_cancel is cancel_event:
                     self._active_cancel = None
+                if self._active_detach is detach_event:
+                    self._active_detach = None
 
+        if detach_event.is_set():
+            raise ArkMaShutdownDetachedError("Ark Managed Agent turn detached for Core restart.")
+
+        return self._finalize_turn_events(
+            events,
+            cancel_event=cancel_event,
+            display_filter=display_filter,
+            emit=emit,
+            on_usage=on_usage,
+        )
+
+    def reattach_turn(
+        self,
+        *,
+        anchor_event_id: str,
+        event_sink: EventSink | None = None,
+        read_only_tools: bool = False,
+        on_usage: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Resume polling and self-hosted tool callbacks for an already-dispatched turn."""
+        if self._closed:
+            raise _ark_ma_chat_error("Ark Managed Agent session is closed.", error_code="session_closed")
+        session_id = self._ensure_session()
+        if not isinstance(self.client, ArkMaHttpClient):
+            raise _ark_ma_chat_error(
+                "Ark Managed Agent turn reattach requires HTTP transport.",
+                error_code="ark_ma_reattach_unsupported",
+            )
+        cancel_event = threading.Event()
+        detach_event = threading.Event()
+        with self.lock:
+            self._active_cancel = cancel_event
+            self._active_detach = detach_event
+
+        def emit(kind: str, payload: dict[str, Any]) -> None:
+            if event_sink is not None and not cancel_event.is_set():
+                event_sink(kind, payload)
+
+        display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
+        emit(
+            "turn.started",
+            {"upstream_turn_id": format_ark_ma_upstream_turn_id(session_id, anchor_event_id)},
+        )
+        emit("agent.phase", {"phase": "ark_managed_agent", "label": "正在重连 Ark Managed Agent 活跃执行"})
+
+        def on_stream_event(ev: dict[str, Any]) -> None:
+            ev_type = str(ev.get("type") or "").strip()
+            if ev_type == "agent.tool_use":
+                tool_name = str(ev.get("name") or "tool")
+                emit("agent.phase", {"phase": "tool_use", "label": f"正在调用工具 {tool_name}"})
+            elif ev_type == "span.model_request_start":
+                emit("agent.phase", {"phase": "reasoning", "label": "正在推理"})
+
+        def on_anchor(next_anchor: str) -> None:
+            emit(
+                "turn.started",
+                {"upstream_turn_id": format_ark_ma_upstream_turn_id(session_id, next_anchor)},
+            )
+
+        effective_read_only = bool(read_only_tools or self.default_read_only_tools)
+        executor_kwargs: dict[str, Any] = {
+            "work_dir": self.work_dir,
+            "read_only": effective_read_only,
+        }
+        if self.default_read_only_bash_prefixes:
+            executor_kwargs["read_only_bash_prefixes"] = self.default_read_only_bash_prefixes
+        try:
+            executor = (
+                build_workspace_self_hosted_tool_executor(**executor_kwargs)
+                if self.self_hosted_tools
+                else None
+            )
+            events = self.client.resume_turn_events(
+                session_id=session_id,
+                anchor_event_id=anchor_event_id,
+                session_thread_id=self._session_thread_id,
+                timeout_seconds=self.timeout_sec,
+                idle_timeout_seconds=self.idle_timeout_sec,
+                on_event=on_stream_event,
+                on_anchor=on_anchor,
+                cancel_event=cancel_event,
+                detach_event=detach_event,
+                tool_executor=executor,
+                tool_receipt_dir=self.tool_receipt_dir,
+            )
+        except ArkMaClientError as exc:
+            if exc.failure_kind == "executor_timeout":
+                raise CodexChatTimeoutError(str(exc), gate=None) from exc
+            raise _ark_ma_chat_error(f"Ark Managed Agent turn reattach failed: {exc}") from exc
+        finally:
+            with self.lock:
+                if self._active_cancel is cancel_event:
+                    self._active_cancel = None
+                if self._active_detach is detach_event:
+                    self._active_detach = None
+
+        if detach_event.is_set():
+            raise ArkMaShutdownDetachedError("Ark Managed Agent turn detached for Core restart.")
+
+        return self._finalize_turn_events(
+            events,
+            cancel_event=cancel_event,
+            display_filter=display_filter,
+            emit=emit,
+            on_usage=on_usage,
+        )
+
+    def _finalize_turn_events(
+        self,
+        events: Sequence[dict[str, Any]],
+        *,
+        cancel_event: threading.Event,
+        display_filter: VisibleResponseStreamFilter,
+        emit: Callable[[str, dict[str, Any]], None],
+        on_usage: Callable[[dict[str, Any]], None] | None,
+    ) -> dict[str, Any]:
         summary: ArkMaTurnEventSummary = reduce_ark_ma_turn_events(events)
         if summary.session_thread_id:
             self._session_thread_id = summary.session_thread_id
@@ -449,6 +684,7 @@ class ArkMaChatAdapter:
             raise _ark_ma_chat_error(
                 f"Ark Managed Agent reported session error ({summary.terminal_error_type}): {detail}",
                 error_code="ark_ma_session_error",
+                terminal_error_type=summary.terminal_error_type,
             )
         raw_text = summary.assistant_text.strip()
         if not raw_text:
@@ -520,6 +756,7 @@ class ArkMaChatAdapter:
         event_sink: EventSink | None,
         policy: Mapping[str, object],
         *,
+        disable_tools: bool = False,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
         on_usage_observed: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -532,12 +769,24 @@ class ArkMaChatAdapter:
             event_sink,
             raw_prompt=True,
             read_only_tools=disclosure.get("admittedWriteScope") == "read_only_advisory",
+            disable_tools=disable_tools,
             on_usage=on_usage or on_usage_observed,
         )
 
     def interrupt_turn(self, turn_id: str | None = None) -> None:
         with self.lock:
             cancel = self._active_cancel
+        if cancel is not None:
+            cancel.set()
+
+    def detach_for_shutdown(self) -> None:
+        """Detach local polling on Core shutdown without interrupting the remote cloud turn."""
+        with self.lock:
+            detach = self._active_detach
+            cancel = self._active_cancel
+            self._closed = True
+        if detach is not None:
+            detach.set()
         if cancel is not None:
             cancel.set()
 

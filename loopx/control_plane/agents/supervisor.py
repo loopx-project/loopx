@@ -105,9 +105,13 @@ def build_supervisor_observation_packet(
     supervisor: Mapping[str, Any],
     status_payload: Mapping[str, Any],
     evidence_logs: Mapping[str, Mapping[str, Any]],
+    peer_offset: int = 0,
+    peer_order_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build one read-only public-safe supervisor input over existing projections."""
 
+    if isinstance(peer_offset, bool) or not isinstance(peer_offset, int) or peer_offset < 0:
+        raise ValueError("peer_offset must be a non-negative integer")
     return dict(
         _call_policy(
             "build_supervisor_observation_packet",
@@ -115,6 +119,8 @@ def build_supervisor_observation_packet(
             supervisor=dict(supervisor),
             status_payload=_status_slice(status_payload),
             evidence_logs={str(k): dict(v) for k, v in evidence_logs.items()},
+            peer_offset=peer_offset,
+            peer_order_digest=peer_order_digest,
         )["result"]
     )
 

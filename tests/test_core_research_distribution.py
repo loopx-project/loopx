@@ -14,6 +14,7 @@ import sys
 
 import pytest
 
+from loopx.capabilities.deep_research.catalog_entry import RESEARCH_MODULES
 from tests.test_core_distribution import (
     AGENT,
     GOAL,
@@ -78,6 +79,9 @@ def test_core_and_research_bidirectional_staging_ownership(tmp_path):
     core_files = {p.relative_to(core_staged).as_posix() for p in (core_staged / "loopx").rglob("*") if p.is_file()}
     res_files = {p.relative_to(research_staged).as_posix() for p in (research_staged / "loopx").rglob("*") if p.is_file()}
     assert res_files == research_sources
+    assert set(RESEARCH_MODULES) == {
+        path.removesuffix(".py").replace("/", ".") for path in res_files if path.endswith(".py")
+    }
     assert res_files.isdisjoint(core_files)
     for retained in (
         "loopx/cli_commands/explore_turn_context.py",

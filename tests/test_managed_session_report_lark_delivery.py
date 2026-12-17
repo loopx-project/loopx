@@ -343,6 +343,20 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
     assert sender_calls["count"] == 2
 
 
+@pytest.fixture
+def _load_projector_consumers() -> None:
+    # These lazy imports bind commands and the projector by name. If first
+    # imported under monkeypatch, they keep the fakes after the test ends.
+    from importlib import import_module
+
+    import_module("loopx.capabilities.native_chat.managed_retry")
+    import_module("loopx.capabilities.native_chat.managed_route")
+    import_module("loopx.capabilities.native_chat.steward_reports")
+    import_module("loopx.capabilities.native_chat.managed_goal_continuation")
+    import_module("loopx.cli_commands.turn_decision")
+
+
+@pytest.mark.usefixtures("_load_projector_consumers")
 @pytest.mark.parametrize("work_kind", ["report", "scheduled_task"])
 def test_report_and_scheduled_turns_install_non_preempting_inbox_projector(
     tmp_path: Path, monkeypatch, work_kind: str
@@ -513,6 +527,7 @@ def test_report_candidate_normalization_and_prompt_rules_reject_surface_only_set
     assert preserved["delivery_outcome"] == "primary_goal_outcome"
 
 
+@pytest.mark.usefixtures("_load_projector_consumers")
 def test_correlated_report_replan_probe_governance_reuses_restricted_inbox_projector(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -768,3 +783,89 @@ def test_report_prompt_directs_accountable_delivery_outcome(tmp_path: Path) -> N
     )
     assert "outcome_progress" in prompt
     assert "never surface_only" in prompt
+
+
+def test_deliver_managed_session_report_degrades_unresolved_literal_mentions_without_failing(
+    tmp_path: Path,
+) -> None:
+    """Frozen reports with incidental @mentions pass Lark outbound validation without granting mention authority."""
+    from loopx.extensions.lark.outbound import LarkOutboundTextError, normalize_lark_outbound_text
+
+    folder = tmp_path / "attempt-mention"
+    folder.mkdir()
+    target = {
+        "project": tmp_path,
+        "config_path": ".loopx/config/updates.json",
+        "route_key": "updates",
+    }
+    raw_body = (
+        "# Periodic Summary\\n- Waiting on @reviewer and <at broken> tag\n"
+        "- CJK adjacent malformed tags: 本周请 <at张三> 与 <at 李四> 以及 <at>王五</at> 跟进\n"
+        '- Verified owner: <at user_id="member_demo_1">Demo Owner</at>\n'
+        "```text\n@inside_code\n```\n"
+    )
+    with pytest.raises(LarkOutboundTextError):
+        normalize_lark_outbound_text(raw_body, limit=None, preserve_format=True)
+
+    delivered_texts: list[str] = []
+
+    def validating_sender(**kwargs: Any) -> dict[str, Any]:
+        normalized = normalize_lark_outbound_text(
+            kwargs["text"], limit=None, preserve_format=True
+        )
+        delivered_texts.append(normalized)
+        return {
+            "ok": True,
+            "status": "sent_verified",
+            "idempotency_key": "sha256:" + "b" * 64,
+            "content_format": kwargs["content_format"],
+            "delivery_part_count": 1,
+        }
+
+    res = deliver_managed_session_report_to_lark(
+        folder=folder,
+        target=target,
+        window_id="win-2026-12-15",
+        generation_id="gen-mention",
+        body=raw_body,
+        sender=validating_sender,
+    )
+    assert res["ok"] is True
+    assert res["reused"] is False
+    assert len(delivered_texts) == 1
+    sent = delivered_texts[0]
+    assert "＠reviewer" in sent
+    assert "@reviewer" not in sent
+    assert "‹at broken>" in sent
+    assert "‹at张三>" in sent
+    assert "‹at 李四>" in sent
+    assert "‹at>王五‹/at>" in sent
+    assert '<at user_id="member_demo_1">Demo Owner</at>' in sent
+    assert "```text\n@inside_code\n```" in sent
+
+    # Idempotent replay reuses verified receipt with zero duplicate sends.
+    replay = deliver_managed_session_report_to_lark(
+        folder=folder,
+        target=target,
+        window_id="win-2026-12-15",
+        generation_id="gen-mention",
+        body=raw_body,
+        sender=validating_sender,
+    )
+    assert replay["ok"] is True and replay["reused"] is True
+    assert len(delivered_texts) == 1
+
+    # Clean report bodies remain unchanged aside from standard outbound normalization.
+    clean_folder = tmp_path / "attempt-clean"
+    clean_folder.mkdir()
+    clean_body = "# Clean Report\n\n- All checks green."
+    clean_res = deliver_managed_session_report_to_lark(
+        folder=clean_folder,
+        target=target,
+        window_id="win-2026-12-15",
+        generation_id="gen-clean",
+        body=clean_body,
+        sender=validating_sender,
+    )
+    assert clean_res["ok"] is True
+    assert delivered_texts[-1] == clean_body

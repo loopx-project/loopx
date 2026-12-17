@@ -38,6 +38,8 @@ def _render(payload: dict[str, object]) -> str:
     for key in (
         "status",
         "action",
+        "namespace",
+        "namespace_status",
         "revision",
         "current_revision",
         "desired_revision",
@@ -140,8 +142,18 @@ def register_machine_configuration_commands(
         help="Exact plan_revision returned by machine-config preview.",
     )
     apply.add_argument("--execute", action="store_true", required=True)
-    inspect = commands.add_parser("inspect")
+    inspect = commands.add_parser(
+        "inspect",
+        help="Inspect stored machine configuration, or narrow readback to one namespace.",
+    )
     add_subcommand_format(inspect)
+    inspect.add_argument(
+        "--namespace",
+        help=(
+            "Return the public-safe projection for one registered namespace "
+            "without exposing sibling namespaces."
+        ),
+    )
     remove = commands.add_parser(
         "remove", help="Preview or remove one machine-configuration namespace."
     )
@@ -305,7 +317,11 @@ def handle_machine_configuration_command(
                 expected_plan_revision=args.expected_plan_revision,
             )
         elif args.machine_config_command == "inspect":
-            payload = inspect_machine_configuration(runtime_root, registry=registry)
+            payload = inspect_machine_configuration(
+                runtime_root,
+                registry=registry,
+                namespace=args.namespace,
+            )
         elif args.machine_config_command == "remove":
             payload = configure_machine_configuration(
                 runtime_root=runtime_root,

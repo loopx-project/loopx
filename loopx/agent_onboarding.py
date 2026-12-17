@@ -8,6 +8,7 @@ from .agent_registry import registered_agent_ids_from_registry
 from .bootstrap_command_pack import (
     resolve_bootstrap_activation_registry,
     resolve_bootstrap_project_route,
+    validate_optional_bootstrap_inputs,
 )
 from .capabilities.change_quality.policy import change_quality_goal_policy
 from .host_loop_activation import (
@@ -433,6 +434,42 @@ def _start_instruction(agent_type: str) -> str:
     )
 
 
+def _ark_managed_agent_binding_readback(
+    *,
+    runtime_root: Path,
+    managed_agent_id: str | None,
+) -> dict[str, Any]:
+    """Public-safe onboarding readback for per-agent Ark Managed Agent machine bindings."""
+    from .chat.ark_ma_chat_adapter import ark_ma_chat_readiness
+    from .control_plane.turn_driver.ark_ma_machine_config import (
+        ARK_MANAGED_AGENT_NAMESPACE,
+        resolve_ark_ma_agent_binding,
+    )
+
+    binding = resolve_ark_ma_agent_binding(
+        runtime_root,
+        managed_agent_id=managed_agent_id,
+    )
+    readiness = ark_ma_chat_readiness(
+        runtime_root=runtime_root,
+        managed_agent_id=managed_agent_id,
+    )
+    return {
+        "schema_version": "loopx_ark_ma_onboarding_binding_v0",
+        "machine_config_namespace": ARK_MANAGED_AGENT_NAMESPACE,
+        "managed_agent_id": managed_agent_id,
+        "configured": bool(binding.ark_agent_id),
+        "binding_source": binding.source,
+        "has_environment_override": bool(binding.environment_id),
+        "vault_count": len(binding.vault_ids),
+        "read_only_tools": binding.read_only_tools,
+        "read_only_bash_prefix_count": len(binding.read_only_bash_prefixes),
+        "use_model_auth": binding.use_model_auth,
+        "transport_available": bool(readiness.get("available")),
+        "transport": readiness.get("transport"),
+    }
+
+
 def build_agent_onboarding_packet(
     *,
     project: Path,
@@ -446,6 +483,11 @@ def build_agent_onboarding_packet(
     explicit_project_registry: Path | None = None,
 ) -> dict[str, Any]:
     canonical_agent_type = normalize_agent_type(agent_type)
+    goal_id, agent_id, cli_bin = validate_optional_bootstrap_inputs(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        cli_bin=cli_bin,
+    )
     runtime_root_override, (inspection, _) = resolve_bootstrap_project_route(
         project, goal_id=goal_id, runtime_root_arg=runtime_root_arg,
         explicit_project_registry=explicit_project_registry if canonical_agent_type == "codex-app" else None,
@@ -586,6 +628,16 @@ def build_agent_onboarding_packet(
         "project_connection": inspection,
         "host_loop_activation": host_loop_activation,
         "skill_delivery": skill_delivery,
+        **(
+            {
+                "ark_managed_agent_binding": _ark_managed_agent_binding_readback(
+                    runtime_root=runtime_root,
+                    managed_agent_id=str(selected_agent_id) if selected_agent_id else agent_id,
+                )
+            }
+            if canonical_agent_type == "ark-managed-agent"
+            else {}
+        ),
         "recommended_start": (
             "Register a fresh agent id by default, or select an existing lane only "
             "after explicit takeover intent; then rerun onboarding with --agent-id."
@@ -625,7 +677,16 @@ def build_agent_onboarding_packet(
 
 def render_agent_onboarding_markdown(payload: dict[str, Any]) -> str:
     if not payload.get("ok"):
-        return render_agent_type_catalog_markdown(payload)
+        if isinstance(payload.get("agent_type_catalog"), dict):
+            return render_agent_type_catalog_markdown(payload)
+        return "\n".join(
+            [
+                "# LoopX Agent Onboarding Error",
+                "",
+                f"- ok: `{payload.get('ok')}`",
+                f"- error: {payload.get('error')}",
+            ]
+        )
     commands = payload.get("commands") if isinstance(payload.get("commands"), dict) else {}
     activation = (
         payload.get("host_loop_activation")

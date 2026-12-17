@@ -820,6 +820,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Take the execution fence without consuming its death evidence, so
         # dependency failures remain retryable. Recheck under the fence: a
         # replacement may have changed the holder since the first liveness read.
+        reattach_job: tuple[str, Path] | None = None
         with try_exclusive_file_lock(path, preserve_holder=True) as ownership:
             state, current = lock_holder_liveness(path)
             if (ownership is None or current != observed
@@ -846,14 +847,23 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     self.turn_release_wakeup.notify()
                 return
             if managed_turn_recovery_allowed(session, turn, managed=managed, owner_dead=True):
-                code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
-                                 if state == LOCK_HOLDER_DEAD else (WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE))
-                statuses = {"starting", "running", "interrupting"}
-                if (session and session.get("steward_context") and turn and turn.get("status") == "starting"
-                        and turn.get("execution_dispatch") == "pending"):
-                    code, message = BEFORE_DISPATCH_CODE, BEFORE_DISPATCH_MESSAGE
-                    statuses = {"starting"}  # A concurrent stop must win over replay.
-                self._fail_turn(session_id, turn_id, code, message, status="failed", expected_statuses=statuses)
+                if state == LOCK_HOLDER_DEAD or (
+                    state == LOCK_HOLDER_RELEASED and not process_is_alive(current["pid"])
+                ):
+                    from .chat.ark_ma_reattach import ark_ma_reattach_target
+
+                    reattach_target = ark_ma_reattach_target(self, session, turn)
+                    if reattach_target is not None:
+                        reattach_job = reattach_target
+                if reattach_job is None:
+                    code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
+                                     if state == LOCK_HOLDER_DEAD else (WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE))
+                    statuses = {"starting", "running", "interrupting"}
+                    if (session and session.get("steward_context") and turn and turn.get("status") == "starting"
+                            and turn.get("execution_dispatch") == "pending"):
+                        code, message = BEFORE_DISPATCH_CODE, BEFORE_DISPATCH_MESSAGE
+                        statuses = {"starting"}  # A concurrent stop must win over replay.
+                    self._fail_turn(session_id, turn_id, code, message, status="failed", expected_statuses=statuses)
             else:
                 # An earlier recovery may have persisted the exact failed result
                 # and then lost its event, message or claim write. The typed
@@ -866,6 +876,18 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                                        BEFORE_DISPATCH_CODE: BEFORE_DISPATCH_MESSAGE,
                                        "runtime_error": WORKER_EXITED_MESSAGE},  # Legacy exact record.
                 )
+        if reattach_job is not None:
+            from .chat.ark_ma_reattach import start_ark_ma_reattach_worker
+
+            anchor_event_id, work_dir = reattach_job
+            start_ark_ma_reattach_worker(
+                self,
+                session_id=session_id,
+                turn_id=turn_id,
+                anchor_event_id=anchor_event_id,
+                work_dir=work_dir,
+                event_buffer_cls=_TurnEventBuffer,
+            )
 
     def _run_turn(
         self,
@@ -1269,16 +1291,19 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             current_session = self.store.load_session(session_id) or {}
             previous_thread_id = str(current_session.get("upstream_thread_id") or "")
             if adapter.upstream_thread_id != previous_thread_id:
-                changes: dict[str, object] = {"upstream_thread_id": adapter.upstream_thread_id}
                 if previous_thread_id and current_session.get("adapter_kind") == "antigravity_ls":
-                    changes["upstream_context_history"] = [
+                    history = [
                         *(current_session.get("upstream_context_history") or []),
                         {
                             "thread_id": previous_thread_id,
                             "manager_context_version": current_session.get("manager_context_version"),
                         },
                     ]
-                self.store.update_session(session_id, **changes)
+                    self.store.update_session(
+                        session_id, upstream_thread_id=adapter.upstream_thread_id, upstream_context_history=history,
+                    )
+                else:
+                    self.store.update_session(session_id, upstream_thread_id=adapter.upstream_thread_id)
             if not native_loopx and scope.get("bound_steward") is True:
                 try:
                     from .capabilities.steward_memory.runtime import commit_steward_memory_after_turn
@@ -1341,6 +1366,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                             last_error_code="transport_disconnected",
                         )
         except Exception as exc:  # noqa: BLE001 - preserve compact runtime failure.
+            from .chat.ark_ma_chat_adapter import ArkMaShutdownDetachedError
+
+            if isinstance(exc, ArkMaShutdownDetachedError):
+                event_buffer.close()
+                return
             if isinstance(exc, OSError) and (self.store.load_turn(session_id, turn_id) or {}).get("execution_dispatch") == "pending":
                 # The exact execution-fence owner will reconcile this I/O loss
                 # with the durable dispatch marker instead of a generic failure.
@@ -1731,7 +1761,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         for event_buffer in event_buffers:
             event_buffer.close()
         for adapter in adapters:
-            adapter.close_session()
+            detach_fn = getattr(adapter, "detach_for_shutdown", None)
+            if callable(detach_fn):
+                detach_fn()
+            else:
+                adapter.close_session()
         for done_event in done_events:
             done_event.wait(timeout=1.0)
         for queue_thread in queue_threads:

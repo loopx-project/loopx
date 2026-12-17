@@ -12,10 +12,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..capabilities.multi_subagent.native_child_receipts import (
-    _load_native_child_events, record_native_child,
-)
-
 
 def configured_native_child_limit(request: Mapping[str, Any]) -> int | None:
     # Invocation metadata only: the Host still verifies the complete source
@@ -53,6 +49,11 @@ class CodexNativeChildObserver:
     def __init__(self, *, runtime_root: Path, lineage: Mapping[str, str],
                  turn_instance_id: str, configured_limit: int,
                  goal_ref: Mapping[str, Any] | None = None, registry_path: Path | None = None):
+        # Resolve receipt support before observing a child, not when a host
+        # only checks the request's configured limit.
+        from ..capabilities.multi_subagent import native_child_receipts
+
+        self._receipts = native_child_receipts
         self.runtime_root = runtime_root
         self.lineage = lineage
         self.turn_instance_id = turn_instance_id
@@ -61,7 +62,7 @@ class CodexNativeChildObserver:
         self.registry_path = registry_path
 
     def _record(self, *, stage: str, **record: Any) -> None:
-        record_native_child(
+        self._receipts.record_native_child(
             runtime_root=self.runtime_root, goal_id=self.lineage["goal_id"],
             agent_id=self.lineage["agent_id"], turn_instance_id=self.turn_instance_id,
             configured_limit=self.configured_limit, stage=stage,
@@ -76,7 +77,7 @@ class CodexNativeChildObserver:
         # existing log supplies order and exact Goal/agent/Turn ownership.
         child_ref = "codex-child-" + hashlib.sha256(child.encode()).hexdigest()[:32]
         legacy_spawn = "codex-" + hashlib.sha256(child.encode()).hexdigest()[:32]
-        events = _load_native_child_events(
+        events = self._receipts._load_native_child_events(
             self.runtime_root, goal_id=self.lineage["goal_id"], agent_id=self.lineage["agent_id"],
             turn_instance_id=self.turn_instance_id, goal_ref=self.goal_ref,
             registry_path=self.registry_path,

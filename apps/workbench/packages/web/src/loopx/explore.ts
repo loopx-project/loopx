@@ -92,7 +92,7 @@ export interface ExploreHistoryEvent {
   evidence_refs: string[];
   supersedes: string;
   confidence: number | null;
-  execution_observation?: unknown;
+  execution_observation?: ExploreHistoryNode['latest']['execution_observation'];
   measurements?: RawExploreMeasurement[];
   yardstick_measurements?: RawExploreMeasurement[];
   work_yardstick?: unknown;
@@ -145,6 +145,7 @@ export interface ExploreComparisonGroup {
 }
 
 export interface ExploreFindingRevision {
+  executionObservation?: ExploreHistoryEvent['execution_observation'];
   eventId: string;
   resultId: string;
   title: string;
@@ -485,6 +486,7 @@ export function projectExploreComparison(
 
     if (event.event_kind === 'finding') {
       rawFindings.push({
+        ...(event.execution_observation && { executionObservation: event.execution_observation }),
         eventId: event.event_id,
         resultId: event.result_id,
         title: event.title || event.result_id || event.event_id,

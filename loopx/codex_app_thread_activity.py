@@ -163,6 +163,74 @@ def current_codex_execution_identity(
         return {"status": "unavailable", "reason": "host_runtime_unavailable"}
 
 
+def observe_codex_app_heartbeat_interrupt(
+    env: Mapping[str, str] | None = None,
+    *,
+    bound_thread_ids: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Check whether the invoking Codex App scheduled wake follows a user Stop.
+
+    Store lookup remains read-only provider I/O; the shared TypeScript runtime
+    owns rollout boundary checks and turn-sequence classification. Local paths,
+    thread ids, and message contents are never returned.
+    """
+    from .control_plane.effect_runtime import effect_runtime_result
+
+    env = os.environ if env is None else env
+    thread = str(env.get("CODEX_THREAD_ID") or env.get("CODEX_SESSION_ID") or "").strip()
+    if not thread:
+        return {"status": "unavailable", "reason": "session_not_bound"}
+    allowed_threads = {
+        str(item or "").strip()
+        for item in (bound_thread_ids or ())
+        if str(item or "").strip()
+    }
+    if allowed_threads and thread not in allowed_threads:
+        return {"status": "not_interrupted", "reason": "thread_not_bound_to_lane"}
+    home = Path(env.get("CODEX_HOME") or str(Path.home() / ".codex")).expanduser().resolve()
+    if not home.is_dir():
+        return {"status": "unavailable", "reason": "host_store_unavailable"}
+    try:
+        db = _state_db(home)
+        rows = _thread_rows(db, [thread], timeout=0.5) if db else {}
+    except (OSError, sqlite3.Error, _UnrecognizedStore):
+        return {"status": "unavailable", "reason": "host_store_unavailable"}
+    row = rows.get(thread)
+    if row is None:
+        return {"status": "unavailable", "reason": "session_not_found"}
+    path, archived = row
+    if archived != 0 or not isinstance(path, str) or not path:
+        return {"status": "unavailable", "reason": "session_record_unavailable"}
+    try:
+        raw = effect_runtime_result(
+            "runtime.codex_heartbeat_interrupt.observe",
+            {"home": str(home), "path": path, "thread_id": thread},
+        )
+    except (RuntimeError, OSError, TypeError, ValueError):
+        return {"status": "unavailable", "reason": "host_runtime_unavailable"}
+    if not isinstance(raw, Mapping):
+        return {"status": "unavailable", "reason": "host_runtime_unavailable"}
+    status = str(raw.get("status") or "")
+    reason = str(raw.get("reason") or "")
+    if status == "interrupted" and raw.get("abort_reason") == "interrupted":
+        return {
+            "schema_version": "host_turn_interrupt_v0",
+            "status": "interrupted",
+            "host_surface": "codex_app",
+            "reason": reason or "preceding_turn_user_interrupted",
+            "abort_reason": "interrupted",
+            "aborted_at": raw.get("aborted_at") if isinstance(raw.get("aborted_at"), str) else None,
+            "current_turn_trigger": (
+                raw.get("current_turn_trigger")
+                if isinstance(raw.get("current_turn_trigger"), str)
+                else None
+            ),
+        }
+    if status in {"not_interrupted", "unavailable"}:
+        return {"status": status, "reason": reason or "host_record_unavailable"}
+    return {"status": "unavailable", "reason": "host_runtime_unavailable"}
+
+
 def observe_codex_thread_execution_identity(
     thread_id: str,
     *,
