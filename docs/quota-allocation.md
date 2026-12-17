@@ -135,7 +135,9 @@ When `writeback_contract.periodic_review` is offered, choose once in
 `review` to a boolean. With `true`, review now and submit the evidence-linked
 `stride_decision` even if the route stays unchanged. With `false`, omit the
 stride, retain the bound active Todo and give an evidence-linked `continue`
-or `no_change` path with runnable work. Other triggers keep their existing gates.
+or `no_change` path. At writeback the bound Todo itself must still be runnable
+for the agent. Another runnable Todo cannot substitute for it. Other triggers
+keep their existing gates.
 Validate and settle the work once. Retry the original effect on interruption.
 A recommendation, planning-only receipt or outstanding settlement grants no delivery authority.
 Chat uses separate validators for read-only governance and Todo delivery.
@@ -153,7 +155,8 @@ cannot establish the benefit of the other branch.
 可以在同一轮完成自主重规划和交付，包括绑定前合法新增的任务。仍需通过工作区和认领检查。
 若回写契约提供选择，在 `agent_vision.periodic_review` 复制上下文和义务标识，回答一次。
 选 `review=true` 就在本轮复盘，即使保留路线也须提交有证据的步幅决策。选 `false`
-则省去步幅决策，保留当前绑定的活跃任务，须有可执行工作并用证据说明继续或不变。
+则省去步幅决策，用证据说明继续或不变。写回时当前执行者仍须能执行所保留的绑定任务，
+其他可执行任务不能替代它。
 其他触发条件的门禁保持不变。验证工作后只结算一次，中断时恢复原效果。
 推荐项、纯规划回执或待结算记录均不授权交付。
 Chat 分别验证只读重规划和任务交付，因此会在绑定任务前请求重规划。重规划通过后，
