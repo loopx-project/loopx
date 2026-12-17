@@ -113,6 +113,69 @@ def _request(
     }
 
 
+@pytest.mark.skipif(os.name != "posix", reason="private dispatch requires POSIX ownership")
+def test_codex_dispatch_requires_bound_effect_free_witness(tmp_path):
+    from loopx.control_plane.turn_driver.host_recovery import (
+        GenericHostRecoveryDescriptor, capture_host_dispatch, recover_host_candidate,
+    )
+
+    path = tmp_path / "turn.json"
+    probe = """
+import hashlib, json, sys
+from pathlib import Path
+data = sys.stdin.buffer.read()
+assert json.loads(data)['turn_key'] == sys.argv[-1]
+receipt = dict(dispatch_sha256=hashlib.sha256(data).hexdigest(), host_stopped=True, effects_absent=True)
+receipt.update(json.loads(Path('override').read_text()))
+print(json.dumps(receipt))
+"""
+    argv = (sys.executable, "-I", "-c", probe)
+    descriptor = GenericHostRecoveryDescriptor(argv, "validator")
+    witness = dict(turn_key="key", attempt=1, native_session_sha256="a" * 64, nonce="b" * 32)
+    params = dict(path=path, turn_key="key", attempt=1, project=tmp_path, argv=["codex-cli"])
+    digest = capture_host_dispatch(**params, request=json.dumps(witness), descriptor=descriptor)
+
+    def lookup(override, validator="validator"):
+        (tmp_path / "override").write_text(json.dumps(override))
+        return recover_host_candidate(
+            **params, binding={"attempt": 1, "sha256": digest}, timeout_seconds=10,
+            descriptor=GenericHostRecoveryDescriptor(argv, validator), codex=True,
+        )
+
+    assert lookup({}, validator="changed") is None
+    for invalid in ({"host_stopped": False}, {"effects_absent": 1}, {"dispatch_sha256": "0" * 64},
+                    {"candidate": {}}, {"effects_absent": False}):
+        assert lookup(invalid) is None
+    assert lookup({}) == witness
+    completion = {"turn_key": "key", "result_kind": "validated_completion"}
+    assert lookup({"effects_absent": False, "candidate": completion}) == {**witness, "candidate": completion}
+    assert lookup({"effects_absent": False, "candidate": completion, "host_stopped": False}) is None
+    assert lookup({"effects_absent": False, "candidate": completion, "dispatch_sha256": "0" * 64}) is None
+
+
+def test_unsettled_codex_dispatch_follows_todo_across_turn_keys(tmp_path):
+    from loopx.control_plane.turn_driver.host_recovery import check_pending_codex_dispatch
+    from loopx.control_plane.turn_driver.journal_store import LOOPX_TURN_JOURNAL_SCHEMA_VERSION
+
+    first = tmp_path / ("a" * 64 + ".json")
+    other = tmp_path / ("b" * 64 + ".json")
+    plan = {"work_contract": {"selected_todo": {"todo_id": "original"}}}
+    journal = {"schema_version": LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
+               "turn_key": f"sha256:{first.stem}", "status": "in_progress", "plan": plan}
+    first.write_text(json.dumps(journal))
+    check_pending_codex_dispatch(first, plan, publish=True)
+    check_pending_codex_dispatch(first, plan)
+    check_pending_codex_dispatch(other, {"work_contract": {"selected_todo": {"todo_id": "different"}}})
+    for publish in (False, True):
+        with pytest.raises(ValueError, match=first.stem):
+            check_pending_codex_dispatch(other, plan, publish=publish)
+    first.unlink()
+    with pytest.raises(ValueError, match=first.stem):
+        check_pending_codex_dispatch(other, plan)
+    first.write_text(json.dumps({**journal, "status": "committed"}))
+    check_pending_codex_dispatch(other, plan)
+
+
 def _session_files(runtime_root: Path) -> list[Path]:
     # Session authority is a SHA-256 filename; lock diagnostics are not sessions.
     return [
@@ -2494,3 +2557,64 @@ def test_codex_runtime_exit_pins_retry_to_opened_session(tmp_path, monkeypatch):
     assert invoke(retry)["turn_key"] == retry["turn_key"]
     argv = json.loads(log.read_text().splitlines()[-1])
     assert "resume" in argv and "session-fixture-0001" in argv
+
+
+@pytest.mark.skipif(os.name != "posix", reason="private dispatch requires POSIX ownership")
+@pytest.mark.parametrize("effects_absent", [False, True])
+def test_direct_timeout_retries_only_after_effect_free_probe(tmp_path, monkeypatch, effects_absent):
+    import io
+    from contextlib import redirect_stdout
+
+    from loopx.cli import main as cli_main
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+    from tests.test_loopx_turn_driver import _turn_journal, _write_live_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite")
+    executable, log = _fake_codex(tmp_path)
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
+    checked = tmp_path / "checked"
+    probe = f"""
+import hashlib, json, sys
+from pathlib import Path
+data = sys.stdin.buffer.read()
+assert json.loads(data)['turn_key'] == sys.argv[-1]
+Path({str(checked)!r}).touch()
+print(json.dumps(dict(dispatch_sha256=hashlib.sha256(data).hexdigest(),
+                      host_stopped=True, effects_absent={effects_absent!r})))
+"""
+    args = [
+        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+        "turn", "run-once", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+        "--host", "codex-cli", "--codex-bin", str(executable), "--project", str(project),
+        "--host-recovery-command-json", json.dumps([sys.executable, "-I", "-c", probe]),
+        "--validation-command-json", json.dumps([sys.executable, "-c", "exit(0)"]),
+        "--timeout-seconds", "18", "--no-global-sync", "--execute",
+    ]
+
+    def invoke(*extra):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = cli_main([*args, *extra])
+        return code, json.loads(output.getvalue())
+
+    code, first = invoke()
+    assert code != 0, first
+    original = _turn_journal(runtime)
+    assert original.get("host_dispatch_capture"), first.get("reason")
+    assert len(log.read_text().splitlines()) == 1
+    monkeypatch.delenv("FAKE_CODEX_SLEEP")
+    code, retry = invoke("--resume-turn-key", original["turn_key"], "--retry-failed-turn")
+    assert checked.exists(), retry
+    if effects_absent:
+        assert code == 0 and retry["status"] == "committed", retry.get("reason")
+        prompts = log.read_text().splitlines()
+        assert len(prompts) == 2
+        resumed = json.loads(prompts[-1])
+        assert "resume" in resumed and "session-fixture-0001" in resumed
+        assert retry["quota_slot_spend_count"] == 1
+        return
+    assert code != 0 and not retry["effects"]["quota_spent"] and not retry["effects"]["state_written"]
+    assert original["status"] == "in_progress" and _turn_journal(runtime) == original
+    assert len(log.read_text().splitlines()) == 1
