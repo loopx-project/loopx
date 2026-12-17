@@ -1,4 +1,4 @@
-import { relationships, type Recheck } from './artifact-flow';
+import { isArtifact, relationships, type Recheck } from './artifact-flow';
 import { isSquadReport } from './squad-performance';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
@@ -1207,9 +1207,9 @@ export async function goalLeadMode(token: string | undefined, session: string, s
   return parseLeadMode(raw, session);
 }
 
-export async function readLeadResult(token: string | undefined, session: string, operation: string, agent: string, signal: AbortSignal) {
+export async function readLeadResult(token: string | undefined, session: string, operation: string, agent: string, signal: AbortSignal, lineage = false) {
   const result = objectRow(await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
-    {method:'POST',signal,body:JSON.stringify({operation:'read',operation_id:operation})}, null));
+    {method:'POST',signal,body:JSON.stringify({operation:lineage ? 'lineage' : 'read',operation_id:operation})}, null));
   if (result.ok !== true || result.operation_id !== operation || result.agent_id !== agent || typeof result.status !== 'string') {
     throw new ManagerError(502, 'invalid_operation', 'Invalid delegation readback');
   }
@@ -1217,7 +1217,9 @@ export async function readLeadResult(token: string | undefined, session: string,
     ? result.artifacts.flatMap(item => typeof item?.ref === 'string' && typeof item.text === 'string'
       ? [{ref:item.ref as string, text:item.text as string,
           sha256: typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256) ? item.sha256 : undefined}] : []) : [];
-  return {artifacts, ...relationships(result), failedCheck: !!result.task_failure, status:result.status,error:typeof result.error === 'string' ? result.error : null};
+  const historical = lineage && result.status === 'unavailable' && Array.isArray(result.historical)
+    ? result.historical.filter(isArtifact) : undefined;
+  return {...(historical && {historical}), artifacts, ...relationships(result), failedCheck: !!result.task_failure, status:result.status,error:typeof result.error === 'string' ? result.error : null};
 }
 
 export interface SquadMember {agent_id: string; role: string; lesson: string}

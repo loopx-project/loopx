@@ -117,3 +117,21 @@ def test_unavailable_branch_does_not_change_a_sibling_snapshot(mode, monkeypatch
     monkeypatch.setattr(service,"_execution",lambda *_:(SimpleNamespace(read=read),None,None,None))
     assert [r["status"] for r in service.snapshot(sid)["deliveries"]] == ["unavailable","unavailable","accepted"]
     assert service.store.load_session(sid)["loopx_deliveries"] == rows
+
+
+def test_unavailable_report_retains_its_links_but_never_exposes_old_bytes(graph):
+    service, session, target, _, rows = graph
+    target["agent_id"] = "reviewer"
+    rows["review"].update(status="accepted", artifacts=[{"ref":"result", "sha256":"a"*64, "text":"private"}])
+    service._bound = lambda _: target
+
+    def missing(_):
+        raise ValueError("private readback failure")
+
+    service.read = missing
+    result = artifact_recheck.lineage(service, session, "review")
+    assert result["status"] == "unavailable" and "private" not in str(result)
+    assert result["dependencies"][0]["operation_id"] == "source"
+    assert "artifacts" not in result and result["historical"] == [{"ref":"result","sha256":"a"*64}]
+    with pytest.raises(ValueError, match="outside"):
+        artifact_recheck.lineage(service, {**session,"loopx_deliveries":[]}, "review")

@@ -346,6 +346,7 @@ class ChatLoopXMode:
             "inspect": {"operation", "binding_id"},
             "operations": {"operation", "limit", "cursor"},
             "read": {"operation", "operation_id"},
+            "lineage": {"operation", "operation_id"},
         }
         if operation not in fields or set(body) - fields[operation]:
             raise ValueError("invalid team readback request")
@@ -358,6 +359,8 @@ class ChatLoopXMode:
             from ..control_plane.collaboration.peers import require_operation_id
 
             result = service.read(require_operation_id(body.get("operation_id")))
+        elif operation == "lineage":
+            result = artifact_recheck.lineage(service, session, body.get("operation_id"))
         elif operation == "inspect":
             result = service.inspect(body.get("binding_id", ""))
         else:
@@ -416,7 +419,7 @@ class ChatLoopXMode:
                 return {"ok": True, "session_id": session_id, "squads": items}
         if body.get("operation") == "revalidate":
             return self.revalidate_team(session_id, body)
-        if body.get("operation") in {"inspect", "operations", "read"}:
+        if body.get("operation") in {"inspect", "operations", "read", "lineage"}:
             return self.read_team(session_id, body)
         if body.get("operation") == "adopt":
             if set(body) != {"operation", "operation_id", "consumer_operation_id"}:

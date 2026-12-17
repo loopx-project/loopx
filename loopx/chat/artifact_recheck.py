@@ -120,3 +120,34 @@ def guidance(plan):
         "On wake or resume, read the pinned operation before deciding whether to start it.\n"
         + json.dumps({"binding_id": plan["selection"]["binding"], **plan}, ensure_ascii=False)
     )
+
+
+def lineage(service, session, operation_id):
+    """Retain declared historical links if a fresh output cannot be read.
+
+    Only return references, never prior bytes, an exception or live adoption
+    when the current receipt check failed.
+    """
+    op = require_operation_id(operation_id)
+    if not any(d["operation_id"] == op for d in session.get("loopx_deliveries", [])):
+        raise ValueError("operation outside current deliveries")
+    row = _read_file(service.path(op))
+    if ((row.get("conversation") or {}).get("session_id") != session["session_id"]
+            or row["identity"]["operation_id"] != op):
+        raise ValueError("unrelated delivery")
+    binding = service._bound(row)
+    try:
+        return service.read(op)
+    except (ValueError, KeyError, OSError):
+        if row.get("status") != "accepted":
+            raise
+        inputs = operation_brief(service, row)["inputs"]
+        return {
+            "operation_id": op, "agent_id": binding["agent_id"], "status": "unavailable",
+            "historical": [{"ref": a["ref"], "sha256": a["sha256"]} for a in row.get("artifacts", [])],
+            "dependencies": [
+                {**item["delegation"], "sha256": item["sha256"], "state": "unavailable"}
+                for item in inputs if "delegation" in item
+            ],
+            "current_use": {"state": "unavailable"},
+        }

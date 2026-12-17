@@ -11,8 +11,9 @@ type Props = {
   token?:string; session:string; mode:LeadMode; disabled:boolean;
   onBack:()=>void; onStart:(selection:Recheck, id:string)=>void;
 };
-const label = (n:FlowNode) => n.result?.artifacts[0]?.ref.split('/').at(-1) || n.operation_id;
-const version = (n:FlowNode) => n.result?.artifacts[0]?.sha256?.slice(0,8) || '—';
+const firstFile = (n:FlowNode) => n.result?.artifacts[0] ?? n.result?.historical?.[0];
+const label = (n:FlowNode) => firstFile(n)?.ref.split('/').at(-1) || n.operation_id;
+const version = (n:FlowNode) => firstFile(n)?.sha256?.slice(0,8) || '—';
 
 function status(n:FlowNode) {
   if (!n.result) return t('af.unknown');
@@ -137,7 +138,7 @@ export function ArtifactFlow(props:Props) {
       while (!controller.signal.aborted && queue.length) {
         const d = queue.shift()!;
         try {
-          const result=await readLeadResult(token,session,d.operation_id,d.agent_id,controller.signal);
+          const result=await readLeadResult(token,session,d.operation_id,d.agent_id,controller.signal,true);
           rows.push({...d,result});
         } catch {rows.push(d);}
         if (!controller.signal.aborted) setDone(rows.length);
@@ -156,7 +157,7 @@ export function ArtifactFlow(props:Props) {
   const change=pending[plan];
   const active=nodes.find(n=>n.operation_id===selected) ?? change?.change.from ?? changes.at(-1)?.successor ?? nodes[0];
   const affected=active ? downstream(links,active,active===change?.change.from ? change.change.dependency : undefined) : new Set<FlowNode>();
-  const partial=nodes.some(n=>!n.result || n.result.dependencies.some(d=>!nodes.some(s=>s.operation_id===d.operation_id)));
+  const partial=nodes.some(n=>!n.result || n.result.historical || n.result.dependencies.some(d=>!nodes.some(s=>s.operation_id===d.operation_id)));
   const focus=new Set([...affected,active]);
   const busy=disabled || mode.busy || !mode.budget;
   const superseded = new Set(links.filter(l=>l.current && usable(l.to) && l.dependency.relation==='revises').map(l=>l.from));

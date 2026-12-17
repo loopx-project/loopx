@@ -1460,7 +1460,7 @@ test('artifact lineage previews the exact downstream branch and rechecks only a 
     if (req.method()==='GET') return respond(snapshot);
     const action=req.postDataJSON();
     calls.push(action.operation);
-    if (action.operation==='read') {
+    if (action.operation==='lineage') {
       const d=deliveries.find(r=>r.operation_id===action.operation_id);
       const parent = {qa:0,signoff:1,fix:0}[d.agent_id];
       const source=deliveries[parent];
