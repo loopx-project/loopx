@@ -557,7 +557,10 @@ export class LoopxService implements LoopxHooks {
   }
 
   private allowedDir(cwd: unknown): string {
-    const raw = asText(cwd, 'cwd', 1000);
+    return this.allowedRealPath(asText(cwd, 'cwd', 1000));
+  }
+
+  private allowedRealPath(raw: string): string {
     let real: string;
     try { real = realpathSync(raw); if (!statSync(real).isDirectory()) throw new Error('not a directory'); }
     catch { throw new HttpError(400, 'cwd does not exist'); }
@@ -955,7 +958,10 @@ export class LoopxService implements LoopxHooks {
         thread = await manager.createThread({
           agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
           beforePersist: () => {
-            // Model discovery can yield to another conversation changing the shared defaults.
+            // Model discovery can yield to removal of the project or a change of shared defaults.
+            if (this.allowedRealPath(workspace) !== workspace) {
+              throw new HttpError(409, 'Goal 的工作目录已变化，请重新加入', { code: 'workspace_mismatch' });
+            }
             const current = resolvePermission(workspace);
             if (current.earlier?.goalInstanceId !== earlier?.goalInstanceId || receiver(current.earlier) !== managedAgentId) {
               throw new HttpError(409, '会话绑定已变化，请重新查看会话列表', { code: 'join_binding_changed' });
