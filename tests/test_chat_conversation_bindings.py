@@ -2548,13 +2548,19 @@ def private_lobby_tail(steward):  # noqa: F811
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
     server.registry_path, server.runtime_root = runtime.registry_path, store.root.parent
+    server.selected_goal_id = ""
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
-    def read(known=None, status=200):
+    def read(known=None, status=200, *, opening=None):
         headers = {"X-LoopX-If-Manager-Tail": known} if known else {}
         with closing(http.client.HTTPConnection(*server.server_address, timeout=15)) as connection:
-            connection.request("GET", f"/api/chat/sessions/{sid}?message_order=tail&message_limit=30", headers=headers)
+            if opening is None:
+                connection.request("GET", f"/api/chat/sessions/{sid}?message_order=tail&message_limit=30", headers=headers)
+            else:
+                if opening:
+                    headers["X-LoopX-Manager-Tail"] = "30"
+                connection.request("POST", "/api/chat/sessions", json.dumps({"context_kind": "manager"}), headers)
             response = connection.getresponse()
             payload = json.loads(response.read())
             assert response.status == status
@@ -2651,3 +2657,53 @@ def test_private_steward_tail_rechecks_binding_after_projection(private_lobby_ta
         assert read(page["manager_tail"])["messages"][-1]["text"] == "During projection"
     else:
         assert "manager_tail" not in page and "unchanged_manager_tail" not in page
+
+
+def test_private_steward_open_can_include_one_verified_tail(private_lobby_tail, monkeypatch):
+    from unittest.mock import Mock
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    for i in range(32):
+        store.append_message(sid, role="agent", text=f"Chapter {i}")
+    provider = Mock(wraps=bindings.observe)
+    monkeypatch.setattr(bindings, "observe", provider)
+    opened = read(opening=True)
+    assert opened["session_id"] == sid and opened["resumed"] is True
+    assert provider.call_count == 1
+    page = opened["history"]
+    assert [m["text"] for m in page["messages"]] == [f"Chapter {i}" for i in range(2, 32)]
+    assert read(page["manager_tail"])["unchanged_manager_tail"] == page["manager_tail"]
+    assert provider.call_count == 1
+    assert page == read()
+    assert provider.call_count == 2
+    assert "history" not in read(opening=False)
+    assert provider.call_count == 3
+    provider.side_effect = ValueError("provider offline")
+    assert "history" not in read(opening=True, status=400)
+    assert provider.call_count == 4
+
+
+@pytest.mark.parametrize("action", ["disconnect", "reselect", "wrong-channel"])
+def test_bound_open_drops_the_entire_page_if_authority_changes(private_lobby_tail, monkeypatch, action):
+    from loopx import chat_server
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    project = chat_server.read_chat_history_selection
+
+    def change(*args, **kwargs):
+        if action == "disconnect":
+            bindings.disconnect(binding_id, expected_revision=bindings.read()["revision"])
+        elif action == "reselect":
+            bindings.select_app_steward(None, expected_revision=bindings.read()["revision"])
+            bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+        store.append_message(sid, role="agent", text="After revocation")
+        page = project(*args, **kwargs)
+        if action == "wrong-channel":
+            page["session"]["channel_id"] = "different"
+        return page
+
+    monkeypatch.setattr(chat_server, "read_chat_history_selection", change)
+    rejected = read(opening=True, status=409)
+    assert "history" not in rejected and "After revocation" not in json.dumps(rejected)

@@ -910,9 +910,28 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     && turn.started_at === null && turn.upstream_turn_id === null && turn.delta_count === 0
     && !Object.hasOwn(turn, "_acceptance")
     && turn.client_turn_id === `managed.${creation.operation_id}`;
-  if (turn ? turn.session_id !== session.session_id || turn.turn_id !== session.active_turn_id
+  const activeInboxMention = turn !== null
+    && session.continue_goal === true
+    && !restoring
+    && request.work_kind === "native_turn"
+    && request.turn_instance_id === "managed-session.inbox-steer"
+    && request.todo_id == null
+    && creation === null
+    && params.progress_settlement === undefined
+    && params.continuation_retry === undefined
+    && params.workspace_repair === undefined
+    && turn.session_id === session.session_id
+    && turn.turn_id === session.active_turn_id
+    && turn.status === "running"
+    && turn.origin === "lark"
+    && turn.loopx_execution !== true
+    && turn.loopx_request == null
+    && typeof turn.client_turn_id === "string"
+    && turn.client_turn_id.startsWith("inbox.")
+    && BARE_SHA256_PATTERN.test(turn.client_turn_id.slice("inbox.".length));
+  if (turn ? (!activeInboxMention && (turn.session_id !== session.session_id || turn.turn_id !== session.active_turn_id
       || !(["starting", "running"].includes(String(turn.status)) || queuedCreation) || turn.origin !== "native_loopx"
-      || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)
+      || turn.loopx_execution !== true || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)))
     : session.active_turn_id || params.queued_turn_count !== 0) {
     throw new EffectRuntimeRequestError("the original conversation is busy or no longer owns this Turn; retain its current work");
   }

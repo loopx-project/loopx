@@ -69,6 +69,8 @@ def _isolated_env(
 ) -> dict[str, str]:
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
+    # A checkout above the fixture must not turn a plain project into a Git workspace.
+    env["GIT_CEILING_DIRECTORIES"] = str(home_dir.parent.resolve())
     env["USERPROFILE"] = str(home_dir)
     env["LOOPX_USAGE_PING"] = "0"
     for key in (

@@ -85,15 +85,21 @@ def _ark_ma_chat_error(
     *,
     error_code: str = "ark_ma_turn_failed",
     action: str | None = None,
+    failure_kind: str | None = None,
+    terminal_error_type: str | None = None,
 ) -> CodexChatAgentError:
-    return CodexChatAgentError(
+    error = CodexChatAgentError(
         summary,
         error_code=error_code,
+        failure_kind=failure_kind,
         gate=_host_tool_gate(
             summary,
             action or "Check the Ark Managed Agent configuration and credentials, then retry.",
         ),
     )
+    if terminal_error_type is not None:
+        error.native_error_info = {"terminal_error_type": terminal_error_type}
+    return error
 
 
 def ark_ma_chat_readiness(
@@ -380,7 +386,10 @@ class ArkMaChatAdapter:
                 self._unhealthy = True
                 if exc.failure_kind == "executor_timeout":
                     raise CodexChatTimeoutError(str(exc), gate=None) from exc
-                raise _ark_ma_chat_error(f"Failed to create Ark Managed Agent session: {exc}") from exc
+                raise _ark_ma_chat_error(
+                    f"Failed to create Ark Managed Agent session: {exc}",
+                    failure_kind=exc.failure_kind,
+                ) from exc
             self.session_id = _extract_created_session_id(created)
             self._unhealthy = False
             return self.session_id
@@ -420,6 +429,7 @@ class ArkMaChatAdapter:
         *,
         raw_prompt: bool = False,
         read_only_tools: bool = False,
+        disable_tools: bool = False,
         content_blocks: Sequence[Mapping[str, Any]] | None = None,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -469,11 +479,21 @@ class ArkMaChatAdapter:
         try:
             assert self.client is not None
             if isinstance(self.client, ArkMaHttpClient):
-                executor = (
-                    build_workspace_self_hosted_tool_executor(**executor_kwargs)
-                    if self.self_hosted_tools
-                    else None
-                )
+                if self.self_hosted_tools and disable_tools:
+                    def _disabled_tool_executor(
+                        tool_use: Mapping[str, Any], _timeout: float | None
+                    ) -> tuple[str, bool]:
+                        tool_name = str(tool_use.get("name") or "tool")
+                        return (
+                            f"Tool execution ({tool_name}) is disabled during contract reformatting. "
+                            "Return ONLY the reformatted JSON object using already-verified evidence.",
+                            True,
+                        )
+                    executor = _disabled_tool_executor
+                elif self.self_hosted_tools:
+                    executor = build_workspace_self_hosted_tool_executor(**executor_kwargs)
+                else:
+                    executor = None
                 events = self.client.send_turn_events(
                     session_id=session_id,
                     text=prompt,
@@ -514,7 +534,10 @@ class ArkMaChatAdapter:
         except ArkMaClientError as exc:
             if exc.failure_kind == "executor_timeout":
                 raise CodexChatTimeoutError(str(exc), gate=None) from exc
-            raise _ark_ma_chat_error(f"Ark Managed Agent turn failed: {exc}") from exc
+            raise _ark_ma_chat_error(
+                f"Ark Managed Agent turn failed: {exc}",
+                failure_kind=exc.failure_kind,
+            ) from exc
         finally:
             with self.lock:
                 if self._active_cancel is cancel_event:
@@ -661,6 +684,7 @@ class ArkMaChatAdapter:
             raise _ark_ma_chat_error(
                 f"Ark Managed Agent reported session error ({summary.terminal_error_type}): {detail}",
                 error_code="ark_ma_session_error",
+                terminal_error_type=summary.terminal_error_type,
             )
         raw_text = summary.assistant_text.strip()
         if not raw_text:
@@ -732,6 +756,7 @@ class ArkMaChatAdapter:
         event_sink: EventSink | None,
         policy: Mapping[str, object],
         *,
+        disable_tools: bool = False,
         on_usage: Callable[[dict[str, Any]], None] | None = None,
         on_usage_observed: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -744,6 +769,7 @@ class ArkMaChatAdapter:
             event_sink,
             raw_prompt=True,
             read_only_tools=disclosure.get("admittedWriteScope") == "read_only_advisory",
+            disable_tools=disable_tools,
             on_usage=on_usage or on_usage_observed,
         )
 

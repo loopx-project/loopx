@@ -825,8 +825,10 @@ class ArkMaHttpClient:
         deadline: float | None,
         clear_stale_requires_action: bool,
         launch_guard: Callable[[], AbstractContextManager[None]] | None = None,
+        prior_events: list[dict[str, Any]] | None = None,
     ) -> tuple[set[str], str | None]:
-        prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
+        if prior_events is None:
+            prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
         if clear_stale_requires_action and self._latest_event_needs_pre_interrupt(prior_events):
             rem = (deadline - time.monotonic()) if deadline is not None else 5.0
             if deadline is not None and rem <= 0:
@@ -1182,14 +1184,16 @@ class ArkMaHttpClient:
             )
         deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         quoted = urllib.parse.quote(session_id, safe="")
-        seen_ids, latest_prior_id = self._prepare_prior_events(
-            session_id,
-            session_thread_id=session_thread_id,
-            deadline=deadline,
-            clear_stale_requires_action=tool_executor is not None,
-            launch_guard=launch_guard,
-        )
+        initial_prior_events = self._list_session_events(session_id, limit=5, max_pages=1, deadline=deadline)
         with (launch_guard() if launch_guard is not None else nullcontext()):
+            seen_ids, latest_prior_id = self._prepare_prior_events(
+                session_id,
+                session_thread_id=session_thread_id,
+                deadline=deadline,
+                clear_stale_requires_action=tool_executor is not None,
+                launch_guard=None,
+                prior_events=initial_prior_events,
+            )
             anchor_event_id = self._post_user_message(
                 quoted=quoted,
                 text=text,
