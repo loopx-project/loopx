@@ -8,6 +8,8 @@ import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
+import type { ObservedHostSubagent } from '../../daemon/src/subagent-tool';
+export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
@@ -375,6 +377,7 @@ export type StewardInlineCard =
       kind: 'review_escalated';
       taskId: string;
       threadId: string | null;
+      turnId?: string | null;
       title: string;
       reworkCount: number;
       maxReworkRounds: number;
@@ -537,6 +540,7 @@ export interface StewardSurfaceItem {
   kind: 'task' | 'thread';
   taskId: string | null;
   threadId: string | null;
+  turnId?: string | null;
   title: string;
   agent: string;
   cwd: string;
@@ -671,6 +675,8 @@ import type { HistoryPage, HistoryDetail, HistoryWork } from './history';
 import { cachedQuota, clearQuotaCache, rememberQuota } from './quota-cache';
 import { clearThreadCache } from './thread-cache';
 import { clearHostCache } from './host-cache';
+import { clearHistoryCache } from './history-cache';
+import { hasTabLogin, loadToken, savedLocalLogin, storeLogin } from './login-storage';
 import { localeTag, t } from './i18n';
 import { isSupportedVideo } from './videos';
 import type { PathKind } from './path-presence';
@@ -1461,6 +1467,8 @@ export interface ModelOption {
   label: string;
   /** Short note from the agent, such as the concrete version behind an alias. */
   description?: string;
+  /** What tells this model from another that carries the same label, such as a gateway's model ID. Left out when it adds nothing to the label. */
+  fullName?: string;
   /** How busy this model is right now; above 100 means overloaded. */
   loadPercent?: number;
   /** Total queued requests. Null means unavailable, not zero; absent means no queue metadata. */
@@ -1828,25 +1836,24 @@ export function hostPath(host: string, path: string): string {
   return path.startsWith('/api/') ? `/api/hosts/${encodeURIComponent(host)}/proxy/${path.slice('/api/'.length)}` : path;
 }
 
-const TOKEN_KEY = 'calli.token';
+export { loadToken };
 
-/** Token lives in localStorage on this device only. Storage can be blocked, so every access is guarded. */
-export function loadToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_KEY) ?? '';
-  } catch {
-    return '';
-  }
+let loginGeneration = 0;
+
+function clearLoginCaches(): void {
+  clearQuotaCache(); clearThreadCache(); clearHostCache(); clearHistoryCache();
 }
 
-export function saveToken(token: string): void {
-  if (!token || token !== loadToken()) { clearQuotaCache(); clearThreadCache(); clearHostCache(); }
-  try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Storage unavailable: the token is kept in memory for this page only.
-  }
+export function saveToken(token: string, rejected = false): void {
+  const current = loadToken();
+  if (token && token === current) return;
+  loginGeneration++;
+  const resume = !!token && token === savedLocalLogin(current);
+  // Clear the old tab before removing its marker. Only clear the device
+  // store on a device sign-out or replacement, never for a tab overlay.
+  if (hasTabLogin()) clearLoginCaches();
+  storeLogin(token, rejected);
+  if (!resume) clearLoginCaches();
 }
 
 /** The hub turned the credential down. `code` says which way a login link died, when it did. */
@@ -1943,6 +1950,13 @@ const STREAM_IDLE_MS = 40_000;
 const STREAM_WAKE_MS = 5_000;
 
 export class Api {
+  private readonly login = loginGeneration;
+
+  /** In-flight calls may settle after a switch or even a switch back. */
+  get ownsLoginCache(): boolean {
+    return !this.demo && this.login === loginGeneration && !!this.token && loadToken() === this.token;
+  }
+
   private readonly videoUploads = new WeakMap<File, Map<string, Promise<VideoRef>>>();
   private readonly quotas = new Map<string, PlanQuota>();
   private readonly quotaRequests = new Map<string, Promise<PlanQuota>>();
@@ -2044,6 +2058,18 @@ export class Api {
     return this.request('GET', `/api/threads${opts.archived ? '?archived=1' : ''}`);
   }
 
+  async threadSubagents(ids?: readonly string[], signal?: AbortSignal): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
+    const empty = { byThread: {}, observedThreadIds: [] };
+    if (this.demo || ids && ids.length === 0) return empty;
+    const suffix = ids ? `?ids=${encodeURIComponent(ids.slice(0, 64).join(','))}` : '';
+    try {
+      return await this.request('GET', `/api/threads/subagents${suffix}`, undefined, { signal });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return empty;
+      throw error;
+    }
+  }
+
   sections(): Promise<Section[]> {
     return this.request('GET', '/api/sections');
   }
@@ -2062,11 +2088,12 @@ export class Api {
 
   generalSettings(): Promise<GeneralSettings> { return this.request('GET', '/api/general-settings'); }
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
-  stewardLedger(opts: { cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
+  stewardLedger(opts: { directoryRead?: string; cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
     const q = new URLSearchParams();
     if (opts.cursor) q.set('cursor', opts.cursor);
     if (opts.limit !== undefined) q.set('limit', String(opts.limit));
     if (opts.includeDoneSince) q.set('includeDoneSince', opts.includeDoneSince);
+    if (opts.directoryRead) q.set('directoryRead', opts.directoryRead);
     const suffix = q.toString();
     return this.request('GET', `/api/steward/ledger${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
@@ -2167,7 +2194,7 @@ export class Api {
   }
   stewardReviewTask(
     taskId: string,
-    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
+    body: { expectedLastTurnId?: string | null; action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
@@ -2190,9 +2217,11 @@ export class Api {
     taskIds: readonly string[],
     action: StewardBatchReviewAction,
     reason?: string,
+    expectedLastTurnIds?: Record<string, string | null>,
   ): Promise<StewardBatchReviewResult> {
     return this.request('POST', '/api/steward/tasks/review/batch', {
       taskIds: [...taskIds],
+      expectedLastTurnIds,
       action,
       ...(reason ? { reason } : {}),
     });
@@ -2361,19 +2390,28 @@ export class Api {
     return this.request('POST', '/api/loopx/goal-draft', input, { signal });
   }
 
-  goalInlineTurns(goalId: string, signal?: AbortSignal): Promise<GoalInlineTurnsResponse> {
-    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns`, undefined, { signal });
+  goalInlineTurns(goalId: string, opts?: AbortSignal | { parentThreadId?: string | null; limit?: number; signal?: AbortSignal }): Promise<GoalInlineTurnsResponse> {
+    const options = opts && 'aborted' in opts ? { signal: opts as AbortSignal } : opts ?? {};
+    const query = new URLSearchParams();
+    if (options.parentThreadId) query.set('parentThreadId', options.parentThreadId);
+    if (options.limit !== undefined) query.set('limit', String(options.limit));
+    const suffix = query.size ? '?' + query.toString() : '';
+    return this.request('GET', `/api/loopx/goals/${encodeURIComponent(goalId)}/inline-turns${suffix}`, undefined, { signal: options.signal });
   }
 
-  setGoalPermission(goalId: string, permission: GoalPermission): Promise<{
-    ok: true; goalId: string; permission: GoalPermission;
+  setGoalPermission(goalId: string, input: { permission: GoalPermission; threadId: string; expectedPermission: GoalPermission; goalInstanceId?: string | null }): Promise<{
+    ok: true; goalId: string; threadId: string; goalInstanceId: string | null; permission: GoalPermission;
   }> {
-    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', { permission });
+    return this.request('POST', '/api/loopx/goals/' + encodeURIComponent(goalId) + '/permission', {
+      ...input, goalInstanceId: input.goalInstanceId ?? null,
+    });
   }
 
-  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>):
+  resolveGoalGate(goalId: string, gateId: string, decision: GateDecision, answers?: Record<string, string[]>, parentThreadId?: string | null):
     Promise<{ ok: true; gateId: string; decision: GateDecision; outcome?: GateOutcome }> {
-    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, { decision, answers });
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/gates/${encodeURIComponent(gateId)}/resolve`, {
+      decision, answers, ...(parentThreadId ? { parentThreadId } : {}),
+    });
   }
 
   // A2UI Goal Surfaces and monitoring loops. The daemon owns the data; a surface is layout that binds to it.
@@ -2399,7 +2437,7 @@ export class Api {
   }
 
   getGoalSurfaceGeneration(goalId: string, stage: GoalSurfaceStage, signal: AbortSignal) {
-    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation'>>(
+    return this.request<Pick<GoalSurfaceEnvelope, 'goalId' | 'stage' | 'generation' | 'governance'>>(
       'GET', `/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=${stage}&generation=1`, undefined, { signal });
   }
 
@@ -2508,8 +2546,8 @@ export class Api {
     return this.request('POST', '/api/schedules/preview', { cron, ...(timezone ? { timezone } : {}) });
   }
 
-  thread(id: string): Promise<Thread> {
-    return this.request('GET', `/api/threads/${id}`);
+  thread(id: string, signal?: AbortSignal): Promise<Thread> {
+    return this.request('GET', `/api/threads/${id}`, undefined, { signal });
   }
 
   events(id: string, after = 0): Promise<StoredEvent[]> {
@@ -2841,16 +2879,20 @@ export class Api {
     return this.request('POST', `/api/inputs/${id}`, answer);
   }
 
-  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission): Promise<Thread> {
+  async changeGoalPermission(id: string, expectedPermission: GoalPermission, permission: GoalPermission,
+    goalInstanceId: string | null, goalId: string): Promise<Thread> {
     try {
-      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, { expectedPermission, permission });
+      await this.request('POST', `/api/loopx/goal/${encodeURIComponent(id)}/permission`, {
+        expectedPermission, permission, goalInstanceId, goalId,
+      });
     } catch (error) {
       if (error instanceof ApiError && error.message === 'goal_permission_changed') throw new Error(t('loopx.goal.permissionUnconfirmed'));
       if (error instanceof ApiError && error.message === 'goal_permission_busy') throw new Error(t('loopx.goal.permissionBusy'));
       throw error;
     }
     const thread = await this.thread(id);
-    if (thread.loopx?.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
+    if (thread.id !== id || thread.loopx?.goalId !== goalId || (thread.loopx.goalInstanceId ?? null) !== goalInstanceId
+      || thread.loopx.permission !== permission) throw new Error(t('loopx.goal.permissionUnconfirmed'));
     return thread;
   }
 
@@ -3097,14 +3139,14 @@ export class Api {
 
   /** A previous reading for immediate display, even after reopening the board or reloading the page. */
   cachedAgentQuota(agent: string): PlanQuota | null {
-    return this.quotas.get(agent) ?? (loadToken() === this.token
+    return this.quotas.get(agent) ?? (this.ownsLoginCache
       ? cachedQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`)) : null);
   }
 
   /** A reading the hub pushed on its stream: kept as if it had just been asked for. */
   rememberAgentQuota(agent: string, quota: PlanQuota): void {
     this.quotas.set(agent, quota);
-    if (loadToken() === this.token) rememberQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`), quota);
+    if (this.ownsLoginCache) rememberQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`), quota);
   }
 
   agentQuota(agent: string, refresh = false): Promise<PlanQuota> {
@@ -3114,7 +3156,7 @@ export class Api {
     const request = this.request<PlanQuota>('GET', `${path}${refresh ? '?refresh=1' : ''}`).then(quota => {
       this.quotas.set(agent, quota);
       // A request that finishes after sign-out must not repopulate the next login's cache.
-      if (loadToken() === this.token) rememberQuota(this.url(path), quota);
+      if (this.ownsLoginCache) rememberQuota(this.url(path), quota);
       return quota;
     }).finally(() => this.quotaRequests.delete(agent));
     this.quotaRequests.set(agent, request);

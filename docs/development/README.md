@@ -206,6 +206,33 @@ it. A PR that removes an unused abstraction, narrows a smoke to the real
 contract, or moves a rule into the right bounded context is often more valuable
 than one that adds a larger framework around the same behavior.
 
+### Distribution Ownership
+
+Before changing a cross-package import or fixing a missing module, identify
+the smallest [supported installation](../architecture/rfcs/monorepo-distribution-split-v0.md#presets-over-the-distribution-tiers)
+that promises the behavior. Check the caller and dependency against the
+[wheel contents](../../packages/loopx-core/prepare.py), entry points and
+[installation contract](../../packages/loopx-core/README.md). A source
+checkout can satisfy imports that a clean installation deliberately omits.
+
+* Keep optional behavior with its capability and provider-specific code in
+  its extension. Two callers sharing a helper do not establish a Core need.
+  A move into Core requires a concrete mandatory execution or recovery path,
+  its invariant and evidence that the existing contract cannot support it.
+* Check availability and authorization before loading optional code. For a
+  missing add-on, keep the base task usable and expose the unavailable state
+  when requested. Preserve mandatory checks and reject unauthorized effects.
+* Exercise the affected entry point outside the checkout with the add-on
+  absent, installed but disabled, explicitly enabled and removed. Check
+  ownership, actual effects and preserved state. For distribution changes,
+  [verify upgrade and rollback](../architecture/rfcs/monorepo-distribution-split-v0.md#responsibility-and-installation-acceptance)
+  on the affected packages. When activation persists settings or registrations,
+  exercise the previous CLI against the same runtime after the documented
+  rollback. Verify unrelated entries and durable evidence survive. Run the
+  package workflow's own selectors and environment locally. Confirm both
+  the absent and enabled cases actually execute. Report skipped cases and
+  untested configurations.
+
 ### Review Disputes And Won't-Fix Decisions
 
 Before writing compatibility code to satisfy a `REQUEST_CHANGES` review

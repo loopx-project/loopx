@@ -240,9 +240,13 @@ function isRunnableAdvancementTodo(todo: JsonObject): boolean {
 }
 
 function currentTodoExecutionRank(todo: JsonObject): number {
-  if (todo.task_class === "blocker") return 0;
-  if (todoStatus(todo) === "blocked") return 2;
-  return isMonitorTodo(todo) ? 3 : 1;
+  const status = todoStatus(todo);
+  if (status === "open") {
+    if (todo.task_class === "blocker") return 0;
+    return isMonitorTodo(todo) ? 3 : 1;
+  }
+  if (status === "blocked") return 2;
+  return 4;
 }
 
 function compareTodoSort(a: JsonObject, b: JsonObject): number {
@@ -258,6 +262,10 @@ function compareTodoSort(a: JsonObject, b: JsonObject): number {
 function compareCurrentTodoSort(a: JsonObject, b: JsonObject): number {
   const runnableDiff = (isRunnableAdvancementTodo(a) ? 0 : 1) - (isRunnableAdvancementTodo(b) ? 0 : 1);
   if (runnableDiff !== 0) return runnableDiff;
+  const activeStatusDiff =
+    (todoStatus(a) === "open" || todoStatus(a) === "blocked" ? 0 : 1)
+    - (todoStatus(b) === "open" || todoStatus(b) === "blocked" ? 0 : 1);
+  if (activeStatusDiff !== 0) return activeStatusDiff;
   const nextActionDiff = (isAgentLaneNextAction(a) ? 0 : 1) - (isAgentLaneNextAction(b) ? 0 : 1);
   if (nextActionDiff !== 0) return nextActionDiff;
   const execDiff = currentTodoExecutionRank(a) - currentTodoExecutionRank(b);
@@ -715,15 +723,13 @@ function deriveAgentState(
   execution: JsonObject | null,
 ): string {
   const openTodos = todos.filter((todo) => !isDone(todo));
-  if (current && !isDone(current)) {
-    if (todoStatus(current) === "blocked" || current.task_class === "blocker") {
+  const currentStatus = current && !isDone(current) ? todoStatus(current) : null;
+  if (current && currentStatus !== null) {
+    if (currentStatus === "blocked" || (currentStatus === "open" && current.task_class === "blocker")) {
       return WORKER_LIFECYCLE_STATE_BLOCKED;
     }
-    if (isMonitorTodo(current)) {
+    if (currentStatus === "open" && isMonitorTodo(current)) {
       return "monitoring";
-    }
-    if (todoStatus(current) !== "open") {
-      return "waiting";
     }
   }
 
@@ -745,6 +751,9 @@ function deriveAgentState(
     return WORKER_LIFECYCLE_STATE_UNKNOWN;
   }
 
+  if (current && currentStatus !== null && currentStatus !== "open") {
+    return "waiting";
+  }
   if (current && !isDone(current) && hasSessionBinding) {
     return WORKER_LIFECYCLE_STATE_BOUND;
   }
@@ -832,6 +841,9 @@ function lastActivityAt(todos: readonly JsonObject[], execution: JsonObject | nu
 function safeNextAction(todo: JsonObject | null): string {
   if (!todo) return "Inspect status projection before taking work.";
   const todoId = normalizeTodoId(todo.todo_id);
+  if (todoStatus(todo) === "deferred") {
+    return todoId ? `Wait for deferred todo ${todoId} resume condition.` : "Wait for deferred todo resume condition.";
+  }
   return todoId ? `Continue projected todo ${todoId}.` : "Inspect projected todo.";
 }
 

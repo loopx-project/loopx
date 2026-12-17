@@ -12,9 +12,8 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .goal_channel_transport import APP_ID_PATTERN, call, json_payload, lark_args
+from .goal_channel_transport import APP_ID_PATTERN, app_profile_ref, call, json_payload, lark_args
 from .identity_shapes import LARK_OPEN_ID_PATTERN as OPEN_ID_PATTERN
-from .goal_topic_connections import _profile_ref
 from .cli_transport import CommandRunner
 
 _TRANSIENT_IDENTITY_ERROR_RE = re.compile(
@@ -73,7 +72,7 @@ def observe_lark_conversation_identity(*, profile: str, runner: CommandRunner,
                                        sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     if audience not in {"owner", "group"}:
         raise ValueError("unsupported conversation audience")
-    profile = _profile_ref(profile)
+    profile = app_profile_ref(profile)
     if profile.casefold() == "default":
         raise ValueError("private conversations require an explicit non-default App profile")
     attempts = max(1, int(max_attempts))

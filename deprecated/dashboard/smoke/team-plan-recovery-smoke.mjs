@@ -45,6 +45,18 @@ assert.doesNotMatch(render(failed, {reviewPlan: {...compileActionReviewPlan(fail
 const stale = render({...failed, status: "stale", stale: {current: "source-2"}});
 assert.doesNotMatch(stale, /Retry original operation|Recover operation result/);
 assert.match(stale, /Recheck against latest state/);
-assert.match(render({...failed, action_kind: "todo.create", failure: null}), /Retry with latest state/,
-  "Unrelated failed previews retain their existing regeneration action");
+const create = {...failed, action_kind: "todo.create", proposal_id: "create-1",
+  normalized_parameters: {goal_id: "goal-1", text: "Inspect the contract"}, failure: null};
+assert.doesNotMatch(render(create), /Retry with latest state|Retry original operation/,
+  "A failed creation without recovery evidence cannot offer a second create");
+const retryable = render({...create, failure: {error_code: "canonical_action_failed", retry_safe: true}});
+assert.match(retryable, /Retry original operation<\/button>/);
+assert.doesNotMatch(retryable, /Retry with latest state/);
+const lifecycle = render({...failed, action_kind: "goal.lifecycle", proposal_id: "stop-1",
+  context: {kind: "goal_directory", goal_id: "goal-1"},
+  normalized_parameters: {goal_id: "goal-1", operation: "stop"},
+  available_transitions: ["regenerate", "cancel"], failure: null});
+assert.match(lifecycle, /Retry with latest state<\/button>/,
+  "An unrelated failed lifecycle preview still offers regeneration");
+assert.doesNotMatch(lifecycle, /Retry original operation/);
 console.log("PASS: rendered Team Plan recovery respects typed admission and stale state");

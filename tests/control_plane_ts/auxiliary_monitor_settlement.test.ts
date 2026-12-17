@@ -12,7 +12,8 @@ import {
   releaseFileMutationLock,
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 import {
-  evaluateQuotaMonitorPollCommit, QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+  evaluateQuotaMonitorPollCommit, QUOTA_LEASED_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+  QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
 } from "../../loopx/control_plane/quota/monitor_poll_commit.ts";
 
 const goal = "auxiliary-monitor-goal";
@@ -277,4 +278,52 @@ test("completed primary preserves an admitted pending effect across settlement a
     .trim().split("\n").map(line => JSON.parse(line));
   assert.equal(rows.filter(row => row.classification === "quota_monitor_poll").length, 1);
   assert.equal(rows.filter(row => row.classification === "quota_slot_spent").length, 1);
+});
+
+test("independent poll occupancy follows the admitted Goal instance", async t => {
+  const current = { goal_id: goal, goal_instance_id: instanceA };
+  const previous = { goal_id: goal, goal_instance_id: "ginst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
+  for (const eventOwner of [previous, undefined, current]) {
+    const { runtime, params } = await fixture(t, eventOwner);
+    const decision = params.decision as JsonObject;
+    const candidate = { ...decision.registry_due_monitor as JsonObject, todo_id_explicit: true };
+    await withSourceAdmission(runtime, async binding => {
+      const poll = evaluateQuotaMonitorPollCommit({
+        ...params, ...binding, schema_version: QUOTA_LEASED_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+        decision: { ...decision, effective_action: "autonomous_replan_required", work_lane_contract: {},
+          auxiliary_settlement_todo: null, registry_due_monitor: candidate, due_monitor_candidates: [candidate] },
+        observation: { ...params.observation as JsonObject, settlement_todo_id: null,
+          lease_proof: { idempotency_key: "poll-lease", expected_version: 2 } },
+      });
+      if (eventOwner === current) {
+        await assert.rejects(poll, (error: unknown) => error instanceof EffectRuntimeRequestError &&
+          error.code === "monitor_poll_admission_rejected");
+      } else {
+        assert.equal((await poll).status, "provider_required");
+      }
+    });
+  }
+});
+
+test("replan keeps a leased auxiliary poll bound to its completed advancement", async t => {
+  const { params } = await fixture(t);
+  const decision = params.decision as JsonObject;
+  const candidate = { ...decision.registry_due_monitor as JsonObject, todo_id_explicit: true };
+  const poll = (changes: JsonObject = {}, leased = true) => evaluateQuotaMonitorPollCommit({
+    ...params, schema_version: leased ? QUOTA_LEASED_MONITOR_POLL_COMMIT_REQUEST_SCHEMA : QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA,
+    decision: { ...decision, effective_action: "autonomous_replan_required", work_lane_contract: {},
+      due_monitor_candidates: [candidate], registry_due_monitor: candidate, ...changes },
+    observation: { ...params.observation as JsonObject,
+      lease_proof: leased ? { idempotency_key: "poll-lease", expected_version: 2 } : null },
+  });
+  const denied = (error: unknown) => error instanceof EffectRuntimeRequestError &&
+    error.code === "monitor_poll_admission_rejected";
+  const open = { ...decision.auxiliary_settlement_todo as JsonObject, status: "open" };
+  await assert.rejects(poll({ auxiliary_settlement_todo: open }), denied);
+  await assert.rejects(poll({}, false), denied);
+  await assert.rejects(poll({ due_monitor_candidates: [] }), denied);
+  await assert.rejects(poll({ requires_user_action: true }), denied);
+  await assert.rejects(poll({ registry_due_monitor: { ...candidate, todo_id_explicit: false } }), denied);
+  await assert.rejects(poll({ work_lane_contract: { must_attempt_work: true, obligation: "attempt_advancement" } }), denied);
+  assert.equal((await poll()).status, "provider_required");
 });

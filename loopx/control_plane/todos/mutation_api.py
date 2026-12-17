@@ -20,12 +20,15 @@ from .active_state_editing import TODO_SECTION_HEADINGS
 from .addition import require_replan_successor_scope
 from . import completion_validation as completion_validation_module
 from .completion_validation_projection import completion_validation_declaration
-from . import monitor_metadata as todo_monitor_metadata
 from .text import plan_todo_priority
 from .contract import plan_todo_creation_scope
 from ..coordination.local_authority import claim_canonical_todo_if_promoted
 from .provider_update import update_canonical_todo_if_promoted
-from .update_intent import build_canonical_update_intent
+from .update_intent import (
+    MonitorMetadataInput,
+    MonitorPollObservation,
+    build_canonical_update_intent,
+)
 from .provider_create import create_canonical_todo_if_promoted
 from .provider_terminal_lifecycle import route_terminal_call
 from ...paths import effective_runtime_root
@@ -307,7 +310,7 @@ def update_goal_todo(
     resume_when: str | None = None,
     clear_resume_when: bool = False,
     no_followup: bool | None = None,
-    monitor_metadata: todo_monitor_metadata.MonitorMetadataInput = None,
+    monitor_metadata: MonitorMetadataInput = None,
     enforce_monitor_boundedness: bool = True,
     monitor_gate_scope_guard: bool = False,
     clear_claim: bool = False,
@@ -458,7 +461,9 @@ def update_goal_todo(
         planning_intent["priority"] = priority
     if clear_priority:
         planning_intent["clear_priority"] = True
-    monitor_intent = todo_monitor_metadata.monitor_metadata_intent(monitor_metadata)
+    monitor_observation = (
+        monitor_metadata if isinstance(monitor_metadata, MonitorPollObservation) else None
+    )
     # The provider selects the authority and owns edit validity. The typed
     # decoder also rejects empty or invalid edits without consulting Markdown.
     if not claim_only:
@@ -475,11 +480,13 @@ def update_goal_todo(
             routing_registry_witness=routing_registry_witness,
             task_lease_idempotency_key=task_lease_idempotency_key,
             task_lease_expected_version=task_lease_expected_version,
-            monitor_observation=monitor_metadata if isinstance(monitor_metadata, todo_monitor_metadata.MonitorPollObservation) else None,
+            monitor_observation=monitor_observation,
             completion_validation_revision=validation_revision_declaration,
             require_active_goal=require_active_goal,
             planning_intent={**planning_intent, **(
-                {"monitor_metadata": monitor_intent["metadata"]} if monitor_intent["metadata"] else {}
+                {"monitor_metadata": monitor_metadata}
+                if monitor_metadata and monitor_observation is None
+                else {}
             )},
         )
 

@@ -1,3 +1,4 @@
+import type { HandoffDestination, TransferSelection } from '../../../daemon/src/adapters/loopx/handoff-destination';
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
 import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
@@ -6,6 +7,7 @@ import { getLoopxHostId, loopxApiPath } from './host-url';
 export type GoalPermission = LoopxBinding['permission'];
 
 export interface AgentHandoff {
+  destination?: TransferSelection;
   phase: 'creating' | 'reading' | 'releasing' | 'activating' | 'completed';
   autoContinue?: boolean;
   subscriptionSlot?: string;
@@ -24,6 +26,7 @@ export interface HandoffCadence {
 }
 
 export interface AgentHandoffPreview {
+  destinations?: HandoffDestination[];
   subscriptionSlots?: string[];
   cadence: HandoffCadence;
   agentId: string;
@@ -129,8 +132,8 @@ export class LoopxError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string, readonly candidates?: { title: string }[]) { super(message); }
 }
 
-async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(loopxApiPath(path), {
+async function call<T>(token: string | undefined, path: string, body?: unknown, signal?: AbortSignal, hostId?: string | null): Promise<T> {
+  const res = await fetch(loopxApiPath(path, hostId), {
     method: body === undefined ? 'GET' : 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Accept-Language': localeTag(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -158,11 +161,11 @@ export function attachedSlice(token: string, threadId: string, event: number, of
 const handoffPath = (threadId: string) => `/api/loopx/agent-handoff/${encodeURIComponent(threadId)}`;
 export const previewAgentHandoff = (token: string, threadId: string, signal: AbortSignal) =>
   call<AgentHandoffPreview>(token, handoffPath(threadId), undefined, signal);
-export const applyAgentHandoff = (token: string, threadId: string, input: { revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
-  call<{ handoff: AgentHandoff }>(token, handoffPath(threadId), input);
+export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
+  call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
 
-export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal) =>
-  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal).then((r) => r.agents);
+export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal, hostId?: string | null) =>
+  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal, hostId).then((r) => r.agents);
 
 /** The directories the core lets a Goal be created in; `path` is where that is here, null when this machine cannot tell. */
 export interface GoalWorkspace { ref: string; title: string; path: string | null; granted?: boolean }

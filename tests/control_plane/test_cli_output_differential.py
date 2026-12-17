@@ -31,6 +31,9 @@ def test_pinned_reader_follows_a_powershell_command_with_literal_paths(tmp_path,
     from pathlib import Path
 
     from loopx import install_contract
+    from loopx.control_plane.turn_driver.decision_capture import (
+        context_capture_read_command, write_context_read_reference,
+    )
     from tests.control_plane.cli_output_fixture import read_pinned_cli_body
 
     executable = Path(sys.executable)
@@ -42,17 +45,21 @@ def test_pinned_reader_follows_a_powershell_command_with_literal_paths(tmp_path,
         executable = launcher
     repository = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("PYTHONPATH", str(repository))
+    monkeypatch.delenv("LOOPX_RELEASE_ROOT", raising=False)
     monkeypatch.setattr(install_contract, "_is_windows_host", lambda: True)
     source = tmp_path / "owner's ‘saved capture’.json"
     payload = {"requirements": "保留原要求和停止条件。🙂" * 40, "turn": "original"}
     raw = json.dumps(payload, ensure_ascii=False).encode()
     source.write_bytes(raw)
-    command = install_contract.render_host_cli_command([
-        str(executable), "-m", "loopx.entrypoint", "--format", "json",
-        "quota", "context-read", "--capture-file", str(source),
-        "--capture-sha256", hashlib.sha256(raw).hexdigest(),
-        "--page-bytes", "256", "--max-page-output-bytes", "4000",
-    ])
+    # Python may resolve the launcher symlink before emitting page two.
+    # Bind its literal spelling so every cursor must use the original route.
+    route = [str(executable), "-m", "loopx.entrypoint"]
+    digest = hashlib.sha256(raw).hexdigest()
+    reference = write_context_read_reference(source, digest, reader_argv=route)
+    command = context_capture_read_command(
+        source, digest, reader_argv=route, reference_file=reference,
+        page_bytes=256, max_page_output_bytes=4000,
+    )
     assert command.startswith("& ")
 
     body, calls, reader_bytes = read_pinned_cli_body(command)
@@ -339,6 +346,7 @@ def test_over_budget_base_is_reported_before_candidate_failure_without_waiver(
         if not kwargs["enforce_budget"]:
             kwargs["receipt_path"].write_text(json.dumps(_receipt(row)))
         else:
+            assert json.loads(kwargs["base_receipt"].read_text()) == _receipt(row)
             # Exercise the real ceiling failure. The diagnostic must neither
             # skip enforcement nor turn an unchanged over-budget base green.
             assert_cli_output_baseline(

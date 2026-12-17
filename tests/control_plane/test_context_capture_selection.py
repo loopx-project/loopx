@@ -14,7 +14,10 @@ from tests.control_plane.codex_checkpoint_fixture import (
 from loopx.cli_commands.quota_capture import read_context_capture
 from loopx.control_plane.effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
 from loopx.control_plane.turn_driver.decision_capture import capture_page_range
-from test_quota_settlement_cli import _run_cli
+
+# Use the same disposable runtime and guarded CLI entrypoint as quota settlement.
+# The host-budget test and the portable VerifyTree still launch fresh processes.
+from test_quota_settlement_cli import _module_sqlite_runtime as _module_sqlite_runtime, _run_cli
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -167,36 +170,46 @@ def test_native_reference_reader_uses_real_pages_before_recording_delivery(tmp_p
     assert reader.retained["synthetic-source"]["raw"] == raw.decode().rstrip("\n")
 
 
-def test_actual_cli_batch_pages_preserve_values_without_live_state(tmp_path):
-    path, raw, original = fixture_capture(tmp_path)
+def _read_detail_pages(path, raw, *options):
+    root = path.parent
+    registry, runtime = root / "absent-registry.json", root / "absent-runtime"
     digest = hashlib.sha256(raw).hexdigest()
-    registry, runtime = tmp_path / "absent-registry.json", tmp_path / "absent-runtime"
     command = ["quota", "context-read", "--capture-file", str(path), "--capture-sha256", digest,
-        "--select", "/rows/0", "--select", "/large", "--select", "/a~1b/~0",
-        "--page-bytes", "256", "--max-page-output-bytes", "2000"]
-    chunks, offset, selection_digest = [], 0, None
+        *options, "--page-bytes", "256", "--max-page-output-bytes", "2000"]
+    combined, first = bytearray(), None
     while True:
-        code, page = _run_cli(registry, runtime, *command, cwd=tmp_path)
+        code, page = _run_cli(registry, runtime, *command, cwd=root)
         assert code == 0 and page["ok"], page
-        assert page["sha256"] == digest and page["offset"] == offset
-        selection_digest = selection_digest or page["selection_sha256"]
-        assert page["selection_sha256"] == selection_digest
+        first = first or page
+        assert page["sha256"] == digest and page["offset"] == len(combined)
+        assert page["selection_sha256"] == first["selection_sha256"]
+        assert page["total_bytes"] == first["total_bytes"]
         assert capture_page_range(page, raw=raw, digest=digest) is None
         assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 2000
-        chunks.append(page["content"].encode())
-        offset += len(chunks[-1])
+        chunk = page["content"].encode()
+        assert 0 < len(chunk) <= 256
+        combined.extend(chunk)
         if page["eof"]:
-            assert page["next_offset"] is None and offset == page["total_bytes"]
+            assert page["next_offset"] is None and len(combined) == first["total_bytes"]
             break
-        assert page["next_offset"] == offset
-        command = shlex.split(page["next_command"])[3:]
-        assert "--selection-sha256" in command
-    combined = b"".join(chunks)
-    assert hashlib.sha256(combined).hexdigest() == selection_digest
+        assert len(combined) == page["next_offset"] < first["total_bytes"]
+        words = shlex.split(page["next_command"])
+        command = words[words.index("quota"):]
+        assert command[:2] == ["quota", "context-read"]
+        assert command[command.index("--selection-sha256") + 1] == first["selection_sha256"]
+        if "--list-depth" in options:
+            assert command[command.index("--list-depth") + 1] == options[options.index("--list-depth") + 1]
+    assert not first["eof"] and hashlib.sha256(combined).hexdigest() == first["selection_sha256"]
+    assert path.read_bytes() == raw and not registry.exists() and not runtime.exists()
+    return first, bytes(combined)
+
+
+def test_actual_cli_batch_pages_preserve_values_without_live_state(tmp_path):
+    path, raw, original = fixture_capture(tmp_path)
+    _, combined = _read_detail_pages(path, raw, "--select", "/rows/0", "--select", "/large", "--select", "/a~1b/~0")
     assert json.loads(combined) == {"schema_version": "context_capture_selection_v1", "selections": [
         {"pointer": "/a~1b/~0", "value": None}, {"pointer": "/large", "value": original["large"]},
         {"pointer": "/rows/0", "value": original["rows"][0]}]}
-    assert path.read_bytes() == raw and not registry.exists() and not runtime.exists()
 
 
 def test_selection_continuations_fail_closed(tmp_path):
@@ -354,37 +367,18 @@ def test_cli_list_slash_does_not_silently_select_root(tmp_path):
 
 def test_cli_nested_index_preserves_depth_and_digest_across_pages(tmp_path):
     path, raw, original = fixture_capture(tmp_path)
-    registry, runtime = tmp_path / "absent.json", tmp_path / "absent-runtime"
-    command = ["quota", "context-read", "--capture-file", str(path),
-        "--capture-sha256", hashlib.sha256(raw).hexdigest(), "--list", "", "--list-depth", "3",
-        "--page-bytes", "256", "--max-page-output-bytes", "2000"]
-    combined, first, offset = b"", None, 0
-    while True:
-        code, page = _run_cli(registry, runtime, *command, cwd=tmp_path)
-        assert code == 0 and page["ok"], page
-        assert page["offset"] == offset
-        assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 2000
-        assert capture_page_range(page, raw=raw, digest=page["sha256"]) is None
-        first = first or page
-        assert first["selection_sha256"] == page["selection_sha256"]
-        combined += page["content"].encode()
-        offset = len(combined)
-        if page["eof"]:
-            assert offset == page["total_bytes"]
-            break
-        command = shlex.split(page["next_command"])[3:]
-        assert command[command.index("--list-depth") + 1] == "3"
+    first, combined = _read_detail_pages(path, raw, "--list", "", "--list-depth", "3")
     fields = {item["pointer"]: item for item in json.loads(combined)["selections"][0]["fields"]}
     assert fields["/rows/0/tail"]["type"] == "string"
     assert fields["/a~1b/~0"]["type"] == "null"
     assert original["rows"][0]["tail"] not in combined.decode()
-    assert hashlib.sha256(combined).hexdigest() == first["selection_sha256"]
     # Changing traversal depth cannot reuse the prior view's continuation.
     request = args(path, raw)
     request.select, request.list_fields, request.list_depth = [""], True, 1
     request.offset, request.selection_sha256 = first["next_offset"], first["selection_sha256"]
     assert read_context_capture(request)["ok"] is False
-    assert path.read_bytes() == raw and not registry.exists() and not runtime.exists()
+    assert path.read_bytes() == raw
+    assert set(tmp_path.iterdir()) == {path}
 
 
 def test_cli_rejects_invalid_depth_before_authority(tmp_path):
