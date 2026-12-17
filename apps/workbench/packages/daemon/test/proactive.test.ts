@@ -560,7 +560,7 @@ test('regression: yesterday is not an upcoming deadline, today starts at local m
 
 test('advance rules distinguish transient service errors and validate model evidence', () => {
   for (const error of ['408', '429', '500', '503', '599', 'overloaded', 'rate limit', 'Connection error', 'timed out', 'ECONNRESET', 'fetch failed', 'socket hang up']) assert.equal(transientError(null, error), true, error);
-  for (const error of ['401 unauthorized', '429 quota exhausted', '500 context too long', '额度耗尽 429', 'insufficient credits', 'permission denied']) assert.equal(transientError(null, error), false, error);
+  for (const error of ['401 unauthorized', '429 quota exhausted', 'HTTP 429: You have exhausted your weekly limit', '429 daily limit reached', '500 context too long', '额度耗尽 429', 'insufficient credits', 'permission denied']) assert.equal(transientError(null, error), false, error);
   assert.equal(transientError('plan_exhausted', '429'), false);
   for (const message of ['503 timed out (author lookup)', '503 context deadline exceeded', '503 timed out (id 14012)']) assert.equal(transientError(null, message), true, message);
   for (const code of ['401', '403', 'agent_login_required', 'insufficient_quota', 'context_window_exceeded']) assert.equal(transientError(code, '503 timed out'), false, code);
@@ -644,6 +644,16 @@ test('observe keeps user and done cards actionable, only observes automatic send
       h.store.updateThread(unrelated.id, { status: 'idle' });
     } finally { await h.close(); }
   }
+});
+
+test('weekly account exhaustion never auto-continues after the retry interval', async () => {
+  const h = await setup(); try {
+    const { thread } = await workTurn(h, 'transient', 'HTTP 429: You have exhausted your weekly limit');
+    await h.service.save({ mode: 'auto' });
+    await h.service.tick(now);
+    await h.service.tick(new Date(now.getTime() + 61_000));
+    assert.equal(h.store.listTurns(thread.id).length, 1);
+  } finally { await h.close(); }
 });
 
 test('transient advances wait, retry without scheduled, respect two-minute spacing and stop after three attempts', async () => {
