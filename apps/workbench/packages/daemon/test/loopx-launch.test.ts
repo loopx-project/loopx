@@ -403,6 +403,29 @@ test('a missing registry blocks workspace verification, but losing Core after cr
   }
 });
 
+test('a join after Stop cannot use an active status read started by the Goal bar before Stop', async () => {
+  const { service, cli, threads, turns } = harness();
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'after-stop-retry', text: 'Review' };
+  const original = await service.join({ goalId: input.goalId, agent: input.agent });
+  const active = cli.command;
+  const previous = service.goal(original.threadId, true);
+  // Stopped Goals are still registered but no longer appear in the attention queue.
+  const stopped = { goal_filter: input.goalId, attention_queue: { items: [] },
+    run_history: { goals: [{ id: input.goalId, registry_member: true, activation_state: 'stopped' }] } };
+  cli.command = [process.execPath, '-e', `
+    if (process.argv.includes('status')) console.log(JSON.stringify(${JSON.stringify(stopped)}));
+    else import(require('node:url').pathToFileURL(process.argv[1]));
+  `, '--', active[1]!];
+  await rejects(service.join(input), 409, 'goal_not_active');
+  assert.equal((await previous).freshness, 'fresh');
+  assert.equal(threads.length, 1);
+  assert.deepEqual(turns, []);
+  cli.command = active;
+  const resumed = await service.join(input);
+  assert.equal(threads.length, 2);
+  assert.deepEqual(turns, [resumed.threadId]);
+});
+
 test('a moved Goal cannot lend its previous workspace, member or permission to a new join', async () => {
   const { service, cli, threads, turns } = harness();
   const original = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
