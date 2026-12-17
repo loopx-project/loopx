@@ -687,13 +687,15 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         objective: str,
         origin: str = "external",
         external_agent_target: dict[str, Any] | None = None,
+        validate_session: Callable[[Mapping[str, object]], None] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Persist a bounded same-Session Turn and dispatch it in FIFO order."""
 
         from .capabilities.native_chat.queued_admission import enqueue_turn
         return enqueue_turn(self, session_id=session_id, client_turn_id=client_turn_id,
             message=message, attachments=attachments, work_dir=work_dir, objective=objective,
-            origin=origin, external_agent_target=external_agent_target)
+            origin=origin, external_agent_target=external_agent_target,
+            validate_session=validate_session)
 
     def retire_session_queues(self) -> SimpleQueue[str]:
         """Stop future FIFO claims while active Turns retain steering and stop."""

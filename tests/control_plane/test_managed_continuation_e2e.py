@@ -553,6 +553,11 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert outcome["error_code"] == "turn_todo_selection_rejected"
         else:
             assert outcome["error_code"] == "action_selection_required"
+            # An automatic retry needs a fresh offer. The global primary may
+            # already be retained, even if it was available at prompt time.
+            assert outcome["selection_required"] is True
+            assert "action_portfolio" not in outcome
+            assert "--todo-id" not in outcome["error"]
             assert outcome["agent_selection"]["todo_id"] is None
             if mode in ("retained", "new-wait"):
                 assert not list((runtime / "goals/cart-repair/turns").glob("*.json"))
