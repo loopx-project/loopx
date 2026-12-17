@@ -259,6 +259,7 @@ def _build_turn_decision(
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
             requested_action_todo_id=requested_action_todo_id,
+            requires_separate_replan=getattr(args, "requires_separate_replan", False),
             retained_action_selection_todo_id=retained_action_selection_todo_id,
             receipt_bound_todo_id=receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,

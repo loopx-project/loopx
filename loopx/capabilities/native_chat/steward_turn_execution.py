@@ -1240,6 +1240,9 @@ def execute_steward_turn(
         argv += ["--validation-command-json", json.dumps(request["validation_command"])]
     args = _build_selected_parser("turn").parse_args(argv)
     args.host, args.session_scope = str(request["host"]), "agent"
+    # Chat validates read-only governance separately from Todo delivery.
+    # Ask Quota for that route before claiming work or binding a receipt.
+    args.requires_separate_replan = True
     if isinstance(adapter, OarChatAdapter):
         args.oar_runtime = adapter.runtime_id
     elif args.host == "ark-managed-agent":
