@@ -374,6 +374,10 @@ class ChatLoopXMode:
             )
 
     def _apply_scoped(self, session_id, body, *, work_dir, objective):
+        if body == {"operation": "squad_performance"}:
+            from .squad_performance import performance
+
+            return performance(self, self._session(session_id))
         if body.get("operation") in {"list_squads", "save_squad", "delete_squad"}:
             with self._lock(session_id):
                 session = self._session(session_id)
