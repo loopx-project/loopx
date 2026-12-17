@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Literal, overload
 
 from ...todos.resume_planning import read_todo_deferred_work_counts
+from ...todos.user_gate import open_todo_count
 from ..goal_vision_read_model import _compact_projection_text
 
 Payload = dict[str, object]
@@ -48,6 +49,35 @@ class GoalFrontierProjectionContext(dict[str, object]):
     def get(self, key: str, default: object = None, /) -> object: ...
     def get(self, key: str, default: object = None, /) -> object:
         return super().get(key, default)
+
+
+def frontier_user_open_count(summary: Payload | None) -> int:
+    """Keep actionable work on the frontier while passive reports await reading."""
+    count = open_todo_count(summary)
+    if not count or not isinstance(summary, dict):
+        return count
+    field = "periodic_report_review_open_count"
+    if field in summary:
+        passive = summary[field]
+        return count - passive if type(passive) is int and 0 <= passive <= count else count
+
+    # Older projections may omit the count. Only replay a complete action list,
+    # using the same typed Quota binding check as the full, unpaged source.
+    actions = summary.get("user_action_items")
+    if (summary.get("gate_open_items") != [] or not isinstance(actions, list)
+            or len(actions) != count or not all(isinstance(row, dict) for row in actions)
+            or not any(row.get("capability_binding_ref") for row in actions)):
+        return count
+    from ...todos.quota_selection import project_quota_planning
+    from ...todos.todo_item_semantics import todo_item_is_actionable_open
+
+    if not all(todo_item_is_actionable_open(row) for row in actions):
+        return count
+    plan = project_quota_planning(
+        {}, all_open_items=actions, source_open_count=count, agent_identity=None,
+        filter_user_gate_blocks_agent=True, available_capabilities=None, include_source_reference=False,
+    )
+    return count - int(plan["lanes"].get(field, 0))
 
 
 def safe_non_negative_int(value: object) -> int:

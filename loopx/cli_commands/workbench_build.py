@@ -86,7 +86,7 @@ def shared_source_digest(app: Path, manifest_app: Path) -> str:
     manifest = manifest_app / "node_modules/.loopx-web-inputs.json"
     if manifest.resolve() != manifest or not manifest.is_file():
         raise ValueError("Missing or invalid Workbench build input manifest")
-    names = json.loads(manifest.read_text())
+    names = json.loads(manifest.read_text(encoding="utf-8"))
     if not isinstance(names, list):
         raise ValueError("Invalid Workbench build inputs")
     paths = []

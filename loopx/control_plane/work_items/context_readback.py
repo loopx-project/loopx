@@ -214,7 +214,7 @@ def _attach_stride_meta_goal_context(
 @effect_runtime_request_scope()
 def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
                         runtime_root: Path, hook_dispatch: dict[str, Any] | None,
-                        context_navigation: bool = False,
+                        context_navigation: bool | None = None,
                         inline_goal_source: bool = False) -> None:
     packet_selected = payload.get("selected_todo")
     selected_text_snapshot = None
@@ -248,7 +248,10 @@ def attach_work_context(payload: dict[str, Any], *, registry_path: Path,
         selected["_context_text_sha256"] = selected_text_snapshot
     results = [dict(item) for item in (hook_dispatch or {}).get("contexts", [])]
     todo_id = plan.get("todo_id")
-    acceptance_navigation = context_navigation and (
+    # Complete Turn callers inherit the shared navigation default. Quota
+    # explicitly chooses its transport, even when it includes the full Goal.
+    navigate = inline_goal_source if context_navigation is None else context_navigation
+    acceptance_navigation = navigate and (
         todo_id is not None or payload.get("effective_action") == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
     )
     for read in reads:

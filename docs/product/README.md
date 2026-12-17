@@ -44,5 +44,5 @@ contracts.
 
 Implementation-facing schemas belong under
 [`docs/reference/`](../reference/README.md). Architecture proposals belong
-under [`docs/architecture/`](../architecture/README.md). Public outcomes belong
+under [`docs/architecture/rfcs/`](../architecture/rfcs/README.md). Public outcomes belong
 under [`docs/showcases/`](../showcases/README.md).

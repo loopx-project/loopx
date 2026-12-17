@@ -24,13 +24,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ..capabilities.explore.composition_frontier import (
-    project_live_explore_composition_frontier,
-)
-from ..capabilities.periodic_report.runtime_hooks import (
-    periodic_report_pending_intent_interaction_hook,
-)
-from ..capabilities.progress_review.context import external_progress_review_context
 from ..control_plane.quota.heartbeat_receipt import heartbeat_receipt_view
 from ..control_plane.quota.live_decision import build_live_quota_should_run_decision
 from ..control_plane.capability_hooks import TurnStartContextProjector
@@ -60,6 +53,7 @@ from ..control_plane.work_items.replan_settlement import project_replan_settleme
 from ..turn_identity import normalize_turn_instance_id
 from .lark_inbox import build_lark_operator_inbox_urgency_projector
 from .quota_action_selection import read_quota_action_selection, require_matching_receipt_todo
+from .quota_context import live_admission_inputs
 
 #: The route source every Turn owner attributes its decision to.
 TURN_DECISION_ROUTE_SOURCE = "loopx_turn_plan"
@@ -258,20 +252,12 @@ def _build_turn_decision(
         decision = build_live_quota_should_run_decision(
             status_payload,
             inline_goal_source=True,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
             available_capabilities=args.available_capabilities,
             include_scheduler_detail=False,
             codex_app_current_rrule=None,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
             route_source=TURN_DECISION_ROUTE_SOURCE,
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-            bounded_research_frontier_projector=(
-                project_live_explore_composition_frontier
-            ),
-            progress_review_context_reader=external_progress_review_context,
             requested_action_todo_id=requested_action_todo_id,
             retained_action_selection_todo_id=retained_action_selection_todo_id,
             receipt_bound_todo_id=receipt_bound_todo_id,
@@ -282,13 +268,8 @@ def _build_turn_decision(
             turn_context_projector=turn_context_projector,
             workspace_path=workspace_path,
             goal_ref=goal_ref,
-            interaction_projection_hooks=(
-                periodic_report_pending_intent_interaction_hook(
-                    registry_path=registry_path,
-                    runtime_root=runtime_root,
-                    goal_id=args.goal_id,
-                    agent_id=args.agent_id,
-                ),
+            **live_admission_inputs(
+                registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             ),
         )
         decision = _attach_request_settlement(decision, registry_path=registry_path,
@@ -496,23 +477,20 @@ def current_turn_host_launch_decision(
         current = build_live_quota_should_run_decision(
             collect_turn_status_payload(args, registry_path=registry_path,
                                         runtime_root_arg=str(runtime_root)),
-            goal_id=identity.goal_id, agent_id=identity.agent_id,
             available_capabilities=args.available_capabilities, include_scheduler_detail=False,
-            codex_app_current_rrule=None, registry_path=registry_path, runtime_root=runtime_root,
+            codex_app_current_rrule=None,
             route_source=TURN_DECISION_ROUTE_SOURCE,
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-            bounded_research_frontier_projector=project_live_explore_composition_frontier,
-            progress_review_context_reader=external_progress_review_context,
             receipt_bound_todo_id=identity.todo_id or None,
             receipt_bound_replan_obligation_id=identity.replan_obligation_id,
             turn_instance_id=None if fresh_dispatch else identity.turn_instance_id,
             turn_start_hook_dispatch=turn_start_hook_dispatch,
             workspace_path=Path(args.project).expanduser().resolve(), goal_ref=goal_ref,
-            interaction_projection_hooks=(periodic_report_pending_intent_interaction_hook(
+            **live_admission_inputs(
                 registry_path=registry_path, runtime_root=runtime_root,
                 goal_id=identity.goal_id, agent_id=identity.agent_id,
-            ),),
+            ),
         )
         current = _attach_request_settlement(current, registry_path=registry_path,
             runtime_root=runtime_root, goal_id=identity.goal_id, agent_id=identity.agent_id,
@@ -646,20 +624,17 @@ def current_heartbeat_host_launch_decision(
                 raise FirstPartyHostRuntimeRejected("heartbeat_launch_original_binding_changed")
         current = build_live_quota_should_run_decision(
             collect_turn_status_payload(args, registry_path=registry_path, runtime_root_arg=str(runtime_root)),
-            goal_id=goal_id, agent_id=agent_id, available_capabilities=args.available_capabilities,
+            available_capabilities=args.available_capabilities,
             include_scheduler_detail=False, codex_app_current_rrule=None,
-            registry_path=registry_path, runtime_root=runtime_root,
             scheduler_execution_context=scheduler_execution_context_for_runtime_profile("generic_cli"),
             operator_inbox_urgency_projector=build_lark_operator_inbox_urgency_projector(runtime_root_arg=runtime_root),
-            bounded_research_frontier_projector=project_live_explore_composition_frontier,
-            progress_review_context_reader=external_progress_review_context,
             receipt_bound_todo_id=selection.receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=selection.receipt_bound_replan_obligation_id,
             retained_action_selection_todo_id=selection.retained_todo_id_for_decision,
             turn_instance_id=original_turn, workspace_path=project, goal_ref=goal_ref,
-            interaction_projection_hooks=(periodic_report_pending_intent_interaction_hook(
+            **live_admission_inputs(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
-            ),),
+            ),
         )
         # Initial heartbeat/planning has not chosen an action yet. Its generic
         # prompt asks the Host to consume the current decision after launch. A

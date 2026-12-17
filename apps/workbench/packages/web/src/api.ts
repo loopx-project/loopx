@@ -377,6 +377,7 @@ export type StewardInlineCard =
       kind: 'review_escalated';
       taskId: string;
       threadId: string | null;
+      turnId?: string | null;
       title: string;
       reworkCount: number;
       maxReworkRounds: number;
@@ -539,6 +540,7 @@ export interface StewardSurfaceItem {
   kind: 'task' | 'thread';
   taskId: string | null;
   threadId: string | null;
+  turnId?: string | null;
   title: string;
   agent: string;
   cwd: string;
@@ -673,6 +675,8 @@ import type { HistoryPage, HistoryDetail, HistoryWork } from './history';
 import { cachedQuota, clearQuotaCache, rememberQuota } from './quota-cache';
 import { clearThreadCache } from './thread-cache';
 import { clearHostCache } from './host-cache';
+import { clearHistoryCache } from './history-cache';
+import { hasTabLogin, loadToken, savedLocalLogin, storeLogin } from './login-storage';
 import { localeTag, t } from './i18n';
 import { isSupportedVideo } from './videos';
 import type { PathKind } from './path-presence';
@@ -1830,25 +1834,24 @@ export function hostPath(host: string, path: string): string {
   return path.startsWith('/api/') ? `/api/hosts/${encodeURIComponent(host)}/proxy/${path.slice('/api/'.length)}` : path;
 }
 
-const TOKEN_KEY = 'calli.token';
+export { loadToken };
 
-/** Token lives in localStorage on this device only. Storage can be blocked, so every access is guarded. */
-export function loadToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_KEY) ?? '';
-  } catch {
-    return '';
-  }
+let loginGeneration = 0;
+
+function clearLoginCaches(): void {
+  clearQuotaCache(); clearThreadCache(); clearHostCache(); clearHistoryCache();
 }
 
-export function saveToken(token: string): void {
-  if (!token || token !== loadToken()) { clearQuotaCache(); clearThreadCache(); clearHostCache(); }
-  try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Storage unavailable: the token is kept in memory for this page only.
-  }
+export function saveToken(token: string, rejected = false): void {
+  const current = loadToken();
+  if (token && token === current) return;
+  loginGeneration++;
+  const resume = !!token && token === savedLocalLogin(current);
+  // Clear the old tab before removing its marker. Only clear the device
+  // store on a device sign-out or replacement, never for a tab overlay.
+  if (hasTabLogin()) clearLoginCaches();
+  storeLogin(token, rejected);
+  if (!resume) clearLoginCaches();
 }
 
 /** The hub turned the credential down. `code` says which way a login link died, when it did. */
@@ -1945,6 +1948,13 @@ const STREAM_IDLE_MS = 40_000;
 const STREAM_WAKE_MS = 5_000;
 
 export class Api {
+  private readonly login = loginGeneration;
+
+  /** In-flight calls may settle after a switch or even a switch back. */
+  get ownsLoginCache(): boolean {
+    return !this.demo && this.login === loginGeneration && !!this.token && loadToken() === this.token;
+  }
+
   private readonly videoUploads = new WeakMap<File, Map<string, Promise<VideoRef>>>();
   private readonly quotas = new Map<string, PlanQuota>();
   private readonly quotaRequests = new Map<string, Promise<PlanQuota>>();
@@ -2046,12 +2056,12 @@ export class Api {
     return this.request('GET', `/api/threads${opts.archived ? '?archived=1' : ''}`);
   }
 
-  async threadSubagents(ids?: readonly string[]): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
+  async threadSubagents(ids?: readonly string[], signal?: AbortSignal): Promise<{ byThread: Record<string, ObservedHostSubagent[]>; observedThreadIds: string[] }> {
     const empty = { byThread: {}, observedThreadIds: [] };
     if (this.demo || ids && ids.length === 0) return empty;
     const suffix = ids ? `?ids=${encodeURIComponent(ids.slice(0, 64).join(','))}` : '';
     try {
-      return await this.request('GET', `/api/threads/subagents${suffix}`);
+      return await this.request('GET', `/api/threads/subagents${suffix}`, undefined, { signal });
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) return empty;
       throw error;
@@ -2076,11 +2086,12 @@ export class Api {
 
   generalSettings(): Promise<GeneralSettings> { return this.request('GET', '/api/general-settings'); }
   saveGeneralSettings(value: GeneralSettings): Promise<GeneralSettings> { return this.request('PUT', '/api/general-settings', value); }
-  stewardLedger(opts: { cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
+  stewardLedger(opts: { directoryRead?: string; cursor?: string | null; limit?: number; includeDoneSince?: string } = {}, signal?: AbortSignal): Promise<StewardLedgerSnapshot> {
     const q = new URLSearchParams();
     if (opts.cursor) q.set('cursor', opts.cursor);
     if (opts.limit !== undefined) q.set('limit', String(opts.limit));
     if (opts.includeDoneSince) q.set('includeDoneSince', opts.includeDoneSince);
+    if (opts.directoryRead) q.set('directoryRead', opts.directoryRead);
     const suffix = q.toString();
     return this.request('GET', `/api/steward/ledger${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
@@ -2181,7 +2192,7 @@ export class Api {
   }
   stewardReviewTask(
     taskId: string,
-    body: { action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
+    body: { expectedLastTurnId?: string | null; action?: 'accept' | 'rework'; verdict?: 'accepted' | 'rework'; feedback?: string; summary?: string } = {},
   ): Promise<StewardTaskReviewResult> {
     return this.request('POST', `/api/steward/tasks/${encodeURIComponent(taskId)}/review`, body);
   }
@@ -2204,9 +2215,11 @@ export class Api {
     taskIds: readonly string[],
     action: StewardBatchReviewAction,
     reason?: string,
+    expectedLastTurnIds?: Record<string, string | null>,
   ): Promise<StewardBatchReviewResult> {
     return this.request('POST', '/api/steward/tasks/review/batch', {
       taskIds: [...taskIds],
+      expectedLastTurnIds,
       action,
       ...(reason ? { reason } : {}),
     });
@@ -2531,8 +2544,8 @@ export class Api {
     return this.request('POST', '/api/schedules/preview', { cron, ...(timezone ? { timezone } : {}) });
   }
 
-  thread(id: string): Promise<Thread> {
-    return this.request('GET', `/api/threads/${id}`);
+  thread(id: string, signal?: AbortSignal): Promise<Thread> {
+    return this.request('GET', `/api/threads/${id}`, undefined, { signal });
   }
 
   events(id: string, after = 0): Promise<StoredEvent[]> {
@@ -3124,14 +3137,14 @@ export class Api {
 
   /** A previous reading for immediate display, even after reopening the board or reloading the page. */
   cachedAgentQuota(agent: string): PlanQuota | null {
-    return this.quotas.get(agent) ?? (loadToken() === this.token
+    return this.quotas.get(agent) ?? (this.ownsLoginCache
       ? cachedQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`)) : null);
   }
 
   /** A reading the hub pushed on its stream: kept as if it had just been asked for. */
   rememberAgentQuota(agent: string, quota: PlanQuota): void {
     this.quotas.set(agent, quota);
-    if (loadToken() === this.token) rememberQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`), quota);
+    if (this.ownsLoginCache) rememberQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`), quota);
   }
 
   agentQuota(agent: string, refresh = false): Promise<PlanQuota> {
@@ -3141,7 +3154,7 @@ export class Api {
     const request = this.request<PlanQuota>('GET', `${path}${refresh ? '?refresh=1' : ''}`).then(quota => {
       this.quotas.set(agent, quota);
       // A request that finishes after sign-out must not repopulate the next login's cache.
-      if (loadToken() === this.token) rememberQuota(this.url(path), quota);
+      if (this.ownsLoginCache) rememberQuota(this.url(path), quota);
       return quota;
     }).finally(() => this.quotaRequests.delete(agent));
     this.quotaRequests.set(agent, request);

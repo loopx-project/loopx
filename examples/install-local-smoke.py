@@ -336,6 +336,9 @@ def main() -> int:
             "LOOPX_BIN_DIR": str(bin_dir),
             "LOOPX_SHELL_PROFILE": str(profile),
             "LOOPX_INSTALL_SKILL": "1",
+            # These three installs qualify CLI wrappers and skill lifecycles.
+            # The release host lane separately builds and starts Workbench.
+            "LOOPX_INSTALL_WORKBENCH": "0",
             "LOOPX_PROMOTE_DEFAULT": "1",
             "LOOPX_PYTHON": sys.executable,
             "LOOPX_USAGE_PING": "0",

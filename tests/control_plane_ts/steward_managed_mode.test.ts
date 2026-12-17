@@ -544,6 +544,22 @@ test("chained post-context transient watch carriers recover only after cooldown 
     request: {...baseRequest, monitor_restart_recovery: {original_turn_id: carrier.turn_id}},
     monitor_todo: monitor, monitor_restart_basis: basis};
   assert.equal(admitStewardManagedTurn(input).observation_only, true);
+  const rejection = "the native steward operation was not committed: monitor_poll_admission_rejected: monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait";
+  const rejected = {...carrier, error_code: "runtime_error", error: rejection};
+  const retry = {...basis, original: rejected};
+  assert.equal(admitStewardManagedTurn({...input, monitor_restart_basis: retry}).observation_only, true);
+  for (const change of [
+    {original: {...rejected, error: rejection + "."}},
+    {original: {...rejected, error: "the native steward operation was not committed: monitor_poll_admission_rejected: Monitor observation is blocked by current User gate dependencies"}},
+    {original: {...rejected, upstream_turn_id: "unknown"}},
+    {observed_at: completedSec + 299}, {contexts: []}, {lease_available: false},
+    {poll_absent: false}, {old_worker_excluded: false},
+    {event_kinds: [...basis.event_kinds, "native_loopx.monitor_poll"]},
+    {event_kinds: basis.event_kinds.slice(1)}, {event_kinds: [...basis.event_kinds, "turn.failed"]},
+  ]) {
+    assert.throws(() => admitStewardManagedTurn({...input, monitor_restart_basis: {...retry, ...change}}),
+      /watch restart requires independent proof/);
+  }
   const retainedMicrosecond = {...carrier, completed_at: "2026-11-20T07:45:00.000001Z"};
   assert.throws(() => admitStewardManagedTurn({
     ...input, monitor_restart_basis: {...basis, original: retainedMicrosecond},

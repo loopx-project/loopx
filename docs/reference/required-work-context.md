@@ -134,6 +134,18 @@ related source, note and evidence fields without replaying the outcome's inline
 requirements. An unmet or stale review stays visible before its explanation
 is opened. Agent review still does not establish independent acceptance.
 
+The local managed opening can move an acceptance list over 64,000 UTF-8
+bytes to a mandatory `read_before_work_command` against the same pinned
+request. Follow `next_command` through EOF before work. Keep the objective,
+gaps and revision in view. A file delta alone cannot establish that the
+model retained a prior read. Recover missing requirements from this Turn
+or hold dependent work. Remote sandboxes keep their existing delivery path.
+
+本机托管会话可把超过 64,000 字节的验收列表移至同一份快照的必读命令。
+工作前须按 `next_command` 读完，目标、缺口和修订仍在首包中。文件差分
+不能证明模型记住了上轮内容。缺项从本轮快照恢复，恢复失败时暂停依赖它的工作。
+远程沙箱沿用原读取方式。
+
 In the first read, an unexpanded outcome can use the parent of its selected
 `id` JSON pointer to locate supporting material. The planner omits a separate
 address only when it exactly matches that parent and the pinned instructions
@@ -1091,6 +1103,19 @@ On a bound Quota work or review Turn, repeat the original Markdown
 after reading the entire opening. A stale or repeated confirmation fails.
 JSON, explicit cursor and exact request reads keep their existing scope.
 
+Before a managed member chooses a Todo, a local reader can show the same
+incoming request summaries and relevant Goal requirements across executors.
+Large selections link to a private copy of the filtered choices. The member
+can read supporting details by pointer. Selection leaves the full Inbox read
+and a fresh Quota decision for the chosen Todo in place. Remote observers
+receive no local capture paths.
+
+For an idle member, Quota and Turn both prefer an incoming request revision
+that has not yet reached its recipient over older pending requests. A member
+whose ordinary attempts are all held can review that request without
+restarting the held work. A runnable sibling still goes first. Delivery
+alone does not confirm a complete read or accept work.
+
 The initial Inbox Markdown stays within 5,000 bytes. A local managed Codex
 session with the native output budget can read subsequent pages of up to
 64,000 bytes, including the JSON wrapper. A smaller or unverified budget
@@ -1463,6 +1488,10 @@ SSH Goal 使用 `--runtime-profile codex_app_ssh_goal` 生成 context-config 和
 已读消息可按需回看。Quota 的 Markdown 视图全部读完后，用原来的
 `manager-inbox read --attention-only` 命令追加 `--confirm-read <read_confirmation>` 确认。
 过期或重复确认会被拒绝。JSON、指定游标和按请求编号读取沿用原范围。
+
+成员空闲时，Quota 和 Turn 都优先处理还没交给接收方的新委派或新修订。
+如果原有任务都在等待，成员可以单独复盘新委派，原任务保持等待。
+还有可执行任务时，先按原规则选题。送达和确认读完、接单分别记录。
 
 收件箱 Markdown 首屏仍限 5,000 字节。确认支持原生输出预算的本地托管 Codex
 会话可按每页最多 64,000 字节读取后续内容，包含 JSON 封装。预算较小或无法核实时
