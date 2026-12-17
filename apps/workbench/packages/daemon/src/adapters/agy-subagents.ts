@@ -409,8 +409,15 @@ function clampToolInput(args: Record<string, unknown>): Record<string, unknown> 
     } else if (typeof decoded === 'number' || typeof decoded === 'boolean' || decoded === null) {
       out[key] = decoded;
     } else if (Array.isArray(decoded)) {
-      out[key] = decoded.slice(0, 16).map(item =>
-        typeof item === 'string' ? clampText(item, 512) : item);
+      out[key] = decoded.slice(0, 16).map(item => {
+        if (typeof item === 'string') return clampText(item, 512);
+        if (typeof item === 'number' || typeof item === 'boolean' || item === null) return item;
+        try {
+          return clampText(JSON.stringify(item), 512);
+        } catch {
+          return '[object]';
+        }
+      });
     } else if (decoded && typeof decoded === 'object') {
       try {
         const serialized = JSON.stringify(decoded);

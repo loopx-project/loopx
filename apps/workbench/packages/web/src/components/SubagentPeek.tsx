@@ -105,6 +105,8 @@ export function SubagentPeek({
   }, [returnFocus]);
 
   const fetchHistory = useCallback(async (background: boolean) => {
+    // Background polling must never abort an in-flight transcript scan, or slow reads could loop forever.
+    if (background && inFlightRef.current) return;
     inFlightRef.current?.abort();
     const controller = new AbortController();
     inFlightRef.current = controller;

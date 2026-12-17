@@ -937,9 +937,22 @@ export async function readCodexSubagentHistory(
           const callId = safeCallId(payload.call_id ?? payload.callId ?? payload.id) ?? `codex-call-${totalEvents}`;
           if (!currentTurnId) startTurn('', ts);
           const parsedArgs = parseJsonValue(payload.arguments ?? payload.args);
-          const input = typeof parsedArgs === 'string'
-            ? clampCodexText(parsedArgs, MAX_CODEX_TOOL_ARG_CHARS)
-            : object(parsedArgs) ?? undefined;
+          let input: Record<string, unknown> | string | undefined;
+          if (typeof parsedArgs === 'string') {
+            input = clampCodexText(parsedArgs, MAX_CODEX_TOOL_ARG_CHARS);
+          } else {
+            const obj = object(parsedArgs);
+            if (obj) {
+              try {
+                const serialized = JSON.stringify(obj);
+                input = serialized.length <= MAX_CODEX_TOOL_ARG_CHARS
+                  ? obj
+                  : clampCodexText(serialized, MAX_CODEX_TOOL_ARG_CHARS);
+              } catch {
+                input = '[object]';
+              }
+            }
+          }
           push('tool.start', {
             id: callId,
             title: name,
