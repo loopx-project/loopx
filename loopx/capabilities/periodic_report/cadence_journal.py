@@ -22,6 +22,10 @@ from ...control_plane.digest_envelope import sha256_envelope
 CADENCE_WINDOW_SCHEMA = "periodic_report_cadence_window_v0"
 JOURNAL_SCHEMA = "periodic_report_cadence_journal_v0"
 _ADMISSION_ARCHIVE_PREFIX = "cadence_admission_"
+_BLOCKER_DIGEST_OUTCOMES = frozenset({"delivered", "collapsed_unchanged", "suppressed_empty"})
+_BLOCKER_DIGEST_RECEIPT_FIELDS = frozenset(
+    {"digest_sha256", "outcome", "unchanged_streak", "message_id", "completed_at"}
+)
 
 
 def _digest(value: object) -> str:
@@ -79,7 +83,7 @@ def _read_journal(path: Path, goal_id: str) -> dict[str, Any] | None:
     fields = {
         "schema_version", "goal_id", "window", "admitted_at", "publication",
     }
-    if not isinstance(value, dict) or set(value) - {"supersedes", "retirement", "task_completion"} != fields or value["schema_version"] != JOURNAL_SCHEMA or value["goal_id"] != goal_id:
+    if not isinstance(value, dict) or set(value) - {"supersedes", "retirement", "task_completion", "blocker_digest_delivery"} != fields or value["schema_version"] != JOURNAL_SCHEMA or value["goal_id"] != goal_id:
         raise ValueError("cadence journal contract is invalid")
     if "supersedes" in value and not re.fullmatch(r"cadence_(?:admission_)?[0-9a-f]{64}", str(value["supersedes"])):
         raise ValueError("cadence journal predecessor is invalid")
@@ -95,18 +99,111 @@ def _read_journal(path: Path, goal_id: str) -> dict[str, Any] | None:
         raise ValueError("cadence journal publication reference is invalid")
     retirement = value.get("retirement")
     completion = value.get("task_completion")
-    if completion is not None and (publication is not None or not isinstance(completion, dict)
+    digest_delivery = value.get("blocker_digest_delivery")
+    if completion is not None and (publication is not None or digest_delivery is not None or not isinstance(completion, dict)
             or window["profile_ref"].get("profile_id") != "session_task"
             or set(completion) != {"todo_id", "turn_instance_id", "message_id", "message_sha256", "completed_at"}
             or any(not isinstance(item, str) or not item for item in completion.values())
             or not ENVELOPED_SHA256_PATTERN.fullmatch(completion["message_sha256"])):
         raise ValueError("cadence task completion reference is invalid")
-    if retirement is not None and (publication is not None or completion is not None or not isinstance(retirement, dict)
+    if digest_delivery is not None and (
+        publication is not None
+        or completion is not None
+        or window["profile_ref"].get("profile_id") != "blocker_digest"
+        or not _is_valid_blocker_digest_receipt(digest_delivery)
+    ):
+        raise ValueError("cadence blocker digest delivery reference is invalid")
+    if retirement is not None and (publication is not None or completion is not None or digest_delivery is not None or not isinstance(retirement, dict)
             or set(retirement) != {"reason", "source_receipt_id", "retired_at"}
             or retirement["reason"] not in {"owner_cancelled_failed_generation", "owner_cancelled_failed_task"}
             or any(not isinstance(item, str) or not item for item in retirement.values())):
         raise ValueError("cadence journal retirement reference is invalid")
     return value
+
+
+def _is_valid_blocker_digest_receipt(receipt: object) -> bool:
+    if not isinstance(receipt, dict) or set(receipt) != _BLOCKER_DIGEST_RECEIPT_FIELDS:
+        return False
+    outcome = receipt.get("outcome")
+    if outcome not in _BLOCKER_DIGEST_OUTCOMES:
+        return False
+    digest = receipt.get("digest_sha256")
+    if not isinstance(digest, str) or not ENVELOPED_SHA256_PATTERN.fullmatch(digest):
+        return False
+    streak = receipt.get("unchanged_streak")
+    if type(streak) is not int or streak < 0:
+        return False
+    completed_at = receipt.get("completed_at")
+    if not isinstance(completed_at, str) or not completed_at:
+        return False
+    message_id = receipt.get("message_id")
+    if outcome == "suppressed_empty":
+        return message_id is None
+    return isinstance(message_id, str) and bool(message_id)
+
+
+def record_cadence_blocker_digest_delivery(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    expected_window_id: str,
+    receipt: dict[str, Any],
+) -> dict[str, Any]:
+    """Checkpoint one deterministic blocker-digest window outcome without a model turn."""
+    path = cadence_journal_path(runtime_root, goal_id)
+    with exclusive_file_lock(
+        path,
+        policy=LockAcquisitionPolicy.MUTATION,
+        operation="complete_managed_blocker_digest",
+    ):
+        current = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+        if (
+            not current
+            or current["window"]["window_id"] != expected_window_id
+            or current["window"]["profile_ref"].get("profile_id") != "blocker_digest"
+            or current["publication"] is not None
+            or current.get("retirement")
+            or current.get("task_completion")
+        ):
+            raise ValueError("the original unpublished blocker digest window changed")
+        if current.get("blocker_digest_delivery"):
+            if current["blocker_digest_delivery"] != receipt:
+                raise ValueError("the blocker digest delivery changed its original result")
+            return current
+        if not _is_valid_blocker_digest_receipt(receipt):
+            raise ValueError("cadence blocker digest delivery reference is invalid")
+        proposed = {**current, "blocker_digest_delivery": dict(receipt)}
+        atomic_write_json(path, proposed)
+        return proposed
+
+
+def read_previous_blocker_digest_receipt(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    exclude_window_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Walk the cadence journal and predecessor archives for the latest settled blocker digest."""
+    path = cadence_journal_path(runtime_root, goal_id)
+    current = _read_journal(path, goal_id)
+    visited: set[str] = set()
+    while current is not None:
+        window_id = str(current["window"]["window_id"])
+        delivery = current.get("blocker_digest_delivery")
+        if (
+            delivery is not None
+            and (exclude_window_id is None or window_id != exclude_window_id)
+        ):
+            return dict(delivery)
+        predecessor = current.get("supersedes")
+        if not isinstance(predecessor, str) or predecessor in visited:
+            break
+        visited.add(predecessor)
+        current = _read_journal(
+            path.parent / "superseded-cadence" / (predecessor + ".json"),
+            goal_id,
+        )
+    return None
 
 
 def record_cadence_task_completion(*, runtime_root: Path, goal_id: str,
@@ -163,7 +260,7 @@ def _retire_failed_cadence_window_locked(*, runtime_root: Path, goal_id: str,
             or reason not in {"owner_cancelled_failed_generation", "owner_cancelled_failed_task"}):
         raise ValueError("failed cadence retirement requires its original receipt")
     current = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
-    if not current or current["window"]["window_id"] != expected_window_id or current["publication"] is not None or current.get("task_completion"):
+    if not current or current["window"]["window_id"] != expected_window_id or current["publication"] is not None or current.get("task_completion") or current.get("blocker_digest_delivery"):
         raise ValueError("the unpublished failed report window changed")
     if current.get("retirement"):
         if current["retirement"]["source_receipt_id"] != source_receipt_id or current["retirement"]["reason"] != reason:
@@ -197,7 +294,7 @@ def _missed_windows(previous: dict[str, Any], window: Mapping[str, Any]) -> bool
         and old["subscription_revision"] == window["subscription_revision"]
         and old["next_due_at"] < window["due_at"]
         and previous["publication"] is None
-        and not previous.get("retirement") and not previous.get("task_completion"))
+        and not previous.get("retirement") and not previous.get("task_completion") and not previous.get("blocker_digest_delivery"))
 
 
 def _next_window_due(previous: dict[str, Any], window: Mapping[str, Any]) -> bool:
@@ -206,7 +303,7 @@ def _next_window_due(previous: dict[str, Any], window: Mapping[str, Any]) -> boo
         and old["subscription_revision"] == window["subscription_revision"]
         and old["next_due_at"] == window["due_at"]
         and previous["publication"] is None
-        and not previous.get("retirement") and not previous.get("task_completion"))
+        and not previous.get("retirement") and not previous.get("task_completion") and not previous.get("blocker_digest_delivery"))
 
 
 def missed_cadence_bounds(*, runtime_root: Path, window: dict[str, Any]) -> dict[str, str] | None:
@@ -369,7 +466,7 @@ def _admit_cadence_window_locked(
     supersedes = None
     if previous is not None:
         old = previous["window"]
-        if previous["publication"] is None and not previous.get("retirement") and not previous.get("task_completion"):
+        if previous["publication"] is None and not previous.get("retirement") and not previous.get("task_completion") and not previous.get("blocker_digest_delivery"):
             # Import lazily to keep the pure calendar evaluator independent
             # of subscription and generation composition.
             from .incremental import read_periodic_report_publication_cursor
@@ -424,6 +521,11 @@ def _admit_cadence_window_locked(
         if previous.get("task_completion"):
             if proposed is not None and old["due_at"] >= proposed["due_at"]:
                 return {"status": "already_completed", "mutated": False, "window": old}
+            if proposed is not None:
+                supersedes = _archive_predecessor(path, previous)
+        if previous.get("blocker_digest_delivery"):
+            if proposed is not None and old["due_at"] >= proposed["due_at"]:
+                return {"status": "already_delivered", "mutated": False, "window": old}
             if proposed is not None:
                 supersedes = _archive_predecessor(path, previous)
         # A route/profile edit is not a second report for the same due

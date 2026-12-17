@@ -1,0 +1,272 @@
+"""Zero-LLM deterministic blocker digest delivery for managed Sessions.
+
+Reuses the native periodic-report cadence journal to admit due weekday/daily
+windows, applies consecutive-unchanged anti-fatigue folding (>=3 runs by
+default), suppresses empty blocker digests without external writes, and
+dispatches verified Goal Channel delivery without ever starting an LLM turn.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from importlib import import_module
+from pathlib import Path
+from typing import Protocol
+
+from ...control_plane.projects.registry_codec import load_registry
+from ...registry import registry_goals
+from ..periodic_report.blocker_digest import (
+    DEFAULT_COLLAPSE_AFTER_RUNS,
+    apply_blocker_digest_anti_fatigue,
+    build_goal_blocker_digest,
+)
+from ..periodic_report.cadence_journal import (
+    admit_cadence_window,
+    read_previous_blocker_digest_receipt,
+    record_cadence_blocker_digest_delivery,
+)
+from ..periodic_report.goal_configuration import managed_session_report_destination
+from ..periodic_report.machine_defaults import resolve_active_goal_periodic_report_subscription
+from ..periodic_report.machine_store import read_periodic_report_machine_defaults
+from .managed_worktree import admit_idle_request
+from .steward_managed_mode import ManagedSessionTurn
+from .steward_monitor_turns import StewardControllerProtocol
+
+
+class BlockerDigestDeliverer(Protocol):
+    """Provider-owned Goal Channel delivery callback invoked only when non-empty."""
+
+    def __call__(
+        self,
+        *,
+        registry_path: Path,
+        runtime_root: Path,
+        goal_id: str,
+        window_id: str,
+        digest: Mapping[str, object],
+    ) -> Mapping[str, object]: ...
+
+
+def _default_goal_channel_deliverer() -> BlockerDigestDeliverer:
+    module = import_module("loopx.extensions.lark.blocker_digest_delivery")
+    deliverer = getattr(module, "deliver_blocker_digest_to_goal_channel")
+    return deliverer
+
+
+class ManagedSessionBlockerDigest:
+    """Deterministic zero-LLM scheduled blocker digest runner on one managed Session."""
+
+    def __init__(
+        self,
+        controller: StewardControllerProtocol,
+        *,
+        deliver_fn: BlockerDigestDeliverer | None = None,
+    ) -> None:
+        self._controller = controller
+        self._deliver_fn = deliver_fn
+
+    def subscription(
+        self, session_id: str
+    ) -> tuple[dict[str, object], dict[str, object], Path, Path] | None:
+        """Resolve an active Goal blocker-digest subscription owned by this Session."""
+        session = self._controller.store.get_session(session_id)
+        if not session or not session.get("managed_agent_id"):
+            return None
+        request = admit_idle_request(
+            ManagedSessionTurn(self._controller),
+            session_id,
+            str(session["managed_agent_id"]),
+        )
+        actor = dict(request["actor"])
+        goal_id = str(actor["goal_id"])
+        registry_path = Path(str(actor["registry_path"]))
+        runtime_root = Path(str(actor["runtime_root"]))
+        goal = next(
+            (
+                item
+                for item in registry_goals(load_registry(registry_path))
+                if item.get("id") == goal_id
+            ),
+            None,
+        )
+        if not goal or goal.get("status") != "active":
+            return None
+        subscription = resolve_active_goal_periodic_report_subscription(
+            goal,
+            read_periodic_report_machine_defaults(runtime_root),
+        )
+        if (
+            not subscription
+            or subscription.get("source") != "goal_override"
+            or subscription.get("profile_preset") != "blocker-digest"
+            or subscription.get("schedule") is None
+            or managed_session_report_destination(subscription) != session_id
+        ):
+            return None
+        return actor, dict(subscription), registry_path, runtime_root
+
+    def deliver_due(
+        self,
+        session_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[dict[str, object], bool]:
+        """Admit and deterministically settle one due blocker-digest window without an LLM turn."""
+        resolved = self.subscription(session_id)
+        if resolved is None:
+            return {}, False
+        actor, subscription, registry_path, runtime_root = resolved
+        goal_id = str(actor["goal_id"])
+        agent_id = str(actor["agent_id"])
+        evaluated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+        def _live_subscription() -> dict[str, object] | None:
+            latest = self.subscription(session_id)
+            return latest[1] if latest is not None else None
+
+        admission = admit_cadence_window(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            subscription=subscription,
+            now=evaluated_at,
+            subscription_resolver=_live_subscription,
+        )
+        if admission.get("status") != "pending" or not isinstance(admission.get("window"), Mapping):
+            return {}, False
+        window = dict(admission["window"])
+        window_id = str(window["window_id"])
+
+        raw_options = subscription.get("blocker_digest")
+        options = dict(raw_options) if isinstance(raw_options, Mapping) else {}
+        locale = str(options.get("locale") or "en")
+        suppress_empty = bool(options.get("suppress_empty", True))
+        max_items = int(options.get("max_items_per_section", 10))
+        collapse_after = (
+            options["collapse_after_runs"]
+            if "collapse_after_runs" in options
+            else DEFAULT_COLLAPSE_AFTER_RUNS
+        )
+        group_by_owner = bool(options.get("group_by_owner", False))
+        raw_fallback = options.get("default_fallback_owner")
+        default_fallback_owner = str(raw_fallback) if isinstance(raw_fallback, str) else None
+        raw_routing = options.get("owner_routing")
+        owner_routing = (
+            {str(k): str(v) for k, v in raw_routing.items()}
+            if isinstance(raw_routing, Mapping)
+            else None
+        )
+
+        previous = read_previous_blocker_digest_receipt(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            exclude_window_id=window_id,
+        )
+        previous_digest = (
+            str(previous.get("digest_sha256") or "") or None
+            if isinstance(previous, Mapping)
+            else None
+        )
+        previous_streak = (
+            int(previous.get("unchanged_streak") or 0)
+            if isinstance(previous, Mapping)
+            else 0
+        )
+
+        raw_digest = build_goal_blocker_digest(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            runtime_root=runtime_root,
+            now=evaluated_at,
+            max_items_per_section=max_items,
+            suppress_empty=suppress_empty,
+            locale=locale,
+            group_by_owner=group_by_owner,
+            default_fallback_owner=default_fallback_owner,
+            owner_routing=owner_routing,
+        )
+        digest = apply_blocker_digest_anti_fatigue(
+            raw_digest,
+            previous_digest_sha256=previous_digest,
+            previous_unchanged_streak=previous_streak,
+            collapse_after_runs=collapse_after,
+            locale=locale,
+        )
+        anti_fatigue = digest.get("anti_fatigue")
+        streak = (
+            int(anti_fatigue.get("unchanged_streak") or 0)
+            if isinstance(anti_fatigue, Mapping)
+            else 0
+        )
+        collapsed = (
+            isinstance(anti_fatigue, Mapping) and anti_fatigue.get("collapsed") is True
+        )
+        completed_at = evaluated_at.isoformat().replace("+00:00", "Z")
+        digest_sha256 = str(digest["digest_sha256"])
+
+        if digest.get("should_deliver") is not True:
+            receipt = {
+                "digest_sha256": digest_sha256,
+                "outcome": "suppressed_empty",
+                "unchanged_streak": 0,
+                "message_id": None,
+                "completed_at": completed_at,
+            }
+            record_cadence_blocker_digest_delivery(
+                runtime_root=runtime_root,
+                goal_id=goal_id,
+                expected_window_id=window_id,
+                receipt=receipt,
+            )
+            return {
+                "kind": "blocker_digest_delivery",
+                "session_id": session_id,
+                "goal_id": goal_id,
+                "window_id": window_id,
+                "llm_turn_created": False,
+                **receipt,
+            }, True
+
+        deliverer = self._deliver_fn or _default_goal_channel_deliverer()
+        delivery_result = deliverer(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            window_id=window_id,
+            digest=digest,
+        )
+        message_id = str(delivery_result.get("message_id") or "").strip()
+        if (
+            delivery_result.get("status") != "sent"
+            or delivery_result.get("readback_verified") is not True
+            or delivery_result.get("goal_channel_verified") is not True
+            or delivery_result.get("sender_identity_verified") is not True
+            or not message_id
+        ):
+            raise RuntimeError(
+                "blocker digest delivery failed verification; retaining pending cadence window"
+            )
+
+        outcome = "collapsed_unchanged" if collapsed else "delivered"
+        receipt = {
+            "digest_sha256": digest_sha256,
+            "outcome": outcome,
+            "unchanged_streak": streak,
+            "message_id": message_id,
+            "completed_at": completed_at,
+        }
+        record_cadence_blocker_digest_delivery(
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            expected_window_id=window_id,
+            receipt=receipt,
+        )
+        return {
+            "kind": "blocker_digest_delivery",
+            "session_id": session_id,
+            "goal_id": goal_id,
+            "window_id": window_id,
+            "llm_turn_created": False,
+            **receipt,
+        }, True

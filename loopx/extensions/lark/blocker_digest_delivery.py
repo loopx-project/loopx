@@ -1,0 +1,198 @@
+"""Deterministic Goal Channel delivery adapter for scheduled blocker digests.
+
+Reuses GoalChannelMessageDeliverySession and periodic_report_lark_sink_adapter
+for project-Bot identity verification, exact history dedupe, and readback
+verification without invoking any LLM turn or emitting auto-mentions.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import hashlib
+from pathlib import Path
+from typing import Any
+
+from ...capabilities.periodic_report.adapters import ARTIFACT_SCHEMA, PeriodicReportAdapterRegistry
+from ...presentation.public_safety import redact_public_text
+from .cli_transport import CommandRunner, default_subprocess_runner
+from .goal_channel_contracts import (
+    binding_for_goal,
+    default_goal_channel_binding_path,
+    read_goal_channel_binding,
+)
+from .goal_channel_message_delivery import GoalChannelMessageDeliverySession
+from .goal_channel_targets import (
+    default_goal_channel_target_path,
+    goal_channel_target_for_name,
+    read_goal_channel_targets,
+)
+from .presentation.periodic_report import periodic_report_lark_sink_adapter
+
+BLOCKER_DIGEST_DELIVERY_SINK_ID = "lark_blocker_digest_goal_channel"
+_DIGEST_FOOTER_EN = "LoopX scheduled blocker digest · zero-LLM deterministic summary"
+_DIGEST_FOOTER_ZH = "LoopX 周期卡点汇总 · 确定性零 LLM 投递"
+
+
+def _resolve_bound_goal_channel(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+) -> dict[str, Any]:
+    payload = read_goal_channel_binding(
+        default_goal_channel_binding_path(registry_path)
+    )
+    raw = binding_for_goal(payload, goal_id)
+    if raw is None:
+        raise ValueError("blocker digest delivery requires a configured Goal Channel binding")
+    target = None
+    target_ref = str(raw.get("target_ref") or "").strip()
+    if target_ref:
+        target = goal_channel_target_for_name(
+            read_goal_channel_targets(default_goal_channel_target_path(runtime_root)),
+            target_ref,
+        )
+        if target is None:
+            raise ValueError("blocker digest Goal Channel target is missing")
+    resolved = binding_for_goal(payload, goal_id, provider_target=target)
+    if resolved is None:
+        raise ValueError("blocker digest Goal Channel binding is incomplete")
+    return resolved
+
+
+def _blocker_digest_idempotency_key(
+    *,
+    goal_id: str,
+    window_id: str,
+    digest_sha256: str,
+    content: str,
+) -> str:
+    material = "\0".join(
+        ("periodic_report_blocker_digest_delivery_v1", goal_id, window_id, digest_sha256, content)
+    )
+    return "blocker-digest-v1:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def deliver_blocker_digest_to_goal_channel(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    window_id: str,
+    digest: Mapping[str, object],
+    execute: bool = True,
+    runner: CommandRunner = default_subprocess_runner,
+    sink_id: str = BLOCKER_DIGEST_DELIVERY_SINK_ID,
+) -> dict[str, Any]:
+    """Deliver one deterministic blocker digest card to the Goal's bound Lark channel."""
+    if digest.get("should_deliver") is not True:
+        return {
+            "status": "skipped",
+            "message_id": None,
+            "readback_verified": False,
+            "goal_channel_verified": False,
+            "sender_identity_verified": False,
+            "external_writes_performed": 0,
+        }
+    content = str(digest.get("markdown") or "").strip()
+    if not content:
+        raise ValueError("blocker digest markdown content is required")
+    digest_sha256 = str(digest.get("digest_sha256") or "").strip()
+    if not digest_sha256.startswith("sha256:"):
+        raise ValueError("blocker digest digest_sha256 is required")
+
+    locale = str(digest.get("locale") or "en").strip().lower()
+    anti_fatigue = digest.get("anti_fatigue")
+    collapsed = (
+        isinstance(anti_fatigue, Mapping) and anti_fatigue.get("collapsed") is True
+    )
+    if locale == "zh":
+        raw_title = (
+            f"周期卡点汇总（无变化折叠）· {goal_id}"
+            if collapsed
+            else f"周期卡点汇总 · {goal_id}"
+        )
+        footer = _DIGEST_FOOTER_ZH
+    else:
+        raw_title = (
+            f"Scheduled Blocker Digest (Folded) · {goal_id}"
+            if collapsed
+            else f"Scheduled Blocker Digest · {goal_id}"
+        )
+        footer = _DIGEST_FOOTER_EN
+    title = redact_public_text(raw_title, limit=72)
+    history_start_at = str(digest.get("generated_at") or "").strip() or None
+
+    binding = _resolve_bound_goal_channel(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+    )
+    session = GoalChannelMessageDeliverySession(
+        goal_id=goal_id,
+        binding=binding,
+        binding_lock_path=default_goal_channel_binding_path(registry_path),
+        target_lock_path=default_goal_channel_target_path(runtime_root),
+        history_start_at=history_start_at,
+        resolve_current_binding=lambda: _resolve_bound_goal_channel(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+        ),
+        runner=runner,
+    )
+    registry = PeriodicReportAdapterRegistry()
+    registry.register_sink(
+        periodic_report_lark_sink_adapter(
+            send=session.send,
+            readback=session.readback,
+            resolve_goal_channel=session.resolve,
+            verify_goal_channel=session.verify,
+            sink_id=sink_id,
+        )
+    )
+    idempotency_key = _blocker_digest_idempotency_key(
+        goal_id=goal_id,
+        window_id=window_id,
+        digest_sha256=digest_sha256,
+        content=content,
+    )
+    content_digest = "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
+    artifact_id = f"blocker_digest_{window_id.removeprefix('cadence_')[:24]}"
+    result = registry.deliver(
+        sink_id,
+        {
+            "schema_version": ARTIFACT_SCHEMA,
+            "artifact_id": artifact_id,
+            "renderer_id": "blocker_digest_markdown_v0",
+            "renderer_kind": "markdown",
+            "artifact_ref": f"blocker-digest://{goal_id}/{window_id}",
+            "content": content,
+            "content_digest": content_digest,
+            "document_digest": digest_sha256,
+            "boundary": {
+                "schedule_policy_applied": False,
+                "business_evidence_judged": False,
+                "external_writes_performed": False,
+            },
+        },
+        {
+            "execute": bool(execute),
+            "goal_id": goal_id,
+            "idempotency_key": idempotency_key,
+            "title": title,
+            "footer": footer,
+        },
+    )
+    message_id = str(result.get("message_id") or result.get("receipt_ref") or "").strip()
+    if execute and not (
+        result.get("status") == "sent"
+        and result.get("readback_verified") is True
+        and result.get("goal_channel_verified") is True
+        and result.get("sender_identity_verified") is True
+        and bool(message_id)
+    ):
+        raise RuntimeError(
+            "blocker digest Goal Channel delivery could not verify project-Bot send and readback"
+        )
+    return {**dict(result), "message_id": message_id or None}
