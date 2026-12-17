@@ -5253,8 +5253,12 @@ export const en: Messages = {
   'loopx.research.timeline.proxySignalLabel': 'Local / proxy signal',
   'loopx.research.timeline.nativeYardstickLabel': 'Native yardstick result',
   'loopx.research.timeline.budgetShareLabel': 'Execution time & budget share',
-  'loopx.research.timeline.budgetShareValue': (elapsed: number, limit: number, pct: number, method: string, stopReason: string) =>
-    `${elapsed}s / ${limit}s (${pct}% of budget) · method ${method} · stop ${stopReason}`,
+  'loopx.research.timeline.budgetShareValue': (elapsed: string, limit: string, pct: number | null, method: string, stopReason: string) =>
+    `${elapsed} / ${limit}${pct === null ? '' : ` (${pct}% of budget)`} · method ${method} · stop ${stopReason}`,
+  'loopx.research.timeline.executionDetails': 'Execution details',
+  'loopx.research.timeline.plannedMethod': (value: string) => `Planned method · ${value}`,
+  'loopx.research.timeline.iterations': (value: string) => `Iterations · ${value}`,
+  'loopx.research.timeline.resultRef': (value: string) => `Result · ${value}`,
   'loopx.research.timeline.nextDecisionLabel': 'Next computation choice',
   'loopx.research.timeline.nextDecisionValue': (method: string, costBound: string, reason: string) =>
     `${method} (bound ${costBound}) · ${reason}`,
