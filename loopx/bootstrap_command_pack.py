@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Any
 
 from .agent_registry import registered_agent_ids_for_goal
+from .command_invocation import validate_cli_bin
 from .control_plane.projects.identity import default_goal_id
-from .paths import registered_goal_state_file
+from .control_plane.todos.contract import normalize_todo_claimed_by
+from .paths import registered_goal_state_file, validate_goal_id_path_segment
 from .capabilities.issue_fix.command_templates import (
     ISSUE_FIX_GOAL_CANDIDATE_DISCOVERY_COMMAND_TEMPLATE,
     build_issue_fix_goal_command_templates,
@@ -384,6 +386,11 @@ def build_start_goal_host_surface_selection_packet(
 ) -> dict[str, Any]:
     """Fail closed when the caller has not identified the current Codex host."""
 
+    goal_id, agent_id, cli_bin = validate_optional_bootstrap_inputs(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        cli_bin=cli_bin,
+    )
     _require_goal_capability_route(capability_route)
     resolved_project = str(_resolve_project(project))
     registry_path = Path(resolved_project) / ".loopx" / "registry.json"
@@ -913,6 +920,39 @@ def _goal_issue_fix_commands(
     return build_issue_fix_goal_command_templates(cli_bin=cli_bin, goal_id=goal_id, agent_id=agent_id)
 
 
+class BootstrapInputValidationError(ValueError):
+    """Raised when starter bootstrap selector or cli_bin arguments fail validation."""
+
+
+def validate_optional_bootstrap_inputs(
+    *,
+    goal_id: str | None,
+    agent_id: str | None,
+    cli_bin: str,
+) -> tuple[str | None, str | None, str]:
+    """Validate optional goal/agent selectors and cli_bin before command rendering."""
+    normalized_goal_id: str | None = None
+    if goal_id is not None:
+        if any(ord(char) < 32 for char in goal_id):
+            raise BootstrapInputValidationError(
+                "goal id must not include control characters"
+            )
+        try:
+            normalized_goal_id = validate_goal_id_path_segment(goal_id)
+        except ValueError as exc:
+            raise BootstrapInputValidationError(str(exc)) from exc
+    normalized_agent_id: str | None = None
+    if agent_id is not None:
+        normalized_agent_id = normalize_todo_claimed_by(agent_id)
+        if normalized_agent_id is None:
+            raise BootstrapInputValidationError("agent_id must be a valid LoopX agent id")
+    try:
+        validated_cli_bin = validate_cli_bin(cli_bin)
+    except ValueError as exc:
+        raise BootstrapInputValidationError(str(exc)) from exc
+    return normalized_goal_id, normalized_agent_id, validated_cli_bin
+
+
 def build_loopx_bootstrap_command_pack(
     *,
     project: Path,
@@ -932,6 +972,11 @@ def build_loopx_bootstrap_command_pack(
     explicit_project_registry: Path | None = None,
     _connection_snapshot: _BootstrapConnectionSnapshot | None = None,
 ) -> dict[str, Any]:
+    goal_id, agent_id, cli_bin = validate_optional_bootstrap_inputs(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        cli_bin=cli_bin,
+    )
     agent_type = agent_type_for_host_surface(host_surface)
     runtime_root_override, (inspection, registry_payload) = resolve_bootstrap_project_route(
         project, goal_id=goal_id, runtime_root_arg=runtime_root_arg,
@@ -1531,6 +1576,11 @@ def build_start_goal_guided_packet(
     display_name: str | None = None,
     runtime_root_arg: str | None = None,
 ) -> dict[str, Any]:
+    goal_id, agent_id, cli_bin = validate_optional_bootstrap_inputs(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        cli_bin=cli_bin,
+    )
     _, snapshot = resolve_bootstrap_project_route(
         project, goal_id=goal_id, resolve_linked_worktree_alias=False, runtime_root_arg=runtime_root_arg,
     )

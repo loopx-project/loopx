@@ -3633,6 +3633,8 @@ def test_turn_run_once_cli_uses_built_in_codex_host_and_typed_writeback(
     ("memory_path", "host_kind", "provider"),
     [
         ("owned_lost_reply", "dsh", "file"),
+        ("wrong_digest", "generic-cli", "file"),
+        ("wrong_refs", "generic-cli", "sqlite"),
     ],
 )
 def test_turn_run_once_host_wires_validated_reflection_post_settlement(
@@ -3686,6 +3688,8 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         "result = json.load(sys.stdin)\n"
         "reflection = json.loads(result['reward_memory_reflection_json'])\n"
         "canonical = json.dumps(reflection, sort_keys=True, separators=(',', ':'))\n"
+        f"if {memory_path!r} == 'wrong_digest': canonical += 'x'\n"
+        f"if {memory_path!r} == 'wrong_refs': reflection['evidence_refs'] = ['receipt:other']\n"
         "json.dump({\n"
         "  'schema_version': 'reward_memory_reflection_validation_v0',\n"
         "  'status': 'validated',\n"
@@ -3825,6 +3829,17 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
         exit_code = cli_main(start_args)
 
     payload = json.loads(output.getvalue())
+    if memory_path in {"wrong_digest", "wrong_refs"}:
+        assert exit_code == 1, payload
+        assert payload["result_kind"] == "validation_failed"
+        assert payload["quota_slot_spend_count"] == 0
+        assert not observed
+        validation = payload["validation"]
+        assert validation["status"] == "inconclusive"
+        assert validation["recovery_kind"] == "repair_required"
+        assert "reward_memory_reflection_validation" not in validation
+        assert validation["validator_kind"] == "command"
+        return
     assert exit_code == 0, payload
     receipt = payload["post_settlement"]["results"]["reward-memory.outcome-ingest"]
     if memory_path == "owned_lost_reply":

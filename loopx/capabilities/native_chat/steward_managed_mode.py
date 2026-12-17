@@ -671,13 +671,22 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
+        from ...extensions.lark.joined_chat_speak_policy import JOINED_CHAT_WILDCARD_ROUTE
+
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
         route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+
+        def _valid_route(candidate: object) -> bool:
+            return isinstance(candidate, str) and (
+                candidate == JOINED_CHAT_WILDCARD_ROUTE
+                or bool(re.fullmatch(route_pattern, candidate))
+            )
+
         normalized_routes: list[str] = []
         seen: set[str] = set()
         if reply_route is not None:
-            if not isinstance(reply_route, str) or not re.fullmatch(route_pattern, reply_route) or not continue_goal:
+            if not _valid_route(reply_route) or not continue_goal:
                 raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
             seen.add(reply_route)
             normalized_routes.append(reply_route)
@@ -685,7 +694,7 @@ class ManagedSessionTurn:
             if not isinstance(reply_routes, (list, tuple)):
                 raise ValueError("reply_routes must be a list of configured route keys")
             for item in reply_routes:
-                if not isinstance(item, str) or not re.fullmatch(route_pattern, item) or not continue_goal:
+                if not _valid_route(item) or not continue_goal:
                     raise ValueError("reply_routes requires an enabled continuation and exact configured route keys")
                 if item not in seen:
                     seen.add(item)

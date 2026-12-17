@@ -742,7 +742,7 @@ def _run_task_validator(
         except ValueError:
             return _task_validation_receipt(
                 status="inconclusive",
-                validator_kind="callback",
+                validator_kind="command" if value.get("validator_kind") == "command" else "callback",
                 summary="independent reward memory reflection validation is invalid",
                 recovery_kind=LoopXTurnResultKind.REPAIR_REQUIRED.value,
             )

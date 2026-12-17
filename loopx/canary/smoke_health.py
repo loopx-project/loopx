@@ -211,6 +211,8 @@ def _receipt_health(
     status_counts: Counter[str] = Counter()
     durations: list[float] = []
 
+    failed_count = 0
+    suites_ok = True
     for path in paths:
         source = path.name
         try:
@@ -248,14 +250,17 @@ def _receipt_health(
                 }
             )
             continue
+        reported_failures = int(payload.get("failure_count") or 0)
+        suites_ok = suites_ok and payload.get("ok", True) is True
         sources.append(
             {
                 "source": source,
                 "selected_check_count": len(selected_checks),
-                "failure_count": int(payload.get("failure_count") or 0),
+                "failure_count": reported_failures,
                 "timeout_count": int(payload.get("timeout_count") or 0),
             }
         )
+        failed_checks = 0
         seen_in_receipt: set[str] = set()
         timeout_seconds = float(payload.get("timeout_seconds") or 0.0)
         for check in selected_checks:
@@ -288,6 +293,9 @@ def _receipt_health(
                 )
                 continue
             status = str(check.get("status") or "unknown")
+            passed = status in {"passed", "skipped_git_required"} and check.get("ok", True) is True
+            if not passed:
+                failed_checks += 1
             duration_raw = check.get("duration_seconds")
             duration = (
                 float(duration_raw)
@@ -297,7 +305,7 @@ def _receipt_health(
             observation = {
                 "source": source,
                 "status": status,
-                "ok": bool(check.get("ok")),
+                "ok": passed,
                 "duration_seconds": duration,
                 "timeout_seconds": timeout_seconds,
             }
@@ -305,6 +313,10 @@ def _receipt_health(
             status_counts[status] += 1
             if duration is not None:
                 durations.append(duration)
+
+        # A shard total includes its failed checks plus suite-level failures
+        # (e.g. cache cleanup). Never count the same failed check twice.
+        failed_count += max(reported_failures, failed_checks)
 
     failure_examples: list[dict[str, Any]] = []
     slow_checks: list[dict[str, Any]] = []
@@ -343,9 +355,8 @@ def _receipt_health(
         warning["kind"] in {"invalid_receipt", "unsupported_receipt", "wrong_suite"}
         for warning in warnings
     )
-    failed_count = sum(count for status, count in status_counts.items() if status not in {"passed", "skipped_git_required"})
     timeout_count = status_counts.get("timed_out", 0)
-    ready = bool(paths) and not invalid_receipt_count and not missing_scripts and not failed_count
+    ready = bool(paths) and suites_ok and not invalid_receipt_count and not missing_scripts and not failed_count
     return (
         {
             "ready": ready,
@@ -375,7 +386,7 @@ def _receipt_health(
             "near_timeout_check_examples": near_timeout_checks[:review_limit],
             "note": (
                 "Readiness requires at least one accepted full-public receipt, complete "
-                "current-inventory coverage, and no failed or timed-out observations. "
+                "current-inventory coverage, and no failed suites or checks. "
                 "stdout/stderr tails and repository-local paths are intentionally omitted."
             ),
         },

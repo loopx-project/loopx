@@ -8,6 +8,7 @@ from .agent_registry import registered_agent_ids_from_registry
 from .bootstrap_command_pack import (
     resolve_bootstrap_activation_registry,
     resolve_bootstrap_project_route,
+    validate_optional_bootstrap_inputs,
 )
 from .capabilities.change_quality.policy import change_quality_goal_policy
 from .host_loop_activation import (
@@ -482,6 +483,11 @@ def build_agent_onboarding_packet(
     explicit_project_registry: Path | None = None,
 ) -> dict[str, Any]:
     canonical_agent_type = normalize_agent_type(agent_type)
+    goal_id, agent_id, cli_bin = validate_optional_bootstrap_inputs(
+        goal_id=goal_id,
+        agent_id=agent_id,
+        cli_bin=cli_bin,
+    )
     runtime_root_override, (inspection, _) = resolve_bootstrap_project_route(
         project, goal_id=goal_id, runtime_root_arg=runtime_root_arg,
         explicit_project_registry=explicit_project_registry if canonical_agent_type == "codex-app" else None,
@@ -671,7 +677,16 @@ def build_agent_onboarding_packet(
 
 def render_agent_onboarding_markdown(payload: dict[str, Any]) -> str:
     if not payload.get("ok"):
-        return render_agent_type_catalog_markdown(payload)
+        if isinstance(payload.get("agent_type_catalog"), dict):
+            return render_agent_type_catalog_markdown(payload)
+        return "\n".join(
+            [
+                "# LoopX Agent Onboarding Error",
+                "",
+                f"- ok: `{payload.get('ok')}`",
+                f"- error: {payload.get('error')}",
+            ]
+        )
     commands = payload.get("commands") if isinstance(payload.get("commands"), dict) else {}
     activation = (
         payload.get("host_loop_activation")

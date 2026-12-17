@@ -164,7 +164,7 @@ Minimal 必须执行并恢复真实的受治理任务；standard 围绕同一内
 | `loopx-capability-<name>`（位于 `packages/`） | 单个 capability 的契约、provider、CLI 子命令、文档 | CODEOWNERS 中的 capability owner | `loopx-core`；可选依赖其他 capability 包 |
 | `loopx`（meta） | 无代码 | 发布负责人 | 以上全部，钉在同一发布列车 |
 
-拆包 meta-package 同版本钉住 `loopx-cli-compat`。该过渡发行物承载现有完整 parser 和 canary 模块。Core 持有 console 入口，在调用 fallback 前核对已安装装配。裸 Core 和独立安装的配套发行物继续沿用现有安装及激活边界。
+拆包 meta-package 同版本钉住 `loopx-cli-compat`。该过渡发行物承载完整 parser、canary 命令、Goal Channel 命令与操作适配器，以及公开的 `loopx.control_plane.testing` 辅助模块。完整安装继续支持原导入路径和 `canary release-qualification` 命令。Core 持有 console 入口，在调用 fallback 前核对已安装装配。裸 Core 和独立安装的配套发行物继续沿用现有安装及激活边界。
 
 这是安装布局。`loopx-core` 中的 CLI handler 和宿主设施不因此进入每次启动的依赖闭包。
 可选 provider 发行物继续遵守 `packages/<package-id>/` 惯例；capability 包这一行不要求每个 provider
@@ -245,8 +245,12 @@ Minimal 是可执行装配，不是在 standard 完成全部初始化后加开�
 已有 TypeScript 进程监督器的原始 stdio relay。公开 `loopx.file_lock` API
 继续负责 provider 私有状态的锁与原子写入。两种 import 都不授予工作权限。
 
-Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两条依赖。Finance 和 JEV
-仍有已记录的私有依赖待迁移。候选构造、验收、进程生命周期和文件锁由各自现有的 owner 负责。
+Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两条依赖。候选构造、
+验收、进程生命周期和文件锁由各自现有的 owner 负责。
+
+Finance 价值发现通过[公开的展示接口](../../reference/extensions.md#presentation-surfaces)
+查找校验器、识别本地路径，并按版本和摘要读取已发布的投影。渲染器在生成卡片前核对目标 Goal。
+JEV 仍直接依赖进展评审、验收和 Effect 运行时的私有模块。
 
 独立安装的 Codex provider-routing host 通过
 `loopx.extensions.chat_service_guard` 接入其已有、已获授权的托管 Chat consumer
@@ -543,7 +547,7 @@ Todo 的内置 Codex 执行超时，尚未写入产物或消耗额度槽。新�
 | 无 Node 的仅内核安装 | 只安装 Core wheel。Node 不可用且无运行中的 Effect runtime 时，在新项目和有效空 registry 下执行 `loopx --help` 和 `loopx status --format json` | help 和 status 均以 0 退出。status 报告零个 Goal、`node_unavailable`，没有投影签封 | 完整 Goal 状态和投影缓存操作仍需 Effect runtime |
 | 无 Node 的有副作用命令类型化失败 | 在同样的运行时条件下，对干净项目运行 `loopx --format json connect --project . --no-global-sync` | 返回 `node_unavailable` 诊断，非零退出，且未创建 registry | 只生成提示词的命令可以在无需 Effect runtime 的情况下完成 |
 | 缺失 capability 包 = off state | 仅安装 `loopx-core`；`loopx capability list` | capability 报告不可用，核心命令不受影响 | — |
-| 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark 和 MemT 使用受支持的公开宿主接口。Finance 和 JEV 仍有已记录的迁移积压。验收要求清理私有依赖，并通过 import ratchet |
+| 无内核真相重复 | import 边界测试 + 审查 `packages/*/src` 是否 import 内核私有模块；过渡守卫：`tests/architecture/test_package_kernel_import_ratchet.py` 钉住每一个 `loopx.*` import，未经评审的新边失败，退役的边必须在同一 PR 降低 pin | 零内核私有违规 | 仅静态 import。Ark 和 MemT 使用受支持的公开宿主接口。Finance 使用公开的展示接口。JEV 仍有已记录的私有依赖待迁移。验收要求清理私有依赖，并通过 import ratchet |
 | meta-package 一致性 | `pip install loopx` 后跑现有完整 smoke | 与拆分前 smoke 一致 | — |
 
 在 `3ddee5c862` 上，从重建的 Core wheel 运行[实装回归](../../../tests/test_core_distribution.py)，
@@ -728,6 +732,29 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    [候选制品流程](../../../.github/workflows/split-release-candidate.yml)、
    [公开发布流程](../../../.github/workflows/release-artifacts.yml)、
    [制品校验](../../../scripts/release_artifacts.py)
+
+   **D1 证据与待评审建议。** 当前 Core wheel 只声明 `standard` extra，未内置
+   Node 可执行文件。[解析器](../../../loopx/control_plane/runtime/node_probe.py)
+   优先使用 `LOOPX_NODE_BIN`，显式路径无效时拒绝回退。未指定时先查 PATH，
+   再查当前解释器的脚本目录。
+
+   在 2.4.3 本地打包实验中，通用 Core wheel 为 16.9 MB。将 Node 24.21.0
+   放在伴包私有目录时，各平台 wheel 分别为 39.3 MB（macOS arm64）、
+   44.3 MB（Linux arm64）和 35.0 MB（Windows x64）。macOS 和 Linux 已运行
+   该运行时，Windows 只验证了跨目标选包和文件。安装到共享脚本目录会覆盖
+   已有的 `node` 命令，卸载时该命令也被删除。在 macOS 同时提供同版本的
+   通用和内置 Node 的 Core wheel 时，uv 安装裸 Core 也选中了内置版本。
+
+   **发布缺口。** 用本地测试 wheel 和源码包验证时，若仅由 Core 的 `runtime`
+   extra 固定伴包版本，缺少伴包仍能通过拆包摘要校验，随后离线选装失败。
+   将伴包制品放入同一目录又会触发额外文件检查。Meta 的条件依赖被拒绝。
+   改成无条件依赖虽能通过校验，但每次安装 Meta 都会装入伴包。
+
+   对于选项 (c)，建议评审同版平台伴包方案。通过 `LOOPX_NODE_BIN` 显式选择
+   私有可执行文件，区分 Node 版本与发行包版本。将可选制品与 Meta 必装清单
+   分开校验。M3 前需证明裸 Core 和 Meta 都不安装该伴包，各支持平台选装时
+   均能解析到已校验的匹配 wheel，且卸载后原有命令保留。切换后还应核实运行中
+   的可执行文件，探测新二进制不会重启已有服务。D1 仍待决策。
 
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
 3. **D3 — shim 存活期。** 负责人：发布负责人。选项：一个 minor 版本（建议）或两个。截止：M1。

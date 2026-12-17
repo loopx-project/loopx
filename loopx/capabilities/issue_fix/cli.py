@@ -1576,7 +1576,16 @@ def handle_issue_fix_command(
     command = getattr(args, "issue_fix_command", None)
     try:
         invocation_at = now_utc_iso()
-        generated_at = str(args.generated_at or invocation_at).strip()
+        raw_generated_at = getattr(args, "generated_at", None)
+        if raw_generated_at is not None:
+            generated_at_text = str(raw_generated_at)
+            if "\0" in generated_at_text:
+                raise ValueError("--generated-at must not contain NUL bytes")
+            if not generated_at_text.strip():
+                raise ValueError("--generated-at must not be empty")
+            generated_at = generated_at_text.strip()
+        else:
+            generated_at = invocation_at
         reviewer_result = handle_issue_fix_reviewer_command(
             args,
             registry_path=registry_path,
@@ -1672,6 +1681,13 @@ def handle_issue_fix_command(
                 "`reviewer-request`, `reviewer-notification-drain`, "
                 "`repo-branch-fixture`, or `caller-repo-branch`"
             )
+    except OSError as exc:
+        payload = {
+            "ok": False,
+            "mode": "issue-fix",
+            "error": f"filesystem error: {exc.strerror or type(exc).__name__}",
+        }
+        renderer = _failure_renderer(command)
     except Exception as exc:
         payload = {"ok": False, "mode": "issue-fix", "error": str(exc)}
         renderer = _failure_renderer(command)

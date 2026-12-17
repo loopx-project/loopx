@@ -41,6 +41,11 @@ _LAZY_HOST_EXPORTS = {
     "plan_lark_event_collector": "loopx.extensions.lark.event_collector",
     "reconcile_lark_event_collector_route": "loopx.extensions.lark.event_collector_routes",
     "run_lark_event_collector": "loopx.extensions.lark.event_collector_runtime",
+    "cli_inspect_joined_chat_speak_status": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_request_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_decide_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_register_agent_created_joined_chat": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_render_speak_grant_cards": "loopx.extensions.lark.joined_chat_speak_policy",
     "catch_up_lark_group_history": "loopx.extensions.lark.group_history",
     "complete_lark_event_inbox_reactions": "loopx.extensions.lark.inbox_reactions",
     "mark_lark_event_inbox_processing": "loopx.extensions.lark.inbox_reactions",
@@ -812,13 +817,21 @@ def handle_lark_inbox_command(
                 execute=args.execute,
             )
         elif args.lark_inbox_command == "collector-route-reconcile":
+            sync_binding = bool(getattr(args, "sync_registry_binding", False))
+            reconcile_kwargs: dict[str, object] = {
+                "project": args.project,
+                "config_path": args.config,
+                "route_key": args.route_key,
+                "chat_id": args.chat_id,
+                "event_inbox_config": args.event_inbox_config,
+                "execute": args.execute,
+            }
+            if sync_binding:
+                reconcile_kwargs["registry_path"] = registry_path
+                reconcile_kwargs["sync_registry_binding"] = True
+                reconcile_kwargs["goal_id"] = getattr(args, "goal_id", None)
             payload = _host_export("reconcile_lark_event_collector_route")(
-                project=args.project,
-                config_path=args.config,
-                route_key=args.route_key,
-                chat_id=args.chat_id,
-                event_inbox_config=args.event_inbox_config,
-                execute=args.execute,
+                **reconcile_kwargs
             )
         elif args.lark_inbox_command == "collector-run":
             payload = _host_export("run_lark_event_collector")(
@@ -827,6 +840,50 @@ def handle_lark_inbox_command(
                 lark_cli_executable=args.lark_cli_executable,
                 runtime_root=runtime_root_arg,
                 node_executable=args.node_executable,
+            )
+        elif args.lark_inbox_command == "speak-status":
+            payload = _host_export("cli_inspect_joined_chat_speak_status")(
+                project=args.project,
+                config_path=args.config,
+            )
+        elif args.lark_inbox_command == "speak-request":
+            payload = _host_export("cli_request_joined_chat_speak_grant")(
+                project=args.project,
+                config_path=args.config,
+                chat_id=args.chat_id,
+                trigger_kind=args.trigger_kind,
+                message_id=args.message_id,
+                sender_id=args.sender_id,
+                proposed_intent=args.intent,
+                message_preview=args.preview,
+                reopen=args.reopen,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-decide":
+            payload = _host_export("cli_decide_joined_chat_speak_grant")(
+                project=args.project,
+                config_path=args.config,
+                decision=args.decision,
+                request_id=args.request_id,
+                chat_id=args.chat_id,
+                actor_id=args.actor_id,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-register-created":
+            payload = _host_export("cli_register_agent_created_joined_chat")(
+                project=args.project,
+                config_path=args.config,
+                chat_id=args.chat_id,
+                agent_id=args.agent_id,
+                reason=args.reason,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-cards":
+            payload = _host_export("cli_render_speak_grant_cards")(
+                project=args.project,
+                config_path=args.config,
+                only_unnotified=args.only_unnotified,
+                execute=args.execute,
             )
         else:
             payload = _host_export("inspect_lark_event_collector")(
