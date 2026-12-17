@@ -44,7 +44,7 @@ def _revoke(root):
     path.write_text(json.dumps(settings))
 
 
-def _install(root: Path, *, permissions=("recall", "capture")) -> Path:
+def _install(root: Path, *, permissions=("recall", "capture"), delay_seconds: float = 15) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     script = root / "sample-provider"
     log = root / "observations.jsonl"
@@ -77,7 +77,7 @@ elif mode == "delay":
 elif mode == "error":
     raise RuntimeError("sensitive test error")
 print(json.dumps(out))
-""")
+    """.replace("time.sleep(15)", f"time.sleep({delay_seconds!r})"))
     script.chmod(0o700)
     manifest = root / "extension.toml"
     grants = json.dumps([f"turn_memory.{name}" for name in permissions])
@@ -474,3 +474,25 @@ def test_turn_memory_recall_respects_bounded_five_second_timeout_ceiling(tmp_pat
     )
     assert res_tight["status"] == "empty"
     assert observed_timeouts == [5.0, 3.0]
+
+
+def test_third_party_subprocess_recall_crosses_old_two_second_cap_within_five_second_limit(
+    tmp_path,
+):
+    """A real third-party subprocess sleeping 2.3s succeeds under the 5s ceiling (manifest=10s)."""
+    root = tmp_path / "runtime"
+    root.mkdir()
+    log = _install(root, permissions=("recall", "capture"), delay_seconds=2.3)
+    _consent(root, "demo", "worker", recall=True, capture=["managed_turn"])
+    log.with_name("mode").write_text("delay", encoding="utf-8")
+
+    binding = configured_binding(root, "demo", "worker", "recall")
+    assert binding is not None
+    recalled = hooks.observe(
+        binding,
+        turn_id="slow-subprocess-1",
+        session_id="slow-subprocess-1",
+        content={"selected_todo": {"text": "verify 2.3s third-party subprocess"}},
+    )
+    assert recalled["status"] == "recalled"
+    assert recalled["items"][0]["text"] == "Use the previous validation receipt."
