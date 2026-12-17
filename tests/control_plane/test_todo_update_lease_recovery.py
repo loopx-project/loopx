@@ -386,7 +386,7 @@ def test_blocked_edit_recovers_by_separate_lifecycle_before_execution(
 @pytest.mark.parametrize(
     ("registered_agents", "expected_reason_code"),
     [
-        ([], "owner_not_registered"),
+        ([], None),
         (["agent-a"], "actor_required"),
     ],
 )
@@ -394,7 +394,7 @@ def test_actorless_hard_lease_cli_recovery_across_update_complete_and_supersede(
     tmp_path: Path,
     provider: str,
     registered_agents: list[str],
-    expected_reason_code: str,
+    expected_reason_code: str | None,
 ) -> None:
     registry, runtime, state = promoted_create_fixture(
         tmp_path,
@@ -450,6 +450,12 @@ def test_actorless_hard_lease_cli_recovery_across_update_complete_and_supersede(
         ("todo", "complete"),
         ("todo", "supersede", "--reason", "Merged upstream"),
     ):
+        if not registered_agents:
+            preview = cli(*command_args, "--dry-run")
+            assert preview["ok"] is True
+            assert "recovery" not in preview
+            assert snapshot() == before
+            continue
         for dry_args in (("--dry-run",), ()):
             rejected = cli(*command_args, *dry_args, ok=False)
             assert rejected["error_code"] == "handoff_mode_requires_lease"
@@ -458,11 +464,7 @@ def test_actorless_hard_lease_cli_recovery_across_update_complete_and_supersede(
             assert recovery["action"] == "resolve_acquire_rejection"
             assert recovery["reason_code"] == expected_reason_code
             assert recovery["execution_authority_granted"] is False
-            if not registered_agents:
-                assert "loopx register-agent" in recovery["reason"]
-                assert "loopx handoff-mode set --goal-id <goal-id> --mode soft_claim" in recovery["reason"]
-            else:
-                assert "--agent-id" in recovery["reason"]
+            assert "--agent-id" in recovery["reason"]
             assert snapshot() == before
 
     # Explicit stale proof must not trigger actorless missing-proof recovery on terminal commands.
@@ -479,7 +481,7 @@ def test_actorless_hard_lease_cli_recovery_across_update_complete_and_supersede(
     assert "recovery" not in stale_complete
     assert snapshot() == before
 
-    # Following the documented quiescent policy switch unblocks unscoped completion end-to-end.
+    # The quiescent policy switch must preserve unscoped completion.
     if not registered_agents:
         switched = subprocess.run(
             [

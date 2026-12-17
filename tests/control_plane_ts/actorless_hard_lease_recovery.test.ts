@@ -149,7 +149,7 @@ test("todoUpdateLeaseRecovery normalizes omitted vs null claimed_by identically 
 });
 
 for (const provider of ["file", "sqlite"] as const) {
-  test(`${provider}: actorless hard_lease update emits typed recovery without mutating authority`, async () => {
+  test(`${provider}: actorless hard_lease update distinguishes unscoped success from registered-agent recovery`, async () => {
     for (const registeredAgents of [[], ["agent-a"]] as const) {
       const store = await createSeededStore(provider, { claimed_by: undefined });
       const before = await store.loadAuthority();
@@ -166,22 +166,20 @@ for (const provider of ["file", "sqlite"] as const) {
         dry_run: false,
         now: new Date("2026-09-05T00:00:00Z"),
       });
+      if (registeredAgents.length === 0) {
+        assert.equal(result.status, "applied", JSON.stringify(result));
+        assert.equal(result.recovery, undefined);
+        assert.notDeepEqual(await store.loadAuthority(), before);
+        continue;
+      }
       assert.equal(result.status, "failed", JSON.stringify(result));
       assert.equal(result.reason_code, "handoff_mode_requires_lease", JSON.stringify(result));
       assert.equal(result.handoff_mode, "hard_lease");
       const recovery = result.recovery as JsonObject;
       assert.equal(recovery.action, "resolve_acquire_rejection");
       assert.equal(recovery.execution_authority_granted, false);
-      assert.equal(
-        recovery.reason_code,
-        registeredAgents.length === 0 ? "owner_not_registered" : "actor_required",
-      );
-      if (registeredAgents.length === 0) {
-        assert.match(String(recovery.reason), /loopx register-agent/);
-        assert.match(String(recovery.reason), /loopx handoff-mode set --goal-id <goal-id> --mode soft_claim/);
-      } else {
-        assert.match(String(recovery.reason), /--agent-id/);
-      }
+      assert.equal(recovery.reason_code, "actor_required");
+      assert.match(String(recovery.reason), /--agent-id/);
       assert.deepEqual(await store.loadAuthority(), before);
     }
   });
@@ -223,7 +221,7 @@ for (const provider of ["file", "sqlite"] as const) {
     }
   });
 
-  test(`${provider}: actorless hard_lease complete and supersede emit typed recovery without weakening admission`, async () => {
+  test(`${provider}: actorless hard_lease complete and supersede distinguish unscoped success from fenced writes`, async () => {
     for (const command of ["complete", "supersede"] as const) {
       for (const registeredAgents of [[], ["agent-a"]] as const) {
         const store = await createSeededStore(provider, { claimed_by: undefined });
@@ -236,16 +234,19 @@ for (const provider of ["file", "sqlite"] as const) {
             registered_agents: [...registeredAgents],
           }),
         );
+        if (registeredAgents.length === 0) {
+          assert.equal(result.status, "applied", JSON.stringify(result));
+          assert.equal(result.recovery, undefined);
+          assert.notDeepEqual(await store.loadAuthority(), before);
+          continue;
+        }
         assert.equal(result.status, "failed", JSON.stringify(result));
         assert.equal(result.reason_code, "handoff_mode_requires_lease", JSON.stringify(result));
         assert.equal(result.handoff_mode, "hard_lease");
         const recovery = result.recovery as JsonObject;
         assert.equal(recovery.action, "resolve_acquire_rejection");
         assert.equal(recovery.execution_authority_granted, false);
-        assert.equal(
-          recovery.reason_code,
-          registeredAgents.length === 0 ? "owner_not_registered" : "actor_required",
-        );
+        assert.equal(recovery.reason_code, "actor_required");
         assert.deepEqual(await store.loadAuthority(), before);
       }
 
@@ -306,7 +307,7 @@ for (const provider of ["file", "sqlite"] as const) {
       terminalInput({
         command: "complete",
         operation_id: "term-user-action",
-        registered_agents: [],
+        registered_agents: ["agent-a"],
       }),
     );
     assert.equal(userResult.status, "failed", JSON.stringify(userResult));

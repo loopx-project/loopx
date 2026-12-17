@@ -1141,6 +1141,9 @@ def test_cli_install_mode_follows_the_loaded_core(
         ("wrong-core-pin", "release_dependency_unavailable"),
         ("truncated-description", "release_dependency_unavailable"),
         ("different-version", "release_dependency_unavailable"),
+        ("unowned-handler", "unowned_files"),
+        ("missing-helper", "missing_files"),
+        ("missing-catalog", "missing_files"),
     ],
 )
 def test_split_cli_compatibility_requires_exact_release_metadata(
@@ -1157,10 +1160,17 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
         "loopx-capability-benchmark-toolkit", "loopx-capability-issue-fix",
         "loopx-capability-pull-request-review", "loopx-capability-research",
     )
-    compatibility_assets = (
-        "loopx/cli.py", "loopx/canary/__init__.py", "loopx/canary/planner.py",
-        "loopx/canary/premerge.py", "loopx/canary/runner.py",
-    )
+    compatibility_assets = python_install_owner.CLI_COMPAT_RESOURCES
+    if assembly == "unowned-handler":
+        handler = "loopx/cli_commands/canary.py"
+        compatibility_assets = tuple(asset for asset in compatibility_assets if asset != handler)
+        (tmp_path / handler).parent.mkdir(parents=True)
+        (tmp_path / handler).touch()
+    elif assembly == "missing-catalog":
+        compatibility_assets = tuple(asset for asset in compatibility_assets if asset != "loopx/canary/catalog_markdown.py")
+    elif assembly == "missing-helper":
+        helper = "loopx/control_plane/testing/release_commit_qualification.py"
+        compatibility_assets = tuple(asset for asset in compatibility_assets if asset != helper)
     origins = {
         "loopx.cli": tmp_path / "loopx/cli.py",
         "loopx.canary": tmp_path / "loopx/canary/__init__.py",
@@ -1242,6 +1252,12 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     assert state["installed"] is True
     assert state["ready"] is (reason is None)
     assert state["reason"] == reason
+    if assembly == "unowned-handler":
+        assert state["unowned_resources"] == ["loopx/cli_commands/canary.py"]
+    elif assembly == "missing-catalog":
+        assert state["missing_resources"] == ["loopx/canary/catalog_markdown.py"]
+    elif assembly == "missing-helper":
+        assert state["missing_resources"] == ["loopx/control_plane/testing/release_commit_qualification.py"]
     assert state.get("unavailable_dependencies", []) == (
         [f"loopx-workspace=={version}"] if reason == "release_dependency_unavailable" else []
     )
