@@ -124,6 +124,12 @@ function send(res: ServerResponse, status: number, value: unknown): void {
 /** How long a conversation Core could not bind waits before it is asked again. */
 const LANE_RETRY_MS = 60_000;
 
+function laneBindingVersion(binding: LoopxBinding): string {
+  return [
+    binding.goalId, binding.goalAgentId, binding.managedAgentId ?? '', binding.workspace, binding.permission,
+  ].join('\0');
+}
+
 /** What only an agent that was asked can produce. Session start-up notices are not among them. */
 const AGENT_OUTPUT = new Set(['message.delta', 'message.replace', 'reasoning.delta', 'tool.start', 'tool.update', 'tool.end',
   'plan.updated', 'plan.delta', 'plan.completed', 'input.request', 'approval.request']);
@@ -459,20 +465,33 @@ export class LoopxService implements LoopxHooks {
   }
 
   async context(threadId: string): Promise<string> {
-    const binding = this.bindings.get(threadId);
-    if (!binding) return '';
+    const initial = this.bindings.get(threadId);
+    if (!initial) return '';
     const sessionRetrievalEnabled = this.manager?.references.isSessionRetrievalEnabled() === true;
-    const opts = { sessionRetrievalEnabled, coreCli: sessionCoreCli(this.cli) };
-    const registry = coreRegistryIdentity(this.cli);
-    await this.coreLane(threadId, binding, registry);
-    // Never render a confirmation produced by a different Core, even if an
-    // older request completed after this service switched registries.
-    const stored = this.bindings.get(threadId) ?? binding;
-    const current = stored.coreBinding && stored.coreRegistry !== registry
-      ? { ...stored, coreBinding: undefined }
-      : stored;
-    try { return goalContextBlock(current, await this.states.get(current.goalId), undefined, opts); }
-    catch (err) { return goalContextBlock(current, null, err instanceof Error ? err.message : String(err), opts); }
+    // State and lane reads can suspend while the CLI identity changes. Retry once
+    // against the new Core, then fail closed instead of rendering stale authority.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const binding = this.bindings.get(threadId);
+      if (!binding) return '';
+      const registry = coreRegistryIdentity(this.cli);
+      const opts = { sessionRetrievalEnabled, coreCli: sessionCoreCli(this.cli) };
+      await this.coreLane(threadId, binding, registry);
+      let state: GoalState | null = null;
+      let unavailable: string | undefined;
+      try { state = await this.states.get(binding.goalId); }
+      catch (err) { unavailable = err instanceof Error ? err.message : String(err); }
+      if (coreRegistryIdentity(this.cli) !== registry) continue;
+      const stored = this.bindings.get(threadId) ?? binding;
+      const current = stored.coreBinding && stored.coreRegistry !== registry
+        ? { ...stored, coreBinding: undefined }
+        : stored;
+      return goalContextBlock(current, state, unavailable, opts);
+    }
+    const binding = this.bindings.get(threadId) ?? initial;
+    return goalContextBlock(
+      { ...binding, coreBinding: undefined }, null, 'core_changed',
+      { sessionRetrievalEnabled, coreCli: false },
+    );
   }
 
   private laneReads = new Map<string, Promise<LoopxBinding | null>>();
@@ -491,9 +510,7 @@ export class LoopxService implements LoopxHooks {
       binding = this.bindings.get(threadId) ?? { ...binding, coreBinding: undefined, coreRegistry: undefined };
     }
     if (binding.goalMissing || binding.managedLaunch || binding.handoff) return Promise.resolve(null);
-    const laneIdentity = [
-      binding.goalId, binding.goalAgentId, binding.managedAgentId ?? '', binding.workspace, binding.permission,
-    ].join('\0');
+    const laneIdentity = laneBindingVersion(binding);
     const laneKey = `${threadId}\0${registry}`;
     const refused = this.laneRefusals.get(laneKey);
     if (refused !== undefined && Date.now() - refused < LANE_RETRY_MS) return Promise.resolve(null);
@@ -503,9 +520,7 @@ export class LoopxService implements LoopxHooks {
         .then(result => {
           if (result.status !== 'recorded') { this.laneRefusals.set(laneKey, Date.now()); return null; }
           const current = this.bindings.get(threadId);
-          const currentIdentity = current && [
-            current.goalId, current.goalAgentId, current.managedAgentId ?? '', current.workspace, current.permission,
-          ].join('\0');
+          const currentIdentity = current ? laneBindingVersion(current) : null;
           // A late reply from the previous Core or an obsolete binding version
           // must not become this conversation's current write authority.
           if (coreRegistryIdentity(this.cli) !== registry || currentIdentity !== laneIdentity) return null;
@@ -1051,9 +1066,20 @@ export class LoopxService implements LoopxHooks {
       this.bindings.set(thread.id, { ...binding, goalTitle: state.title, basis: 'workbench', source: 'join' });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
-      const coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
+      const joinRegistry = coreRegistryIdentity(this.cli);
+      const joinVersion = laneBindingVersion(this.bindings.get(thread.id)!);
+      let coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
+      const currentBinding = this.bindings.get(thread.id);
+      const sameCore = coreRegistryIdentity(this.cli) === joinRegistry;
+      const sameVersion = currentBinding !== null && laneBindingVersion(currentBinding) === joinVersion;
+      if (coreBinding.status === 'recorded' && (!sameCore || !sameVersion)) {
+        coreBinding = {
+          ...coreBinding, status: 'unavailable',
+          reason: sameCore ? 'binding_changed_during_core_join' : 'core_changed_during_core_join',
+        };
+      }
       if (coreBinding.status === 'recorded') {
-        this.bindings.update(thread.id, { coreBinding: laneOf(coreBinding), coreRegistry: coreRegistryIdentity(this.cli) });
+        this.bindings.update(thread.id, { coreBinding: laneOf(coreBinding), coreRegistry: joinRegistry });
       }
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
       const receipt = { threadId: thread.id, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };

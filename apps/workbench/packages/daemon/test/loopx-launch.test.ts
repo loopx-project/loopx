@@ -547,6 +547,101 @@ process.exit(result.status ?? 1);
   }
 });
 
+test('a join success from the old Core is not stamped onto the new Core', async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'loopx-join-core-switch-'));
+  const registryA = join(stateRoot, 'a', 'registry.global.json');
+  const registryB = join(stateRoot, 'b', 'registry.global.json');
+  mkdirSync(join(stateRoot, 'a')); mkdirSync(join(stateRoot, 'b'));
+  const goal = (bindFailure?: string) => ({ id: 'g-a', repo: granted, ...(bindFailure ? { bindFailure } : {}),
+    coordination: { registered_agents: ['codex', 'writer'] } });
+  writeFileSync(registryA, JSON.stringify({ goals: [goal()] }));
+  writeFileSync(registryB, JSON.stringify({ goals: [goal('exit')] }));
+  const { service, cli, manager } = harness('none', { registry: registryA, dataDir: join(stateRoot, 'data') });
+  Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
+  const fake = cli.command[1]!;
+  const marker = join(stateRoot, 'join-a-started');
+  const delayed = join(stateRoot, 'delayed-join-a.mjs');
+  writeFileSync(delayed, `import { writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { spawnSync } from 'node:child_process';
+const binding = process.argv.includes('bind-agent-thread');
+if (binding) { writeFileSync(${JSON.stringify(marker)}, 'started'); await sleep(500); }
+const result = spawnSync(process.execPath, [${JSON.stringify(fake)}, ...process.argv.slice(2)], { stdio: 'inherit' });
+process.exit(result.status ?? 1);
+`);
+  const savedCmd = process.env.LOOPX_WORKBENCH_LOOPX_CMD;
+  const savedRegistry = process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY;
+  process.env.LOOPX_WORKBENCH_LOOPX_CMD = 'python3 -m loopx.cli';
+  process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = registryA;
+  cli.command = [process.execPath, delayed];
+  try {
+    const joining = service.join({ goalId: 'g-a', agent: 'codex' });
+    for (let i = 0; i < 50 && !existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(existsSync(marker), true);
+    const threadId = manager.threads.at(-1)!.id;
+    cli.registry = registryB;
+    cli.command = [process.execPath, fake];
+    process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = registryB;
+    await service.context(threadId); // B refuses while A's delayed join is still running.
+    const receipt = await joining;
+    assert.equal(receipt.coreBinding.status, 'unavailable');
+    assert.equal(receipt.coreBinding.reason, 'core_changed_during_core_join');
+    assert.equal(service.bindings.get(threadId)?.coreBinding, undefined);
+    assert.equal(service.bindings.get(threadId)?.coreRegistry, undefined);
+  } finally {
+    if (savedCmd === undefined) delete process.env.LOOPX_WORKBENCH_LOOPX_CMD;
+    else process.env.LOOPX_WORKBENCH_LOOPX_CMD = savedCmd;
+    if (savedRegistry === undefined) delete process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY;
+    else process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = savedRegistry;
+  }
+});
+
+test('a delayed Goal-state read cannot render the old Core lane after a switch', async () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'loopx-state-core-switch-'));
+  const registryA = join(stateRoot, 'a', 'registry.global.json');
+  const registryB = join(stateRoot, 'b', 'registry.global.json');
+  mkdirSync(join(stateRoot, 'a')); mkdirSync(join(stateRoot, 'b'));
+  writeFileSync(registryA, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
+    coordination: { registered_agents: ['claude-code'] } }] }));
+  writeFileSync(registryB, JSON.stringify({ goals: [{ id: 'g-a', repo: granted, bindFailure: 'exit',
+    coordination: { registered_agents: ['claude-code'] } }] }));
+  const { service, cli, manager } = harness('none', { registry: registryA, dataDir: join(stateRoot, 'data') });
+  Object.assign(manager.api, { references: { isSessionRetrievalEnabled: () => false } });
+  service.bindings.set('state-race', { goalId: 'g-a', goalAgentId: 'claude-code', managedAgentId: null,
+    goalInstanceId: null, workspace: granted, permission: 'workspace_auto', basis: 'workbench', source: 'launch',
+    coreBinding: { status: 'recorded', agentId: 'claude-code' }, coreRegistry: registryA });
+  const states = (service as unknown as { states: { get: (goalId: string) => Promise<unknown> } }).states;
+  const originalGet = states.get.bind(states);
+  let releaseRead: () => void = () => {};
+  const gate = new Promise<void>(resolve => { releaseRead = resolve; });
+  let delayed = false;
+  states.get = async (goalId: string) => {
+    if (!delayed) { delayed = true; await gate; }
+    return originalGet(goalId);
+  };
+  const savedCmd = process.env.LOOPX_WORKBENCH_LOOPX_CMD;
+  const savedRegistry = process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY;
+  process.env.LOOPX_WORKBENCH_LOOPX_CMD = 'python3 -m loopx.cli';
+  process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = registryA;
+  try {
+    const pending = service.context('state-race');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    cli.registry = registryB;
+    process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = registryB;
+    releaseRead();
+    const block = await pending;
+    assert.doesNotMatch(block, /todo claim|todo complete/);
+    assert.equal(service.bindings.get('state-race')?.coreBinding, undefined);
+    assert.equal(service.bindings.get('state-race')?.coreRegistry, undefined);
+  } finally {
+    releaseRead();
+    if (savedCmd === undefined) delete process.env.LOOPX_WORKBENCH_LOOPX_CMD;
+    else process.env.LOOPX_WORKBENCH_LOOPX_CMD = savedCmd;
+    if (savedRegistry === undefined) delete process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY;
+    else process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = savedRegistry;
+  }
+});
+
 test('unverified or failed Core writes keep a usable local chat without claiming registration', async () => {
   for (const bindFailure of ['exit', 'readback'] as const) {
     const { service } = harness('none', { bindFailure });
