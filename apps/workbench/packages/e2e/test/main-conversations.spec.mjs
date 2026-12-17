@@ -425,7 +425,15 @@ async function until(read, matches) {
 
 const status = () => request('/api/steward/supervision');
 const tasks = async scope => (await request('/api/steward/tasks?goalId=' + scope.goalId)).tasks;
-const card = (p, id) => p.locator('[data-testid="timeline-dispatch-card"][data-task-id="' + id + '"]');
+// The dispatch placeholder is replaced when the parent-scoped Turn feed arrives.
+const card = (p, id) => p.locator('[data-turn-id="co_create:' + id + '"]');
+const bothViews = (p, id) => card(p, id).or(p.locator('[data-testid="timeline-dispatch-card"][data-task-id="' + id + '"]'));
+async function openFailure(p, id) {
+  const row = card(p, id);
+  await row.getByText('失败', {exact: true}).waitFor();
+  await row.locator('.turn-summary[aria-expanded="false"]').click();
+  await row.getByText('Authentication required', {exact: true}).waitFor();
+}
 const settle = async (scope, id, expected) =>
   until(() => tasks(scope), rows => rows.some(row => row.id === id && row.status === expected));
 
@@ -520,17 +528,19 @@ test('parallel returns stay scoped and readable without a second patrol, even af
   assert.deepEqual((await status()).activeGrants, []);
   await openLoop(page, first);
   await card(page, done.id).getByText('结果未读').waitFor();
-  await card(page, failed.id).getByText('失败').waitFor();
-  assert.equal(await card(page, other.id).count(), 0);
+  await openFailure(page, failed.id);
+  assert.equal(await bothViews(page, other.id).count(), 0);
   assert.equal(await page.getByText('Authentication required', {exact: true}).count(), 1);
   assert.doesNotMatch(await page.locator('body').innerText(), /督办巡检|帮我督办|<closeout|dispatched:task_/);
   await snap('desktop-results');
   await page.setViewportSize({width: 390, height: 844});
   await page.emulateMedia({colorScheme: 'dark'});
-  await card(page, failed.id).getByTestId('timeline-dispatch-detail-btn').waitFor();
+  await card(page, failed.id).getByRole('button', {name: '任务详情', exact: true}).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  // Wait until the compact composer is actionable after the viewport transition.
+  if (shotDir) await page.locator('.composer textarea').click({trial: true});
   await snap('phone-results');
-  await card(page, failed.id).getByTestId('timeline-dispatch-detail-btn').click();
+  await card(page, failed.id).getByRole('button', {name: '任务详情', exact: true}).click();
   const drawer = page.locator('.entity-drawer');
   await drawer.waitFor({timeout: 5000});
   assert.equal((await drawer.innerText()).split('Authentication required').length - 1, 1);
@@ -538,9 +548,22 @@ test('parallel returns stay scoped and readable without a second patrol, even af
   await drawer.waitFor({state: 'hidden'});
   await page.setViewportSize({width: 1280, height: 900});
   await page.emulateMedia({colorScheme: 'light'});
+  // Opening the failed task must not acknowledge its sibling's result.
+  const result = card(page, done.id);
+  await result.getByText('结果未读', {exact: true}).waitFor();
+  await result.locator('.turn-summary').click();
+  await result.getByRole('button', {name: '查看子对话', exact: true}).click();
+  const child = page.locator('[data-note-thread="' + done.threadId + '"]');
+  await child.getByText('已完成：' + done.title, {exact: true}).waitFor({timeout: 8000});
+  await page.keyboard.press('Escape');
+  await child.waitFor({state: 'detached', timeout: 5000});
+  await page.reload();
+  await openLoop(page, first);
+  await result.getByText('已结束', {exact: true}).waitFor({timeout: 8000});
+  assert.equal(await result.getByText('结果未读').count(), 0);
   await openLoop(page, second);
   await card(page, other.id).waitFor();
-  assert.equal(await card(page, failed.id).count(), 0);
+  assert.equal(await bothViews(page, failed.id).count(), 0);
   // Opening a deep link consumes its hash. Reopen the same owner after a cold load.
   await page.reload();
   await openLoop(page, second);
@@ -564,7 +587,7 @@ test('an old host alert cannot follow another conversation sharing the exact sam
     await request('/api/steward/supervision/tick', {});
     assert.ok((await status()).activeAlerts.some(alert => alert.threadId === failed.threadId));
     await openLoop(page, first);
-    await card(page, failed.id).getByText('Authentication required').waitFor();
+    await openFailure(page, failed.id);
     assert.equal(await page.getByTestId('wb-pill-approvals').count(), 0);
     const openSibling = async () => {
       const loaded = page.waitForResponse(response => {
@@ -574,7 +597,7 @@ test('an old host alert cannot follow another conversation sharing the exact sam
       await openLoop(page, sibling, '只整理这次评审的结论');
       assert.deepEqual((await (await loaded).json()).tasks, []);
       await page.getByText('已收到：只整理这次评审的结论').waitFor({timeout: 10_000});
-      assert.equal(await card(page, failed.id).count(), 0);
+      assert.equal(await bothViews(page, failed.id).count(), 0);
       assert.equal(await page.getByTestId('wb-pill-approvals').count(), 0);
       assert.doesNotMatch(await page.locator('body').innerText(), /Authentication required|督办巡检|模型.认证错误/);
     };
@@ -583,7 +606,7 @@ test('an old host alert cannot follow another conversation sharing the exact sam
     await page.reload();
     await openSibling();
     await openLoop(page, first);
-    await card(page, failed.id).getByText('Authentication required').waitFor();
+    await openFailure(page, failed.id);
     assert.equal(await page.getByTestId('wb-pill-approvals').count(), 0);
   } finally {
     await request('/api/steward/supervision/loop', {goalId: first.goalId, parentThreadId: first.threadId, enabled: false});
@@ -656,9 +679,7 @@ test('only the original loop handles a local approval and asking a loop never sp
   assert.equal(await page.getByTestId('wb-pill-approvals').count(), 0);
   await openLoop(page, first);
   await page.getByTestId('wb-pill-approvals').waitFor();
-  const allow = page.getByTestId('wb-decision-opt-1');
-  if (!await allow.isVisible()) await page.getByTestId('wb-sup-row').first().click();
-  await allow.click();
+  await card(page, child.id).getByRole('button', {name: '允许本次', exact: true}).click();
   await settle(first, child.id, 'idle');
   await page.getByTestId('wb-pill-approvals').waitFor({state: 'detached'});
   const add = page.getByRole('button', {name: '添加与模式', exact: true});
@@ -721,8 +742,12 @@ test('the Goal owns acceptance, an editable multi-recipient handoff and the resu
   await group.locator('.loop-goal-members .thread-title').filter({hasText: '整理预览结果'}).waitFor({timeout: 5000});
   await group.locator('.loop-goal-title').click();
   await page.getByTestId('acceptance-tree-gates').waitFor({timeout: 12_000});
-  assert.equal(await page.getByTestId('managed-goal-tab-overview').getAttribute('aria-current'), 'page');
-  assert.equal(await page.locator('.gate-ask-steward').count(), 1);
+  await page.locator('.gs-overview .gs-hero').getByText('验收 1/2 已通过', {exact: true}).waitFor();
+  const openSection = async (id) => {
+    await page.getByTestId('goal-reader-menu').click();
+    await page.getByTestId('managed-goal-surface').click();
+    await page.getByTestId('managed-goal-tab-' + id).click();
+  };
   // The directory uses the same tree and never guesses which member loop to open.
   await page.getByRole('button', {name: /目标，共/}).click();
   const directoryRow = page.getByTestId('goals-row-' + first.goalId);
@@ -730,7 +755,8 @@ test('the Goal owns acceptance, an editable multi-recipient handoff and the resu
   await directoryRow.click();
   await page.getByTestId('acceptance-tree-gates').waitFor();
   assert.equal(fakeCore.state.stewardOpens.length, 0);
-  await page.getByTestId('managed-goal-tab-acceptance').click();
+  await openSection('acceptance');
+  assert.equal(await page.locator('.gate-ask-steward').count(), 1);
   await page.locator('.gate-ask-steward').click({timeout: 8_000});
   await page.getByRole('button', {name: 'layout', exact: true}).click({timeout: 8_000});
   await page.getByRole('button', {name: 'review', exact: true}).click();
@@ -761,8 +787,7 @@ test('the Goal owns acceptance, an editable multi-recipient handoff and the resu
   await page.locator('.steward-delegations li').nth(1).waitFor({timeout: 12_000});
   assert.equal(fakeCore.state.stewardTurns.length, 1);
   await page.getByTestId('managed-goal-steward-switch').click();
-  await page.locator('.gate-ask-steward').waitFor();
-  await page.getByTestId('managed-goal-tab-tasks').click();
+  await openSection('tasks');
   await page.getByRole('button', {name: '新建任务', exact: true}).click({timeout: 8_000});
   await page.getByTestId('goal-task-create').locator('textarea').fill('留存预览证据');
   await page.getByRole('button', {name: '创建任务', exact: true}).click();
@@ -826,18 +851,15 @@ test('a single loop message becomes an unsent quote for the same Goal, with regi
     goalId: first.goalId, agent: 'claude', cwd: daemon.workdir, permission: 'read_only', text: '另一条检查',
   });
   assert.notEqual(sibling.threadId, first.threadId);
-  const back = page.getByTestId('back-to-main-conversation');
-  await back.filter({hasText: '检查排版'}).click();
+  const back = page.getByRole('button', {name: '返回「检查排版」', exact: true});
+  await back.click();
   await page.getByText('已收到：' + observation).waitFor({timeout: 8_000});
   await quoteMessage();
   await draft.waitFor();
   assert.equal(await draft.inputValue(), quote);
   const desktop = page.viewportSize();
   await page.setViewportSize({width: 390, height: 844});
-  const compactBack = page.locator('.topbar').getByRole('button', {name: /返回.*检查排版/});
-  await compactBack.waitFor();
-  assert.equal(await back.count(), 0);
-  await compactBack.click();
+  await back.click();
   await page.getByText('已收到：' + observation).waitFor({timeout: 8_000});
   await page.setViewportSize(desktop);
   await quoteMessage();
