@@ -79,6 +79,7 @@ from .should_run_prepare import (
 
 QUOTA_PAUSED_MODE = "quota_paused"
 GOAL_STOPPED_MODE = "goal_stopped"
+HOST_TURN_INTERRUPTED_MODE = "host_turn_interrupted"
 
 
 def _tracked_read_callback(
@@ -563,14 +564,15 @@ def build_quota_paused_should_run_payload(
     resolved_scheduler_context: SchedulerExecutionContextResolution,
     runtime_root: str | Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
+    host_turn_interrupt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project one canonical hard-pause contract with no lane contradiction.
 
-    Whether the owner stopped the Goal lifecycle or set its compute quota to zero,
-    every automatic authority field resolves to `should_run=false`, all
-    delivery/repair permissions false, `DONT_NOTIFY`, no quota spend, and a
-    scheduler cadence that is never `run_now`. The typed pause cause preserves the
-    distinct resume authority for the host scheduler.
+    Whether the owner stopped the Goal lifecycle, set its compute quota to zero,
+    or pressed Stop in Codex App, every automatic authority field resolves to
+    `should_run=false`, all delivery/repair permissions false, `DONT_NOTIFY`, no
+    quota spend, and a scheduler cadence that is never `run_now`. The typed
+    pause cause preserves the distinct resume authority for the host scheduler.
     """
 
     quota = cast(dict[str, Any], item.get("quota")) if isinstance(item.get("quota"), dict) else {}
@@ -579,13 +581,24 @@ def build_quota_paused_should_run_payload(
         {"quota": quota}
     ) or AutomaticTurnPauseCause.COMPUTE_QUOTA_ZERO
     goal_stopped = pause_cause is AutomaticTurnPauseCause.GOAL_STOPPED
-    recommended_mode = GOAL_STOPPED_MODE if goal_stopped else QUOTA_PAUSED_MODE
-    reason = str(
-        quota.get("reason")
-        or (
-            "goal is stopped by owner; automatic agent turns are paused"
-            if goal_stopped
-            else "compute quota is 0; automatic agent turns are paused"
+    host_interrupted = pause_cause is AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED
+    recommended_mode = (
+        GOAL_STOPPED_MODE
+        if goal_stopped
+        else HOST_TURN_INTERRUPTED_MODE
+        if host_interrupted
+        else QUOTA_PAUSED_MODE
+    )
+    reason = (
+        "previous Codex App turn was interrupted by Stop; pause the recurring heartbeat until explicit user resume"
+        if host_interrupted
+        else str(
+            quota.get("reason")
+            or (
+                "goal is stopped by owner; automatic agent turns are paused"
+                if goal_stopped
+                else "compute quota is 0; automatic agent turns are paused"
+            )
         )
     )
     agent_identity = build_quota_agent_identity(item, agent_id=requested_agent_id)
@@ -597,6 +610,8 @@ def build_quota_paused_should_run_payload(
         "spend_policy": (
             "do not append quota spend while the Goal lifecycle is stopped"
             if goal_stopped
+            else "do not append quota spend after a Codex App Stop interrupt"
+            if host_interrupted
             else "do not append quota spend while compute quota is paused"
         ),
     }
@@ -642,6 +657,8 @@ def build_quota_paused_should_run_payload(
     )
     if goal_ref is not None:
         payload["goal_ref"] = dict(goal_ref)
+    if host_interrupted and isinstance(host_turn_interrupt, Mapping):
+        payload["host_turn_interrupt"] = dict(host_turn_interrupt)
     effective_agent_id = (
         str(agent_identity.get("agent_id") or "").strip()
         if isinstance(agent_identity, Mapping)
@@ -760,6 +777,7 @@ def build_quota_should_run(
     replan_explore_reader: Callable[[str, str | None], Mapping[str, Any] | None] | None = None,
     app_scheduler_state_observer: Callable[[Mapping[str, Any]], None] | None = None,
     reuse_fresh_canonical_snapshot: bool = False,
+    host_turn_interrupt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     safe_goal_id = str(goal_id or "").strip()
     direct_sources: dict[str, dict[str, Any]] = {}
@@ -805,12 +823,33 @@ def build_quota_should_run(
         None,
     )
     if item:
-        if _quota_item_is_paused(item):
+        host_interrupted = (
+            not _quota_item_is_paused(item)
+            and isinstance(host_turn_interrupt, Mapping)
+            and host_turn_interrupt.get("status") == "interrupted"
+        )
+        if _quota_item_is_paused(item) or host_interrupted:
+            paused_item = (
+                {
+                    **item,
+                    "quota": {
+                        **(
+                            cast(dict[str, Any], item.get("quota"))
+                            if isinstance(item.get("quota"), dict)
+                            else {}
+                        ),
+                        "state": "paused",
+                        "pause_cause": AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED.value,
+                    },
+                }
+                if host_interrupted
+                else item
+            )
             payload = build_quota_paused_should_run_payload(
                 status_payload,
                 safe_goal_id=safe_goal_id,
                 requested_agent_id=agent_id,
-                item=item,
+                item=paused_item,
                 plan=plan,
                 goal_health_ok=goal_health_ok,
                 include_scheduler_detail=include_scheduler_detail,
@@ -819,6 +858,7 @@ def build_quota_should_run(
                 resolved_scheduler_context=resolved_scheduler_context,
                 runtime_root=runtime_root,
                 goal_ref=goal_ref,
+                host_turn_interrupt=host_turn_interrupt if host_interrupted else None,
             )
             return _attach_quota_should_run_envelope(
                 payload,
