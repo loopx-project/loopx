@@ -22,7 +22,9 @@ from loopx.capabilities.periodic_report.cadence_journal import (
     record_cadence_blocker_digest_delivery,
 )
 from loopx.capabilities.periodic_report.goal_configuration import (
+    apply_change,
     managed_session_report_destination,
+    normalize_change,
     normalize_configuration,
 )
 from loopx.capabilities.periodic_report.machine_defaults import (
@@ -595,12 +597,144 @@ def test_lark_blocker_digest_delivery_adapter_uses_goal_channel_session(
         )
 
 
+def _write_demo_goal_channel_binding(tmp_path: Path, goal_id: str) -> Path:
+    binding_path = tmp_path / "lark-goal-channel-bindings.json"
+    binding_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_goal_channel_lark_binding_v0",
+                "bindings": {
+                    goal_id: {
+                        "goal_id": goal_id,
+                        "provider": "lark",
+                        "enabled": True,
+                        "channel": {"chat_id": "oc_demo_chat_1"},
+                        "identity": {
+                            "mode": "project_bot",
+                            "sender_identity": "bot",
+                            "sender_profile": "demo_project_bot",
+                            "bot_app_id": "cli_a1b2c3d4e5f60718",
+                            "bot_display_name": "Demo Project Bot",
+                            "cli_bin": "lark-cli",
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return binding_path
+
+
+def _make_lark_cli_double(
+    *,
+    fail_first_mget: bool = False,
+    on_history_list: Any = None,
+) -> tuple[Any, dict[str, Any]]:
+    chat_id = "oc_demo_chat_1"
+    app_id = "cli_a1b2c3d4e5f60718"
+    state: dict[str, Any] = {
+        "calls": [],
+        "send_calls": 0,
+        "mget_calls": 0,
+        "history_starts": [],
+        "sent_cards": {},
+        "provider_cache": {},
+    }
+
+    def _run(
+        args: list[str],
+        _cwd: Path | None,
+        _timeout: float | None,
+    ) -> dict[str, Any]:
+        state["calls"].append(list(args))
+        if "auth" in args and "status" in args:
+            payload: dict[str, Any] = {
+                "ok": True,
+                "appId": app_id,
+                "identities": {
+                    "bot": {
+                        "available": True,
+                        "verified": True,
+                        "appName": "Demo Project Bot",
+                    }
+                },
+            }
+            return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
+        if "chats" in args and "get" in args:
+            payload = {"ok": True, "data": {"chat_id": chat_id}}
+            return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
+        if "+chat-members-list" in args:
+            payload = {"ok": True, "data": {"bots": [{"app_id": app_id}]}}
+            return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
+        if "+chat-messages-list" in args:
+            state["history_starts"].append(args[args.index("--start") + 1])
+            if on_history_list is not None:
+                on_history_list()
+            payload = {
+                "ok": True,
+                "messages": [
+                    {
+                        "message_id": mid,
+                        "chat_id": chat_id,
+                        "sender": {"sender_type": "app", "id": app_id},
+                        "msg_type": "interactive",
+                        "deleted": False,
+                        "body": {"content": json.dumps(card)},
+                    }
+                    for mid, card in state["sent_cards"].items()
+                ],
+                "has_more": False,
+            }
+            return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
+        if "+messages-send" in args:
+            state["send_calls"] += 1
+            provider_key = args[args.index("--idempotency-key") + 1]
+            message_id = state["provider_cache"].get(provider_key)
+            if message_id is None:
+                message_id = f"om_blocker_digest_{len(state['sent_cards']) + 1}"
+                state["sent_cards"][message_id] = json.loads(args[args.index("--content") + 1])
+                state["provider_cache"][provider_key] = message_id
+            payload = {"ok": True, "data": {"message_id": message_id}}
+            return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
+        if "+messages-mget" in args:
+            state["mget_calls"] += 1
+            if fail_first_mget and state["mget_calls"] == 1:
+                return {"returncode": 1, "stdout": "", "stderr": '{"ok":false}'}
+            message_id = args[args.index("--message-ids") + 1]
+            card = state["sent_cards"][message_id]
+            payload = {
+                "ok": True,
+                "data": {
+                    "items": [
+                        {
+                            "message_id": message_id,
+                            "chat_id": chat_id,
+                            "sender": {"sender_type": "app", "id": app_id},
+                            "msg_type": "interactive",
+                            "deleted": False,
+                            "body": {"content": json.dumps(card)},
+                        }
+                    ]
+                },
+            }
+            return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
+        raise AssertionError(f"Unexpected lark-cli invocation: {args}")
+
+    return _run, state
+
+
 def test_retry_anchors_history_start_at_to_immutable_window_due_at(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     goal_id = "demo-blocker-goal"
     registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    binding_path = _write_demo_goal_channel_binding(tmp_path, goal_id)
+    monkeypatch.setattr(
+        "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
+        lambda _rp: binding_path,
+    )
     common = {
         "registry_path": registry_path,
         "runtime_root_arg": str(runtime_root),
@@ -640,59 +774,206 @@ def test_retry_anchors_history_start_at_to_immutable_window_due_at(
         },
     )
 
-    attempts: list[dict[str, Any]] = []
+    cli_double, cli_state = _make_lark_cli_double(fail_first_mget=True)
+    runner = ManagedSessionBlockerDigest(
+        _FakeController(),  # type: ignore[arg-type]
+        deliver_fn=lambda **kwargs: deliver_blocker_digest_to_goal_channel(
+            **kwargs,
+            execute=True,
+            runner=cli_double,
+        ),
+    )
 
-    def _flaky_deliver(
-        *,
-        registry_path: Path,
-        runtime_root: Path,
-        goal_id: str,
-        window_id: str,
-        digest: Any,
-        history_start_at: str | None = None,
-    ) -> dict[str, Any]:
-        attempts.append(
-            {
-                "window_id": window_id,
-                "generated_at": digest["generated_at"],
-                "history_start_at": history_start_at,
-            }
-        )
-        if len(attempts) == 1:
-            return {
-                "status": "sent",
-                "message_id": "om_unverified_1",
-                "readback_verified": False,
-                "goal_channel_verified": True,
-                "sender_identity_verified": True,
-            }
-        return {
-            "status": "sent",
-            "message_id": "om_verified_retry_1",
-            "readback_verified": True,
-            "goal_channel_verified": True,
-            "sender_identity_verified": True,
-        }
-
-    runner = ManagedSessionBlockerDigest(_FakeController(), deliver_fn=_flaky_deliver)  # type: ignore[arg-type]
-
-    # Attempt 1 at 09:35 Asia/Shanghai (01:35 UTC) fails readback verification -> retains pending window.
-    with pytest.raises(RuntimeError, match="retaining pending cadence window"):
+    # Attempt 1 at 09:35 Asia/Shanghai (01:35 UTC): +messages-send succeeds, +messages-mget fails.
+    # The pending window and its frozen blocker_digest_intent are retained on disk.
+    with pytest.raises((RuntimeError, ValueError)):
         runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc))
 
-    # Attempt 2 at 09:42 Asia/Shanghai (01:42 UTC) retries the SAME pending window with immutable due_at (01:30 UTC).
+    assert cli_state["send_calls"] == 1
+    assert list(cli_state["sent_cards"]) == ["om_blocker_digest_1"]
+    journal_after_fail = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert journal_after_fail is not None
+    assert journal_after_fail.get("blocker_digest_delivery") is None
+    assert journal_after_fail.get("blocker_digest_intent") is not None
+    assert journal_after_fail["blocker_digest_intent"]["generated_at"] == "2026-12-14T01:35:00Z"
+
+    # Mutate live blockers (add a new approval item) AND cross UTC midnight before retrying.
+    add_goal_todo(**common, role="user", priority="P0", task_class="user_gate", text="Approve newly added release gate")
+
+    # Attempt 2 at next day 00:02 UTC reconciles the FIRST card via frozen intent + immutable due_at.
+    receipt, mutated = runner.deliver_due(
+        _SESSION_ID,
+        now=datetime(2026, 12, 15, 0, 2, tzinfo=timezone.utc),
+    )
+    assert mutated is True
+    assert receipt["message_id"] == "om_blocker_digest_1"
+    assert receipt["outcome"] == "delivered"
+    assert cli_state["send_calls"] == 1
+    assert cli_state["history_starts"] == ["2026-12-14T01:30:00Z", "2026-12-14T01:30:00Z"]
+
+
+def test_retry_reconciles_first_card_when_all_blockers_cleared_before_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    binding_path = _write_demo_goal_channel_binding(tmp_path, goal_id)
+    monkeypatch.setattr(
+        "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
+        lambda _rp: binding_path,
+    )
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    created = add_goal_todo(**common, role="agent", priority="P0", text="Resolve flaky readback blocker")
+    todo_id = created["todo"]["todo_id"]
+    update_goal_todo(
+        **common,
+        todo_id=todo_id,
+        role="agent",
+        status="blocked",
+        reason="Waiting on readback",
+    )
+
+    class _FakeStore:
+        def get_session(self, sid: str) -> dict[str, Any] | None:
+            if sid == _SESSION_ID:
+                return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
+            return None
+
+    class _FakeController:
+        store = _FakeStore()
+
+        def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("blocker-digest must never submit an LLM turn")
+
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_blocker_digest.admit_idle_request",
+        lambda _service, _sid, _aid: {
+            "actor": {
+                "goal_id": goal_id,
+                "agent_id": "worker-alpha",
+                "registry_path": str(registry_path),
+                "runtime_root": str(runtime_root),
+            }
+        },
+    )
+
+    cli_double, cli_state = _make_lark_cli_double(fail_first_mget=True)
+    runner = ManagedSessionBlockerDigest(
+        _FakeController(),  # type: ignore[arg-type]
+        deliver_fn=lambda **kwargs: deliver_blocker_digest_to_goal_channel(
+            **kwargs,
+            execute=True,
+            runner=cli_double,
+        ),
+    )
+
+    with pytest.raises((RuntimeError, ValueError)):
+        runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc))
+    assert cli_state["send_calls"] == 1
+
+    # Clear all blockers before retry; retry must reconcile the sent card rather than recording suppressed_empty.
+    update_goal_todo(**common, todo_id=todo_id, role="agent", status="open", reason="Unblocked")
+
     receipt, mutated = runner.deliver_due(
         _SESSION_ID,
         now=datetime(2026, 12, 14, 1, 42, tzinfo=timezone.utc),
     )
     assert mutated is True
-    assert receipt["message_id"] == "om_verified_retry_1"
-    assert len(attempts) == 2
-    assert attempts[0]["window_id"] == attempts[1]["window_id"]
-    assert attempts[0]["generated_at"] == "2026-12-14T01:35:00Z"
-    assert attempts[1]["generated_at"] == "2026-12-14T01:42:00Z"
-    assert attempts[0]["history_start_at"] == "2026-12-14T01:30:00Z"
-    assert attempts[1]["history_start_at"] == "2026-12-14T01:30:00Z"
+    assert receipt["outcome"] == "delivered"
+    assert receipt["message_id"] == "om_blocker_digest_1"
+    assert cli_state["send_calls"] == 1
+
+
+def test_subscription_disabled_during_history_lookup_blocks_before_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    binding_path = _write_demo_goal_channel_binding(tmp_path, goal_id)
+    monkeypatch.setattr(
+        "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
+        lambda _rp: binding_path,
+    )
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    created = add_goal_todo(**common, role="agent", priority="P0", text="Must not send after disable")
+    update_goal_todo(
+        **common,
+        todo_id=created["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Active blocker before disable",
+    )
+
+    class _FakeStore:
+        def get_session(self, sid: str) -> dict[str, Any] | None:
+            if sid == _SESSION_ID:
+                return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
+            return None
+
+    class _FakeController:
+        store = _FakeStore()
+
+        def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("blocker-digest must never submit an LLM turn")
+
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_blocker_digest.admit_idle_request",
+        lambda _service, _sid, _aid: {
+            "actor": {
+                "goal_id": goal_id,
+                "agent_id": "worker-alpha",
+                "registry_path": str(registry_path),
+                "runtime_root": str(runtime_root),
+            }
+        },
+    )
+
+    disabled_during_history = {"applied": False}
+
+    def _disable_subscription_during_history_lookup() -> None:
+        if disabled_during_history["applied"]:
+            return
+        disabled_during_history["applied"] = True
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        goal = registry["goals"][0]
+        change = normalize_change({"enabled": False}, clear=False)
+        apply_change(goal, change)
+        registry_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+
+    cli_double, cli_state = _make_lark_cli_double(
+        on_history_list=_disable_subscription_during_history_lookup,
+    )
+    runner = ManagedSessionBlockerDigest(
+        _FakeController(),  # type: ignore[arg-type]
+        deliver_fn=lambda **kwargs: deliver_blocker_digest_to_goal_channel(
+            **kwargs,
+            execute=True,
+            runner=cli_double,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="no longer active"):
+        runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc))
+
+    assert disabled_during_history["applied"] is True
+    assert cli_state["send_calls"] == 0
+    assert cli_state["sent_cards"] == {}
+    journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert journal is not None
+    assert journal.get("blocker_digest_delivery") is None
+    assert journal.get("blocker_digest_intent") is None
 
 
 def test_mention_tags_stripped_owner_change_unfolds_and_routing_rejects_non_strings(

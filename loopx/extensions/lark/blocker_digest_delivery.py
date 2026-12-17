@@ -7,7 +7,7 @@ verification without invoking any LLM turn or emitting auto-mentions.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -82,6 +82,7 @@ def deliver_blocker_digest_to_goal_channel(
     window_id: str,
     digest: Mapping[str, object],
     history_start_at: str | None = None,
+    before_send: Callable[[], None] | None = None,
     execute: bool = True,
     runner: CommandRunner = default_subprocess_runner,
     sink_id: str = BLOCKER_DIGEST_DELIVERY_SINK_ID,
@@ -146,6 +147,7 @@ def deliver_blocker_digest_to_goal_channel(
             goal_id=goal_id,
         ),
         runner=runner,
+        before_send=before_send,
     )
     registry = PeriodicReportAdapterRegistry()
     registry.register_sink(

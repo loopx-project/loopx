@@ -26,6 +26,17 @@ _BLOCKER_DIGEST_OUTCOMES = frozenset({"delivered", "collapsed_unchanged", "suppr
 _BLOCKER_DIGEST_RECEIPT_FIELDS = frozenset(
     {"digest_sha256", "outcome", "unchanged_streak", "message_id", "completed_at"}
 )
+_BLOCKER_DIGEST_INTENT_FIELDS = frozenset(
+    {
+        "digest_sha256",
+        "markdown",
+        "locale",
+        "collapsed",
+        "unchanged_streak",
+        "generated_at",
+        "created_at",
+    }
+)
 
 
 def _digest(value: object) -> str:
@@ -83,7 +94,7 @@ def _read_journal(path: Path, goal_id: str) -> dict[str, Any] | None:
     fields = {
         "schema_version", "goal_id", "window", "admitted_at", "publication",
     }
-    if not isinstance(value, dict) or set(value) - {"supersedes", "retirement", "task_completion", "blocker_digest_delivery"} != fields or value["schema_version"] != JOURNAL_SCHEMA or value["goal_id"] != goal_id:
+    if not isinstance(value, dict) or set(value) - {"supersedes", "retirement", "task_completion", "blocker_digest_delivery", "blocker_digest_intent"} != fields or value["schema_version"] != JOURNAL_SCHEMA or value["goal_id"] != goal_id:
         raise ValueError("cadence journal contract is invalid")
     if "supersedes" in value and not re.fullmatch(r"cadence_(?:admission_)?[0-9a-f]{64}", str(value["supersedes"])):
         raise ValueError("cadence journal predecessor is invalid")
@@ -100,17 +111,29 @@ def _read_journal(path: Path, goal_id: str) -> dict[str, Any] | None:
     retirement = value.get("retirement")
     completion = value.get("task_completion")
     digest_delivery = value.get("blocker_digest_delivery")
-    if completion is not None and (publication is not None or digest_delivery is not None or not isinstance(completion, dict)
+    digest_intent = value.get("blocker_digest_intent")
+    if completion is not None and (publication is not None or digest_delivery is not None or digest_intent is not None or not isinstance(completion, dict)
             or window["profile_ref"].get("profile_id") != "session_task"
             or set(completion) != {"todo_id", "turn_instance_id", "message_id", "message_sha256", "completed_at"}
             or any(not isinstance(item, str) or not item for item in completion.values())
             or not ENVELOPED_SHA256_PATTERN.fullmatch(completion["message_sha256"])):
         raise ValueError("cadence task completion reference is invalid")
+    if digest_intent is not None and (
+        publication is not None
+        or completion is not None
+        or window["profile_ref"].get("profile_id") != "blocker_digest"
+        or not _is_valid_blocker_digest_intent(digest_intent)
+    ):
+        raise ValueError("cadence blocker digest intent reference is invalid")
     if digest_delivery is not None and (
         publication is not None
         or completion is not None
         or window["profile_ref"].get("profile_id") != "blocker_digest"
         or not _is_valid_blocker_digest_receipt(digest_delivery)
+        or (
+            digest_intent is not None
+            and not _blocker_digest_receipt_matches_intent(digest_delivery, digest_intent)
+        )
     ):
         raise ValueError("cadence blocker digest delivery reference is invalid")
     if retirement is not None and (publication is not None or completion is not None or digest_delivery is not None or not isinstance(retirement, dict)
@@ -140,6 +163,101 @@ def _is_valid_blocker_digest_receipt(receipt: object) -> bool:
     if outcome == "suppressed_empty":
         return message_id is None
     return isinstance(message_id, str) and bool(message_id)
+
+
+def _is_valid_blocker_digest_intent(intent: object) -> bool:
+    if not isinstance(intent, dict) or set(intent) != _BLOCKER_DIGEST_INTENT_FIELDS:
+        return False
+    digest = intent.get("digest_sha256")
+    if not isinstance(digest, str) or not ENVELOPED_SHA256_PATTERN.fullmatch(digest):
+        return False
+    markdown = intent.get("markdown")
+    if not isinstance(markdown, str) or not markdown.strip():
+        return False
+    locale = intent.get("locale")
+    if not isinstance(locale, str) or not locale.strip():
+        return False
+    if type(intent.get("collapsed")) is not bool:
+        return False
+    streak = intent.get("unchanged_streak")
+    if type(streak) is not int or streak < 0:
+        return False
+    for key in ("generated_at", "created_at"):
+        val = intent.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return False
+    return True
+
+
+def _blocker_digest_receipt_matches_intent(
+    receipt: Mapping[str, Any],
+    intent: Mapping[str, Any],
+) -> bool:
+    expected_outcome = "collapsed_unchanged" if intent["collapsed"] else "delivered"
+    return (
+        receipt.get("outcome") == expected_outcome
+        and receipt.get("digest_sha256") == intent["digest_sha256"]
+        and receipt.get("unchanged_streak") == intent["unchanged_streak"]
+    )
+
+
+def read_cadence_blocker_digest_intent(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    expected_window_id: str,
+) -> dict[str, Any] | None:
+    """Read the frozen blocker-digest delivery intent for an unsettled window, if any."""
+    current = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    if (
+        not current
+        or current["window"]["window_id"] != expected_window_id
+        or current["window"]["profile_ref"].get("profile_id") != "blocker_digest"
+        or current["publication"] is not None
+        or current.get("retirement")
+        or current.get("task_completion")
+        or current.get("blocker_digest_delivery")
+    ):
+        return None
+    intent = current.get("blocker_digest_intent")
+    return dict(intent) if isinstance(intent, dict) else None
+
+
+def record_cadence_blocker_digest_intent(
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    expected_window_id: str,
+    intent: dict[str, Any],
+) -> dict[str, Any]:
+    """Durably freeze one blocker-digest delivery payload before the first external write."""
+    path = cadence_journal_path(runtime_root, goal_id)
+    with exclusive_file_lock(
+        path,
+        policy=LockAcquisitionPolicy.MUTATION,
+        operation="reserve_managed_blocker_digest",
+    ):
+        current = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+        if (
+            not current
+            or current["window"]["window_id"] != expected_window_id
+            or current["window"]["profile_ref"].get("profile_id") != "blocker_digest"
+            or current["publication"] is not None
+            or current.get("retirement")
+            or current.get("task_completion")
+            or current.get("blocker_digest_delivery")
+        ):
+            raise ValueError("the original unpublished blocker digest window changed")
+        existing = current.get("blocker_digest_intent")
+        if isinstance(existing, dict):
+            if existing != intent:
+                raise ValueError("the blocker digest intent changed from its original payload")
+            return dict(existing)
+        if not _is_valid_blocker_digest_intent(intent):
+            raise ValueError("cadence blocker digest intent reference is invalid")
+        proposed = {**current, "blocker_digest_intent": dict(intent)}
+        atomic_write_json(path, proposed)
+        return dict(intent)
 
 
 def record_cadence_blocker_digest_delivery(
@@ -172,6 +290,11 @@ def record_cadence_blocker_digest_delivery(
             return current
         if not _is_valid_blocker_digest_receipt(receipt):
             raise ValueError("cadence blocker digest delivery reference is invalid")
+        existing_intent = current.get("blocker_digest_intent")
+        if isinstance(existing_intent, dict) and not _blocker_digest_receipt_matches_intent(
+            receipt, existing_intent
+        ):
+            raise ValueError("the blocker digest delivery does not match its reserved intent")
         proposed = {**current, "blocker_digest_delivery": dict(receipt)}
         atomic_write_json(path, proposed)
         return proposed
@@ -506,7 +629,10 @@ def _admit_cadence_window_locked(
                 # Admission and consumption share this lock. Once any
                 # editorial/generation artifact exists, preserve the old
                 # window rather than silently replacing its authority.
-                if _attempt_dir(runtime_root, goal_id, cadence_intent(old)).exists():
+                if (
+                    _attempt_dir(runtime_root, goal_id, cadence_intent(old)).exists()
+                    or previous.get("blocker_digest_intent") is not None
+                ):
                     return {"status": "configuration_changed", "mutated": False, "window": old}
                 if proposed is None:
                     return {"status": "not_due", "mutated": False, "window": None,
