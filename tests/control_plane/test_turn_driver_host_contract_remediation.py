@@ -456,9 +456,29 @@ def test_remediation_rejects_raw_mismatched_turn_key_and_plain_text_while_allowi
     plan = _sample_plan()
     turn_key = plan["transaction"]["turn_key"]
     mismatched_json = json.dumps({**_valid_result(turn_key), "turn_key": "sha256:" + "b" * 64})
+    partial_fields_only = json.dumps({"delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress"})
+    missing_result_kind = json.dumps({k: v for k, v in _valid_result(turn_key).items() if k != "result_kind"})
+    unsupported_result_kind = json.dumps({**_valid_result(turn_key), "result_kind": "progress"})
     omitted_key_payload = {k: v for k, v in _valid_result(turn_key).items() if k != "turn_key"}
+    explicit_wait_payload = {
+        "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
+        "turn_key": turn_key,
+        "result_kind": "wait",
+        "completed_phases": ["host_execute", "typed_result"],
+        "classification": "waiting_for_external",
+        "summary": "Waiting on external review.",
+        "next_action": "Recheck once review arrives.",
+        "vision_unchanged_reason": "Goal remains active pending review.",
+    }
 
-    for bad_reply in (mismatched_json, "not JSON at all"):
+    for bad_reply in (
+        mismatched_json,
+        "not JSON at all",
+        partial_fields_only,
+        "{}",
+        missing_result_kind,
+        unsupported_result_kind,
+    ):
         adapter, posted = _make_adapter(bad_reply)
         remediation_calls: list[str] = []
 
@@ -544,6 +564,59 @@ def test_remediation_rejects_raw_mismatched_turn_key_and_plain_text_while_allowi
     assert failure_ok is None and validated_ok is not None
     assert validated_ok["turn_key"] == turn_key
     assert len(posted_ok) == 1
+
+    # Explicit valid wait remains accepted while unauthorized validated_completion is rejected.
+    assert _remediation_raw_reply_matches_turn(
+        json.dumps({**_valid_result(turn_key), "result_kind": "validated_completion"}),
+        expected_turn_key=turn_key,
+        allow_completion=False,
+    ) is False
+    assert _remediation_raw_reply_matches_turn(
+        json.dumps({**_valid_result(turn_key), "result_kind": "validated_completion"}),
+        expected_turn_key=turn_key,
+        allow_completion=True,
+    ) is True
+    adapter_wait, posted_wait = _make_adapter(json.dumps(explicit_wait_payload))
+
+    def _remediate_wait(native_req: dict[str, Any], _rejected: dict[str, Any], guidance: str) -> dict[str, Any] | None:
+        resp = adapter_wait.start_native_task_turn(
+            guidance,
+            None,
+            {"type": "remote_managed_sandbox", "sandboxEnforced": True, "readOnlyEnforced": True, "admittedWriteScope": "read_only_advisory", "workspacePath": str(tmp_path)},
+            disable_tools=True,
+        )
+        if not _remediation_raw_reply_matches_turn(str(resp.get("message") or ""), expected_turn_key=str(native_req["turn_key"])):
+            return None
+        return _finalize_candidate_and_build_result(
+            _StubHost(),  # type: ignore[arg-type]
+            native_request=native_req,
+            response=resp,
+            actor={"goal_id": "goal-alpha", "agent_id": "agent-alpha"},
+            request={},
+            context={},
+            adapter=adapter_wait,
+            reports=None,
+            governance_work=False,
+            report_work=False,
+            managed_turn_active=True,
+            steward_advancement=False,
+            steward_actions_state={},
+            current_fn=lambda _val: None,
+            normalize_advancement=lambda val: dict(val),
+            normalize_report=lambda val: dict(val),
+        )
+
+    validated_wait, _phases_wait, failure_wait = _run_stage(
+        tmp_path,
+        LocalChatHostRunner(
+            run=lambda req: _invalid_enum_result(req["turn_key"]),
+            remediate_contract=_remediate_wait,
+        ),
+    )
+    assert failure_wait is None and validated_wait is not None
+    assert validated_wait["result_kind"] == "wait"
+    assert validated_wait["classification"] == "waiting_for_external"
+    assert len(posted_wait) == 1
 
 
 def test_ark_ma_start_native_task_turn_disable_tools_blocks_reads_while_observation_retains_read_only(

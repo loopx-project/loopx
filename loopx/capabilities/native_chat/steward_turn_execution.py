@@ -89,13 +89,25 @@ def _resolve_turn_selection_recovery(
     return original, selection_recovery
 
 
-def _remediation_raw_reply_matches_turn(raw_message: str, *, expected_turn_key: str) -> bool:
-    from ...control_plane.turn_driver.host_candidate import parse_model_json
+def _remediation_raw_reply_matches_turn(
+    raw_message: str,
+    *,
+    expected_turn_key: str,
+    allow_completion: bool = False,
+) -> bool:
+    from ...control_plane.turn_driver.host_candidate import (
+        ACCEPTED_RESULT_KINDS,
+        parse_model_json,
+    )
 
     raw_candidate = parse_model_json(raw_message)
     if raw_candidate is None:
         return False
     if "turn_key" in raw_candidate and raw_candidate.get("turn_key") != expected_turn_key:
+        return False
+    accepted_kinds = ACCEPTED_RESULT_KINDS | ({"validated_completion"} if allow_completion else set())
+    raw_kind = raw_candidate.get("result_kind")
+    if not isinstance(raw_kind, str) or raw_kind.strip() not in accepted_kinds:
         return False
     return True
 
@@ -1145,7 +1157,9 @@ def execute_steward_turn(
         reformat_prompt = (
             "Your previous Turn result JSON failed host_result_contract validation. "
             "Do NOT call any tools, do NOT perform new work or edits, and do NOT invent facts. "
-            "Reformat ONLY the rejected JSON fields using evidence already verified in this turn.\n"
+            "Return the COMPLETE Turn result JSON object (preserving all other valid fields, "
+            "including result_kind) with ONLY the rejected fields corrected using evidence "
+            "already verified in this turn.\n"
             f"{remediation}\n\n"
             f"{schema_rules}"
         )
@@ -1177,6 +1191,7 @@ def execute_steward_turn(
         if not _remediation_raw_reply_matches_turn(
             str(response.get("message") or ""),
             expected_turn_key=str(native_request.get("turn_key") or ""),
+            allow_completion=allow_completion,
         ):
             return None
         built = _finalize_candidate_and_build_result(
