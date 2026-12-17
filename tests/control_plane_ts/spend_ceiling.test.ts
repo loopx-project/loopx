@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
   evaluateSpendDecision,
   manageSpendCeiling,
   SPEND_CEILING_RESULT_SCHEMA,
+  spendCeilingStorePath,
 } from "../../loopx/control_plane/quota/spend_ceiling.ts";
 
 const goal = "spend-goal";
@@ -1162,4 +1163,118 @@ test("replay returns the first soft-warning decision unchanged", () => withRoot(
   assert.equal(replayDecision.coverage, firstDecision.coverage);
   const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
   assert.equal((read.outstanding_reserved as unknown[]).length, 1);
+}));
+
+test("a pending soft admission cannot launch after the policy turns hard", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "soft", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admission = {
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "soft-to-hard",
+    observations: {"": { unit: "tokens", observed: 10, coverage: "complete" as const }},
+  };
+  const admitted = await manageSpendCeiling(admission);
+  assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+  assert.equal((admitted.decision as Record<string, unknown>).mode, "soft");
+  assert.equal((admitted.reservation as Record<string, unknown>).launch_dispatch, "pending");
+
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 1,
+  });
+  // Replaying admit still returns the first receipt, so a retry after the
+  // interruption can read what was admitted with zero extra spend.
+  const replay = await manageSpendCeiling(admission);
+  assert.equal(replay.replay, true);
+  assert.equal((replay.decision as Record<string, unknown>).mode, "soft");
+
+  const storePath = spendCeilingStorePath(root, goal);
+  const before = await readFile(storePath);
+  const permit = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "soft-to-hard",
+  });
+  assert.equal(permit.launch_allowed, false);
+  assert.equal(permit.reason_code, "spend_launch_policy_changed");
+  assert.equal((permit.reservation as Record<string, unknown>).state, "reserved");
+  assert.equal((permit.reservation as Record<string, unknown>).launch_dispatch, "pending");
+  assert.deepEqual(await readFile(storePath), before);
+}));
+
+test("a same-mode rule revision also refuses the pending launch permit", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "soft", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "soft-revision",
+    observations: {"": { unit: "tokens", observed: 10, coverage: "complete" }},
+  });
+  assert.equal((admitted.reservation as Record<string, unknown>).launch_dispatch, "pending");
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "soft", window: "24h", amount: 200,
+    owner_reference: "owner", expected_revision: 1,
+  });
+  const permit = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "soft-revision",
+  });
+  assert.equal(permit.launch_allowed, false);
+  assert.equal(permit.reason_code, "spend_launch_policy_changed");
+}));
+
+test("an unchanged soft admission issues exactly one launch permit", () => withRoot(async root => {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "soft", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0,
+  });
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "soft-stable",
+    observations: {"": { unit: "tokens", observed: 10, coverage: "complete" }},
+  });
+  assert.equal((admitted.reservation as Record<string, unknown>).launch_dispatch, "pending");
+  const first = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "soft-stable",
+  });
+  assert.equal(first.launch_allowed, true);
+  assert.equal((first.reservation as Record<string, unknown>).state, "reserved");
+  assert.equal((first.reservation as Record<string, unknown>).launch_dispatch, "issued");
+  const again = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "soft-stable",
+  });
+  assert.equal(again.launch_allowed, false);
+  assert.equal(again.reason_code, "spend_launch_already_issued");
+  assert.equal((again.reservation as Record<string, unknown>).launch_dispatch, "issued");
+}));
+
+test("legacy holds without dispatch tracking remain consumed", () => withRoot(async root => {
+  const storePath = spendCeilingStorePath(root, goal);
+  await mkdir(dirname(storePath), { recursive: true });
+  await writeFile(storePath, JSON.stringify({
+    schema_version: "spend_ceiling_store_v0",
+    goal_id: goal,
+    revision: 1,
+    settlement_revision: 0,
+    rules: [rule()],
+    reservations: [{
+      request_id: "legacy-hold",
+      goal_id: goal,
+      agent_id: null,
+      unit: "tokens",
+      amount: 10,
+      state: "reserved",
+      bounded: true,
+      created_at: "2026-01-01T00:00:00.000Z",
+    }],
+  }));
+  const permit = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "legacy-hold",
+  });
+  assert.equal(permit.launch_allowed, false);
+  assert.equal(permit.reason_code, "spend_launch_already_issued");
+  assert.equal((permit.reservation as Record<string, unknown>).launch_dispatch, "issued");
 }));

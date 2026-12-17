@@ -44,11 +44,13 @@ raise SystemExit(0 if artifact.read_text(encoding="utf-8") == "validated" else 7
 """
 
 
-def _configure_rule(runtime: Path, *, mode: str, amount: int = 1000) -> None:
+def _configure_rule(
+    runtime: Path, *, mode: str, amount: int = 1000, expected_revision: int = 0,
+) -> dict:
     index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
     index.parent.mkdir(parents=True, exist_ok=True)
     index.write_text("", encoding="utf-8")
-    effect_runtime_result(
+    return effect_runtime_result(
         "quota.spend_ceiling.manage",
         {
             "runtime_root": str(runtime),
@@ -61,7 +63,7 @@ def _configure_rule(runtime: Path, *, mode: str, amount: int = 1000) -> None:
             "amount": amount,
             "unknown_spend": "deny",
             "owner_reference": "fixture owner",
-            "expected_revision": 0,
+            "expected_revision": expected_revision,
         },
         retry_safe=False,
     )
@@ -969,3 +971,98 @@ def test_hard_ceiling_runs_the_launcher_found_on_the_project_path(
     assert (project / "ran-tools.txt").is_file()
     assert not (project / "ran-project.txt").exists()
     assert len(_reservations(runtime)) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_pending_soft_admission_cannot_launch_after_policy_turns_hard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A hold admitted under a soft rule cannot launch after rules turn hard."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    first = _configure_rule(runtime, mode="soft", amount=1000)
+    admission = admit_turn_spend(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=TURN_ID,
+    )
+    assert admission["admitted"] is True, admission
+    reservation = admission["reservation"]
+    assert reservation["launch_dispatch"] == "pending"
+    assert reservation["state"] == "reserved"
+    assert reservation["bounded"] is False
+    assert reservation["amount"] == 0
+
+    # Simulate an interruption after admission and before Host launch, during
+    # which the owner tightens the ceiling from soft to hard.
+    changed = _configure_rule(
+        runtime, mode="hard", amount=1000,
+        expected_revision=int(first["configuration_revision"]),
+    )
+    assert changed["configuration_revision"] == first["configuration_revision"] + 1
+
+    capture = project / "host-request.json"
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, require_bound=False, echo_readback=False,
+    )
+
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_denied"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_policy_changed"
+    assert _host_invocations(capture) == 0
+    assert not capture.exists()
+    assert not (project / "fixture-artifact.txt").exists()
+    held = _reservations(runtime)
+    assert len(held) == 1
+    assert held[0]["state"] == "reserved"
+    assert held[0]["bounded"] is False
+    assert held[0]["amount"] == 0
+    assert held[0]["launch_dispatch"] == "pending"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unchanged_soft_admission_issues_one_launch_across_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """An unchanged policy still launches once and refuses a second process."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="soft", amount=1000)
+    admission = admit_turn_spend(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=TURN_ID,
+    )
+    assert admission["admitted"] is True, admission
+    assert admission["reservation"]["launch_dispatch"] == "pending"
+    capture = project / "host-request.json"
+
+    # The Host starts but returns no result, so the Turn stays retryable while
+    # the one launch permit is already consumed.
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, require_bound=False, echo_readback=False,
+        failure="no_result",
+    )
+    assert code == 1, payload
+    assert payload["status"] != "committed"
+    assert _host_invocations(capture) == 1
+    held = _reservations(runtime)
+    assert len(held) == 1
+    assert held[0]["state"] == "reserved"
+    assert held[0]["launch_dispatch"] == "issued"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project,
+        capture=capture, require_bound=False, echo_readback=False,
+        failure="no_result",
+    )
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_denied"
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_already_issued"
+    assert _host_invocations(capture) == 1
+    held = _reservations(runtime)
+    assert len(held) == 1
+    assert held[0]["state"] == "reserved"
+    assert held[0]["launch_dispatch"] == "issued"
