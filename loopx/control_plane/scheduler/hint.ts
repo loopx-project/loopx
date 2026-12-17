@@ -428,6 +428,13 @@ function stoppedHint(context: JsonObject, cause: JsonObject): JsonObject {
 }
 
 function pausedHint(context: JsonObject, mode: string): JsonObject {
+  if (mode === "host_turn_interrupted") {
+    return stoppedHint(context, {cadence: mode, reason_code: mode,
+      reason: "previous Codex App turn was interrupted by Stop; recurring host automation must stop until explicit user resume",
+      spend: "no quota spend for host-interrupted automation shutdown",
+      resume: "explicit user message or heartbeat resume",
+      unchanged_spend: "no quota spend while waiting for explicit resume after host stop"});
+  }
   const stopped = mode === "goal_stopped";
   return stoppedHint(context, {cadence: mode, reason_code: mode,
     reason: stopped ? "Goal lifecycle is stopped by owner; recurring host automation must stop until the Goal is explicitly resumed"
@@ -493,7 +500,7 @@ function completeHint(request: CompleteHintRequest): JsonObject {
   const payload = requireJsonObject(request.payload, "quota hint facts");
   if (context.valid !== true) return invalidContextHint(context);
   const mode = schedulerQuotaContext(payload).recommended_mode;
-  if (mode === "goal_stopped" || mode === "quota_paused") return pausedHint(context, mode);
+  if (mode === "goal_stopped" || mode === "quota_paused" || mode === "host_turn_interrupted") return pausedHint(context, mode);
   if (!jsonObject(request.arbitration)) throw new EffectRuntimeRequestError("scheduler arbitration must come from the interaction projection");
   const arbitration = request.arbitration as JsonObject;
   const waiting = automaticCadenceWait(payload, arbitration, context);

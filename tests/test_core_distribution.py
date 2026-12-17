@@ -6,6 +6,7 @@ product invocation run from the installed artifact, isolated from this checkout.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import csv
@@ -58,6 +59,7 @@ def _prepare_module():
 
 def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
     from loopx import __version__
+    from loopx.cli import build_parser
 
     staged = _prepare_module().prepare_meta_source(tmp_path / "meta-source")
     assert (staged / "VERSION").read_text(encoding="utf-8").strip() == __version__
@@ -76,7 +78,9 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
 
     compat = _prepare_module().prepare_cli_compat_source(tmp_path / "compat-source")
     assert (compat / "requires-release.txt").read_text(encoding="utf-8").splitlines() == dependencies[:-1]
-    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary"}
+    assert {p.name for p in (compat / "loopx").iterdir()} == {"cli.py", "canary", "cli-command-order.json"}
+    commands = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    assert json.loads((compat / "loopx/cli-command-order.json").read_bytes()) == list(commands.choices)
     for name in ("loopx/cli.py", "loopx/canary/planner.py"):
         assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
@@ -182,6 +186,24 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
     assert offenders == []
 
 
+def test_installed_core_checks_queue_source_without_workspace(core_python, tmp_path):
+    script = '''
+import sys
+from loopx.capabilities.native_chat.queued_admission import unbound_input_source_denial
+
+assert unbound_input_source_denial({}) is None
+assert unbound_input_source_denial({"steward_context": {}})
+for audience in ("bound_owner", "bound_group"):
+    assert unbound_input_source_denial({"project_context": {"audience": audience}})
+assert "loopx.chat" not in sys.modules
+'''
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path,
+        env=_environment(core_python), capture_output=True, text=True, timeout=45,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 def test_installed_core_retains_module_imports_without_optional_wheels(core_python, tmp_path):
     script = '''
 import importlib, importlib.metadata as m
@@ -195,6 +217,8 @@ for name in (
     "loopx.cli_commands.update_artifact",
     "loopx.capabilities.reward_memory.cli",
     "loopx.capabilities.content_ops.cli",
+    "loopx.extensions.lark.conversation_identity",
+    "loopx.extensions.lark.private_topic_lanes",
     "loopx.extensions.lark.reviewer_notification",
     "loopx.capabilities.issue_fix.pr_lifecycle",
     "loopx.capabilities.native_chat.github_pr_evidence",
@@ -340,6 +364,7 @@ def _command(python, arguments):
     # resolve to the parent test's editable source checkout.
     source = "import json,sys;from loopx.entrypoint import main;code=main(json.loads(sys.argv[1]));"
     if any(arguments[index:index + 2] == ["turn", "run-once"] for index in range(len(arguments) - 1)):
+        source += "assert 'loopx.capabilities.multi_subagent.native_child_receipts' not in sys.modules;"
         source += "assert 'loopx.capabilities.multi_subagent.codex_host_capacity' not in sys.modules;"
         # These task fixtures leave reward memory disabled. Check the executed
         # CLI and replay rather than inferring their closure from helper tests.

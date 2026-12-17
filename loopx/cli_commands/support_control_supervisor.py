@@ -6,6 +6,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..agent_registry import load_goal_from_registry, require_registered_agent_id
+from ..control_plane.agents.execution_facts import collect_agent_execution_facts
+from ..control_plane.agents.management_projection import build_agent_management_projection
 from ..control_plane.agents.supervisor import (
     build_supervisor_observation_packet,
     build_supervisor_prompt,
@@ -46,6 +48,84 @@ SUPERVISOR_CONTROL_COMMANDS = {
     "supervisor-observe",
     "supervisor-prompt",
 }
+MAX_SUPERVISOR_PROJECTION_PAGES = 64
+
+
+def _hydrate_supervised_agent_projection(
+    status_payload: dict[str, object],
+    *,
+    runtime_root: Path,
+    supervised_agents: list[str],
+) -> dict[str, object]:
+    """Walk off-page agent_management_projection pages so large fleets are fully observed before O(1) ranking."""
+
+    if not supervised_agents:
+        return status_payload
+    raw_projection = status_payload.get("agent_management_projection")
+    if not isinstance(raw_projection, dict):
+        return status_payload
+    raw_agents = raw_projection.get("agents")
+    if not isinstance(raw_agents, list) or not raw_agents:
+        return status_payload
+    source_summary = raw_projection.get("source_summary")
+    merged_agents: list[dict[str, object]] = [
+        dict(row) for row in raw_agents if isinstance(row, dict)
+    ]
+    target_ids = {
+        agent.strip()
+        for agent in supervised_agents
+        if isinstance(agent, str) and agent.strip()
+    }
+    if not target_ids:
+        return status_payload
+    initial_seen = {
+        str(row.get("agent_id") or "").strip()
+        for row in merged_agents
+        if str(row.get("agent_id") or "").strip()
+    }
+    if target_ids.issubset(initial_seen):
+        return status_payload
+    execution_facts = collect_agent_execution_facts(
+        runtime_root=runtime_root,
+        status_payload=status_payload,
+    )
+    merged_agents = []
+    seen_ids = set()
+    cursor: str | None = None
+    for _ in range(MAX_SUPERVISOR_PROJECTION_PAGES + 1):
+        page = build_agent_management_projection(
+            status_payload,
+            execution_facts=execution_facts,
+            after_agent_id=cursor,
+        )
+        page_agents = page.get("agents") if isinstance(page, dict) else None
+        if not isinstance(page_agents, list) or not page_agents:
+            break
+        next_cursor = cursor or ""
+        added = 0
+        for row in page_agents:
+            if not isinstance(row, dict):
+                continue
+            agent_id = str(row.get("agent_id") or "").strip()
+            if not agent_id:
+                continue
+            if agent_id > next_cursor:
+                next_cursor = agent_id
+            if agent_id not in seen_ids:
+                seen_ids.add(agent_id)
+                merged_agents.append(dict(row))
+                added += 1
+        if target_ids.issubset(seen_ids) or added == 0 or next_cursor == (cursor or ""):
+            break
+        cursor = next_cursor
+    updated_summary = dict(source_summary) if isinstance(source_summary, dict) else {}
+    updated_summary["projected_agent_count"] = len(merged_agents)
+    updated_projection = dict(raw_projection)
+    updated_projection["agents"] = merged_agents
+    updated_projection["source_summary"] = updated_summary
+    updated_status = dict(status_payload)
+    updated_status["agent_management_projection"] = updated_projection
+    return updated_status
 
 
 def register_supervisor_control_commands(
@@ -83,6 +163,17 @@ def register_supervisor_control_commands(
         "--agent-id",
         required=True,
         help="Registered peer configured as coordination.supervisor.agent_id.",
+    )
+    observe_parser.add_argument(
+        "--peer-offset",
+        type=int,
+        default=0,
+        help="Zero-based offset into the ranked supervised peer list for bounded pagination.",
+    )
+    observe_parser.add_argument(
+        "--peer-order-digest",
+        default=None,
+        help="Ranked peer-order digest from page 0 required when paginating with --peer-offset > 0.",
     )
 
     event_parser = subparsers.add_parser(
@@ -209,6 +300,11 @@ def handle_supervisor_control_command(
                 limit=5,
                 goal_id=args.goal_id,
             )
+            status_payload = _hydrate_supervised_agent_projection(
+                status_payload,
+                runtime_root=runtime_root,
+                supervised_agents=list(supervisor.get("supervised_agents") or []),
+            )
             rollout_events = load_rollout_events(
                 rollout_event_log_path(runtime_root, args.goal_id),
                 limit=400,
@@ -232,12 +328,35 @@ def handle_supervisor_control_command(
                 )
                 for peer in supervisor.get("supervised_agents") or []
             }
+            peer_offset = int(getattr(args, "peer_offset", 0) or 0)
+            if peer_offset < 0:
+                raise ValueError("peer_offset must be a non-negative integer")
+            peer_order_digest = getattr(args, "peer_order_digest", None)
             payload = build_supervisor_observation_packet(
                 goal_id=args.goal_id,
                 supervisor=supervisor,
                 status_payload=status_payload,
                 evidence_logs=evidence_logs,
+                peer_offset=peer_offset,
+                peer_order_digest=peer_order_digest,
             )
+            from ..control_plane.agents.lark_inbox_binding_doctor import (
+                inspect_goal_lark_inbox_binding_drifts,
+            )
+
+            inbox_drifts = inspect_goal_lark_inbox_binding_drifts(
+                registry_path=agent_registry_path,
+                goal_id=args.goal_id,
+                agent_ids=supervisor.get("supervised_agents") or None,
+            )
+            if inbox_drifts:
+                payload["lark_inbox_binding_drifts"] = inbox_drifts
+                warnings = list(payload.get("warnings") or [])
+                for item in inbox_drifts:
+                    tag = f"lark_inbox_binding_drifted:{item['target']}:{item['status']}"
+                    if tag not in warnings:
+                        warnings.append(tag)
+                payload["warnings"] = warnings
             renderer = render_supervisor_observation_markdown
         else:
             log_path = supervisor_event_log_path(runtime_root, args.goal_id)

@@ -35,6 +35,7 @@ from loopx.heartbeat_prompt import build_heartbeat_prompt
 from loopx.help_surface import COMMAND_GROUPS
 from loopx.rollout_event_log import rollout_event_log_path
 from tests.control_plane.cli_output_fixture import (
+    budget_fixture_parent,
     budget_fixture_path,
     read_cli_context_for_oracle,
     read_pinned_cli_body,
@@ -776,7 +777,7 @@ def test_stable_budget_fixture_uses_an_owned_physical_short_root(tmp_path: Path)
     outer = tmp_path / ("nested-runner-" + "p" * 128)
     with _stable_budget_fixture_root(outer) as fixture:
         assert not fixture.is_symlink()
-        expected_parent = Path(tempfile.gettempdir()) if os.name == "nt" else Path("/tmp")
+        expected_parent = budget_fixture_parent()
         assert fixture.resolve().parent == expected_parent.resolve()
         (fixture / "owned.json").write_text("{}", encoding="utf-8")
     assert not fixture.exists()
@@ -1399,9 +1400,7 @@ def test_brief_budget_retains_full_commands_on_real_long_paths() -> None:
     # A reproducible 128-character absolute root; directory depth can still
     # change JSON escaping cost. Keep full routes and this workload;
     # presentation-budget changes require matched base/head cost evidence.
-    # Use an existing native temp namespace on Windows; a drive-root /tmp
-    # need not exist. POSIX keeps the short namespace used by socket fixtures.
-    parent = Path(tempfile.gettempdir() if os.name == "nt" else "/tmp").resolve()
+    parent = budget_fixture_parent().resolve()
     prefix = "loopx-brief-"
     # A nested runner temp can exceed the workload itself. Use its nearest
     # existing ancestor that leaves room for our owned, random child.
@@ -1420,13 +1419,11 @@ def test_brief_budget_retains_full_commands_on_real_long_paths() -> None:
 def test_brief_long_path_budget_retains_semantics_across_parent_depths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
-
     from managed_effect_runtime_fixture import stop_disposable_effect_runtimes
 
     # Use the native namespace on every host, without changing pathlib or the
     # product's platform checks. Keep raw output measurements for enforcement.
-    monkeypatch.setitem(globals(), "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setitem(globals(), "budget_fixture_parent", lambda: Path(tempfile.gettempdir()))
     invoke = _invoke_cli
     assert_budgets = _assert_mode_variant_budgets
     roots: list[Path] = []

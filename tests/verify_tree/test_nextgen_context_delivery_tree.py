@@ -154,7 +154,7 @@ def _bootstrap_goal_with_claimed_todo(
     goal_id: str,
     agent_id: str = "vt-agent",
     extra_narrative: str = "",
-) -> tuple[Path, Path, Path, Path, tuple[str, ...], str]:
+) -> tuple[Path, Path, Path, tuple[str, ...], str]:
     home_dir = tmp_path / "home"
     home_dir.mkdir(parents=True, exist_ok=True)
     project_dir = tmp_path / "project"
@@ -238,7 +238,7 @@ def _bootstrap_goal_with_claimed_todo(
         home_dir=home_dir,
     )
     assert rc_claim == 0 and claimed["ok"] is True, (claimed, proc_claim.stderr)
-    return project_dir, home_dir, registry_path, runtime_root, base_args, todo_id
+    return project_dir, home_dir, runtime_root, base_args, todo_id
 
 
 def _extract_quota_subargs(command: str) -> list[str]:
@@ -266,6 +266,7 @@ def _follow_pages(
     pages: list[dict[str, Any]] = []
     body = bytearray()
     current_words = words
+    selection_ref = None
     for _ in range(40):
         rc, page, proc = _run_json(
             *base_args, *current_words, cwd=cwd, home_dir=home_dir, extra_env=extra_env
@@ -273,16 +274,45 @@ def _follow_pages(
         assert rc == 0 and page["ok"] is True, (page, proc.stderr)
         if page_limit is not None:
             assert len(proc.stdout.encode("utf-8")) <= page_limit
-        assert page["offset"] == len(body)
-        chunk = str(page["content"]).encode("utf-8")
+        assert type(page["offset"]) is int and page["offset"] == len(body)
+        assert type(page["eof"]) is bool
+        assert type(page["total_bytes"]) is int
+        chunk = page["content"].encode("utf-8")
+        assert chunk
+        if not pages:
+            if page["schema_version"] == "context_capture_selection_page_v1":
+                # PostCompact may redirect the first read. Pin the effective
+                # selection before following any continuation.
+                assert "sha256" not in page and "selection_sha256" not in page
+                original = words[words.index("--reference-file") + 1]
+                selection_ref = page.get("reference_file") or original
+                metadata = json.loads(Path(selection_ref).read_text(encoding="utf-8"))
+                if selection_ref != original:
+                    assert metadata["sha256"] == json.loads(Path(original).read_text(encoding="utf-8"))["sha256"]
+                expected = metadata["selection"]["sha256"]
+            else:
+                assert page["schema_version"] == "context_capture_page_v1"
+                if "--capture-sha256" in words:
+                    assert page["sha256"] == words[words.index("--capture-sha256") + 1]
+                selected = any(flag in words for flag in ("--select", "--initial-read", "--list"))
+                expected = page["selection_sha256" if selected else "sha256"]
         body.extend(chunk)
         pages.append(page)
+        first = pages[0]
+        for key in ("schema_version", "total_bytes", "sha256", "selection_sha256", "reference_file"):
+            assert page.get(key) == first.get(key), key
         if page["eof"]:
-            assert page["total_bytes"] == len(body)
+            assert page["next_offset"] is None and page["total_bytes"] == len(body)
+            assert hashlib.sha256(body).hexdigest() == expected
             return pages, bytes(body)
+        assert type(page["next_offset"]) is int
+        assert page["next_offset"] == len(body) < page["total_bytes"]
         next_cmd = page.get("next_command")
         assert isinstance(next_cmd, str) and next_cmd
         current_words = _extract_quota_subargs(next_cmd)
+        assert int(current_words[current_words.index("--offset") + 1]) == len(body)
+        if selection_ref is not None:
+            assert current_words[current_words.index("--reference-file") + 1] == selection_ref
     raise AssertionError("paging did not terminate within 40 pages")
 
 
@@ -301,7 +331,7 @@ def test_vt_ctx_delivery_01_navigation_envelope_first_read_and_paged_digest_veri
     """VT-CTX-DELIVERY-01: auto/on navigation envelope, first_read_command, --initial-read, and paged digest check."""
     goal_id = "vt-ctx-01"
     narrative = "Preserve exact acceptance evidence and stop boundary. " * 120
-    project_dir, home_dir, _registry, runtime_root, base_args, todo_id = (
+    project_dir, home_dir, runtime_root, base_args, todo_id = (
         _bootstrap_goal_with_claimed_todo(tmp_path, goal_id=goal_id, extra_narrative=narrative)
     )
     lane = ("--goal-id", goal_id, "--agent-id", "vt-agent", "--todo-id", todo_id)
@@ -336,11 +366,6 @@ def test_vt_ctx_delivery_01_navigation_envelope_first_read_and_paged_digest_veri
         page_limit=4500,
     )
     assert len(pages) > 1
-    assert all(
-        page.get("selection_sha256") == pages[0].get("selection_sha256")
-        for page in pages
-        if "selection_sha256" in pages[0]
-    )
     first_values = _decode_selected_values(first_read_bytes.decode("utf-8"))
     assert first_values["/selected_todo/todo_id"] == todo_id
     assert "/goal_boundary" in first_values or any(
@@ -427,14 +452,16 @@ def test_vt_ctx_delivery_02_progressive_select_list_depth_missing_pointer_and_bu
     absent_rt = tmp_path / "absent-runtime"
     base_args = ("--registry", str(absent_reg), "--runtime-root", str(absent_rt))
 
+    stop_condition = "Stop before external writes."
+    zh_note = "保留完整验收证据与边界条件。🧪 " * 140
     payload = {
         "ok": True,
         "goal_id": "vt-ctx-02",
         "goal_boundary": {
-            "stop_condition": "Stop before external writes.",
+            "stop_condition": stop_condition,
             "nested": {"deep_key": "deep-value", "items": ["alpha", "beta"]},
         },
-        "a/b~c": {"zh_note": "保留完整验收证据与边界条件。🧪 " * 140},
+        "a/b~c": {"zh_note": zh_note},
         "large_history": [{"entry": f"historical-{i}-" + ("x" * 120)} for i in range(40)],
     }
     capture_file = tmp_path / "capture.json"
@@ -442,17 +469,10 @@ def test_vt_ctx_delivery_02_progressive_select_list_depth_missing_pointer_and_bu
     capture_file.write_bytes(raw)
     capture_file.chmod(0o600)
     digest = hashlib.sha256(raw).hexdigest()
-    read_prefix = (
-        *base_args,
-        "quota",
-        "context-read",
-        "--capture-file",
-        str(capture_file),
-        "--capture-sha256",
-        digest,
-    )
+    reader = ("quota", "context-read", "--capture-file", str(capture_file), "--capture-sha256", digest)
+    read_prefix = (*base_args, *reader)
 
-    # 1. `--list` and `--list-depth 2` discover structure without dumping heavy leaf arrays.
+    # `--list` and `--list-depth 2` discover structure without dumping heavy leaf arrays.
     rc_list, list_out, proc_list = _run_json(
         *read_prefix, "--list", "--list-depth", "2", cwd=tmp_path, home_dir=home_dir
     )
@@ -464,23 +484,7 @@ def test_vt_ctx_delivery_02_progressive_select_list_depth_missing_pointer_and_bu
     assert "/goal_boundary" in field_pointers
     assert "/a~1b~0c" in field_pointers
 
-    # 2. Multi-pointer `--select` batch with RFC 6901 escaped token returns exact values under tight budget.
-    budget = 3000
-    select_cmd = (
-        f"loopx quota context-read --capture-file {shlex.quote(str(capture_file))} "
-        f"--capture-sha256 {digest} --select /goal_boundary/stop_condition "
-        f"--select /a~1b~0c/zh_note"
-    )
-    pages, sel_bytes = _follow_pages(
-        base_args, select_cmd, cwd=tmp_path, home_dir=home_dir, page_limit=budget
-    )
-    assert len(pages) > 1
-    sel_values = _decode_selected_values(sel_bytes.decode("utf-8"))
-    assert sel_values["/goal_boundary/stop_condition"] == "Stop before external writes."
-    assert sel_values["/a~1b~0c/zh_note"] == payload["a/b~c"]["zh_note"]
-    assert "historical-0-" not in sel_bytes.decode("utf-8")
-
-    # 3. Missing-pointer fail-closed batch rejection (valid + missing -> rejects entire batch).
+    # A missing pointer rejects the whole batch, including its valid sibling.
     rc_miss, miss_out, _ = _run_json(
         *read_prefix,
         "--select",
@@ -493,8 +497,37 @@ def test_vt_ctx_delivery_02_progressive_select_list_depth_missing_pointer_and_bu
     assert rc_miss != 0
     assert miss_out["ok"] is False
     assert "content" not in miss_out
+    assert miss_out["error_kind"] == "request_rejected"
+    assert miss_out["diagnostic_code"] == "context_selection_missing_pointer"
+    assert stop_condition not in json.dumps(miss_out)
 
-    # 4. Ambiguous `--initial-read` combined with `--select` or `--list` fails closed.
+    # Follow the emitted command against the same capture, then retry a discovered pointer.
+    recovery = _extract_quota_subargs(miss_out["recovery_command"])
+    assert recovery[:2] == ["quota", "context-read"] and "--list" in recovery
+    assert recovery[recovery.index("--capture-file") + 1] == str(capture_file)
+    assert recovery[recovery.index("--capture-sha256") + 1] == digest
+    assert recovery[recovery.index("--offset") + 1] == "0"
+    _, listing = _follow_pages(base_args, miss_out["recovery_command"], cwd=tmp_path, home_dir=home_dir)
+    (parent,) = json.loads(listing)["selections"]
+    assert parent["pointer"] == "/goal_boundary"
+    assert stop_condition.encode() not in listing
+    pointer = next(
+        row["pointer"] for row in parent["fields"] if row["pointer"] == "/goal_boundary/stop_condition"
+    )
+
+    # Multi-pointer `--select` batch with RFC 6901 escaped token returns exact values under tight budget.
+    budget = 3000
+    select_cmd = shlex.join([*reader, "--select", pointer, "--select", "/a~1b~0c/zh_note"])
+    pages, sel_bytes = _follow_pages(
+        base_args, select_cmd, cwd=tmp_path, home_dir=home_dir, page_limit=budget
+    )
+    assert len(pages) > 1
+    sel_values = _decode_selected_values(sel_bytes.decode("utf-8"))
+    assert sel_values["/goal_boundary/stop_condition"] == stop_condition
+    assert sel_values["/a~1b~0c/zh_note"] == zh_note
+    assert "historical-0-" not in sel_bytes.decode("utf-8")
+
+    # Ambiguous `--initial-read` combined with `--select` or `--list` fails closed.
     for extra_flags in (("--initial-read", "--select", "/goal_boundary"), ("--initial-read", "--list")):
         rc_amb, amb_out, _ = _run_json(
             *read_prefix, *extra_flags, cwd=tmp_path, home_dir=home_dir
@@ -505,13 +538,60 @@ def test_vt_ctx_delivery_02_progressive_select_list_depth_missing_pointer_and_bu
     assert not absent_reg.exists() and not absent_rt.exists()
 
 
+def _settle_context_turn(
+    base_args: tuple[str, ...],
+    turn_id: str,
+    *,
+    goal_id: str,
+    todo_id: str,
+    project_dir: Path,
+    home_dir: Path,
+) -> None:
+    """Read the current lease just before settlement, including after a Todo update."""
+    rc_lease, lease_info, _ = _run_json(
+        *base_args, "task-lease", "inspect", "--goal-id", goal_id, "--todo-id", todo_id,
+        cwd=project_dir, home_dir=home_dir,
+    )
+    assert rc_lease == 0 and lease_info["ok"] is True
+    lease = lease_info["lease"]
+    rc_settle, settled, p_settle = _run_json(
+        *base_args,
+        "refresh-state",
+        "--goal-id", goal_id, "--agent-id", "vt-agent", "--todo-id", todo_id,
+        "--turn-instance-id",
+        turn_id,
+        "--classification",
+        "validated_progress",
+        "--delivery-batch-scale",
+        "implementation",
+        "--delivery-outcome",
+        "outcome_progress",
+        "--delivery-boundary",
+        "in_flight_continuation",
+        "--task-lease-idempotency-key",
+        str(lease["idempotency_key"]),
+        "--task-lease-expected-version",
+        str(lease["version"]),
+        "--no-global-sync",
+        "--suppress-external-sinks",
+        "--settle-turn",
+        "--settlement-receipt",
+        cwd=project_dir,
+        home_dir=home_dir,
+    )
+    assert rc_settle == 0 and settled["settlement_progress"]["state"] == "settled", (
+        settled,
+        p_settle.stderr,
+    )
+
+
 def test_vt_ctx_delivery_03_capture_retention_delta_delivery_and_compaction_recovery(
     tmp_path: Path,
 ) -> None:
     """VT-CTX-DELIVERY-03: Capture retention, native delta baseline vs full fallback, and compaction recovery."""
     goal_id = "vt-ctx-03"
     narrative = "Keep cumulative acceptance rules and stop conditions verbatim.\n" * 120
-    project_dir, home_dir, _registry, runtime_root, base_args, todo_id = (
+    project_dir, home_dir, runtime_root, base_args, todo_id = (
         _bootstrap_goal_with_claimed_todo(tmp_path, goal_id=goal_id, extra_narrative=narrative)
     )
     lane = ("--goal-id", goal_id, "--agent-id", "vt-agent", "--todo-id", todo_id)
@@ -572,40 +652,8 @@ def test_vt_ctx_delivery_03_capture_retention_delta_delivery_and_compaction_reco
     assert unrelated_note.read_text(encoding="utf-8") == "owner notes\n"
 
     # Settle Turn 1 via real CLI refresh-state --settle-turn --settlement-receipt.
-    rc_lease, lease_info, _ = _run_json(
-        *base_args, "task-lease", "inspect", "--goal-id", goal_id, "--todo-id", todo_id,
-        cwd=project_dir, home_dir=home_dir,
-    )
-    assert rc_lease == 0 and lease_info["ok"] is True
-    lease = lease_info["lease"]
-    rc_settle, settled, p_settle = _run_json(
-        *base_args,
-        "refresh-state",
-        *lane,
-        "--turn-instance-id",
-        "vt-ret-1",
-        "--classification",
-        "validated_progress",
-        "--delivery-batch-scale",
-        "implementation",
-        "--delivery-outcome",
-        "outcome_progress",
-        "--delivery-boundary",
-        "in_flight_continuation",
-        "--task-lease-idempotency-key",
-        str(lease["idempotency_key"]),
-        "--task-lease-expected-version",
-        str(lease["version"]),
-        "--no-global-sync",
-        "--suppress-external-sinks",
-        "--settle-turn",
-        "--settlement-receipt",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_settle == 0 and settled["settlement_progress"]["state"] == "settled", (
-        settled,
-        p_settle.stderr,
+    _settle_context_turn(
+        base_args, "vt-ret-1", goal_id=goal_id, todo_id=todo_id, project_dir=project_dir, home_dir=home_dir
     )
 
     rc3, guard3, p3 = _run_json(
@@ -627,7 +675,7 @@ def test_vt_ctx_delivery_03_capture_retention_delta_delivery_and_compaction_reco
 
     # 2. Native delta-delivery baseline vs full fallback & PostCompact same-turn recovery.
     delta_goal = "vt-ctx-03-delta"
-    delta_proj, delta_home, _delta_reg, delta_rt, delta_base, delta_todo = (
+    delta_proj, delta_home, delta_rt, delta_base, delta_todo = (
         _bootstrap_goal_with_claimed_todo(
             tmp_path / "delta-lane", goal_id=delta_goal, extra_narrative=narrative
         )
@@ -758,38 +806,9 @@ def test_vt_ctx_delivery_03_capture_retention_delta_delivery_and_compaction_reco
         assert proc_hook.returncode == 0, proc_hook.stderr
 
     # Settle Turn A so Turn B runs cleanly in normal_run rather than unsettled recovery.
-    rc_dl, dl_info, _ = _run_json(
-        *delta_base, "task-lease", "inspect", "--goal-id", delta_goal, "--todo-id", delta_todo,
-        cwd=delta_proj, home_dir=delta_home,
+    _settle_context_turn(
+        delta_base, "vt-delta-a", goal_id=delta_goal, todo_id=delta_todo, project_dir=delta_proj, home_dir=delta_home
     )
-    assert rc_dl == 0 and dl_info["ok"] is True
-    dl_lease = dl_info["lease"]
-    rc_ds, ds_out, p_ds = _run_json(
-        *delta_base,
-        "refresh-state",
-        *delta_lane,
-        "--turn-instance-id",
-        "vt-delta-a",
-        "--classification",
-        "validated_progress",
-        "--delivery-batch-scale",
-        "implementation",
-        "--delivery-outcome",
-        "outcome_progress",
-        "--delivery-boundary",
-        "in_flight_continuation",
-        "--task-lease-idempotency-key",
-        str(dl_lease["idempotency_key"]),
-        "--task-lease-expected-version",
-        str(dl_lease["version"]),
-        "--no-global-sync",
-        "--suppress-external-sinks",
-        "--settle-turn",
-        "--settlement-receipt",
-        cwd=delta_proj,
-        home_dir=delta_home,
-    )
-    assert rc_ds == 0 and ds_out["settlement_progress"]["state"] == "settled", (ds_out, p_ds.stderr)
 
     # Warm Turn B in same session uses delta mode + reuses previously observed long note.
     rc_b, view_b, proc_b = _run_json(
