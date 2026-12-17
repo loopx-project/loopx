@@ -149,6 +149,35 @@ def test_the_bind_refusal_names_a_repair_command_the_cli_accepts(served):
     )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the Workbench session shim is a POSIX shell script")
+def test_shim_bare_global_registry_pins_status_and_writes_to_its_cwd(served, tmp_path):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "shimmed")
+    repo_root = Path(__file__).resolve().parents[1]
+    shim = repo_root / "apps/workbench/packages/daemon/bin/loopx"
+    home = tmp_path / "shim-home"
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), PYTHONPATH=str(repo_root), LOOPX_USAGE_PING="0",
+               LOOPX_WORKBENCH_LOOPX_CMD=f"{sys.executable} -m loopx.cli",
+               LOOPX_WORKBENCH_LOOPX_CWD=str(runtime),
+               LOOPX_WORKBENCH_LOOPX_REGISTRY="registry.global.json")
+
+    def run(*args: str):
+        return subprocess.run([str(shim), *args], cwd=project, env=env, text=True,
+                              capture_output=True, timeout=120)
+
+    status = run("--format", "json", "status", "--goal-id", "shimmed")
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert "shimmed" in status.stdout
+    published = run("--format", "json", "publish-goal-route", "--goal-id", "shimmed", "--execute")
+    assert published.returncode == 0, published.stdout + published.stderr
+    payload = json.loads(published.stdout[published.stdout.index("{"):])
+    assert payload["ok"] is True and payload["routed_goal_ids"] == ["shimmed"], payload
+    assert entry(served_registry, "shimmed")["source_registry"] == str(
+        (project / ".loopx" / "registry.json").resolve()
+    )
+
+
 def test_without_goal_ids_every_unrouted_goal_is_selected_once(served):
     served_registry, project, runtime = served
     for goal_id in ("first", "second"):

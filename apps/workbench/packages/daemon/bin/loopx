@@ -7,7 +7,7 @@ registry=${LOOPX_WORKBENCH_LOOPX_REGISTRY:-}
 if [ -n "$registry" ]; then
   set -- --registry "$registry" "$@"
   case "$registry" in
-    */registry.global.json) set -- --runtime-root "$(dirname "$registry")" "$@" ;;
+    */registry.global.json|registry.global.json) set -- --runtime-root "$(dirname "$registry")" "$@" ;;
   esac
 fi
 cmd=${LOOPX_WORKBENCH_LOOPX_CMD:-}

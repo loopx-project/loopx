@@ -36,6 +36,12 @@ test('with a configured Core, `loopx` runs that Core against the Workbench regis
   const project = spawnSync(shim, ['todo', 'list'], { encoding: 'utf8',
     env: { ...core, LOOPX_WORKBENCH_LOOPX_REGISTRY: join(root, 'proj', '.loopx', 'registry.json') } });
   assert.equal(project.stdout, `core cwd=${join(root, 'core')}\ncore argv=--registry ${join(root, 'proj', '.loopx', 'registry.json')} todo list\n`);
+  const bareGlobal = spawnSync(shim, ['status'], { encoding: 'utf8', env: {
+    ...core, LOOPX_WORKBENCH_LOOPX_CWD: join(root, 'rt'), LOOPX_WORKBENCH_LOOPX_REGISTRY: 'registry.global.json',
+  } });
+  assert.equal(bareGlobal.status, 0);
+  assert.equal(bareGlobal.stdout,
+    `core cwd=${join(root, 'rt')}\ncore argv=--runtime-root . --registry registry.global.json status\n`);
 });
 
 test('without a Core, the next `loopx` on PATH answers and this file is not selected again', options, () => {
