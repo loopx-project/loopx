@@ -35,13 +35,26 @@ def _snapshot(name, source, coordinator, budget, members):
     return {"id": digest, **payload}
 
 
-def _load(path: Path) -> list[dict]:
+def _lesson_key(item, member) -> str:
+    """The same method is shared only across matching named squad, member and role."""
+    return hashlib.sha256(json.dumps([item["name"], member], sort_keys=True).encode()).hexdigest()
+
+
+def _present(items, paused):
+    rows = []
+    for item in items:
+        disabled = sorted(m["agent_id"] for m in item["members"] if m["lesson"] and _lesson_key(item, m) in paused)
+        rows.append({**item, "paused_agents": disabled} if disabled else item)
+    return rows
+
+
+def _load(path: Path) -> tuple[list[dict], set[str]]:
     if not path.exists():
-        return []
+        return [], set()
     if path.stat().st_size > 1_000_000:
         raise ValueError("squad library too large")
     record = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(record, dict) or record.get("version") != 1:
+    if not isinstance(record, dict) or record.get("version") not in (1, 2):
         raise ValueError("invalid squad library")
     items = record.get("items")
     if not isinstance(items, list) or len(items) > 20:
@@ -52,7 +65,11 @@ def _load(path: Path) -> list[dict]:
             item.get("budget"), item.get("members"),
         ):
             raise ValueError("invalid squad revision")
-    return items
+    raw = record.get("paused") if record["version"] == 2 else []
+    known = {_lesson_key(s, m) for s in items for m in s["members"] if m["lesson"]}
+    if not isinstance(raw, list) or not all(isinstance(key, str) and key in known for key in raw):
+        raise ValueError("invalid paused lessons")
+    return items, set(raw)
 
 
 def _check_members(item, directory):
@@ -64,33 +81,56 @@ def library(root: Path, body, *, source, settings, directory=None):
     path = root / "steward-squads.json"
     operation = body["operation"]
     with exclusive_file_lock(path):
-        items = _load(path)
+        items, paused = _load(path)
         if operation == "list_squads" and set(body) == {"operation"}:
-            return items
+            return _present(items, paused)
         if operation == "save_squad" and set(body) == {"operation", "name", "members"}:
             item = _snapshot(body["name"], source, settings.get("agent_id"),
                              settings.get("token_budget"), body["members"])
             _check_members(item, directory)
             if item in items:
-                return items
+                return _present(items, paused)
             if len(items) >= 20:
                 raise ValueError("squad library is full")
             items.insert(0, item)
+        elif operation == "set_lesson_paused" and set(body) == {"operation", "squad_id", "agent_id", "paused"}:
+            item = next((s for s in items if s["id"] == body["squad_id"]), None)
+            if not item or type(body["paused"]) is not bool:
+                raise ValueError("invalid squad lesson selection")
+            member = next((m for m in item["members"] if m["agent_id"] == body["agent_id"]), None)
+            if not member or not member["lesson"]:
+                raise ValueError("no lesson for this member")
+            key = _lesson_key(item, member)
+            if body["paused"]:
+                paused.add(key)
+            else:
+                paused.discard(key)
         elif operation == "delete_squad" and set(body) == {"operation", "squad_id"}:
             items = [item for item in items if item["id"] != body["squad_id"]]
         else:
             raise ValueError("invalid squad operation")
-        if len(json.dumps(items, ensure_ascii=False).encode()) > 990_000:
+        paused.intersection_update(_lesson_key(s, m) for s in items for m in s["members"] if m["lesson"])
+        record = {"version": 2, "items": items, "paused": sorted(paused)} if paused else {"version": 1, "items": items}
+        if len(json.dumps(record, ensure_ascii=False).encode()) > 999_900:
             raise ValueError("squad library too large")
-        write_json_atomic(path, {"version": 1, "items": items}, mode=0o600, directory_mode=0o700, indent=None)
-        return items
+        write_json_atomic(path, record, mode=0o600, directory_mode=0o700, indent=None)
+        return _present(items, paused)
 
 
-def for_start(root: Path, squad_id, settings, prior, directory):
-    item = next((row for row in _load(root / "steward-squads.json") if row["id"] == squad_id), None)
+def for_start(root: Path, squad_id, settings, prior, directory, *, paused_agents):
+    items, paused = _load(root / "steward-squads.json")
+    item = next((row for row in _present(items, paused) if row["id"] == squad_id), None)
     if not item or item["coordinator"] != settings["agent_id"]:
         raise ValueError("squad unavailable for this coordinator")
     if prior.get("agent_id") != settings["agent_id"] or prior.get("config_digest") != settings["config_digest"]:
         raise ValueError("execution bindings changed; configure and review the current members")
     _check_members(item, directory)
+    # The caller attests to a preview. Only the library determines which text is sent.
+    disabled = item.get("paused_agents", [])
+    if paused_agents != disabled:
+        raise ValueError("lesson selection changed; reload the template before starting")
+    if disabled:
+        return {**item, "members": [
+            {**m, "lesson": ""} if m["agent_id"] in disabled else m for m in item["members"]
+        ]}
     return item

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 import os
 
+from .codex_goal import parse_native_goal_command
 from ..codex_app_thread_activity import indexed_active_codex_rollout
 from ..control_plane.collaboration.delegation_results import operation_brief
 from ..control_plane.collaboration.inbox import _read_file
@@ -161,17 +162,21 @@ def _run(mode, session, turn, squad):
         if len(rows) == 1:
             info = _member(service, rows[0], session, turn, lessons[agent], start, end)
         info["role"] = m["role"]
-        info["lesson"] = _digest(lessons[agent])[:12] if lessons[agent] else None
+        info["lesson"] = _digest(lessons[agent]) if lessons[agent] else None
         info["operations"] = len(rows)
         members.append(info)
     usage = None
     if turn.get("upstream_turn_id"):
         usage = _usage(session.get("codex_home"), session.get("upstream_thread_id"), start, end,
                        expected_turn=turn["upstream_turn_id"])
+    command = parse_native_goal_command(turn["message"])
+    if not command or command.operation != "start" or not command.objective:
+        raise ValueError("missing squad objective")
     return {
+        "task": _digest(command.objective),
         "id": _digest([session["session_id"],turn["turn_id"]]),
         "goal": session["goal_id"], "started": turn["started_at"], "seconds": round(end - start, 2),
-        "version": squad["id"][:12], "lead": usage, "budget_used": native.get("tokensUsed"),
+        "version": squad["id"], "lead": usage, "budget_used": native.get("tokensUsed"),
         "basis": _digest([turn["message"], settings["agent_id"], session.get("agent_model_id"),
                           session.get("agent_reasoning_effort"), sorted((m["agent_id"], m["role"]) for m in squad["members"])]),
         "members": members,

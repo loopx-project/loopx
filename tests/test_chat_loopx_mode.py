@@ -678,3 +678,36 @@ def test_squad_does_not_follow_changed_goal_bindings(mode):
     first = apply(mode, "start", squad_id=saved["id"])
     assert apply(mode, "start", squad_id=saved["id"])["turn_id"] == first["turn_id"]
     assert len(calls) == 1
+
+
+def test_paused_method_is_omitted_only_from_new_starts_and_restores_without_rewriting_history(mode):
+    service, sid, repo, settings, calls = mode
+    apply(mode, "configure", settings=settings)
+
+    def library(action, **kw):
+        return service.apply(sid, {"operation":action, **kw}, work_dir=repo, objective="unused")["squads"]
+
+    member = {"agent_id":"reviewer", "role":"QA", "lesson":"Take a midpoint"}
+    saved, = library("save_squad", name="QA", members=[member])
+    command = {"squad_id":saved["id"], "agent_id":"reviewer"}
+    with pytest.raises(ValueError):
+        library("set_lesson_paused", **command, paused="yes")
+    with pytest.raises(ValueError):
+        library("set_lesson_paused", **{**command, "agent_id":"unknown"}, paused=True)
+    paused, = library("set_lesson_paused", **command, paused=True)
+    assert paused["paused_agents"] == ["reviewer"]
+    assert paused["id"] == saved["id"] and paused["members"] == saved["members"]
+    assert library("set_lesson_paused", **command, paused=True) == [paused]
+    with pytest.raises(ValueError, match="lesson selection"):
+        apply(mode,"start",squad_id=saved["id"])
+    assert not calls
+    updated, original = library("save_squad", name="QA", members=[{**member, "lesson":"Use a new method"}])
+    assert not updated.get("paused_agents") and original == paused
+    first = apply(mode,"start",squad_id=saved["id"],paused_agents=["reviewer"])
+    snapshot = calls[0]["loopx_request"]["squad"]
+    assert snapshot["members"] == [{**member, "lesson":""}]
+    assert library("set_lesson_paused", **command, paused=False)[1] == saved
+    assert apply(mode,"start",squad_id=saved["id"],paused_agents=["reviewer"])["turn_id"] == first["turn_id"]
+    with pytest.raises(ValueError, match="identity conflict"):
+        apply(mode,"start",squad_id=saved["id"])
+    assert snapshot["members"][0]["lesson"] == "" and len(calls) == 1

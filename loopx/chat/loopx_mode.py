@@ -378,7 +378,7 @@ class ChatLoopXMode:
             from .squad_performance import performance
 
             return performance(self, self._session(session_id))
-        if body.get("operation") in {"list_squads", "save_squad", "delete_squad"}:
+        if body.get("operation") in {"list_squads", "save_squad", "delete_squad", "set_lesson_paused"}:
             with self._lock(session_id):
                 session = self._session(session_id)
                 settings = (session.get("loopx_mode") or {}).get("settings") or {}
@@ -421,8 +421,11 @@ class ChatLoopXMode:
             "message",
             "delivery_mode",
             "squad_id",
+            "paused_agents",
         }:
             raise ValueError("unknown LoopX mode input")
+        if "paused_agents" in body and ("squad_id" not in body or not isinstance(body["paused_agents"], list)):
+            raise ValueError("invalid squad lesson selection")
         if "squad_id" in body and (body.get("operation") != "start" or not isinstance(body["squad_id"], str)):
             raise ValueError("squad selection requires a new start")
         if body.get("operation") not in OWNER_OPERATIONS:
@@ -447,6 +450,7 @@ class ChatLoopXMode:
                         not isinstance(expected, dict)
                         or prior_request.get("operation") != operation
                         or (prior_request.get("squad") or {}).get("id") != body.get("squad_id")
+                        or (prior_request.get("squad") or {}).get("paused_agents", []) != body.get("paused_agents", [])
                         or not existing.get("loopx_execution")
                         or any(
                             expected.get(k) != prior_settings.get(k)
@@ -543,7 +547,10 @@ class ChatLoopXMode:
             )
             request = {"operation": operation, "settings": settings}
             if "squad_id" in body:
-                request["squad"] = squads.for_start(self.store.root, body["squad_id"], settings, prior, directory)
+                request["squad"] = squads.for_start(
+                    self.store.root, body["squad_id"], settings, prior, directory,
+                    paused_agents=body.get("paused_agents", []),
+                )
             new_mode = {**mode, "settings": settings, "members": directory["bindings"]}
             if operation == "start":
                 new_mode.pop("squad_name", None)
