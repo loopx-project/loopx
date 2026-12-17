@@ -18,7 +18,7 @@ from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .host_failure import record_failed_host_stage_journal
 from .recovery import (
     CliStartReplay, TurnRecoveryAssessment, accept_recovered_host_result,
-    assess_existing_turn_recovery, assess_locked_turn_recovery,
+    assess_existing_turn_recovery, assess_locked_turn_recovery, host_attempt_requirements,
 )
 from .session_recovery import SessionBindingResolver
 from .transaction import TRANSACTION_PHASES
@@ -334,6 +334,15 @@ def assess_host_recovery(
 
     witness = None
 
+    def probe_dispatch():
+        if host_recovery is None or not explicit_replay:
+            return None
+        return recover_host_candidate(
+            journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
+            binding=journal.get("host_dispatch_capture"), argv=["codex-cli"], descriptor=host_recovery,
+            project=project, timeout_seconds=timeout_seconds, codex=True,
+        )
+
     def recover_original_result() -> bool:
         nonlocal witness
         if host_recovery is not None and isinstance(host_runner, LaunchFinalizingHostRunner):
@@ -341,11 +350,7 @@ def assess_host_recovery(
                     or "host_result" in journal
                     or journal.get("host") != {"executable": "built-in", "kind": "codex-cli"}):
                 return False
-            witness = recover_host_candidate(
-                journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
-                binding=journal.get("host_dispatch_capture"), argv=["codex-cli"], descriptor=host_recovery,
-                project=project, timeout_seconds=timeout_seconds, codex=True,
-            )
+            witness = probe_dispatch()
             if witness is None or "candidate" not in witness:
                 return False
             if goal_admission is not None:
@@ -389,6 +394,16 @@ def assess_host_recovery(
         session_binding_resolver=session_binding_resolver,
         recover_original_result=(lambda: False) if cli_start_replay is not None else recover_original_result,
     )
+    # A returned but invalid result can follow a real side effect. Only
+    # redispatch needs a witness, never validation or settlement alone.
+    if (retry_failed and not original_result_recovered
+            and assessment.decision.get("action") == "continue"
+            and journal.get("status") == "failed" and "host_dispatch_capture" in journal
+            and journal.get("host") == {"executable": "built-in", "kind": "codex-cli"}
+            and host_attempt_requirements(journal)[0]):
+        proof = probe_dispatch()
+        if proof is None or "candidate" in proof:
+            raise ValueError("Retry requires proof that the original Codex dispatch stopped without effects")
     if (assessment.decision.get("reason") == "host_outcome_unknown" and retry_failed
             and witness is not None and "candidate" not in witness):
         # Reuse failed-attempt policy, identity and retry limits. Do

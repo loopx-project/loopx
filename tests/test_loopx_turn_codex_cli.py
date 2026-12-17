@@ -452,6 +452,9 @@ if os.environ.get("FAKE_CODEX_CHILD_MARKER"):
     ])
     while not pathlib.Path(marker).exists():
         time.sleep(.01)
+if os.environ.get("FAKE_CODEX_EFFECT_LOG"):
+    with open(os.environ["FAKE_CODEX_EFFECT_LOG"], "a") as stream:
+        stream.write("X")
 if os.environ.get("FAKE_CODEX_SLEEP"):
     if interrupted.wait(float(os.environ["FAKE_CODEX_SLEEP"])):
         _send({
@@ -2561,7 +2564,8 @@ def test_codex_runtime_exit_pins_retry_to_opened_session(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name != "posix", reason="private dispatch requires POSIX ownership")
 @pytest.mark.parametrize("effects_absent", [False, True])
-def test_direct_timeout_retries_only_after_effect_free_probe(tmp_path, monkeypatch, effects_absent):
+@pytest.mark.parametrize("failure", ["timeout", "contract"])
+def test_direct_retry_requires_effect_free_probe(tmp_path, monkeypatch, effects_absent, failure):
     import io
     from contextlib import redirect_stdout
 
@@ -2573,7 +2577,15 @@ def test_direct_timeout_retries_only_after_effect_free_probe(tmp_path, monkeypat
     project, runtime, registry = _write_live_fixture(tmp_path, provider="sqlite")
     executable, log = _fake_codex(tmp_path)
     monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
-    monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
+    effect = tmp_path / "effect"
+    if failure == "contract":
+        monkeypatch.setenv("FAKE_CODEX_RESULT_FIELDS", json.dumps({
+            "result_kind": "validated_completion", "work_evidence": [],
+        }))
+        if not effects_absent:
+            monkeypatch.setenv("FAKE_CODEX_EFFECT_LOG", str(effect))
+    else:
+        monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
     checked = tmp_path / "checked"
     probe = f"""
 import hashlib, json, sys
@@ -2604,7 +2616,11 @@ print(json.dumps(dict(dispatch_sha256=hashlib.sha256(data).hexdigest(),
     original = _turn_journal(runtime)
     assert original.get("host_dispatch_capture"), first.get("reason")
     assert len(log.read_text().splitlines()) == 1
-    monkeypatch.delenv("FAKE_CODEX_SLEEP")
+    if failure == "contract":
+        assert original["status"] == "failed"
+        monkeypatch.delenv("FAKE_CODEX_RESULT_FIELDS")
+    else:
+        monkeypatch.delenv("FAKE_CODEX_SLEEP")
     code, retry = invoke("--resume-turn-key", original["turn_key"], "--retry-failed-turn")
     assert checked.exists(), retry
     if effects_absent:
@@ -2616,5 +2632,9 @@ print(json.dumps(dict(dispatch_sha256=hashlib.sha256(data).hexdigest(),
         assert retry["quota_slot_spend_count"] == 1
         return
     assert code != 0 and not retry["effects"]["quota_spent"] and not retry["effects"]["state_written"]
-    assert original["status"] == "in_progress" and _turn_journal(runtime) == original
+    assert _turn_journal(runtime) == original
+    if failure == "contract":
+        assert effect.read_text() == "X"
+    else:
+        assert original["status"] == "in_progress"
     assert len(log.read_text().splitlines()) == 1
