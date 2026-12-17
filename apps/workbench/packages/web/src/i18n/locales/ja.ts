@@ -2352,6 +2352,7 @@ export const ja: Messages = {
   'composer.queueFailed': (error: string) => `送信失敗：${error}`,
   'composer.queued': 'キュー内のメッセージ',
   'composer.queue': 'キュー',
+  'composer.queueCount': (n: number) => `${n} 件の送信待ちメッセージ`,
   'composer.modelQueue': 'モデルキュー',
   'composer.modelQueueWaiting': 'モデルの空きを待機中',
   'composer.modelQueuePosition': (position: number) => `待機位置：${position} 番目`,

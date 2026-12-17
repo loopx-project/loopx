@@ -2354,6 +2354,7 @@ export const zh = {
   'composer.queueFailed': (error: string) => `发送失败：${error}`,
   'composer.queued': '排队中的消息',
   'composer.queue': '排队',
+  'composer.queueCount': (n: number) => `${n} 条排队消息`,
   'composer.modelQueue': '模型排队',
   'composer.modelQueueWaiting': '正在等待模型空闲',
   'composer.modelQueuePosition': (position: number) => `排队位置：第 ${position} 位`,

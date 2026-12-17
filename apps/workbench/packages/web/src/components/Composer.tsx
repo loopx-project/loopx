@@ -443,6 +443,13 @@ export function Composer({
   // Waiting messages being taken back into the box, hidden before the thread list catches up.
   const [taking, setTaking] = useState<string[]>([]);
   const queued = useMemo(() => taking.length ? queuedProp.filter(q => !taking.includes(q.id)) : queuedProp, [queuedProp, taking]);
+  // On a phone several waiting rows can take over the space reserved for the conversation. They
+  // start as one summary row; a failed message keeps the list open because its recovery is urgent.
+  const [queueOpen, setQueueOpen] = useState(false);
+  useEffect(() => { setQueueOpen(false); }, [draftKey]);
+  useEffect(() => { if (queued.length <= 1) setQueueOpen(false); }, [queued.length]);
+  const queueHasError = queued.some(q => q.error);
+  const compactQueue = narrow && queued.length > 1 && !queueHasError;
   useEffect(() => {
     setTaking(current => current.length && current.some(id => !queuedProp.some(q => q.id === id)) ? current.filter(id => queuedProp.some(q => q.id === id)) : current);
   }, [queuedProp]);
@@ -1511,8 +1518,14 @@ export function Composer({
           )}
 
           {queued.length > 0 && (
-            <div className="queue" aria-label={t('composer.queued')}>
-              {queued.map((q) => (
+            <div className={`queue${narrow && queued.length > 1 && (queueOpen || queueHasError) ? ' queue-expanded' : ''}`} aria-label={t('composer.queued')}>
+              {compactQueue && (
+                <button type="button" className="queue-summary" aria-expanded={queueOpen} onClick={() => setQueueOpen((open) => !open)}>
+                  <span className="queue-text">{t('composer.queueCount', queued.length)}</span>
+                  <IconChevron size={14} open={queueOpen} />
+                </button>
+              )}
+              {(!compactQueue || queueOpen) && queued.map((q) => (
                 <div key={q.id} className="queue-entry">
                 <div className="queue-item">
                   <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.error ? 'composer.notSent' : 'composer.queue')}</span>
