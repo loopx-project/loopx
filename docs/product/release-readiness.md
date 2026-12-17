@@ -1392,6 +1392,13 @@ path, and canary route rather than as a user-facing release baseline.
   ([Published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.2),
   [Versioned upgrade guide](https://github.com/loopx-project/loopx/blob/v2.4.2/docs/product/releases/v2.4.2.md#upgrade)).
 
+- `v2.4.3` shipped on 2026-12-15 UTC at
+  `268adb7e46a9cb8a668a7813d721bacc56714e7a`.
+  The tag and `stable` resolved to this commit at promotion. Verification covered
+  all 17 release assets, a fresh installation and an upgrade from `v2.4.2`.
+  See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)
+  and [Workbench installation options](releases/v2.4.3.md#install-and-update).
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 

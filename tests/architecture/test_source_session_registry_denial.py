@@ -39,10 +39,8 @@ DIRECT_LOADER_ALLOWLIST = {
     "loopx/cli_commands/registry_authority_read.py",
     "loopx/configure_goal.py",
     "loopx/control_plane/collaboration/goal_instance_scope.py",
-    "loopx/control_plane/collaboration/links.py",
     "loopx/control_plane/collaboration/peers.py",
     "loopx/control_plane/collaboration/request_control_source.py",
-    "loopx/control_plane/collaboration/request_amendment.py",
     "loopx/presentation/request_control_api.py",
     "loopx/control_plane/collaboration/source_grant_observation.py",
     "loopx/control_plane/goals/first_party_host_admission.py",
@@ -64,7 +62,6 @@ DIRECT_LOADER_ALLOWLIST = {
 # Storage-location readers grant no runtime action. Exceptions name the exact
 # functions; another direct loader in any listed module must still fail.
 METADATA_READER_FUNCTIONS = {
-    "loopx/control_plane/collaboration/links.py": {"_request_todos"},
     "loopx/runtime.py": {"_archive_source_goal_refs"},
     "loopx/capabilities/native_chat/project_context.py": {"coordination_runtime_root"},
     "loopx/capabilities/native_chat/steward_commands.py": {"native_goal_source"},
@@ -113,16 +110,6 @@ def _assert_recreation_reader_is_location_only(tree: ast.Module) -> None:
     assert {node.func.id for node in guard_calls} == {
         "shadow_maintenance_lock_target", "_canonical_runtime_root",
     }
-
-
-def test_linked_todos_read_only_the_registry_root() -> None:
-    # The registry locates the store. Exact GoalRef and canonical storage own Todo reads.
-    source = (REPO_ROOT / "loopx/control_plane/collaboration/links.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    loaders = [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "load_project_registry"]
-    assert len(loaders) == 1
-    expected = ast.parse('load_project_registry(scope.registry_path).get("common_runtime_root")', mode="eval").body
-    assert any(ast.dump(node) == ast.dump(expected) for node in ast.walk(tree) if isinstance(node, ast.Call))
 
 
 def test_direct_project_registry_loaders_have_source_session_denial() -> None:
@@ -174,7 +161,6 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
     metadata_readers = {
         **METADATA_READER_FUNCTIONS,
         "loopx/control_plane/collaboration/request_control_source.py": {"_locked_request"},
-        "loopx/control_plane/collaboration/request_amendment.py": {"_root"},
         "loopx/presentation/request_control_api.py": {"_request_control_source"},
         "loopx/chat_server.py": {"serve_chat"},
         "loopx/presentation/goal_direction_api.py": {"_direction_route"},
@@ -316,3 +302,21 @@ def test_cold_snapshot_rejects_routed_source_session_registry(tmp_path: Path) ->
             tmp_path / "runtime",
             source_registry,
         )
+
+
+def test_registered_request_root_rejects_unregistered_storage(tmp_path: Path) -> None:
+    import json
+
+    from loopx.control_plane.collaboration.goal_instance_scope import registered_request_root
+
+    registry = tmp_path / "registry.json"
+    root = tmp_path / "runtime"
+    registry.write_text(json.dumps({"common_runtime_root": str(root)}), encoding="utf-8")
+    assert registered_request_root(registry, None) == root.resolve()
+    assert registered_request_root(registry, root) == root.resolve()
+    with pytest.raises(ValueError, match="runtime differs"):
+        registered_request_root(registry, tmp_path / "other")
+
+    registry.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="registered runtime root"):
+        registered_request_root(registry, root)

@@ -799,6 +799,69 @@ def test_original_monitor_recovers_only_the_known_pre_poll_rejection_once(stewar
     assert spent_slots(monitor, actor) == used and capture.read_bytes() == calls
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("chained", [False, True])
+def test_rejected_poll_reuses_the_due_watch_after_release(steward, tmp_path, monkeypatch, chained, provider):
+    import json
+    from loopx.capabilities.native_chat.steward_commands import NativeStewardCommandError
+
+    store, runtime, sender, transport, _, capture, _ = steward
+    _, actor, monitor = prepared(steward, tmp_path, monkeypatch, provider)
+    todo = monitor.current(actor)
+    transport.reconcile()  # Deliver the fixture’s original conversation before measuring quiet polls.
+    calls, used, writes = capture.read_bytes(), spent_slots(monitor, actor), list(sender.writes)
+
+    def wake():
+        getattr(runtime, "_steward_monitor_next_check", {}).clear()
+        return pump_steward_monitors(runtime)
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("steward monitor external signal source temporarily unavailable")
+
+    def reject(self, argv):
+        # Inject only the old Quota response. Acquire and release the actual lease.
+        raise NativeStewardCommandError({
+            "error_code": "monitor_poll_admission_rejected",
+            "error": "monitor-poll requires monitor_quiet_skip, due monitor todo, "
+                     "external monitor observation, or exact blocked successor wait",
+        })
+
+    if chained:
+        with monkeypatch.context() as patch:
+            patch.setattr(StewardMonitor, "observe", unavailable)
+            outage = finish(runtime, wake()[0])
+            assert outage["status"] == "failed"
+    with monkeypatch.context() as patch:
+        patch.setattr(StewardMonitor, "_native_poll", reject)
+        failed = finish(runtime, wake()[0])
+    assert failed["status"] == "failed" and "monitor_poll_admission_rejected" in failed["error"]
+    sid, tid = failed["session_id"], failed["turn_id"]
+    assert monitor.current(actor)["next_due_at"] == todo["next_due_at"]
+    if chained:
+        assert failed["loopx_request"]["monitor_restart_recovery"]["original_turn_id"] == outage["turn_id"]
+        assert not wake()
+        store.update_turn(sid, tid, completed_at=(datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    retained = store.load_turn(sid, tid)
+    recovered, = wake()
+    request = recovered["loopx_request"]
+    assert request["monitor_restart_recovery"] == {"original_turn_id": tid}
+    assert request["turn_instance_id"] == failed["loopx_request"]["turn_instance_id"]
+    assert request["monitor_deadline"] == todo["next_due_at"]
+    assert request["monitor_lease_version"] > failed["loopx_request"]["monitor_lease_version"]
+    done = finish(runtime, recovered)
+    assert done["status"] == "completed", done.get("error")
+    assert done["response"]["native_loopx"]["status"] == "observed"
+    assert monitor.current(actor)["next_due_at"] != todo["next_due_at"]
+    assert not wake()
+    assert store.load_turn(sid, tid) == retained
+    index = runtime.coordination_runtime_root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    rows = (json.loads(line) for line in index.read_text().splitlines())
+    assert sum(row.get("classification") == "quota_monitor_poll"
+               and row.get("turn_instance_id") == request["turn_instance_id"] for row in rows) == 1
+    transport.reconcile()
+    assert sender.writes == writes and capture.read_bytes() == calls and spent_slots(monitor, actor) == used
+
+
 @pytest.mark.parametrize(("error_code", "error_message", "fail_before_context"), [
     ("runtime_error", "disk I/O error", False),
     ("lock_acquire_timeout", "file lock acquisition timed out (recorded holder pid 4189)", False),

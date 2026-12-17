@@ -7,14 +7,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ...control_plane.effect_runtime import effect_runtime_request_scope
+from ...control_plane.turn_driver.loop_controller import progress_identity
 from ...control_plane.runtime.time import parse_timestamp
 from .file_discovery import FileChatDiscovery
-from .managed_retry import automatic_advancement, completed_native_execution
+from .managed_retry import (
+    ADVANCEMENT_PROGRESS_STEP_PREFIX, _owned_execution, advancement_operation,
+    automatic_advancement, completed_native_execution,
+)
+from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
-    # Discovery keeps identifiers and time only. Callers must read the full
-    # current Turn and verify its ownership before using any receipt.
+    # Keep identifiers and timestamps only. Latest receipts and live
+    # decisions always come from their original owners.
     client = turn.get("client_turn_id")
     started = parse_timestamp(turn.get("created_at"))
     if not isinstance(client, str) or not started or turn.get("turn_id") != path.stem:
@@ -39,7 +45,7 @@ def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     choices = request.get("advancement_choices")
     if turn.get("_automatic_continuation") is not True:
         # Pre-provenance choices can retain a stop. They cannot establish
-        # a limit, a review or the start of a new segment.
+        # a limit, a replan or the start of a new segment.
         if ("_automatic_continuation" in turn or not automatic_advancement(turn)
                 or not isinstance(choices, dict) or result.get("status") != "stopped"):
             return {}
@@ -59,7 +65,14 @@ def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
         todo = request.get("todo_id")
         revision = ".".join(client.split(".")[1:3])
     if not isinstance(todo, str) or not isinstance(revision, str):
-        return {}
+        # A failed choice before selection can still occupy an attempt.
+        return {**ref, "unselected": True}
+    actor = request.get("actor")
+    if (turn.get("_automatic_continuation") is True and result.get("result_kind") == "validated_progress"
+            and isinstance(actor, dict) and _owned_execution(
+                actor, turn, client.removeprefix("managed."), choices, todo_id=None if choices else todo,
+            )):
+        ref["progress"] = progress_identity(result)
     return {**ref, "todo": todo, "revision": revision, "choice": choices is not None}
 
 
@@ -75,23 +88,70 @@ def _references(store: Any, session: str) -> Iterable[dict[str, Any]]:
     discovery = getattr(store, "_advancement_discovery", None)
     if not isinstance(discovery, FileChatDiscovery):
         discovery = store._advancement_discovery = FileChatDiscovery()
-    for _, item in discovery.rows(
-        directory, paths, read=lambda p: read_strict_turn_state(p, session_id=session),
-        project=_reference, copy_cached=False,
-    ):
-        if item:
-            yield item
+    with effect_runtime_request_scope():
+        yield from (item for _, item in discovery.rows(
+            directory, paths, read=lambda p: read_strict_turn_state(p, session_id=session),
+            project=_reference, copy_cached=False,
+        ) if item)
 
 
 @dataclass
 class ManagedHistory:
     """Index automatic requests by the revision that was actually selected."""
 
+    attempt_count: int = 0
+    progress: dict[str, tuple[str, str, str, str, str] | None] = field(default_factory=dict)
+    last_ordinal: dict[str, tuple[int, str]] = field(default_factory=dict)
     first: dict[tuple[str, str], datetime] = field(default_factory=dict)
     last: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
     explicit: dict[str, list[tuple[datetime, str]]] = field(default_factory=dict)
-    reviews: list[dict[str, Any]] = field(default_factory=list)
+    replans: list[dict[str, Any]] = field(default_factory=list)
+
+    def observe_attempt(self, client: str, progress: tuple[str, str, str, str, str] | None) -> None:
+        self.attempt_count += 1
+        self.progress[client] = None if client in self.progress else progress
+        base, marker, _ = client.removeprefix("managed.").partition(ADVANCEMENT_PROGRESS_STEP_PREFIX)
+        operation = advancement_operation(client, base) if marker else None
+        if operation:
+            # Canonical decimal strings sort by length then digits. Never use
+            # an observed ordinal as a loop bound, allocation or grant.
+            digits = operation[len(base) + len(marker):]
+            self.last_ordinal[base] = max(self.last_ordinal.get(base, (0, "")), (len(digits), digits))
+
+    def has_later_attempt(self, base: str, step: int) -> bool:
+        digits = str(step)
+        return self.last_ordinal.get(base, (0, "")) > (len(digits), digits)
+
+    def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
+        """A later slot or an existing retry rules out a fresh dispatch."""
+        return self.has_later_attempt(base, step) or any(
+            "managed." + candidate + suffix in self.progress for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES
+        )
+
+    def prior_progress(
+        self, actor: Mapping[str, Any], base: str, todo_ids: set[str],
+    ) -> dict[int, tuple[str, str]]:
+        """Collapse only the verified prefix. Re-read the latest slot of each Todo.
+
+        Never infer coverage from a high ordinal. Gaps, recoveries, retries and
+        stops keep the normal ordered readback from that point onward.
+        """
+        latest: dict[str, int] = {}
+        prefix: dict[int, tuple[str, str]] = {}
+        for step in range(len(self.progress)):
+            operation = base + (f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else "")
+            item = self.progress.get("managed." + operation)
+            if not item:
+                break
+            goal, agent, todo, turn, effect = item
+            if goal != actor.get("goal_id") or agent != actor.get("agent_id") or todo not in todo_ids:
+                break
+            latest[todo] = step
+            prefix[step] = turn, effect
+        for step in latest.values():
+            del prefix[step]
+        return prefix
 
     def explicit_before(self, todo: str, following: Mapping[str, Any] | None) -> str | None:
         """Latest same-task observation in this interval. Never cross the next admitted slot."""
@@ -128,10 +188,15 @@ def managed_history(
     for item in sorted(_references(store, session), key=lambda ref: (ref["start"], ref["id"])):
         if item["id"] == active:
             continue
+        client = item["client"]
+        if client.startswith("managed.advancement."):
+            index.observe_attempt(client, item.get("progress"))
+        if item.get("unselected"):
+            continue
         if "explicit" in item:
             index.explicit.setdefault(item["explicit"], []).append((item["start"], item["id"]))
         elif "todo" not in item:
-            index.reviews.append(item)
+            index.replans.append(item)
         elif revisions is None or item["todo"] in revisions:
             pair = (item["todo"], item["revision"])
             if item["choice"]:

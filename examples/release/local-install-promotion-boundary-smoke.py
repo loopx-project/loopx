@@ -45,6 +45,7 @@ def base_env(root: Path) -> tuple[dict[str, str], Path, Path]:
         "LOOPX_SHELL_PROFILE": str(home / ".zshrc"),
         "LOOPX_INSTALL_CANARY": "1",
         "LOOPX_INSTALL_SKILL": "0",
+        "LOOPX_INSTALL_WORKBENCH": "0",
         "LOOPX_INSTALL_SLASH_COMMANDS": "0",
         "LOOPX_INSTALL_CLAUDE": "0",
         "LOOPX_APPROVED_DEFAULT_REF": "HEAD^",

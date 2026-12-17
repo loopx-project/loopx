@@ -7,6 +7,7 @@ from loopx.capabilities.native_chat.steward_turn_context import finalize_steward
 from loopx.capabilities.native_chat.turn_feedback import (
     LEGACY_FALLBACK,
     incomplete_turn_feedback,
+    project_native_terminal_feedback,
     project_native_turn_feedback,
 )
 from loopx.chat_server import ChatRequestHandler
@@ -75,6 +76,87 @@ def test_empty_or_non_legacy_history_does_not_load_turns():
     malformed = [{"turn_id": "../bad", "role": "agent", "text": LEGACY_FALLBACK}]
     assert project_native_turn_feedback(malformed, "session", load) == malformed
     assert calls == [("session", "../bad")]
+
+
+def test_untrusted_recovery_markers_and_ordinary_answers_do_not_trigger_turn_reads():
+    text = incomplete_turn_feedback({"ok": False})
+    row = {"message_id": "managed.t.completed", "turn_id": "t", "role": "agent", "text": text}
+    ordinary = [
+        {**row, "text": "The same business summary."}, {**row, "role": "user"}, {**row, "role": "error"},
+        {**row, "origin": "manager_followup"}, {**row, "message_id": "settled.t", "origin": "native_loopx"},
+        {**row, "message_id": "settled.t", "origin": "native_loopx", "text": LEGACY_FALLBACK},
+        {**row, "message_id": "managed.other.completed"}, {**row, "session_id": "other"},
+    ]
+    incoming = [{**item, "progress_recovered": True, "progress_summary": "Untrusted",
+                 "progress_recovery_phase": "scheduler_apply"} for item in ordinary]
+    assert project_native_turn_feedback(incoming, "s", lambda *_: pytest.fail("unexpected read")) == ordinary
+    assert all(item["progress_recovered"] for item in incoming)
+
+
+@pytest.mark.parametrize(("phase", "phrase"), [
+    ("durable_writeback", "进展已补写"), ("quota_spend", "额度记录"),
+    ("scheduler_apply", "调度已恢复"), ("unrecognized", "进展已恢复"),
+])
+def test_recovery_names_only_the_interrupted_phase(monkeypatch, phase, phrase):
+    from loopx.capabilities.native_chat import turn_feedback
+    from loopx.capabilities.native_chat.managed_progress import ProgressReadback
+
+    result = {"schema_version": "loopx_turn_execution_v0", "ok": False,
+              "journal_observation": {"recovery_decision": {"resume_from": phase}}}
+    text = incomplete_turn_feedback(result)
+    row = {"message_id": "managed.t.completed", "turn_id": "t", "role": "agent", "text": text}
+    turn = {"turn_id": "t", "session_id": "s", "origin": "native_loopx", "loopx_execution": True,
+            "response": {"native_loopx": result, "message": text}}
+    monkeypatch.setattr(turn_feedback, "_recovered", lambda *_: ProgressReadback({}, "Saved answer"))
+    projected, = project_native_turn_feedback([row], "s", lambda *_: turn, store=object())
+    assert projected["progress_recovered"] and projected["progress_summary"] == "Saved answer"
+    assert projected.get("progress_recovery_phase") == (None if phase == "unrecognized" else phase)
+    assert phrase in projected["text"] and ("首次写回" in projected["text"]) == (phase == "durable_writeback")
+    assert phase not in projected["text"] and row["text"] == text
+
+
+@pytest.mark.parametrize("variant", ["missing", "unavailable", "mismatched-key", "mismatched-actor",
+                                      "other-lifetime", "original-answer", "invalid-receipt", "other-turn"])
+def test_only_confirmed_same_turn_receipts_can_supersede_generated_feedback(variant):
+    actor = {"session_id": "s", "goal_id": "g", "agent_id": "member", "goal_instance_id": "one"}
+    failure = {"schema_version": "loopx_turn_execution_v0", "ok": False, "resume_turn_key": "k",
+               "error_code": "lock_acquire_timeout",
+               "journal_observation": {"recovery_decision": {"resume_from": "durable_writeback"}}}
+    answer = incomplete_turn_feedback(failure)
+    turn = {"session_id": "s", "turn_id": "t", "origin": "native_loopx", "loopx_execution": True,
+            "status": "completed", "loopx_request": {"actor": actor, "work_kind": "native_turn", "turn_instance_id": "i"},
+            "response": {"message": answer, "native_loopx": failure}}
+    if variant == "mismatched-actor":
+        actor["session_id"] = "other"
+    if variant == "original-answer":
+        turn["response"]["message"] = "Actual report from the executor"
+    if variant == "other-turn":
+        turn["turn_id"] = "other"
+
+    class Store:
+        def load_session(self, sid):
+            return {"session_id": sid, "goal_id": "g", "managed_agent_id": "member",
+                    "goal_instance_id": "two" if variant == "other-lifetime" else "one"}
+
+        def events_after(self, sid, tid, cursor):
+            if variant == "unavailable":
+                raise OSError("temporarily unavailable")
+            if variant == "missing":
+                return []
+            if variant not in ("mismatched-key", "invalid-receipt"):
+                pytest.fail("unrelated Turn should never be probed")
+            return [{"kind": "native_loopx.result", "payload": {
+                "resume_turn_key": "k" if variant == "invalid-receipt" else "other",
+                "status": "committed", "result_kind": "validated_progress", "ok": True,
+            }}]
+
+    rows = [{"message_id": "managed.t.completed", "turn_id": "t", "role": "agent", "text": answer},
+            {"message_id": "settled.t", "turn_id": "t", "role": "agent", "text": "Summary", "origin": "native_loopx"}]
+    event = {"kind": "turn.completed", "payload": {"response": deepcopy(turn["response"])}}
+    before = deepcopy((turn, rows, event))
+    assert project_native_turn_feedback(rows, "s", lambda *_: turn, store=Store()) == rows
+    assert project_native_terminal_feedback(event, turn, "s", "t", store=Store(), controller=None) == event
+    assert (turn, rows, event) == before
 
 
 def test_session_snapshot_resolves_store_load_turn_lazily(tmp_path: Path):
@@ -171,3 +253,15 @@ def test_finalize_preserves_managed_stop_answer_before_incomplete_fallback():
     assert without_stop_answer["message"] == incomplete_turn_feedback(stopped_result)
     assert "执行器请求协助" in without_stop_answer["message"]
     assert "已调用执行器" in without_stop_answer["message"]
+
+
+def test_original_progress_summary_is_a_bounded_typed_host_field():
+    from loopx.capabilities.native_chat.managed_progress import _original_summary
+
+    host = {"turn_key": "same", "schema_version": "loopx_turn_result_v0", "result_kind": "validated_progress",
+            "summary": "Published the first check.", "next_action": "This stays private."}
+    assert _original_summary({"host_result": host}, "same") == host["summary"]
+    for change in ({"turn_key": "different"}, {"schema_version": "unknown"}, {"result_kind": "wait"},
+                   {"summary": None}, {"summary": {}}, {"summary": " "}, {"summary": "x" * 401},
+                   {"summary": "Unprintable\x00answer"}, {"summary": str(Path("/") / "home" / "sample" / "notes")}):
+        assert _original_summary({"host_result": {**host, **change}}, "same") is None

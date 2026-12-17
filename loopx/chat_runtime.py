@@ -56,6 +56,7 @@ from .chat.dsh import DshChatAdapter as DshChatAdapter
 from .chat.endpoint_catalog import builtin_chat_endpoints
 from .chat.endpoints import AgentEndpointRegistry
 from .chat.ingress_common import (
+    ChatTurnPreconditionFailed,
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
 )
@@ -449,6 +450,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         loopx_request: dict[str, object] | None = None,
         _goal_commit: ManagedSessionGoalCommit | None = None,
         display_message: str | None = None,
+        if_session_updated_at: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         commit = _goal_commit or nullcontext
         session = self.store.load_session(session_id)
@@ -466,12 +468,20 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 raise ValueError("ordinary project conversations do not authorize LoopX execution")
         if parse_native_goal_command(message) is not None:
             validate_goal_chat(session, attachments)
+        if if_session_updated_at is not None and (
+            not session.get("managed_agent_id") or session.get("session_mode") != CHAT_SESSION_MODE_MANAGED
+            or session.get("project_context") is not None or loopx_execution
+        ):
+            raise ValueError("a turn precondition requires a direct managed member message")
         if session.get("session_mode") == CHAT_SESSION_MODE_ATTACHED:
             return enqueue_attached_agent_turn(
                 store=self.store, registry_path=self.registry_path, session_id=session_id,
                 client_turn_id=client_turn_id, message=message, origin="web", attachments=attachments)
         with self._session_adapter_lock(session_id):
             session = self._load_open_session(session_id)
+            if (if_session_updated_at is not None and session.get("updated_at") != if_session_updated_at
+                    and self.store.turn_for_client(session_id, _opaque_id(client_turn_id, field="client_turn_id")) is None):
+                raise ChatTurnPreconditionFailed("chat session changed before launch")
             require_managed_agent_session(self, session, work_dir)
             codex_context.checked_session_home(self.codex_home, session)
             active = self.store.load_turn(session_id, str(session["active_turn_id"])) if session.get("active_turn_id") else None
@@ -499,7 +509,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                                           "wake": "成员结果已验收，继续推进 LoopX 模式。"}.get(
                                               str((loopx_request or {}).get("operation")), "恢复 LoopX 模式。")
                                          if loopx_execution else display_message),
-                        loopx_execution=loopx_execution, loopx_request=loopx_request)
+                        loopx_execution=loopx_execution, loopx_request=loopx_request,
+                        expected_updated_at=if_session_updated_at)
             except OSError as exc:
                 raise ChatTurnAcceptanceUnavailableError("Chat turn acceptance is temporarily unavailable.") from exc
             if accepted.dispatch_required:
@@ -688,9 +699,20 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         """Stop future FIFO claims while active Turns retain steering and stop."""
         if self.queue_claims is None:
             raise RuntimeError("Queue rollover was not enabled at worker startup")
-        hints = self.queue_claims.retire()
+        hints = self.queue_claims.retire(self._release_retired_adapter)
+        with self.lock:
+            cached = tuple(self.adapters)
+        self.queue_claims.drain_cached(self.store.root, cached)
         self.turn_release_wakeup.notify()
         return hints
+
+    def _release_retired_adapter(self, session_id: str) -> None:
+        # The last session owner can itself hold the non-reentrant adapter
+        # lock. Drop only this worker's transport, never the durable Session.
+        with self.lock:
+            adapter = self.adapters.pop(session_id, None)
+        if adapter is not None:
+            adapter.close_session()
 
     def resume_session_queue(
         self,
@@ -1190,6 +1212,10 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
                     from .chat.attachments import local_goal_reply_route
+                    if session.get("managed_agent_id") and session.get("upstream_context_history"):
+                        from .capabilities.native_chat.managed_handoff import delivered_context, previous_context
+
+                        message = previous_context(self.store, session, adapter, message)
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
                             session, current_turn, scope_kind=scope["kind"]):
                         response = adapter.start_turn(message, event_sink, attachments=attachments, reply_documents=True)
@@ -1198,6 +1224,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     else:
                         from .capabilities.native_chat.external_conversations import ChatExternalConversations
                         response = ChatExternalConversations.execute_turn(self, adapter, session, current_turn, message, event_sink)
+                    if session.get("managed_agent_id") and session.get("upstream_context_history"):
+                        delivered_context(adapter)
             if execution_ended():
                 event_buffer.close()
                 return

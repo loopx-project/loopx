@@ -23,6 +23,8 @@ def test_profile_compares_skills_with_its_own_runtime(tmp_path, monkeypatch):
     profile = install_native_codex_profile(
         source, tmp_path / "profile", require_clean_source=False,
     )
+    assert not (profile.release_root / "apps/workbench/node_modules").exists()
+    assert not (profile.release_root / "apps/workbench/packages/web/dist").exists()
     # The supervisor upgrades; the isolated profile and its CLI remain pinned.
     monkeypatch.setattr(skill_install_readback, "__version__", "999.0.0")
     verified = inspect_native_codex_profile(

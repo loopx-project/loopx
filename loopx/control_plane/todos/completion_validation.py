@@ -76,6 +76,19 @@ def _resolve_goal_repo_workspace(registry_path: Path, goal_id: str) -> Path | No
     return repo
 
 
+def native_validation_checkout(registry_path: Path, goal_id: str, project: Path) -> dict[str, Any] | None:
+    """Pin a native validation-only checkout without claiming repository delivery."""
+    goal = _resolve_goal_repo_workspace(registry_path, goal_id)
+    if not goal or goal.resolve() == project.resolve():
+        return None
+    if not linked_goal_repository(goal, project):
+        raise ValueError("the validation checkout is not linked to the registered Goal")
+    snapshot = capture_delivery_workspace(project, repository_source="turn.delivery_workspace")
+    if not snapshot or snapshot.get("workspace_kind") != "independent_git_worktree":
+        raise ValueError("the validation checkout could not be verified")
+    return snapshot
+
+
 def _workspace_failure(label: str, *, status: str, summary: str) -> dict[str, Any]:
     """Return a path-free completion-validation workspace receipt."""
 

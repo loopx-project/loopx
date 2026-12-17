@@ -158,7 +158,16 @@ assertExists(resolve(siteDir, "benchmarks/deepswe/behavior-discovery/index.html"
 for (const route of ["benchmarks/deepswe-sol/"]) {
   const pagePath = resolve(siteDir, route, "index.html");
   const html = await readFile(pagePath, "utf8");
-  if (!/<h1\b/.test(html) || html.includes('<div id="root">') || html.includes("<script")) {
+  const scripts = [...html.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/g)].map((match) => match[0]);
+  const scriptOpenTags = (html.match(/<script\b/g) ?? []).length;
+  const nonJsonLdScripts = scripts.filter((tag) => !/^<script\s+type="application\/ld\+json">/.test(tag));
+  for (const jsonLdTag of scripts) {
+    if (/^<script\s+type="application\/ld\+json">/.test(jsonLdTag)) {
+      const payload = JSON.parse(jsonLdTag.replace(/^<script\s+type="application\/ld\+json">|<\/script>$/g, ""));
+      assert.equal(payload["@context"], "https://schema.org");
+    }
+  }
+  if (!/<h1\b/.test(html) || html.includes('<div id="root">') || scripts.length !== scriptOpenTags || nonJsonLdScripts.length > 0) {
     throw new Error(`Research article must ship static content: ${route}`);
   }
   for (const match of html.matchAll(/(?:href|src)="([^"]+)"/g)) {
@@ -179,9 +188,15 @@ for (const locale of ["", "zh/"]) {
     const language = locale ? "zh-CN" : "en";
     const interactive = article === "application-scenarios/";
     const catalog = article === "";
-    const scripts = [...html.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/g)].map((match) => match[0]);
+    const allScripts = [...html.matchAll(/<script\b[^>]*>[\s\S]*?<\/script>/g)].map((match) => match[0]);
     const scriptOpenTags = (html.match(/<script\b/g) ?? []).length;
-    if (!html.includes(`<html lang="${language}">`) || !html.includes("<h1>") || html.includes('<div id="root">') || scripts.length !== scriptOpenTags) {
+    const jsonLdScripts = allScripts.filter((tag) => /^<script\s+type="application\/ld\+json">/.test(tag));
+    for (const jsonLdTag of jsonLdScripts) {
+      const payload = JSON.parse(jsonLdTag.replace(/^<script\s+type="application\/ld\+json">|<\/script>$/g, ""));
+      assert.equal(payload["@context"], "https://schema.org");
+    }
+    const scripts = allScripts.filter((tag) => !/^<script\s+type="application\/ld\+json">/.test(tag));
+    if (!html.includes(`<html lang="${language}">`) || !html.includes("<h1>") || html.includes('<div id="root">') || allScripts.length !== scriptOpenTags) {
       throw new Error(`Blog must provide static content in ${language}: ${pagePath}`);
     }
     if (catalog) {
