@@ -46,6 +46,13 @@ WORKSPACE_MODULES = {
     "loopx/cli_commands/support_control_chat_endpoint.py",
     "loopx/control_plane/collaboration/steward_reports.ts",
     "loopx/extensions/lark/steward_reports.py",
+    # HTTP adapters that require the Workspace Chat package at import time.
+    "loopx/presentation/codex_attached_api.py",
+    "loopx/presentation/configuration_api.py",
+    "loopx/presentation/explore_results_api.py",
+    "loopx/presentation/goal_amendment_api.py",
+    "loopx/presentation/goal_direction_api.py",
+    "loopx/presentation/request_control_api.py",
     "loopx/presentation/research_analysis_api.py",
     "loopx/presentation/runtime_workspace.py",
 }
