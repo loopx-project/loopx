@@ -4,7 +4,7 @@ import { CoreError, coreJson } from './core.js';
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
 type Pointer = { source: ManagedAddress; sessionId?: string };
 type Target = { source: ManagedAddress; unrestrictedExecutor?: string; model?: string; effort?: string; subscriptionSlot?: string };
-interface ManagedSession {
+export interface ManagedSession {
   goal_id: string;
   managed_agent_id: string;
   goal_instance_id?: string | null;
@@ -70,6 +70,7 @@ export class ManagedSessions {
     const cap = await this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>(capabilitiesPath);
     this.require(cap.adapters?.some(a => a.agent_id === 'codex' && a.adapter_kind === 'codex_app_server'
       && a.available === true && a.tool_calls === true && a.trust_scope === 'read_only'), 'executor');
+    return cap.adapters;
   }
 
   protected async sessions(goalId: string, agentId: string, sessionId?: string) {
@@ -97,7 +98,7 @@ export class ManagedSessions {
     return session?.last_activity_at ?? session?.updated_at;
   }
 
-  private matchesReceiver(s: ManagedSession, sessionId: string | undefined, { source, model, effort, subscriptionSlot, unrestrictedExecutor }: Target) {
+  protected matchesReceiver(s: ManagedSession, sessionId: string | undefined, { source, model, effort, subscriptionSlot, unrestrictedExecutor }: Target) {
     return typeof sessionId === 'string' && /^[a-f0-9]{32}$/.test(sessionId) && s?.session_id === sessionId
       && s.goal_id === source.goalId && s.goal_instance_id === source.goalInstanceId
       && s.managed_agent_id === source.agentId && s.channel_id === 'agent.' + source.agentId && s.session_mode === 'managed_runtime'
@@ -180,7 +181,7 @@ export class ManagedSessions {
     this.require((await this.continuation(checkpoint)).continue_goal, 'activation');
   }
 
-  private async unrestrictedReceiver(receiver: Target & Pointer) {
+  protected async unrestrictedReceiver(receiver: Target & Pointer) {
     const { source, sessionId } = receiver;
     const directory = await this.sessions(source.goalId, source.agentId, sessionId);
     const [row] = directory.sessions;

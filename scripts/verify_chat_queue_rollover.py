@@ -39,8 +39,8 @@ def _worker(root: Path, code: Path, original: bool) -> None:
     import loopx
     # A trusted peer can support queue rollover before the Chat package move.
     if importlib.util.find_spec("loopx.chat.runtime") is None:
-        from loopx.chat_runtime import ChatRuntimeController
-        from loopx.chat_store import ChatSessionStore
+        from loopx.chat.runtime import ChatRuntimeController
+        from loopx.chat.store import ChatSessionStore
     else:
         from loopx.chat.runtime import ChatRuntimeController
         from loopx.chat.store import ChatSessionStore

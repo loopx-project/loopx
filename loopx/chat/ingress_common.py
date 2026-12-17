@@ -29,6 +29,29 @@ class ChatTurnAcceptanceReadError(ValueError):
     """An existing Turn could not be verified for admission or replay."""
 
 
+class ChatTurnPreconditionFailed(ValueError):
+    """A different revision won admission before this message was sent."""
+
+
+def local_turn_input(session: Mapping[str, object], body: Mapping[str, object]) -> tuple[str, str | None]:
+    """Validate local turn routing and bind a direct submission to its optional revision."""
+    if set(body) - {"message", "client_turn_id", "attachments", "delivery", "if_session_updated_at"}:
+        raise ValueError("unknown turn field")
+    if body.get("delivery") not in (None, "queue"):
+        raise ValueError("delivery must be queue when supplied")
+    version = body.get("if_session_updated_at")
+    if "if_session_updated_at" in body and (
+        not isinstance(version, str) or not version.strip() or body.get("delivery") is not None
+        or session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
+        or session.get("steward_context") is not None or session.get("project_context") is not None
+    ):
+        raise ValueError("a turn precondition requires a direct managed member message")
+    message = str(body.get("message") or "").strip()
+    if not message:
+        raise ValueError("message is required")
+    return message, version if isinstance(version, str) else None
+
+
 def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:
     """Return valid recoverable attachments or raise ``QueuedTurnAttachmentRecoveryError``."""
     if value is None:

@@ -1,6 +1,7 @@
 INHERIT: ../../mkdocs.yaml
 
 site_name: LoopX · Developer Book
+site_description: "LoopX 中文开发者手册：面向长程 AI Agent 的状态控制面原理、项目接入、状态机协议与扩展开发指南。"
 site_url: https://loopx-project.github.io/loopx/docs/book/
 docs_dir: .
 site_dir: ../../output/docs-book-zh
@@ -17,6 +18,7 @@ hooks: []
 
 theme:
   name: material
+  custom_dir: ../overrides
   language: zh
   font: false
   logo: /loopx/docs/assets/loopx-logo.png

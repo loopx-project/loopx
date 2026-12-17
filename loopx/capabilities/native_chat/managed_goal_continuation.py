@@ -594,7 +594,10 @@ def _next_advancement(
         latest = next((cache[operation + suffix] for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES)
                        if cache.get(operation + suffix) is not None), None)
         if latest is not None and latest is cache.get(operation) and recover is not None:
-            retry, latest = retry_candidate(store, actor, operation, latest, recover)
+            # Re-read an existing retry even in the prefix, but never probe
+            # already advanced slots for a fresh dispatch or current failure.
+            past = index is not None and index.has_later_attempt(base, step)
+            retry, latest = retry_candidate(store, actor, operation, latest, None if past else recover)
             if retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, retry):
                     return None

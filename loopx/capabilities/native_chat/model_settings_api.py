@@ -2,8 +2,46 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 from ...hosts.errors import CodexChatAgentError
 from .model_settings import normalize_agent_model_id
+
+
+if TYPE_CHECKING:
+    from ...chat.server import ChatRequestHandler
+
+
+def handle_managed_handoff(handler: ChatRequestHandler, session_id: str) -> None:
+    from ...chat.runtime import ChatTurnAcceptanceUnavailableError
+    from .managed_handoff import ManagedHandoffConflict, handoff_managed_executor
+
+    try:
+        body = handler._read_json()
+        session = handler.server.chat_store.load_session(session_id)
+        if session is None:
+            raise KeyError("chat session was not found")
+        context = handler._session_context(session)
+        updated = handoff_managed_executor(handler.server.runtime_controller, session_id=session_id,
+                                           body=body, objective=str(context["objective"]))
+    except KeyError:
+        handler._send_error("chat session was not found", status=404)
+    except (ManagedHandoffConflict, ChatTurnAcceptanceUnavailableError):
+        handler._send_error("Refresh the member and its checkout, then retry when idle.", status=409)
+    except CodexChatAgentError as exc:
+        handler._send_error("The receiving executor could not confirm its configuration.",
+                         status=424, error_code=exc.error_code)
+    except (TypeError, ValueError):
+        handler._send_error("Invalid managed member or executor selection.", status=400)
+    except (OSError, RuntimeError):
+        handler._send_error("Handoff unavailable. Refresh the original conversation before retrying.", status=503)
+    else:
+        from ...chat.oar_observation import managed_oar_permission
+
+        session = handler.server.chat_store.public_session(updated)
+        permission = managed_oar_permission(handler.server.runtime_controller, updated)
+        if permission is not None:
+            session["managed_permission"] = permission
+        handler._send_json({"ok": True, "session": session})
 
 
 class ChatModelSettingsRequestMixin:

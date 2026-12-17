@@ -30,7 +30,7 @@ from loopx.control_plane.goals.acceptance_oracle_io import ORACLE_HOST_PYTHON
 @pytest.fixture
 def cart_host(environment, monkeypatch):
     _, bootstrap, _, project, runtime = environment
-    bootstrap("workspace")
+    bootstrap("workspace", in_process=True)
     exercise = Path(__file__).parents[2] / "examples/bugfix-loop"
     for name in ("checks.py", "cart.py", "README.md"):
         shutil.copy2(exercise / name, project / name)
@@ -98,7 +98,8 @@ def cart_host(environment, monkeypatch):
     server.registry_path, server.runtime_root = registry, runtime
     server.chat_store = store
     server.runtime_controller, server.action_store, server.action_service = controller, actions, service
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # Keep the real HTTP boundary. Shutdown waits at most one idle poll.
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.025}, daemon=True)
     thread.start()
 
     def request(path, body=None):

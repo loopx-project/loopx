@@ -44,9 +44,9 @@ from .goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
-from .ingress_common import ChatTurnAcceptanceReadError
+from .ingress_common import ChatTurnAcceptanceReadError, ChatTurnPreconditionFailed, local_turn_input
 from .result_files_api import ChatResultFilesRequestMixin
-from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin
+from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from ..capabilities.native_chat.queue_api import ChatQueueRequestMixin
 from .status_api import ChatStatusRequestMixin
 from .todo_source import review_todo_create
@@ -68,19 +68,13 @@ from ..extensions.lark.conversation_identity import observe_lark_conversation_id
 from ..extensions.lark.private_conversations import (LarkPrivateConversations, PrivateUnsupportedMediaHistory,
     project_private_reply_history)
 from .loopx_mode import DelegationWakeService, handle_loopx_request
-from ..capabilities.manager_context.roundtrip import (
-    ReturnService,
-    parse_chat_history_selection,
-    prepare_chat_history_session,
-    read_chat_history_selection,
-)
+from ..capabilities.manager_context.chat_history import StewardPageChanged, manager_tail_marker, open_steward_page
+from ..capabilities.manager_context.roundtrip import (ReturnService, parse_chat_history_selection,
+    prepare_chat_history_session, read_chat_history_selection)
 from ..control_plane.goals.active_state_metadata import active_state_section_text
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from ..control_plane.status.ssh_host_catalog import (
-    SSH_HOST_CATALOG_PATH,
-    ssh_host_catalog_payload,
-)
+from ..control_plane.status.ssh_host_catalog import SSH_HOST_CATALOG_PATH, ssh_host_catalog_payload
 from .lark_api import (
     LarkChatRequestMixin,
     build_goal_repository_contexts as build_goal_repository_contexts,
@@ -517,7 +511,10 @@ class ChatRequestHandler(
                     },
                 )
             host_container = _compact_text(self.headers.get("X-LoopX-Host-Container"), limit=40) or None
+            extra: dict[str, object] = {}
+            want_tail = body == {"context_kind": "manager"} and self.headers.get("X-LoopX-Manager-Tail") == "30"
             session, resumed = open_chat_session(
+                project_steward=partial(open_steward_page, self.server.runtime_controller, self._render_history, extra) if want_tail else None,
                 controller=self.server.runtime_controller,
                 context_kind=context_kind,
                 goal_id=goal_id,
@@ -533,6 +530,8 @@ class ChatRequestHandler(
                 project_ref=project_ref if context_kind == "project" else None,
                 host_container=host_container if context_kind == "manager" else None,
             )
+        except StewardPageChanged:
+            return self._send_error("Manager conversation changed.", status=409)
         except ManagedSessionConflict as exc:
             self._send_error(str(exc), status=409, error_code="managed_session_conflict")
             return
@@ -546,21 +545,11 @@ class ChatRequestHandler(
             self._send_error(str(exc))
             return
         public = self.server.chat_store.public_session(session)
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_session_v1",
-                "session_id": public["session_id"],
-                "goal_id": public["goal_id"],
-                "agent_id": public.get("executor_endpoint_id") or requested_endpoint,
-                "agent_model_id": public.get("agent_model_id"),
-                "context_kind": context_kind,
-                "resumed": resumed,
-                "session": public,
-            },
-            status=200 if resumed else 201,
-        )
-
+        self._send_json({"ok": True, "schema_version": "loopx_chat_session_v1",
+                         "session_id": public["session_id"], "goal_id": public["goal_id"],
+                         "agent_id": public.get("executor_endpoint_id") or requested_endpoint,
+                         "agent_model_id": public.get("agent_model_id"), "context_kind": context_kind,
+                         "resumed": resumed, "session": public, **extra}, status=200 if resumed else 201)
 
     def _record_projection_exchange(self) -> None:
         """Persist a status-only exchange in the same owner-local message store."""
@@ -628,14 +617,8 @@ class ChatRequestHandler(
             return
         try:
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
-            if set(body) - {"message", "client_turn_id", "attachments", "delivery"}:
-                raise ValueError("unknown turn field")
-            if body.get("delivery") not in (None, "queue"):
-                raise ValueError("delivery must be queue when supplied")
             validate_chat_turn_envelope(body)
-            message = str(body.get("message") or "").strip()
-            if not message:
-                raise ValueError("message is required")
+            message, version = local_turn_input(session, body)
             attachments = normalize_local_chat_attachments(session, body.get("attachments"))
             client_turn_id = _compact_text(body.get("client_turn_id"), limit=160) or uuid.uuid4().hex
         except (ValueError, TypeError, OverflowError) as exc:
@@ -669,6 +652,7 @@ class ChatRequestHandler(
                     session_id=session_id, client_turn_id=client_turn_id,
                     message=message, attachments=attachments,
                     work_dir=cast(Path, context["project"]), objective=runtime_objective,
+                    if_session_updated_at=version,
                 )
             if body.get("client_turn_id"):
                 turn_id = str(turn["turn_id"])
@@ -701,6 +685,10 @@ class ChatRequestHandler(
                 )
                 return
             response = completed.get("response")
+        except ChatTurnPreconditionFailed as exc:
+            self._send_error(str(exc), status=409, error_code="managed_session_conflict",
+                             delivery_state="not_delivered", turn_replay_safe=True)
+            return
         except ChatSessionConfigurationRejectedError as exc:
             self._send_error(str(exc), status=424,
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
@@ -759,6 +747,25 @@ class ChatRequestHandler(
     def _project_queue_reply_history(self, store: object, session: dict[str, object], rows: list[dict[str, object]]) -> list[dict[str, object]]:
         return project_private_reply_history(store, session, rows)
 
+    def _render_history(self, session_id, session, selection, bindings):
+        store = self.server.chat_store
+        media = self.server.private_media_history
+        scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
+        markers = [] if scoped else media.read(store, bindings, session)
+        payload = read_chat_history_selection(
+            self.server.runtime_controller.coordination_runtime_root, store, session_id,
+            registry=self.server.registry_path, selection=selection,
+            project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
+            project_page=lambda rows, source: project_native_turn_feedback(
+                rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
+            project_provider=lambda rows: self._link_history_images(
+                session_id, session, selection, project_private_reply_history(store, session, rows)))
+        if "session" in payload and supports_steering_images(session) and is_loopback_host(str(self.server.server_address[0])):
+            payload["session"] = {**payload["session"], "steering_images": True}
+        if markers and "session" in payload:
+            payload["session"] = media.summary(payload["session"], markers)
+        return payload
+
     @effect_runtime_request_scope()
     def _session_snapshot(self, session_id: str, *, directory: ManagedSessionDirectory | None = None) -> None:
         try:
@@ -767,23 +774,15 @@ class ChatRequestHandler(
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
             session = prepare_chat_history_session(store, session_id, selection,
                 recover_turn=self.server.runtime_controller.recover_exited_turn)
-            media = self.server.private_media_history
-            contexts = getattr(self.server.runtime_controller, "project_contexts", None)
-            scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
-            markers = [] if scoped else media.read(store, getattr(contexts, "conversation_bindings", None), session)
-            payload = read_chat_history_selection(
-                self.server.runtime_controller.coordination_runtime_root, store, session_id,
-                registry=self.server.registry_path, selection=selection,
-                project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
-                project_page=lambda rows, source: project_native_turn_feedback(
-                    rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
-                project_provider=lambda rows: self._link_history_images(
-                    session_id, session, selection, project_private_reply_history(store, session, rows)))
-            if ("session" in payload and supports_steering_images(session)
-                    and is_loopback_host(str(self.server.server_address[0]))):
-                payload["session"] = {**payload["session"], "steering_images": True}
-            if markers and "session" in payload:
-                payload["session"] = media.summary(payload["session"], markers)
+            bindings = getattr(getattr(self.server.runtime_controller, "project_contexts", None), "conversation_bindings", None)
+            known = self.headers.get("X-LoopX-If-Manager-Tail")
+            marker = manager_tail_marker(store, session_id, session, selection,
+                bindings=bindings) if directory is None else None
+            if marker and marker.digest == known:
+                return self._send_json({"ok": True, "session_id": session_id, "unchanged_manager_tail": marker.digest})
+            if known and not marker and directory is None and session.get("steward_context"):
+                return self._send_error("Manager conversation changed.", status=409)
+            payload = self._render_history(session_id, session, selection, bindings)
             if directory is not None:
                 # Recovery and projection may race with a new Goal lifetime or revocation.
                 from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
@@ -800,6 +799,8 @@ class ChatRequestHandler(
                 if identity["goal_instance_id"] != directory["goal_instance_id"]:
                     return self._send_error("Managed conversation changed.", status=409)
                 payload = {**directory, "history": payload}
+            elif marker and not marker.publish(payload, session, bindings) and known:
+                return self._send_error("Manager conversation changed.", status=409)
             self._send_json(payload)
         except KeyError:
             self._send_error("chat session was not found", status=404)
@@ -1747,6 +1748,8 @@ class ChatRequestHandler(
             return handle_loopx_request(self, parts[3], apply=True)
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "resume":
             return self._resume_session(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "managed-handoff":
+            return handle_managed_handoff(self, parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "model-settings":
             return self._configure_session_model(parts[3])
         if len(parts) == 4 and parts[:2] == ["api", "actions"] and parts[3] in {"apply", "cancel", "regenerate", "reject", "defer"}:
