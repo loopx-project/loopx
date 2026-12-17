@@ -86,6 +86,17 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
       }));
     });
 
+  /** Keeps what one read said about a folder: its children, and whether it is itself selectable. */
+  const applyInfo = (info: ProjectDirectoryInfo) => {
+    setChildren((prev) => new Map(prev).set(info.path, info.directories));
+    setUnselectable((prev) => {
+      const next = new Set(prev);
+      if (info.selectable) next.delete(info.path); else next.add(info.path);
+      return next;
+    });
+    setExpanded((prev) => new Set(prev).add(info.path));
+  };
+
   /** Reads one folder and keeps what it says: its children, whether it is itself selectable. */
   const load = async (path: string): Promise<boolean> => {
     setLoading((prev) => new Set(prev).add(path));
@@ -93,13 +104,7 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
     try {
       const info = await readDirectory(path);
       if (!alive.current) return false;
-      setChildren((prev) => new Map(prev).set(path, info.directories));
-      setUnselectable((prev) => {
-        const next = new Set(prev);
-        if (info.selectable) next.delete(path); else next.add(path);
-        return next;
-      });
-      setExpanded((prev) => new Set(prev).add(path));
+      applyInfo(info);
       return true;
     } catch (e) {
       if (alive.current) {
@@ -154,11 +159,17 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
     if (start) { void reveal(start); return; }
     if (roots[0]) { void load(roots[0]); return; }
     // Nothing configured and nothing picked yet: open the tree on the home directory, where
-    // every project begins, so choosing one needs no typed address. An older daemon without
-    // the endpoint leaves the tree empty; the typed address and the manual form still work.
+    // every project begins, so choosing one needs no typed address. The first answer is used
+    // exactly as it arrived — its folders on screen, the home row itself marked unselectable —
+    // so a flaky follow-up read can neither hide what was listed nor offer the home directory
+    // itself for adding. The tree stays unselected until a folder is picked. An older daemon
+    // without the endpoint leaves the tree empty; the typed address and the manual form still
+    // work.
+    const seq = ++jumpSeq.current;
     void api.projectDirectories().then((info) => {
-      if (alive.current) return reveal(info.path);
-      return undefined;
+      if (!alive.current || seq !== jumpSeq.current) return;
+      applyInfo(info);
+      setExtraRoots((prev) => (roots.includes(info.path) || prev.includes(info.path) ? prev : [info.path, ...prev]));
     }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, initialSelected, rootsKey]);
@@ -170,16 +181,9 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
     try {
       const info = await readDirectory(value);
       if (!alive.current || seq !== jumpSeq.current) return;
-      const path = info.path;
-      setChildren((prev) => new Map(prev).set(path, info.directories));
-      setUnselectable((prev) => {
-        const next = new Set(prev);
-        if (info.selectable) next.delete(path); else next.add(path);
-        return next;
-      });
-      setExpanded((prev) => new Set(prev).add(path));
-      setExtraRoots((prev) => (roots.includes(path) || prev.includes(path) ? prev : [path, ...prev]));
-      setSelected(path);
+      applyInfo(info);
+      setExtraRoots((prev) => (roots.includes(info.path) || prev.includes(info.path) ? prev : [info.path, ...prev]));
+      setSelected(info.path);
       if (typedRef.current === value) { typedRef.current = ''; setTyped(''); }
     } catch (e) {
       if (alive.current && seq === jumpSeq.current) setError(explain(e));
@@ -190,9 +194,15 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
   const isAddress = /^[/~]/.test(typed.trim());
   const word = !isAddress ? typed.trim().toLocaleLowerCase() : '';
 
+  /** A direct pick outranks any jump still in flight, so a late answer cannot undo it. */
+  const pick = (path: string) => {
+    jumpSeq.current++;
+    setSelected(path);
+  };
+
   /** A folder's name selects it and unfolds it, one tap of progress; the triangle only unfolds. */
   const choose = (path: string) => {
-    setSelected(path);
+    pick(path);
     if (children.get(path)?.length && !expanded.has(path)) setExpanded((prev) => new Set(prev).add(path));
     else if (!children.has(path) && !nodeErrors.has(path)) void load(path);
   };
@@ -271,7 +281,7 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
           className="project-browser-folder"
           title={path}
           aria-pressed={picked}
-          onClick={() => { if (opts.filter) setSelected(path); else choose(path); }}
+          onClick={() => { if (opts.filter) pick(path); else choose(path); }}
         >
           <IconFolder size={15} />
           <span>{name}</span>
@@ -372,7 +382,7 @@ export function DirectoryPicker({ api, allowedOnly = false, defaultDirectory, ro
               <button disabled={busy} type="button" className="ghost" onClick={resetToRoots}>{t('dir.available')}</button>
             )}
             {defaultDirectory && (
-              <button disabled={busy} type="button" className="ghost" onClick={() => { setSelected(defaultDirectory); void reveal(defaultDirectory); }}>{t('dir.defaultDirectory')}</button>
+              <button disabled={busy} type="button" className="ghost" onClick={() => { pick(defaultDirectory); void reveal(defaultDirectory); }}>{t('dir.defaultDirectory')}</button>
             )}
             {!allowedOnly && <button disabled={busy} type="button" className="ghost" onClick={onManageRoots}>{t('dir.manual')}</button>}
           </div>
