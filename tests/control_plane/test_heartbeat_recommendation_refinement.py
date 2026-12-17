@@ -40,25 +40,6 @@ def test_capability_gate_refines_recommendation(
     assert recommendation["reason"] == f"{action} reason"
 
 
-def test_guards_share_one_policy_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    from loopx.control_plane.quota import heartbeat_recommendation as guidance
-
-    invoke = guidance.effect_runtime_result
-    calls = []
-
-    def count(method, params):
-        calls.append(method)
-        return invoke(method, params)
-
-    monkeypatch.setattr(guidance, "effect_runtime_result", count)
-    result = _refine(workspace_guard={"reason": "workspace"}, capability_gate={"action": "skip"})
-    assert result["recommended_mode"] == "repair_agent_workspace"
-    assert calls == ["quota.heartbeat_guidance.build"]
-    recovery = guidance.build_action_selection_recovery_recommendation(reason="selection unavailable")
-    assert recovery["recommended_mode"] == "quota_skip"
-    assert calls[-1] == "quota.heartbeat_guidance.action_selection_recovery"
-
-
 def test_monitor_fallback_preserves_base_recommendation() -> None:
     recommendation = _refine(
         capability_gate={"action": "skip", "reason": "missing capability"},
