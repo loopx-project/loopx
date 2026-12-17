@@ -35,6 +35,7 @@ from ..periodic_report.goal_configuration import managed_session_report_destinat
 from ..periodic_report.machine_defaults import resolve_active_goal_periodic_report_subscription
 from ..periodic_report.machine_store import read_periodic_report_machine_defaults
 from .managed_worktree import admit_idle_request
+from .steward_commands import native_goal_source
 from .steward_managed_mode import ManagedSessionTurn
 from .steward_monitor_turns import StewardControllerProtocol
 
@@ -78,7 +79,7 @@ class ManagedSessionBlockerDigest:
         self, session_id: str
     ) -> tuple[dict[str, object], dict[str, object], Path, Path] | None:
         """Resolve an active Goal blocker-digest subscription owned by this Session."""
-        session = self._controller.store.get_session(session_id)
+        session = self._controller.store.load_session(session_id)
         if not session or not session.get("managed_agent_id"):
             return None
         request = admit_idle_request(
@@ -88,8 +89,7 @@ class ManagedSessionBlockerDigest:
         )
         actor = dict(request["actor"])
         goal_id = str(actor["goal_id"])
-        registry_path = Path(str(actor["registry_path"]))
-        runtime_root = Path(str(actor["runtime_root"]))
+        registry_path, runtime_root = native_goal_source(self._controller, goal_id)
         goal = next(
             (
                 item

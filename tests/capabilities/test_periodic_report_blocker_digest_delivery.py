@@ -354,14 +354,19 @@ def test_managed_session_blocker_digest_zero_llm_multi_day_folding_and_empty_sup
         reason="Upstream release window opens Friday",
     )
 
+    reg_path_local = registry_path
+    runtime_root_local = runtime_root
+
     class _FakeStore:
-        def get_session(self, sid: str) -> dict[str, Any] | None:
+        def load_session(self, sid: str) -> dict[str, Any] | None:
             if sid == _SESSION_ID:
                 return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
             return None
 
     class _FakeController:
         store = _FakeStore()
+        registry_path = reg_path_local
+        coordination_runtime_root = runtime_root_local
 
         def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
             raise AssertionError("blocker-digest must never submit an LLM turn")
@@ -372,8 +377,6 @@ def test_managed_session_blocker_digest_zero_llm_multi_day_folding_and_empty_sup
             "actor": {
                 "goal_id": goal_id,
                 "agent_id": "worker-alpha",
-                "registry_path": str(registry_path),
-                "runtime_root": str(runtime_root),
             }
         },
     )
@@ -790,14 +793,19 @@ def test_retry_anchors_history_start_at_to_immutable_window_due_at(
         reason="Temporary delivery readback timeout",
     )
 
+    reg_path_local = registry_path
+    runtime_root_local = runtime_root
+
     class _FakeStore:
-        def get_session(self, sid: str) -> dict[str, Any] | None:
+        def load_session(self, sid: str) -> dict[str, Any] | None:
             if sid == _SESSION_ID:
                 return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
             return None
 
     class _FakeController:
         store = _FakeStore()
+        registry_path = reg_path_local
+        coordination_runtime_root = runtime_root_local
 
         def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
             raise AssertionError("blocker-digest must never submit an LLM turn")
@@ -808,8 +816,6 @@ def test_retry_anchors_history_start_at_to_immutable_window_due_at(
             "actor": {
                 "goal_id": goal_id,
                 "agent_id": "worker-alpha",
-                "registry_path": str(registry_path),
-                "runtime_root": str(runtime_root),
             }
         },
     )
@@ -924,14 +930,19 @@ def test_retry_fails_closed_on_project_bot_drift_and_legacy_intent_without_targe
         reason="Waiting on verified retry",
     )
 
+    reg_path_local = registry_path
+    runtime_root_local = runtime_root
+
     class _FakeStore:
-        def get_session(self, sid: str) -> dict[str, Any] | None:
+        def load_session(self, sid: str) -> dict[str, Any] | None:
             if sid == _SESSION_ID:
                 return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
             return None
 
     class _FakeController:
         store = _FakeStore()
+        registry_path = reg_path_local
+        coordination_runtime_root = runtime_root_local
 
         def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
             raise AssertionError("blocker-digest must never submit an LLM turn")
@@ -942,8 +953,6 @@ def test_retry_fails_closed_on_project_bot_drift_and_legacy_intent_without_targe
             "actor": {
                 "goal_id": goal_id,
                 "agent_id": "worker-alpha",
-                "registry_path": str(registry_path),
-                "runtime_root": str(runtime_root),
             }
         },
     )
@@ -1048,14 +1057,19 @@ def test_retry_reconciles_first_card_when_all_blockers_cleared_before_retry(
         reason="Waiting on readback",
     )
 
+    reg_path_local = registry_path
+    runtime_root_local = runtime_root
+
     class _FakeStore:
-        def get_session(self, sid: str) -> dict[str, Any] | None:
+        def load_session(self, sid: str) -> dict[str, Any] | None:
             if sid == _SESSION_ID:
                 return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
             return None
 
     class _FakeController:
         store = _FakeStore()
+        registry_path = reg_path_local
+        coordination_runtime_root = runtime_root_local
 
         def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
             raise AssertionError("blocker-digest must never submit an LLM turn")
@@ -1066,8 +1080,6 @@ def test_retry_reconciles_first_card_when_all_blockers_cleared_before_retry(
             "actor": {
                 "goal_id": goal_id,
                 "agent_id": "worker-alpha",
-                "registry_path": str(registry_path),
-                "runtime_root": str(runtime_root),
             }
         },
     )
@@ -1125,14 +1137,19 @@ def test_subscription_disabled_during_history_lookup_blocks_before_send(
         reason="Active blocker before disable",
     )
 
+    reg_path_local = registry_path
+    runtime_root_local = runtime_root
+
     class _FakeStore:
-        def get_session(self, sid: str) -> dict[str, Any] | None:
+        def load_session(self, sid: str) -> dict[str, Any] | None:
             if sid == _SESSION_ID:
                 return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
             return None
 
     class _FakeController:
         store = _FakeStore()
+        registry_path = reg_path_local
+        coordination_runtime_root = runtime_root_local
 
         def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
             raise AssertionError("blocker-digest must never submit an LLM turn")
@@ -1143,8 +1160,6 @@ def test_subscription_disabled_during_history_lookup_blocks_before_send(
             "actor": {
                 "goal_id": goal_id,
                 "agent_id": "worker-alpha",
-                "registry_path": str(registry_path),
-                "runtime_root": str(runtime_root),
             }
         },
     )
@@ -1262,3 +1277,230 @@ def test_mention_tags_stripped_owner_change_unfolds_and_routing_rejects_non_stri
                 "blocker_digest": {"owner_routing": {"todo_1": 123}},
             }
         )
+
+
+def test_pump_process_managed_session_with_real_chat_session_store_and_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ChatSessionStore + real admit_idle_request + real _process_managed_session."""
+    import threading
+
+    import loopx.capabilities.native_chat.managed_blocker_digest as mbd_mod
+    from loopx.capabilities.native_chat.steward_monitor_pump import _process_managed_session
+    from loopx.chat_store import ChatSessionStore
+
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+
+    store = ChatSessionStore(runtime_root)
+    session = store.create_session(
+        goal_id=goal_id,
+        goal_instance_id=f"{goal_id}-instance",
+        managed_agent_id="worker-alpha",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.worker-alpha",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thread-real-store-1",
+        session_id=_SESSION_ID,
+    )
+
+    class _RealStoreController:
+        def __init__(self) -> None:
+            self.store = store
+            self.registry_path = registry_path
+            self.coordination_runtime_root = runtime_root
+            self.closed = threading.Event()
+            self.lock = threading.Lock()
+            from types import SimpleNamespace
+            self.project_contexts = SimpleNamespace(conversation_bindings=None)
+
+        def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None:
+            return None
+
+        def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("blocker-digest must never submit an LLM turn")
+
+    due_monday = datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc)
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return due_monday.astimezone(tz) if tz is not None else due_monday.replace(tzinfo=None)
+
+    monkeypatch.setattr(mbd_mod, "datetime", _FrozenDateTime)
+
+    controller = _RealStoreController()
+    failures: dict[str, tuple[int, str]] = {}
+    witnesses: dict[str, Any] = {}
+    changed: list[dict[str, Any]] = []
+
+    _process_managed_session(
+        controller,  # type: ignore[arg-type]
+        session,
+        launching=set(),
+        cache={},
+        failures=failures,
+        witnesses=witnesses,
+        changed=changed,
+    )
+
+    assert failures == {}
+    assert len(changed) == 1
+    assert changed[0]["outcome"] == "suppressed_empty"
+    assert changed[0]["llm_turn_created"] is False
+    journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert journal is not None
+    assert journal["blocker_digest_delivery"]["outcome"] == "suppressed_empty"
+    first_window_id = journal["window"]["window_id"]
+
+    # Second call in the same due window must be a no-op with zero duplicate processing.
+    changed_again: list[dict[str, Any]] = []
+    _process_managed_session(
+        controller,  # type: ignore[arg-type]
+        session,
+        launching=set(),
+        cache={},
+        failures=failures,
+        witnesses=witnesses,
+        changed=changed_again,
+    )
+    assert failures == {}
+    assert changed_again == []
+    journal_after = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert journal_after is not None
+    assert journal_after["window"]["window_id"] == first_window_id
+    assert journal_after["blocker_digest_delivery"]["outcome"] == "suppressed_empty"
+
+
+def test_configuration_guard_blocks_stranding_edit_on_pending_blocker_digest_intent_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pending blocker_digest_intent rejects stranding edits, allows pause/restore, and reconciles cleanly."""
+    import threading
+
+    from loopx.capabilities.native_chat.steward_reports import (
+        PendingStewardReportError,
+        session_report_configuration_guard,
+    )
+    from loopx.chat_store import ChatSessionStore
+
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    binding_path = _write_demo_goal_channel_binding(tmp_path, goal_id, chat_id="oc_demo_chat_guard")
+    monkeypatch.setattr(
+        "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
+        lambda _rp: binding_path,
+    )
+
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    created = add_goal_todo(**common, role="agent", priority="P0", text="Guard pending blocker digest")
+    update_goal_todo(
+        **common,
+        todo_id=created["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Waiting on delivery readback reconciliation",
+    )
+
+    store = ChatSessionStore(runtime_root)
+    store.create_session(
+        goal_id=goal_id,
+        goal_instance_id=f"{goal_id}-instance",
+        managed_agent_id="worker-alpha",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.worker-alpha",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thread-guard-1",
+        session_id=_SESSION_ID,
+    )
+
+    class _RealStoreController:
+        def __init__(self) -> None:
+            self.store = store
+            self.registry_path = registry_path
+            self.coordination_runtime_root = runtime_root
+            self.closed = threading.Event()
+            self.lock = threading.Lock()
+            from types import SimpleNamespace
+            self.project_contexts = SimpleNamespace(conversation_bindings=None)
+
+        def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None:
+            return None
+
+        def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("blocker-digest must never submit an LLM turn")
+
+    controller = _RealStoreController()
+    cli_double, cli_state = _make_lark_cli_double(fail_first_mget=True)
+    runner = ManagedSessionBlockerDigest(
+        controller,  # type: ignore[arg-type]
+        deliver_fn=lambda **kwargs: deliver_blocker_digest_to_goal_channel(
+            **kwargs,
+            execute=True,
+            runner=cli_double,
+        ),
+    )
+
+    day1 = datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc)
+    with pytest.raises(RuntimeError, match="could not verify project-Bot send and readback"):
+        runner.deliver_due(_SESSION_ID, now=day1)
+
+    assert cli_state["send_calls"] == 1
+    journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert journal is not None
+    assert journal.get("blocker_digest_intent") is not None
+    assert journal.get("blocker_digest_delivery") is None
+
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    original_config = dict(registry["goals"][0]["control_plane"]["periodic_report"])
+
+    def _save_config(proposed: dict[str, Any] | None) -> None:
+        with session_report_configuration_guard(controller, goal_id, proposed):  # type: ignore[arg-type]
+            reg = json.loads(registry_path.read_text(encoding="utf-8"))
+            change = normalize_change(proposed, clear=(proposed is None))
+            apply_change(reg["goals"][0], change)
+            registry_path.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+
+    # 1. Editing locale while blocker_digest_intent is pending must be rejected.
+    edited_locale = {**original_config, "blocker_digest": {"locale": "zh"}}
+    with pytest.raises(PendingStewardReportError, match="reconcil"):
+        _save_config(edited_locale)
+
+    # 2. Clearing configuration while pending must also be rejected.
+    with pytest.raises(PendingStewardReportError, match="reconcil"):
+        _save_config(None)
+
+    # 3. Pausing AND mutating locale in one edit must also be rejected.
+    paused_mutated = {**original_config, "enabled": False, "blocker_digest": {"locale": "zh"}}
+    with pytest.raises(PendingStewardReportError, match="reconcil"):
+        _save_config(paused_mutated)
+
+    # 4. Pure pause (preserving original config) is allowed.
+    paused_original = {**original_config, "enabled": False}
+    _save_config(paused_original)
+
+    # 5. Restoring the original config is allowed.
+    _save_config(original_config)
+
+    # 6. Retry reconciles by reading back the original message with zero duplicate send.
+    receipt, mutated = runner.deliver_due(_SESSION_ID, now=day1)
+    assert mutated is True
+    assert receipt["outcome"] == "delivered"
+    assert cli_state["send_calls"] == 1
+
+    # 7. After reconciliation succeeds, editing locale is allowed and next window delivers normally.
+    _save_config(edited_locale)
+    day2 = datetime(2026, 12, 15, 1, 35, tzinfo=timezone.utc)
+    receipt2, mutated2 = runner.deliver_due(_SESSION_ID, now=day2)
+    assert mutated2 is True
+    assert receipt2["outcome"] == "delivered"
+    assert cli_state["send_calls"] == 2
