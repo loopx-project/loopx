@@ -53,7 +53,8 @@ def test_dst_fold_is_not_a_second_report():
 
 @pytest.mark.parametrize("rule", [
     "FREQ=HOURLY;BYHOUR=1", "FREQ=WEEKLY;BYHOUR=1",
-    "FREQ=WEEKLY;BYDAY=MO,TU;BYHOUR=1", "FREQ=DAILY;BYDAY=MO;BYHOUR=1",
+    "FREQ=WEEKLY;BYDAY=MO,MO;BYHOUR=1", "FREQ=WEEKLY;BYDAY=1MO;BYHOUR=1",
+    "FREQ=WEEKLY;BYDAY=MO,;BYHOUR=1", "FREQ=DAILY;BYDAY=MO;BYHOUR=1",
     "FREQ=DAILY;BYHOUR=24", "FREQ=DAILY;BYHOUR=1;BYMINUTE=60",
     "FREQ=DAILY;BYHOUR=1;BYHOUR=2", "FREQ=DAILY;BYHOUR=1;INTERVAL=2",
     "FREQ=DAILY;BYHOUR=1;COUNT=2", "FREQ=DAILY;BYHOUR=1;",
@@ -61,6 +62,28 @@ def test_dst_fold_is_not_a_second_report():
 def test_unsupported_rules_fail_instead_of_approximating(rule):
     with pytest.raises(ValueError):
         normalize_report_cadence(schedule(rule))
+
+
+def test_weekday_multi_day_byday_canonicalization_and_weekend_skip():
+    weekdays_unordered = schedule(
+        "FREQ=WEEKLY;BYDAY=FR,MO,WE,TU,TH;BYHOUR=10;BYMINUTE=00",
+        "Asia/Shanghai",
+    )
+    weekdays_canonical = normalize_report_cadence(weekdays_unordered)
+    assert weekdays_canonical is not None
+    assert weekdays_canonical["rrule"] == "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=10;BYMINUTE=0"
+
+    # Friday 2026-09-11 10:00 +08:00 == 2026-09-11T02:00:00Z; next due skips Sat/Sun to Mon 2026-09-14.
+    friday_window = report_cadence_window(weekdays_unordered, now=at("2026-09-11T02:05:00Z"))
+    assert friday_window is not None
+    assert friday_window["start_at"] == "2026-09-10T02:00:00Z"
+    assert friday_window["due_at"] == "2026-09-11T02:00:00Z"
+    assert friday_window["next_due_at"] == "2026-09-14T02:00:00Z"
+
+    # Saturday remains inside Friday's completed window and schedules Monday next.
+    saturday_window = report_cadence_window(weekdays_unordered, now=at("2026-09-12T04:00:00Z"))
+    assert saturday_window == friday_window
+    assert report_cadence_next_due_at(weekdays_unordered, now=at("2026-09-12T04:00:00Z")) == "2026-09-14T02:00:00Z"
 
 
 def test_disabled_schedule_and_input_validation():
