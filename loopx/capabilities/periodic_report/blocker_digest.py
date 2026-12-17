@@ -28,6 +28,7 @@ BLOCKER_DIGEST_ADAPTER_ID = "goal_blockers_v0"
 _PASSIVE_USER_ACTION_KINDS = frozenset({"review_periodic_report"})
 _CLOSED_STATUSES = frozenset({"done", "completed", "cancelled", "archived"})
 _BLOCKED_AGENT_STATUSES = frozenset({"blocked", "deferred"})
+_MONITOR_TASK_CLASS = "continuous_monitor"
 _PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 _SUPPORTED_LOCALES = ("en", "zh")
 _DEFAULT_MAX_ITEMS = 10
@@ -121,7 +122,7 @@ def _extract_reason(item: Mapping[str, Any]) -> str:
 
 def _normalize_agent_blocker(
     item: Mapping[str, Any], *, now: datetime
-) -> dict[str, Any]:
+) -> tuple[datetime | None, dict[str, Any]]:
     created_at = _parse_iso_utc(item.get("created_at"))
     updated_at = _parse_iso_utc(item.get("updated_at"))
     age_anchor = created_at or updated_at
@@ -132,7 +133,7 @@ def _normalize_agent_blocker(
     resume_when = _scrub_text(item.get("resume_when"), limit=120) or None
     claimed_by = _scrub_text(item.get("claimed_by"), limit=80) or None
     unblocks_todo_id = _scrub_text(item.get("unblocks_todo_id"), limit=80) or None
-    return {
+    return age_anchor, {
         "todo_id": str(item.get("todo_id") or "").strip(),
         "priority": priority,
         "status": status,
@@ -148,13 +149,13 @@ def _normalize_agent_blocker(
 
 def _normalize_user_gate(
     item: Mapping[str, Any], *, now: datetime
-) -> dict[str, Any]:
+) -> tuple[datetime | None, dict[str, Any]]:
     created_at = _parse_iso_utc(item.get("created_at"))
     updated_at = _parse_iso_utc(item.get("updated_at"))
     age_anchor = created_at or updated_at
     priority = str(item.get("priority") or "P1").strip().upper() or "P1"
     action_kind = _scrub_text(item.get("action_kind"), limit=80) or None
-    return {
+    return age_anchor, {
         "todo_id": str(item.get("todo_id") or "").strip(),
         "priority": priority,
         "status": str(item.get("status") or "open").strip().lower(),
@@ -166,10 +167,46 @@ def _normalize_user_gate(
     }
 
 
-def _blocker_sort_key(entry: Mapping[str, Any]) -> tuple[int, float, str]:
-    age = entry.get("age_days")
-    age_value = float(age) if isinstance(age, (int, float)) else -1.0
-    return (_priority_rank(entry.get("priority")), -age_value, str(entry.get("todo_id") or ""))
+def _blocker_sort_key(
+    pair: tuple[datetime | None, Mapping[str, Any]],
+) -> tuple[int, int, float, str]:
+    anchor_timestamp, entry = pair
+    return (
+        _priority_rank(entry.get("priority")),
+        0 if anchor_timestamp is not None else 1,
+        anchor_timestamp.timestamp() if anchor_timestamp is not None else 0.0,
+        str(entry.get("todo_id") or ""),
+    )
+
+
+def _is_agent_todo_executable_at(
+    item: Mapping[str, Any], *, evaluated_at: datetime
+) -> bool:
+    """Match canonical open advancement + active due-monitor eligibility at evaluated_at."""
+
+    if str(item.get("status") or "").strip().lower() != "open" or item.get("done") is True:
+        return False
+    if item.get("acceptance_blocked") is True:
+        return False
+
+    resume_when = str(item.get("resume_when") or "").strip()
+    if resume_when:
+        if resume_when.startswith("resume_at:"):
+            resume_at = _parse_iso_utc(resume_when.removeprefix("resume_at:"))
+            if resume_at is None or resume_at > evaluated_at:
+                return False
+        elif item.get("resume_ready") is False:
+            return False
+
+    task_class = str(item.get("task_class") or "").strip().lower()
+    if task_class == _MONITOR_TASK_CLASS:
+        expires_at = _parse_iso_utc(item.get("expires_at"))
+        if expires_at is not None and expires_at <= evaluated_at:
+            return False
+        next_due_at = _parse_iso_utc(item.get("next_due_at"))
+        return next_due_at is not None and next_due_at <= evaluated_at
+
+    return task_class != "blocker"
 
 
 def _compute_items_digest(
@@ -178,6 +215,14 @@ def _compute_items_digest(
     agent_blockers: list[dict[str, Any]],
     user_gates: list[dict[str, Any]],
 ) -> str:
+    ordered_agent_blockers = sorted(
+        agent_blockers,
+        key=lambda entry: (_priority_rank(entry.get("priority")), str(entry.get("todo_id") or "")),
+    )
+    ordered_user_gates = sorted(
+        user_gates,
+        key=lambda entry: (_priority_rank(entry.get("priority")), str(entry.get("todo_id") or "")),
+    )
     canonical = {
         "goal_id": goal_id,
         "blocked_agent_todos": [
@@ -189,7 +234,7 @@ def _compute_items_digest(
                 "title": entry["title"],
                 "reason": entry["reason"],
             }
-            for entry in agent_blockers
+            for entry in ordered_agent_blockers
         ],
         "open_user_gates": [
             {
@@ -199,7 +244,7 @@ def _compute_items_digest(
                 "title": entry["title"],
                 "reason": entry["reason"],
             }
-            for entry in user_gates
+            for entry in ordered_user_gates
         ],
     }
     encoded = json.dumps(
@@ -241,7 +286,7 @@ def build_goal_blocker_digest(
         else []
     )
 
-    all_agent_blockers: list[dict[str, Any]] = []
+    all_agent_blocker_pairs: list[tuple[datetime | None, dict[str, Any]]] = []
     executable_agent_count = 0
     for raw_item in agent_items:
         if not isinstance(raw_item, Mapping):
@@ -251,11 +296,11 @@ def build_goal_blocker_digest(
             continue
         has_blocked_reason = bool(str(raw_item.get("blocked_reason") or "").strip())
         if status in _BLOCKED_AGENT_STATUSES or has_blocked_reason:
-            all_agent_blockers.append(_normalize_agent_blocker(raw_item, now=evaluated_at))
-        elif status == "open" and raw_item.get("done") is not True:
+            all_agent_blocker_pairs.append(_normalize_agent_blocker(raw_item, now=evaluated_at))
+        elif _is_agent_todo_executable_at(raw_item, evaluated_at=evaluated_at):
             executable_agent_count += 1
 
-    all_user_gates: list[dict[str, Any]] = []
+    all_user_gate_pairs: list[tuple[datetime | None, dict[str, Any]]] = []
     passive_review_count = 0
     for raw_user in user_todos:
         if not isinstance(raw_user, Mapping):
@@ -267,10 +312,12 @@ def build_goal_blocker_digest(
         if action_kind in _PASSIVE_USER_ACTION_KINDS:
             passive_review_count += 1
             continue
-        all_user_gates.append(_normalize_user_gate(raw_user, now=evaluated_at))
+        all_user_gate_pairs.append(_normalize_user_gate(raw_user, now=evaluated_at))
 
-    all_agent_blockers.sort(key=_blocker_sort_key)
-    all_user_gates.sort(key=_blocker_sort_key)
+    all_agent_blocker_pairs.sort(key=_blocker_sort_key)
+    all_user_gate_pairs.sort(key=_blocker_sort_key)
+    all_agent_blockers = [entry for _, entry in all_agent_blocker_pairs]
+    all_user_gates = [entry for _, entry in all_user_gate_pairs]
 
     visible_agent_blockers = all_agent_blockers[:section_limit]
     visible_user_gates = all_user_gates[:section_limit]

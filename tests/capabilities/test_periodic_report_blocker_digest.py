@@ -28,6 +28,7 @@ def _setup_goal(
     monkeypatch: pytest.MonkeyPatch,
     *,
     goal_id: str = "demo-goal",
+    provider: str = "sqlite",
 ) -> tuple[Path, Path]:
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime_root = tmp_path / "runtime"
@@ -67,7 +68,7 @@ def _setup_goal(
             todos=[],
         ),
         state_path=state_file,
-        provider="sqlite",
+        provider=provider,
     )
     return registry_path, runtime_root
 
@@ -324,3 +325,204 @@ def test_blocker_digest_suppresses_empty_goal_even_with_passive_reviews(
     included = json.loads(capsys.readouterr().out)
     assert included["should_deliver"] is True
     assert included["suppression_reason"] is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_blocker_digest_order_and_hash_are_clock_invariant_across_rounding_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    provider: str,
+) -> None:
+    from tests.control_plane.canonical_authority_fixture import (
+        advance_canonical_fixture_authority,
+    )
+
+    goal_id = f"clock-invariant-{provider}"
+    registry_path, runtime_root = _setup_goal(
+        tmp_path, monkeypatch, goal_id=goal_id, provider=provider
+    )
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    first_created = add_goal_todo(
+        **common,
+        role="agent",
+        priority="P1",
+        text="Older blocked task",
+    )
+    second_created = add_goal_todo(
+        **common,
+        role="agent",
+        priority="P1",
+        text="Newer blocked task",
+    )
+    update_goal_todo(
+        **common,
+        todo_id=first_created["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Waiting on upstream review A",
+    )
+    update_goal_todo(
+        **common,
+        todo_id=second_created["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Waiting on upstream review B",
+    )
+
+    from loopx.control_plane.coordination.local_authority import (
+        read_canonical_todos_if_promoted,
+    )
+
+    source = read_canonical_todos_if_promoted(
+        runtime_root=runtime_root, goal_id=goal_id
+    )
+    older_id = "todo_" + ("b" * 24)
+    newer_id = "todo_" + ("a" * 24)
+    raw_rows = source["todos"]
+    rewritten = []
+    for row in raw_rows:
+        if row["todo_id"] == first_created["todo"]["todo_id"]:
+            rewritten.append(
+                {
+                    **row,
+                    "todo_id": older_id,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                }
+            )
+        elif row["todo_id"] == second_created["todo"]["todo_id"]:
+            rewritten.append(
+                {
+                    **row,
+                    "todo_id": newer_id,
+                    "created_at": "2026-01-01T01:00:00Z",
+                    "updated_at": "2026-01-01T01:00:00Z",
+                }
+            )
+        else:
+            rewritten.append(row)
+    projection = build_todo_runtime_shadow_projection(
+        goal_id=goal_id, handoff_mode="soft_claim", todos=rewritten
+    )
+    advance_canonical_fixture_authority(
+        runtime_root,
+        goal_id,
+        projection,
+        operation_id=f"clock-invariant-seed-{provider}",
+    )
+
+    observed_first_ids: list[str] = []
+    observed_digests: list[str] = []
+    for stamp in (
+        "2026-12-17T01:30:00Z",
+        "2026-12-17T02:30:00Z",
+        "2026-12-17T04:00:00Z",
+    ):
+        rc = main(
+            [
+                "--format",
+                "json",
+                "--registry",
+                str(registry_path),
+                "--runtime-root",
+                str(runtime_root),
+                "periodic-report",
+                "blocker-digest",
+                "--goal-id",
+                goal_id,
+                "--max-items",
+                "1",
+                "--now",
+                stamp,
+            ]
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        observed_first_ids.append(payload["blocked_agent_todos"][0]["todo_id"])
+        observed_digests.append(payload["digest_sha256"])
+
+    assert observed_first_ids == [older_id, older_id, older_id]
+    assert len(set(observed_digests)) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_blocker_digest_excludes_future_continuous_monitor_from_executable_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    goal_id = f"future-monitor-{provider}"
+    registry_path, runtime_root = _setup_goal(
+        tmp_path, monkeypatch, goal_id=goal_id, provider=provider
+    )
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    blocked = add_goal_todo(
+        **common,
+        role="agent",
+        priority="P1",
+        text="Blocked external dependency",
+    )
+    update_goal_todo(
+        **common,
+        todo_id=blocked["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Waiting on external review",
+    )
+    add_goal_todo(
+        **common,
+        role="agent",
+        priority="P2",
+        task_class="continuous_monitor",
+        monitor_metadata={
+            "watch_only": True,
+            "cadence": "30m",
+            "next_due_at": "2099-01-01T00:00:00Z",
+        },
+        text="Future watch-only monitor",
+    )
+
+    before_advancement = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now="2026-12-17T02:00:00Z",
+    )
+    assert before_advancement["counts"]["blocked_agent_todos"] == 1
+    assert before_advancement["counts"]["executable_agent_todos"] == 0
+
+    # When evaluation time reaches or passes next_due_at, the due monitor is counted.
+    when_monitor_due = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now="2099-01-01T00:00:00Z",
+    )
+    assert when_monitor_due["counts"]["executable_agent_todos"] == 1
+
+    # Adding one runnable advancement task yields exactly 1 runnable item before 2099.
+    add_goal_todo(
+        **common,
+        role="agent",
+        priority="P1",
+        task_class="advancement_task",
+        text="Concrete runnable engineering task",
+    )
+    with_advancement = build_goal_blocker_digest(
+        registry_path=registry_path,
+        goal_id=goal_id,
+        runtime_root=runtime_root,
+        now="2026-12-17T02:00:00Z",
+    )
+    assert with_advancement["counts"]["executable_agent_todos"] == 1
