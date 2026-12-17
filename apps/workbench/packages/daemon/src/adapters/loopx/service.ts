@@ -462,7 +462,7 @@ export class LoopxService implements LoopxHooks {
     const binding = this.bindings.get(threadId);
     if (!binding) return '';
     const sessionRetrievalEnabled = this.manager?.references.isSessionRetrievalEnabled() === true;
-    const opts = { sessionRetrievalEnabled, coreCli: sessionCoreCli() };
+    const opts = { sessionRetrievalEnabled, coreCli: sessionCoreCli(this.cli) };
     const current = await this.coreLane(threadId, binding) ?? binding;
     try { return goalContextBlock(current, await this.states.get(current.goalId), undefined, opts); }
     catch (err) { return goalContextBlock(current, null, err instanceof Error ? err.message : String(err), opts); }

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import loopx.bootstrap
 from loopx.bootstrap import bootstrap_project
 from loopx.configure_goal import configure_goal
 from tests.control_plane.canonical_authority_fixture import (
@@ -269,6 +270,47 @@ def test_a_declared_source_under_another_runtime_is_refused_before_its_existing_
 
     assert project_registry.read_bytes() == project_before
     assert served_registry.read_bytes() == served_before
+
+
+def test_a_sync_exception_keeps_the_durable_project_write_and_is_retryable(served, monkeypatch):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    project_registry = project / ".loopx" / "registry.json"
+    sync = loopx.bootstrap.sync_project_registry_to_global
+
+    def fail_sync(**options):
+        raise OSError("shared registry sync failed")
+
+    monkeypatch.setattr(loopx.bootstrap, "sync_project_registry_to_global", fail_sync)
+    code, published = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 1 and published["ok"] is False
+    assert published["written"] is True
+    row = published["results"][0]
+    assert row["action"] == "appended"
+    assert row["written"] is True
+    assert row["project_written"] is True
+    assert row["partial_write"] is True
+    assert row["write_uncertain"] is True
+    assert "shared registry sync failed" in row["error"]
+    assert entry(project_registry, "legacy")["id"] == "legacy"
+    assert "source_registry" not in entry(served_registry, "legacy")
+
+    # A retry finds the durable entry and reports the same uncertain sync boundary.
+    code, repeated = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 1 and repeated["results"][0]["action"] == "kept-existing"
+    assert repeated["results"][0]["project_written"] is False
+    assert repeated["results"][0]["write_uncertain"] is True
+
+    monkeypatch.setattr(loopx.bootstrap, "sync_project_registry_to_global", sync)
+    code, retried = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 0 and retried["ok"] is True
+    assert entry(served_registry, "legacy")["source_registry"] == str(project_registry.resolve())
 
 
 def test_one_project_directory_must_own_every_named_goal(served, tmp_path):

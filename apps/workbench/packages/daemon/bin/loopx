@@ -11,8 +11,12 @@ if [ -n "$registry" ]; then
   esac
 fi
 cmd=${LOOPX_WORKBENCH_LOOPX_CMD:-}
-# A bare `loopx` here would select this file again.
-if [ -n "$cmd" ] && [ -n "$registry" ] && [ "${cmd%% *}" != loopx ]; then
+# Parse the first word after leading whitespace; a bare `loopx` here would
+# select this file again, including when the value starts with spaces or tabs.
+cmd_leading=${cmd%%[![:space:]]*}
+cmd_trimmed=${cmd#"$cmd_leading"}
+cmd_first=${cmd_trimmed%%[[:space:]]*}
+if [ -n "$cmd" ] && [ -n "$registry" ] && [ "$cmd_first" != loopx ]; then
   # Core's own directory, as the daemon runs it; relative arguments resolve there.
   cd "${LOOPX_WORKBENCH_LOOPX_CWD:-.}" || exit 1
   # The command is space-separated words, the way the daemon splits it.

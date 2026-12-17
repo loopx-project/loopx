@@ -868,25 +868,38 @@ def publish_project_route(
                 current["common_runtime_root"] = str(runtime_root)
             current, action = merge_goal(current, entry, force=False)
             transaction.commit(current)
-    written = action == "appended"
+    project_written = action == "appended"
+    written = project_written
+    sync_uncertain = False
     global_sync: dict[str, Any] = {"enabled": False, "wrote": False, "ok": True}
     if not declared:
         # The projection is written by the sync owner, which also stamps source_registry.
-        global_sync = dict(sync_project_registry_to_global(
-            registry_path=project_registry,
-            runtime_root_override=str(runtime_root) if runtime_root else None,
-            goal_id=goal_id,
-            dry_run=False,
-        ))
+        try:
+            global_sync = dict(sync_project_registry_to_global(
+                registry_path=project_registry,
+                runtime_root_override=str(runtime_root) if runtime_root else None,
+                goal_id=goal_id,
+                dry_run=False,
+            ))
+        except (OSError, RuntimeError, ValueError) as exc:
+            # The project transaction may already be durable. Do not let the outer
+            # error row discard that fact and invite a blind retry of an append.
+            sync_uncertain = True
+            global_sync = {
+                "enabled": True, "wrote": False, "ok": False,
+                "error": str(exc), "write_uncertain": True,
+            }
         written = written or global_sync.get("wrote") is True
     published = result(action, written=written, global_sync=global_sync)
     if not declared and global_sync.get("ok") is not True:
         # The project entry is durable; the Goal stays without a route until a retry syncs it.
         published.update(
-            ok=False, partial_write=written,
+            ok=False, partial_write=written, project_written=project_written,
             error=str(global_sync.get("error") or "the shared registry projection was not updated"),
             recommended_action=f"rerun `{PUBLISH_GOAL_ROUTE_COMMAND} --goal-id {goal_id} --execute`",
         )
+        if sync_uncertain:
+            published["write_uncertain"] = True
     return published
 
 

@@ -42,12 +42,18 @@ test('without a Core, the next `loopx` on PATH answers and this file is not sele
   const root = sandbox();
   // The copy sits in the directory the session PATH starts with, as the daemon arranges it.
   const onPath = join(root, 'bin', 'loopx');
-  const run = (env: NodeJS.ProcessEnv) => spawnSync(onPath, ['status'], { encoding: 'utf8', env: { PATH: pathWith(root), ...env } });
+  const run = (env: NodeJS.ProcessEnv, timeout?: number) => spawnSync(onPath, ['status'], { encoding: 'utf8', timeout, env: { PATH: pathWith(root), ...env } });
   assert.equal(run({}).stdout, 'other loopx argv=status\n');
   // A registry alone, or a Core command that is the bare name, still reaches the other install.
   const registry = { LOOPX_WORKBENCH_LOOPX_REGISTRY: join(root, 'rt', 'registry.global.json') };
   assert.equal(run({ ...registry, LOOPX_WORKBENCH_LOOPX_CMD: 'loopx' }).stdout,
     `other loopx argv=--runtime-root ${join(root, 'rt')} --registry ${join(root, 'rt', 'registry.global.json')} status\n`);
+  for (const command of [' loopx', '\tloopx']) {
+    const padded = run({ ...registry, LOOPX_WORKBENCH_LOOPX_CMD: command }, 3000);
+    assert.equal(padded.error, undefined);
+    assert.equal(padded.status, 0);
+    assert.match(padded.stdout, /^other loopx argv=/);
+  }
   const alone = spawnSync(onPath, ['status'], { encoding: 'utf8', env: { PATH: `${join(root, 'bin')}:/usr/bin:/bin` } });
   assert.equal(alone.status, 127);
   assert.match(alone.stderr, /no Core to reach/);

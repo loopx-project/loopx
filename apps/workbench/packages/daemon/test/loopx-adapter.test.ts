@@ -158,11 +158,18 @@ test('the Goal context teaches the LoopX commands the conversation can run', () 
     assert.doesNotMatch(context, /todo claim|todo complete/);
     assert.match(context, /这里不要直接改/);
   }
-  assert.equal(sessionCoreCli({}), false);
-  assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'python3 -m loopx.cli' }), false);
-  assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'python3 -m loopx.cli', LOOPX_WORKBENCH_LOOPX_REGISTRY: '/r/registry.json' }), true);
-  assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'loopx', LOOPX_WORKBENCH_LOOPX_REGISTRY: '/r/registry.json' }), false);
-  assert.equal(sessionCoreCli({ LOOPX_WORKBENCH_LOOPX_CMD: 'loopx --global-registry', LOOPX_WORKBENCH_LOOPX_REGISTRY: '/r/registry.json' }), false);
+  const coreEnv = {
+    LOOPX_WORKBENCH_LOOPX_CMD: 'python3 -m loopx.cli',
+    LOOPX_WORKBENCH_LOOPX_REGISTRY: '/r/registry.global.json',
+  };
+  const coreCli = { command: ['python3', '-m', 'loopx.cli'], registry: '/r/registry.global.json' };
+  assert.equal(sessionCoreCli(coreCli, {}), false);
+  assert.equal(sessionCoreCli(coreCli, { LOOPX_WORKBENCH_LOOPX_CMD: 'python3 -m loopx.cli' }), false);
+  assert.equal(sessionCoreCli(coreCli, coreEnv), true);
+  assert.equal(sessionCoreCli(coreCli, { ...coreEnv, LOOPX_WORKBENCH_LOOPX_REGISTRY: '/other/registry.global.json' }), false);
+  assert.equal(sessionCoreCli({ ...coreCli, registry: '/other/registry.global.json' }, coreEnv), false);
+  assert.equal(sessionCoreCli(coreCli, { ...coreEnv, LOOPX_WORKBENCH_LOOPX_CMD: 'loopx' }), false);
+  assert.equal(sessionCoreCli(coreCli, { ...coreEnv, LOOPX_WORKBENCH_LOOPX_CMD: 'loopx --global-registry' }), false);
 });
 
 test('the core review request opens no session and uses the dashboard\'s workspace token', () => {

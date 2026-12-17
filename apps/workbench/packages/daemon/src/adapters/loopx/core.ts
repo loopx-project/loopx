@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { realPath } from '../../workdirs.js';
 import { compactGoalText } from './goal-title.js';
 import { coreUrl } from './proxy.js';
@@ -152,12 +152,20 @@ export function laneOf(result: JoinCoreBindingResult): Omit<JoinCoreBindingResul
   return { status, agentId, ...(reason ? { reason } : {}) };
 }
 
-/** Whether `loopx` on a hosted session's PATH is the daemon's Core rather than another install. */
-export function sessionCoreCli(env: NodeJS.ProcessEnv = process.env): boolean {
+function sameRegistryPath(left: string, right: string, cwd?: string): boolean {
+  const absolute = (value: string) => isAbsolute(value) ? value : resolve(cwd ?? process.cwd(), value);
+  try { return realpathSync(absolute(left)) === realpathSync(absolute(right)); }
+  catch { return absolute(left) === absolute(right); }
+}
+
+/** Whether `loopx` on a hosted session's PATH reaches the same Core registry as the service. */
+export function sessionCoreCli(cli: LoopxCli, env: NodeJS.ProcessEnv = process.env): boolean {
   const command = env.LOOPX_WORKBENCH_LOOPX_CMD?.trim() ?? '';
+  const registry = env.LOOPX_WORKBENCH_LOOPX_REGISTRY;
   // The shim refuses a bare `loopx` because it would select itself and then falls
   // through to another install on PATH. Do not advertise Core-only commands in that case.
-  return Boolean(command && env.LOOPX_WORKBENCH_LOOPX_REGISTRY && command.split(/\s+/, 1)[0] !== 'loopx');
+  if (!command || command.split(/\s+/, 1)[0] === 'loopx' || !registry || !cli.registry) return false;
+  return sameRegistryPath(registry, cli.registry, cli.cwd);
 }
 
 /** Only Core can verify the binding in both registries. A failed bind leaves the local chat usable. */
