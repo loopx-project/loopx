@@ -1,3 +1,4 @@
+import { getLoopxHostId } from './host-url';
 import { createGoalTodoOneClick } from './tasks';
 import { t } from '../i18n';
 import {
@@ -25,7 +26,8 @@ export type InlineDispatchErrorCode =
   | 'ambiguous_session'
   | 'instance_changed'
   | 'todo_missing'
-  | 'start_unavailable';
+  | 'start_unavailable'
+  | 'host_changed';
 
 export class InlineDispatchError extends Error {
   constructor(readonly code: InlineDispatchErrorCode) {
@@ -36,6 +38,7 @@ export class InlineDispatchError extends Error {
 
 export function inlineDispatchErrorMessage(cause: unknown): string {
   const code = cause instanceof InlineDispatchError ? cause.code : null;
+  if (code === 'host_changed') return t('dispatch.error.hostChanged');
   if (code === 'text_too_long') return t('dispatch.error.textTooLong');
   if (code === 'no_agent' || code === 'no_goal') return t('dispatch.error.noAgent');
   if (code === 'read_only') return t('dispatch.error.readOnly');
@@ -90,8 +93,10 @@ interface PendingAttempt {
   operation: string;
 }
 
-function pendingKey(goalId: string, agentId: string, sessionId: string): string {
-  return `loopx.inlineDispatch.${goalId}.${agentId}.${sessionId}`;
+function pendingKey(hostId: string | null, target: OriginalConversation): string {
+  return JSON.stringify([
+    'loopx.inlineDispatch', hostId, target.goalId, target.agentId, target.instance, target.sessionId,
+  ]);
 }
 
 function readPending(key: string, text: string): PendingAttempt | null {
@@ -149,28 +154,38 @@ export async function dispatchInlineTask(input: {
   const text = input.text.trim();
   if (!text || Array.from(text).length > 400) throw new InlineDispatchError('text_too_long');
 
-  const explicit = explicitCoreSessionId(binding);
-  const directory = await readManagedDirectory(
-    goalId, agentId, token, signal, undefined, explicit ?? undefined, binding.goalInstanceId ?? undefined,
-  );
-  const target = selectInlineDispatchTarget(directory.rows, directory.instance, binding);
-  const key = pendingKey(goalId, agentId, target.sessionId);
-  let attempt = readPending(key, text);
-
-  if (!attempt) {
-    const created = await createGoalTodoOneClick(token, {
-      goalId, text, role: 'agent', claimedBy: agentId,
-    }, signal);
-    const todoId = created.todo?.todoId;
-    if (!todoId) throw new InlineDispatchError('todo_missing');
-    attempt = { text, todo: todoId, operation: newOperationId() };
-    writePending(key, attempt);
-  }
+  // One dispatch belongs to the machine it started on. Its requests name that machine, or are checked
+  // against it in the step right before a write, so switching machines cancels the rest of the dispatch.
+  const hostId = getLoopxHostId();
+  const checkHost = () => {
+    if (getLoopxHostId() !== hostId) throw new InlineDispatchError('host_changed');
+  };
 
   try {
+    const explicit = explicitCoreSessionId(binding);
+    const directory = await readManagedDirectory(
+      goalId, agentId, token, signal, hostId, explicit ?? undefined, binding.goalInstanceId ?? undefined,
+    );
+    const target = selectInlineDispatchTarget(directory.rows, directory.instance, binding);
+    const key = pendingKey(hostId, target);
+    let attempt = readPending(key, text);
+
+    if (!attempt) {
+      // The Todo request binds to the same machine itself, and stops between its two writes on a switch.
+      checkHost();
+      const created = await createGoalTodoOneClick(token, {
+        goalId, text, role: 'agent', claimedBy: agentId,
+      }, signal);
+      const todoId = created.todo?.todoId;
+      if (!todoId) throw new InlineDispatchError('todo_missing');
+      attempt = { text, todo: todoId, operation: newOperationId() };
+      writePending(key, attempt);
+    }
+
+    checkHost();
     const receipt = await originalTaskTurn(
       target, token, signal, { todo: attempt.todo, operation: attempt.operation }, true,
-      () => writePending(key, attempt),
+      () => { checkHost(); writePending(key, attempt); },
     );
     if (!receipt?.turnId) throw new InlineDispatchError('start_unavailable');
     writePending(key, null);
@@ -181,6 +196,8 @@ export async function dispatchInlineTask(input: {
       target,
     };
   } catch (error) {
+    // Whatever a request reported, a dispatch that outlived its machine ended with that change.
+    checkHost();
     if (error instanceof InlineDispatchError) throw error;
     if (error instanceof OriginalTaskDeclined) throw new InlineDispatchError('start_unavailable');
     throw error;

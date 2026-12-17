@@ -1347,6 +1347,7 @@ export const ja: Messages = {
   'dispatch.error.session': '現在の Core 管理セッションを一意に特定できません。Goal のメンバー元会話を開いてから再試行してください。',
   'dispatch.error.instance': 'Goal インスタンスが変わりました。更新してから再割り当てしてください。',
   'dispatch.error.startUnavailable': 'Todo は保持されていますが、このセッションはまだ開始できません。状態を確認して再試行してください。',
+  'dispatch.error.hostChanged': '割り当て中にマシンが切り替わったため中止しました。元のマシンでもう一度送信してください。',
   'dispatch.error.generic': '割り当ては完了しませんでした。Core 接続と現在のセッションを確認して再試行してください。',
   'composerMenu.uploadFiles': '画像 / ファイルをアップロード',
   'composerMenu.planAfterTurn': 'このターンが終わるとモードを切り替えられます',

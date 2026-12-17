@@ -1349,6 +1349,7 @@ export const en: Messages = {
   'dispatch.error.session': 'The current Core managed session could not be identified uniquely. Open the member original conversation and try again.',
   'dispatch.error.instance': 'The Goal instance changed. Refresh before assigning again.',
   'dispatch.error.startUnavailable': 'The Todo was retained, but this session cannot start it yet. Resolve the session state and retry.',
+  'dispatch.error.hostChanged': 'The machine changed during the assignment, so it stopped. Send it again on the original machine.',
   'dispatch.error.generic': 'The assignment did not complete. Check the Core connection and current session, then retry.',
   'composerMenu.uploadFiles': 'Upload image / file',
   'composerMenu.planAfterTurn': 'The mode can be switched once this turn ends',

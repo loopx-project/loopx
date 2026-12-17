@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { setLoopxHostId } from '../src/loopx/host-url.js';
 import {
   InlineDispatchError,
   canDispatchInline,
@@ -90,7 +91,17 @@ test('overlong task text is rejected before any Core request', async () => {
   );
 });
 
-test('one dispatch creates and assigns a Todo, then submits its managed task turn', async t => {
+type Call = { url: string; method: string; body?: Record<string, unknown> };
+type Reply = 'directory' | 'dryRun' | 'apply' | 'session' | 'nativeTurn' | 'nativePost';
+
+/** Each write as `machine:endpoint`. A request without a host prefix went to the local daemon. */
+function writes(calls: Call[]): string[] {
+  return calls.filter(call => call.method === 'POST').map(call =>
+    `${call.url.match(/^\/api\/hosts\/([^/]+)\//)?.[1] ?? 'local'}:${call.url.slice(call.url.lastIndexOf('/') + 1)}`);
+}
+
+/** A Core that answers a whole dispatch. A hook runs just before its named reply is returned. */
+function fakeCore(t: TestContext, hooks: Partial<Record<Reply, () => void>> = {}) {
   const store = new Map<string, string>();
   const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
   Object.defineProperty(globalThis, 'sessionStorage', {
@@ -111,43 +122,48 @@ test('one dispatch creates and assigns a Todo, then submits its managed task tur
     channel_id: 'agent.member-1', session_mode: 'managed_runtime', status: 'idle',
     agent_id: 'pi', executor_endpoint_id: 'pi', updated_at: '2026-12-16T10:00:00Z',
   };
-  const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+  const replies: Record<Reply, (body?: Record<string, unknown>) => Response> = {
+    directory: () => Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'goal-1',
+      managed_agent_id: 'member-1', goal_instance_id: 'instance-1', sessions: [row] }),
+    dryRun: () => Response.json({ ok: true, dry_run: true, preview_id: 'preview-1' }),
+    apply: body => Response.json({ ok: true, applied: true, todo: {
+      todo_id: 'todo-1', text: body?.text, goal_id: 'goal-1', status: 'open', role: 'agent', claimed_by: 'member-1',
+    } }),
+    session: () => Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: row, messages: [] }),
+    nativeTurn: () => Response.json({ ok: true, session_id: 'core-1', managed_agent_id: 'member-1',
+      registered_agents: ['member-1'], available: true, turn: null }),
+    nativePost: body => Response.json({ ok: true, session_id: 'core-1', created: true, turn: {
+      session_id: 'core-1', turn_id: 'turn-1', status: 'queued', origin: 'native_loopx', loopx_execution: true,
+      client_turn_id: `managed.${body?.operation_id}`,
+      loopx_request: { actor: { goal_id: 'goal-1', session_id: 'core-1', agent_id: 'member-1', goal_instance_id: 'instance-1' },
+        operation: 'native_turn', todo_id: body?.todo_id },
+    } }),
+  };
+  const calls: Call[] = [];
   t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
     calls.push({ url, method, body });
-    if (url.includes('/api/chat/sessions?')) {
-      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'goal-1',
-        managed_agent_id: 'member-1', goal_instance_id: 'instance-1', sessions: [row] });
-    }
-    if (url.endsWith('/api/chat/todo/dry-run')) {
-      return Response.json({ ok: true, dry_run: true, preview_id: 'preview-1' });
-    }
-    if (url.endsWith('/api/chat/todo/apply')) {
-      return Response.json({ ok: true, applied: true, todo: {
-        todo_id: 'todo-1', text: body?.text, goal_id: 'goal-1', status: 'open', role: 'agent', claimed_by: 'member-1',
-      } });
-    }
-    if (url.endsWith('/api/chat/sessions/core-1') && method === 'GET') {
-      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: row, messages: [] });
-    }
-    if (url.includes('/native-turn') && method === 'GET') {
-      return Response.json({ ok: true, session_id: 'core-1', managed_agent_id: 'member-1', registered_agents: ['member-1'],
-        available: true, turn: null });
-    }
-    if (url.includes('/native-turn') && method === 'POST') {
-      return Response.json({ ok: true, session_id: 'core-1', created: true, turn: {
-        session_id: 'core-1', turn_id: 'turn-1', status: 'queued', origin: 'native_loopx', loopx_execution: true,
-        client_turn_id: `managed.${body?.operation_id}`,
-        loopx_request: { actor: { goal_id: 'goal-1', session_id: 'core-1', agent_id: 'member-1', goal_instance_id: 'instance-1' },
-          operation: 'native_turn', todo_id: body?.todo_id },
-      } });
-    }
-    return new Response(`unexpected request ${method} ${url}`, { status: 500 });
+    const reply: Reply | null = url.includes('/api/chat/sessions?') ? 'directory'
+      : url.endsWith('/api/chat/todo/dry-run') ? 'dryRun'
+      : url.endsWith('/api/chat/todo/apply') ? 'apply'
+      : url.includes('/native-turn') ? (method === 'POST' ? 'nativePost' : 'nativeTurn')
+      : url.includes('/api/chat/sessions/') && method === 'GET' ? 'session' : null;
+    if (!reply) return new Response(`unexpected request ${method} ${url}`, { status: 500 });
+    hooks[reply]?.();
+    return replies[reply](body);
   });
+  return { calls, store };
+}
 
-  const result = await dispatchInlineTask({ token: undefined, binding: binding(), text: '补齐截图', signal: new AbortController().signal });
+function dispatch() {
+  return dispatchInlineTask({ token: undefined, binding: binding(), text: '补齐截图', signal: new AbortController().signal });
+}
+
+test('one dispatch creates and assigns a Todo, then submits its managed task turn', async t => {
+  const { calls, store } = fakeCore(t);
+  const result = await dispatch();
   const { target, ...receipt } = result;
   assert.deepEqual(receipt, { todoId: 'todo-1', turnId: 'turn-1', status: 'queued' });
   assert.equal(target.goalId, 'goal-1', 'the receipt can open the conversation the task went to');
@@ -159,4 +175,59 @@ test('one dispatch creates and assigns a Todo, then submits its managed task tur
   assert.equal(turn?.body?.todo_id, 'todo-1');
   assert.equal(typeof turn?.body?.operation_id, 'string');
   assert.equal([...store.keys()].length, 0, 'the acknowledged operation is cleared');
+});
+
+test('without a switch every request of one dispatch names the selected machine', async t => {
+  setLoopxHostId('host-a');
+  t.after(() => setLoopxHostId(null));
+  const { calls } = fakeCore(t);
+  const result = await dispatch();
+  assert.equal(result.turnId, 'turn-1');
+  assert.deepEqual(writes(calls), ['host-a:dry-run', 'host-a:apply', 'host-a:native-turn']);
+  assert.ok(calls.length > 0 && calls.every(call => call.url.startsWith('/api/hosts/host-a/proxy/')));
+});
+
+// Every reply of one dispatch, in order, is a place to switch machines.
+for (const [pending, sent, kept] of [
+  ['directory', [], 0],
+  ['dryRun', ['host-a:dry-run'], 0],
+  ['apply', ['host-a:dry-run', 'host-a:apply'], 1],
+  ['session', ['host-a:dry-run', 'host-a:apply'], 1],
+  ['nativeTurn', ['host-a:dry-run', 'host-a:apply'], 1],
+] as const) {
+  test(`a machine switch while the ${pending} reply is pending cancels the rest of the dispatch`, async t => {
+    setLoopxHostId('host-a');
+    t.after(() => setLoopxHostId(null));
+    const { calls, store } = fakeCore(t, { [pending]: () => setLoopxHostId('host-b') });
+    await assert.rejects(dispatch(), assertCode('host_changed'));
+    assert.deepEqual(writes(calls), sent, 'no write follows the switch');
+    assert.equal(calls.filter(call => call.url.includes('/api/hosts/host-b/')).length, 0, 'the other machine is never asked');
+    assert.equal(store.size, kept, 'only a Todo that was created keeps a retry record');
+  });
+}
+
+test('a retry record stays with its machine, Goal instance and conversation', async t => {
+  setLoopxHostId('host-a');
+  t.after(() => setLoopxHostId(null));
+  let switched = false;
+  const { calls, store } = fakeCore(t, { nativeTurn: () => {
+    if (!switched) { switched = true; setLoopxHostId('host-b'); }
+  } });
+  await assert.rejects(dispatch(), assertCode('host_changed'));
+  const key = [...store.keys()][0]!;
+  assert.deepEqual(JSON.parse(key), ['loopx.inlineDispatch', 'host-a', 'goal-1', 'member-1', 'instance-1', 'core-1']);
+
+  // The same words on the other machine start their own dispatch there.
+  calls.length = 0;
+  await dispatch();
+  assert.deepEqual(writes(calls), ['host-b:dry-run', 'host-b:apply', 'host-b:native-turn']);
+  assert.equal(store.size, 1, 'the first machine keeps its record');
+
+  // Back on the first machine, the same words reuse the Todo that was created there.
+  setLoopxHostId('host-a');
+  calls.length = 0;
+  const result = await dispatch();
+  assert.equal(result.todoId, 'todo-1');
+  assert.deepEqual(writes(calls), ['host-a:native-turn']);
+  assert.equal(store.size, 0);
 });

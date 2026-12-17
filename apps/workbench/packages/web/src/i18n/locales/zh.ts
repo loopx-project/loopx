@@ -1349,6 +1349,7 @@ export const zh = {
   'dispatch.error.session': '无法唯一确定当前 Core 受管会话；请从 Goal 的成员原会话打开后再试。',
   'dispatch.error.instance': 'Goal 实例已变化，请刷新后再派活。',
   'dispatch.error.startUnavailable': '待办已保留，但当前会话暂时不能开工；请处理会话状态后重试。',
+  'dispatch.error.hostChanged': '派活途中切换了机器，已停止。回到原来的机器重新发送。',
   'dispatch.error.generic': '派活没有完成，请检查 Core 连接和当前会话后重试。',
   'composerMenu.uploadFiles': '上传图片 / 文件',
   'composerMenu.planAfterTurn': '当前轮结束后可切换模式',
