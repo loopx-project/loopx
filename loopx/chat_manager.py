@@ -668,7 +668,9 @@ def manager_executor_allocation(
             _machine_default_endpoint_text(defaults, endpoint, "model") or None
         ),
         "configured_reasoning_effort": (
-            _machine_default_endpoint_text(defaults, endpoint, "reasoning_effort") or None
+            manager_explicit_effort(environ, endpoint, defaults)
+            if endpoint == "antigravity" and model_source == MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+            else _machine_default_endpoint_text(defaults, endpoint, "reasoning_effort") or None
         ),
     })
 
@@ -1444,6 +1446,14 @@ def _refresh_managed_workspace_file(
         target.write_text(content, encoding="utf-8")
 
 
+def manager_explicit_effort(
+    environ: dict[str, str] | None, endpoint: str, machine_defaults: Mapping[str, Any] | None,
+) -> str | None:
+    """Keep an operator-selected effort distinct from a model's inferred tier."""
+    return (_machine_default_endpoint_text(machine_defaults, endpoint, "reasoning_effort")
+            or env_text(MANAGER_REASONING_EFFORT_ENV_VAR, environ) or None)
+
+
 def manager_model_config(
     environ: dict[str, str] | None = None,
     *,
@@ -1469,14 +1479,10 @@ def manager_model_config(
         endpoint=endpoint,
         machine_defaults=machine_defaults,
     )
-    effort: str | None = _machine_default_endpoint_text(
-        machine_defaults, endpoint, "reasoning_effort"
-    )
-    if not effort:
-        effort = env_text(MANAGER_REASONING_EFFORT_ENV_VAR, environ)
+    effort = manager_explicit_effort(environ, endpoint, machine_defaults)
     if not effort and endpoint == "antigravity":
         tier = model.rsplit("-", 1)[-1]
-        effort = tier if tier in {"low", "medium", "high"} else "high"
+        effort = tier if tier in {"low", "medium", "high", "xhigh"} else "high"
     if not effort and MANAGER_ENDPOINT_KINDS.get(endpoint) == MANAGER_EXECUTOR_KIND_MANAGED:
         effort = str(managed_execution_profile(environ)["reasoning_effort"])
     effort = effort or MANAGER_REASONING_EFFORT_DEFAULT

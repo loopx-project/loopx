@@ -195,6 +195,11 @@ def test_public_cli_returns_a_read_only_checkpoint_and_rejects_execution(bound_g
     # their presence is not a measurement of the resulting model quality.
     for obligation in (
         "strongest feasible approach",
+        "first Todo",
+        "direct attempt",
+        "where feasible and authorized",
+        "analysis, implementation, verification and first eligible feedback",
+        "dependencies, independent outcomes or later iteration",
         "deliberately weak placeholder",
         "quality, latency and full cost",
         "existing acceptance, feedback and authority limits",
@@ -204,12 +209,14 @@ def test_public_cli_returns_a_read_only_checkpoint_and_rejects_execution(bound_g
         assert goal_planner_contract(fine_grained=fine_grained)[
             "first_delivery_guidance"
         ] == quality
-        assert quality in build_goal_start_prompt(
+        prompt = build_goal_start_prompt(
             goal_text=bound_goal["text"],
             goal_id=bound_goal["goal_id"],
             agent_id=bound_goal["agent_id"],
             fine_grained=fine_grained,
         )
+        assert prompt.count(quality) == 1
+        assert ("items are a suggestion" in prompt) == (not fine_grained)
     assert packet["execution_handoff"]["spends_quota"] is False
     assert packet["execution_handoff"]["requires_quota_guard"] is True
     output = io.StringIO()

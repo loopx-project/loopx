@@ -30,6 +30,7 @@ from .runtime_lifecycle import (
     extension_status as extension_status,
     install_extension as install_extension,
     rollback_extension as rollback_extension,
+    uninstall_extension as uninstall_extension,
 )
 from .runtime_state import (
     EXTENSION_ACTIVATION_SCHEMA_VERSION as EXTENSION_ACTIVATION_SCHEMA_VERSION,

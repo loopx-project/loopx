@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shlex
 
@@ -304,3 +305,40 @@ def test_doctor_remediation_preview_binds_diagnosed_registry_and_leaves_other_pr
     assert Path(str(preview["registry"])).resolve() == reg_a.resolve()
     assert reg_b.read_text(encoding="utf-8") == before_b
     assert json.loads(reg_a.read_text(encoding="utf-8"))["goals"][0]["coordination"]["write_scope"] == []
+
+
+def test_write_scope_doctor_ignores_permission_error_on_unreadable_registry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_path = tmp_path / ".loopx" / "registry.json"
+    runtime_root = tmp_path / "runtime"
+
+    def _raise_permission_error(self: Path) -> bool:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "is_file", _raise_permission_error)
+    result = build_autonomous_write_scope_doctor_check(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+    )
+    assert result is None
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permission bits")
+def test_write_scope_doctor_survives_unreadable_loopx_directory(tmp_path: Path) -> None:
+    loopx_dir = tmp_path / ".loopx"
+    loopx_dir.mkdir(parents=True)
+    registry_path = loopx_dir / "registry.json"
+    registry_path.write_text('{"goals": []}', encoding="utf-8")
+    runtime_root = tmp_path / "runtime"
+
+    loopx_dir.chmod(0o000)
+    try:
+        result = build_autonomous_write_scope_doctor_check(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+        )
+    finally:
+        loopx_dir.chmod(0o700)
+    assert result is None

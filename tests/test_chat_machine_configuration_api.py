@@ -449,6 +449,7 @@ def test_inspection_lists_registered_namespaces_without_local_refs(
         "steward_executor",
         "steward_memory",
         "todo_replan_cadence",
+        "turn_memory",
         "verify_tree_packs",
     ]
     namespace_catalog = {
@@ -563,6 +564,7 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
         "codex_chat",
         "context_delivery",
         "goal_closeout",
+        "turn_memory",
         "verify_tree_packs",
     }
     assert set(machine) - machine_only == {
@@ -584,7 +586,9 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
         if capability_id in machine_only:
             assert item["available_scopes"] == ["machine"]
             assert item["machine_namespace"] == capability_id
-            expected_writable = [] if capability_id == "verify_tree_packs" else ["machine"]
+            expected_writable = (
+                [] if capability_id in {"turn_memory", "verify_tree_packs"} else ["machine"]
+            )
             assert item["configuration_editor"]["writable_scopes"] == expected_writable
         elif capability_id not in {
             "explore_harness",

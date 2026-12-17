@@ -372,3 +372,76 @@ def test_anthropic_output_limit_persists_failed_turn(
         message["role"] == "error" and "Anthropic is unavailable" in message["text"]
         for message in reopened.messages(session["session_id"])
     )
+
+
+@pytest.mark.parametrize(
+    ("output", "details", "hint"),
+    [
+        ([{"type": "reasoning", "summary": []}], {"reason": "max_output_tokens"}, "output limit"),
+        (
+            [{"type": "message", "content": [{"type": "output_text", "text": "Partial reply"}]}],
+            {"reason": "content_filter"},
+            "content filter",
+        ),
+        ([], None, "incomplete"),
+    ],
+    ids=("reasoning-only", "partial-text", "no-details"),
+)
+def test_openai_incomplete_persists_failed_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    output: list[dict[str, Any]],
+    details: dict[str, str] | None,
+    hint: str,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-key")
+    monkeypatch.setattr(DirectModelAdapter, "_post", lambda *_: {
+        "status": "incomplete", "incomplete_details": details, "output": output,
+    })
+    store = ChatSessionStore(tmp_path / "runtime")
+    runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
+    try:
+        session, _ = runtime.open_session(
+            goal_id="fixture", agent_id="openai-api", work_dir=tmp_path, objective="Answer", mode="new",
+        )
+        sid = session["session_id"]
+        turn, _ = runtime.submit_turn(
+            session_id=sid, client_turn_id="incomplete", message="hello", work_dir=tmp_path, objective="Answer",
+        )
+        tid = turn["turn_id"]
+        runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
+    finally:
+        runtime.close()
+
+    reopened = ChatSessionStore(store.root.parent)
+    persisted = reopened.load_turn(sid, tid)
+    assert persisted is not None and persisted["status"] == "failed"
+    assert persisted["error_code"] == "provider_unavailable"
+    events = reopened.events_after(sid, tid, None)
+    failed = next(event for event in events if event["kind"] == "turn.failed")
+    assert hint in failed["payload"]["gate"]["next_action"]
+    assert not any(event["kind"] in {"answer.delta", "answer.final", "turn.completed"} for event in events)
+    assert [row["role"] for row in reopened.messages(sid)] == ["user", "error"]
+
+
+def test_openai_incomplete_stops_before_tool_call_and_preserves_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    adapter = DirectModelAdapter(provider="openai", model="fixture", api_key="fake-key", work_dir=tmp_path)
+    payloads = iter([
+        {
+            "status": "incomplete",
+            "output": [{"type": "function_call", "call_id": "call-1", "name": "list_files", "arguments": "{}"}],
+        },
+        {"status": "completed", "output_text": "Complete answer"},
+    ])
+    monkeypatch.setattr(adapter, "_post", lambda *_: next(payloads))
+    monkeypatch.setattr(providers, "_execute_read_only_tool", lambda *_: pytest.fail("unexpected tool call"))
+
+    with pytest.raises(CodexChatAgentError, match="OpenAI is unavailable"):
+        adapter.start_turn("first", lambda *_: None)
+
+    assert adapter.history == []
+    response = adapter.start_turn("second", lambda *_: None)
+    assert response["message"] == "Complete answer"

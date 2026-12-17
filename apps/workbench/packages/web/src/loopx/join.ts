@@ -10,6 +10,7 @@ import { goalConversation } from './goal-navigation';
 import { loopxApiPath } from './host-url';
 
 export interface JoinGoalInput {
+  clientRequestId?: string;
   goalId: string;
   agent: string;
   /** The first message; when empty the thread opens with an empty composer, as a new thread does. */
@@ -36,8 +37,8 @@ function readBinding(raw: unknown, threadId: string): JoinCoreBindingResult | nu
   return { status, hostSurface, threadId, agentId, ...(typeof reason === 'string' ? { reason } : {}) };
 }
 
-export async function readJoinedThread(api: Pick<Api, 'thread'>, goalId: string, joined: JoinGoalResult): Promise<Thread> {
-  const thread = await api.thread(joined.threadId);
+export async function readJoinedThread(api: Pick<Api, 'thread'>, goalId: string, joined: JoinGoalResult, signal?: AbortSignal): Promise<Thread> {
+  const thread = await api.thread(joined.threadId, signal);
   if (joined.goalId !== goalId || goalConversation(goalId, [thread], joined.threadId) !== thread) {
     throw new Error(t('loopx.goal.stateUnavailable'));
   }
@@ -48,7 +49,10 @@ export async function joinGoalConversation(token: string | undefined, input: Joi
   const res = await fetch(loopxApiPath('/api/loopx/launch/join'), {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ goalId: input.goalId, agent: input.agent, ...(input.text ? { text: input.text } : {}), ...(input.cwd ? { cwd: input.cwd } : {}) }),
+    body: JSON.stringify({
+      goalId: input.goalId, agent: input.agent, clientRequestId: input.clientRequestId,
+      ...(input.text ? { text: input.text } : {}), ...(input.cwd ? { cwd: input.cwd } : {}),
+    }),
   });
   const json = (await res.json().catch(() => null) ?? {}) as Record<string, unknown>;
   if (!res.ok || typeof json.threadId !== 'string' || !json.threadId.trim()) {

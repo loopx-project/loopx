@@ -389,6 +389,11 @@ def test_minimum_interval_defers_even_authorized_repair(monkeypatch):
 def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(monkeypatch):
     from unittest.mock import Mock
 
+    from loopx.capabilities.native_chat import managed_history
+
+    # This in-memory store has one prior choice and no terminal headers on disk.
+    monkeypatch.setattr(managed_history, "managed_history",
+                        lambda *_: managed_history.ManagedHistory(attempt_count=1))
     service = Mock()
     service.controller._managed_continuation_checks = {}
     service.controller.registry_path = None
@@ -450,12 +455,26 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
         "--priority", "P0", "--task-class", "advancement_task", "--text", "Keep a separate delivery directory.",
         "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
         "--execute")
-    service.prepare_continuation(sid, agent_id=agent)
-    bound = store.load_session(sid)
-    checkout = observed_worktree(store, bound)
-    assert checkout
+    # Prepare an older installation's device-based binding, then upgrade through
+    # the idle entrypoint. Reading the Session alone must not migrate anything.
+    from loopx.capabilities.native_chat import managed_worktree as worktree
+    directory_keys = worktree._directory_keys
+    with monkeypatch.context() as patch:
+        patch.setattr(worktree, "_directory_keys", lambda path: (directory_keys(path)[1],) * 2)
+        service.prepare_continuation(sid, agent_id=agent)
+    store.update_session(sid, continue_goal=True)
+    old = store.load_session(sid)
+    checkout = observed_worktree(store, old)
+    assert checkout and store.load_session(sid) == old
     branch = git(checkout, "symbolic-ref", "--short", "HEAD")
     head = git(checkout, "rev-parse", "HEAD")
+    admit_idle_request(service, sid, agent)
+    migrated = store.load_session(sid)
+    assert migrated == {**old,
+        "managed_worktree_registration": worktree._registration(repo, checkout, branch),
+        "managed_worktree_source": worktree._branch_source(repo, branch, head)}
+    store.update_session(sid, continue_goal=False)
+    bound = store.load_session(sid)
     before = capture.read_bytes()
     git(repo, "worktree", "remove", str(checkout))
     restore_missing_worktree(service, bound)

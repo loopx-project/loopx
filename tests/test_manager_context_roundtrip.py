@@ -3419,3 +3419,39 @@ def test_return_scan_gates_predecessor_blocked_followups_without_locking_or_cach
     rpc_phases.clear()
     assert drain(root, registry, store, sender, now=t2, scan_cache=cache) == 0
     assert rpc_phases == []
+
+
+def test_visible_manager_tail_skips_history_until_messages_or_active_turn_change(
+    private_snapshot, frozen_private_reply, monkeypatch,
+):
+    store, external, *_ = frozen_private_reply
+    owner = store.create_session(goal_id="loopx-manager", channel_id="manager", agent_id="codex",
+                                 adapter_kind="codex_app_server", upstream_thread_id="test-owner")
+    sid = owner["session_id"]
+    tail = {"session_id": sid, "message_order": "tail", "message_limit": "30"}
+    empty = private_snapshot(**tail)
+    store.append_message(sid, role="user", text="Another client")
+    known = {"X-LoopX-If-Manager-Tail": empty["manager_tail"]}
+    first = private_snapshot(**tail, headers=known)
+    assert first["messages"][-1]["text"] == "Another client"
+    known = {"X-LoopX-If-Manager-Tail": first["manager_tail"]}
+    with monkeypatch.context() as patch:
+        def reject_read(*args, **kwargs):
+            raise AssertionError("unchanged tail must not materialize any messages")
+        patch.setattr(store, "session_snapshot", reject_read)
+        assert private_snapshot(**tail, headers=known) == {
+            "ok": True, "session_id": sid, "unchanged_manager_tail": first["manager_tail"],
+        }
+    assert "manager_tail" not in private_snapshot(session_id=external["session_id"], message_order="tail",
+                                                  message_limit="30")
+    assert "manager_tail" not in private_snapshot(session_id=sid, headers=known, message_limit="30")
+    assert private_snapshot(**tail, headers={"X-LoopX-If-Manager-Tail": "bad"})["messages"] == first["messages"]
+    # The transcript file can remain untouched when a turn starts.
+    turn, _ = store.create_turn(sid, client_turn_id="external-start", message="Check")
+    running = private_snapshot(**tail, headers=known)
+    assert running["active_turn"]["turn_id"] == turn["turn_id"]
+    assert "unchanged_manager_tail" not in running
+    store.release_active_turn(sid, turn["turn_id"])
+    settled = private_snapshot(**tail, headers={"X-LoopX-If-Manager-Tail": running["manager_tail"]})
+    assert settled["active_turn"] is None
+    assert settled["manager_tail"] != running["manager_tail"]
