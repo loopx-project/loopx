@@ -17,6 +17,8 @@ from ...control_plane.content_digest import (
 )
 from .item_lifecycle import (
     ALLOWED_ITEM_KINDS,
+    ALLOWED_ITEM_STATES,
+    _ITEM_KEYS,
     _TOKEN_RE,
     _require_item,
     _timestamp,
@@ -49,6 +51,80 @@ _LOCAL_PATH_MARKERS = (
     "/volumes/",
     "/mnt/",
     "\\users\\",
+)
+_LIFECYCLE_RECORD_KEYS = frozenset(
+    {
+        "state",
+        "revision",
+        "approval",
+        "delivery_intent",
+        "delivery_receipt",
+        "readback_receipt",
+        "superseded_by",
+        "terminal_reason",
+        "last_event",
+    }
+)
+_DEFAULTABLE_NULL_LIFECYCLE_KEYS = (
+    "approval",
+    "delivery_intent",
+    "delivery_receipt",
+    "readback_receipt",
+    "superseded_by",
+    "terminal_reason",
+    "last_event",
+)
+_NON_INTAKE_LEGACY_EVIDENCE_KEYS = frozenset(
+    {
+        "approval_ref",
+        "approved_at",
+        "delivered_at",
+        "published_at",
+        "published_url",
+        "public_url",
+        "readback_ref",
+        "readback_url",
+        "receipt_ref",
+        "skip_reason",
+        "skipped_at",
+        "successor_item_id",
+        "superseded_at",
+        "verified_at",
+    }
+)
+_NON_INTAKE_STATUS_WORDS = frozenset(
+    {
+        "approve",
+        "approved",
+        "archive",
+        "archived",
+        "cancel",
+        "canceled",
+        "cancelled",
+        "close",
+        "closed",
+        "complete",
+        "completed",
+        "deliver",
+        "delivered",
+        "done",
+        "drop",
+        "dropped",
+        "posted",
+        "publish",
+        "published",
+        "readback",
+        "reject",
+        "rejected",
+        "retire",
+        "retired",
+        "sent",
+        "skip",
+        "skipped",
+        "supersede",
+        "superseded",
+        "verified",
+    }
 )
 
 
@@ -265,6 +341,68 @@ def _derive_legacy_source_refs(record: Mapping[str, Any]) -> list[str]:
     return refs
 
 
+def _reject_non_intake_legacy_hints(
+    raw_record: Mapping[str, Any],
+    *,
+    expected_state: str | None = None,
+) -> None:
+    present_evidence = sorted(
+        key for key in _NON_INTAKE_LEGACY_EVIDENCE_KEYS if raw_record.get(key) is not None
+    )
+    if present_evidence:
+        raise ValueError(
+            "legacy record carries unverified lifecycle or delivery evidence that cannot be migrated as fresh intake"
+        )
+    raw_status = raw_record.get("status")
+    if raw_status is None:
+        return
+    if not isinstance(raw_status, str) or not raw_status.strip():
+        raise ValueError("legacy status must be a non-empty string when present")
+    normalized_status = "_".join(
+        tok for tok in _TOKEN_SPLIT_RE.split(raw_status.strip().lower()) if tok
+    )
+    if expected_state is not None:
+        if normalized_status != expected_state:
+            raise ValueError("legacy status conflicts with canonical lifecycle state")
+        return
+    non_intake_canonical_states = ALLOWED_ITEM_STATES - {"captured", "draft"}
+    status_words = set(normalized_status.split("_")) if normalized_status else set()
+    if normalized_status in non_intake_canonical_states or (status_words & _NON_INTAKE_STATUS_WORDS):
+        raise ValueError(
+            "legacy record status indicates prior lifecycle or terminal state; provide validated lifecycle fields"
+        )
+
+
+def _recover_unversioned_lifecycle_item(raw_record: Mapping[str, Any]) -> dict[str, Any]:
+    candidate: dict[str, Any] = {
+        key: raw_record[key] for key in raw_record if key in _ITEM_KEYS
+    }
+    candidate["schema_version"] = CONTENT_OPS_ITEM_SCHEMA_VERSION
+    for null_key in _DEFAULTABLE_NULL_LIFECYCLE_KEYS:
+        candidate.setdefault(null_key, None)
+    if "autopublish_allowed" not in candidate:
+        candidate["autopublish_allowed"] = False
+
+    for token_field in ("item_id", "channel", "content_ref"):
+        field_val = candidate.get(token_field)
+        if isinstance(field_val, str) and field_val.strip():
+            _reject_local_path_value(field_val, field=token_field)
+    raw_sources = candidate.get("source_refs")
+    if not isinstance(raw_sources, list):
+        raise ValueError("unversioned lifecycle item requires source_refs list")
+    for entry in raw_sources:
+        if isinstance(entry, str) and entry.strip():
+            _reject_local_path_value(entry, field="source_ref")
+
+    canonical = _require_item(candidate)
+    if _timestamp_value(canonical["updated_at"], "updated_at") < _timestamp_value(
+        canonical["created_at"], "created_at"
+    ):
+        raise ValueError("updated_at must not precede created_at")
+    _reject_non_intake_legacy_hints(raw_record, expected_state=str(canonical["state"]))
+    return canonical
+
+
 def normalize_legacy_content_ops_item(
     raw_record: Mapping[str, Any],
     *,
@@ -298,6 +436,29 @@ def normalize_legacy_content_ops_item(
 
     if raw_record.get("autopublish_allowed") is not None and raw_record.get("autopublish_allowed") is not False:
         raise ValueError("legacy intake item cannot enable autopublish_allowed")
+
+    if any(key in raw_record for key in _LIFECYCLE_RECORD_KEYS):
+        canonical = _recover_unversioned_lifecycle_item(raw_record)
+        preserved = {
+            k: v
+            for k, v in raw_record.items()
+            if k not in _ITEM_KEYS or canonical.get(k) != v
+        }
+        return {
+            "ok": True,
+            "schema_version": CONTENT_OPS_ITEM_NORMALIZATION_PACKET_SCHEMA_VERSION,
+            "migration_status": "normalized_legacy",
+            "item": canonical,
+            "projection": project_content_ops_item(canonical),
+            "preserved_private_field_names": sorted(preserved.keys()),
+            "preserved_private_fields": preserved,
+            "store_write_performed": False,
+            "external_reads_performed": False,
+            "external_writes_performed": False,
+            "autopublish_allowed": False,
+        }
+
+    _reject_non_intake_legacy_hints(raw_record)
 
     raw_id = raw_record.get("item_id")
     if raw_id is None:

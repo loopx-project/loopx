@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from loopx.capabilities.content_ops.item_lifecycle import (
+    apply_content_ops_item_event,
     build_content_ops_item,
     build_content_ops_queue_status_packet,
 )
@@ -687,3 +688,219 @@ def test_windows_draft_path_extracts_clean_basename_without_directory_leak() -> 
     )
     assert packet["item"]["content_ref"] == "CLEAN_TOPIC_STEM"
     assert "synthetic_alice" not in json.dumps(packet["item"])
+
+
+def test_unversioned_skipped_lifecycle_item_preserves_terminal_state_vs_fresh_intake(
+    tmp_path: Path,
+) -> None:
+    created = build_content_ops_item(
+        item_id="ops-skip-parity",
+        item_kind="post",
+        channel="x_bilingual",
+        content_digest=DIGEST,
+        content_ref="draft:ops-skip-parity",
+        source_refs=["post-", "post"],
+        created_at="2026-12-10T00:00:00Z",
+    )
+    skipped = apply_content_ops_item_event(
+        item=created,
+        event={
+            "event_id": "evt-skip-01",
+            "action": "skip",
+            "expected_state": "captured",
+            "expected_revision": 1,
+            "occurred_at": "2026-12-10T01:00:00Z",
+            "payload": {"reason": "duplicate"},
+        },
+    )["item"]
+    assert skipped["state"] == "skipped"
+
+    versioned_dir = tmp_path / "versioned_queue"
+    unversioned_dir = tmp_path / "unversioned_queue"
+    fresh_dir = tmp_path / "fresh_queue"
+    out_dir = tmp_path / "normalized_out"
+    versioned_dir.mkdir()
+    unversioned_dir.mkdir()
+    fresh_dir.mkdir()
+    out_dir.mkdir()
+
+    (versioned_dir / "skipped.json").write_text(
+        json.dumps(skipped), encoding="utf-8"
+    )
+    unversioned_skipped = dict(skipped)
+    del unversioned_skipped["schema_version"]
+    unversioned_file = unversioned_dir / "skipped.json"
+    unversioned_file.write_text(json.dumps(unversioned_skipped), encoding="utf-8")
+
+    fresh_file = fresh_dir / "fresh.json"
+    fresh_file.write_text(
+        json.dumps(
+            {
+                "item_id": "ops-fresh-intake",
+                "created_at": "2026-12-10T02:00:00Z",
+                "channels": ["x_zh"],
+                "raw_prompt": "brand new intake note",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json", "content-ops", *cli_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    ver_inv_proc = run_cli(
+        "queue-inventory",
+        "--items-dir",
+        str(versioned_dir),
+        "--allow-legacy-compat",
+        "--generated-at",
+        "2026-12-10T03:00:00Z",
+    )
+    unver_inv_proc = run_cli(
+        "queue-inventory",
+        "--items-dir",
+        str(unversioned_dir),
+        "--allow-legacy-compat",
+        "--generated-at",
+        "2026-12-10T03:00:00Z",
+    )
+    assert ver_inv_proc.returncode == 0, (ver_inv_proc.stdout, ver_inv_proc.stderr)
+    assert unver_inv_proc.returncode == 0, (unver_inv_proc.stdout, unver_inv_proc.stderr)
+    ver_inv = json.loads(ver_inv_proc.stdout)
+    unver_inv = json.loads(unver_inv_proc.stdout)
+
+    assert ver_inv["projection"]["terminal_count"] == 1
+    assert unver_inv["projection"]["terminal_count"] == 1
+    assert unver_inv["projection"]["items"][0]["state"] == "skipped"
+    assert unver_inv["projection"]["items"][0]["terminal"] is True
+    assert unver_inv["projection"]["items"][0]["next_actions"] == []
+    assert unver_inv["projection"] == ver_inv["projection"]
+
+    skipped_out_item = out_dir / "skipped.item.json"
+    skipped_out_side = out_dir / "skipped.sidecar.json"
+    norm_skip_proc = run_cli(
+        "item-normalize",
+        "--input-json",
+        str(unversioned_file),
+        "--output-item-json",
+        str(skipped_out_item),
+        "--sidecar-json",
+        str(skipped_out_side),
+    )
+    assert norm_skip_proc.returncode == 0, (norm_skip_proc.stdout, norm_skip_proc.stderr)
+    norm_skip_payload = json.loads(norm_skip_proc.stdout)
+    assert norm_skip_payload["item"] == skipped
+    assert norm_skip_payload["projection"]["state"] == "skipped"
+    assert norm_skip_payload["projection"]["terminal"] is True
+    assert norm_skip_payload["projection"]["next_actions"] == []
+    assert json.loads(skipped_out_item.read_text(encoding="utf-8")) == skipped
+    assert json.loads(skipped_out_side.read_text(encoding="utf-8"))["preserved_private_fields"] == {}
+    assert json.loads(unversioned_file.read_text(encoding="utf-8")) == unversioned_skipped
+
+    # Contrast: a brand-new legacy intake without prior lifecycle state still migrates as captured.
+    fresh_out_item = out_dir / "fresh.item.json"
+    fresh_out_side = out_dir / "fresh.sidecar.json"
+    norm_fresh_proc = run_cli(
+        "item-normalize",
+        "--input-json",
+        str(fresh_file),
+        "--output-item-json",
+        str(fresh_out_item),
+        "--sidecar-json",
+        str(fresh_out_side),
+    )
+    assert norm_fresh_proc.returncode == 0, (norm_fresh_proc.stdout, norm_fresh_proc.stderr)
+    norm_fresh_payload = json.loads(norm_fresh_proc.stdout)
+    assert norm_fresh_payload["item"]["state"] == "captured"
+    assert norm_fresh_payload["projection"]["terminal"] is False
+    assert "submit_review" in norm_fresh_payload["projection"]["next_actions"]
+
+
+@pytest.mark.parametrize(
+    "ambiguous_record",
+    [
+        {
+            "item_id": "ambig-skip-missing-reason",
+            "created_at": "2026-12-10T00:00:00Z",
+            "channel": "web",
+            "state": "skipped",
+        },
+        {
+            "item_id": "ambig-terminal-reason-only",
+            "created_at": "2026-12-10T00:00:00Z",
+            "channel": "web",
+            "terminal_reason": "duplicate",
+        },
+        {
+            "item_id": "ambig-status-skipped",
+            "created_at": "2026-12-10T00:00:00Z",
+            "channel": "web",
+            "status": "skipped",
+        },
+        {
+            "item_id": "ambig-approved-without-proof",
+            "item_kind": "post",
+            "channel": "web",
+            "state": "approved",
+            "revision": 2,
+            "content_digest": DIGEST,
+            "content_ref": "draft:ambig",
+            "source_refs": ["post"],
+            "created_at": "2026-12-10T00:00:00Z",
+            "updated_at": "2026-12-10T01:00:00Z",
+        },
+        {
+            "item_id": "ambig-published-url",
+            "created_at": "2026-12-10T00:00:00Z",
+            "channel": "web",
+            "published_url": "https://example.com/posts/1",
+        },
+    ],
+)
+def test_ambiguous_lifecycle_or_delivery_records_fail_closed(
+    tmp_path: Path,
+    ambiguous_record: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError):
+        normalize_legacy_content_ops_item(ambiguous_record)
+
+    src = tmp_path / "ambiguous.json"
+    out_item = tmp_path / "ambiguous.out.json"
+    src.write_text(json.dumps(ambiguous_record), encoding="utf-8")
+
+    norm_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "item-normalize",
+            "--input-json",
+            str(src),
+            "--output-item-json",
+            str(out_item),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert norm_proc.returncode == 1
+    assert not out_item.exists()
+
+    audit = inspect_content_ops_queue_directory(
+        items_dir=tmp_path,
+        queue_id="ambiguous-lifecycle-audit",
+        generated_at="2026-12-10T02:00:00Z",
+        allow_legacy_compat=True,
+    )
+    assert audit["ok"] is False
+    assert audit["invalid_item_count"] == 1
+    assert audit["projection_ready"] is False
+    assert audit["projection"] is None
