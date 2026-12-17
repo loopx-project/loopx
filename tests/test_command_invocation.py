@@ -11,6 +11,7 @@ from loopx.command_invocation import (
     command_argv,
     current_loopx_cli_argv,
     explicit_global_cli_argv,
+    pin_cli_path,
     resolve_command_path,
 )
 
@@ -63,6 +64,49 @@ def test_explicit_global_cli_argv_preserves_explicit_sources_and_omits_defaults(
         registry_override=str(global_reg),
         env={"LOOPX_REGISTRY": str(reg)},
     ) == ["loopx", "--registry", str(global_reg), "--runtime-root", str(rt)]
+
+
+def test_pin_cli_path_preserves_parent_segments_after_directory_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    actual_child = tmp_path / "actual" / "child"
+    actual_child.mkdir(parents=True)
+    actual_reg = tmp_path / "actual" / "registry.json"
+    actual_reg.write_text('{"schema_version": "0.1", "goals": []}\n', encoding="utf-8")
+    actual_rt = tmp_path / "actual" / "runtime"
+    actual_rt.mkdir()
+    decoy_reg = tmp_path / "registry.json"
+    decoy_reg.write_text('{"schema_version": "0.1", "goals": []}\n', encoding="utf-8")
+    decoy_rt = tmp_path / "runtime"
+    decoy_rt.mkdir()
+
+    view = tmp_path / "view"
+    try:
+        view.symlink_to(actual_child, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable in this environment")
+
+    monkeypatch.chdir(tmp_path)
+    pinned = pin_cli_path("view/../registry.json")
+    assert os.path.samefile(pinned, actual_reg)
+    assert not os.path.samefile(pinned, decoy_reg)
+
+    argv = explicit_global_cli_argv(
+        SimpleNamespace(registry="view/../registry.json", runtime_root="view/../runtime"),
+        registry_path=Path("view/../registry.json"),
+        registry_was_supplied=True,
+        env={},
+    )
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    assert os.path.samefile(argv[argv.index("--registry") + 1], actual_reg)
+    assert not os.path.samefile(argv[argv.index("--registry") + 1], decoy_reg)
+    assert os.path.samefile(argv[argv.index("--runtime-root") + 1], actual_rt)
+    assert not os.path.samefile(argv[argv.index("--runtime-root") + 1], decoy_rt)
 
 
 def test_recovery_route_preserves_the_verb_and_quoted_arguments() -> None:

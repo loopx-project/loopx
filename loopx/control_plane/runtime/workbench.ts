@@ -155,7 +155,7 @@ function configuredScanRoots(workdirs: string): string[] {
   const resolved: string[] = [];
   for (const item of raw) {
     try {
-      const real = realpathSync(item);
+      const real = realpathSync.native(item);
       if (statSync(real).isDirectory() && !seen.has(real)) {
         seen.add(real);
         resolved.push(real);
@@ -352,7 +352,7 @@ function appDirectory(options: Options, saved: SavedLaunch) {
       'Workbench is installed separately. Follow apps/workbench/docs/install-agent.md, then pass --workbench-dir.',
     );
   }
-  return { app: realpathSync(app), appDirPinned: Boolean(explicit) };
+  return { app: realpathSync.native(app), appDirPinned: Boolean(explicit) };
 }
 
 const OAR_HOST_ENV_KEYS = ['HOME', 'USER', 'LOGNAME', 'PATH', 'TMPDIR', 'TEMP', 'TMP',
@@ -472,8 +472,8 @@ async function builtEntry(app: string, sourceRoot: string, hostEnv: NodeJS.Proce
 }
 
 function projectDirectory(path: string): string {
-  const dir = realpathSync(path);
-  const home = realpathSync(homedir());
+  const dir = realpathSync.native(path);
+  const home = realpathSync.native(homedir());
   if (!statSync(dir).isDirectory() || dir.includes(',') || dir.trim() !== dir ||
       dir === dirname(dir) || dir === home || home.startsWith(dir + '/')) {
     throw new Error('--workdir requires an individual project directory.');
@@ -676,7 +676,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
     const currentCoreUrl = typeof (current.core as { url?: unknown } | undefined)?.url === 'string'
       ? new URL((current.core as { url: string }).url).origin : null;
     if ((options.port != null && options.port !== Number(new URL(current.url!).port || 80)) ||
-        (options.appDir && realpathSync(options.appDir) !== current.app_dir) ||
+        (options.appDir && realpathSync.native(options.appDir) !== current.app_dir) ||
         (options.registry && options.registry !== saved.registry) ||
         (options.workdirs?.length && JSON.stringify(options.workdirs) !== JSON.stringify(saved.workdirs)) ||
         (options.envFile && resolve(options.envFile) !== saved.envFile) ||

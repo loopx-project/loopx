@@ -724,6 +724,260 @@ def test_dashboard_global_registry_explicit_scan_root_and_relative_file_parity(
         assert ts_global["coreScanRoots"] == [str(sub_scan_root.resolve())]
 
 
+def test_dashboard_symlink_parent_traversal_preserves_target_for_scan_path_and_scan_root(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import shlex
+    import tempfile
+    from loopx.control_plane.runtime.node_probe import node_typescript_flags, probe_node
+
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    monkeypatch.setattr(support_control, "_standalone_core", lambda: False)
+    monkeypatch.setattr(support_control, "_workbench_bundle_installed", lambda: True)
+
+    chat_calls: list[dict[str, object]] = []
+    dash_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(support_control, "serve_chat", lambda **kwargs: chat_calls.append(kwargs))
+    monkeypatch.setattr(
+        support_control,
+        "launch_dashboard",
+        lambda **kwargs: dash_calls.append(kwargs) or 23,
+        raising=False,
+    )
+
+    ws = tmp_path / "ws"
+    (ws / "actual" / "child").mkdir(parents=True)
+    actual_notes = ws / "actual" / "notes"
+    actual_notes.write_text("public target file behind symlink parent\n", encoding="utf-8")
+    colliding_notes_dir = ws / "notes"
+    (colliding_notes_dir / ".local").mkdir(parents=True)
+    (colliding_notes_dir / "decoy.txt").write_text(
+        "ghp_" + ("A" * 36) + "\n",
+        encoding="utf-8",
+    )
+
+    actual_proj = ws / "actual" / "proj"
+    actual_proj.mkdir()
+    colliding_proj_dir = ws / "proj"
+    colliding_proj_dir.mkdir()
+
+    view = ws / "view"
+    try:
+        view.symlink_to(ws / "actual" / "child", target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable in this environment")
+
+    registry = tmp_path / "reg.json"
+    registry.write_text('{"schema_version": "0.1", "goals": []}\n', encoding="utf-8")
+    runtime_root = tmp_path / "rt"
+    runtime_root.mkdir()
+    other_cwd = tmp_path / "other-cwd"
+    (other_cwd / "notes").mkdir(parents=True)
+    (other_cwd / "proj").mkdir(parents=True)
+
+    # Positive control: scanning the colliding decoy `ws/notes` directory fails `loopx check`.
+    assert (
+        main(
+            [
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_root),
+                "check",
+                "--scan-path",
+                str(colliding_notes_dir),
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    # 1. File target `view/../notes` via BOTH `--scan-path` and `--scan-root` must keep file identity (`actual/notes`)
+    #    and never collapse lexically to the sibling `ws/notes` directory.
+    for scan_flag in ("--scan-path", "--scan-root"):
+        monkeypatch.chdir(ws)
+        assert (
+            main(
+                [
+                    "--registry",
+                    str(registry),
+                    "--runtime-root",
+                    str(runtime_root),
+                    "dashboard",
+                    scan_flag,
+                    "view/../notes",
+                    "--no-open",
+                    "--format",
+                    "json",
+                ]
+            )
+            == 1
+        )
+        file_payload = json.loads(capsys.readouterr().out)
+        assert file_payload["workbench_workdir_compatible"] is False
+        assert "--workdir" not in str(file_payload["recommended_command"])
+        assert "workbench start" not in str(file_payload["recommended_command"])
+
+        # Direct `--legacy` in `ws` preserves `actual/notes` file identity.
+        assert (
+            main(
+                [
+                    "--registry",
+                    str(registry),
+                    "--runtime-root",
+                    str(runtime_root),
+                    "dashboard",
+                    scan_flag,
+                    "view/../notes",
+                    "--legacy",
+                ]
+            )
+            == 23
+        )
+        assert len(dash_calls[-1]["scan_roots"]) == 1
+        assert os.path.samefile(dash_calls[-1]["scan_roots"][0], actual_notes)
+        assert not os.path.samefile(dash_calls[-1]["scan_roots"][0], colliding_notes_dir)
+
+        # Execute recommended Chat, boundary check, and legacy fallback commands from `other_cwd`.
+        monkeypatch.chdir(other_cwd)
+        assert main(shlex.split(str(file_payload["recommended_command"]))[1:]) == 0
+        assert len(chat_calls[-1]["scan_roots"]) == 1
+        assert os.path.samefile(chat_calls[-1]["scan_roots"][0], actual_notes)
+        assert not os.path.samefile(chat_calls[-1]["scan_roots"][0], colliding_notes_dir)
+
+        check_tokens = shlex.split(str(file_payload["file_check_command"]))
+        assert check_tokens[0] == "loopx"
+        assert main(["--format", "json", *check_tokens[1:]]) == 0
+        check_out = json.loads(capsys.readouterr().out)
+        assert check_out["ok"] is True
+
+        assert main(shlex.split(str(file_payload["legacy_fallback_command"]))[1:]) == 23
+        assert len(dash_calls[-1]["scan_roots"]) == 1
+        assert os.path.samefile(dash_calls[-1]["scan_roots"][0], actual_notes)
+        assert not os.path.samefile(dash_calls[-1]["scan_roots"][0], colliding_notes_dir)
+
+    # 2. Directory target `view/../proj` via BOTH `--scan-path` and `--scan-root` resolves to `actual/proj`
+    #    (never `ws/proj`) in migration `--workdir`, real TypeScript `prepareLaunch`, and `--legacy`.
+    raw_workdir_arg: str | None = None
+    for scan_flag in ("--scan-path", "--scan-root"):
+        monkeypatch.chdir(ws)
+        assert (
+            main(
+                [
+                    "--registry",
+                    str(registry),
+                    "--runtime-root",
+                    str(runtime_root),
+                    "dashboard",
+                    scan_flag,
+                    "view/../proj",
+                    "--format",
+                    "json",
+                ]
+            )
+            == 1
+        )
+        dir_payload = json.loads(capsys.readouterr().out)
+        assert dir_payload["workbench_workdir_compatible"] is True
+
+        assert (
+            main(
+                [
+                    "--registry",
+                    str(registry),
+                    "--runtime-root",
+                    str(runtime_root),
+                    "dashboard",
+                    scan_flag,
+                    "view/../proj",
+                    "--legacy",
+                ]
+            )
+            == 23
+        )
+        assert len(dash_calls[-1]["scan_roots"]) == 1
+        assert os.path.samefile(dash_calls[-1]["scan_roots"][0], actual_proj)
+        assert not os.path.samefile(dash_calls[-1]["scan_roots"][0], colliding_proj_dir)
+
+        monkeypatch.chdir(other_cwd)
+        rec_tokens = shlex.split(str(dir_payload["recommended_command"]))
+        raw_workdir_arg = rec_tokens[rec_tokens.index("--workdir") + 1]
+        parsed_wb = build_parser().parse_args(rec_tokens[1:])
+        assert len(parsed_wb.workdir) == 1
+        assert os.path.samefile(parsed_wb.workdir[0], actual_proj)
+        assert not os.path.samefile(parsed_wb.workdir[0], colliding_proj_dir)
+
+    probe = probe_node()
+    if probe.ready and probe.executable and raw_workdir_arg is not None:
+        stub_app = tmp_path / "stub-wb-symlink"
+        (stub_app / "packages" / "daemon" / "dist").mkdir(parents=True)
+        (stub_app / "packages" / "web" / "dist").mkdir(parents=True)
+        (stub_app / "node_modules").mkdir(parents=True)
+        (stub_app / "packages" / "daemon" / "package.json").write_text(
+            '{"name": "stub-workbench-daemon", "type": "module"}\n',
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "daemon" / "dist" / "index.js").write_text("export {};\n", encoding="utf-8")
+        (stub_app / "packages" / "daemon" / "dist" / "workbench-lifecycle.js").write_text(
+            "export const configuredOarSessionOwner = () => 'core';\n",
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "daemon" / "dist" / "config.js").write_text(
+            "export const adoptLegacyEnv = () => {};\n",
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "web" / "dist" / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+        repo_root = Path(__file__).resolve().parents[1]
+        workbench_ts = repo_root / "loopx" / "control_plane" / "runtime" / "workbench.ts"
+        script = (
+            "import { pathToFileURL } from 'node:url';\n"
+            "const mod = await import(pathToFileURL(process.env.WB_TS).href);\n"
+            "const launch = await mod.prepareLaunch(process.env.WB_STATE, {\n"
+            "  action: 'start',\n"
+            "  appDir: process.env.WB_APP,\n"
+            "  registry: process.env.WB_REG,\n"
+            "  workdirs: [process.env.WB_RAW_WORKDIR],\n"
+            "  withCore: true,\n"
+            "  sourceRoot: process.env.WB_ROOT,\n"
+            "}, true);\n"
+            "console.log(JSON.stringify({ coreScanRoots: launch.coreScanRoots }));\n"
+        )
+        short_tmp_root = "/tmp" if Path("/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=short_tmp_root, prefix="lxwb-") as short_state:
+            proc = subprocess.run(
+                [
+                    probe.executable,
+                    "--no-warnings",
+                    "--experimental-strip-types",
+                    *node_typescript_flags(),
+                    "--input-type=module",
+                    "-e",
+                    script,
+                ],
+                cwd=other_cwd,
+                env={
+                    **os.environ,
+                    "WB_TS": str(workbench_ts),
+                    "WB_STATE": short_state,
+                    "WB_APP": str(stub_app),
+                    "WB_REG": str(registry.resolve()),
+                    "WB_RAW_WORKDIR": raw_workdir_arg,
+                    "WB_ROOT": str(repo_root),
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        assert proc.returncode == 0, proc.stderr
+        ts_launch = json.loads(proc.stdout)
+        assert ts_launch["coreScanRoots"] == [str(actual_proj.resolve())]
+
+
 def test_dashboard_goal_subagent_configuration_is_default_off_and_explicitly_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

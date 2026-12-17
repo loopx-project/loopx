@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -462,7 +463,19 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
         _run(core_python, [*route, "dashboard", "--format", "json"], workspace, expected=1).stdout
     )
     assert deprecated_dashboard["deprecated"] is True
-    assert deprecated_dashboard["recommended_command"] == "loopx chat"
+    assert deprecated_dashboard["workbench_cli_available"] is False
+    recommended_tokens = shlex.split(deprecated_dashboard["recommended_command"])
+    if os.name == "nt" and recommended_tokens[:1] == ["&"]:
+        recommended_tokens = recommended_tokens[1:]
+    assert Path(recommended_tokens[0]).resolve() == Path(core_python).resolve()
+    assert recommended_tokens[1:4] == ["-I", "-m", "loopx.entrypoint"]
+    assert [recommended_tokens[4], recommended_tokens[6], *recommended_tokens[8:]] == [
+        "--registry",
+        "--runtime-root",
+        "chat",
+    ]
+    assert Path(recommended_tokens[5]).resolve() == registry.resolve()
+    assert Path(recommended_tokens[7]).resolve() == runtime.resolve()
 
     observed = []
     for command in ("dashboard", "chat"):

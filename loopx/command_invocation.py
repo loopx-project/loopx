@@ -107,6 +107,14 @@ def cli_option_args(flag: str, value: object) -> list[str]:
     return [f"{flag}={text}"] if text.startswith("-") else [flag, text]
 
 
+def pin_cli_path(raw_path: str | Path) -> str:
+    """Anchor an explicit CLI path to the invoking cwd without folding `..` before symlinks."""
+    text = str(raw_path)
+    if text.strip() != text:
+        return text
+    return str(Path(text).expanduser().absolute())
+
+
 def explicit_global_cli_argv(
     args: object,
     *,
@@ -131,18 +139,18 @@ def explicit_global_cli_argv(
         reg_override = (
             "@host-global"
             if registry_override == "@host-global"
-            else os.path.abspath(str(Path(registry_override).expanduser()))
+            else pin_cli_path(registry_override)
         )
         argv.extend(cli_option_args("--registry", reg_override))
     elif registry_was_supplied or bool(env_registry):
         if str(raw_registry) == "@host-global" or (not registry_was_supplied and env_registry == "@host-global"):
             reg_value: str | None = "@host-global"
         elif registry_path is not None:
-            reg_value = os.path.abspath(str(registry_path))
+            reg_value = pin_cli_path(registry_path)
         elif isinstance(raw_registry, str) and raw_registry.strip():
-            reg_value = os.path.abspath(str(Path(raw_registry).expanduser()))
+            reg_value = pin_cli_path(raw_registry)
         elif env_registry:
-            reg_value = os.path.abspath(str(Path(env_registry).expanduser()))
+            reg_value = pin_cli_path(env_registry)
         else:
             reg_value = None
         if reg_value is not None:
@@ -153,7 +161,7 @@ def explicit_global_cli_argv(
         else getattr(args, "runtime_root", None)
     )
     if isinstance(runtime_root, str) and runtime_root.strip():
-        resolved_runtime = os.path.abspath(str(Path(runtime_root).expanduser()))
+        resolved_runtime = pin_cli_path(runtime_root)
         argv.extend(cli_option_args("--runtime-root", resolved_runtime))
     return argv
 
