@@ -287,16 +287,16 @@ def test_builtin_capability_requires_every_recorded_artifact(owned_package, monk
 
     package, core = owned_package
     core.name = "loopx-core"
+    metadata = Message()
+    metadata["Name"] = install_owner.WORKSPACE_DISTRIBUTION
+    metadata["Version"] = manifest.__version__
+    metadata["Requires-Dist"] = f"loopx-core=={manifest.__version__}"
     owner_file = package / "python_install_owner.py"
     owner_file.write_text("python")
     asset = core.files.pop()
     store_file = package / "chat_store.py"
     store_file.write_text("store")
     store_item = SimpleNamespace(as_posix=lambda: "loopx/chat_store.py", locate=lambda: store_file)
-    metadata = Message()
-    metadata["Name"] = install_owner.WORKSPACE_DISTRIBUTION
-    metadata["Version"] = manifest.__version__
-    metadata["Requires-Dist"] = f"loopx-core=={manifest.__version__}"
     workspace = SimpleNamespace(
         name=install_owner.WORKSPACE_DISTRIBUTION,
         version=manifest.__version__,
