@@ -129,6 +129,7 @@ def test_extension_runtime_module_budgets_and_reexports() -> None:
         "enable_extension",
         "disable_extension",
         "rollback_extension",
+        "uninstall_extension",
         "extension_status",
         "doctor_installed_extension",
         "doctor_enabled_extensions",
@@ -144,6 +145,48 @@ def test_extension_runtime_module_budgets_and_reexports() -> None:
         "resolve_capability_binding",
     ):
         assert getattr(ext_runtime, name) is getattr(ext_bindings, name)
+
+
+def test_uninstall_only_removes_one_disabled_registration(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from loopx.cli_runtime import main
+
+    state = ext_runtime.default_extension_state_file(tmp_path)
+    entrypoint = _write_provider_script(tmp_path / "provider")
+    for name in ("current", "sibling"):
+        manifest = _write_manifest(tmp_path / f"{name}.toml", entrypoint=entrypoint, extension_id=name)
+        ext_runtime.install_extension(manifest, state_file=state, execute=True)
+    ledger = state.parent / "data" / "current" / "receipt"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_bytes(b"settled")
+
+    def uninstall(*extra, code=0):
+        args = ["--format", "json", "--runtime-root", str(tmp_path), "extension", "uninstall", "current"]
+        assert main([*args, *extra]) == code
+        return json.loads(capsys.readouterr().out)
+
+    active = state.read_bytes()
+    assert "disable" in uninstall("--execute", code=2)["error"]
+    assert state.read_bytes() == active
+    ext_runtime.disable_extension("current", state_file=state, execute=True)
+    disabled = state.read_bytes()
+    prior = json.loads(disabled)
+    preview = uninstall()
+    assert preview["dry_run"] and preview["would_change"] and not preview["changed"]
+    assert state.read_bytes() == disabled
+    ext_runtime.enable_extension("current", state_file=state, execute=True)
+    assert "disable" in uninstall("--execute", code=2)["error"]
+    ext_runtime.disable_extension("current", state_file=state, execute=True)
+    expected = json.loads(state.read_bytes())
+    previous = expected["extensions"].pop("current")
+    assert previous["active_revision"] == prior["extensions"]["current"]["active_revision"]
+    entrypoint.unlink()  # A removed package cannot run a doctor.
+    removed = uninstall("--execute")
+    assert removed["changed"] and not removed["installed"]
+    assert removed["revision"] == preview["revision"] == previous["active_revision"]
+    assert json.loads(state.read_bytes()) == expected
+    assert ledger.read_bytes() == b"settled"
+    assert "not installed" in uninstall("--execute", code=2)["error"]
+    assert json.loads(state.read_bytes()) == expected
 
 
 def test_extension_capability_resolution_and_state_validation(tmp_path: Path) -> None:

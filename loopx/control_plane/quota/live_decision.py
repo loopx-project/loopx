@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -13,12 +13,10 @@ from ..capability_hooks import (
     TurnStartContextProjector,
     dispatch_interaction_projection_hooks,
 )
-from ..effect_runtime import EffectRuntimeRejected
 from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..scheduler.scheduler_hint import build_scheduler_hint
 from ..scheduler.state import load_app_automation_scheduler_state
 from ..todos.contract import normalize_todo_id
-from ..todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..work_items.action_portfolio import reconcile_retained_action_selection
 from ..work_items.autonomous_replan_obligation import (
     replan_obligation_id_from_packet,
@@ -69,6 +67,7 @@ from .live_decision_turn_reads import (
     manager_planning_request,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
+    read_live_quota_snapshot as read_live_quota_snapshot,
 )
 from .settlement import (
     QuotaSettlementReadback as QuotaSettlementReadback,
@@ -310,25 +309,6 @@ def _project_unbound_work_fields(payload: dict[str, object]) -> None:
         recommendation["spend_policy"] = reason
 
 
-def read_live_quota_snapshot(
-    status: dict[str, object],
-    decide: Callable[[dict[str, object]], dict[str, object]],
-    reload_status: Callable[[], dict[str, object]] | None,
-    *,
-    repair: Callable[[Exception], bool] | None = None,
-) -> tuple[dict[str, object], dict[str, object]]:
-    """Refresh a rejected snapshot once. Keep all execution and ACKs outside the read."""
-    try:
-        return status, decide(status)
-    except (ValueError, EffectRuntimeRejected) as exc:
-        if reload_status is None or not (
-            isinstance(exc, StaleCanonicalQuotaSourceError) or (repair is not None and repair(exc))
-        ):
-            raise
-    fresh = reload_status()
-    return fresh, decide(fresh)
-
-
 def build_live_quota_should_run_decision(
     status_payload: dict[str, object],
     *,
@@ -358,7 +338,7 @@ def build_live_quota_should_run_decision(
     | None = None,
     turn_start_hook_dispatch: Mapping[str, object] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
-    context_navigation: bool = False,
+    context_navigation: bool | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
     inline_goal_source: bool = False,
@@ -466,6 +446,7 @@ def build_live_quota_should_run_decision(
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,
         receipt_bound_replay_phase=receipt_bound_replay_phase,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
+        receipt_event=settlement_readback.heartbeat_receipt if settlement_readback else None,
         **guard_kwargs,
         turn_instance_id=turn_instance_id, runtime_root=runtime_root,
         app_scheduler_state_observer=observe_app_scheduler_state,

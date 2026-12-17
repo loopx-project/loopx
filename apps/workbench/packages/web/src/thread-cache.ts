@@ -1,3 +1,4 @@
+import { loginCacheStorage } from './login-storage';
 import type { AgentInfo, Thread } from './api';
 
 const KEY = 'calli.threads.v1';
@@ -14,7 +15,7 @@ const hostKey = (hostId: string | null) => hostId ?? '';
 
 function stored(): Record<string, Stored> {
   try {
-    const data = JSON.parse(localStorage.getItem(KEY) ?? '{}');
+    const data = JSON.parse(loginCacheStorage().getItem(KEY) ?? '{}');
     if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
     return Object.fromEntries(Object.entries(data).filter(([, v]) => {
       const s = v as Stored | null;
@@ -36,7 +37,7 @@ export function rememberThreads(hostId: string | null, threads: Thread[], at: st
     const recent = [...threads].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, MAX_STORED);
     const entries = Object.entries({ ...stored(), [hostKey(hostId)]: { at, threads: recent } });
     entries.sort((a, b) => b[1].at.localeCompare(a[1].at));
-    localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(entries.slice(0, MAX_HOSTS))));
+    loginCacheStorage().setItem(KEY, JSON.stringify(Object.fromEntries(entries.slice(0, MAX_HOSTS))));
   } catch {
     // Storage full or disabled: this page still keeps the list in memory.
   }
@@ -50,7 +51,7 @@ const marksMemory = new Map<string, AgentMarkInfo[]>();
 
 function storedMarks(): Record<string, AgentMarkInfo[]> {
   try {
-    const data = JSON.parse(localStorage.getItem(MARKS_KEY) ?? '{}');
+    const data = JSON.parse(loginCacheStorage().getItem(MARKS_KEY) ?? '{}');
     if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
     return Object.fromEntries(Object.entries(data).filter(([, v]) => Array.isArray(v) && v.every(a => a && typeof a.id === 'string' && typeof a.label === 'string'))) as Record<string, AgentMarkInfo[]>;
   } catch {
@@ -70,7 +71,7 @@ export function rememberAgentMarks(hostId: string | null, agents: AgentMarkInfo[
   if (before && JSON.stringify(before) === JSON.stringify(marks)) return;
   try {
     const entries = Object.entries({ ...storedMarks(), [hostKey(hostId)]: marks });
-    localStorage.setItem(MARKS_KEY, JSON.stringify(Object.fromEntries(entries.slice(-MAX_HOSTS))));
+    loginCacheStorage().setItem(MARKS_KEY, JSON.stringify(Object.fromEntries(entries.slice(-MAX_HOSTS))));
   } catch {
     // Storage full or disabled: this page still keeps them in memory.
   }
@@ -80,5 +81,5 @@ export function rememberAgentMarks(hostId: string | null, agents: AgentMarkInfo[
 export function clearThreadCache(): void {
   memory.clear();
   marksMemory.clear();
-  try { localStorage.removeItem(KEY); localStorage.removeItem(MARKS_KEY); } catch { /* Storage may be disabled. */ }
+  try { loginCacheStorage().removeItem(KEY); loginCacheStorage().removeItem(MARKS_KEY); } catch { /* Storage may be disabled. */ }
 }

@@ -19,6 +19,7 @@ const task = { todo_id: 'a', title: 'Check build', text: 'Original instructions'
     { label: 'File', kind: 'file', href: 'evidence.txt' },
     { label: 'Blocked', url: 'javascript:alert(1)' }] };
 const active = { todo_id: 'b', title: 'Review', text: 'Review the change', status: 'open', evidence: 'Initial findings' };
+const anonymous = { token: '' };
 const status = { goal_filter: 'g', attention_queue: { items: [{ goal_id: 'g', agent_todos: { items: [task, active] } }] } };
 
 async function withTasks(run: (root: ReactTestInstance, click: (button: ReactTestInstance) => Promise<void>, files: string[]) => Promise<void>,
@@ -46,8 +47,8 @@ async function withTasks(run: (root: ReactTestInstance, click: (button: ReactTes
       discuss: prefix => setDiscussion({ prefix, consumed: () => setDiscussion(undefined) }),
       openFile: async path => { files.push(path); },
     }}>
-      <GoalTasks goalId="g" token="" />
-      <GoalHome token="" goalId="g" detail={parseGoalDetail(status, 'g')} refreshKey={0} tree={null}
+      <GoalTasks goalId="g" {...anonymous} />
+      <GoalHome {...anonymous} goalId="g" detail={parseGoalDetail(status, 'g')} refreshKey={0} tree={null}
         draftEdits={{}} onChoose={() => {}} onOpen={() => {}} onDraft={() => {}} />
       <GoalInlineTurns items={[{ turn: { id: 'turn', title: 'Release', source: 'auto_turn', turnNumber: 2,
         status: 'verified', startedAt: '', updatedAt: '', tokensUsed: null, elapsedMs: null } }]}

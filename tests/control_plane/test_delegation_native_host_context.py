@@ -13,6 +13,7 @@ from loopx.control_plane.turn_driver.codex_cli import run_codex_cli_host
 from test_delegation_source_authority import saved_handoff  # noqa: F401
 from test_local_delegation import demo, service as delegation_service  # noqa: F401
 from test_loopx_turn_codex_cli import _fake_codex
+from tests.control_plane.codex_checkpoint_fixture import read_delegation_work
 
 
 ORIGINAL = "原始委派：保留全部约束、负结果与原文。\n" * 700 + 'END: "quoted" \\ unicode 🧭'
@@ -76,8 +77,8 @@ def test_original_material_reaches_capture_and_actual_codex_stdin(saved_handoff,
         timeout_seconds=10)
     assert result["result_kind"] == "validated_progress"
     prompt = prompt_file.read_text()
-    assert json.dumps(ORIGINAL, ensure_ascii=False)[1:-1] in prompt
-    assert json.dumps(request["brief"], ensure_ascii=False, sort_keys=True, separators=(",", ":")) in prompt
+    assert json.dumps(ORIGINAL, ensure_ascii=False)[1:-1] not in prompt
+    assert read_delegation_work(prompt) == content
     assert demo.canonical_tasks(root) == tasks
 
 

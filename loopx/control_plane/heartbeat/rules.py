@@ -136,8 +136,7 @@ HOST_LOOP_SAFETY_RULE = (
     f"{SHARED_GATE_INDEPENDENT_WORK_RULE} " + DEFAULT_PERMISSION_RULE
 )
 HEARTBEAT_TURN_BOOTSTRAP_RULE = (
-    "Per wake, replace `<current_time_iso>` once. Separate assignment and guard "
-    "in one shell; reuse the value on retries."
+    "Per wake, replace `<current_time_iso>` once. Assign then guard in-shell; reuse the value on retries."
 )
 HEARTBEAT_KNOWN_CHOICE_RULE = (
     "Known new-Turn choice: add `--todo-id <id>` to first guard; otherwise "

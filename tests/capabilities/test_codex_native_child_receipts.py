@@ -199,7 +199,7 @@ for raw in sys.stdin:
 """,
     )
     assert codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
-        codex_bin=str(fake_codex)) == {"parent_work": "preserved"}
+        codex_bin=str(fake_codex), sandbox="read-only") == {"parent_work": "preserved"}
     activity = load_native_child_activity(tmp_path, goal_id=GOAL, agent_id=AGENT,
         turn_instance_id=TURN, configured_limit=3)
     assert activity["host_attested"] is enabled
@@ -216,7 +216,7 @@ for raw in sys.stdin:
     tampered["work_contract"]["reason"] = "different source"
     with pytest.raises(RuntimeError, match="integrity mismatch"):
         codex_cli.run_codex_cli_host(tampered, runtime_root=tmp_path, project=tmp_path,
-            codex_bin=str(fake_codex))
+            codex_bin=str(fake_codex), sandbox="read-only")
     assert len(launch_log.read_text(encoding="utf-8").splitlines()) == 1
     assert load_rollout_events(rollout_event_log_path(tmp_path, GOAL)) == events
 
@@ -229,7 +229,7 @@ for raw in sys.stdin:
     ]}}
     with pytest.raises(ValueError, match="without an executor adapter"):
         codex_cli.run_codex_cli_host(mixed, runtime_root=tmp_path, project=tmp_path,
-            codex_bin=str(fake_codex))
+            codex_bin=str(fake_codex), sandbox="read-only")
     assert len(launch_log.read_text(encoding="utf-8").splitlines()) == 1
     assert load_rollout_events(rollout_event_log_path(tmp_path, GOAL)) == events
 
@@ -336,11 +336,11 @@ for raw in sys.stdin:
         if attempt > 1 and reported_resume_thread_id != "parent-1":
             with pytest.raises(BuiltInHostError, match="codex_cli_session_missing") as raised:
                 codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
-                    codex_bin=str(fake_codex))
+                    codex_bin=str(fake_codex), sandbox="read-only")
             assert raised.value.failure_kind == "session_missing"
         else:
             assert codex_cli.run_codex_cli_host(request, runtime_root=tmp_path, project=tmp_path,
-                codex_bin=str(fake_codex)) == {"parent_work": "preserved"}
+                codex_bin=str(fake_codex), sandbox="read-only") == {"parent_work": "preserved"}
     sessions = [json.loads(line) for line in sessions_file.read_text(encoding="utf-8").splitlines()]
     assert sessions == [None] + ["parent-1"] * (len(batches) - 1)
     return load_native_child_activity(tmp_path, goal_id=GOAL, agent_id=AGENT,

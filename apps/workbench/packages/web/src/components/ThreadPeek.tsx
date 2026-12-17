@@ -11,6 +11,7 @@ import { Composer, type DraftNote } from './Composer';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { effortsForModel, imagesBlocked, imagesNote, ModelPicker, PermissionPicker, speedsForModel, UsageMeter } from './Pickers';
 import { ThreadView } from './ThreadView';
+import { useImageQuotes } from './NoteImageThumb';
 import { IconChevron, IconClose, IconExternal } from './icons';
 import { t } from '../i18n';
 import { AgentPanelFrame } from './AgentPanelFrame';
@@ -117,6 +118,7 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
     document.addEventListener('visibilitychange', visible);
     return () => document.removeEventListener('visibilitychange', visible);
   }, [refresh]);
+  const peekImageQuotes = useImageQuotes(noteSignal?.draftKey === draftKey ? noteSignal.note : null, onNoteConsumed, handlePeekNotes);
   useEffect(() => {
     const previous = returnFocus;
     panel.current?.focus({ preventScroll: true });
@@ -309,9 +311,10 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
     }}>
       {!loaded || !thread ? (!error && <ConversationSkeleton compact />) : <ThreadView historyApi={api} historyThreadId={thread.id} historyTitle={thread.title}
         items={timeline.items} roots={[thread.cwd, thread.cwdReal]} loadImage={loadImage} loadFile={loadFile}
+        onQuoteImage={peekImageQuotes.quoteImage} quotedImageNumbers={peekImageQuotes.quotedImageNumbers}
         hasOlder={cursor !== null} loadingOlder={loadingOlder} olderError={olderError || undefined} onLoadOlder={() => void loadOlder()} />}
     </div>
-    {thread && <Composer attachBlocked={attachBlocked} attachNote={imagesNote(models, thread.model ?? null)} restore={restore} note={noteSignal?.draftKey === draftKey ? noteSignal.note : null} onNoteConsumed={onNoteConsumed} onNotesChange={onNotesChange ? handlePeekNotes : undefined} draftKey={draftKey}
+    {thread && <Composer attachBlocked={attachBlocked} attachNote={imagesNote(models, thread.model ?? null)} restore={restore} note={peekImageQuotes.note} onNoteConsumed={peekImageQuotes.onNoteConsumed} onNotesChange={peekImageQuotes.onNotesChange} noteImages={{ loadFile, loadImage }} draftKey={draftKey}
       running={running} disabled={modeBusy}
       placeholder={thread.workMode === 'plan' && !running ? t('composerMenu.planOn') : running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')}
       referenceSource={!api.demo ? { api, cwd: thread.cwd, threadId: thread.id, sourceId: thread.handover?.sourceId } : undefined}

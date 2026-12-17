@@ -144,6 +144,7 @@ raise SystemExit(response.returncode)
 def test_planning_batch_cli_help_and_schema_are_self_contained():
     import subprocess
     from benchmark.runtime.planning_batch import planning_batch_guidance, planning_batch_schema
+    from loopx.control_plane.goals.planning_batch import planning_batch_schema as product_schema
 
     help_proc = subprocess.run(
         [sys.executable, "-m", "benchmark.runtime.planning_batch", "--help"],
@@ -161,6 +162,7 @@ def test_planning_batch_cli_help_and_schema_are_self_contained():
     assert schema_proc.returncode == 0, schema_proc.stderr
     schema = json.loads(schema_proc.stdout)
     assert schema == planning_batch_schema()
+    assert schema["example"]["todos"] == product_schema()["example"]["todos"]
     assert schema["length_unit"] == "utf16_code_units"
     assert schema["fields"]["outcome"]["properties"]["source"]["ref"]["max_utf16_code_units"] == 128
     assert schema["fields"]["outcome"]["properties"]["requirements"]["max_items"] == 32
@@ -168,6 +170,22 @@ def test_planning_batch_cli_help_and_schema_are_self_contained():
     assert "--schema" in guidance
     assert 'status="ready"' in guidance
     assert "UTF-16 code units" in guidance
+    assert "planner.first_delivery_guidance" in guidance
+
+
+def test_first_delivery_is_guidance_not_a_gate_on_diagnostics_or_independent_work():
+    from loopx.control_plane.goals.planning_batch import validate_planning_batch_proposal
+
+    todos = [
+        {"text": "[P0] Reproduce the failure locally before requesting access", "action_kind": "investigate"},
+        {"text": "[P1] Verify a separate offline result", "action_kind": "validate"},
+    ]
+    proposal = {**_base_proposal(), "todos": todos}
+    for product in (True, False):
+        result = validate_planning_batch_proposal(
+            proposal, require_input_digest=True, allow_product_identities=product,
+        )
+        assert result["todos"] == todos
 
 
 def _base_proposal():

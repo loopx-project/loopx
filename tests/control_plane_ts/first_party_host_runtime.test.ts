@@ -99,6 +99,16 @@ test("legacy native launch consumes the current quota owner without weakening so
       {kind: "reject", code: "goal_launch_not_allowed"});
   }
   assert.notEqual(decideFirstPartyHostRuntime({...legacy, launch_decision: admitted}).kind, "reject");
+  const changed = {...legacy, launch_decision: admitted,
+    registry_witness: {...witness, sha256: "b".repeat(64)},
+    planned_running_authority_sha256: "c".repeat(64),
+    authority: {...legacy.authority, running_authority_sha256: "c".repeat(64)}};
+  assert.deepEqual(decideFirstPartyHostRuntime(changed), {kind: "legacy"});
+  for (const delta of [{authority: legacy.authority}, {planned_running_authority_sha256: "d".repeat(64)},
+    {registry_witness: {...changed.registry_witness, path: "another"}}, {launch_decision: null},
+    {launch_decision: {...admitted, current: {...admitted.current, effective_action: "replan"}}}]) {
+    assert.equal(decideFirstPartyHostRuntime({...changed, ...delta}).kind, "reject");
+  }
   assert.notEqual(decideFirstPartyHostRuntime({...legacy, launch_decision: {
     planned_effective_action: "control_plane_health_repair",
     current: {should_run: true, status_health_ok: false, effective_action: "control_plane_health_repair"},

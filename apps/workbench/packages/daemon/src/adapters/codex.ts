@@ -1,6 +1,6 @@
 import { CodexVoiceTransport, peerTransport } from './codex-realtime.js';
 import type { VoiceContext, VoiceTransport } from '../voice-sessions.js';
-import type { SessionHooks } from './types.js';
+import type { SessionHooks, SubagentObservation } from './types.js';
 import { nativeQuestions } from './questions.js';
 import type { WorkMode } from './types.js';
 import { CodexUsage } from './usage.js';
@@ -26,7 +26,6 @@ import { codexSystemPromptMeta, scanJsonl } from './system-prompt.js';
 import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mcp-format.js';
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
 import { CodexLiveSubagentStore, mergeObservedCodexSubagents, observeCodexSubagentsFromDisk, projectCodexCollabEnd, projectCodexCollabStart } from './codex-subagents.js';
-import type { ObservedHostSubagent } from '../subagent-tool.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -230,11 +229,20 @@ export function mapCodexItemEnd(item: any): EmittedEvent | null {
     case 'contextCompaction':
       return { type: 'context.compaction', data: { ...base, status: 'completed' } };
     case 'commandExecution': {
-      const failed = item.status !== 'completed' || (typeof item.exitCode === 'number' && item.exitCode !== 0);
-      const output = [item.aggregatedOutput, failed && typeof item.exitCode === 'number' ? `(exit ${item.exitCode})` : null]
+      const exitCode = typeof item.exitCode === 'number' && Number.isFinite(item.exitCode) ? Math.trunc(item.exitCode) : undefined;
+      const failed = item.status !== 'completed' || (exitCode !== undefined && exitCode !== 0);
+      const output = [item.aggregatedOutput, failed && exitCode !== undefined ? `(exit ${exitCode})` : null]
         .filter((s): s is string => typeof s === 'string' && s.length > 0)
         .join('\n');
-      return { type: 'tool.end', data: { ...base, status: failed ? 'failed' : 'completed', ...(output ? { output } : {}) } };
+      return {
+        type: 'tool.end',
+        data: {
+          ...base,
+          status: failed ? 'failed' : 'completed',
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(output ? { output } : {}),
+        },
+      };
     }
     case 'fileChange': {
       const diffs = (item.changes ?? []).map(codexDiff).filter(Boolean);
@@ -1257,13 +1265,15 @@ export class CodexAppServerAdapter implements AgentAdapter {
     return { configDir, sessionPath, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(configDir)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
   }
 
-  async observeSubagents(agentSessionId: string, cwd: string): Promise<ObservedHostSubagent[]> {
+  async observeSubagents(agentSessionId: string, cwd: string): Promise<SubagentObservation> {
     const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
     const [diskRows, liveRows] = await Promise.all([
       observeCodexSubagentsFromDisk(configDir, agentSessionId),
       this.liveSubagents.snapshot(agentSessionId),
     ]);
-    return mergeObservedCodexSubagents(diskRows, liveRows);
+    // Live rows still identify those children during rotation. They cannot
+    // settle any child last observed only in the unavailable disk snapshot.
+    return { rows: mergeObservedCodexSubagents(diskRows ?? [], liveRows), complete: diskRows !== null };
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */

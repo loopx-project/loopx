@@ -136,6 +136,45 @@ def test_unchanged_index_does_not_cache_artifact_existence(history_case):
     assert reread["goals"][0]["index_digest"] == initial["goals"][0]["index_digest"]
 
 
+def test_recommendation_reads_all_decisions_without_artifact_probes(history_case, monkeypatch):
+    from loopx.control_plane.work_items.recommendation_source_io import (
+        latest_bound_recommendation, recommendation_runs,
+    )
+
+    _, runtime, index, _ = history_case
+    # The decisions fall below the display window. A later overlay on the
+    # first run must not move it past the second run at the same timestamp.
+    first = {
+        "generated_at": "2026-08-31T01:00:00+00:00", "agent_id": "worker",
+        "json_path": "first.json", "recommended_action_resolution": {"step_revision": "a"},
+    }
+    second = {**first, "json_path": "second.json",
+              "recommended_action_resolution": {"step_revision": "b"}}
+    peer = {**first, "agent_id": "peer", "json_path": "peer.json",
+            "generated_at": "2026-08-31T02:00:00+00:00",
+            "recommended_action_resolution": {"recommended_action_source": "explicit_arg"}}
+    with index.open("a") as stream:
+        for row in (peer, first, second, {**first, "annotation": "updated"}):
+            stream.write(json.dumps(row) + "\n")
+
+    def unexpected_probe(path, **kwargs):
+        pytest.fail(f"Recommendation looked up an artifact: {path}")
+
+    monkeypatch.setattr(history_module, "_indexed_artifact_exists", unexpected_probe)
+    runs = recommendation_runs(runtime, "example")
+    assert [row["json_path"] for row in runs] == ["peer.json", "second.json", "first.json"]
+    assert runs[-1]["annotation"] == "updated"
+    assert latest_bound_recommendation(runs, "worker") == {"step_revision": "b"}
+    assert latest_bound_recommendation(runs, "peer")["journal_source"] == {
+        "generated_at": peer["generated_at"], "json_path": "peer.json",
+    }
+    assert latest_bound_recommendation(runs, "quiet-worker") is None
+    with index.open("ab") as stream:
+        stream.write(b"\xff\n")
+    with pytest.raises(UnicodeDecodeError):
+        recommendation_runs(runtime, "example")
+
+
 def test_full_index_reader_still_observes_every_row(history_case):
     registry, _, index, artifacts = history_case
     (artifacts / "500.md").write_text("# Older artifact\n")
