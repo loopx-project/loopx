@@ -46,9 +46,11 @@ import {
   opaqueSessionRef,
   parseSessionRetrievalInput,
   resolveScopedSessionTargets,
+  resolveWorkerSessionRetrievalPromptMode,
   WorkbenchSessionRetrievalProvider,
   WorkerSessionRetrieval,
   WORKER_SESSION_SCOPE_SCHEMA,
+  type SessionRetrievalPromptMode,
   type WorkerSessionBindingTarget,
   type WorkerSessionRetrievalResponse,
 } from './worker-session-retrieval.js';
@@ -589,6 +591,10 @@ export class StewardLedgerService {
     return isWorkerSessionRetrievalEnabled(this.deps.store);
   }
 
+  sessionRetrievalPromptMode(): SessionRetrievalPromptMode {
+    return resolveWorkerSessionRetrievalPromptMode(this.deps.store);
+  }
+
   private getSessionRetrieval(): WorkerSessionRetrieval {
     if (!this.isSessionRetrievalEnabled()) {
       return this.disabledSessionRetrieval;
@@ -670,7 +676,7 @@ export class StewardLedgerService {
         role: 'worker',
         hostObservedState: thread?.status ?? latestTask?.status ?? 'idle',
         requestIds: [...reqIds],
-        todoIds: [],
+        todoIds: this.deps.store.threadTodoIds(tid),
       });
     }
 

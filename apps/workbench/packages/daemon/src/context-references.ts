@@ -7,15 +7,19 @@ import { ContextHistory, integer, shellArgument, type HistorySnapshot } from './
 import type { ChainSegment } from './handover.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
+import type { LoopxBinding } from './adapters/loopx/binding.js';
+import type { GoalContextRetrievalHints } from './adapters/loopx/context.js';
 import {
   DisabledSessionRetrievalProvider,
   isWorkerSessionRetrievalEnabled,
   opaqueSessionRef,
   parseSessionRetrievalInput,
   resolveScopedSessionTargets,
+  resolveWorkerSessionRetrievalPromptMode,
   WorkbenchSessionRetrievalProvider,
   WorkerSessionRetrieval,
   WORKER_SESSION_SCOPE_SCHEMA,
+  type SessionRetrievalPromptMode,
   type WorkerSessionBindingTarget,
   type WorkerSessionRetrievalResponse,
 } from './worker-session-retrieval.js';
@@ -233,6 +237,132 @@ export class ContextReferences {
     return isWorkerSessionRetrievalEnabled(this.store);
   }
 
+  sessionRetrievalPromptMode(): SessionRetrievalPromptMode {
+    return resolveWorkerSessionRetrievalPromptMode(this.store);
+  }
+
+  /**
+   * Deterministic zero-model situation detector for `T_gated` prompt admission.
+   * Routine turns with no handoff/peer/failed-worker/repeated-failure signal emit zero prompt lines.
+   */
+  gatedRetrievalHints(owner: string, binding: LoopxBinding): GoalContextRetrievalHints {
+    if (!this.isSessionRetrievalEnabled()) return {};
+    const peerEligible = Boolean(
+      binding.goalInstanceId && !binding.goalMissing && (binding.basis === 'workbench' || binding.basis === 'core'),
+    );
+    let peers = false;
+    let hasOtherThreadRef = false;
+    for (const refId of this.ids(owner)) {
+      let reference: ContextReference;
+      try {
+        reference = this.get(refId);
+        if (reference.kind !== 'thread' || !reference.sourceId || reference.sourceId === owner) continue;
+        this.check(reference);
+      } catch {
+        continue;
+      }
+      const sourceThread = this.store.getThread(reference.sourceId);
+      if (!sourceThread || sourceThread.archivedAt) {
+        hasOtherThreadRef = true;
+        continue;
+      }
+      const peer = peerEligible ? this.manager.loopx?.binding(reference.sourceId) : null;
+      if (
+        peerEligible &&
+        peer &&
+        !peer.goalMissing &&
+        peer.goalId === binding.goalId &&
+        peer.goalInstanceId === binding.goalInstanceId &&
+        (peer.basis === 'workbench' || peer.basis === 'core')
+      ) {
+        peers = true;
+      } else {
+        hasOtherThreadRef = true;
+      }
+    }
+
+    let workers = false;
+    const hasStewardTasks = Boolean(
+      this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='steward_tasks'").get(),
+    );
+    if (hasStewardTasks) {
+      workers = Boolean(
+        this.store.db
+          .prepare(
+            `SELECT 1 FROM steward_tasks st
+             WHERE st.thread_id IS NOT NULL AND st.thread_id != :owner
+               AND (st.parent_thread_id = :owner OR st.parent_goal_id = :goalId)
+               AND (
+                 st.status IN ('failed', 'cancelled', 'user_intervened')
+                 OR (st.error_message IS NOT NULL AND TRIM(st.error_message) != '')
+                 OR EXISTS (
+                   SELECT 1 FROM events e
+                   WHERE e.thread_id = st.thread_id
+                     AND (
+                       e.type = 'turn.error'
+                       OR (
+                         e.type = 'tool.end'
+                         AND (
+                           json_extract(e.data, '$.status') IN ('error', 'failed')
+                           OR (
+                             json_type(e.data, '$.exitCode') IN ('integer', 'real')
+                             AND json_extract(e.data, '$.exitCode') != 0
+                           )
+                           OR (
+                             json_type(e.data, '$.exit_code') IN ('integer', 'real')
+                             AND json_extract(e.data, '$.exit_code') != 0
+                           )
+                         )
+                       )
+                     )
+                 )
+               )
+             LIMIT 1`,
+          )
+          .get({ owner, goalId: binding.goalId }),
+      );
+    }
+
+    let handover =
+      hasOtherThreadRef ||
+      this.manager.handoverChain({ id: owner }).some((seg) => seg.id !== owner) ||
+      [...this.manager.forkFamilyIds(owner)].some((id) => id !== owner);
+    if (!handover) {
+      const repeatedFailures = this.store.db
+        .prepare(
+          `SELECT COUNT(DISTINCT e.turn_id) AS failed_turns
+           FROM events e
+           WHERE e.thread_id = ?
+             AND e.turn_id IS NOT NULL
+             AND (
+               e.type = 'turn.error'
+               OR (
+                 e.type = 'tool.end'
+                 AND (
+                   json_extract(e.data, '$.status') IN ('error', 'failed')
+                   OR (
+                     json_type(e.data, '$.exitCode') IN ('integer', 'real')
+                     AND json_extract(e.data, '$.exitCode') != 0
+                   )
+                   OR (
+                     json_type(e.data, '$.exit_code') IN ('integer', 'real')
+                     AND json_extract(e.data, '$.exit_code') != 0
+                   )
+                 )
+               )
+             )`,
+        )
+        .get(owner) as { failed_turns?: number } | undefined;
+      handover = (repeatedFailures?.failed_turns ?? 0) >= 2;
+    }
+
+    return {
+      ...(workers ? { workers: true } : {}),
+      ...(peers ? { peers: true } : {}),
+      ...(handover ? { handover: true } : {}),
+    };
+  }
+
   private getSessionRetrieval(): WorkerSessionRetrieval {
     if (!this.isSessionRetrievalEnabled()) {
       return this.disabledSessionRetrieval;
@@ -279,7 +409,7 @@ export class ContextReferences {
         role,
         hostObservedState: th?.status ?? (seg.archived ? 'archived' : 'idle'),
         requestIds: [],
-        todoIds: [],
+        todoIds: this.store.threadTodoIds(seg.id),
         ...(maxSeq !== undefined ? { maxSeq } : {}),
       });
     };
