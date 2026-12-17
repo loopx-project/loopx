@@ -346,7 +346,10 @@ loopx content-ops item-normalize \
   --format json
 ```
 
-`item-normalize` keeps raw draft prose and local filesystem paths out of
-canonical `content_ops_item_v0` state, preserves unpromoted fields in the
-optional `0600` sidecar, refuses to overwrite existing files, and never grants
-publication or external write authority.
+`item-normalize` preserves already-valid canonical tokens verbatim (such as
+distinct `source_refs` differing only in trailing `-._:` characters), rejects
+colliding normalized references and local filesystem paths fail-closed, keeps
+raw draft prose and local paths out of canonical `content_ops_item_v0` state,
+retains unpromoted or transformed raw fields in the optional `0600` sidecar,
+refuses to overwrite existing files, and never grants publication or external
+write authority.

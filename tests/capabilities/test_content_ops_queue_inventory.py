@@ -360,3 +360,330 @@ def test_cli_item_normalize_and_queue_inventory_end_to_end(tmp_path: Path) -> No
     assert inv_payload["canonical_item_count"] == 1
     assert inv_payload["legacy_compatible_count"] == 0
     assert inv_payload["projection"]["item_count"] == 1
+
+
+def test_source_refs_preserve_distinct_valid_tokens_and_reversible_sidecar(
+    tmp_path: Path,
+) -> None:
+    raw_dir = tmp_path / "raw"
+    out_dir = tmp_path / "out"
+    raw_dir.mkdir()
+    out_dir.mkdir()
+
+    counterexample_path = raw_dir / "particle.json"
+    counterexample_path.write_text(
+        json.dumps(
+            {
+                "item_id": "particle",
+                "created_at": "2026-12-10T00:00:00Z",
+                "channel": "web",
+                "content_ref": "draft:q1",
+                "content_digest": "a" * 64,
+                "source_refs": ["post-", "post", "post:", "post."],
+                "extra": "sample",
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_item = out_dir / "particle.item.json"
+    out_sidecar = out_dir / "particle.sidecar.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "item-normalize",
+            "--input-json",
+            str(counterexample_path),
+            "--output-item-json",
+            str(out_item),
+            "--sidecar-json",
+            str(out_sidecar),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    packet = json.loads(proc.stdout)
+    assert packet["ok"] is True
+    assert packet["item"]["item_id"] == "particle"
+    assert packet["item"]["item_kind"] == "post"
+    assert packet["item"]["source_refs"] == ["post-", "post", "post:", "post."]
+    assert packet["item"]["content_digest"] == "sha256:" + "a" * 64
+
+    written_item = json.loads(out_item.read_text(encoding="utf-8"))
+    written_sidecar = json.loads(out_sidecar.read_text(encoding="utf-8"))
+    assert written_item["source_refs"] == ["post-", "post", "post:", "post."]
+    assert written_sidecar["item_id"] == "particle"
+    assert written_sidecar["migration_status"] == "normalized_legacy"
+    assert written_sidecar["preserved_private_fields"] == {
+        "content_digest": "a" * 64,
+        "extra": "sample",
+    }
+    if os.name != "nt":
+        assert (out_item.stat().st_mode & 0o777) == 0o600
+        assert (out_sidecar.stat().st_mode & 0o777) == 0o600
+
+    # Distinct legacy items whose item_id values differ only in valid trailing punctuation
+    # must also coexist in queue-inventory --allow-legacy-compat without false collision.
+    sibling_dir = tmp_path / "siblings"
+    sibling_dir.mkdir()
+    for idx, tok in enumerate(("post-", "post"), start=1):
+        (sibling_dir / f"0{idx}.json").write_text(
+            json.dumps(
+                {
+                    "item_id": tok,
+                    "created_at": "2026-12-10T00:00:00Z",
+                    "channel": "web",
+                    "content_ref": f"ref:{tok}",
+                    "source_refs": ["post-", "post"],
+                }
+            ),
+            encoding="utf-8",
+        )
+    inv = inspect_content_ops_queue_directory(
+        items_dir=sibling_dir,
+        queue_id="trailing-token-queue",
+        generated_at="2026-12-10T01:00:00Z",
+        allow_legacy_compat=True,
+    )
+    assert inv["ok"] is True
+    assert inv["invalid_item_count"] == 0
+    assert inv["projection"]["item_count"] == 2
+    assert [entry["item_id"] for entry in inv["projection"]["items"]] == ["post-", "post"]
+
+    # Non-colliding legacy references that require character/length normalization retain
+    # their exact pre-normalization values in preserved_private_fields for reversible audit.
+    long_prefix = "ref-" + ("x" * 130)
+    transformed = normalize_legacy_content_ops_item(
+        {
+            "item_id": "legacy space id",
+            "created_at": "2026-12-10T00:00:00Z",
+            "channel": "x zh",
+            "source_refs": ["post 1", "post 2", f"{long_prefix}-alpha", f"{long_prefix}-beta"],
+        }
+    )
+    assert transformed["item"]["item_id"] == "legacy-space-id"
+    assert transformed["item"]["channel"] == "x-zh"
+    assert transformed["item"]["source_refs"][:2] == ["post-1", "post-2"]
+    assert len(set(transformed["item"]["source_refs"])) == 4
+    assert transformed["preserved_private_fields"]["item_id"] == "legacy space id"
+    assert transformed["preserved_private_fields"]["channel"] == "x zh"
+    assert transformed["preserved_private_fields"]["source_refs"] == [
+        "post 1",
+        "post 2",
+        f"{long_prefix}-alpha",
+        f"{long_prefix}-beta",
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_refs",
+    [
+        ["post", "post"],
+        ["post", "post "],
+        ["post?", "post!"],
+        ["post-", "post?"],
+        ["post 1", "post-1"],
+        ["post / 1", "post  1"],
+        ["---"],
+        [""],
+    ],
+)
+def test_source_refs_collisions_and_invalid_tokens_fail_closed(
+    tmp_path: Path,
+    bad_refs: list[str],
+) -> None:
+    payload = {
+        "item_id": "collision-probe",
+        "created_at": "2026-12-10T00:00:00Z",
+        "channel": "web",
+        "source_refs": bad_refs,
+    }
+    with pytest.raises(ValueError):
+        normalize_legacy_content_ops_item(payload)
+
+    in_file = tmp_path / "bad.json"
+    out_item = tmp_path / "out.item.json"
+    in_file.write_text(json.dumps(payload), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "item-normalize",
+            "--input-json",
+            str(in_file),
+            "--output-item-json",
+            str(out_item),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert not out_item.exists()
+
+    audit = inspect_content_ops_queue_directory(
+        items_dir=tmp_path,
+        queue_id="collision-audit",
+        generated_at="2026-12-10T01:00:00Z",
+        allow_legacy_compat=True,
+    )
+    assert audit["ok"] is False
+    assert audit["invalid_item_count"] == 1
+    assert audit["projection"] is None
+
+
+def test_overwrite_refusal_is_atomic_and_rejects_aliased_paths(tmp_path: Path) -> None:
+    src = tmp_path / "input.json"
+    src.write_text(
+        json.dumps(
+            {
+                "item_id": "atomic-item",
+                "created_at": "2026-12-10T00:00:00Z",
+                "channel": "web",
+                "raw_note": "keep private",
+            }
+        ),
+        encoding="utf-8",
+    )
+    same_target = tmp_path / "same.json"
+    same_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "item-normalize",
+            "--input-json",
+            str(src),
+            "--output-item-json",
+            str(same_target),
+            "--sidecar-json",
+            str(same_target),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert same_proc.returncode == 1
+    assert not same_target.exists()
+
+    existing_sidecar = tmp_path / "existing.sidecar.json"
+    existing_sidecar.write_text('{"sentinel": true}\n', encoding="utf-8")
+    fresh_item = tmp_path / "fresh.item.json"
+    partial_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "item-normalize",
+            "--input-json",
+            str(src),
+            "--output-item-json",
+            str(fresh_item),
+            "--sidecar-json",
+            str(existing_sidecar),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert partial_proc.returncode == 1
+    assert existing_sidecar.read_text(encoding="utf-8") == '{"sentinel": true}\n'
+    assert not fresh_item.exists()
+
+
+@pytest.mark.parametrize(
+    ("field_name", "field_value"),
+    [
+        ("source_refs", ["/" + "Users/synthetic_alice/private/note.md"]),
+        ("source_refs", ["~/synthetic_alice/secret.md"]),
+        ("source_refs", ["../synthetic_alice/secret.md"]),
+        ("source_refs", ["file:///" + "Users/synthetic_alice/secret.md"]),
+        ("source_refs", [r"C:\Users\synthetic_alice\secret.md"]),
+        ("content_ref", "/" + "Users/synthetic_alice/private/draft.md"),
+        ("item_id", "/" + "Users/synthetic_alice/item"),
+        ("channel", "/" + "private/synthetic_alice/channel"),
+        ("source_request_id", "/" + "Users/synthetic_alice/request"),
+    ],
+)
+def test_privacy_negative_cases_reject_local_paths_without_leaking_text(
+    tmp_path: Path,
+    field_name: str,
+    field_value: object,
+) -> None:
+    payload: dict[str, object] = {
+        "item_id": "privacy-probe",
+        "created_at": "2026-12-10T00:00:00Z",
+        "channel": "web",
+        field_name: field_value,
+    }
+    in_file = tmp_path / "probe.json"
+    out_item = tmp_path / "out.json"
+    out_sidecar = tmp_path / "side.json"
+    in_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "item-normalize",
+            "--input-json",
+            str(in_file),
+            "--output-item-json",
+            str(out_item),
+            "--sidecar-json",
+            str(out_sidecar),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert not out_item.exists()
+    assert not out_sidecar.exists()
+    assert "synthetic_alice" not in proc.stdout
+    assert "synthetic_alice" not in proc.stderr
+
+    audit = inspect_content_ops_queue_directory(
+        items_dir=tmp_path,
+        queue_id="privacy-audit",
+        generated_at="2026-12-10T01:00:00Z",
+        allow_legacy_compat=True,
+    )
+    assert audit["ok"] is False
+    assert audit["invalid_item_count"] == 1
+    assert audit["projection"] is None
+    assert "synthetic_alice" not in json.dumps(audit)
+
+
+def test_windows_draft_path_extracts_clean_basename_without_directory_leak() -> None:
+    packet = normalize_legacy_content_ops_item(
+        {
+            "item_id": "win-draft-probe",
+            "created_at": "2026-12-10T00:00:00Z",
+            "channel": "web",
+            "draft_path": r"C:\Users\synthetic_alice\drafts\CLEAN_TOPIC_STEM.md",
+        }
+    )
+    assert packet["item"]["content_ref"] == "CLEAN_TOPIC_STEM"
+    assert "synthetic_alice" not in json.dumps(packet["item"])
