@@ -1701,6 +1701,7 @@ export const ja: Messages = {
   'dir.expand': (name: string) => `${name} を展開`,
   'dir.collapse': (name: string) => `${name} を折りたたむ`,
   'dir.go': '移動',
+  'dir.home': 'ホーム',
   'dir.selectFolder': (name: string) => `${name} を使用`,
 
   // Overview page
@@ -1903,6 +1904,7 @@ export const ja: Messages = {
   'projects.fixed': '起動設定',
   'projects.pathPlaceholder': '/完全な/パス',
   'projects.addPath': '追加するディレクトリ',
+  'projects.rootsBrowse': '参照…',
 
   // Usage and diagnostics
   'obs.estimated': '推定',

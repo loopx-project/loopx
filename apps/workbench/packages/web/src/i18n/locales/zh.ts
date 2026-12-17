@@ -1703,6 +1703,7 @@ export const zh = {
   'dir.expand': (name: string) => `展开 ${name}`,
   'dir.collapse': (name: string) => `收起 ${name}`,
   'dir.go': '前往',
+  'dir.home': '家目录',
   'dir.selectFolder': (name: string) => `选择 ${name}`,
 
   // Overview page
@@ -1905,6 +1906,7 @@ export const zh = {
   'projects.fixed': '启动设置',
   'projects.pathPlaceholder': '/完整/路径',
   'projects.addPath': '要添加的目录',
+  'projects.rootsBrowse': '浏览…',
 
   // Usage and diagnostics
   'obs.estimated': '估算',
