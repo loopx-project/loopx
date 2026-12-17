@@ -561,7 +561,7 @@ export class Scheduler {
     }
     let agent = current.agent;
     if (input.agent !== undefined) agent = patch.agent = this.agent(input.agent);
-    if (input.cwd !== undefined && !('threadId' in input && input.threadId !== undefined)) patch.cwd = this.cwd(input.cwd);
+    if (input.cwd !== undefined && input.threadId == null) patch.cwd = this.cwd(input.cwd);
     if (input.cron !== undefined) {
       this.fields(input.cron);
       patch.cron = (input.cron as string).trim();

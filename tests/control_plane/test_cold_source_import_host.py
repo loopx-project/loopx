@@ -22,7 +22,11 @@ from test_cold_source_import_cli import workspace
 
 HOST = """import os,sys,time
 from pathlib import Path
-Path(sys.argv[1]).write_text(str(os.getpid()))
+# Both recovery journeys treat the marker's existence as a readable PID.
+marker = Path(sys.argv[1])
+pending = marker.with_name(marker.name + ".pending")
+pending.write_text(str(os.getpid()))
+pending.replace(marker)
 while True: time.sleep(.05)
 """
 

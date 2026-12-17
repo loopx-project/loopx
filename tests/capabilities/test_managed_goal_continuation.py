@@ -1052,7 +1052,7 @@ def _qualified_progress_execution(
     return payload
 
 
-def test_final_automatic_progress_is_distinct_from_an_empty_queue(monkeypatch):
+def test_later_automatic_progress_requires_fresh_quota_and_valid_receipts(monkeypatch):
     service = Mock()
     service.controller._managed_continuation_checks = {}
     service.controller.registry_path = None
@@ -1065,7 +1065,12 @@ def test_final_automatic_progress_is_distinct_from_an_empty_queue(monkeypatch):
     guard = {"should_run": True, "effective_action": "normal_run", "selected_todo": task,
              "action_portfolio": {"selection_policy": {"requires_explicit_turn_binding": True}}}
     monkeypatch.setattr(continuation, "_should_run_guard", lambda *_a, **_kw: guard)
-    limit = continuation.DEFAULT_BOUNDED_PROGRESS_MAX_TURNS
+    from loopx.capabilities.native_chat import managed_history
+    calls = []
+    monkeypatch.setattr(managed_history, "managed_history",
+                        lambda *_: managed_history.ManagedHistory(attempt_count=12))
+    monkeypatch.setattr(continuation, "_bound_continuation_decision",
+                        lambda _, **kw: calls.append(kw["turn_instance_id"]))
     for choice in (False, True):
         if choice:
             rows.append({**task, "todo_id": "todo_2"})
@@ -1077,21 +1082,21 @@ def test_final_automatic_progress_is_distinct_from_an_empty_queue(monkeypatch):
             assert session == actor["session_id"]
             if choice and not client.startswith("managed.advancement.choice."):
                 return None
+            if client.endswith(".progress.12"):
+                return None
             success = _qualified_progress_execution(turn_key=client, effect_id="settled." + client, **config)
             return {"status": "completed", "response": {"native_loopx": success}}
 
         service.store.turn_for_client.side_effect = previous
         assert continuation.advance_idle_session(service, actor) is None
-        observed = continuation.continuation_status(service.controller, actor)
-        assert observed["state"] == "turn_limit" and observed["max_turns"] == limit
-        assert "todo_id" not in observed
+        assert len(calls) == 1 and calls.pop().endswith(".progress.12")
         running = continuation.continuation_status(service.controller, {**actor, "active_turn_id": "live"})
         assert running["state"] == "running" and "max_turns" not in running
         for invalid in ({"agent_id": "foreign"}, {"goal_id": "foreign"}, {"todo_id": "other"},
                         {"include_settlement": False}, {"scheduler_completed": False}):
             config = {"todo_id": selected, **invalid}
             assert continuation.advance_idle_session(service, actor) is None
-            assert continuation.continuation_status(service.controller, actor)["state"] != "turn_limit"
+            assert calls == []
     service.submit.assert_not_called()
 
 
@@ -1572,6 +1577,11 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
         lambda **kwargs: 1 if kwargs["decision_builder"]()["effective_action"] == "normal_run" else None,
     )
 
+    from loopx.capabilities.native_chat import managed_history
+
+    # The store double exposes one prior Turn but has no file discovery.
+    monkeypatch.setattr(managed_history, "managed_history",
+                        lambda *_: managed_history.ManagedHistory(attempt_count=1))
     accepted = mod.advance_idle_session(_Service(), actor)
     assert accepted == {"turn_id": "turn-progress-1"}
     assert guard_routes_seen == [("route-a",), ()]

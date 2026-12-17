@@ -352,6 +352,8 @@ calls = pathlib.Path("host-calls.txt")
 calls.write_text(calls.read_text() + "x" if calls.exists() else "x")""",
     )
     argv = _turn_run_once_completion_argv(project, runtime, registry, host, validator)
+    if change == "other_todo":
+        argv.extend(["--todo-id", "todo_fixture0001"])
     real_validator = executor._run_task_validator
 
     def change_after_real_validation(*args, **kwargs):

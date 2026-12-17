@@ -230,13 +230,14 @@ def test_turn_inline_result_uses_existing_writeback_owner(tmp_path, provider, mo
         '    "work_evidence": ["completion-artifact.txt"],\n'
         '    "validation_evidence": ["check:completion-artifact"],')
     argv = _turn_run_once_completion_argv(workspace, runtime, registry, host, validator)
+    selection = ["--todo-id", "todo_fixture0001"] if kind == "successor" else []
     host_path = workspace / "host.py"
     host_path.write_text(host)
     command = argv.index("--host-adapter-command-json") + 1
     argv[command] = json.dumps([sys.executable, str(host_path)])
     state = project / ".codex/goals/loopx-turn-fixture/ACTIVE_GOAL_STATE.md"
     before_state = state.read_bytes()
-    result = subprocess.run([sys.executable, "-m", "loopx.cli", *argv],
+    result = subprocess.run([sys.executable, "-m", "loopx.cli", *argv, *selection],
                             capture_output=True, text=True, timeout=120)
     packet = json.loads(result.stdout)
     log = explore_result_log_path(runtime, "loopx-turn-fixture")
@@ -361,6 +362,7 @@ def test_turn_recovers_requested_delivery_from_original_run(
     host_path = workspace / "host.py"
     host_path.write_text(host)
     argv = _turn_run_once_completion_argv(workspace, runtime, registry, host, validator)
+    selection = ["--todo-id", "todo_fixture0001"] if kind == "successor" else []
     argv[argv.index("--host-adapter-command-json") + 1] = json.dumps([sys.executable, str(host_path)])
     original_delivery = result_writeback.deliver_result_attachment
     available = False
@@ -376,7 +378,7 @@ def test_turn_recovers_requested_delivery_from_original_run(
     monkeypatch.setattr(result_writeback, "deliver_result_attachment", deliver)
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        rc = main(argv)
+        rc = main([*argv, *selection])
     failed = json.loads(output.getvalue())
     assert rc != 0 and failed["status"] == "failed", failed
     assert _spend_run_count(runtime, goal_id="loopx-turn-fixture") == 0

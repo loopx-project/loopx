@@ -54,6 +54,12 @@ def _observation(
             or (result.get("result_kind") == "validation_failed"
                 and result.get("validation_stage") == "host_result_contract")):
         facts["journal"] = _journal_observation(service.controller, actor, turn, result, watch=True)
+    elif (
+        result.get("result_kind") == "wait"
+        and isinstance(result.get("effects"), Mapping)
+        and result["effects"].get("state_written") is True
+    ):
+        facts["journal"] = _journal_observation(service.controller, actor, turn, result)
     return ScheduledTurnCheck(result, watch_observation=facts)
 
 

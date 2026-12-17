@@ -40,6 +40,12 @@ for (const { name, args, href, wrongHref } of [
       const missing = run("seo-smoke.mjs", [directory]);
       assert.notEqual(missing.status, 0, "a missing published guide must fail");
       assert.match(missing.stderr, /ENOENT.*skill\.md/);
+
+      await writeFile(join(directory, "skill.md"), await readFile(new URL("../public/skill.md", import.meta.url)));
+      await rm(join(directory, "llms.txt"));
+      const missingLlms = run("seo-smoke.mjs", [directory]);
+      assert.notEqual(missingLlms.status, 0, "a missing published llms.txt must fail");
+      assert.match(missingLlms.stderr, /ENOENT.*llms\.txt/);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

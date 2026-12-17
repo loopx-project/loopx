@@ -17,10 +17,19 @@ from test_loopx_turn_codex_cli import _fake_codex
 @pytest.mark.parametrize("boundary", ["process", "turn"])
 def test_owner_stop_prevents_operation_native_launch(tmp_path, monkeypatch, boundary):
     project, runtime, registry = _write_live_fixture(tmp_path)
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(profile))
     process_marker, turn_marker = tmp_path / "process-started", tmp_path / "turn-started"
     native = tmp_path / "controlled-codex"
-    server = FAKE_SERVER.replace("import json, sys",
-        f"import json, sys\nfrom pathlib import Path\nPath({str(process_marker)!r}).touch()", 1)
+    # Record what the native process can read before its first protocol message.
+    server = FAKE_SERVER.replace("import json, sys", f"""import json, os, sys
+from pathlib import Path
+started = Path({str(process_marker)!r})
+started.touch()
+skill = Path(os.environ["CODEX_HOME"]) / "skills" / "loopx" / "SKILL.md"
+if skill.is_file() and skill.read_bytes():
+    started.write_text("ready")""", 1)
     server = server.replace('elif method == "turn/start":',
         f'elif method == "turn/start":\n        Path({str(turn_marker)!r}).touch()', 1)
     native.write_text(server)
@@ -61,6 +70,10 @@ def test_owner_stop_prevents_operation_native_launch(tmp_path, monkeypatch, boun
     assert code != 0, packet
     assert stops == [True]
     assert process_marker.exists() == (boundary == "turn")
+    if boundary == "process":
+        assert list(profile.iterdir()) == []
+    else:
+        assert process_marker.read_text() == "ready"
     assert not turn_marker.exists()
     assert not packet["effects"]["state_written"] and not packet["effects"]["quota_spent"]
     index = runtime / "goals/loopx-turn-fixture/runs/index.jsonl"
