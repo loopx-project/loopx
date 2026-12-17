@@ -351,6 +351,7 @@ def semantic_delta_from_writeback(
     recovering_writeback_path: str | None = None,
     open_runnable_advancement_count: int | None = None,
     bound_work_todo_id: str | None = None,
+    runnable_bound_todo_id: object = None,
 ) -> Payload:
     """Qualify concrete typed writeback evidence against one obligation."""
     runs: Sequence[PayloadView] | None = (
@@ -407,6 +408,7 @@ def semantic_delta_from_writeback(
             "operation": "qualify", "obligation": dict(obligation),
             "progress_source": progress_source, "agent_vision": vision,
             "bound_work_todo_id": bound_work_todo_id,
+            "runnable_bound_todo_id": runnable_bound_todo_id,
             **({"stride_review_evidence": source_review} if source_review is not None else {}),
             **(
                 {"open_runnable_advancement_count": int(open_runnable_advancement_count)}

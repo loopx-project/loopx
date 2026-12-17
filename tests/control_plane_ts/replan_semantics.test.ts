@@ -1543,13 +1543,15 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
   const continuing = {state: "active", vision_patch: vision.vision_patch, path_delta: vision.path_delta,
     todo_delta: ["retain:todo_sum"], periodic_review};
   const run = (overrides = {}) => projectReplanSemantics({operation: "qualify", obligation: point,
-    agent_vision: continuing, bound_work_todo_id: "todo_sum", open_runnable_advancement_count: 1,
+    agent_vision: continuing, bound_work_todo_id: "todo_sum", runnable_bound_todo_id: "todo_sum",
+    open_runnable_advancement_count: 1,
     observation_delta: {delta_kinds: []}, ...overrides});
   assert.equal(run().accepted, true);
   assert.equal(run({agent_vision: {...continuing, periodic_review: undefined}}).accepted, false);
   assert.equal(run({agent_vision: {...continuing, periodic_review: {...periodic_review, review: true}}}).accepted, false);
   for (const change of [
     {open_runnable_advancement_count: undefined}, {open_runnable_advancement_count: -1},
+    {runnable_bound_todo_id: undefined}, {runnable_bound_todo_id: "todo_other"},
     {bound_work_todo_id: null}, {bound_work_todo_id: "todo_other"}, {open_runnable_advancement_count: 0},
     {obligation: {...point, triggers: [due, {kind: "no_progress_streak"}]}},
     {obligation: {...point, triggers: [{kind: "workspace_guard_stall"}]}},

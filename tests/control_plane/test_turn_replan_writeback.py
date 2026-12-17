@@ -234,8 +234,11 @@ def _periodic_replan_fixture(tmp_path, monkeypatch, provider, *, hard=False):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("entry", ["quota", "turn", "new", "continue", "review", "turn-continue"])
-def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatch, provider, entry):
+@pytest.mark.parametrize(("entry", "blocked"), [
+    ("quota", None), ("turn", None), ("new", None), ("review", None), ("turn-continue", None),
+    ("continue", None), ("continue", "bound"), ("continue", "sibling"),
+])
+def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatch, provider, entry, blocked):
     project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider)
     turn = "cadence-delivery"
     scope = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID)
@@ -321,6 +324,29 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
         inputs = json.loads((project / "plan.json").read_text())["inputs"]
         (project / "answer.txt").write_text(str(sum(inputs)))
         assert (project / "answer.txt").read_text() == "42"
+        if blocked:
+            def block(todo_id):
+                rc, changed = _run_cli(registry, runtime, "todo", "update", *scope, "--todo-id", todo_id,
+                    "--status", "blocked", "--reason", "Waiting for independent input", cwd=project)
+                assert rc == 0, changed
+
+            def assert_refused():
+                rc, refused = _run_cli(registry, runtime, *refresh, cwd=project)
+                assert rc == 1 and "periodic_review" in str(refused), refused
+                assert _classification_count(runtime, "fixture_sum") == 0
+                assert _classification_count(runtime, "quota_slot_spent") == 1
+
+            if blocked == "bound":
+                block(chosen)
+                assert_refused()
+            rc, sibling = _run_cli(registry, runtime, "todo", "add", "--goal-id", GOAL_ID, "--role", "agent",
+                "--claimed-by", AGENT_ID, "--text", "Check a separate result", "--task-class", "advancement_task",
+                "--action-kind", "validate", "--target-key", "separate-result", cwd=project)
+            assert rc == 0 and sibling["todo_id"] != chosen, str(sibling)
+            if blocked == "bound":
+                assert_refused()
+                return
+            block(sibling["todo_id"])
         rc, settled = _run_cli(registry, runtime, *refresh, cwd=project)
         assert rc == 0, settled
         rc, replay = _run_cli(registry, runtime, *guard, cwd=project)

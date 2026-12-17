@@ -503,6 +503,7 @@ def select_quota_todo_summaries(
 
 def select_quota_todo_summaries_with_terminal(
     user_source: object, agent_source: object, *, agent_identity: PayloadView | None,
+    bound_work_todo_id: str | None = None,
     consume_backlog_hygiene: bool = False,
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, list[Payload]]:
@@ -526,9 +527,11 @@ def select_quota_todo_summaries_with_terminal(
             display_view_names=["terminal"] if role == "agent" else None,
         )
         if role == "agent":
-            attach_backlog_hygiene_request(
+            summary_request = attach_backlog_hygiene_request(
                 request, consume_backlog_hygiene=consume_backlog_hygiene,
             )
+            if summary_request is not None and bound_work_todo_id:
+                summary_request["bound_work_todo_id"] = bound_work_todo_id
         requests.append(request)
     summaries: dict[str, Payload] = {}
     terminal: list[Payload] = []
