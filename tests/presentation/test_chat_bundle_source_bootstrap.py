@@ -1,8 +1,8 @@
 """A source checkout has to be able to build its own frontend without LoopX installed.
 
 `loopx/presentation/chat_bundle.py` asks the digest owner what a stored SHA-256 looks
-like, and three places load that module by file path: `scripts/chat_bundle.py`,
-`scripts/desktop_runtime_bundle.py` and `setup.py` (whose `build_py`/`sdist` hooks verify
+like, and two places load that module by file path: `scripts/chat_bundle.py`
+and `setup.py` (whose `build_py`/`sdist` hooks verify
 the bundle for a non-editable install). A file-path load gives the module no package
 context, so its import of the owner only resolves if the loader made the checkout
 importable first - which is exactly what a checkout that has never been `pip install`ed
@@ -65,9 +65,7 @@ def test_every_loader_of_the_contract_makes_the_checkout_importable() -> None:
     """
 
     loaders = _loader_files()
-    assert len(loaders) >= 3, (
-        f"expected the three known loaders of {CONTRACT}, found {[str(p) for p in loaders]}"
-    )
+    assert {ROOT / "setup.py", ROOT / "scripts/chat_bundle.py"} <= set(loaders)
     missing = []
     for path in loaders:
         source = path.read_text(encoding="utf-8")
@@ -109,6 +107,14 @@ def _run_uninstalled(
         timeout=180,
         check=False,
     )
+
+
+def test_desktop_bundle_imports_from_an_uninstalled_checkout(tmp_path: Path) -> None:
+    # Load the desktop entry point without running its archive build.
+    probe = tmp_path / "load_desktop.py"
+    probe.write_text("import runpy, sys\nrunpy.run_path(sys.argv[1])\n", encoding="utf-8")
+    result = _run_uninstalled(probe, str(ROOT / "scripts/desktop_runtime_bundle.py"), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
 
 
 def test_the_real_entry_point_starts_without_an_installed_loopx(tmp_path: Path) -> None:
