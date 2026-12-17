@@ -18,7 +18,13 @@ from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...control_plane.projects.registry_codec import load_registry
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
-from .managed_session_poll import idle_for_poll, launching_goals, poll_continuation_only, prioritize_deferred
+from .managed_session_poll import (
+    idle_for_poll,
+    launching_goals,
+    poll_continuation_only,
+    prioritize_deferred,
+    reconcile_draining_peer_inbox,
+)
 from .steward_commands import native_agent_todos, native_goal_periodic_report_config
 from .steward_managed_mode import StewardManagedMode
 from .steward_monitor_turns import (
@@ -740,6 +746,11 @@ def pump_managed_session_monitors(
                                          cache=cache, failures=failures, witnesses=witnesses, changed=changed)
             wctx.clear(admit_fail_key)
         except ChatTurnAcceptanceUnavailableError:
+            reconcile_draining_peer_inbox(
+                controller,
+                session,
+                _ensure_dict_cache(controller, "_managed_inbox_live_observations"),
+            )
             continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             if session_id and session.get("continue_goal") is True:
