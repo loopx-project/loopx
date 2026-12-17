@@ -1,11 +1,19 @@
 import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { join } from 'node:path';
+import type { EventType, StoredEvent } from '../events.js';
 import { findSessionFile } from './session-location.js';
 import { sanitizeSubagentLabel, type ObservedHostSubagent, type ObservedHostSubagentStatus } from '../subagent-tool.js';
+import type { SubagentHistory } from './types.js';
+
+const MAX_CODEX_HISTORY_EVENTS = 400;
+const MAX_CODEX_TEXT_CHARS = 32_000;
+const MAX_CODEX_TOOL_OUTPUT_CHARS = 12_000;
+const MAX_CODEX_TOOL_ARG_CHARS = 4_000;
 
 export const CODEX_SESSION_ID = /^[A-Za-z0-9_-]{4,128}$/;
 const CODEX_CHILD_ID = /^[A-Za-z0-9._:-]{6,128}$/;
@@ -751,4 +759,217 @@ export function clearCodexSubagentObserverCache() {
 
 export function codexSubagentObserverCacheStats() {
   return { entries: rolloutCache.size, parses: rolloutParseCount, bytes: rolloutBytes };
+}
+
+function clampCodexText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n…`;
+}
+
+function codexToolKind(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.includes('shell') || lower.includes('exec') || lower.includes('command')) return 'execute';
+  if (lower.includes('read') || lower.includes('view') || lower.includes('list')) return 'read';
+  if (lower.includes('edit') || lower.includes('write') || lower.includes('patch')) return 'edit';
+  if (lower.includes('search') || lower.includes('grep') || lower.includes('find')) return 'search';
+  return 'other';
+}
+
+function codexMessageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const part of content.slice(0, 64)) {
+    const block = object(part);
+    if (!block) continue;
+    if (typeof block.text === 'string' && block.text) parts.push(block.text);
+  }
+  return parts.join('\n').trim();
+}
+
+function codexOutputText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return codexMessageText(value);
+  const obj = object(value);
+  if (obj) {
+    if (typeof obj.output === 'string') return obj.output;
+    if (typeof obj.text === 'string') return obj.text;
+    try { return JSON.stringify(obj); } catch { return ''; }
+  }
+  return '';
+}
+
+/** Read-only, bounded transcript preview from a Codex subagent's rollout JSONL. */
+export async function readCodexSubagentHistory(
+  configDir: string,
+  conversationId: string,
+  opts: { threadId?: string; maxEvents?: number; running?: boolean } = {},
+): Promise<SubagentHistory> {
+  if (
+    typeof conversationId !== 'string'
+    || !conversationId
+    || conversationId === '.'
+    || conversationId === '..'
+    || conversationId.includes('..')
+    || /[\\/\0]/.test(conversationId)
+    || !CODEX_CHILD_ID.test(conversationId)
+  ) {
+    return { events: [], truncated: false, unavailable: 'invalid_id' };
+  }
+  const matches = (name: string, id: string) => name.startsWith('rollout-') && name.endsWith(`-${id}.jsonl`);
+  const rolloutPath = await findSessionFile(join(configDir, 'sessions'), conversationId, 3, matches)
+    ?? await findSessionFile(join(configDir, 'archived_sessions'), conversationId, 3, matches);
+  if (!rolloutPath) return { events: [], truncated: false, unavailable: 'transcript_not_found' };
+  try {
+    const st = await lstat(rolloutPath);
+    if (!st.isFile()) return { events: [], truncated: false, unavailable: 'transcript_not_found' };
+  } catch {
+    return { events: [], truncated: false, unavailable: 'transcript_not_found' };
+  }
+
+  const maxEvents = Math.max(1, Math.min(1000, opts.maxEvents ?? MAX_CODEX_HISTORY_EVENTS));
+  const threadId = opts.threadId ?? conversationId;
+  const rawEvents: StoredEvent[] = [];
+  let turnIndex = 0;
+  let currentTurnId: string | null = null;
+  let lastTs = new Date(0).toISOString();
+  let lastAssistantText = '';
+  let sawEventMsgUser = false;
+  let wrongSession = false;
+
+  const push = (type: EventType, data: Record<string, unknown>, ts: string) => {
+    rawEvents.push({ threadId, seq: 0, turnId: currentTurnId, type, ts, data });
+  };
+
+  const closeTurn = (ts: string) => {
+    if (!currentTurnId) return;
+    push('turn.done', { stopReason: 'end_turn' }, ts);
+    currentTurnId = null;
+    lastAssistantText = '';
+  };
+
+  const startTurn = (text: string, ts: string) => {
+    closeTurn(ts);
+    turnIndex++;
+    currentTurnId = `subagent-turn-${turnIndex}`;
+    lastAssistantText = '';
+    push('turn.started', { text: clampCodexText(text, MAX_CODEX_TEXT_CHARS), imported: true }, ts);
+  };
+
+  const emitAssistant = (text: string, ts: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || trimmed === lastAssistantText) return;
+    if (!currentTurnId) startTurn('', ts);
+    lastAssistantText = trimmed;
+    push('message.delta', { text: clampCodexText(trimmed, MAX_CODEX_TEXT_CHARS) }, ts);
+  };
+
+  const source = createReadStream(rolloutPath, { highWaterMark: 64 * 1024 });
+  const bounded = source.pipe(boundedLineTransform());
+  const lines = createInterface({ input: bounded, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      let record: Record<string, any> | null;
+      try { record = object(JSON.parse(line)); } catch { continue; }
+      if (!record) continue;
+      const payload = object(record.payload) ?? {};
+      const ts = timestampOf(record, payload) ?? lastTs;
+      lastTs = ts;
+
+      if (record.type === 'session_meta') {
+        const id = payload.id;
+        if (typeof id === 'string' && id.length > 0 && id !== conversationId) {
+          wrongSession = true;
+          break;
+        }
+        continue;
+      }
+
+      if (record.type === 'event_msg') {
+        const type = typeof payload.type === 'string' ? payload.type : '';
+        if (type === 'user_message' && typeof payload.message === 'string' && payload.message.trim()) {
+          sawEventMsgUser = true;
+          startTurn(payload.message, ts);
+        } else if (type === 'agent_message' && typeof payload.message === 'string') {
+          emitAssistant(payload.message, ts);
+        } else if ((type === 'agent_reasoning' || type === 'reasoning') && typeof (payload.text ?? payload.message) === 'string') {
+          const text = String(payload.text ?? payload.message).trim();
+          if (text) {
+            if (!currentTurnId) startTurn('', ts);
+            push('reasoning.delta', { text: clampCodexText(text, MAX_CODEX_TEXT_CHARS) }, ts);
+          }
+        } else if (type === 'task_complete' || type === 'turn_complete') {
+          closeTurn(ts);
+        }
+        continue;
+      }
+
+      if (record.type === 'response_item') {
+        const type = typeof payload.type === 'string' ? payload.type : '';
+        if (type === 'message') {
+          const text = codexMessageText(payload.content);
+          if (payload.role === 'assistant') {
+            emitAssistant(text, ts);
+          } else if (payload.role === 'user' && !sawEventMsgUser && !currentTurnId && text) {
+            startTurn(text, ts);
+          }
+        } else if (type === 'reasoning') {
+          const summary = codexMessageText(payload.summary);
+          if (summary) {
+            if (!currentTurnId) startTurn('', ts);
+            push('reasoning.delta', { text: clampCodexText(summary, MAX_CODEX_TEXT_CHARS) }, ts);
+          }
+        } else if (type === 'function_call' || type === 'custom_tool_call') {
+          const name = typeof payload.name === 'string' && payload.name ? payload.name : 'tool';
+          const callId = safeCallId(payload.call_id ?? payload.callId ?? payload.id) ?? `codex-call-${rawEvents.length}`;
+          if (!currentTurnId) startTurn('', ts);
+          const parsedArgs = parseJsonValue(payload.arguments ?? payload.args);
+          const input = typeof parsedArgs === 'string'
+            ? clampCodexText(parsedArgs, MAX_CODEX_TOOL_ARG_CHARS)
+            : object(parsedArgs) ?? undefined;
+          push('tool.start', {
+            id: callId,
+            title: name,
+            kind: codexToolKind(name),
+            status: 'in_progress',
+            tool: name,
+            ...(input !== undefined ? { input } : {}),
+            content: [],
+          }, ts);
+        } else if (type === 'function_call_output' || type === 'custom_tool_call_output') {
+          const callId = safeCallId(payload.call_id ?? payload.callId);
+          if (!callId) continue;
+          const output = codexOutputText(payload.output ?? payload.content);
+          const statusRaw = String(payload.status ?? '').toLowerCase();
+          const status = ['failed', 'error', 'errored'].includes(statusRaw)
+            ? 'failed'
+            : ['cancelled', 'canceled'].includes(statusRaw)
+              ? 'cancelled'
+              : 'completed';
+          push('tool.end', {
+            id: callId,
+            status,
+            ...(output ? { output: clampCodexText(output, MAX_CODEX_TOOL_OUTPUT_CHARS) } : {}),
+          }, ts);
+        }
+      }
+    }
+  } catch {
+    return { events: [], truncated: false, unavailable: 'transcript_unreadable' };
+  } finally {
+    lines.close();
+    source.destroy();
+    bounded.destroy();
+  }
+
+  if (wrongSession) return { events: [], truncated: false, unavailable: 'session_mismatch' };
+  if (!opts.running && currentTurnId) closeTurn(lastTs);
+
+  const truncated = rawEvents.length > maxEvents;
+  const boundedEvents = (truncated ? rawEvents.slice(-maxEvents) : rawEvents).map((ev, index) => ({
+    ...ev,
+    seq: index + 1,
+  }));
+  return { events: boundedEvents, truncated };
 }

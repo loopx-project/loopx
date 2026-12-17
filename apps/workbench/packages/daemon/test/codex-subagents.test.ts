@@ -9,6 +9,7 @@ import { CodexAppServerAdapter, mapCodexItemEnd, mapCodexItemStart, turnsFromCod
 import {
   clearCodexSubagentObserverCache, codexSubagentObserverCacheStats, CodexLiveSubagentStore,
   mapCodexSubagentStatus, mergeObservedCodexSubagents, normalizeCodexCollabItem, observeCodexSubagentsFromDisk,
+  readCodexSubagentHistory,
 } from '../src/adapters/codex-subagents.js';
 import { conversationIdOf, isSubagentRefreshTool, isSubagentSpawnTool, projectSubagentTool } from '../src/subagent-tool.js';
 import { AttachmentStore } from '../src/attachments.js';
@@ -593,6 +594,85 @@ test('Codex subagent HTTP endpoints accept hub and read-link tokens and exclude 
     if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
     await manager.shutdown();
     await linkTokens.flush();
+    store.close();
+    f.close();
+  }
+});
+
+test('readCodexSubagentHistory parses rollout JSONL into StoredEvent[] and enforces ownership on HTTP endpoint', async () => {
+  const f = fixture();
+  const dataDir = join(f.root, 'daemon-data');
+  mkdirSync(dataDir, { recursive: true });
+  const threadId = 'thread-codex-history-001';
+  const token = 'synthetic-codex-history-token-0123';
+  let server: Server | undefined;
+  const store = new Store(dataDir);
+  const adapter = new CodexAppServerAdapter(['codex'], { CODEX_HOME: f.configDir });
+  const manager = new ThreadManager(
+    store,
+    new Map([['codex', adapter]]),
+    new Workdirs([f.workdir], join(dataDir, 'workdirs.json'), join(dataDir, 'scratch')),
+    new AttachmentStore(dataDir),
+  );
+  try {
+    // Missing rollout returns structured empty result.
+    assert.deepEqual(
+      await readCodexSubagentHistory(f.configDir, childId),
+      { events: [], truncated: false, unavailable: 'transcript_not_found' },
+    );
+
+    // Parent rollout spawns childId.
+    writeRollout(rolloutFile(f.configDir, parentId), [
+      { timestamp: stamp(0), type: 'session_meta', payload: { id: parentId } },
+      { timestamp: stamp(1), type: 'response_item', payload: { type: 'collab_tool_call', tool: 'spawn_agent', call_id: 'call_codex_hist_1', sender_thread_id: parentId, receiver_thread_ids: [childId], role: 'Codex Worker', phase: 'completed', status: 'completed' } },
+    ]);
+
+    // Child rollout has user message, reasoning, tool call/output, assistant message (duplicated in event_msg + response_item), and task_complete.
+    writeRollout(rolloutFile(f.configDir, childId), [
+      { timestamp: stamp(2), type: 'session_meta', payload: { id: childId } },
+      { timestamp: stamp(3), type: 'event_msg', payload: { type: 'user_message', message: 'Check Codex tests' } },
+      { timestamp: stamp(4), type: 'event_msg', payload: { type: 'agent_reasoning', text: 'Running unit tests.' } },
+      { timestamp: stamp(5), type: 'response_item', payload: { type: 'function_call', call_id: 'call_cmd_1', name: 'shell_command', arguments: '{"command":"npm test"}' } },
+      { timestamp: stamp(6), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_cmd_1', output: 'all tests passed' } },
+      { timestamp: stamp(7), type: 'event_msg', payload: { type: 'agent_message', message: 'Tests pass.' } },
+      { timestamp: stamp(8), type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Tests pass.' }] } },
+      { timestamp: stamp(9), type: 'event_msg', payload: { type: 'task_complete' } },
+    ]);
+
+    const parsed = await readCodexSubagentHistory(f.configDir, childId, { threadId });
+    assert.equal(parsed.truncated, false);
+    assert.deepEqual(
+      parsed.events.map(e => e.type),
+      ['turn.started', 'reasoning.delta', 'tool.start', 'tool.end', 'message.delta', 'turn.done'],
+    );
+    assert.equal(parsed.events[0]!.data.text, 'Check Codex tests');
+    assert.equal(parsed.events[2]!.data.kind, 'execute');
+    assert.equal(parsed.events[3]!.data.output, 'all tests passed');
+    assert.equal(parsed.events[4]!.data.text, 'Tests pass.');
+
+    store.createThread({ id: threadId, agent: 'codex', cwd: f.workdir, title: 'Codex Parent', permissionMode: 'full_access', model: null, effort: null });
+    store.updateThread(threadId, { agentSessionId: parentId });
+    server = createHttpServer({ manager, token, webDir: null, version: 'test' });
+    const get = (path: string) => new Promise<{ status: number; json: () => any }>(resolve => {
+      let status = 0;
+      const req = { url: path, method: 'GET', headers: { authorization: `Bearer ${token}` } } as unknown as IncomingMessage;
+      const res = {
+        req,
+        writeHead(code: number) { status = code; return this; },
+        end(body?: Buffer | string) { resolve({ status, json: () => JSON.parse(String(body ?? '{}')) }); return this; },
+      } as unknown as ServerResponse;
+      server!.emit('request', req, res);
+    });
+
+    const ok = await get(`/api/threads/${threadId}/subagents/${childId}/history`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json().events.length, 6);
+
+    const notOwned = await get(`/api/threads/${threadId}/subagents/${childId2}/history`);
+    assert.equal(notOwned.status, 404);
+  } finally {
+    if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
+    await manager.shutdown();
     store.close();
     f.close();
   }

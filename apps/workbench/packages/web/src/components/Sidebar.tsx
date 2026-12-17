@@ -84,6 +84,7 @@ interface Props {
   onSectionMenu: (section: Section, x: number, y: number) => void;
   onNewSection: () => void;
   onRenameGoal?: (goalId: string, title: string) => void;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   coreDirectory?: {
     active?: boolean;
     selectedGoalId?: string | null;
@@ -96,6 +97,7 @@ interface Props {
     selectedSubagentId?: string | null;
     openSubagent?: (entry: DispatchedAgentEntry) => void;
     openSteward?: (goalId: string) => void;
+    openSubagent?: (entry: DispatchedAgentEntry) => void;
     needsCount?: number;
     pending: boolean;
     failure: string | null;
@@ -219,6 +221,7 @@ export function Sidebar({
   onNewSection,
   coreDirectory,
   onRenameGoal,
+  onOpenSubagent,
   onOpenSteward,
   onLeaveSteward,
   stewardActive = false,
@@ -1091,36 +1094,23 @@ export function Sidebar({
             }
             const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
             const waiting = state === 'delivered' || state === 'read';
-            const isSelectedSubagent = Boolean(directory?.selectedSubagentId && directory.selectedSubagentId === entry.id);
-            const openAction = target.kind === 'thread'
-              ? () => onSelect(target.threadId)
-              : target.kind === 'subagent'
-                ? (directory?.openSubagent ? () => directory.openSubagent!(entry) : undefined)
-                : target.kind === 'steward'
-                  ? (directory?.openSteward ? () => directory.openSteward!(group.goalId) : undefined)
-                  : target.kind === 'overview'
-                    ? (group.available ? () => directory?.open(group.goalId) : groupThreads[0] ? () => onSelect(groupThreads[0].id) : undefined)
-                    : undefined;
-            const rowTitle = t(entry.source === 'host_subagent' ? 'loopx.dispatch.host' : 'loopx.dispatch.core') + ' · ' + entry.displayName;
-            const rowContent = <>
+            const openSubagent = onOpenSubagent ?? directory?.openSubagent;
+            return <button type="button" className="loop-goal-dispatch-row" key={entry.id}
+              data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}
+              title={t(entry.source === 'host_subagent' ? 'loopx.dispatch.host' : 'loopx.dispatch.core') + ' · ' + entry.displayName}
+              onClick={() => {
+                if (target.kind === 'thread') onSelect(target.threadId);
+                else if (target.kind === 'host_subagent' && openSubagent) openSubagent(entry);
+                else if (target.kind === 'steward' && directory?.openSteward) directory.openSteward(group.goalId);
+                else if (group.available) directory?.open(group.goalId);
+                else onSelect(groupThreads[0].id);
+              }}>
               <span className={`sidebar-ws-dot ${entry.live ? 'is-running' : waiting ? 'is-waiting' : 'is-idle'}`} />
               {icon && <AgentMark path={icon} size={12} />}
               <span className="wb-dispatch-name">{entry.displayName}{entry.role && entry.role !== entry.displayName && ' · ' + entry.role}</span>
               {entry.source === 'host_subagent' && <span className="wb-dispatch-source">{t('loopx.dispatch.host')}</span>}
               <span className="wb-dispatch-state">{waiting ? t('loopx.dispatch.waiting') : dispatchLabel(state)}</span>
-            </>;
-            return openAction
-              ? <button type="button" className={`loop-goal-dispatch-row${isSelectedSubagent ? ' is-active' : ''}`} key={entry.id}
-                  data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}
-                  aria-current={isSelectedSubagent ? 'page' : undefined}
-                  title={rowTitle} onClick={openAction}>
-                  {rowContent}
-                </button>
-              : <div role="listitem" className="loop-goal-dispatch-row is-static" key={entry.id}
-                  data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}
-                  title={rowTitle}>
-                  {rowContent}
-                </div>;
+            </button>;
           })}
           </>}
         </div>}
