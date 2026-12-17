@@ -480,14 +480,54 @@ export function withQuote(quote: string, body: string): string {
   return rest ? `${quoted}\n\n${rest}` : quoted;
 }
 
-/** A passage picked out of the conversation to talk about, with what the user says about it. */
+/** An image quoted out of the conversation to refer to in the next message. */
+export type NoteImage =
+  | { kind: 'file'; path: string }
+  | { kind: 'attachment'; id: string }
+  | { kind: 'url'; url: string };
+
+const ATTACHMENT_IMAGE = /^attachment:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function formatNoteImage(image: NoteImage): string {
+  return image.kind === 'attachment' ? `attachment:${image.id}` : image.kind === 'url' ? image.url : image.path;
+}
+
+export function parseNoteImage(raw: string): NoteImage | undefined {
+  const value = raw.trim();
+  if (!value) return undefined;
+  const att = ATTACHMENT_IMAGE.exec(value);
+  if (att) return { kind: 'attachment', id: att[1] };
+  if (/^https?:\/\//i.test(value)) return { kind: 'url', url: value };
+  return { kind: 'file', path: value };
+}
+
+export function noteImageKey(image: NoteImage): string {
+  return `${image.kind}:${formatNoteImage(image)}`;
+}
+
+export function noteImageLabel(image: NoteImage, fallback = 'image'): string {
+  if (image.kind === 'attachment') return fallback;
+  if (image.kind === 'url') {
+    try {
+      const last = new URL(image.url).pathname.split('/').filter(Boolean).pop();
+      return last ? decodeURIComponent(last) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  return image.path.split(/[\\/]/).pop()?.trim() || fallback;
+}
+
+/** A passage or image picked out of the conversation to talk about, with what the user says about it. */
 export interface Note {
   quote: string;
-  /** Optional: a passage can go along on its own. */
+  /** Optional: a passage or image can go along on its own. */
   comment: string;
   /** The thread-relative path the passage was picked out of, when it is a file's text. Parsed by
    * the agent as the 文件： line, so the note can be found in the file without line numbers. */
   file?: string;
+  /** An image quoted out of the conversation, serialised as the 图片： line. */
+  image?: NoteImage;
   /** The earlier conversation of a handover chain the passage was picked out of. The agent cannot
    * see that one, so the note says where to read it; the person sees the note as any other. */
   source?: NoteSource;
@@ -500,6 +540,7 @@ export interface NoteSource { threadId: string; turnId: string; elsewhere?: bool
 
 const NOTE_HEAD = /^\[注释 (\d+)\]$/;
 const NOTE_FILE = '文件：';
+const NOTE_IMAGE = '图片：';
 const NOTE_COMMENT = '评论：';
 const NOTE_ELSEWHERE = '另一个会话';
 const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history (\S+) --turn (\S+) 读$/;
@@ -511,6 +552,7 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  *
  *   [注释 1]
  *   文件：writing/题目.md
+ *   图片：docs/metrics/overview-q4.png
  *   来源：交接前的会话，原文和上下文用 loopx-context history THREAD --turn TURN 读
  *   > the passage
  *   评论：what the user says about it
@@ -519,13 +561,22 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  */
 export function withNotes(notes: Note[], body: string): string {
   const blocks = notes.map((note, i) => {
-    const quoted = note.quote
-      .trim()
-      .split('\n')
-      .map((line) => `> ${line}`.trimEnd())
-      .join('\n');
+    const trimmed = note.quote.trim();
+    const quoted = trimmed
+      ? trimmed
+          .split('\n')
+          .map((line) => `> ${line}`.trimEnd())
+          .join('\n')
+      : '';
     const comment = note.comment.trim().replace(/\s*\n\s*/g, ' ');
-    return [`[注释 ${i + 1}]`, ...(note.file ? [NOTE_FILE + note.file] : []), ...(note.source ? [sourceLine(note.source)] : []), quoted, ...(comment ? [NOTE_COMMENT + comment] : [])].join('\n');
+    return [
+      `[注释 ${i + 1}]`,
+      ...(note.file ? [NOTE_FILE + note.file] : []),
+      ...(note.image ? [NOTE_IMAGE + formatNoteImage(note.image)] : []),
+      ...(note.source ? [sourceLine(note.source)] : []),
+      ...(quoted ? [quoted] : []),
+      ...(comment ? [NOTE_COMMENT + comment] : []),
+    ].join('\n');
   });
   const rest = body.trim();
   return [...blocks, ...(rest ? [rest] : [])].join('\n\n');
@@ -543,13 +594,15 @@ export function splitNotes(text: string): { notes: Note[]; body: string } {
     i += 1;
     let file: string | undefined;
     if (i < lines.length && lines[i].startsWith(NOTE_FILE)) file = lines[i++].slice(NOTE_FILE.length).trim() || undefined;
+    let image: NoteImage | undefined;
+    if (i < lines.length && lines[i].startsWith(NOTE_IMAGE)) image = parseNoteImage(lines[i++].slice(NOTE_IMAGE.length));
     const found = i < lines.length ? NOTE_SOURCE_LINE.exec(lines[i]) : null;
     if (found) i += 1;
     const quoted: string[] = [];
     while (i < lines.length && lines[i].startsWith('>')) quoted.push(lines[i++].replace(/^>\s?/, ''));
     let comment = '';
     if (i < lines.length && lines[i].startsWith(NOTE_COMMENT)) comment = lines[i++].slice(NOTE_COMMENT.length).trim();
-    notes.push({ quote: quoted.join('\n').trim(), comment, ...(file ? { file } : {}), ...(found ? { source: { threadId: found[2], turnId: found[3], ...(found[1] === NOTE_ELSEWHERE ? { elsewhere: true } : {}) } } : {}) });
+    notes.push({ quote: quoted.join('\n').trim(), comment, ...(file ? { file } : {}), ...(image ? { image } : {}), ...(found ? { source: { threadId: found[2], turnId: found[3], ...(found[1] === NOTE_ELSEWHERE ? { elsewhere: true } : {}) } } : {}) });
     end = i;
   }
   if (notes.length === 0) return { notes, body: text };

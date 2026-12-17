@@ -53,7 +53,7 @@ def test_create_monitor_keeps_normalized_wait_and_due_time(execution_exclusion_g
 
 
 def test_public_create_composes_scope_wait_and_monitor_once(execution_exclusion_goal, monkeypatch):
-    from loopx.control_plane.todos import contract as authoring_scope, monitor_metadata, resume_condition
+    from loopx.control_plane.todos import contract as authoring_scope, resume_condition
     registry, state, _ = execution_exclusion_goal
     actual = authoring_scope.effect_runtime_result
     calls = []
@@ -62,7 +62,7 @@ def test_public_create_composes_scope_wait_and_monitor_once(execution_exclusion_
         calls.append(method)
         return actual(method, params, **kwargs)
 
-    for module in (authoring_scope, monitor_metadata, resume_condition):
+    for module in (authoring_scope, resume_condition):
         monkeypatch.setattr(module, 'effect_runtime_result', traced)
     result = add_goal_todo(registry_path=registry, goal_id=GOAL, state_file=state,
         role='agent', text='Observe completion', task_class='continuous_monitor',
