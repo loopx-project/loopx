@@ -473,6 +473,33 @@ function joinHarness(dirs = new Workdirs([root])) {
   return { service, cli, adapter, manager, store };
 }
 
+test('a newer registry stop blocks both a new join and replay of its receipt', async () => {
+  const { service, cli, manager, store } = joinHarness();
+  const input = { goalId: 'g-a', agent: 'codex', clientRequestId: 'registry-stop-retry' };
+  // The status fixture still reports an active Goal. Only the later root lookup sees Stop.
+  const setActivation = (activation_state: string) => {
+    const registry = JSON.parse(readFileSync(cli.registry, 'utf8'));
+    registry.goals[0].activation_state = activation_state;
+    writeFileSync(cli.registry, JSON.stringify(registry));
+  };
+  try {
+    setActivation('stopped');
+    await rejects(service.join(input), 409, 'goal_not_active');
+    assert.equal(store.listThreads().length, 0);
+    assert.deepEqual(service.bindings.threadsOf(input.goalId), []);
+    setActivation('active');
+    const joined = await service.join(input);
+    setActivation('stopped');
+    await rejects(service.join(input), 409, 'goal_not_active');
+    setActivation('active');
+    assert.deepEqual(await service.join(input), joined);
+    assert.deepEqual(store.listThreads().map(t => t.id), [joined.threadId]);
+  } finally {
+    await manager.shutdown();
+    store.close();
+  }
+});
+
 test('a failed catalog lookup allows the same join to retry, but an uncertain store write does not', async () => {
   const { service, cli, adapter, manager, store } = joinHarness();
   const input = { goalId: 'g-a', agent: 'codex', model: 'example', clientRequestId: 'catalog-join-retry' };
