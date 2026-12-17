@@ -340,6 +340,23 @@ def handle_supervisor_control_command(
                 peer_offset=peer_offset,
                 peer_order_digest=peer_order_digest,
             )
+            from ..control_plane.agents.lark_inbox_binding_doctor import (
+                inspect_goal_lark_inbox_binding_drifts,
+            )
+
+            inbox_drifts = inspect_goal_lark_inbox_binding_drifts(
+                registry_path=agent_registry_path,
+                goal_id=args.goal_id,
+                agent_ids=supervisor.get("supervised_agents") or None,
+            )
+            if inbox_drifts:
+                payload["lark_inbox_binding_drifts"] = inbox_drifts
+                warnings = list(payload.get("warnings") or [])
+                for item in inbox_drifts:
+                    tag = f"lark_inbox_binding_drifted:{item['target']}:{item['status']}"
+                    if tag not in warnings:
+                        warnings.append(tag)
+                payload["warnings"] = warnings
             renderer = render_supervisor_observation_markdown
         else:
             log_path = supervisor_event_log_path(runtime_root, args.goal_id)
