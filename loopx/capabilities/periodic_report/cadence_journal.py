@@ -26,7 +26,7 @@ _BLOCKER_DIGEST_OUTCOMES = frozenset({"delivered", "collapsed_unchanged", "suppr
 _BLOCKER_DIGEST_RECEIPT_FIELDS = frozenset(
     {"digest_sha256", "outcome", "unchanged_streak", "message_id", "completed_at"}
 )
-_BLOCKER_DIGEST_INTENT_FIELDS = frozenset(
+_BLOCKER_DIGEST_INTENT_REQUIRED_FIELDS = frozenset(
     {
         "digest_sha256",
         "markdown",
@@ -36,6 +36,10 @@ _BLOCKER_DIGEST_INTENT_FIELDS = frozenset(
         "generated_at",
         "created_at",
     }
+)
+_BLOCKER_DIGEST_INTENT_OPTIONAL_FIELDS = frozenset({"target_digest"})
+_BLOCKER_DIGEST_INTENT_ALLOWED_FIELDS = (
+    _BLOCKER_DIGEST_INTENT_REQUIRED_FIELDS | _BLOCKER_DIGEST_INTENT_OPTIONAL_FIELDS
 )
 
 
@@ -166,11 +170,24 @@ def _is_valid_blocker_digest_receipt(receipt: object) -> bool:
 
 
 def _is_valid_blocker_digest_intent(intent: object) -> bool:
-    if not isinstance(intent, dict) or set(intent) != _BLOCKER_DIGEST_INTENT_FIELDS:
+    if not isinstance(intent, dict):
+        return False
+    keys = set(intent)
+    if not (
+        _BLOCKER_DIGEST_INTENT_REQUIRED_FIELDS
+        <= keys
+        <= _BLOCKER_DIGEST_INTENT_ALLOWED_FIELDS
+    ):
         return False
     digest = intent.get("digest_sha256")
     if not isinstance(digest, str) or not ENVELOPED_SHA256_PATTERN.fullmatch(digest):
         return False
+    if "target_digest" in intent:
+        target_digest = intent.get("target_digest")
+        if not isinstance(target_digest, str) or not ENVELOPED_SHA256_PATTERN.fullmatch(
+            target_digest
+        ):
+            return False
     markdown = intent.get("markdown")
     if not isinstance(markdown, str) or not markdown.strip():
         return False

@@ -597,7 +597,15 @@ def test_lark_blocker_digest_delivery_adapter_uses_goal_channel_session(
         )
 
 
-def _write_demo_goal_channel_binding(tmp_path: Path, goal_id: str) -> Path:
+def _write_demo_goal_channel_binding(
+    tmp_path: Path,
+    goal_id: str,
+    *,
+    chat_id: str = "oc_demo_chat_1",
+    sender_profile: str = "demo_project_bot",
+    bot_app_id: str = "cli_a1b2c3d4e5f60718",
+    bot_display_name: str = "Demo Project Bot",
+) -> Path:
     binding_path = tmp_path / "lark-goal-channel-bindings.json"
     binding_path.write_text(
         json.dumps(
@@ -608,13 +616,13 @@ def _write_demo_goal_channel_binding(tmp_path: Path, goal_id: str) -> Path:
                         "goal_id": goal_id,
                         "provider": "lark",
                         "enabled": True,
-                        "channel": {"chat_id": "oc_demo_chat_1"},
+                        "channel": {"chat_id": chat_id},
                         "identity": {
                             "mode": "project_bot",
                             "sender_identity": "bot",
-                            "sender_profile": "demo_project_bot",
-                            "bot_app_id": "cli_a1b2c3d4e5f60718",
-                            "bot_display_name": "Demo Project Bot",
+                            "sender_profile": sender_profile,
+                            "bot_app_id": bot_app_id,
+                            "bot_display_name": bot_display_name,
                             "cli_bin": "lark-cli",
                         },
                     }
@@ -630,17 +638,27 @@ def _make_lark_cli_double(
     *,
     fail_first_mget: bool = False,
     on_history_list: Any = None,
+    bot_profiles: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    chat_id = "oc_demo_chat_1"
-    app_id = "cli_a1b2c3d4e5f60718"
+    profiles = bot_profiles or {
+        "demo_project_bot": ("cli_a1b2c3d4e5f60718", "Demo Project Bot"),
+    }
     state: dict[str, Any] = {
         "calls": [],
         "send_calls": 0,
+        "send_calls_by_chat": {},
         "mget_calls": 0,
         "history_starts": [],
+        "history_starts_by_chat": {},
         "sent_cards": {},
+        "sent_cards_by_chat": {},
+        "message_meta": {},
         "provider_cache": {},
     }
+
+    def _profile_identity(args: list[str]) -> tuple[str, str]:
+        profile = args[args.index("--profile") + 1] if "--profile" in args else "demo_project_bot"
+        return profiles[profile]
 
     def _run(
         args: list[str],
@@ -648,6 +666,7 @@ def _make_lark_cli_double(
         _timeout: float | None,
     ) -> dict[str, Any]:
         state["calls"].append(list(args))
+        app_id, bot_display_name = _profile_identity(args)
         if "auth" in args and "status" in args:
             payload: dict[str, Any] = {
                 "ok": True,
@@ -656,44 +675,64 @@ def _make_lark_cli_double(
                     "bot": {
                         "available": True,
                         "verified": True,
-                        "appName": "Demo Project Bot",
+                        "appName": bot_display_name,
                     }
                 },
             }
             return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
         if "chats" in args and "get" in args:
-            payload = {"ok": True, "data": {"chat_id": chat_id}}
+            requested_chat_id = "oc_demo_chat_1"
+            if "--params" in args:
+                params = json.loads(args[args.index("--params") + 1])
+                requested_chat_id = str(params.get("chat_id") or requested_chat_id)
+            elif "--chat-id" in args:
+                requested_chat_id = args[args.index("--chat-id") + 1]
+            payload = {"ok": True, "data": {"chat_id": requested_chat_id}}
             return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
         if "+chat-members-list" in args:
             payload = {"ok": True, "data": {"bots": [{"app_id": app_id}]}}
             return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
         if "+chat-messages-list" in args:
-            state["history_starts"].append(args[args.index("--start") + 1])
+            requested_chat_id = args[args.index("--chat-id") + 1]
+            start_at = args[args.index("--start") + 1]
+            state["history_starts"].append(start_at)
+            state["history_starts_by_chat"].setdefault(requested_chat_id, []).append(start_at)
             if on_history_list is not None:
                 on_history_list()
+            chat_cards = state["sent_cards_by_chat"].get(requested_chat_id, {})
             payload = {
                 "ok": True,
                 "messages": [
                     {
                         "message_id": mid,
-                        "chat_id": chat_id,
-                        "sender": {"sender_type": "app", "id": app_id},
+                        "chat_id": requested_chat_id,
+                        "sender": {
+                            "sender_type": "app",
+                            "id": state["message_meta"].get(mid, (requested_chat_id, app_id))[1],
+                        },
                         "msg_type": "interactive",
                         "deleted": False,
                         "body": {"content": json.dumps(card)},
                     }
-                    for mid, card in state["sent_cards"].items()
+                    for mid, card in chat_cards.items()
                 ],
                 "has_more": False,
             }
             return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
         if "+messages-send" in args:
+            requested_chat_id = args[args.index("--chat-id") + 1]
             state["send_calls"] += 1
-            provider_key = args[args.index("--idempotency-key") + 1]
+            state["send_calls_by_chat"][requested_chat_id] = (
+                state["send_calls_by_chat"].get(requested_chat_id, 0) + 1
+            )
+            provider_key = (requested_chat_id, args[args.index("--idempotency-key") + 1])
             message_id = state["provider_cache"].get(provider_key)
             if message_id is None:
                 message_id = f"om_blocker_digest_{len(state['sent_cards']) + 1}"
-                state["sent_cards"][message_id] = json.loads(args[args.index("--content") + 1])
+                card = json.loads(args[args.index("--content") + 1])
+                state["sent_cards"][message_id] = card
+                state["sent_cards_by_chat"].setdefault(requested_chat_id, {})[message_id] = card
+                state["message_meta"][message_id] = (requested_chat_id, app_id)
                 state["provider_cache"][provider_key] = message_id
             payload = {"ok": True, "data": {"message_id": message_id}}
             return {"returncode": 0, "stdout": json.dumps(payload), "stderr": ""}
@@ -703,14 +742,15 @@ def _make_lark_cli_double(
                 return {"returncode": 1, "stdout": "", "stderr": '{"ok":false}'}
             message_id = args[args.index("--message-ids") + 1]
             card = state["sent_cards"][message_id]
+            msg_chat_id, msg_app_id = state["message_meta"][message_id]
             payload = {
                 "ok": True,
                 "data": {
                     "items": [
                         {
                             "message_id": message_id,
-                            "chat_id": chat_id,
-                            "sender": {"sender_type": "app", "id": app_id},
+                            "chat_id": msg_chat_id,
+                            "sender": {"sender_type": "app", "id": msg_app_id},
                             "msg_type": "interactive",
                             "deleted": False,
                             "body": {"content": json.dumps(card)},
@@ -730,7 +770,7 @@ def test_retry_anchors_history_start_at_to_immutable_window_due_at(
 ) -> None:
     goal_id = "demo-blocker-goal"
     registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
-    binding_path = _write_demo_goal_channel_binding(tmp_path, goal_id)
+    binding_path = _write_demo_goal_channel_binding(tmp_path, goal_id, chat_id="oc_demo_chat_1")
     monkeypatch.setattr(
         "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
         lambda _rp: binding_path,
@@ -784,32 +824,201 @@ def test_retry_anchors_history_start_at_to_immutable_window_due_at(
         ),
     )
 
-    # Attempt 1 at 09:35 Asia/Shanghai (01:35 UTC): +messages-send succeeds, +messages-mget fails.
-    # The pending window and its frozen blocker_digest_intent are retained on disk.
+    # Attempt 1 at 09:35 Asia/Shanghai (01:35 UTC) to channel A: +messages-send succeeds,
+    # +messages-mget fails. The pending window and frozen blocker_digest_intent (including
+    # verified target_digest) are retained on disk.
     with pytest.raises((RuntimeError, ValueError)):
         runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc))
 
     assert cli_state["send_calls"] == 1
-    assert list(cli_state["sent_cards"]) == ["om_blocker_digest_1"]
+    assert cli_state["send_calls_by_chat"] == {"oc_demo_chat_1": 1}
+    assert list(cli_state["sent_cards_by_chat"]["oc_demo_chat_1"]) == ["om_blocker_digest_1"]
     journal_after_fail = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
     assert journal_after_fail is not None
+    window_id_attempt_1 = journal_after_fail["window"]["window_id"]
     assert journal_after_fail.get("blocker_digest_delivery") is None
-    assert journal_after_fail.get("blocker_digest_intent") is not None
-    assert journal_after_fail["blocker_digest_intent"]["generated_at"] == "2026-12-14T01:35:00Z"
+    intent_after_fail = journal_after_fail.get("blocker_digest_intent")
+    assert intent_after_fail is not None
+    assert intent_after_fail["generated_at"] == "2026-12-14T01:35:00Z"
+    assert str(intent_after_fail["target_digest"]).startswith("sha256:")
+    assert "oc_demo_chat_1" not in json.dumps(intent_after_fail)
+    assert "cli_a1b2c3d4e5f60718" not in json.dumps(intent_after_fail)
 
-    # Mutate live blockers (add a new approval item) AND cross UTC midnight before retrying.
+    # Mutate live blockers (add a new approval item) AND cross UTC midnight, then rebind the
+    # Goal Channel to channel B (usable by the same project bot) while keeping subscription and
+    # original session unchanged.
     add_goal_todo(**common, role="user", priority="P0", task_class="user_gate", text="Approve newly added release gate")
+    _write_demo_goal_channel_binding(tmp_path, goal_id, chat_id="oc_demo_chat_2")
 
-    # Attempt 2 at next day 00:02 UTC reconciles the FIRST card via frozen intent + immutable due_at.
+    # Attempt 2 while bound to channel B must fail closed: zero sends to B, zero history reads
+    # or settlement against B, same window remains pending.
+    with pytest.raises(RuntimeError, match="target or project-Bot identity changed"):
+        runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 15, 0, 2, tzinfo=timezone.utc))
+
+    journal_after_rebind = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert journal_after_rebind is not None
+    assert journal_after_rebind["window"]["window_id"] == window_id_attempt_1
+    assert journal_after_rebind.get("blocker_digest_delivery") is None
+    assert journal_after_rebind.get("blocker_digest_intent") == intent_after_fail
+    assert cli_state["send_calls"] == 1
+    assert cli_state["send_calls_by_chat"].get("oc_demo_chat_2", 0) == 0
+    assert cli_state["history_starts_by_chat"].get("oc_demo_chat_2", []) == []
+
+    # Even if channel B's independent history already holds an identical card, retry while
+    # bound to B must still refuse to confirm/settle against channel B.
+    cli_state["sent_cards_by_chat"]["oc_demo_chat_2"] = {
+        "om_channel_b_copy": dict(cli_state["sent_cards"]["om_blocker_digest_1"])
+    }
+    cli_state["message_meta"]["om_channel_b_copy"] = ("oc_demo_chat_2", "cli_a1b2c3d4e5f60718")
+    with pytest.raises(RuntimeError, match="target or project-Bot identity changed"):
+        runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 15, 0, 3, tzinfo=timezone.utc))
+    assert cli_state["send_calls"] == 1
+    assert cli_state["send_calls_by_chat"].get("oc_demo_chat_2", 0) == 0
+    journal_still_pending = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert journal_still_pending is not None
+    assert journal_still_pending.get("blocker_digest_delivery") is None
+
+    # Restore Goal Channel back to channel A: retry reconciles ONLY the existing message in A
+    # via readback (zero new sends across both channels) on the exact same window_id.
+    _write_demo_goal_channel_binding(tmp_path, goal_id, chat_id="oc_demo_chat_1")
     receipt, mutated = runner.deliver_due(
         _SESSION_ID,
-        now=datetime(2026, 12, 15, 0, 2, tzinfo=timezone.utc),
+        now=datetime(2026, 12, 15, 0, 5, tzinfo=timezone.utc),
     )
     assert mutated is True
+    assert receipt["window_id"] == window_id_attempt_1
     assert receipt["message_id"] == "om_blocker_digest_1"
     assert receipt["outcome"] == "delivered"
     assert cli_state["send_calls"] == 1
+    assert cli_state["send_calls_by_chat"] == {"oc_demo_chat_1": 1}
+    assert cli_state["send_calls_by_chat"].get("oc_demo_chat_2", 0) == 0
     assert cli_state["history_starts"] == ["2026-12-14T01:30:00Z", "2026-12-14T01:30:00Z"]
+    assert cli_state["history_starts_by_chat"] == {
+        "oc_demo_chat_1": ["2026-12-14T01:30:00Z", "2026-12-14T01:30:00Z"]
+    }
+
+
+def test_retry_fails_closed_on_project_bot_drift_and_legacy_intent_without_target_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    binding_path = _write_demo_goal_channel_binding(tmp_path, goal_id, chat_id="oc_demo_chat_1")
+    monkeypatch.setattr(
+        "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
+        lambda _rp: binding_path,
+    )
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    created = add_goal_todo(**common, role="agent", priority="P0", text="Verify bot drift and legacy intent")
+    update_goal_todo(
+        **common,
+        todo_id=created["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Waiting on verified retry",
+    )
+
+    class _FakeStore:
+        def get_session(self, sid: str) -> dict[str, Any] | None:
+            if sid == _SESSION_ID:
+                return {"session_id": _SESSION_ID, "goal_id": goal_id, "managed_agent_id": "worker-alpha"}
+            return None
+
+    class _FakeController:
+        store = _FakeStore()
+
+        def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("blocker-digest must never submit an LLM turn")
+
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_blocker_digest.admit_idle_request",
+        lambda _service, _sid, _aid: {
+            "actor": {
+                "goal_id": goal_id,
+                "agent_id": "worker-alpha",
+                "registry_path": str(registry_path),
+                "runtime_root": str(runtime_root),
+            }
+        },
+    )
+
+    cli_double, cli_state = _make_lark_cli_double(
+        fail_first_mget=True,
+        bot_profiles={
+            "demo_project_bot": ("cli_a1b2c3d4e5f60718", "Demo Project Bot"),
+            "demo_project_bot_2": ("cli_b2c3d4e5f6071809", "Demo Project Bot Two"),
+        },
+    )
+    runner = ManagedSessionBlockerDigest(
+        _FakeController(),  # type: ignore[arg-type]
+        deliver_fn=lambda **kwargs: deliver_blocker_digest_to_goal_channel(
+            **kwargs,
+            execute=True,
+            runner=cli_double,
+        ),
+    )
+
+    # Attempt 1 sends to channel A with Bot 1, then fails readback.
+    with pytest.raises((RuntimeError, ValueError)):
+        runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc))
+    assert cli_state["send_calls"] == 1
+
+    # Rebind same channel A to a DIFFERENT project bot: retry must fail closed with zero new sends.
+    _write_demo_goal_channel_binding(
+        tmp_path,
+        goal_id,
+        chat_id="oc_demo_chat_1",
+        sender_profile="demo_project_bot_2",
+        bot_app_id="cli_b2c3d4e5f6071809",
+        bot_display_name="Demo Project Bot Two",
+    )
+    with pytest.raises(RuntimeError, match="target or project-Bot identity changed"):
+        runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 14, 1, 40, tzinfo=timezone.utc))
+    assert cli_state["send_calls"] == 1
+
+    # Restore original Bot 1 binding, then simulate a legacy unsettled intent on disk without
+    # target_digest: retry must fail closed before calling Lark CLI at all.
+    _write_demo_goal_channel_binding(tmp_path, goal_id, chat_id="oc_demo_chat_1")
+    journal_path = runtime_root / "goals" / goal_id / "periodic_reports" / "cadence.json"
+    raw_journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    raw_journal["blocker_digest_intent"].pop("target_digest", None)
+    journal_path.write_text(json.dumps(raw_journal, indent=2), encoding="utf-8")
+
+    calls_before_legacy_retry = len(cli_state["calls"])
+    with pytest.raises(RuntimeError, match="lacks verified target identity digest"):
+        runner.deliver_due(_SESSION_ID, now=datetime(2026, 12, 14, 1, 45, tzinfo=timezone.utc))
+    assert len(cli_state["calls"]) == calls_before_legacy_retry
+    assert cli_state["send_calls"] == 1
+    still_pending = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert still_pending is not None
+    assert still_pending.get("blocker_digest_delivery") is None
+
+    # A legacy SETTLED journal whose historical intent lacks target_digest remains readable
+    # and allows the next day's window to admit and deliver cleanly.
+    raw_journal["blocker_digest_delivery"] = {
+        "digest_sha256": raw_journal["blocker_digest_intent"]["digest_sha256"],
+        "outcome": "delivered",
+        "unchanged_streak": 1,
+        "message_id": "om_blocker_digest_1",
+        "completed_at": "2026-12-14T01:46:00Z",
+    }
+    journal_path.write_text(json.dumps(raw_journal, indent=2), encoding="utf-8")
+    next_receipt, next_mutated = runner.deliver_due(
+        _SESSION_ID,
+        now=datetime(2026, 12, 15, 1, 35, tzinfo=timezone.utc),
+    )
+    assert next_mutated is True
+    assert next_receipt["outcome"] == "delivered"
+    assert next_receipt["unchanged_streak"] == 2
+    next_journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert next_journal is not None
+    assert str(next_journal["blocker_digest_intent"]["target_digest"]).startswith("sha256:")
 
 
 def test_retry_reconciles_first_card_when_all_blockers_cleared_before_retry(

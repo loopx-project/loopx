@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import hashlib
+import inspect
+import json
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +76,40 @@ def _blocker_digest_idempotency_key(
     return "blocker-digest-v1:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def blocker_digest_target_identity_digest(route: Mapping[str, Any]) -> str:
+    """Compute a public-safe sha256 envelope pinning verified channel and project-Bot identity."""
+    payload = {
+        "schema_version": "lark_blocker_digest_target_v1",
+        "provider": "lark",
+        "goal_id": str(route["goal_id"]),
+        "chat_id": str(route["chat_id"]),
+        "sender_identity": str(route["sender_identity"]),
+        "sender_profile": str(route["sender_profile"]),
+        "bot_app_id": str(route["bot_app_id"]),
+        "bot_display_name": str(route["bot_display_name"]),
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return sha256_envelope(encoded)
+
+
+def _callable_accepts_positional_arg(fn: Callable[..., Any]) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+        for p in params
+    )
+
+
 def deliver_blocker_digest_to_goal_channel(
     *,
     registry_path: Path,
@@ -82,7 +118,8 @@ def deliver_blocker_digest_to_goal_channel(
     window_id: str,
     digest: Mapping[str, object],
     history_start_at: str | None = None,
-    before_send: Callable[[], None] | None = None,
+    expected_target_digest: str | None = None,
+    before_send: Callable[..., None] | None = None,
     execute: bool = True,
     runner: CommandRunner = default_subprocess_runner,
     sink_id: str = BLOCKER_DIGEST_DELIVERY_SINK_ID,
@@ -103,6 +140,13 @@ def deliver_blocker_digest_to_goal_channel(
     digest_sha256 = str(digest.get("digest_sha256") or "").strip()
     if not ENVELOPED_SHA256_PATTERN.fullmatch(digest_sha256):
         raise ValueError("blocker digest digest_sha256 must be a valid sha256 envelope")
+    if expected_target_digest is not None and (
+        not isinstance(expected_target_digest, str)
+        or not ENVELOPED_SHA256_PATTERN.fullmatch(expected_target_digest)
+    ):
+        raise ValueError(
+            "blocker digest expected_target_digest must be a valid sha256 envelope"
+        )
 
     locale = str(digest.get("locale") or "en").strip().lower()
     anti_fatigue = digest.get("anti_fatigue")
@@ -135,6 +179,31 @@ def deliver_blocker_digest_to_goal_channel(
         runtime_root=runtime_root,
         goal_id=goal_id,
     )
+    verified_target_digest: dict[str, str | None] = {"value": None}
+
+    def _session_before_send() -> None:
+        target_digest = verified_target_digest["value"]
+        if (
+            not isinstance(target_digest, str)
+            or not ENVELOPED_SHA256_PATTERN.fullmatch(target_digest)
+        ):
+            raise RuntimeError(
+                "blocker digest Goal Channel target identity was not verified before send"
+            )
+        if (
+            expected_target_digest is not None
+            and target_digest != expected_target_digest
+        ):
+            raise RuntimeError(
+                "blocker digest Goal Channel target or project-Bot identity changed before send"
+            )
+        if before_send is None:
+            return
+        if _callable_accepts_positional_arg(before_send):
+            before_send(target_digest)
+        else:
+            before_send()
+
     session = GoalChannelMessageDeliverySession(
         goal_id=goal_id,
         binding=binding,
@@ -147,15 +216,30 @@ def deliver_blocker_digest_to_goal_channel(
             goal_id=goal_id,
         ),
         runner=runner,
-        before_send=before_send,
+        before_send=_session_before_send,
     )
+
+    def _verify_goal_channel(route: Mapping[str, Any]) -> bool:
+        if session.verify(route) is not True:
+            return False
+        target_digest = blocker_digest_target_identity_digest(route)
+        if (
+            expected_target_digest is not None
+            and target_digest != expected_target_digest
+        ):
+            raise RuntimeError(
+                "blocker digest Goal Channel target or project-Bot identity changed from frozen intent"
+            )
+        verified_target_digest["value"] = target_digest
+        return True
+
     registry = PeriodicReportAdapterRegistry()
     registry.register_sink(
         periodic_report_lark_sink_adapter(
             send=session.send,
             readback=session.readback,
             resolve_goal_channel=session.resolve,
-            verify_goal_channel=session.verify,
+            verify_goal_channel=_verify_goal_channel,
             sink_id=sink_id,
         )
     )
@@ -193,14 +277,21 @@ def deliver_blocker_digest_to_goal_channel(
         },
     )
     message_id = str(result.get("message_id") or result.get("receipt_ref") or "").strip()
+    target_digest = verified_target_digest["value"]
     if execute and not (
         result.get("status") == "sent"
         and result.get("readback_verified") is True
         and result.get("goal_channel_verified") is True
         and result.get("sender_identity_verified") is True
+        and isinstance(target_digest, str)
+        and ENVELOPED_SHA256_PATTERN.fullmatch(target_digest)
         and bool(message_id)
     ):
         raise RuntimeError(
             "blocker digest Goal Channel delivery could not verify project-Bot send and readback"
         )
-    return {**dict(result), "message_id": message_id or None}
+    return {
+        **dict(result),
+        "message_id": message_id or None,
+        "target_digest": target_digest,
+    }

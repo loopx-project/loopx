@@ -15,6 +15,7 @@ import inspect
 from pathlib import Path
 from typing import Protocol
 
+from ...control_plane.digest_envelope import ENVELOPED_SHA256_PATTERN
 from ...control_plane.projects.registry_codec import load_registry
 from ...registry import registry_goals
 from ..periodic_report.blocker_digest import (
@@ -50,7 +51,8 @@ class BlockerDigestDeliverer(Protocol):
         window_id: str,
         digest: Mapping[str, object],
         history_start_at: str | None = None,
-        before_send: Callable[[], None] | None = None,
+        expected_target_digest: str | None = None,
+        before_send: Callable[[str | None], None] | None = None,
     ) -> Mapping[str, object]: ...
 
 
@@ -252,6 +254,19 @@ class ManagedSessionBlockerDigest:
         else:
             candidate_intent = dict(frozen_intent)
 
+        expected_target_digest: str | None = None
+        if frozen_intent is not None:
+            raw_target_digest = frozen_intent.get("target_digest")
+            if (
+                not isinstance(raw_target_digest, str)
+                or not ENVELOPED_SHA256_PATTERN.fullmatch(raw_target_digest)
+            ):
+                raise RuntimeError(
+                    "blocker digest frozen intent lacks verified target identity digest; "
+                    "retaining pending cadence window"
+                )
+            expected_target_digest = raw_target_digest
+
         streak = int(candidate_intent["unchanged_streak"])
         collapsed = bool(candidate_intent["collapsed"])
         digest_sha256 = str(candidate_intent["digest_sha256"])
@@ -269,8 +284,23 @@ class ManagedSessionBlockerDigest:
         }
 
         expected_revision = str(window["subscription_revision"])
+        deliverer = self._deliver_fn or _default_goal_channel_deliverer()
+        accepts_before_send = False
+        accepts_expected_target_digest = False
+        try:
+            params = inspect.signature(deliverer).parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            accepts_before_send = "before_send" in params or has_var_kw
+            accepts_expected_target_digest = (
+                "expected_target_digest" in params or has_var_kw
+            )
+        except (TypeError, ValueError):
+            accepts_before_send = True
+            accepts_expected_target_digest = True
 
-        def _verify_before_send() -> None:
+        def _verify_before_send(target_digest: str | None = None) -> None:
             latest = self.subscription(session_id)
             if latest is None:
                 raise RuntimeError(
@@ -302,14 +332,29 @@ class ManagedSessionBlockerDigest:
                 raise RuntimeError(
                     "blocker digest cadence window is no longer pending before send"
                 )
+            intent_to_record = dict(candidate_intent)
+            if expected_target_digest is not None:
+                if target_digest != expected_target_digest:
+                    raise RuntimeError(
+                        "blocker digest verified target identity changed before send"
+                    )
+                intent_to_record["target_digest"] = expected_target_digest
+            elif accepts_before_send:
+                if (
+                    not isinstance(target_digest, str)
+                    or not ENVELOPED_SHA256_PATTERN.fullmatch(target_digest)
+                ):
+                    raise RuntimeError(
+                        "blocker digest verified target identity digest is required before send"
+                    )
+                intent_to_record["target_digest"] = target_digest
             record_cadence_blocker_digest_intent(
                 runtime_root=runtime_root,
                 goal_id=goal_id,
                 expected_window_id=window_id,
-                intent=dict(candidate_intent),
+                intent=intent_to_record,
             )
 
-        deliverer = self._deliver_fn or _default_goal_channel_deliverer()
         history_start_at = str(window.get("due_at") or "").strip() or None
         deliver_kwargs: dict[str, object] = {
             "registry_path": registry_path,
@@ -319,15 +364,12 @@ class ManagedSessionBlockerDigest:
             "digest": digest,
             "history_start_at": history_start_at,
         }
-        accepts_before_send = False
-        try:
-            params = inspect.signature(deliverer).parameters
-            if "before_send" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                accepts_before_send = True
-        except (TypeError, ValueError):
-            accepts_before_send = True
+        if expected_target_digest is not None:
+            if not accepts_expected_target_digest:
+                raise RuntimeError(
+                    "blocker digest deliverer cannot verify frozen target identity digest before retry"
+                )
+            deliver_kwargs["expected_target_digest"] = expected_target_digest
         if accepts_before_send:
             deliver_kwargs["before_send"] = _verify_before_send
         else:
@@ -340,6 +382,10 @@ class ManagedSessionBlockerDigest:
             or delivery_result.get("goal_channel_verified") is not True
             or delivery_result.get("sender_identity_verified") is not True
             or not message_id
+            or (
+                expected_target_digest is not None
+                and delivery_result.get("target_digest") != expected_target_digest
+            )
         ):
             raise RuntimeError(
                 "blocker digest delivery failed verification; retaining pending cadence window"
