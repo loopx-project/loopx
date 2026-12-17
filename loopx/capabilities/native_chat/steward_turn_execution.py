@@ -125,7 +125,7 @@ def _build_queued_operator_yield_notice(
         return None
     try:
         queued = queued_fn(session_id)
-    except (OSError, RuntimeError, ValueError, TypeError):
+    except (KeyError, OSError, RuntimeError, ValueError, TypeError):
         return None
     if not isinstance(queued, Sequence) or isinstance(queued, (str, bytes)):
         return None
@@ -142,8 +142,8 @@ def _build_queued_operator_yield_notice(
     return (
         f"[LoopX Runtime Notice] {len(waiting)} queued operator message(s) "
         f"(queue_head={head_id}, queue_tail={tail_id}) are waiting behind this autonomous turn. "
-        "Finish or checkpoint your current atomic step cleanly, update canonical agent Todos "
-        "for any remaining multi-step follow-up, and return your structured turn result now so "
+        "Finish or checkpoint your current atomic step cleanly within your admitted write scope "
+        "and return your structured turn result now so "
         "the queued operator input can run promptly."
     )
 

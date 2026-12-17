@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
 import pytest
@@ -213,6 +214,72 @@ def test_build_queued_operator_yield_notice_filters_origins_and_is_public_safe()
             raise OSError("lock busy")
 
     assert _build_queued_operator_yield_notice(_BrokenStore(), "sess-1") is None
+
+    class _MissingSessionStore:
+        def queued_turns(self, _session_id: str) -> list[dict[str, Any]]:
+            raise KeyError("missing session")
+
+    assert _build_queued_operator_yield_notice(_MissingSessionStore(), "sess-missing") is None
+
+
+def test_cancel_during_pending_queue_notice_interrupts_without_posting_tool_result() -> None:
+    posted_event_types: list[str] = []
+
+    class _TrackingClient(_MultiRoundToolClient):
+        def _request_json(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+            if method == "POST":
+                body = kwargs.get("body") or {}
+                for ev in body.get("events") or []:
+                    posted_event_types.append(str(ev.get("type") or ""))
+            return super()._request_json(method, path, **kwargs)
+
+    client = _TrackingClient()
+    cancel_event = threading.Event()
+    watermark = [""]
+
+    def cancel_during_queue_read() -> str | None:
+        cancel_event.set()
+        return "[LoopX Runtime Notice] 1 queued operator message(s) (queue_head=1111aaaa, queue_tail=1111aaaa)"
+
+    resumed, new_anchor = client._execute_requires_action_round(
+        session_id="sesn-yield",
+        quoted="sesn-yield",
+        session_thread_id=None,
+        requires_action_ids=["evt-tu-1"],
+        tool_use_by_id={"evt-tu-1": {"id": "evt-tu-1", "name": "read", "input": {}}},
+        submitted_tool_use_ids=set(),
+        collected=[],
+        seen_ids=set(),
+        tool_executor=lambda _ev, _rem: ("tool output", False),
+        cancel_event=cancel_event,
+        deadline=None,
+        remaining_fn=lambda: None,
+        pending_queue_notice=cancel_during_queue_read,
+        last_injected_notice=watermark,
+    )
+    assert resumed is False
+    assert new_anchor is None
+    assert posted_event_types == ["user.interrupt"]
+    assert client.tool_result_posts == []
+    assert watermark == [""]
+
+
+def test_missing_session_key_error_in_pending_queue_notice_fails_open() -> None:
+    client = _MultiRoundToolClient()
+
+    def missing_session_notice() -> str | None:
+        raise KeyError("session not found")
+
+    events = client.send_turn_events(
+        session_id="sesn-yield",
+        text="run autonomous task",
+        tool_executor=lambda _ev, _rem: ("tool output", False),
+        pending_queue_notice=missing_session_notice,
+    )
+    assert any(ev.get("type") == "agent.message" for ev in events)
+    assert len(client.tool_result_posts) == 3
+    for posted_round in client.tool_result_posts:
+        assert posted_round[0]["content"] == [{"type": "text", "text": "tool output"}]
 
 
 def test_adapter_forwards_notice_only_when_tools_enabled_and_keeps_steering_honest(tmp_path: Path) -> None:

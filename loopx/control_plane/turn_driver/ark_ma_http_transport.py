@@ -755,8 +755,13 @@ class ArkMaHttpClient:
         if pending_queue_notice is not None and tool_results:
             try:
                 raw_notice = pending_queue_notice()
-            except (OSError, RuntimeError, ValueError, TypeError):
+            except (KeyError, OSError, RuntimeError, ValueError, TypeError):
                 raw_notice = None
+            if cancel_event is not None and cancel_event.is_set():
+                self._interrupt_within_deadline(
+                    session_id, session_thread_id=session_thread_id, deadline=deadline
+                )
+                return False, None
             clean_notice = raw_notice.strip() if isinstance(raw_notice, str) else ""
             prev_notice = last_injected_notice[0] if last_injected_notice else ""
             if clean_notice and clean_notice != prev_notice:
