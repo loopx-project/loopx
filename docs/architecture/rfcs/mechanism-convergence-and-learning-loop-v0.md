@@ -689,6 +689,35 @@ The reference retained lower errors after excluding any one case from the
 earlier fit. The cohorts ran on different revisions, and the later Turns all
 passed. A future prospective comparison can freeze this reference in advance.
 
+**Artifact checks and original Turn settlement (2026-12-17).** On
+[6060a05466](https://github.com/loopx-project/loopx/tree/6060a05466a15ae4e35aa003cab5aeb493fd1fd2),
+a separate SQLite pilot passed 103/103 checks and committed in both arms.
+Six earlier engineering tasks then ran in alternating arm order with Codex
+CLI 0.172.0, GPT-5.6-Sol, one 180-second Host allowance per arm and no retries.
+All 165 recorded responses across the pilot and six pairs reconciled with
+the native Turn counters. The table excludes the pilot and retains failures.
+
+| Six tasks | Checks | Original Turns committed | Work (s) | Uncached input | Cached input | Output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 115/115 | 3/6 | 753.342 | 168,182 | 1,920,847 | 30,640 |
+| Selective | 115/115 | 5/6 | 632.535 | 132,678 | 1,440,993 | 26,913 |
+
+Only two pairs committed in both arms. Both ran the current method first.
+Four writebacks found the Todo completed under another key. Each had a
+durable spend event despite a zero spend count on the original Turn. Two
+of those Hosts also wrote temporary files outside the allowed scope.
+Through the second visible check call, uncached inputs totaled 87,082 and
+87,281 tokens respectively. Later work included edits and settlement.
+The aggregate difference cannot be attributed to planning alone.
+
+All eight forecasts on committed Turns overestimated remaining time.
+Mean absolute errors were 143.1 and 116.4 seconds respectively. Applying
+the earlier 61.7-second reference retrospectively gave 15.2 and 27.3 seconds.
+The four failed Turns have no observed time to validated completion.
+Reused tasks, unequal completion sets, overlapping local validation and
+missing billing and human effort leave calibration, transfer to new tasks
+and complete-cost benefit open. [Per-task results and accounting](https://github.com/loopx-project/loopx/pull/11393).
+
 **Request usage in the saved sessions.** The request records reconciled with
 the native cumulative counters in all 24 sessions from the three comparisons
 below. The counts deduplicate model responses. The saved sessions contained
