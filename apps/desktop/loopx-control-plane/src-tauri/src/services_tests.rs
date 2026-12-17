@@ -1014,6 +1014,13 @@ fn bundled_node_fixture(bundle_dir: &Path, body: &str, mode: u32) -> (PathBuf, P
     (app_exe, sidecar)
 }
 
+// Homebrew tools can precede inferred manager directories on macOS. Use
+// distinct names to test discovery without assuming manager precedence.
+#[cfg(unix)]
+const CODEX_FIXTURE: &str = "loopx-test-codex";
+#[cfg(unix)]
+const CLAUDE_FIXTURE: &str = "loopx-test-claude";
+
 #[test]
 #[cfg(unix)]
 fn bundled_node_sidecar_uses_direct_env_passthrough_without_shims_or_probing() {
@@ -1030,8 +1037,8 @@ fn bundled_node_sidecar_uses_direct_env_passthrough_without_shims_or_probing() {
     node_fixture(&nvm_bin, "24.22.1");
     let volta_bin = home.join(".volta/bin");
     fs::create_dir_all(&volta_bin).expect("Volta tool directory");
-    let codex = volta_bin.join("codex");
-    let claude = nvm_bin.join("claude");
+    let codex = volta_bin.join(CODEX_FIXTURE);
+    let claude = nvm_bin.join(CLAUDE_FIXTURE);
     for tool in [&codex, &claude] {
         std::os::unix::fs::symlink("/bin/sh", tool).expect("executable CLI fixture");
     }
@@ -1076,11 +1083,11 @@ fn bundled_node_sidecar_uses_direct_env_passthrough_without_shims_or_probing() {
         "inherited PATH entries must remain reachable for non-Node tools"
     );
     assert_eq!(
-        resolve_executable_path("codex", Some(&environment.path)),
+        resolve_executable_path(CODEX_FIXTURE, Some(&environment.path)),
         Some(codex)
     );
     assert_eq!(
-        resolve_executable_path("claude", Some(&environment.path)),
+        resolve_executable_path(CLAUDE_FIXTURE, Some(&environment.path)),
         Some(claude)
     );
     assert!(
@@ -1484,8 +1491,8 @@ fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
         node_fixture(&node_bin, "24.21.0");
         let cli_bin = home.join(cli_rel);
         fs::create_dir_all(&cli_bin).expect("manager cli bin");
-        let codex = cli_bin.join("codex");
-        let claude = cli_bin.join("claude");
+        let codex = cli_bin.join(CODEX_FIXTURE);
+        let claude = cli_bin.join(CLAUDE_FIXTURE);
         symlink("/bin/sh", &codex).expect("codex cli fixture");
         symlink("/bin/sh", &claude).expect("claude cli fixture");
         let nvm_root = if has_nvm {
@@ -1548,12 +1555,12 @@ fn bundled_sidecar_host_path_and_version_manager_cartesian_matrix() {
                     "{case}: manager Node dir missing from PATH"
                 );
                 assert_eq!(
-                    resolve_executable_path("codex", Some(environment.path.as_os_str())),
+                    resolve_executable_path(CODEX_FIXTURE, Some(environment.path.as_os_str())),
                     Some(mgr.codex.clone()),
                     "{case}: codex CLI must remain discoverable"
                 );
                 assert_eq!(
-                    resolve_executable_path("claude", Some(environment.path.as_os_str())),
+                    resolve_executable_path(CLAUDE_FIXTURE, Some(environment.path.as_os_str())),
                     Some(mgr.claude.clone()),
                     "{case}: claude CLI must remain discoverable"
                 );
@@ -1974,8 +1981,7 @@ fn service_supervisor_reuses_matching_replaces_stale_and_rejects_foreign() {
         },
     })
     .to_string();
-    let (mut stale, stale_port) =
-        spawn_listener_fixture(&stale_executable, "chat", &stale_payload);
+    let (mut stale, stale_port) = spawn_listener_fixture(&stale_executable, "chat", &stale_payload);
     wait_for_probe(
         ServiceKind::Chat,
         stale_port,
@@ -2692,7 +2698,6 @@ fn busy_chat_opens_only_the_shared_workbench_without_claiming_the_target_runtime
 
     assert!(ServiceSet::open_workspace(&runtime, &endpoints, busy(), no_launch).is_err());
     server.join().unwrap();
-
 }
 
 #[test]
