@@ -507,11 +507,7 @@ def select_quota_todo_summaries_with_terminal(
     consume_backlog_hygiene: bool = False,
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, list[Payload]]:
-    """Read two summaries and complete Agent terminal rows in one transaction.
-
-    Reuse the typed quota and display owners while requesting only consumed
-    views. Ordinary quota retains its own full displays and prepared wait facts.
-    """
+    """Read both summaries and the full Agent terminal view in one typed transaction."""
     from .quota_selection import _decode_quota_summary_wire
 
     sources: list[tuple[str, Payload]] = [
