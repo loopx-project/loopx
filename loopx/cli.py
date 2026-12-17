@@ -99,6 +99,9 @@ from .capabilities.external_research.cli import (
 from .capabilities.performance_diagnosis.cli import (
     register_performance_diagnosis_commands,
 )
+from .capabilities.worker_session_retrieval.cli import (
+    register_worker_session_retrieval_commands,
+)
 from .cli_commands import (
     handle_benchmark_command,
     handle_canary_command,
@@ -295,6 +298,7 @@ def build_parser() -> LoopXArgumentParser:
 
     register_external_evidence_commands(sub, add_subcommand_format)
     register_performance_diagnosis_commands(sub, add_subcommand_format)
+    register_worker_session_retrieval_commands(sub, add_subcommand_format)
 
     register_ml_experiment_commands(sub, add_subcommand_format)
 

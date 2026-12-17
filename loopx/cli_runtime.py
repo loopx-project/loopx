@@ -36,6 +36,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
+        "worker-session-retrieval",
         "new-project-prompt",
         "resolve-agent-thread",
         "resolve-peer-route",
@@ -71,6 +72,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
     "agent-context", "agent-directory", "agent-capabilities",
     "handoff", "handoff-mode",
     "performance-diagnosis",
+    "worker-session-retrieval",
     "heartbeat-prompt",
     "heartbeat-prequota",
     "goal-acceptance",
@@ -708,6 +710,12 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .capabilities.performance_diagnosis.cli import register_performance_diagnosis_commands
 
         register_performance_diagnosis_commands(subparsers, add_subcommand_format)
+    elif command == "worker-session-retrieval":
+        from .capabilities.worker_session_retrieval.cli import (
+            register_worker_session_retrieval_commands,
+        )
+
+        register_worker_session_retrieval_commands(subparsers, add_subcommand_format)
     elif command in {"heartbeat-prompt", "heartbeat-prequota"}:
         from .cli_commands.support_control_heartbeat_registration import register_heartbeat_control_commands
 
@@ -867,6 +875,18 @@ def _dispatch_common_command(
 
         return handle_performance_diagnosis_command(
             args, output_format=output_format, print_payload=print_payload,
+        )
+    if args.command == "worker-session-retrieval":
+        from .capabilities.worker_session_retrieval.cli import (
+            handle_worker_session_retrieval_command,
+        )
+
+        return handle_worker_session_retrieval_command(
+            args,
+            output_format=output_format,
+            print_payload=print_payload,
+            registry_path=registry_path,
+            registry_was_configured=bool(registry_was_configured),
         )
     if args.command in {"agent-context", "agent-directory", "agent-capabilities"}:
         from .control_plane.projects.registry_codec import load_registry

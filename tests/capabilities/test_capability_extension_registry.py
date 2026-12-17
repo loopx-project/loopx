@@ -49,6 +49,7 @@ BUILTIN_IDS = [
     "goal-capability-organization",
     "anti-entropy-governance",
     "turn-memory",
+    "worker-session-retrieval",
 ]
 
 

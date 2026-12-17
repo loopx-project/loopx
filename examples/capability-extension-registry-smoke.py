@@ -85,6 +85,8 @@ next_real_step = "Keep explicit enablement bounded."
         "progress-review-sentinel",
         "goal-capability-organization",
         "anti-entropy-governance",
+        "turn-memory",
+        "worker-session-retrieval",
     ]
     assert all(item["provider_id"] == "loopx-core" for item in builtin_capabilities)
     value_summary = next(

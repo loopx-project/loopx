@@ -432,6 +432,7 @@ MANPAGE_COMMAND_HELP_ONLY = frozenset(
         "value-connectors",
         "version",
         "worker-bridge",
+        "worker-session-retrieval",
     }
 )
 

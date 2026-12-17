@@ -2,7 +2,7 @@
 
 - **RFC 状态：** 已接受
 - **替代 / 关闭：** none
-- **交付成熟度：** Proposal
+- **交付成熟度：** Partial（已完成 M0 契约、作用域/脱敏守卫、`SessionRetrievalProvider` SPI、确定性 fixture provider 与默认关闭的 preview-first CLI；M1–M2 尚未实现）
 - **作者 / 责任人：** LoopX 维护者、协作与 Capability 负责人
 - **创建：** 2026-12-10
 - **最近规范修订：** 2026-12-11
@@ -17,7 +17,7 @@
 - 第 12 节是待决事项；推荐答案不等于批准。
 - 附录 A–E 为非规范性的执行台账、决策日志、证据登记表、被拒备选方案与泛化审阅教训。
 
-本 RFC 为 [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery) 所需的 **controller/coordinator 检索 worker session** 提供 provider-neutral 的 capability 契约（`worker-session-retrieval`）。设计接受状态（`RFC 状态：已接受` 且 `交付成熟度：Proposal`）仅记录目标架构，在基线 `195b69f19` 上不交付任何运行时代码、不注册 CLI 命令、不启动索引器，也不改变任何默认行为。中英文互为语义镜像。
+本 RFC 为 [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery) 所需的 **controller/coordinator 检索 worker session** 提供 provider-neutral 的 capability 契约（`worker-session-retrieval`）。里程碑 M0 交付默认关闭的 capability 契约、封闭枚举、`worker_session_scope_v0` 校验器、预算/脱敏守卫、`SessionRetrievalProvider` SPI、确定性 fixture provider 与 preview-first CLI；不启动后台索引器，也不改变任何默认行为。中英文互为语义镜像。
 
 ---
 
@@ -27,7 +27,7 @@
 2. **用“有界拉取”互补“紧凑推送”，避免仅为查看现场而做重型 `fork session`。** 紧凑协作信箱与进度通知（`sqlite-collaboration-mailbox-v0.zh-CN.md`、Workbench `coordination.ts` 静默入箱）继续承担低噪声 push 感知；`worker-session-retrieval` 提供按需排障 pull 能力，免去仅为只读检查而维护工作区隔离的负担。
 3. **保持既有 owner 不变。** `agent-turn-recall` 与 [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) 继续负责同 Agent Replan 冷路径的历史召回；`evidence-log` 继续保持 `other_agent_event_stream_expanded=false`；`loop_turn_loop_disposition_v0` 保持零 I/O 纯函数；Core Goal/Todo/quota/M7 结算继续是唯一状态迁移权威。
 4. **强制严格的安全与建议性边界。** 每次读取都必须经过显式作用域绑定、“先定位再读取”的显式不确定性报告、封闭类型化枚举（禁止子串黑名单）、条数与字符上限以及结构化脱敏。检索内容严格满足 `advisory_only=true`，绝不授予 resume、steer、interrupt、write、takeover 或独立 validator 权限。
-5. **待决问题保留在第 12 节。** Capability 放置与命名、首个真实 provider 的打包方式、`session_ref` 统一定位契约以及可选读取审计事件在 Milestone M0 实施前需由维护者评审决定。
+5. **里程碑 M0 决策已在第 12 节定稿；M1 Provider 打包保持开放。** 顶层 `worker-session-retrieval` catalog 归属（1a）、标准化不透明 `session_ref` / `binding_ref` 句柄校验（3a）与默认瞬时回执（4a）已在 M0 落地；首个真实本地 provider 的打包位置（2）在里程碑 M1 前保持待决。
 
 ## 2. 问题与动机
 
@@ -388,34 +388,34 @@ loopx-context session read-slice --binding-ref "$BINDING_REF" --event-ref "$EVEN
 
 ## 12. 待决事项
 
-1. **Capability 放置与命名：** 是否在 capability catalog 中注册为顶层 `worker-session-retrieval`（推荐，以保持跨 controller、coordinator、supervisor 与 operator 的调用方中立性），还是挂在 `manager_context` 或 `agent-turn-recall` 下作为子表面？
+1. **Capability 放置与命名（M0 已定稿 — 选项 a）：** 在 [`loopx/capabilities/worker_session_retrieval/`](../../../loopx/capabilities/worker_session_retrieval/README.md) 下注册为顶层 `worker-session-retrieval` capability（`default_enabled=false`），以保持跨 controller、coordinator、supervisor 与 operator 的调用方中立性，同时让 `agent-turn-recall` 专注于同 Agent Turn 准入召回。
    - **决策负责人：** Capability 与协作模块维护者。
-   - **备选项：** (a) 新建 `worker-session-retrieval` capability；(b) 作为 `agent-turn-recall` 子命令/子表面；(c) 作为 `manager_context` 子表面。
-   - **所需证据：** 审阅者对比 [`obelisk-session-evidence-provider-v0.zh-CN.md`](obelisk-session-evidence-provider-v0.zh-CN.md) 确认归属边界；**M0** 前需定稿。
-2. **首个真实 Provider 的打包位置：** 首个真实 provider 应放在 `apps/workbench` daemon 适配器 + 内置 LoopX 客户端桥接中，还是作为 `packages/` 下的独立可安装包分发？
+   - **备选项：** (a) 新建 `worker-session-retrieval` capability（M0 已采纳）；(b) 作为 `agent-turn-recall` 子命令/子表面；(c) 作为 `manager_context` 子表面。
+   - **结论：** 里程碑 M0 采纳选项 (a)。
+2. **首个真实 Provider 的打包位置（M1 前待决）：** 首个真实 provider 应放在 `apps/workbench` daemon 适配器 + 内置 LoopX 客户端桥接中，还是作为 `packages/` 下的独立可安装包分发？
    - **决策负责人：** Workbench 与扩展系统维护者。
    - **备选项：** (a) 内置本地适配器 + 扩展 profile；(b) 仅 `packages/` 独立扩展包。
    - **所需证据：** 对照 [`extensions.md`](../../reference/extensions.md) 完成依赖与打包评审；**M1** 前需定稿。
-3. **共享不透明 `session_ref` 定位契约：** 是否应在 `sqlite-collaboration-mailbox-v0.zh-CN.md` 与 [`session-runtime-loopx-projection-v0.md`](../../reference/protocols/session-runtime-loopx-projection-v0.md) 之间统一一种不透明 `session_ref` 格式/脱敏辅助函数，使调用方无需按 host 转换即可直接传给 `worker-session-retrieval`？
+3. **共享不透明 `session_ref` 定位契约（M0 已定稿 — 选项 a）：** 统一标准化不透明 `session_ref` / `binding_ref` 校验辅助函数（`loopx/capabilities/worker_session_retrieval/handles.py` 中的 `validate_session_ref`、`validate_binding_ref`），使调用方无需按 host 路径转换即可直接传递信箱与运行时投影句柄，并在访问任何 provider 前 fail-closed 拒绝文件路径、URL、路径穿越、空白/控制字符与凭据形态。
    - **决策负责人：** 协作信箱与 session-runtime 负责人。
-   - **备选项：** (a) 跨信箱与投影共享标准化 `session_ref` 句柄（推荐）；(b) 在 `locate` 阶段做按 host 的映射转换。
-   - **所需证据：** 与 `sqlite-collaboration-mailbox-v0` 的 schema 兼容性检查；**M0** 前需定稿。
-4. **读取审计事件记录：** `--execute` 检索应保持完全瞬时（仅向调用方返回 `worker_session_retrieval_receipt_v0`），还是可选地写入一条不含正文内容的紧凑 `session_retrieval_read` 事件（类似 `evidence_log_read`）？
+   - **备选项：** (a) 跨信箱与投影共享标准化 `session_ref` 句柄（M0 已采纳）；(b) 在 `locate` 阶段做按 host 的映射转换。
+   - **结论：** 里程碑 M0 采纳选项 (a)。
+4. **读取审计事件记录（M0 已定稿 — 选项 a）：** M0 阶段 `--execute` 检索默认保持完全瞬时，仅向调用方返回 `worker_session_retrieval_receipt_v0`（`writes_loopx_state=false`、`spends_quota=false`）；任何可选无正文审计事件留待 M1 结合轨迹卫生评估决定。
    - **决策负责人：** 控制面与轨迹卫生（trajectory-hygiene）负责人。
-   - **备选项：** (a) 默认瞬时回执，仅在显式请求时记录审计事件（推荐）；(b) 始终追加 `session_retrieval_read`。
-   - **所需证据：** 轨迹卫生与事件台账膨胀评估；**M1** 前需定稿。
+   - **备选项：** (a) 默认瞬时回执，仅在显式请求时记录审计事件（M0 已采纳）；(b) 始终追加 `session_retrieval_read`。
+   - **结论：** 里程碑 M0 采纳选项 (a)。
 
 ---
 
 ## 附录 A：执行台账（非规范性）
 
-不适用：尚无实现切片合入（`交付成熟度：Proposal`）。未来按日期记录的检查点将存放在 [`ledger/README.md`](ledger/README.md)。
+里程碑 M0 已交付默认关闭的 `worker-session-retrieval` capability 契约、作用域/句柄/游标守卫、预算与脱敏守卫、`SessionRetrievalProvider` SPI、确定性 fixture provider 以及 preview-first CLI；M1–M2 尚未实现。未来按日期记录的检查点将存放在 [`ledger/README.md`](ledger/README.md)。
 
 ## 附录 B：决策日志
 
 | 日期 | 决策 | 负责人 / 批准 | 备选方案 | 变更的规范章节 |
 | --- | --- | --- | --- | --- |
-| — | 尚无已记录的规范性批准（`Proposal`）。 | — | — | — |
+| 2026-12-17 | 定稿第 12 节 M0 选项：(1a) 顶层 `worker-session-retrieval` capability、(3a) 标准化不透明 `session_ref` / `binding_ref` 校验器、(4a) 默认瞬时 `worker_session_retrieval_receipt_v0` 回执。 | Capability 与协作模块维护者 | 1b/1c、3b、4b | §1、§11（M0）、§12 |
 
 ## 附录 C：证据登记表
 

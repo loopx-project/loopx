@@ -2,7 +2,7 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal
+- **Delivery maturity:** Partial (M0 contract, scope/redaction guard, `SessionRetrievalProvider` SPI, deterministic fixture provider, and default-off preview-first CLI implemented; M1–M2 remain unimplemented)
 - **Authors / owners:** LoopX maintainers; collaboration and capability owners
 - **Created:** 2026-12-10
 - **Last normative revision:** 2026-12-11
@@ -17,7 +17,7 @@
 - Section 12 contains unresolved decisions; proposed answers are not approval.
 - Appendices A–E contain the non-normative execution ledger, decision log, evidence registry, rejected alternatives, and generalized review lessons.
 
-This RFC defines the provider-neutral capability contract for **controller/coordinator-to-worker session retrieval** (`worker-session-retrieval`) called for by [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.md#worker-session-discovery). Design acceptance (`RFC status: Accepted` with `Delivery maturity: Proposal`) records the target architecture only; it ships no runtime code, registers no CLI verb, activates no indexer, and changes no default behavior on `195b69f19`. The English and Chinese documents are semantic mirrors.
+This RFC defines the provider-neutral capability contract for **controller/coordinator-to-worker session retrieval** (`worker-session-retrieval`) called for by [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.md#worker-session-discovery). Milestone M0 ships the default-off capability contract, closed enums, `worker_session_scope_v0` validator, budget/redaction guards, `SessionRetrievalProvider` SPI, deterministic fixture provider, and preview-first CLI; it activates no background indexer and changes no default behavior. The English and Chinese documents are semantic mirrors.
 
 ---
 
@@ -27,7 +27,7 @@ This RFC defines the provider-neutral capability contract for **controller/coord
 2. **Pair bounded pull with compact push surfaces rather than duplicating transcripts.** Compact collaboration mailboxes and progress notices (`sqlite-collaboration-mailbox-v0.md`, Workbench `coordination.ts` silent enqueue) remain the low-noise push path; `worker-session-retrieval` supplies on-demand diagnostic pull so callers do not require `fork session` workspace isolation merely to inspect worker execution.
 3. **Preserve existing owners unchanged.** `agent-turn-recall` + [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md) keep ownership of same-agent Replan cold-path historical recall; `evidence-log` keeps `other_agent_event_stream_expanded=false`; `loop_turn_loop_disposition_v0` stays pure with zero I/O; Core Goal/Todo/quota/M7 settlement remain the sole transition authority.
 4. **Enforce strict safety and advisory boundaries.** Every read requires explicit scope binding, `locate`-before-read uncertainty reporting, closed typed enums (no substring denylists), character/item caps, and structured redaction. Retrieved content is strictly `advisory_only=true` and never grants resume, steer, interrupt, write, takeover, or independent-validator authority.
-5. **Unresolved decisions stay open in Section 12.** Capability placement/naming, first real provider packaging, shared `session_ref` locator normalization, and optional read-audit event emission remain open for maintainer review before Milestone M0 implementation.
+5. **Milestone M0 decisions are resolved in Section 12; M1 provider packaging stays open.** Top-level `worker-session-retrieval` catalog placement (1a), standardized opaque `session_ref` / `binding_ref` handle validation (3a), and transient default receipts (4a) ship in M0; first real local provider packaging (2) remains open before Milestone M1.
 
 ## 2. Problem and motivation
 
@@ -388,34 +388,34 @@ Keep incremental structured indexing for repeated cross-turn queries. Filter aut
 
 ## 12. Open decisions
 
-1. **Capability placement and naming:** Should the catalog capability be registered as a top-level `worker-session-retrieval` capability (recommended here to stay caller-agnostic across controllers, coordinators, supervisors, and operators), or as a sub-surface under `manager_context` or `agent-turn-recall`?
+1. **Capability placement and naming (Resolved for M0 — Option a):** Register as a top-level `worker-session-retrieval` capability under [`loopx/capabilities/worker_session_retrieval/`](../../../loopx/capabilities/worker_session_retrieval/README.md) (`default_enabled=false`) to stay caller-agnostic across controllers, coordinators, supervisors, and operators while keeping `agent-turn-recall` dedicated to same-agent Turn admission.
    - **Decision owner:** Capability & collaboration maintainers.
-   - **Options:** (a) New `worker-session-retrieval` capability; (b) Sub-command/surface under `agent-turn-recall`; (c) Sub-surface under `manager_context`.
-   - **Evidence needed:** Reviewer sign-off on ownership boundaries vs. [`obelisk-session-evidence-provider-v0.md`](obelisk-session-evidence-provider-v0.md); required before **M0**.
-2. **First real provider packaging:** Should the first real provider live inside `apps/workbench` daemon adapter + bundled LoopX client bridge, or as an independently installable package under `packages/`?
+   - **Options:** (a) New `worker-session-retrieval` capability (adopted in M0); (b) Sub-command/surface under `agent-turn-recall`; (c) Sub-surface under `manager_context`.
+   - **Resolution:** Option (a) adopted in Milestone M0.
+2. **First real provider packaging (Open before M1):** Should the first real provider live inside `apps/workbench` daemon adapter + bundled LoopX client bridge, or as an independently installable package under `packages/`?
    - **Decision owner:** Workbench & extension maintainers.
    - **Options:** (a) Bundled local adapter + extension profile; (b) Standalone `packages/` extension only.
    - **Evidence needed:** Dependency/packaging review against [`extensions.md`](../../reference/extensions.md); required before **M1**.
-3. **Shared opaque `session_ref` locator contract:** Should `sqlite-collaboration-mailbox-v0.md` and [`session-runtime-loopx-projection-v0.md`](../../reference/protocols/session-runtime-loopx-projection-v0.md) standardize one shared opaque `session_ref` format/redaction helper so callers pass mailbox refs directly to `worker-session-retrieval` without per-host translation?
+3. **Shared opaque `session_ref` locator contract (Resolved for M0 — Option a):** Standardize one shared opaque `session_ref` / `binding_ref` validation helper (`validate_session_ref`, `validate_binding_ref` in `loopx/capabilities/worker_session_retrieval/handles.py`) so callers pass opaque mailbox and runtime-projection handles directly without per-host path translation while rejecting file paths, URLs, traversal segments, whitespace/control characters, and credential shapes fail-closed.
    - **Decision owner:** Collaboration mailbox & session-runtime owners.
-   - **Options:** (a) Shared normalized `session_ref` handle across mailbox and projections (recommended); (b) Provider-specific translation map at `locate` time.
-   - **Evidence needed:** Schema compatibility check against `sqlite-collaboration-mailbox-v0`; required before **M0**.
-4. **Read-audit event emission:** Should `--execute` retrieval stay strictly transient (returning `worker_session_retrieval_receipt_v0` to the caller only), or optionally emit a content-free `session_retrieval_read` event analogous to `evidence_log_read`?
+   - **Options:** (a) Shared normalized `session_ref` handle across mailbox and projections (adopted in M0); (b) Provider-specific translation map at `locate` time.
+   - **Resolution:** Option (a) adopted in Milestone M0.
+4. **Read-audit event emission (Resolved for M0 — Option a):** Keep `--execute` retrieval strictly transient in M0, returning `worker_session_retrieval_receipt_v0` to the caller with `writes_loopx_state=false` and `spends_quota=false`; any optional content-free audit event remains deferred to M1 trajectory-hygiene evaluation.
    - **Decision owner:** Control-plane & trajectory-hygiene owners.
-   - **Options:** (a) Transient receipt by default, optional audit event only when requested (recommended); (b) Always append `session_retrieval_read`.
-   - **Evidence needed:** Trajectory-hygiene / event-ledger bloat assessment; required before **M1**.
+   - **Options:** (a) Transient receipt by default, optional audit event only when requested (adopted in M0); (b) Always append `session_retrieval_read`.
+   - **Resolution:** Option (a) adopted in Milestone M0.
 
 ---
 
 ## Appendix A: Execution ledger (non-normative)
 
-Not applicable: no implementation slice has shipped yet (`Delivery maturity: Proposal`). Future dated checkpoints will live in [`ledger/README.md`](ledger/README.md).
+Milestone M0 delivered the default-off `worker-session-retrieval` capability contract, scope/handle/cursor guards, budget/redaction guards, `SessionRetrievalProvider` SPI, deterministic fixture provider, and preview-first CLI; M1–M2 remain unimplemented. Future dated checkpoints will live in [`ledger/README.md`](ledger/README.md).
 
 ## Appendix B: Decision log
 
 | Date | Decision | Owner / approval | Alternatives | Normative sections changed |
 | --- | --- | --- | --- | --- |
-| — | No normative approvals recorded yet (`Proposal`). | — | — | — |
+| 2026-12-17 | Resolve §12 M0 choices as (1a) top-level `worker-session-retrieval` capability, (3a) standardized opaque `session_ref` / `binding_ref` validator, and (4a) transient `worker_session_retrieval_receipt_v0` default. | Capability & collaboration maintainers | 1b/1c, 3b, 4b | §1, §11 (M0), §12 |
 
 ## Appendix C: Evidence registry
 
