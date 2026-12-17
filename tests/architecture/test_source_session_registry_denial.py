@@ -302,3 +302,21 @@ def test_cold_snapshot_rejects_routed_source_session_registry(tmp_path: Path) ->
             tmp_path / "runtime",
             source_registry,
         )
+
+
+def test_registered_request_root_rejects_unregistered_storage(tmp_path: Path) -> None:
+    import json
+
+    from loopx.control_plane.collaboration.goal_instance_scope import registered_request_root
+
+    registry = tmp_path / "registry.json"
+    root = tmp_path / "runtime"
+    registry.write_text(json.dumps({"common_runtime_root": str(root)}), encoding="utf-8")
+    assert registered_request_root(registry, None) == root.resolve()
+    assert registered_request_root(registry, root) == root.resolve()
+    with pytest.raises(ValueError, match="runtime differs"):
+        registered_request_root(registry, tmp_path / "other")
+
+    registry.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="registered runtime root"):
+        registered_request_root(registry, root)
