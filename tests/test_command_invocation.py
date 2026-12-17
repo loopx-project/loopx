@@ -55,6 +55,15 @@ def test_explicit_global_cli_argv_preserves_explicit_sources_and_omits_defaults(
             env={"LOOPX_REGISTRY": str(reg)},
         ) == ["/opt/loopx/bin/loopx", "--cli-bin", "/opt/loopx/bin/loopx", "--registry", str(reg)]
 
+    global_reg = rt / "registry.global.json"
+    assert explicit_global_cli_argv(
+        explicit_args,
+        registry_path=global_reg,
+        registry_was_supplied=True,
+        registry_override=str(global_reg),
+        env={"LOOPX_REGISTRY": str(reg)},
+    ) == ["loopx", "--registry", str(global_reg), "--runtime-root", str(rt)]
+
 
 def test_recovery_route_preserves_the_verb_and_quoted_arguments() -> None:
     import shlex

@@ -254,6 +254,82 @@ def _is_eligible_workbench_workdir(raw_path: str) -> bool:
     return True
 
 
+def _pin_cli_path(raw_path: str) -> str:
+    """Pin an explicit CLI path against the invoking cwd without dereferencing symlinks."""
+    if raw_path.strip() != raw_path:
+        return raw_path
+    return os.path.abspath(str(Path(raw_path).expanduser()))
+
+
+def _dashboard_scan_root_was_supplied(args: argparse.Namespace) -> bool:
+    if hasattr(args, "scan_root_supplied"):
+        return bool(getattr(args, "scan_root_supplied"))
+    raw_scan_root = getattr(args, "scan_root", None)
+    return bool(
+        isinstance(raw_scan_root, str)
+        and raw_scan_root.strip()
+        and raw_scan_root != default_public_scan_root()
+    )
+
+
+def _resolve_dashboard_inputs(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path | None,
+    strict_registry: bool,
+) -> tuple[Path | None, str | None, list[str], list[Path]]:
+    """Resolve the shared effective registry and scan targets for `loopx dashboard`.
+
+    Both deprecation guidance and `--legacy` startup call this helper so
+    `--global-registry` precedence (over `--registry` and `LOOPX_REGISTRY`),
+    explicit `--scan-path` / `--scan-root` preservation, relative-path pinning,
+    and implicit default `scan_root` handling never diverge.
+    """
+    use_global_registry = bool(getattr(args, "global_registry", False))
+    registry_override: str | None = None
+    if use_global_registry:
+        try:
+            effective_registry_path: Path | None = explicit_global_registry(
+                getattr(args, "runtime_root", None),
+                registry_path=registry_path,
+            )
+            registry_override = os.path.abspath(str(effective_registry_path))
+        except (OSError, ValueError):
+            if strict_registry:
+                raise
+            effective_registry_path = registry_path
+            registry_override = "@host-global"
+    else:
+        effective_registry_path = registry_path
+
+    raw_scan_paths = [
+        str(item)
+        for item in (getattr(args, "scan_path", []) or [])
+        if str(item).strip()
+    ]
+    raw_scan_root = getattr(args, "scan_root", None)
+    if raw_scan_paths:
+        explicit_scan_targets = [_pin_cli_path(item) for item in raw_scan_paths]
+    elif _dashboard_scan_root_was_supplied(args) and raw_scan_root and str(raw_scan_root).strip():
+        explicit_scan_targets = [_pin_cli_path(str(raw_scan_root))]
+    else:
+        explicit_scan_targets = []
+
+    if explicit_scan_targets:
+        launcher_scan_roots = [Path(item) for item in explicit_scan_targets]
+    elif raw_scan_root:
+        launcher_scan_roots = [Path(str(raw_scan_root)).expanduser()]
+    else:
+        launcher_scan_roots = []
+
+    return (
+        effective_registry_path,
+        registry_override,
+        explicit_scan_targets,
+        launcher_scan_roots,
+    )
+
+
 def _inspect_dashboard_migration(
     args: argparse.Namespace,
     *,
@@ -265,14 +341,24 @@ def _inspect_dashboard_migration(
 
     workbench_cli_available = not (_standalone_core() and not split_cli_compatibility_ready())
     workbench_installed = workbench_cli_available and _workbench_bundle_installed()
-    scan_paths = [str(item) for item in (getattr(args, "scan_path", []) or []) if str(item).strip()]
+    (
+        effective_registry_path,
+        registry_override,
+        scan_paths,
+        _launcher_scan_roots,
+    ) = _resolve_dashboard_inputs(
+        args,
+        registry_path=registry_path,
+        strict_registry=False,
+    )
     workbench_workdir_compatible = all(_is_eligible_workbench_workdir(item) for item in scan_paths)
     goal_id = getattr(args, "goal_id", None)
     use_global_registry = bool(getattr(args, "global_registry", False))
     global_prefix = explicit_global_cli_argv(
         args,
-        registry_path=registry_path,
+        registry_path=effective_registry_path,
         registry_was_supplied=registry_was_supplied,
+        registry_override=registry_override,
     )
     focus_goal_hash = (
         f"#/goals/{quote(str(goal_id).strip(), safe='')}/overview"
@@ -283,10 +369,6 @@ def _inspect_dashboard_migration(
 
     if workbench_cli_available and workbench_workdir_compatible:
         rec_parts = [*global_prefix, "workbench", "start", "--with-core"]
-        if use_global_registry and "--registry" not in global_prefix and not any(
-            part.startswith("--registry=") for part in global_prefix
-        ):
-            rec_parts.extend(["--registry", "@host-global"])
         for item in scan_paths:
             rec_parts.extend(cli_option_args("--workdir", item))
         recommended_command = shlex.join(rec_parts)
@@ -557,18 +639,19 @@ def handle_support_control_command(
             print_payload(payload, fmt, _dashboard_deprecated_markdown)
             return 1
         try:
-            dashboard_registry_path = (
-                explicit_global_registry(args.runtime_root, registry_path=registry_path)
-                if getattr(args, "global_registry", False)
-                else registry_path
+            (
+                resolved_dashboard_registry,
+                _registry_override,
+                _explicit_scan_targets,
+                scan_roots,
+            ) = _resolve_dashboard_inputs(
+                args,
+                registry_path=registry_path,
+                strict_registry=True,
             )
-            scan_roots = [
-                Path(item).expanduser() for item in getattr(args, "scan_path", []) or []
-            ]
-            if not scan_roots and getattr(args, "scan_root", None):
-                scan_roots = [Path(args.scan_root).expanduser()]
+            assert resolved_dashboard_registry is not None
             return launch_dashboard(
-                registry_path=dashboard_registry_path,
+                registry_path=resolved_dashboard_registry,
                 runtime_root_override=args.runtime_root,
                 scan_roots=scan_roots,
                 limit=max(0, getattr(args, "limit", 20)),

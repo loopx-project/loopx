@@ -78,6 +78,20 @@ def chat_server_options(
     }
 
 
+class _TrackScanRootAction(argparse.Action):
+    """Record whether `--scan-root` was explicitly passed on the CLI."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "scan_root_supplied", True)
+
+
 def register_chat_and_dashboard_commands(
     subparsers: argparse._SubParsersAction,
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
@@ -200,8 +214,10 @@ def register_chat_and_dashboard_commands(
         "--assets-dir",
         help="Optional LoopX Chat web bundle directory. Defaults to packaged assets.",
     )
+    dashboard_parser.set_defaults(scan_root_supplied=False)
     dashboard_parser.add_argument(
         "--scan-root",
+        action=_TrackScanRootAction,
         default=default_public_scan_root(),
         help="Public files used by the underlying status projection.",
     )

@@ -112,6 +112,7 @@ def explicit_global_cli_argv(
     *,
     registry_path: Path | None = None,
     registry_was_supplied: bool = False,
+    registry_override: str | None = None,
     runtime_root_override: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
@@ -126,7 +127,14 @@ def explicit_global_cli_argv(
     argv = list(loopx_cli_argv())
     raw_registry = getattr(args, "registry", None)
     env_registry = source_env.get("LOOPX_REGISTRY", "").strip()
-    if registry_was_supplied or bool(env_registry):
+    if registry_override is not None:
+        reg_override = (
+            "@host-global"
+            if registry_override == "@host-global"
+            else os.path.abspath(str(Path(registry_override).expanduser()))
+        )
+        argv.extend(cli_option_args("--registry", reg_override))
+    elif registry_was_supplied or bool(env_registry):
         if str(raw_registry) == "@host-global" or (not registry_was_supplied and env_registry == "@host-global"):
             reg_value: str | None = "@host-global"
         elif registry_path is not None:

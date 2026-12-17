@@ -468,6 +468,262 @@ def test_dashboard_single_file_and_directory_migration_commands_execute_with_exa
         assert ts_result["fileRejected"] is True
 
 
+def test_dashboard_global_registry_explicit_scan_root_and_relative_file_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import shlex
+    import tempfile
+    from loopx.control_plane.runtime.node_probe import node_typescript_flags, probe_node
+
+    monkeypatch.setattr(support_control, "_standalone_core", lambda: False)
+    monkeypatch.setattr(support_control, "_workbench_bundle_installed", lambda: True)
+
+    chat_calls: list[dict[str, object]] = []
+    dash_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(support_control, "serve_chat", lambda **kwargs: chat_calls.append(kwargs))
+    monkeypatch.setattr(
+        support_control,
+        "launch_dashboard",
+        lambda **kwargs: dash_calls.append(kwargs) or 23,
+        raising=False,
+    )
+
+    project_dir = tmp_path / "project-a"
+    project_dir.mkdir()
+    local_registry = project_dir / "local.json"
+    local_registry.write_text('{"schema_version": "0.1", "goals": []}\n', encoding="utf-8")
+    runtime_root = project_dir / "run"
+    runtime_root.mkdir()
+    global_registry = runtime_root / "registry.global.json"
+    global_registry.write_text('{"schema_version": "0.1", "goals": []}\n', encoding="utf-8")
+
+    # 1. LOOPX_REGISTRY + --global-registry AND explicit --registry + --global-registry both select registry.global.json,
+    #    matching `--legacy` launch_dashboard and Node 24 workbench.ts prepareLaunch.
+    monkeypatch.chdir(project_dir)
+    monkeypatch.setenv("LOOPX_REGISTRY", str(local_registry))
+
+    for extra_global in (
+        ["--runtime-root", str(runtime_root)],
+        ["--registry", str(local_registry), "--runtime-root", str(runtime_root)],
+    ):
+        assert (
+            main(
+                [
+                    *extra_global,
+                    "dashboard",
+                    "--global-registry",
+                    "--scan-path",
+                    ".",
+                    "--format",
+                    "json",
+                ]
+            )
+            == 1
+        )
+        global_payload = json.loads(capsys.readouterr().out)
+        rec_tokens = shlex.split(str(global_payload["recommended_command"]))
+        assert rec_tokens[0] == "loopx"
+        parsed = build_parser().parse_args(rec_tokens[1:])
+        assert Path(parsed.registry) == global_registry
+        assert parsed.workdir == [str(project_dir.resolve())]
+
+        assert (
+            main(
+                [
+                    *extra_global,
+                    "dashboard",
+                    "--global-registry",
+                    "--scan-path",
+                    ".",
+                    "--legacy",
+                ]
+            )
+            == 23
+        )
+        assert dash_calls[-1]["registry_path"] == global_registry
+        assert dash_calls[-1]["scan_roots"] == [project_dir]
+
+    # Removing --global-registry selects the project registry (`local.json`) on both paths.
+    assert (
+        main(
+            [
+                "--runtime-root",
+                str(runtime_root),
+                "dashboard",
+                "--scan-path",
+                ".",
+                "--format",
+                "json",
+            ]
+        )
+        == 1
+    )
+    local_payload = json.loads(capsys.readouterr().out)
+    parsed_local = build_parser().parse_args(shlex.split(str(local_payload["recommended_command"]))[1:])
+    assert Path(parsed_local.registry) == local_registry
+    assert main(["--runtime-root", str(runtime_root), "dashboard", "--scan-path", ".", "--legacy"]) == 23
+    assert dash_calls[-1]["registry_path"] == local_registry
+
+    # 2. Explicit --scan-root (without --scan-path) is preserved as a Workbench --workdir, whereas
+    #    omitting both --scan-path and --scan-root does NOT turn the default scan_root into a --workdir grant.
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    sub_scan_root = project_dir / "explicit-root"
+    sub_scan_root.mkdir()
+    assert (
+        main(
+            [
+                "--registry",
+                str(local_registry),
+                "--runtime-root",
+                str(runtime_root),
+                "dashboard",
+                "--scan-root",
+                "./explicit-root",
+                "--format",
+                "json",
+            ]
+        )
+        == 1
+    )
+    scan_root_payload = json.loads(capsys.readouterr().out)
+    parsed_root_wb = build_parser().parse_args(shlex.split(str(scan_root_payload["recommended_command"]))[1:])
+    assert parsed_root_wb.workdir == [str(sub_scan_root.resolve())]
+    assert (
+        main(
+            [
+                "--registry",
+                str(local_registry),
+                "--runtime-root",
+                str(runtime_root),
+                "dashboard",
+                "--scan-root",
+                "./explicit-root",
+                "--legacy",
+            ]
+        )
+        == 23
+    )
+    assert dash_calls[-1]["scan_roots"] == [sub_scan_root]
+
+    assert main(["dashboard", "--format", "json"]) == 1
+    default_root_payload = json.loads(capsys.readouterr().out)
+    assert default_root_payload["recommended_command"] == "loopx workbench start --with-core"
+
+    # 3. Relative single-file --scan-path in dir A stays pinned to A/notes.txt even when executed in dir B (which also has B/notes.txt).
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    note_a = dir_a / "notes.txt"
+    note_b = dir_b / "notes.txt"
+    note_a.write_text("public note A\n", encoding="utf-8")
+    note_b.write_text("other note B\n", encoding="utf-8")
+
+    monkeypatch.chdir(dir_a)
+    assert (
+        main(
+            [
+                "--registry",
+                str(local_registry),
+                "--runtime-root",
+                str(runtime_root),
+                "dashboard",
+                "--scan-path",
+                "notes.txt",
+                "--no-open",
+                "--format",
+                "json",
+            ]
+        )
+        == 1
+    )
+    rel_file_payload = json.loads(capsys.readouterr().out)
+    assert rel_file_payload["workbench_workdir_compatible"] is False
+
+    # Move to dir_b (which has its own notes.txt) and execute the suggested commands verbatim.
+    monkeypatch.chdir(dir_b)
+    assert main(shlex.split(str(rel_file_payload["recommended_command"]))[1:]) == 0
+    assert chat_calls[-1]["scan_roots"] == [note_a]
+    assert note_b not in chat_calls[-1]["scan_roots"]
+    assert dir_a not in chat_calls[-1]["scan_roots"]
+
+    assert main(shlex.split(str(rel_file_payload["legacy_fallback_command"]))[1:]) == 23
+    assert dash_calls[-1]["scan_roots"] == [note_a]
+
+    # 4. Verify Node 24 TypeScript `prepareLaunch` selects registry.global.json even when LOOPX_REGISTRY=local.json is in env.
+    probe = probe_node()
+    if probe.ready and probe.executable:
+        stub_app = tmp_path / "stub-wb-global"
+        (stub_app / "packages" / "daemon" / "dist").mkdir(parents=True)
+        (stub_app / "packages" / "web" / "dist").mkdir(parents=True)
+        (stub_app / "node_modules").mkdir(parents=True)
+        (stub_app / "packages" / "daemon" / "package.json").write_text(
+            '{"name": "stub-workbench-daemon", "type": "module"}\n',
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "daemon" / "dist" / "index.js").write_text("export {};\n", encoding="utf-8")
+        (stub_app / "packages" / "daemon" / "dist" / "workbench-lifecycle.js").write_text(
+            "export const configuredOarSessionOwner = () => 'core';\n",
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "daemon" / "dist" / "config.js").write_text(
+            "export const adoptLegacyEnv = () => {};\n",
+            encoding="utf-8",
+        )
+        (stub_app / "packages" / "web" / "dist" / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+        repo_root = Path(__file__).resolve().parents[1]
+        workbench_ts = repo_root / "loopx" / "control_plane" / "runtime" / "workbench.ts"
+        script = (
+            "import { pathToFileURL } from 'node:url';\n"
+            "const mod = await import(pathToFileURL(process.env.WB_TS).href);\n"
+            "const globalLaunch = await mod.prepareLaunch(process.env.WB_STATE, {\n"
+            "  action: 'start',\n"
+            "  appDir: process.env.WB_APP,\n"
+            "  registry: process.env.WB_GLOBAL_REG,\n"
+            "  workdirs: [process.env.WB_SCAN_ROOT_DIR],\n"
+            "  withCore: true,\n"
+            "  sourceRoot: process.env.WB_ROOT,\n"
+            "}, true);\n"
+            "console.log(JSON.stringify({\n"
+            "  registry: globalLaunch.env.LOOPX_WORKBENCH_LOOPX_REGISTRY,\n"
+            "  coreScanRoots: globalLaunch.coreScanRoots,\n"
+            "}));\n"
+        )
+        short_tmp_root = "/tmp" if Path("/tmp").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=short_tmp_root, prefix="lxwb-") as short_state:
+            proc = subprocess.run(
+                [
+                    probe.executable,
+                    "--no-warnings",
+                    "--experimental-strip-types",
+                    *node_typescript_flags(),
+                    "--input-type=module",
+                    "-e",
+                    script,
+                ],
+                env={
+                    **os.environ,
+                    "LOOPX_REGISTRY": str(local_registry),
+                    "WB_TS": str(workbench_ts),
+                    "WB_STATE": short_state,
+                    "WB_APP": str(stub_app),
+                    "WB_GLOBAL_REG": str(Path(parsed.registry).resolve()),
+                    "WB_SCAN_ROOT_DIR": parsed_root_wb.workdir[0],
+                    "WB_ROOT": str(repo_root),
+                },
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        assert proc.returncode == 0, proc.stderr
+        ts_global = json.loads(proc.stdout)
+        assert ts_global["registry"] == str(global_registry.resolve())
+        assert ts_global["coreScanRoots"] == [str(sub_scan_root.resolve())]
+
+
 def test_dashboard_goal_subagent_configuration_is_default_off_and_explicitly_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
