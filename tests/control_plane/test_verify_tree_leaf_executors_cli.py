@@ -79,22 +79,19 @@ def test_leaf_executor_cli_seal_verify_and_run_paired_abba_end_to_end(tmp_path: 
         assert json.loads(verify_proc.stdout)["ok"] is True
 
         # 3. Run auto-escalated paired_abba subprocess evaluation via CLI with seal bound.
-        counter_file = tmp_path / "drift_counter.txt"
+        # Force escalation with a noisy probe, then give the sealed positive case
+        # a known effect independent of process startup time. The drift cases below
+        # exercise real time alignment and inconclusive results separately.
+        counter_file = tmp_path / "probe_counter.txt"
         counter_file.write_text("0", encoding="utf-8")
-        # Baseline has >1% jitter on probe (100 vs 104), then real monotonic wall-time
-        # linear drift (+20/sec) with asymmetric arm durations (A sleeps 120ms, B sleeps 10ms);
-        # candidate improves by -10 relative to baseline at every wall-clock timestamp.
         measure_script = (
             "import json, pathlib, sys, time; "
             "role = sys.argv[1]; "
             f"p = pathlib.Path({str(counter_file)!r}); "
-            "raw = p.read_text().strip().split(','); "
-            "n = int(raw[0]); "
-            "t0 = float(raw[1]) if len(raw) > 1 else time.monotonic(); "
-            "p.write_text(f'{n + 1},{t0}'); "
+            "n = int(p.read_text()); "
+            "p.write_text(str(n + 1)); "
             "time.sleep(0.12 if role == 'A' else 0.01); "
-            "elapsed = time.monotonic() - t0; "
-            "val = (100.0 if n == 0 else 104.0) if n < 2 else ((100.0 if role == 'A' else 90.0) + elapsed * 20.0); "
+            "val = (100, 104)[n] if n < 2 else (100 if role == 'A' else 90); "
             "print(json.dumps({'latency_ms': val}))"
         )
         run_proc = _run_leaf_cli(
@@ -125,7 +122,9 @@ def test_leaf_executor_cli_seal_verify_and_run_paired_abba_end_to_end(tmp_path: 
         assert receipt["verdict"] == "improved"
         assert receipt["seal_verified"] is True
         assert receipt["abba_summary"]["timestamps_comparable"] is True
-        assert abs(receipt["signed_improvement"] - 10.0) < 1.0
+        assert receipt["variance_probe"]["samples"] == [100, 104]
+        assert receipt["signed_improvement"] == 10
+        assert receipt["abba_summary"]["confidence_margin"] < receipt["signed_improvement"]
 
         # 4. Tamper with sealed directory -> verify-seal exits 1 with violations.
         sealed_root = Path(manifest["sealed_root"])

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -15,6 +14,7 @@ from loopx.control_plane.testing.release_commit_qualification import (
     collect_release_source_identity,
     required_release_verify_tree_packs,
 )
+from loopx.control_plane.testing.release_metadata import read_release_json
 
 
 def _pack_environment(home: Path) -> dict[str, str]:
@@ -58,9 +58,13 @@ def run_release_verify_tree(
             if result.returncode or not output.is_file() or output.is_symlink() or output.stat().st_size > 8192:
                 raise ValueError(f"offline VerifyTree pack {pack_id} failed or produced no full coverage evidence")
             try:
-                report = json.loads(output.read_text(encoding="utf-8"))
+                report = read_release_json(output)
             except (OSError, ValueError) as exc:
                 raise ValueError(f"invalid offline VerifyTree evidence for {pack_id}") from exc
+            # Aggregate validation cannot detect two otherwise valid replies exchanged in transit.
+            attestation = report.get("attestation") if isinstance(report, dict) else None
+            if not isinstance(attestation, dict) or attestation.get("pack_id") != pack_id:
+                raise ValueError(f"unexpected offline VerifyTree evidence for {pack_id}")
             results.append(report)
         if clean_release_revision(packs) != pinned or collect_release_source_identity(core) != source:
             raise ValueError("VerifyTree source changed during release qualification")

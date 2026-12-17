@@ -589,6 +589,27 @@ raise SystemExit(worker.main())
     assert retained.read_bytes() == b"existing participant must remain exact"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX inherited signal dispositions")
+def test_background_worker_host_can_receive_cleanup_interrupt(tmp_path):
+    env = worker_env(tmp_path)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    Path(env["CODEX_BIN"]).write_text(
+        f"#!{sys.executable}\n"
+        "import signal, sys\n"
+        "sys.stdin.read()\n"
+        "sys.exit(7 if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else 0)\n"
+    )
+    # Reproduce a non-interactive shell's background disposition without
+    # changing the test runner's handler or relying on wall-clock timing.
+    result = subprocess.run(
+        ["/bin/sh", "-c", 'trap "" INT; exec "$@"', "worker",
+         sys.executable, "-m", "benchmark.runtime.worker"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout)["ok"] is True
+
+
 def test_timeout_keeps_receipt_and_reaps_child(tmp_path, monkeypatch):
     env = worker_env(tmp_path)
     env["LOOPX_CODEX_TURN_TIMEOUT_SEC"] = "1"

@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
+from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
 
+from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.quota import FOCUS_WAIT_REASON, build_quota_plan, build_quota_should_run
 
 
@@ -210,3 +217,308 @@ def test_quota_plan_preserves_explicit_empty_workspace_guard_policy_precedence()
     plan = build_quota_plan(payload, mode="plan")
     assert plan["next_automatic_turn"] is not None
     assert "workspace_guard_policy" not in plan["next_automatic_turn"]
+
+
+@pytest.mark.parametrize(
+    ("status_name", "severity", "todo_source", "waiting_on"),
+    [
+        ("canonical_authority_required", "high", "unavailable", "user_or_controller"),
+        ("retired_todo_event_source", "high", "unavailable", "user_or_controller"),
+        ("registry_conflict", "high", None, "codex"),
+        ("canonical_authority_required", "action", "unavailable", "user_or_controller"),
+    ],
+)
+@pytest.mark.parametrize(
+    "stale_goal_state",
+    ["waiting", "eligible"],
+)
+def test_health_blocker_without_attention_quota_derives_blocked_health(
+    status_name: str,
+    severity: str,
+    todo_source: str | None,
+    waiting_on: str,
+    stale_goal_state: str,
+) -> None:
+    goal_id = "health-blocked-goal"
+    attention: dict[str, Any] = {
+        "goal_id": goal_id,
+        "status": status_name,
+        "waiting_on": waiting_on,
+        "severity": severity,
+        "source": "active_state",
+        "recommended_action": "repair goal health before retrying",
+    }
+    if todo_source is not None:
+        attention["todo_source"] = todo_source
+    payload = _status_payload(
+        goal=_goal(
+            goal_id,
+            quota={
+                "compute": 1.0,
+                "window_hours": 24,
+                "slot_minutes": 1,
+                "allowed_slots": 1440,
+                "spent_slots": 3,
+                "state": stale_goal_state,
+                "reason": "no active Codex-ready work is currently selected",
+            },
+        ),
+        attention=attention,
+    )
+
+    plan = build_quota_plan(payload, mode="status")
+    assert plan["summary"]["states"]["blocked_health"] == 1
+    assert plan["summary"]["states"]["waiting"] == 0
+    assert plan["summary"]["states"]["eligible"] == 0
+    assert plan["next_automatic_turn"] is None
+    item = plan["groups"]["blocked_health"][0]
+    assert item["goal_id"] == goal_id
+    assert item["quota"]["state"] == "blocked_health"
+    assert item["quota"]["spent_slots"] == 3
+    assert item["quota"]["reason"] == "health or contract blocker must clear before compute is spent"
+
+    decision = build_quota_should_run(payload, goal_id=goal_id)
+    assert decision["should_run"] is False
+    assert decision["state"] == "blocked_health"
+
+
+@pytest.mark.parametrize(
+    ("goal_overrides", "expected_pause_cause"),
+    [
+        ({"activation_state": "stopped"}, "goal_stopped"),
+        (
+            {
+                "quota": {
+                    "compute": 0.0,
+                    "window_hours": 24,
+                    "slot_minutes": 1,
+                    "allowed_slots": 0,
+                    "spent_slots": 0,
+                    "state": "paused",
+                }
+            },
+            "compute_quota_zero",
+        ),
+    ],
+)
+def test_paused_goal_precedence_survives_health_blocker_attention(
+    goal_overrides: dict[str, Any],
+    expected_pause_cause: str,
+) -> None:
+    goal_id = "paused-health-blocked"
+    goal = {**_goal(goal_id), **goal_overrides}
+    attention = {
+        "goal_id": goal_id,
+        "status": "canonical_authority_required",
+        "waiting_on": "user_or_controller",
+        "severity": "high",
+        "todo_source": "unavailable",
+    }
+
+    state, item = _only_plan_item(_status_payload(goal=goal, attention=attention))
+    assert state == "paused"
+    assert item["quota"]["state"] == "paused"
+    assert item["quota"]["pause_cause"] == expected_pause_cause
+
+
+def test_health_blocker_preserves_unreadable_ledger_diagnostics() -> None:
+    goal_id = "unreadable-and-unmigrated"
+    goal = _goal(
+        goal_id,
+        quota={
+            "compute": 1.0,
+            "window_hours": 24,
+            "slot_minutes": 1,
+            "allowed_slots": 1440,
+            "spent_slots": 1,
+            "state": "waiting",
+            "unreadable_event_count": 2,
+            "unreadable_event_reasons": ["artifact_missing"],
+        },
+    )
+    attention = {
+        "goal_id": goal_id,
+        "status": "canonical_authority_required",
+        "waiting_on": "user_or_controller",
+        "severity": "high",
+        "todo_source": "unavailable",
+    }
+
+    state, item = _only_plan_item(_status_payload(goal=goal, attention=attention))
+    assert state == "blocked_health"
+    assert item["quota"]["unreadable_event_count"] == 2
+    assert item["quota"]["unreadable_event_reasons"] == ["artifact_missing"]
+
+
+def test_high_severity_health_item_is_not_overwritten_by_later_history_item() -> None:
+    goal_id = "dual-attention-goal"
+    payload = {
+        "ok": False,
+        "registry": None,
+        "runtime_root": "/tmp/loopx-runtime",
+        "goal_count": 1,
+        "run_count": 1,
+        "attention_queue": {
+            "items": [
+                {
+                    "goal_id": goal_id,
+                    "status": "registry_conflict",
+                    "waiting_on": "codex",
+                    "severity": "high",
+                    "source": "global_registry",
+                    "recommended_action": "resolve global registry conflict",
+                },
+                {
+                    "goal_id": goal_id,
+                    "status": "validated_progress",
+                    "waiting_on": "codex",
+                    "severity": "action",
+                    "source": "latest_run",
+                    "quota": {"compute": 1.0, "state": "eligible", "reason": "eligible"},
+                },
+            ]
+        },
+        "run_history": {
+            "goals": [
+                _goal(
+                    goal_id,
+                    quota={"compute": 1.0, "state": "waiting", "spent_slots": 0},
+                )
+            ]
+        },
+    }
+
+    plan = build_quota_plan(payload, mode="plan")
+    assert plan["summary"]["states"]["blocked_health"] == 1
+    assert plan["summary"]["states"]["eligible"] == 0
+    assert plan["next_automatic_turn"] is None
+    assert plan["groups"]["blocked_health"][0]["status"] == "registry_conflict"
+
+
+def test_non_high_warning_item_does_not_suppress_later_live_history_item() -> None:
+    goal_id = "warning-plus-live-goal"
+    payload = {
+        "ok": True,
+        "registry": None,
+        "runtime_root": "/tmp/loopx-runtime",
+        "goal_count": 1,
+        "run_count": 1,
+        "attention_queue": {
+            "items": [
+                {
+                    "goal_id": goal_id,
+                    "status": "registry_notice",
+                    "waiting_on": "codex",
+                    "severity": "action",
+                    "source": "global_registry",
+                },
+                {
+                    "goal_id": goal_id,
+                    "status": "validated_progress",
+                    "waiting_on": "codex",
+                    "severity": "action",
+                    "source": "latest_run",
+                    "quota": {"compute": 1.0, "state": "eligible", "reason": "eligible"},
+                },
+            ]
+        },
+        "run_history": {"goals": [_goal(goal_id)]},
+    }
+
+    state, item = _only_plan_item(payload)
+    assert state == "eligible"
+    assert item["status"] == "validated_progress"
+
+
+@pytest.mark.parametrize("quota_subcommand", ["status", "plan"])
+def test_cli_quota_status_and_plan_classify_unmigrated_goal_as_blocked_health(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    quota_subcommand: str,
+) -> None:
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    try:
+        runtime = tmp_path / "runtime"
+        canonical_state = tmp_path / "canonical.md"
+        canonical_state.write_text("# Canonical Goal\n\n## Next Action\n\nShip feature.\n", encoding="utf-8")
+        legacy_state = tmp_path / "legacy.md"
+        legacy_state.write_text("# Legacy Goal\n\n## Agent Todo\n\n- [ ] Unmigrated work\n", encoding="utf-8")
+
+        canonical_goal = {
+            "id": "canonical-goal",
+            "repo": str(tmp_path),
+            "state_file": str(canonical_state),
+            "domain": "software",
+            "adapter": {"kind": "read_only_project_map_v0", "status": "connected"},
+        }
+        legacy_goal = {
+            "id": "legacy-goal",
+            "repo": str(tmp_path),
+            "state_file": str(legacy_state),
+            "domain": "software",
+            "adapter": {"kind": "read_only_project_map_v0", "status": "connected"},
+        }
+        records = [
+            {
+                "schema_version": "todo_item_v0",
+                "todo_id": "todo_canonical_ready",
+                "index": 1,
+                "role": "agent",
+                "status": "open",
+                "done": False,
+                "text": "Advance canonical goal",
+                "priority": "P1",
+                "archive_state": "active",
+                "source_section": "Agent Todo",
+            }
+        ]
+        initialize_canonical_authority(
+            runtime,
+            canonical_goal["id"],
+            build_todo_runtime_shadow_projection(goal_id=canonical_goal["id"], todos=records),
+            state_path=canonical_state,
+            provider="sqlite",
+        )
+        registry = tmp_path / "registry.json"
+        registry.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "common_runtime_root": str(runtime),
+                    "goals": [canonical_goal, legacy_goal],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime),
+                "--format",
+                "json",
+                "quota",
+                quota_subcommand,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        payload = json.loads(proc.stdout)
+        assert payload["mode"] == quota_subcommand
+        assert payload["summary"]["registered_goals"] == 2
+        assert payload["summary"]["states"]["blocked_health"] == 1
+        assert payload["summary"]["states"]["waiting"] == 0
+        assert payload["summary"]["states"]["eligible"] == 1
+        assert [row["goal_id"] for row in payload["groups"]["blocked_health"]] == ["legacy-goal"]
+        assert payload["groups"]["blocked_health"][0]["status"] == "canonical_authority_required"
+        assert payload["groups"]["blocked_health"][0]["quota"]["state"] == "blocked_health"
+        assert [row["goal_id"] for row in payload["groups"]["eligible"]] == ["canonical-goal"]
+        assert payload["next_automatic_turn"]["goal_id"] == "canonical-goal"
+    finally:
+        restart_effect_runtime()

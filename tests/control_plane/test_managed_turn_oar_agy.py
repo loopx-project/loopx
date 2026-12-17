@@ -250,13 +250,16 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     assert len(client.live_sessions) == 1 and not client.prompts and store.messages(sid) == history
 
 
-@pytest.mark.parametrize(("provider", "case"), [
-    ("file", "peer"), ("sqlite", "peer"), ("file", "non_git"), ("sqlite", "mismatch"), ("file", "mismatch"),
-    ("file", "lost_close"), ("sqlite", "wrong_key"), ("file", "changed"), ("file", "ignored"),
-    ("sqlite", "partial"), ("file", "locked"), ("sqlite", "advanced"), ("file", "hidden"),
+@pytest.mark.parametrize(("provider", "case", "executor"), [
+    ("file", "peer", "pi"), ("sqlite", "peer", "opencode"),
+    ("file", "peer", "agy-cli"), ("sqlite", "peer", "agy-cli"), ("file", "non_git", "agy-cli"),
+    ("sqlite", "mismatch", "agy-cli"), ("file", "mismatch", "agy-cli"), ("file", "lost_close", "agy-cli"),
+    ("sqlite", "wrong_key", "agy-cli"), ("file", "changed", "agy-cli"), ("file", "ignored", "agy-cli"),
+    ("sqlite", "partial", "agy-cli"), ("file", "locked", "agy-cli"), ("sqlite", "advanced", "agy-cli"),
+    ("file", "hidden", "agy-cli"),
 ])
-def test_first_agy_thread_starts_in_the_admitted_peer_checkout(
-    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, case: str,
+def test_first_native_thread_starts_in_the_admitted_peer_checkout(
+    steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, case: str, executor: str,
 ) -> None:
     from loopx.capabilities.native_chat.managed_worktree import observed_worktree
     from loopx.chat.oar_observation import managed_oar_permission
@@ -265,7 +268,7 @@ def test_first_agy_thread_starts_in_the_admitted_peer_checkout(
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
-    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    _install_fake_cli(tmp_path, "agy" if executor == "agy-cli" else executor, monkeypatch)
     original_id, managed = original(steward)
     store, runtime, _, _, binding, *_ = steward
     storage(runtime, provider)
@@ -293,8 +296,8 @@ def test_first_agy_thread_starts_in_the_admitted_peer_checkout(
 
     def create():
         return runtime.open_session(
-            goal_id=goal_id, agent_id="agy-cli", work_dir=workspace, objective="Check readiness",
-            mode="new", managed_agent_id=member, agent_model_id="gemini-4-carbon",
+            goal_id=goal_id, agent_id=executor, work_dir=workspace, objective="Check readiness",
+            mode="new", managed_agent_id=member, agent_model_id="fixture-model",
             if_no_managed_session={"goal_instance_id": goal.get("goal_instance_id"), "subscription_slot": None},
         )
 
@@ -349,6 +352,7 @@ def test_first_agy_thread_starts_in_the_admitted_peer_checkout(
         return
 
     session, resumed = create()
+    assert session["agent_id"] == session["executor_endpoint_id"] == executor
     if case == "non_git":
         assert not resumed and not session.get("managed_worktree") and not client.prompts
         assert client.opens[0]["cwd"] == str(workspace) and not (workspace / ".git").exists()

@@ -21,6 +21,30 @@ function facts(patch: Record<string, unknown> = {}) {
   };
 }
 
+test("a fresh Turn cannot inherit another execution by matching its Agent", () => {
+  const prepare = (key: string, turn: string | null = "turn-a") => projectExecutionPreparation(facts({
+    unbound_turn_instance_id: turn,
+    leases: [{status: "active", active: true, owner: "agent-a", lease_epoch: 1,
+      lease_proof: {idempotency_key: key, expected_version: 3}}],
+  }));
+  const preview = prepare("turn-a", null);
+  assert.equal(preview.state, "blocked_by_conflict");
+  assert.equal(Object.hasOwn(preview, "lease_proof"), false);
+  assert.equal(prepare("claim-" + "b".repeat(64), null).state, "ready");
+  for (const key of ["turn-b", "claim-short", "claim-" + "b".repeat(65)]) {
+    const result = prepare(key);
+    assert.equal(result.state, "blocked_by_conflict");
+    assert.equal(result.delivery_allowed, false);
+    assert.equal(Object.hasOwn(result, "lease_proof"), false);
+    assert.equal(Object.hasOwn(result, "claim"), false);
+  }
+  for (const key of ["turn-a", "claim-" + "b".repeat(64)]) {
+    const result = prepare(key);
+    assert.equal(result.state, "ready");
+    assert.deepEqual(result.lease_proof, {idempotency_key: key, expected_version: 3});
+  }
+});
+
 test("matching active lease is ready", () => {
   assert.deepEqual(projectExecutionPreparation(facts({leases: [
     {status: "active", active: true, owner: "agent-a"},

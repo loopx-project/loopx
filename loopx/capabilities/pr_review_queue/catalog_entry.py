@@ -6,11 +6,26 @@ from ...python_install_owner import inspect_builtin_capability_distribution
 
 PR_REVIEW_DISTRIBUTION = "loopx-capability-pull-request-review"
 PR_REVIEW_INSTALL_HINT = f"Install the matching {PR_REVIEW_DISTRIBUTION} wheel in this Core environment."
+# RECORD alone cannot detect a missing module when its row is missing too.
 PR_REVIEW_MODULES = (
     "loopx.cli_commands.pr_review",
     "loopx.pr_review",
     "loopx.pr_review_merge_readiness",
+    f"{__package__}.approval_closeout",
+    f"{__package__}.architecture_assessment",
+    f"{__package__}.check_attempts",
     f"{__package__}.core",
+    f"{__package__}.github_source",
+    f"{__package__}.merge_readiness",
+    f"{__package__}.model_coverage",
+    f"{__package__}.multirepo_scan",
+    f"{__package__}.readiness_observation",
+    f"{__package__}.repository_experience",
+    f"{__package__}.repository_profile",
+    f"{__package__}.result_check",
+    f"{__package__}.review_contract",
+    f"{__package__}.selection_execution",
+    f"{__package__}.visual_assessment",
 )
 
 

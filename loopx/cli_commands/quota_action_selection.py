@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..control_plane.quota.effective_action import EffectiveAction
+from ..control_plane.quota.states import AutomaticTurnPauseCause
 from ..control_plane.quota.error_codes import (
     HeartbeatReceiptIdentityConflictError,
     QuotaActionSelectionConflictError,
@@ -202,6 +203,15 @@ def _requested_quota_action_selection_preflight(
     if payload.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value:
         # Recovery preempts the choice. Keep the exact recovery actions in the
         # response; the rollout owner leaves this Turn unbound until reentry.
+        return None
+    if (
+        payload.get("effective_action") == EffectiveAction.QUOTA_SKIP.value
+        and payload.get("pause_cause") == AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED.value
+        and payload.get("should_run") is False
+    ):
+        # A Codex App Stop interrupt preempts any carried-over --todo-id choice
+        # on the subsequent scheduled wake so the pause directive is delivered
+        # cleanly without fabricating a selection conflict or binding this Turn.
         return None
     selected_todo_id, admitted, agent_must_attempt, agent_delivery_allowed = decision_selection_admission(
         payload, requested_todo_id=requested_todo_id,

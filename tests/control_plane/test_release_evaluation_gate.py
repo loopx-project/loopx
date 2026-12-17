@@ -282,6 +282,15 @@ def test_patch_transition_inherits_parent_evaluation_without_rescoring(tmp_path:
     assert patch_gate["a_scale_score"] == 52.3
     assert patch_gate["b_scale_score"] == 60.1
 
+    history = dest / "history" / "v2.4.0.json"
+    original = history.read_text(encoding="utf-8")
+    history.write_text('{"schema_version":"invalid",' + original.lstrip()[1:], encoding="utf-8")
+    with pytest.raises(ValueError, match="unreadable"):
+        validate_release_evaluation_gate(
+            evaluations_dir=dest, candidate_source=hotfix_source, prior_stable_version="2.4.0",
+        )
+    history.write_text(original, encoding="utf-8")
+
     legacy_patch = validate_release_evaluation_gate(
         evaluations_dir=dest,
         candidate_source={**hotfix_source, "package_version": "0.1.5", "version_tag": "v0.1.5"},

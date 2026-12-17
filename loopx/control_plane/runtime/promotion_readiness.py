@@ -177,8 +177,9 @@ def _legacy_promotion_readiness_indexes(
 def _promotion_readiness_rows(
     index_path: Path, classifications: set[str]
 ) -> Iterator[dict[str, Any]]:
-    # ASCII classification tokens without JSON-escapable characters must
-    # appear literally or contain a Unicode escape.
+    # An ASCII token without short JSON escapes either appears literally
+    # or encodes at least one ASCII character as \\u00XX. Escaped text in
+    # other scripts alone need not trigger decoding the entire event.
     prefilter_tokens = None
     if classifications and all(
         token and token.isascii() and not any(char in _JSON_ESCAPABLE_CHARS for char in token)
@@ -194,10 +195,10 @@ def _promotion_readiness_rows(
     with index_path.open("r", encoding="utf-8") as handle:
         for line in handle:
             if single_token is not None:
-                if single_token not in line and "\\u" not in line:
+                if single_token not in line and "\\u00" not in line:
                     continue
             elif prefilter_tokens is not None:
-                if "\\u" not in line and not any(token in line for token in prefilter_tokens):
+                if "\\u00" not in line and not any(token in line for token in prefilter_tokens):
                     continue
             if not line.strip():
                 continue

@@ -133,6 +133,7 @@ def read_failed_turn_cursor(path: Path, *, session_id: str, workspace: str,
 
 def codex_thread_idle_during(
     home: Path, *, thread_id: str, started_at: datetime, completed_at: datetime,
+    preceding_turn_id: str | None = None,
 ) -> bool:
     """Require a completed native turn before the gap and no records during it.
 
@@ -179,7 +180,9 @@ def codex_thread_idle_during(
                     return False
                 active = None
                 if current < started_at:
-                    idle_before = True
+                    idle_before = preceding_turn_id is None or (
+                        payload["type"] != "turn_aborted" and payload["turn_id"] == preceding_turn_id
+                    )
         after = path.stat()
         return (idle_before and active is None and os.path.samestat(before, after)
                 and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns

@@ -134,6 +134,18 @@ related source, note and evidence fields without replaying the outcome's inline
 requirements. An unmet or stale review stays visible before its explanation
 is opened. Agent review still does not establish independent acceptance.
 
+The local managed opening can move an acceptance list over 64,000 UTF-8
+bytes to a mandatory `read_before_work_command` against the same pinned
+request. Follow `next_command` through EOF before work. Keep the objective,
+gaps and revision in view. A file delta alone cannot establish that the
+model retained a prior read. Recover missing requirements from this Turn
+or hold dependent work. Remote sandboxes keep their existing delivery path.
+
+本机托管会话可把超过 64,000 字节的验收列表移至同一份快照的必读命令。
+工作前须按 `next_command` 读完，目标、缺口和修订仍在首包中。文件差分
+不能证明模型记住了上轮内容。缺项从本轮快照恢复，恢复失败时暂停依赖它的工作。
+远程沙箱沿用原读取方式。
+
 In the first read, an unexpanded outcome can use the parent of its selected
 `id` JSON pointer to locate supporting material. The planner omits a separate
 address only when it exactly matches that parent and the pinned instructions
@@ -1091,6 +1103,13 @@ On a bound Quota work or review Turn, repeat the original Markdown
 after reading the entire opening. A stale or repeated confirmation fails.
 JSON, explicit cursor and exact request reads keep their existing scope.
 
+Before a managed member chooses a Todo, a local reader can show the same
+incoming request summaries and relevant Goal requirements across executors.
+Large selections link to a private copy of the filtered choices. The member
+can read supporting details by pointer. Selection leaves the full Inbox read
+and a fresh Quota decision for the chosen Todo in place. Remote observers
+receive no local capture paths.
+
 For an idle member, Quota and Turn both prefer an incoming request revision
 that has not yet reached its recipient over older pending requests. A member
 whose ordinary attempts are all held can review that request without
@@ -1182,7 +1201,7 @@ including complete byte coverage of the pinned capture, with
 matching session, workspace, model and permission mode, and no intervening
 compaction, rollback, replacement or unknown replay record. This bounded IO
 profile is qualified on paginated rollouts from Codex 0.162.1, 0.167.0-alpha.3.2,
-0.169.0-alpha.11.1 and 0.171.0-alpha.13. It streams only the
+0.169.0-alpha.11.1, 0.171.0-alpha.13 and 0.172.0. It streams only the
 baseline's reader interval and subsequent records; unrelated earlier history is
 neither hashed nor decoded, and total file size does not decide reuse. The
 session metadata's creator version is not the running host version. Code-mode
@@ -1518,7 +1537,7 @@ context journal。当前工作到达正常安全边界后，沿宿主正常启�
 须保留从当前基线首次 reader 开始的摘要固定区间，以及每份精确 reader 输出，完整覆盖固定捕获的全部字节；
 会话、工作区、模型和权限模式相同，
 中间没有压缩、回滚、替换或未知重放记录。此 IO profile 在 Codex 0.162.1、0.167.0-alpha.3.2、
-0.169.0-alpha.11.1 和 0.171.0-alpha.13 的分页
+0.169.0-alpha.11.1、0.171.0-alpha.13 和 0.172.0 的分页
 rollout 上验证；流式读取当前基线对应区间及后续记录，不哈希或解码无关旧历史，
 文件总大小不决定是否差分。session metadata 的创建版本不等于当前宿主版本。
 code-mode 父调用的保留输出须包含嵌套 reader hook 观察到的全部精确页字节。

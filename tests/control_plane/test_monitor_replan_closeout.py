@@ -176,7 +176,7 @@ def test_independent_acceptance_replan_does_not_reopen_a_settled_monitor_streak(
     assert original["heartbeat_receipt"]["settlement_identity"] == monitor_review["heartbeat_receipt"]["settlement_identity"]
     assert original["effective_action"] == "heartbeat_settled_skip"
 
-    from loopx.control_plane.todos.monitor_metadata import MonitorPollObservation
+    from loopx.control_plane.todos.update_intent import MonitorPollObservation
     from loopx.todos import update_goal_todo
 
     observed = update_goal_todo(

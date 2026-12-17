@@ -310,6 +310,11 @@ def _nonneg_int(value: Any) -> int | None:
     return None
 
 
+def native_goal_stop_handled(outcome: object) -> bool:
+    """A handled worker stop permits grading, without certifying task acceptance."""
+    return isinstance(outcome, str) and outcome in {"complete", "blocked", "paused", "budget_exhausted"}
+
+
 def wake_directories(wakes_dir: Path) -> set[Path]:
     """Return resolved non-symlink wake subdirectories under a physical wakes root."""
     wakes_path = Path(wakes_dir)

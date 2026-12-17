@@ -38,12 +38,18 @@ def _reader_argv(command: str) -> list[str]:
     ]
 
 
+def budget_fixture_parent() -> Path:
+    # Keep the normal POSIX workload stable. In a sandbox, measure the full
+    # physical path under the same output ceilings.
+    if os.name == "nt" or not os.access("/tmp", os.W_OK | os.X_OK):
+        return Path(tempfile.gettempdir())
+    return Path("/tmp")
+
+
 def budget_fixture_path(root: Path) -> Path:
     suffix = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:12]
-    if os.name == "nt":
-        # Keep the native name short without depending on a drive-root /tmp.
-        return Path(tempfile.gettempdir()) / f"lxb-{suffix}"
-    return Path("/tmp") / f"loopx-cli-budget-{suffix}"
+    prefix = "lxb-" if os.name == "nt" else "loopx-cli-budget-"
+    return budget_fixture_parent() / f"{prefix}{suffix}"
 
 
 _ISOLATED_HOST_CLEARED_ENV_KEYS = (

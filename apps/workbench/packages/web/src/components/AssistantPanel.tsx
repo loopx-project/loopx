@@ -15,6 +15,7 @@ import { Composer } from './Composer';
 import { AgentPicker, ModelPicker, effortsForModel } from './Pickers';
 import { ThreadView } from './ThreadView';
 import { RunControls, RunSummary, type ProactiveState } from './ProactiveRuns';
+import { useImageQuotes } from './NoteImageThumb';
 import { DeskPage } from './DeskPage';
 import { PlanView } from './PlanView';
 import { IconAgents, IconChevron, IconClose, IconCompact, IconList, IconSettings, IconSideChat, IconSparkle } from './icons';
@@ -268,7 +269,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         stick.current = true;
         const started = await api.petSay(text);
         optimistic.migrateThread(tempId, started.threadId);
-        rememberRouterThreadId(api.host, started.threadId);
+        if (api.ownsLoginCache) rememberRouterThreadId(api.host, started.threadId);
         setThreadId(started.threadId);
         return;
       }
@@ -441,8 +442,14 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
     onModel={model => updateModel({ model, effort: thread.effort && effortsForModel(models, model, caps.effortLevels ?? []).includes(thread.effort) ? thread.effort : null })}
     onEffort={effort => updateModel({ effort })} /> : null;
 
+  // A picture quoted out of this panel's conversation waits in its box as a note of the next message.
+  const assistantImageQuotes = useImageQuotes();
   const composer = <div className="chat-composer">
-    <Composer attachBlocked={null} attachmentsBlocked={threadId ? undefined : t('desk.chatAttachFirst')} restore={null} note={null}
+    <Composer attachBlocked={null} attachmentsBlocked={threadId ? undefined : t('desk.chatAttachFirst')} restore={null}
+      note={assistantImageQuotes.note}
+      onNoteConsumed={assistantImageQuotes.onNoteConsumed}
+      onNotesChange={assistantImageQuotes.onNotesChange}
+      noteImages={threadId ? { loadFile, loadImage } : undefined}
       draftKey={threadId ? `assistant-home:${threadId}` : 'assistant-home:new'} running={running} placeholder={handingTo ? t('desk.handingOver', agentLabel(handingTo)) : t('desk.chatPlaceholder')} disabled={Boolean(handingTo)}
       onSend={async (text, images, _mentions, videos = []) => {
         await send(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos.map(video => video.file));
@@ -476,6 +483,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
           {loaded && <ThreadView historyApi={api} historyThreadId={threadId!}
             threads={threads} onOpenThread={onOpenThread}
             items={timeline.items} roots={thread ? [thread.cwd, thread.cwdReal] : []} loadImage={loadImage} loadFile={loadFile}
+            onQuoteImage={assistantImageQuotes.quoteImage} quotedImageNumbers={assistantImageQuotes.quotedImageNumbers}
             autoRetry={!api.demo && thread?.autoRetry ? {
               ...thread.autoRetry, busy: retryBusy,
               onCancel: () => {

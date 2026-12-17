@@ -162,24 +162,47 @@ the experience without touching Explore state or live Agents.
 
 ## Search publication
 
-`npm run build` compiles the browser app and prerenders the homepage and the
-SWE-Marathon/LHTB briefs from the same React components. Each route ships its
-own body, title, description, canonical URL and social metadata before any
-JavaScript executes. The shared metadata module also updates translated titles
-and descriptions when readers switch language. The English URL is canonical;
-`?lang=zh` remains a client-rendered translation, while Blog translations have
-separate static URLs and reciprocal language alternates.
+`npm run build` compiles the browser app and prerenders the five core public
+routes (homepage, SWE-Marathon brief, LHTB brief, Time Machine, and Delegation
+Lab) in both English (`/…`) and static Chinese (`/zh/…`) from the same React
+components. Each route ships its own localized HTML body, title, description,
+self-referencing canonical URL, reciprocal `hreflang` (`en`, `zh-CN`,
+`x-default`), and a `1200×630` social preview card (`public/social-preview.png`
+via `og:image` and `twitter:image`) before any JavaScript runs.
+The homepage includes `SoftwareSourceCode` JSON-LD and the two research
+briefs include `TechArticle` JSON-LD.
 
-The build discovers canonical editorial URLs for `sitemap-pages.xml` and writes
-`sitemap.xml`, which also references the three MkDocs sitemaps. The complete
-index is ready only after the Pages workflow builds the documentation. Submit
-`https://loopx-project.github.io/loopx/sitemap.xml` in the verified Search Console
-property after deployment. The Google-issued verification file
+Switching languages in place or following a `?lang=zh` or `?lang=en` link
+selects the same canonical URL, localized Atom feed, social metadata and
+structured data as the corresponding static edition. The current section
+and other query parameters stay in the browser URL. Static `/zh/…` routes
+and Blog translations (`/blog/zh/…`) provide crawlable Chinese URLs.
+During the build, bilingual Blog articles also
+receive `BlogPosting` JSON-LD, normalized social preview metadata, and generated
+Atom feeds at `/blog/feed.xml` (English) and `/blog/zh/feed.xml` (Chinese).
+
+The build and frontstage bundle assembler discover canonical public URLs
+(including standalone benchmark notes and interactive showcase pages while
+excluding `noindex` operator shells such as `/developers/projections/` and
+legacy `/frontstage/` redirect stubs) to write `sitemap-pages.xml` with
+`<lastmod>` dates (`YYYY-MM-DD`), plus `sitemap.xml` referencing `sitemap-pages.xml`
+and the three MkDocs sitemaps. The complete index is ready only after the Pages
+workflow builds the documentation and restores the interactive case pages.
+Submit `https://loopx-project.github.io/loopx/sitemap.xml` in the verified
+Search Console property after deployment. The Google-issued verification file
 `public/google5a493c86e5bde9bc.html` is copied unchanged to the site root; keep it
 published to retain ownership verification. This file does not load analytics
 or collect visitor data, and verification is independent of GA4 consent.
-A project-level `/loopx/robots.txt` would not control
-crawling: robots rules belong at the origin root, outside this Pages artifact.
+
+Origin-root `https://loopx-project.github.io/robots.txt` (pointing crawlers to
+`https://loopx-project.github.io/loopx/sitemap.xml`) and
+`https://loopx-project.github.io/llms.txt` are hosted by the companion
+organization Pages repository `loopx-project/loopx-project.github.io`, while
+this repository publishes `https://loopx-project.github.io/loopx/llms.txt`
+(`public/llms.txt`) and `https://loopx-project.github.io/loopx/skill.md`
+(`public/skill.md`). Do not add a `/loopx/robots.txt` file here: project-subpath
+`robots.txt` files are ignored by standard crawlers, so crawl directives belong
+exclusively at the origin root.
 
 Public outbound links send at most the origin to other HTTPS sites through
 `strict-origin-when-cross-origin`; new tabs retain `noopener`. This preserves a

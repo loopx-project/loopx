@@ -24,6 +24,7 @@ from benchmark.runtime.codex import (
     LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
     LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
     claim_ttl_seconds_from_env,
+    native_goal_stop_handled,
     normalize_semantic_unit_fold_json,
     reject_retired_turn_display,
     prepare_codex_home,
@@ -638,7 +639,7 @@ def run_native_goal(
                 # Reaching the budget with an active Goal is normal exhaustion for
                 # a native-Goal worker, not a runner failure.
                 receipt["budget_exhausted"] = True
-            receipt["ok"] = outcome in {"complete", "blocked", "paused", "budget_exhausted"}
+            receipt["ok"] = native_goal_stop_handled(outcome)
         finally:
             if observed:
                 receipt["native_goal"] = compact_native_goal_receipt(observed[-1])
@@ -1402,6 +1403,11 @@ def main(argv: list[str] | None = None) -> int:
         raise KeyboardInterrupt("worker cancelled")
 
     signal.signal(signal.SIGTERM, cancelled)
+    # A background shell can pass SIG_IGN through exec, even to the host's
+    # new session. Restore the normal CLI disposition before spawning it so
+    # the process group can receive the reaper's graceful interrupt.
+    if os.name == "posix" and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     if (os.name == "posix" and os.environ.get("LOOPX_CHECKPOINT_REQUEST")
             and os.environ.get("LOOPX_EXECUTION_MODE", "heartbeat") == "heartbeat"):
         # This entrypoint owns one disposable worker process. Its native Host
