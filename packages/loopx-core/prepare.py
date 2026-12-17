@@ -15,12 +15,18 @@ from pathlib import Path
 from runpy import run_path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-# These are distribution exclusions, not an authority or activation policy.
-EXCLUDED_TREES = ("loopx/web/", "loopx/canary/")
 CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
 CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
 META_SOURCE_PACKAGE = "loopx-meta"
 CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
+CLI_COMPAT_FILES = {
+    Path("loopx/cli.py"),
+    Path("loopx/cli_commands/canary.py"),
+    Path("loopx/cli_commands/canary_release_qualification.py"),
+    Path("loopx/cli_commands/goal_channel.py"),
+    Path("loopx/cli_commands/goal_channel_operation.py"),
+}
+CLI_COMPAT_TREES = (Path("loopx/canary"), Path("loopx/control_plane/testing"))
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
 WORKSPACE_MODULES = {
     "loopx/chat.py",
@@ -176,6 +182,10 @@ def _benchmark_execution_source(path: Path) -> bool:
     return name.startswith(BENCHMARK_EXECUTION_PREFIXES) and name not in BENCHMARK_CATALOG_FILES
 
 
+def _cli_compat_source(path: Path) -> bool:
+    return path in CLI_COMPAT_FILES or any(path.is_relative_to(tree) for tree in CLI_COMPAT_TREES)
+
+
 def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     repository = repository.resolve()
     sources = _tracked_loopx_sources(repository)
@@ -186,9 +196,9 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
                    or path.is_relative_to(CORE_METER_ASSETS)
                )
                and path not in optional
-               and path.as_posix() != "loopx/cli.py"
+               and not _cli_compat_source(path)
                and not _workspace_source(path)
-               and not path.as_posix().startswith(EXCLUDED_TREES)]
+               and not path.is_relative_to("loopx/web")]
     if not sources or not (repository / "loopx/entrypoint.py").is_file():
         raise ValueError("a complete LoopX source checkout is required")
     with (repository / "pyproject.toml").open("rb") as project:
@@ -314,9 +324,10 @@ def prepare_cli_compat_source(output: Path, *, repository: Path = REPOSITORY) ->
     repository = repository.resolve()
     sources = sorted(
         path for path in _tracked_loopx_sources(repository)
-        if path == Path("loopx/cli.py") or (path.is_relative_to("loopx/canary") and path.suffix in SOURCE_SUFFIXES)
+        if path.suffix in SOURCE_SUFFIXES and _cli_compat_source(path)
     )
-    if not {Path("loopx/cli.py"), Path("loopx/canary/__init__.py")} <= set(sources):
+    required = CLI_COMPAT_FILES | {tree / "__init__.py" for tree in CLI_COMPAT_TREES}
+    if not required <= set(sources):
         raise ValueError("the complete LoopX CLI source is required")
     output = _stage_source(output, repository, CLI_COMPAT_DISTRIBUTION, sources)
     # Preserve argparse's exact choice order, including aliases. Inspect this
