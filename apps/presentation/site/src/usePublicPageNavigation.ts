@@ -1,26 +1,59 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useState } from "react";
 
-import { pageMetadata, type PublicPage } from "./page-metadata";
+import { pageHead, type Language, type PublicPage } from "./page-metadata";
 
-type Language = "en" | "zh";
-const readLanguage = (): Language =>
-  new URLSearchParams(typeof window === "undefined" ? "" : window.location.search).get("lang") === "zh" ? "zh" : "en";
+export const InitialLanguageContext = createContext<Language | null>(null);
+
+function stripStaticChinesePrefix(pathname: string): string {
+  const configured = import.meta.env.BASE_URL || "/";
+  const base = pathname.startsWith(configured) ? configured : "/";
+  const rel = pathname.slice(base.length);
+  if (rel === "zh") return base;
+  if (rel.startsWith("zh/")) return `${base}${rel.slice(3)}`;
+  return pathname;
+}
+
+const readLanguage = (ssrLanguage: Language | null = null): Language => {
+  if (typeof window === "undefined") return ssrLanguage ?? "en";
+  const explicit = new URLSearchParams(window.location.search).get("lang");
+  if (explicit === "zh") return "zh";
+  if (explicit === "en") return "en";
+  const { pathname } = window.location;
+  return stripStaticChinesePrefix(pathname) === pathname ? "en" : "zh";
+};
+
+function syncPageHead(page: PublicPage, language: Language) {
+  const { title, htmlLang, canonical, feedUrl, feedTitle, meta, schema } = pageHead(page, language);
+  const link = document.head.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+  if (link?.href === canonical && document.documentElement.lang === htmlLang) return;
+  document.documentElement.lang = htmlLang;
+  document.title = title;
+  if (link) link.href = canonical;
+  const feed = document.head.querySelector<HTMLLinkElement>('link[rel="alternate"][type="application/atom+xml"]');
+  if (feed) {
+    feed.href = feedUrl;
+    feed.title = feedTitle;
+  }
+  for (const [attribute, fields] of Object.entries(meta)) {
+    for (const [name, content] of Object.entries(fields)) {
+      document.head.querySelector(`meta[${attribute}="${name}"]`)?.setAttribute("content", content);
+    }
+  }
+  const data = document.head.querySelector("#loopx-page-schema");
+  if (data?.textContent) {
+    try {
+      data.textContent = JSON.stringify({ ...JSON.parse(data.textContent), ...schema });
+    } catch {
+      // A damaged optional metadata block must not interrupt the reader's navigation.
+    }
+  }
+}
 
 // Public pages share URL language and fragment navigation. Client rendering or
 // translation can move section positions after the initial static fragment lookup.
 export function usePublicPageNavigation(page: PublicPage = "home") {
-  const [language, setLanguage] = useState<Language>(readLanguage);
-
-  useEffect(() => {
-    const { title, description } = pageMetadata[page][language];
-    document.title = title;
-    for (const selector of ['meta[name="description"]', 'meta[property="og:description"]', 'meta[name="twitter:description"]']) {
-      document.querySelector(selector)?.setAttribute("content", description);
-    }
-    for (const selector of ['meta[property="og:title"]', 'meta[name="twitter:title"]']) {
-      document.querySelector(selector)?.setAttribute("content", title);
-    }
-  }, [language, page]);
+  const ssrLanguage = useContext(InitialLanguageContext);
+  const [language, setLanguage] = useState<Language>(() => readLanguage(ssrLanguage));
 
   useEffect(() => {
     const restoreLanguage = () => setLanguage(readLanguage());
@@ -30,10 +63,15 @@ export function usePublicPageNavigation(page: PublicPage = "home") {
 
   useLayoutEffect(() => {
     const url = new URL(window.location.href);
-    if (language === "zh") url.searchParams.set("lang", "zh");
-    else url.searchParams.delete("lang");
+    const englishPath = stripStaticChinesePrefix(url.pathname);
+    if (language === "zh" && url.pathname === englishPath) {
+      url.searchParams.set("lang", "zh");
+    } else {
+      if (language === "en") url.pathname = englishPath;
+      url.searchParams.delete("lang");
+    }
     window.history.replaceState(window.history.state, "", url);
-    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    syncPageHead(page, language);
 
     let id: string;
     try {
@@ -63,7 +101,7 @@ export function usePublicPageNavigation(page: PublicPage = "home") {
       cancel();
       for (const event of interrupts) window.removeEventListener(event, cancel);
     };
-  }, [language]);
+  }, [language, page]);
 
   return [language, setLanguage] as const;
 }

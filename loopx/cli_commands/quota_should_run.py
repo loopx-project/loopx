@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..cli_rollout import turn_rollout_identity_fields
 from ..agent_registry import load_goal_from_registry
 from ..control_plane.quota.live_decision import read_live_quota_snapshot
 from ..control_plane.quota.effective_action import EffectiveAction
@@ -356,14 +357,11 @@ def _append_quota_heartbeat_receipt(
                 ),
                 details=rollout_details,
                 allow_failed=True,
-                idempotency_fields=[
-                    "goal_id",
-                    "event_kind",
-                    "agent_id",
-                    "run_id",
-                    *(["goal_ref"] if goal_ref is not None else []),
-                    *(["status"] if upgrade_recovery_wait else []),
-                ],
+                idempotency_fields=turn_rollout_identity_fields(
+                    goal_ref=goal_ref,
+                    include_todo=False,
+                    include_status=upgrade_recovery_wait,
+                ),
                 **({"precondition": precondition} if precondition is not None else {}),
             )
         receipt = find_heartbeat_receipt(
@@ -478,10 +476,8 @@ def execute_quota_should_run(
     execution.heartbeat_receipt_existing = action_selection.receipt
     execution.heartbeat_receipt_existing_status = "replayed"
     execution.heartbeat_receipt_existing_appended = False
-    mutable_should_run = (
-        not getattr(args, "dry_run", False)
-        and not getattr(args, "scheduler_observation", False)
-    )
+    preview = bool(getattr(args, "dry_run", False))
+    mutable_should_run = not preview and not getattr(args, "scheduler_observation", False)
     if (
         mutable_should_run
         and heartbeat_turn_id
@@ -515,6 +511,7 @@ def execute_quota_should_run(
         **({"workspace_path": guard_workspace} if guard_workspace is not None else {}),
         "inline_goal_source": complete_context,
         "available_capabilities": args.available_capabilities,
+        "quota_preview": preview,
         "include_scheduler_detail": "scheduler" in detail_sections,
         "include_agent_todo_detail": "agent-todos" in detail_sections,
         "codex_app_current_rrule": args.app_automation_current_rrule,

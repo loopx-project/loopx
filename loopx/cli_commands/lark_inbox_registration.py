@@ -220,6 +220,19 @@ def register_lark_inbox_commands(
     collector_route.add_argument("--chat-id", required=True)
     collector_route.add_argument("--event-inbox-config", required=True)
     collector_route.add_argument("--execute", action="store_true")
+    collector_route.add_argument(
+        "--sync-registry-binding",
+        action="store_true",
+        help=(
+            "Atomically refresh matching previously-verified lark_event_inboxes "
+            "config_digest entries in --registry after updating the collector config."
+        ),
+    )
+    collector_route.add_argument(
+        "--goal-id",
+        default=None,
+        help="Optional Goal id to narrow --sync-registry-binding.",
+    )
     collector_status = sub.add_parser(
         "collector-status",
         help="Inspect collector installation, supervisor state, and event evidence.",

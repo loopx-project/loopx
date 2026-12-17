@@ -682,11 +682,17 @@ envelope、执行配额和权限另有合同。保留原始超限，不宣称效
 额度扩张。
 
 The probe and its historical base share the current physical fixture-root owner:
-POSIX retains `/tmp/loopx-cli-budget-…`; Windows uses an owned directory in its
-native temporary root, without requiring a drive-root `tmp` directory. Implicit
+POSIX retains `/tmp/loopx-cli-budget-…` when writable and searchable. Otherwise
+it uses the same basename in the native temporary root. Windows uses an owned
+directory in its native temporary root. Paths remain fully measured under the
+same ceilings. A shared overrun still blocks qualification. Implicit
 machine runtime paths use that same isolated root. Existing roots are refused
 and owned fixtures are removed on failure as well as success. Subprocess readers
 decode UTF-8 so an actual probe failure remains visible on Windows locales.
+
+两端共用同一物理夹具目录。POSIX 在 `/tmp` 可写且可进入时保留原布局，否则在
+系统临时目录使用同名夹具。Windows 使用原生临时目录。完整路径参与计量，两端
+同时超限仍会阻止通过。
 
 On matched native Windows main/candidate fixtures, the guided-start Markdown
 rows measure 3,203 / 3,204 / 3,203 characters (small/crowded/multi-Agent) on both

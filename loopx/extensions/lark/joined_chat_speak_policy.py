@@ -103,8 +103,15 @@ def _validate_message_id(message_id: str | None) -> str:
     return cleaned
 
 
+MAX_PROPOSED_INTENT_CHARS = 400
+
+
+def _normalize_intent(intent: str | None) -> str:
+    return " ".join(str(intent or "").split())
+
+
 def _request_id(chat_id: str, trigger_kind: str, message_id: str, intent: str) -> str:
-    basis = f"{chat_id}\0{trigger_kind}\0{message_id or intent[:120]}"
+    basis = f"{chat_id}\0{trigger_kind}\0{message_id or _normalize_intent(intent)}"
     return "sg_" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
 
 
@@ -242,6 +249,8 @@ def _empty_store() -> dict[str, Any]:
     return {
         "schema_version": JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION,
         "updated_at": _utc_now(),
+        "next_request_seq": 0,
+        "pruned_request_count": 0,
         "chats": {},
         "requests": [],
     }
@@ -258,26 +267,50 @@ def _load_store(store_path: Path) -> dict[str, Any]:
         raise ValueError("joined chat speak policy store schema_version mismatch")
     chats = raw.get("chats") if isinstance(raw.get("chats"), dict) else {}
     requests = raw.get("requests") if isinstance(raw.get("requests"), list) else []
+    parsed_requests = [dict(r) for r in requests if isinstance(r, Mapping)]
+    raw_seq = raw.get("next_request_seq")
+    max_seen_seq = max((int(r.get("request_seq") or 0) for r in parsed_requests), default=0)
+    next_request_seq = max(
+        int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0 else 0,
+        len(parsed_requests),
+        max_seen_seq,
+    )
+    raw_pruned = raw.get("pruned_request_count")
+    pruned_request_count = (
+        int(raw_pruned)
+        if isinstance(raw_pruned, int) and not isinstance(raw_pruned, bool) and raw_pruned >= 0
+        else 0
+    )
     return {
         "schema_version": JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION,
         "updated_at": str(raw.get("updated_at") or _utc_now()),
+        "next_request_seq": next_request_seq,
+        "pruned_request_count": pruned_request_count,
         "chats": {str(k): dict(v) for k, v in chats.items() if isinstance(v, Mapping)},
-        "requests": [dict(r) for r in requests if isinstance(r, Mapping)],
+        "requests": parsed_requests,
     }
 
 
-def _prune_requests(requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _prune_requests(requests: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     pending = [r for r in requests if r.get("status") == "pending"]
     settled = [r for r in requests if r.get("status") != "pending"]
+    dropped = 0
     if len(settled) > _MAX_RETAINED_REQUESTS:
+        dropped = len(settled) - _MAX_RETAINED_REQUESTS
         settled = settled[-_MAX_RETAINED_REQUESTS:]
-    return settled + pending
+    return settled + pending, dropped
 
 
 def _save_store(store_path: Path, state: dict[str, Any]) -> None:
     store_path.parent.mkdir(parents=True, exist_ok=True)
     state["updated_at"] = _utc_now()
-    state["requests"] = _prune_requests(state.get("requests") or [])
+    pruned_list, dropped = _prune_requests(state.get("requests") or [])
+    state["requests"] = pruned_list
+    state["pruned_request_count"] = int(state.get("pruned_request_count") or 0) + dropped
+    state["next_request_seq"] = max(
+        int(state.get("next_request_seq") or 0),
+        len(pruned_list),
+    )
     write_private_json_atomic(store_path, state)
 
 
@@ -325,7 +358,7 @@ def render_speak_grant_approval_summary(request: Mapping[str, Any]) -> dict[str,
         "status": request.get("status"),
         "decision": request.get("decision"),
         "message_id": request.get("message_id") or None,
-        "proposed_intent": str(request.get("proposed_intent") or "")[:300],
+        "proposed_intent": str(request.get("proposed_intent") or ""),
         "available_decisions": [
             DECISION_APPROVE_ONCE,
             DECISION_GRANT_REPLY_ON_MENTION,
@@ -350,12 +383,36 @@ def _record_or_reuse_speak_request(
     reopen: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Shared deduplication and generation rule for collector and manual requests."""
-    base_id = _request_id(chat_id, trigger_kind, message_id, proposed_intent)
-    matching = [
-        r
-        for r in state["requests"]
-        if (r.get("request_key") or r.get("request_id")) == base_id
-    ]
+    normalized_intent = _normalize_intent(proposed_intent)
+    base_id = _request_id(chat_id, trigger_kind, message_id, normalized_intent)
+    if message_id:
+        matching = [
+            r
+            for r in state["requests"]
+            if (r.get("request_key") or r.get("request_id")) == base_id
+        ]
+        effective_key = base_id
+    else:
+        matching = [
+            r
+            for r in state["requests"]
+            if r.get("chat_id") == chat_id
+            and r.get("trigger_kind") == trigger_kind
+            and not str(r.get("message_id") or "").strip()
+            and _normalize_intent(r.get("proposed_intent")) == normalized_intent
+        ]
+        if matching:
+            effective_key = str(matching[-1].get("request_key") or matching[-1].get("request_id") or base_id)
+        else:
+            existing_ids = {
+                str(r.get("request_key") or r.get("request_id") or "")
+                for r in state["requests"]
+            }
+            effective_key = base_id
+            if effective_key in existing_ids:
+                effective_key = "sg_" + hashlib.sha256(
+                    f"{chat_id}\0{trigger_kind}\0full-intent\0{normalized_intent}".encode("utf-8")
+                ).hexdigest()[:16]
     pending_req = next((r for r in matching if r.get("status") == "pending"), None)
     if pending_req is not None:
         return "already_pending", pending_req
@@ -364,17 +421,23 @@ def _record_or_reuse_speak_request(
         return "already_decided", matching[-1]
 
     generation = max((int(r.get("generation") or 1) for r in matching), default=0) + 1
-    req_id = base_id if generation == 1 else f"{base_id}-g{generation}"
+    seq = max(int(state.get("next_request_seq") or 0), len(state["requests"])) + 1
+    pruned_count = int(state.get("pruned_request_count") or 0)
+    if pruned_count > 0:
+        req_id = f"{effective_key}-s{seq}"
+    else:
+        req_id = effective_key if generation == 1 else f"{effective_key}-g{generation}"
     record = {
         "request_id": req_id,
-        "request_key": base_id,
+        "request_key": effective_key,
         "generation": generation,
+        "request_seq": seq,
         "chat_id": chat_id,
         "route_key": row["route_key"],
         "trigger_kind": trigger_kind,
         "message_id": message_id,
         "sender_id": str(sender_id or "").strip(),
-        "proposed_intent": proposed_intent,
+        "proposed_intent": normalized_intent,
         "message_preview": message_preview,
         "status": "pending",
         "created_at": _utc_now(),
@@ -383,6 +446,7 @@ def _record_or_reuse_speak_request(
         "decided_by": None,
     }
     if execute:
+        state["next_request_seq"] = seq
         state["requests"].append(record)
         row["updated_at"] = _utc_now()
     return "speak_grant_requested", record
@@ -460,7 +524,11 @@ def request_speak_grant(
     if trigger_kind == TRIGGER_PROACTIVE_AMBIENT and not allow_proactive:
         raise ValueError("proactive ambient speak requests are disabled by collector policy")
     mid = _validate_message_id(message_id)
-    intent = " ".join(str(proposed_intent or "").split())[:400]
+    intent = _normalize_intent(proposed_intent)
+    if len(intent) > MAX_PROPOSED_INTENT_CHARS:
+        raise ValueError(
+            f"proposed_intent must not exceed {MAX_PROPOSED_INTENT_CHARS} characters after whitespace normalization"
+        )
     if trigger_kind == TRIGGER_PROACTIVE_AMBIENT and not intent:
         raise ValueError("proactive_ambient_intervention requires a non-empty proposed_intent")
     preview_text = " ".join(str(message_preview or "").split())[:240]
@@ -668,6 +736,14 @@ def decide_speak_grant(
                     continue
                 req_id = str(req.get("request_id") or "")
                 mid = str(req.get("message_id") or "")
+                if (
+                    decision == DECISION_GRANT_REPLY_ON_MENTION
+                    and req.get("trigger_kind") == TRIGGER_PROACTIVE_AMBIENT
+                    and not mid
+                ):
+                    # reply_on_mention cannot authorize an intent-only ambient request with no message_id;
+                    # keep it pending so the owner can still decide full_participant or deny later.
+                    continue
                 needs_one_shot_slot = (
                     decision == DECISION_GRANT_REPLY_ON_MENTION
                     and req.get("trigger_kind") == TRIGGER_PROACTIVE_AMBIENT

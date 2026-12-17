@@ -256,3 +256,95 @@ test("active Core managed session promotes agent state to executing, freshens la
   assert.equal(idleAgent.last_activity_at, "2026-12-11T07:29:00Z");
   assert.equal((idleAgent.stale_claim_hint as Record<string, unknown>)?.state, "suspected_stale");
 });
+
+test("deferred todos do not outrank active open monitors or mask live execution state", () => {
+  const mixedStatusPayload = {
+    goal_filter: "goal-mixed",
+    run_history: {
+      goals: [
+        {
+          id: "goal-mixed",
+          coordination: {registered_agents: ["worker-mixed"]},
+        },
+      ],
+    },
+    todo_index: {
+      items: [
+        {
+          todo_id: "todo_deferred_p0",
+          goal_id: "goal-mixed",
+          role: "agent",
+          status: "deferred",
+          priority: "P0",
+          task_class: "advancement_task",
+          action_kind: "integrate",
+          claimed_by: "worker-mixed",
+          selected_by: "stale_hint",
+          resume_when: "pr_merged:#42",
+          text: "Deferred P0 waiting for external merge",
+          updated_at: "2026-12-16T10:00:00Z",
+        },
+        {
+          todo_id: "todo_monitor_p2",
+          goal_id: "goal-mixed",
+          role: "agent",
+          status: "open",
+          priority: "P2",
+          task_class: "continuous_monitor",
+          action_kind: "monitor",
+          claimed_by: "worker-mixed",
+          text: "Open monitor loop",
+          updated_at: "2026-12-16T11:00:00Z",
+        },
+      ],
+    },
+  };
+  const mixed = projectAgentManagement({
+    status_payload: mixedStatusPayload,
+    execution_facts: {"worker-mixed": {lane: "released"}},
+    execution_facts_collected: true,
+    now_utc_iso: "2026-12-16T12:00:00Z",
+  });
+  const mixedRow = (mixed.agents as Array<Record<string, unknown>>)[0]!;
+  assert.equal((mixedRow.current_todo as Record<string, unknown>).todo_id, "todo_monitor_p2");
+  assert.equal(mixedRow.state, "monitoring");
+
+  const deferredOnlyPayload = {
+    goal_filter: "goal-deferred",
+    run_history: {
+      goals: [
+        {
+          id: "goal-deferred",
+          coordination: {registered_agents: ["worker-replan"]},
+        },
+      ],
+    },
+    todo_index: {
+      items: [
+        {
+          todo_id: "todo_deferred_only",
+          goal_id: "goal-deferred",
+          role: "agent",
+          status: "deferred",
+          priority: "P0",
+          task_class: "advancement_task",
+          claimed_by: "worker-replan",
+          resume_when: "pr_merged:#42",
+          text: "Deferred task waiting on external merge",
+          updated_at: "2026-12-16T10:00:00Z",
+        },
+      ],
+    },
+  };
+  const liveReplan = projectAgentManagement({
+    status_payload: deferredOnlyPayload,
+    execution_facts: {
+      "worker-replan": {lane: "live", managed_session_active: true},
+    },
+    execution_facts_collected: true,
+    now_utc_iso: "2026-12-16T12:00:00Z",
+  });
+  const liveRow = (liveReplan.agents as Array<Record<string, unknown>>)[0]!;
+  assert.equal(liveRow.state, "executing");
+  assert.equal(liveRow.next_action, "Wait for deferred todo todo_deferred_only resume condition.");
+});

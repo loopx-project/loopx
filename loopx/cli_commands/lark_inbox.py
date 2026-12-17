@@ -817,13 +817,21 @@ def handle_lark_inbox_command(
                 execute=args.execute,
             )
         elif args.lark_inbox_command == "collector-route-reconcile":
+            sync_binding = bool(getattr(args, "sync_registry_binding", False))
+            reconcile_kwargs: dict[str, object] = {
+                "project": args.project,
+                "config_path": args.config,
+                "route_key": args.route_key,
+                "chat_id": args.chat_id,
+                "event_inbox_config": args.event_inbox_config,
+                "execute": args.execute,
+            }
+            if sync_binding:
+                reconcile_kwargs["registry_path"] = registry_path
+                reconcile_kwargs["sync_registry_binding"] = True
+                reconcile_kwargs["goal_id"] = getattr(args, "goal_id", None)
             payload = _host_export("reconcile_lark_event_collector_route")(
-                project=args.project,
-                config_path=args.config,
-                route_key=args.route_key,
-                chat_id=args.chat_id,
-                event_inbox_config=args.event_inbox_config,
-                execute=args.execute,
+                **reconcile_kwargs
             )
         elif args.lark_inbox_command == "collector-run":
             payload = _host_export("run_lark_event_collector")(

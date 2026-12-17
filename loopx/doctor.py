@@ -1461,6 +1461,16 @@ def collect_doctor(
     )
     if write_scope_check is not None:
         checks.append(write_scope_check)
+    from .control_plane.agents.lark_inbox_binding_doctor import (
+        build_lark_inbox_binding_doctor_check,
+    )
+
+    inbox_binding_check = build_lark_inbox_binding_doctor_check(
+        registry_path=diagnostic_registry_path,
+        runtime_root=selected_runtime_root,
+    )
+    if inbox_binding_check is not None:
+        checks.append(inbox_binding_check)
     return payload
 
 

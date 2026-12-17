@@ -29,6 +29,7 @@ from .effective_action import EffectiveAction as EffectiveAction
 from .live_decision_contracts import (
     BoundedResearchFrontierProjector as BoundedResearchFrontierProjector,
     HostObservationResolver as HostObservationResolver,
+    HostTurnInterruptObserver as HostTurnInterruptObserver,
     OperatorInboxUrgencyProjector,
     ProgressReviewContextReader as ProgressReviewContextReader,
     ReconcileRetainedSelectionFn,
@@ -38,6 +39,7 @@ from .live_decision_contracts import (
 )
 from .live_decision_recovery import (
     apply_live_decision_post_hooks_recovery,
+    observe_codex_app_host_turn_interrupt,
     resolve_live_decision_preflight,
     run_remote_authority_wait_preflight,
 )
@@ -333,28 +335,26 @@ def build_live_quota_should_run_decision(
     receipt_bound_replan_obligation_id: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
+    quota_preview: bool = False,
     inspect_bound_todo_as_prior: bool = False,
     interaction_projection_hooks: Sequence[InteractionProjectionHookRegistration]
     | None = None,
     turn_start_hook_dispatch: Mapping[str, object] | None = None,
     turn_context_projector: TurnStartContextProjector | None = None,
-    context_navigation: bool = False,
+    context_navigation: bool | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
     inline_goal_source: bool = False,
     tolerate_malformed_settlement_history: bool = False,
     reuse_fresh_canonical_snapshot: bool = False,
+    host_turn_interrupt_observer: HostTurnInterruptObserver | None = None,
 ) -> dict[str, object]:
     """Build one live CLI decision while keeping host observation injectable."""
 
     (
-        resolved_context,
-        registered_goal,
-        codex_app_host,
-        observed_rrule,
-        observed_automation_id,
-        decision_status_payload,
-        remote_config,
+        resolved_context, registered_goal, codex_app_host, observed_rrule,
+        observed_automation_id, decision_status_payload, remote_config,
     ) = resolve_live_decision_preflight(
         status_payload, goal_id=goal_id, agent_id=agent_id,
         codex_app_current_rrule=codex_app_current_rrule,
@@ -363,16 +363,20 @@ def build_live_quota_should_run_decision(
         host_observation_resolver=host_observation_resolver,
         bounded_research_frontier_projector=bounded_research_frontier_projector,
     )
+    host_interrupt = observe_codex_app_host_turn_interrupt(
+        codex_app_host=codex_app_host, registered_goal=registered_goal,
+        agent_id=agent_id, observer=host_turn_interrupt_observer,
+    )
     if remote_config is not None:
         remote_payload = _build_remote_authority_wait_decision(
-            decision_status_payload, configured_goal=registered_goal or {},
-            goal_id=goal_id, agent_id=agent_id, remote_config=remote_config,
-            registry_path=registry_path, runtime_root=runtime_root, goal_ref=goal_ref,
-            scheduler_context=resolved_context, available_capabilities=available_capabilities,
-            include_scheduler_detail=include_scheduler_detail,
+            decision_status_payload, configured_goal=registered_goal or {}, goal_id=goal_id,
+            agent_id=agent_id, remote_config=remote_config, registry_path=registry_path,
+            runtime_root=runtime_root, goal_ref=goal_ref, scheduler_context=resolved_context,
+            available_capabilities=available_capabilities, include_scheduler_detail=include_scheduler_detail,
             codex_app_rrule=observed_rrule, codex_app_automation_id=observed_automation_id or None,
             turn_instance_id=turn_instance_id, receipt_bound_todo_id=receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
+            host_turn_interrupt=host_interrupt,
         )
         bind_scheduler_followup_cli_routes(
             remote_payload, registry_path=registry_path, runtime_root=runtime_root,
@@ -446,12 +450,16 @@ def build_live_quota_should_run_decision(
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,
         receipt_bound_replay_phase=receipt_bound_replay_phase,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
+        receipt_event=settlement_readback.heartbeat_receipt if settlement_readback else None,
         **guard_kwargs,
         turn_instance_id=turn_instance_id, runtime_root=runtime_root,
+        execution_turn_instance_id=execution_turn_instance_id,
+        quota_preview=quota_preview,
         app_scheduler_state_observer=observe_app_scheduler_state,
         workspace_path=workspace_path, goal_ref=goal_ref,
         authoritative_fallback_todo_items=authoritative_fallback_todo_items,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+        host_turn_interrupt=host_interrupt,
     )
     _project_receipt_replan_settlement(
         payload, settlement_readback,
@@ -495,13 +503,14 @@ def build_live_quota_should_run_decision(
     hook_dispatch = dispatch_interaction_projection_hooks(interaction_projection_hooks)
     projections = hook_dispatch["projections"]
     if isinstance(projections, Mapping):
-        _apply_pending_capability_intent_precedence(
-            payload, projections.get("pending_capability_intent"),
-            available_capabilities=available_capabilities,
-            scheduler_execution_context=resolved_context,
-            turn_instance_id=turn_instance_id, registry_path=registry_path,
-            runtime_root=runtime_root,
-        )
+        if not host_interrupt:
+            _apply_pending_capability_intent_precedence(
+                payload, projections.get("pending_capability_intent"),
+                available_capabilities=available_capabilities,
+                scheduler_execution_context=resolved_context,
+                turn_instance_id=turn_instance_id, registry_path=registry_path,
+                runtime_root=runtime_root,
+            )
         interaction = payload.get("interaction_contract")
         if isinstance(interaction, dict):
             interaction.update(projections)
@@ -576,6 +585,7 @@ def _build_remote_authority_wait_decision(
     codex_app_automation_id: str | None,
     receipt_bound_todo_id: str | None,
     receipt_bound_replan_obligation_id: str | None,
+    host_turn_interrupt: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     early_payload, payload, scope_matches, settled = run_remote_authority_wait_preflight(
         status_payload, configured_goal=configured_goal, goal_id=goal_id,
@@ -594,6 +604,7 @@ def _build_remote_authority_wait_decision(
         apply_recovery_fn=apply_unsettled_host_turn_recovery_if_required,
         build_scheduler_hint_fn=build_scheduler_hint,
         load_scheduler_state_fn=load_app_automation_scheduler_state,
+        host_turn_interrupt=host_turn_interrupt,
     )
     if early_payload is not None:
         return early_payload

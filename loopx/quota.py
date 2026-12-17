@@ -810,18 +810,22 @@ def build_quota_should_run(
     receipt_bound_terminal_phase: ReceiptBoundTerminalPhase | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     receipt_bound_replan_guard_scoped: bool = False,
+    receipt_event: Mapping[str, object] | None = None,
     receipt_bound_replan_execution_pending: bool = False,
     receipt_bound_successor_replan: bool = False,
     receipt_bound_guard_recorded_at: str | None = None,
     receipt_bound_guard_turn_instance_id: str | None = None,
     receipt_bound_replan_review: Mapping[str, object] | None = None,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
+    quota_preview: bool = False,
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
     authoritative_fallback_todo_items: FallbackTodoSource = None,
     app_scheduler_state_observer: Callable[[Mapping[str, object]], None] | None = None,
     reuse_fresh_canonical_snapshot: bool = False,
+    host_turn_interrupt: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     from .control_plane.quota.should_run import build_quota_should_run as _build_quota_should_run
 
@@ -852,15 +856,19 @@ def build_quota_should_run(
         receipt_bound_terminal_phase=receipt_bound_terminal_phase,
         receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
         receipt_bound_replan_guard_scoped=receipt_bound_replan_guard_scoped,
+        receipt_event=receipt_event,
         receipt_bound_replan_execution_pending=receipt_bound_replan_execution_pending,
         receipt_bound_successor_replan=receipt_bound_successor_replan,
         receipt_bound_guard_recorded_at=receipt_bound_guard_recorded_at,
         receipt_bound_guard_turn_instance_id=receipt_bound_guard_turn_instance_id,
         receipt_bound_replan_review=receipt_bound_replan_review, turn_instance_id=turn_instance_id,
+        execution_turn_instance_id=execution_turn_instance_id,
+        quota_preview=quota_preview,
         runtime_root=runtime_root, workspace_path=workspace_path, goal_ref=goal_ref,
         authoritative_fallback_todo_items=authoritative_fallback_todo_items,
         replan_explore_reader=read_explore_context, app_scheduler_state_observer=app_scheduler_state_observer,
         reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
+        host_turn_interrupt=host_turn_interrupt,
     )
 
 

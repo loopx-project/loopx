@@ -52,6 +52,7 @@ import type { GoalSnapshot } from './adapters/native-goal.js';
 import { findFiles, listDir, readText, type Listing, type TextFile } from './browse.js';
 import { referencedFile } from './artifacts.js';
 import { imagePathNote, isVideoType, MAX_IMAGES, sniffImageType, sniffSvg, type AttachmentStore, type StoredAttachment, type StoredVideo } from './attachments.js';
+import { extractQuotedImages, resolveQuotedImages } from './quoted-images.js';
 import { HttpError } from './errors.js';
 import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } from './handover.js';
 import { McpManager } from './mcp.js';
@@ -3187,6 +3188,8 @@ export class ThreadManager {
   }
 
   async createThread(input: {
+    /** Synchronous caller check after async validation and immediately before the first store write. */
+    beforePersist?: () => undefined;
     workMode?: WorkMode;
     speed?: string | null;
     agent: string;
@@ -3259,6 +3262,7 @@ export class ThreadManager {
       : null;
     let thread: ThreadRecord;
     try {
+      input.beforePersist?.();
       thread = this.store.createThread({
         id,
         agent: input.agent,
@@ -3475,18 +3479,30 @@ export class ThreadManager {
     return { turnId: newTurnId, revision: this.store.history.latest(threadId) };
   }
 
-  /** Check before creating a team task or reopening one; invalid pictures must not change its state. */
-  async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
-    if (!images.length) return;
+  /** The adapter and model that would take a picture, after lazy capability discovery. */
+  private async imageTarget(agent: string, model: string | null) {
     const adapter = this.adapters.get(agent);
     if (adapter && !adapter.capabilities.images) {
       // Lazy-probed OAR adapters populate `capabilities.images` during their first availability check.
       await adapter.available();
     }
-    if (!adapter?.capabilities.images) throw new HttpError(400, `${agent} does not accept images`);
+    if (!adapter?.capabilities.images) return { adapter: null, option: null };
     const option = adapter.modelForImages
       ? await adapter.modelForImages(model)
       : await this.modelOption(adapter, model);
+    return { adapter, option };
+  }
+
+  private async canSeeImages(agent: string, model: string | null): Promise<boolean> {
+    const { adapter, option } = await this.imageTarget(agent, model);
+    return Boolean(adapter) && !(option?.images === false && !option.imagesVia);
+  }
+
+  /** Check before creating a team task or reopening one; invalid pictures must not change its state. */
+  async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
+    if (!images.length) return;
+    const { adapter, option } = await this.imageTarget(agent, model);
+    if (!adapter) throw new HttpError(400, `${agent} does not accept images`);
     if (option?.images === false && !option.imagesVia) throw new HttpError(400, `${option.label} cannot read images; pick another model`);
     this.attachments.check(images);
   }
@@ -3689,8 +3705,15 @@ export class ThreadManager {
     const askProgress = !bare && !slashCommand && !input.childTaskReport && Boolean(rawText) && this.progressWanted();
     const text = askProgress ? progressInstructions(withAnchor, gate) : withAnchor;
 
+    const hasQuotedImages = !slashCommand && extractQuotedImages(rawText).length > 0;
+    let canSeeQuoted = false;
     if (rawImages.length > 0) {
       await this.checkImages(thread.agent, thread.model, rawImages);
+      canSeeQuoted = true;
+    } else if (hasQuotedImages) {
+      canSeeQuoted = await this.canSeeImages(thread.agent, thread.model);
+    }
+    if (rawImages.length > 0 || hasQuotedImages) {
       // The model lookup above can take a moment, so check again before claiming the thread.
       if (fromQueue && this.nativeTurns.get(threadId)?.size) throw new NativeTurnPreemptedQueue();
       if (this.running.has(threadId)) throw new HttpError(409, 'a turn is already running in this thread');
@@ -3698,12 +3721,31 @@ export class ThreadManager {
     }
     this.git.assertTurnAllowed(thread.cwd);
     const { stored, images } = this.attachments.save(threadId, rawImages);
+    // Progress, fork and coordination blocks are appended to what the person sent. Resolve the
+    // notes in that original text and keep the appended blocks untouched; if a wrapper ever puts
+    // something before it, resolve the whole prompt instead.
+    const notesLead = text.startsWith(rawText);
+    const quoted = hasQuotedImages
+      ? resolveQuotedImages(notesLead ? rawText : text, {
+          canSee: canSeeQuoted,
+          existingCount: images.length,
+          readAttachment: (id) => this.attachments.image(threadId, id)?.image ?? null,
+          readFileImage: (path) => {
+            try { return this.getThreadImage(threadId, path); } catch { return null; }
+          },
+        })
+      : { text: rawText, images: [] };
+    const quotedText = !hasQuotedImages ? text
+      : notesLead ? quoted.text + text.slice(rawText.length)
+      : quoted.text;
     const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
       && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.childTaskReport;
     const context = personalHuman && !slashCommand ? await this.personal.router.context(threadId) : null;
     const goalContext = !slashCommand && rawText && !bare ? await this.loopx?.context(threadId) ?? '' : '';
-    const promptBody = (context?.text ?? '') + goalContext + text + this.attachments.videoNote(threadId, storedVideos);
+    const promptBody = (context?.text ?? '') + goalContext + quotedText + this.attachments.videoNote(threadId, storedVideos);
     const promptText = interruptedContext ? interruptedFollowupPrompt(interruptedContext, promptBody) : promptBody;
+    // A quoted image reaches a model that can read pictures as one more image of the turn.
+    const modelImages = quoted.images.length ? [...images, ...quoted.images] : images;
 
     const turnId = delivery?.turnId ?? signal?.turnId ?? reservedTurnId ?? randomUUID();
     if (askProgress) this.reportTurns.add(turnId);
@@ -3763,7 +3805,7 @@ export class ThreadManager {
         });
       });
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
-    void this.runTurn(thread, turnId, { text: promptText, images });
+    void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
     return { turnId };
   }
 

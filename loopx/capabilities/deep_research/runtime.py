@@ -599,8 +599,8 @@ def _reject_overruled_answer_evidence(
                 raise ValueError(
                     f"contradiction {contradiction['id']} overrules {loser}, which is cited "
                     f"as evidence by answered question {question['id']}; the ledger cannot "
-                    "silently invalidate an answer it already recorded — re-resolve toward "
-                    "the cited side, or close the run and reopen the question in a new run"
+                    "silently invalidate an answer it already recorded. If the answer must "
+                    "change, use `deepresearch close` then `deepresearch start` to revisit it"
                 )
 
 
@@ -716,6 +716,15 @@ def _closed_run_guidance(cli_bin: str, project: Path) -> dict[str, Any]:
     }
 
 
+def _disputed_citations(question: dict[str, Any], contradiction: dict[str, Any]) -> list[str]:
+    if question["status"] != "answered" or contradiction["status"] != "open":
+        return []
+    return [
+        claim for claim in (contradiction["claim_a"], contradiction["claim_b"])
+        if claim in question.get("evidence_claims", [])
+    ]
+
+
 def build_packet(state: dict[str, Any], *, cli_bin: str, project: Path) -> dict[str, Any]:
     stop = evaluate_stop(state)
     run_status = state.get("status", "active")
@@ -742,18 +751,32 @@ def build_packet(state: dict[str, Any], *, cli_bin: str, project: Path) -> dict[
             }
         elif open_contradictions:
             target = open_contradictions[0]
+            citations = [
+                f"{q['id']} cites {claim}"
+                for q in state["questions"]
+                for claim in _disputed_citations(q, target)
+            ]
+            guidance = (
+                "the ledger cannot close out over an unresolved contradiction; pick the "
+                "claim the evidence actually supports via `deepresearch resolve-contradiction` "
+                "with an explicit sides-with rationale"
+            )
+            if citations:
+                guidance = (
+                    ", ".join(citations) + ". Use `deepresearch resolve-contradiction` with a "
+                    "rationale only if the evidence supports the cited claim. If the answer "
+                    "must change, use `deepresearch close` then `deepresearch start` to "
+                    "revisit the question in a new run."
+                )
             next_expedition = {
                 "question_id": None,
                 "kind": "contradiction_resolution",
                 "text": (
-                    f"resolve contradiction {target['id']}: {target['claim_a']} vs "
+                    f"{'review' if citations else 'resolve'} contradiction {target['id']}: "
+                    f"{target['claim_a']} vs "
                     f"{target['claim_b']}"
                 ),
-                "guidance": (
-                    "the ledger cannot close out over an unresolved contradiction; pick the "
-                    "claim the evidence actually supports via `deepresearch resolve-contradiction` "
-                    "with an explicit sides-with rationale"
-                ),
+                "guidance": guidance,
             }
     return {
         "schema_version": PACKET_SCHEMA_VERSION,
@@ -847,6 +870,10 @@ def render_report(state: dict[str, Any]) -> str:
     for question in answered:
         lines.append(f"### {question['id']}: {question['text']}")
         lines.append("")
+        for conflict in state["contradictions"]:
+            for claim in _disputed_citations(question, conflict):
+                lines.append(f"> **Disputed evidence** — `{claim}` has an open contradiction (`{conflict['id']}`).")
+                lines.append("")
         lines.append(str(question["answer"]))
         lines.append("")
         lines.append(

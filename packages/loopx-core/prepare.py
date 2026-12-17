@@ -116,6 +116,7 @@ CAPABILITY_ENTRY_MODULES = {
     RECALL_DISTRIBUTION: {
         Path("loopx/capabilities/agent_turn_recall/cli.py"),
         Path("loopx/capabilities/agent_turn_recall/core.py"),
+        Path("loopx/capabilities/agent_turn_recall/turn_memory.py"),
     },
     PR_REVIEW_DISTRIBUTION: {
         Path("loopx/cli_commands/pr_review.py"),
@@ -318,6 +319,18 @@ def prepare_cli_compat_source(output: Path, *, repository: Path = REPOSITORY) ->
     if not {Path("loopx/cli.py"), Path("loopx/canary/__init__.py")} <= set(sources):
         raise ValueError("the complete LoopX CLI source is required")
     output = _stage_source(output, repository, CLI_COMPAT_DISTRIBUTION, sources)
+    # Preserve argparse's exact choice order, including aliases. Inspect this
+    # checkout, never a previously installed CLI or its providers.
+    order = subprocess.check_output([sys.executable, "-I", "-S", "-c", """
+import argparse, json, sys
+sys.path.insert(0, ".")
+from loopx.cli import build_parser
+commands = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+print(json.dumps(list(commands.choices)))
+"""], cwd=repository)
+    (output / "loopx/cli-command-order.json").write_text(
+        json.dumps(json.loads(order)), encoding="ascii",
+    )
     _pin_release_dependencies(output, repository, SPLIT_RUNTIME_DISTRIBUTIONS)
     return output
 

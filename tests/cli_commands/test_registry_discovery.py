@@ -67,6 +67,29 @@ def read_registry(path, *arguments, markdown=False):
     return result, result.stdout if markdown else json.loads(result.stdout)
 
 
+def test_registry_projects_activation_separately_from_registration(registry_path):
+    registry = json.loads(registry_path.read_text())
+    goal = registry["goals"][0]
+    goal["activation"] = {"state": "stopped", "reason": "private stop reason"}
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    result, payload = read_registry(registry_path)
+    assert result.returncode == 0
+    stopped, active = payload["goals"][:2]
+    assert stopped["status"] == active["status"] == "active"
+    assert stopped["activation_state"] == "stopped"
+    assert active["activation_state"] == "active"
+    assert "private stop reason" not in result.stdout
+
+    goal["activation"]["state"] = "invalid"
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    result, payload = read_registry(registry_path)
+    assert result.returncode == 1
+    assert payload["goals"][0]["activation_state"] is None
+    assert payload["goals"][1]["activation_state"] == "active"
+    (problem,) = payload["problem_diagnostics"]
+    assert problem["scope"] == "goal" and problem["goal_id"] == goal["id"]
+
+
 def test_query_filters_before_paging_and_defaults_remain_complete(registry_path):
     result, full = read_registry(registry_path)
     assert result.returncode == 0, result.stderr
