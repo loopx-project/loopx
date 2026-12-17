@@ -675,6 +675,8 @@ import type { HistoryPage, HistoryDetail, HistoryWork } from './history';
 import { cachedQuota, clearQuotaCache, rememberQuota } from './quota-cache';
 import { clearThreadCache } from './thread-cache';
 import { clearHostCache } from './host-cache';
+import { clearHistoryCache } from './history-cache';
+import { hasTabLogin, loadToken, savedLocalLogin, storeLogin } from './login-storage';
 import { localeTag, t } from './i18n';
 import { isSupportedVideo } from './videos';
 import type { PathKind } from './path-presence';
@@ -1465,6 +1467,8 @@ export interface ModelOption {
   label: string;
   /** Short note from the agent, such as the concrete version behind an alias. */
   description?: string;
+  /** What tells this model from another that carries the same label, such as a gateway's model ID. Left out when it adds nothing to the label. */
+  fullName?: string;
   /** How busy this model is right now; above 100 means overloaded. */
   loadPercent?: number;
   /** Total queued requests. Null means unavailable, not zero; absent means no queue metadata. */
@@ -1832,25 +1836,24 @@ export function hostPath(host: string, path: string): string {
   return path.startsWith('/api/') ? `/api/hosts/${encodeURIComponent(host)}/proxy/${path.slice('/api/'.length)}` : path;
 }
 
-const TOKEN_KEY = 'calli.token';
+export { loadToken };
 
-/** Token lives in localStorage on this device only. Storage can be blocked, so every access is guarded. */
-export function loadToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_KEY) ?? '';
-  } catch {
-    return '';
-  }
+let loginGeneration = 0;
+
+function clearLoginCaches(): void {
+  clearQuotaCache(); clearThreadCache(); clearHostCache(); clearHistoryCache();
 }
 
-export function saveToken(token: string): void {
-  if (!token || token !== loadToken()) { clearQuotaCache(); clearThreadCache(); clearHostCache(); }
-  try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Storage unavailable: the token is kept in memory for this page only.
-  }
+export function saveToken(token: string, rejected = false): void {
+  const current = loadToken();
+  if (token && token === current) return;
+  loginGeneration++;
+  const resume = !!token && token === savedLocalLogin(current);
+  // Clear the old tab before removing its marker. Only clear the device
+  // store on a device sign-out or replacement, never for a tab overlay.
+  if (hasTabLogin()) clearLoginCaches();
+  storeLogin(token, rejected);
+  if (!resume) clearLoginCaches();
 }
 
 /** The hub turned the credential down. `code` says which way a login link died, when it did. */
@@ -1947,6 +1950,13 @@ const STREAM_IDLE_MS = 40_000;
 const STREAM_WAKE_MS = 5_000;
 
 export class Api {
+  private readonly login = loginGeneration;
+
+  /** In-flight calls may settle after a switch or even a switch back. */
+  get ownsLoginCache(): boolean {
+    return !this.demo && this.login === loginGeneration && !!this.token && loadToken() === this.token;
+  }
+
   private readonly videoUploads = new WeakMap<File, Map<string, Promise<VideoRef>>>();
   private readonly quotas = new Map<string, PlanQuota>();
   private readonly quotaRequests = new Map<string, Promise<PlanQuota>>();
@@ -3129,14 +3139,14 @@ export class Api {
 
   /** A previous reading for immediate display, even after reopening the board or reloading the page. */
   cachedAgentQuota(agent: string): PlanQuota | null {
-    return this.quotas.get(agent) ?? (loadToken() === this.token
+    return this.quotas.get(agent) ?? (this.ownsLoginCache
       ? cachedQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`)) : null);
   }
 
   /** A reading the hub pushed on its stream: kept as if it had just been asked for. */
   rememberAgentQuota(agent: string, quota: PlanQuota): void {
     this.quotas.set(agent, quota);
-    if (loadToken() === this.token) rememberQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`), quota);
+    if (this.ownsLoginCache) rememberQuota(this.url(`/api/agents/${encodeURIComponent(agent)}/quota`), quota);
   }
 
   agentQuota(agent: string, refresh = false): Promise<PlanQuota> {
@@ -3146,7 +3156,7 @@ export class Api {
     const request = this.request<PlanQuota>('GET', `${path}${refresh ? '?refresh=1' : ''}`).then(quota => {
       this.quotas.set(agent, quota);
       // A request that finishes after sign-out must not repopulate the next login's cache.
-      if (loadToken() === this.token) rememberQuota(this.url(path), quota);
+      if (this.ownsLoginCache) rememberQuota(this.url(path), quota);
       return quota;
     }).finally(() => this.quotaRequests.delete(agent));
     this.quotaRequests.set(agent, request);

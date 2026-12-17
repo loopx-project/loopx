@@ -19,6 +19,7 @@ from tests.test_core_distribution import (
     _environment,
     _prepare_module,
     _run,
+    _run_installed_turn_memory,
     _spends,
     core_python as core_python,
     task as task,
@@ -27,6 +28,7 @@ from tests.test_core_distribution import (
 RECALL_MODULES = {
     "loopx/capabilities/agent_turn_recall/cli.py",
     "loopx/capabilities/agent_turn_recall/core.py",
+    "loopx/capabilities/agent_turn_recall/turn_memory.py",
 }
 
 
@@ -88,6 +90,19 @@ else:
 
 @pytest.mark.skipif(os.environ.get("LOOPX_RECALL_TEST_ENABLED") != "1",
                     reason="requires a disposable Core environment with the matching recall wheel")
+def test_installed_turn_memory_respects_companion_boundary(core_python, task):
+    from tests.capabilities.test_turn_memory_capability import _events
+
+    ready, sync, log = _run_installed_turn_memory(core_python, task)
+    assert ready is True and sync["status"] == "captured"
+    before, after = _events(log)
+    assert (before["operation"], after["operation"]) == ("recall", "capture")
+    assert "squares" in before["content"]["query"]
+    assert after["content"]["outbound"] == "Produced squared integers zero through seven."
+
+
+@pytest.mark.skipif(os.environ.get("LOOPX_RECALL_TEST_ENABLED") != "1",
+                    reason="requires a disposable Core environment with the matching recall wheel")
 def test_installed_core_with_recall_wheel(core_python, task, tmp_path):
     workspace, runtime, registry, arguments = task
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
@@ -98,11 +113,12 @@ core=m.distribution("loopx-core")
 assert recall.version==core.version
 assert f"loopx-core=={core.version}" in recall.requires
 members={str(path) for path in recall.files if str(path).startswith("loopx/")}
-assert members=={"loopx/capabilities/agent_turn_recall/cli.py","loopx/capabilities/agent_turn_recall/core.py"}
+assert members=={f"loopx/capabilities/agent_turn_recall/{name}.py" for name in ("cli","core","turn_memory")}
 assert members.isdisjoint(str(path) for path in core.files)
 assert main(["capability","show","agent-turn-recall","--format","json"])==0
 assert "loopx.capabilities.agent_turn_recall.cli" not in sys.modules
 assert "loopx.capabilities.agent_turn_recall.core" not in sys.modules
+assert "loopx.capabilities.agent_turn_recall.turn_memory" not in sys.modules
 '''
     discovered = subprocess.run([core_python, "-I", "-c", probe], cwd=workspace, env=_environment(core_python),
         capture_output=True, text=True, timeout=45)

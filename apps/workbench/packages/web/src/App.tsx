@@ -521,7 +521,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     setThreads(prev => mergeServerThreads(list, prev, pinnedThreadIds.current));
     setObservedAt(at);
     setThreadsKnown(true);
-    if (keepThreads) rememberThreads(hostId, list, at ?? new Date().toISOString());
+    if (keepThreads && api.ownsLoginCache) rememberThreads(hostId, list, at ?? new Date().toISOString());
   }, setConnection), [api, keepThreads, hostId]);
   useEffect(() => {
     threadFeed.start();
@@ -531,7 +531,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // not flash from text to icons on every switch.
   const [keptMarks] = useState(() => (keepThreads ? cachedAgentMarks(hostId) : null));
   const sidebarAgents = agentsKnown ? agents : keptMarks;
-  useEffect(() => { if (keepThreads && agentsKnown) rememberAgentMarks(hostId, agents); }, [keepThreads, agentsKnown, hostId, agents]);
+  useEffect(() => { if (keepThreads && api.ownsLoginCache && agentsKnown) rememberAgentMarks(hostId, agents); }, [api, keepThreads, agentsKnown, hostId, agents]);
   // Every machine's threads in one list. A device setting, so it stays on as the app starts over
   // on another machine; with no other machine there is nothing to merge.
   const [allHosts, setAllHosts] = useStoredFlag('calli.sidebar.allHosts');
@@ -556,7 +556,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     for (const x of targets.filter((x) => x.online)) {
       new Api(token, '', x.id).agents().then((list) => {
         if (!alive) return;
-        rememberAgentMarks(x.id, list);
+        if (api.ownsLoginCache) rememberAgentMarks(x.id, list);
         update(x.id, (s) => ({ ...s, agents: list }));
       }, () => undefined);
     }
@@ -566,7 +566,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           (list) => {
             if (!alive) return;
             const at = new Date().toISOString();
-            rememberThreads(x.id, list, at);
+            if (api.ownsLoginCache) rememberThreads(x.id, list, at);
             update(x.id, (s) => ({ ...s, state: 'live', at, threads: list }));
           },
           () => { if (alive) update(x.id, (s) => ({ ...s, state: 'failed' })); },
@@ -1169,7 +1169,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     if (cached) setRouterThreadId(current => current ?? cached);
     void api.petRouter().then(router => {
       if (!live) return;
-      rememberRouterThreadId(api.host, router.threadId);
+      if (api.ownsLoginCache) rememberRouterThreadId(api.host, router.threadId);
       setRouterThreadId(router.threadId);
     }).catch(() => undefined);
     return () => { live = false; };
@@ -1733,12 +1733,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
 
   // What a machine said is what its next cold start opens with. Written as it changes, not per
   // event: unchanged answers must not touch storage.
-  useEffect(() => { if (keepThreads && agentsKnown) rememberAgents(hostId, agents); }, [keepThreads, agentsKnown, hostId, agents]);
-  useEffect(() => { if (keepThreads) rememberModels(hostId, modelsByAgent); }, [keepThreads, hostId, modelsByAgent]);
+  useEffect(() => { if (keepThreads && api.ownsLoginCache && agentsKnown) rememberAgents(hostId, agents); }, [api, keepThreads, agentsKnown, hostId, agents]);
+  useEffect(() => { if (keepThreads && api.ownsLoginCache) rememberModels(hostId, modelsByAgent); }, [api, keepThreads, hostId, modelsByAgent]);
   useEffect(() => {
-    if (!keepThreads || selected || !draftAgent) return;
+    if (!keepThreads || !api.ownsLoginCache || selected || !draftAgent) return;
     rememberDraft(hostId, { agent: draftAgent, cwd: draftScratch ? '' : draftCwd, scratch: draftScratch && scratchAvailable });
-  }, [keepThreads, hostId, selected, draftAgent, draftCwd, draftScratch, scratchAvailable]);
+  }, [api, keepThreads, hostId, selected, draftAgent, draftCwd, draftScratch, scratchAvailable]);
 
   const turnStream = useRef<GoalTurnFeed | null>(null);
   const [surfaceChanges, setSurfaceChanges] = useState<{ api: Api; events: Map<string, GoalSurfaceChangedEvent> }>();
@@ -3856,9 +3856,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // person. The team it opens is the lead's own (a member's thread has none to show).
   const overviewTeam = teamShown && coordination?.rootId === selected?.id ? coordination : null;
   const teamNeeds = overviewTeam?.members.filter((member) => memberProgress(member) === 'need').length ?? 0;
+  // Opening a steward needs a second request to read the selected session.
+  // Let it share the managed conversation head start, unless the user asks for the board.
+  const deferStewardSession = Boolean(goalRequest || goalDetailFocus?.api === api && goalDetailFocus.threadId === null);
+  const stewardOpening = useConversationOpening(onSteward && localView && !deferStewardSession && !loopxRead.failure ? api : null);
+  const readingSteward = stewardOpening.pending && !stewardBoardShown;
   const { stewardLedger, reloadGoals } = useStewardLedger(api, token, {
     pendingDirectory: loopxRead.pendingDirectory, reloadDirectory: loopxRead.reload,
-    threadsKnown, opening: opening.pending, onSteward,
+    threadsKnown, opening: onSteward ? readingSteward : opening.pending, onSteward,
     threadCount: threads.length, externalCount: externalSessions.length, externalNonce,
     externalReady: merging || externalState === 'ready' || externalState === 'failed',
   });
@@ -3867,7 +3872,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     settled: false,
     snap: null,
   });
-  const canReadStewardBridge = Boolean(onSteward && !api.demo && token && !loopxRead.failure);
+  const canReadStewardBridge = Boolean(onSteward && !readingSteward && !api.demo && token && !loopxRead.failure);
   useEffect(() => {
     if (!canReadStewardBridge || !token) {
       setStewardBridge({ token: null, settled: false, snap: null });
@@ -3882,14 +3887,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     );
     return () => { active = false; controller.abort(); };
   }, [canReadStewardBridge, token, loopxStatus?.goals.length]);
-  const stewardBridgePending = canReadStewardBridge && (stewardBridge.token !== token || !stewardBridge.settled);
+  const stewardBridgePending = readingSteward || canReadStewardBridge && (stewardBridge.token !== token || !stewardBridge.settled);
   const boundStewardGoalId = stewardBridgePending ? null : resolveBoundStewardGoalId(stewardBridge.snap);
   const stewardMonitorGoal = stewardBridgePending
     ? null
     : resolveStewardMonitorGoal(loopxStatus?.goals ?? [], boundStewardGoalId);
   const stewardSurfaceState = useStewardSurface(
     api && !api.demo ? api : null,
-    onSteward,
+    onSteward && !readingSteward,
     todosKey,
   );
   const stewardWaitingGoals = useMemo(
@@ -4232,7 +4237,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     ] },
     { label: t('settings.account'), entries: [
       ...(demo ? [{ id: 'connect', label: t('connect.connectHub'), icon: IconSignIn, onOpen: () => navigate(askToConnect) }] : [
-        { id: 'access', label: t('access.title'), icon: IconShield, render: () => <AccessSettings localView={localView} token={token} auth={authKind} onReplaced={next => onToken(next)} /> },
+        { id: 'access', label: t('access.title'), icon: IconShield, render: () => <AccessSettings localView={localView} token={token} auth={authKind} loading={authKindRead.loading} onReplaced={next => onToken(next)} /> },
         { id: 'sign-out', label: t('app.signOut'), icon: IconSignOut, onOpen: () => setConfirmSignOut(true) },
       ]),
     ] },
@@ -4451,7 +4456,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           notice={demo && compact ? showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact onConnect={askToConnect} /> : undefined}
           footerNotice={!showcase ? <>
             <PwaInstallPromotion onHelp={() => openSettings('install')} />
-            {authKind?.kind === 'link' && <LinkLoginNotice auth={authKind} onOpenAccess={() => openSettings('access')} />}
+            {authKind?.kind === 'link' && <LinkLoginNotice auth={authKind} onOpenAccess={() => openSettings('access')}
+              localToken={localView ? token : undefined} onReplaced={next => onToken(next)} />}
           </> : undefined}
         />
       </aside>
@@ -4994,7 +5000,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               onDelegationsObserved={onDelegationsObserved}
               token={token}
               failure={loopxRead.failure}
-              deferSessionOpen={Boolean(goalRequest || goalDetailFocus?.api === api && goalDetailFocus.threadId === null)}
+              deferSessionOpen={deferStewardSession}
+              onOpened={stewardOpening.finish}
               api={api}
               ledger={stewardLedger}
               ledgerCapture={stewardLedger ? stewardLedger.ledgerCapture : startupSettings?.ledgerCapture !== false}

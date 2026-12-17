@@ -200,6 +200,7 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
   const fakeLoopx = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
 
   let nowMs = Date.parse('2026-12-02T06:00:00Z');
+  let duringStatus: (() => void) | undefined;
   let coreStatusBehavior: 'ok' | 'fail_500' | 'missing_goal' = 'ok';
   let coreCreateApplyFail = false;
   let coreCalls = 0;
@@ -227,6 +228,7 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     const body = bodyText ? JSON.parse(bodyText) : {};
 
     if (req.url === '/status.json') {
+      duringStatus?.();
       if (coreStatusBehavior === 'fail_500') {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'core_internal_failure', error_code: 'core_down' }));
@@ -393,6 +395,29 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
       .run(task1.threadId, new Date(nowMs + 30_000).toISOString(), new Date(nowMs).toISOString());
     assert.equal(ledger.supervision.status().scheduledRetries.length, 1);
 
+    // An earlier history scan is not a successful task promotion, even on a matching name.
+    const discovered = {
+      goalId: 'scan-goal', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null,
+      workspace: realWorkdir, permission: 'workspace_auto', basis: 'content', source: 'bootstrap',
+    } as const;
+    loopx.bindings.set(task1.threadId!, discovered);
+    const beforeConflict = ledger.dispatch.getTask(task1.id);
+    const callsBeforeConflict = coreCalls;
+    for (const options of [
+      { mode: 'attach', goalId: 'goal-existing-1' },
+      { mode: 'attach', goalId: discovered.goalId, permission: 'read_only' },
+      { mode: 'create' },
+    ] as const) {
+      await assert.rejects(ledger.dispatch.promoteTaskToGoal(task1.id, options),
+        (err: any) => err.status === 409 && err.details?.code === 'task_not_promotable');
+      assert.deepEqual(ledger.dispatch.getTask(task1.id), beforeConflict);
+      assert.deepEqual(ledger.supervision.getTaskGrant(task1.id), grantBefore);
+      assert.equal(ledger.supervision.status().scheduledRetries.length, 1);
+      assert.deepEqual(loopx.binding(task1.threadId!), discovered);
+    }
+    assert.equal(coreCalls, callsBeforeConflict);
+    loopx.bindings.delete(task1.threadId!);
+
     // 1. Core failure during attach -> MUST fence before Core call AND roll back `supervision_fenced = 0` on error!
     activeInspectTaskId = task1.id;
     observedDuringCoreCall = null;
@@ -410,6 +435,17 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     assert.equal(afterFail.supervisionFenced, false, 'fence must roll back to 0 when Core attach fails');
     assert.equal(afterFail.promotedGoalId, null);
     assert.equal(loopx.binding(task1.threadId!), null);
+
+    coreStatusBehavior = 'ok';
+    duringStatus = () => loopx.bindings.set(task1.threadId!, discovered);
+    await assert.rejects(ledger.dispatch.promoteTaskToGoal(task1.id, { mode: 'attach', goalId: 'goal-existing-1' }),
+      (err: any) => err.status === 409 && err.details?.code === 'task_not_promotable');
+    assert.equal(ledger.dispatch.getTask(task1.id)?.supervisionFenced, false);
+    assert.equal(ledger.dispatch.getTask(task1.id)?.promotedGoalId, null);
+    assert.deepEqual(loopx.binding(task1.threadId!), discovered);
+    assert.deepEqual(ledger.supervision.getTaskGrant(task1.id), grantBefore);
+    duringStatus = undefined;
+    loopx.bindings.delete(task1.threadId!);
 
     // 2. Successful attach via HTTP route POST /api/steward/tasks/:taskId/promote-goal!
     coreStatusBehavior = 'ok';
@@ -471,6 +507,14 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
       (err: unknown) => err instanceof Error && /task_already_promoted/.test(err.message),
     );
 
+    // A replay must not return a different Goal's proposal or title with the original id.
+    const original = loopx.binding(task1.threadId!)!;
+    loopx.bindings.set(task1.threadId!, { ...discovered, goalTitle: 'Unrelated' });
+    await assert.rejects(ledger.dispatch.promoteTaskToGoal(task1.id, { mode: 'attach', goalId: original.goalId }),
+      (err: any) => err.status === 409 && err.details?.code === 'task_already_promoted');
+    assert.deepEqual(ledger.dispatch.getTask(task1.id), persisted);
+    loopx.bindings.set(task1.threadId!, original);
+
     // 5. Unix Socket RPC ACL: unauthorized -> 403; mode 'create' -> 403 (must go through human preview/confirm); mode 'attach' -> 200!
     const plan2 = await ledger.dispatch.taskPlan({
       tasks: [{ title: '重构计费汇总', objective: '升级为多日 Goal 持续验证', cwd: workdir, doneWhen: ['回归全绿'] }],
@@ -514,6 +558,63 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     assert.equal(okSockAttach.json.ok, true);
     assert.equal(okSockAttach.json.result.goalId, 'goal-existing-2');
     assert.equal(loopx.binding(taskSock.threadId!)?.goalId, 'goal-existing-2');
+
+    // Simulate an interrupted attach without a create journal. Only the explicit
+    // attachment can finish the handoff. A mere discovery leaves the task local.
+    store.db.prepare('UPDATE steward_tasks SET promoted_goal_id = NULL, promoted_at = NULL WHERE id = ?').run(taskSock.id);
+    store.db.prepare('UPDATE steward_tasks SET supervision_fenced = 1 WHERE id = ?').run(task2.id);
+    loopx.bindings.set(task2.threadId!, discovered);
+    await ledger.dispatch.reconcilePendingPromotions();
+    assert.equal(ledger.dispatch.getTask(taskSock.id)?.promotedGoalId, 'goal-existing-2');
+    assert.equal(ledger.dispatch.getTask(taskSock.id)?.supervisionFenced, true);
+    assert.equal(ledger.dispatch.getTask(task2.id)?.promotedGoalId, null);
+    assert.equal(ledger.dispatch.getTask(task2.id)?.supervisionFenced, false);
+    loopx.bindings.delete(task2.threadId!);
+
+    // A local write can fail after the binding is durable. The handoff must
+    // stay fenced and retryable until the task and grant agree.
+    for (const { failure, recoverOnStartup } of [
+      { failure: 'grant', recoverOnStartup: false },
+      { failure: 'grant', recoverOnStartup: true },
+      { failure: 'handover', recoverOnStartup: false },
+      { failure: 'handover', recoverOnStartup: true },
+    ]) {
+      const plan = await ledger.dispatch.taskPlan({
+        tasks: [{ title: 'Review', objective: 'Check the plan', cwd: workdir, doneWhen: ['Reviewed'] }],
+      });
+      const { id, threadId } = plan.tasks[0]!;
+      await waitFor(() => ledger.dispatch.getTask(id)?.status === 'idle');
+      const grant = ledger.supervision.grantTaskSupervision(id);
+      const attach = () => ledger.dispatch.promoteTaskToGoal(id, { mode: 'attach', goalId: 'goal-existing-2' });
+      manager.autoHandover.setOverride(threadId!, true);
+      const interrupt = failure === 'grant'
+        ? 'BEFORE UPDATE OF revoked_at ON steward_supervision_grants'
+        : "BEFORE INSERT ON hub_settings WHEN NEW.key = 'handover.threads'";
+      store.db.exec(`CREATE TEMP TRIGGER interrupt_promotion ${interrupt}
+        BEGIN SELECT RAISE(ABORT, 'promotion write interrupted'); END`);
+      try {
+        await assert.rejects(attach(), /promotion write interrupted/);
+        assert.equal(ledger.dispatch.getTask(id)?.supervisionFenced, true);
+        await assert.rejects(attach(), /promotion write interrupted/);
+        assert.equal(loopx.binding(threadId!)?.goalId, 'goal-existing-2');
+        assert.equal(ledger.dispatch.getTask(id)?.promotedGoalId, null);
+        assert.equal(ledger.dispatch.getTask(id)?.supervisionFenced, true);
+        assert.deepEqual(ledger.supervision.getTaskGrant(id), grant);
+      } finally {
+        store.db.exec('DROP TRIGGER interrupt_promotion');
+      }
+      if (recoverOnStartup) await ledger.dispatch.reconcilePendingPromotions();
+      else await attach();
+      const recovered = ledger.dispatch.getTask(id)!;
+      assert.equal(recovered.promotedGoalId, 'goal-existing-2');
+      assert.equal(ledger.supervision.getTaskGrant(id)?.revokedReason, 'promoted_to_goal');
+      assert.equal(ledger.supervision.getTaskGrant(id)?.revokedAt, recovered.promotedAt);
+      assert.equal(manager.autoHandover.view(threadId!).override, false);
+      // A replay after completion must respect later settings.
+      manager.autoHandover.setOverride(threadId!, true);
+      assert.equal((await attach()).promotedAt, recovered.promotedAt);
+      assert.equal(manager.autoHandover.view(threadId!).override, true);
+    }
 
     // 6. Mode 'create' via Workbench HTTP endpoint (human confirmation path): invalid permission -> 400; Core apply fail -> rollback; success -> bound!
     const badPermRes = await fetch(`http://127.0.0.1:${httpPort}/api/steward/tasks/${encodeURIComponent(task2.id)}/promote-goal`, {
@@ -1234,6 +1335,12 @@ test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on star
     assert.equal(beforeRestart1.pendingPromotionProposalId, 'proposal-recover-1');
     assert.equal(d1.loopx.binding(task1.threadId!), null);
 
+    // A session discovered after reply loss must not replace the original proposal on disk.
+    d1.loopx.bindings.set(task1.threadId!, {
+      goalId: 'scan-goal', goalAgentId: 'codex', managedAgentId: null, goalInstanceId: null,
+      workspace: realWorkdir, permission: 'read_only', basis: 'content', source: 'bootstrap',
+    });
+
     // Kill daemon 1 and restart daemon 2 on the SAME SQLite data directory while Core still reports `applying` (uncertain).
     await d1.shutdown();
     d1 = null;
@@ -1257,8 +1364,24 @@ test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on star
     assert.equal(d2.ledger.dispatch.getTask(task1.id)?.pendingPromotionProposalId, 'proposal-recover-1');
     assert.equal(previewCalls, 1, 'uncertain retry must never create a duplicate preview');
 
-    // Now Core returns the original applied receipt -> HTTP retry reconciles and completes handoff without creating a duplicate Goal!
+    // A retryable proposal is not permission to apply while the thread is already bound.
+    const committed = proposals.get('proposal-recover-1');
+    proposals.set('proposal-recover-1', { ...committed, status: 'preview_ready', receipt: null });
     getProposalMode = 'normal';
+    await assert.rejects(d2.ledger.dispatch.promoteTaskToGoal(task1.id, { mode: 'create' }),
+      (err: any) => err.status === 503 && err.details?.code === 'task_promotion_reconcile_uncertain');
+    assert.equal(applyCalls, 1);
+    proposals.set('proposal-recover-1', committed);
+
+    // Even a confirmed create cannot overwrite a conflicting binding during recovery.
+    await d2.ledger.dispatch.reconcilePendingPromotions();
+    assert.equal(d2.ledger.dispatch.getTask(task1.id)?.promotedGoalId, null);
+    assert.equal(d2.ledger.dispatch.getTask(task1.id)?.pendingPromotionProposalId, 'proposal-recover-1');
+    assert.equal(d2.ledger.dispatch.getTask(task1.id)?.supervisionFenced, true);
+    assert.equal(d2.loopx.binding(task1.threadId!)?.goalId, 'scan-goal');
+    d2.loopx.bindings.delete(task1.threadId!);
+
+    // Once the conflict clears, retry reconciles the original applied receipt.
     const retryOk1 = await fetch(`http://127.0.0.1:${d2.httpPort}/api/steward/tasks/${encodeURIComponent(task1.id)}/promote-goal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1310,6 +1433,13 @@ test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on star
     assert.equal(d2.ledger.dispatch.getTask(task2.id)?.promotedGoalId, null);
     assert.equal(d2.ledger.dispatch.getTask(task2.id)?.pendingPromotionProposalId, 'proposal-recover-2');
 
+    // Binding persisted before crash, with a later permission reduction.
+    d2.manager.autoHandover.setOverride(task2.threadId!, true);
+    d2.loopx.bindings.set(task2.threadId!, {
+      goalId: 'goal-recovered-2', goalAgentId: 'codex', managedAgentId: 'managed-codex-2', goalInstanceId: 'gi-2',
+      workspace: realWorkdir, permission: 'read_only', basis: 'workbench', source: 'promote_create',
+      proposalId: 'proposal-recover-2',
+    });
     await d2.shutdown();
     d2 = null;
 
@@ -1318,10 +1448,12 @@ test('S4 crash/lost-reply recovery reconciles confirmed Core goal.create on star
     d3 = await bootDaemon();
     await waitFor(() => d3!.ledger.dispatch.getTask(task2.id)?.promotedGoalId === 'goal-recovered-2');
     const autoRecovered = d3.ledger.dispatch.getTask(task2.id)!;
+    assert.equal(d3.manager.autoHandover.view(task2.threadId!).override, false);
     assert.equal(autoRecovered.promotedGoalId, 'goal-recovered-2');
     assert.equal(autoRecovered.supervisionFenced, true);
     assert.equal(autoRecovered.pendingPromotionProposalId, undefined);
     assert.equal(d3.loopx.binding(task2.threadId!)?.goalId, 'goal-recovered-2');
+    assert.equal(d3.loopx.binding(task2.threadId!)?.permission, 'read_only');
     assert.equal(d3.loopx.binding(task2.threadId!)?.proposalId, 'proposal-recover-2');
     assert.equal(d3.ledger.supervision.getTaskGrant(task2.id)?.revokedReason, 'promoted_to_goal');
     assert.equal(previewCalls, 2);
