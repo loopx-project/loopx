@@ -25,6 +25,14 @@ from .event_inbox import (
     settle_lark_event_inbox_material_review,
 )
 from .inbox_reply import read_verified_reply_receipt
+from .joined_chat_speak_policy import (
+    JOINED_CHAT_WILDCARD_ROUTE,
+    consume_dynamic_joined_inbox_ack_pending,
+    has_authorized_pending_joined_message,
+    is_joined_chat_route_key,
+    is_route_authorized_by_session,
+    list_authorized_joined_chat_routes,
+)
 
 
 class LarkInboxConfigUnavailableError(ValueError):
@@ -414,6 +422,19 @@ def _routed_urgency(
         and (allowed_reply_set is None or route_key in allowed_reply_set)
         for route_key, projection in route_projections
     )
+    if not reply_due and allowed_reply_set is not None and (
+        JOINED_CHAT_WILDCARD_ROUTE in allowed_reply_set
+        or any(is_joined_chat_route_key(r) for r in allowed_reply_set)
+    ):
+        for dyn in list_authorized_joined_chat_routes(project=root, config_path=config_path):
+            dyn_key = str(dyn["route_key"])
+            if not is_route_authorized_by_session(dyn_key, allowed_reply_set):
+                continue
+            if has_authorized_pending_joined_message(
+                project=root, inbox_config_path=dyn["event_inbox_config_ref"]
+            ):
+                reply_due = True
+                break
     material_review_due = (
         False
         if defer_material_review_preemption
@@ -487,19 +508,29 @@ def resolve_routed_lark_inbox_config(
     project: str | Path,
     config_path: str | Path,
     message_id: str,
+    include_ack_pending: bool = False,
 ) -> str:
     """Resolve one message to exactly one inbox without exposing route identity."""
 
     if not MESSAGE_ID_PATTERN.fullmatch(str(message_id or "").strip()):
         raise ValueError("routed Lark inbox lookup requires a valid message id")
-    matches = _message_inbox_configs(project, config_path, message_id)
+    matches = _message_inbox_configs(
+        project,
+        config_path,
+        message_id,
+        include_ack_pending=include_ack_pending,
+    )
     if len(matches) != 1:
         raise ValueError("message id must resolve to exactly one configured Lark inbox route")
     return matches[0]
 
 
 def _scan_routed_inbox_matches(
-    project: str | Path, config_path: str | Path, message_id: str
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+    *,
+    include_ack_pending: bool = False,
 ) -> tuple[list[str], int, int]:
     if lark_inbox_config_kind(project=project, config_path=config_path) == "inbox":
         return [str(config_path)], 1, 0
@@ -522,11 +553,69 @@ def _scan_routed_inbox_matches(
             unreadable += 1
         elif state == "readable":
             matches.append(str(route["event_inbox_config_ref"]))
+    seen_refs = set(matches)
+    for dyn in list_authorized_joined_chat_routes(
+        project=project,
+        config_path=config_path,
+        include_ack_pending=include_ack_pending,
+    ):
+        dyn_ref = str(dyn.get("event_inbox_config_ref") or "").strip()
+        if not dyn_ref or dyn_ref in seen_refs:
+            continue
+        policy = str(dyn.get("speak_policy") or "")
+        approved_ids = {
+            str(m)
+            for m in (dyn.get("approved_message_ids") or [])
+            if isinstance(m, str) and m
+        }
+        ack_pending_ids = (
+            {
+                str(m)
+                for m in (dyn.get("ack_pending_message_ids") or [])
+                if isinstance(m, str) and m
+            }
+            if include_ack_pending
+            else set()
+        )
+        if (
+            policy not in {"reply_on_mention", "full_participant"}
+            and message_id not in approved_ids
+            and message_id not in ack_pending_ids
+        ):
+            continue
+        try:
+            dyn_inbox = load_lark_event_inbox_config(project=project, config_path=dyn_ref)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            unreadable += 1
+            continue
+        dyn_inbox_path = dyn_inbox.get("inbox_path")
+        if dyn_inbox_path is None:
+            continue
+        available += 1
+        state, _ = read_captured_material_review_event(
+            dyn_inbox_path / f"{message_id}.json", message_id
+        )
+        if state == "unavailable":
+            unreadable += 1
+        elif state == "readable":
+            seen_refs.add(dyn_ref)
+            matches.append(dyn_ref)
     return matches, available, unreadable
 
 
-def _message_inbox_configs(project: str | Path, config_path: str | Path, message_id: str) -> list[str]:
-    matches, _, unreadable = _scan_routed_inbox_matches(project, config_path, message_id)
+def _message_inbox_configs(
+    project: str | Path,
+    config_path: str | Path,
+    message_id: str,
+    *,
+    include_ack_pending: bool = False,
+) -> list[str]:
+    matches, _, unreadable = _scan_routed_inbox_matches(
+        project,
+        config_path,
+        message_id,
+        include_ack_pending=include_ack_pending,
+    )
     return [] if unreadable else matches
 
 
@@ -578,6 +667,12 @@ def resolve_routed_lark_inbox_route(
         for route in routes
         if str(route["route_key"]) == requested
     ]
+    if not matches and is_joined_chat_route_key(requested):
+        matches = [
+            str(dyn["event_inbox_config_ref"])
+            for dyn in list_authorized_joined_chat_routes(project=project, config_path=config_path)
+            if str(dyn["route_key"]) == requested
+        ]
     if not requested or len(matches) != 1:
         raise ValueError(
             "routed Lark inbox requires exactly one configured route_key"
@@ -608,17 +703,25 @@ def acknowledge_routed_lark_event_inbox(
             project=project,
             config_path=config_path,
             message_id=message_id,
+            include_ack_pending=True,
         )
         grouped.setdefault(route_config, []).append(message_id)
-    receipts = [
-        acknowledge_lark_event_inbox(
+    receipts = []
+    for route_config, values in grouped.items():
+        receipt = acknowledge_lark_event_inbox(
             project=project,
             config_path=route_config,
             message_ids=values,
             execute=execute,
         )
-        for route_config, values in grouped.items()
-    ]
+        receipts.append(receipt)
+        if execute and receipt.get("ok") is True:
+            try:
+                loaded_cfg = load_lark_event_inbox_config(project=project, config_path=route_config)
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                loaded_cfg = None
+            if loaded_cfg is not None:
+                consume_dynamic_joined_inbox_ack_pending(loaded_cfg, source_message_ids=values)
     return {
         "ok": all(receipt.get("ok") is True for receipt in receipts),
         "schema_version": "lark_event_inbox_ack_v1",

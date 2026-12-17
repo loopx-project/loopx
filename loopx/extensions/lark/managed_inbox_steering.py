@@ -47,6 +47,14 @@ from .event_inbox import (
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN
 from .inbox_reply import CommandRunner, _default_runner
+from .joined_chat_speak_policy import (
+    JOINED_CHAT_WILDCARD_ROUTE,
+    is_dynamic_joined_inbox_outbound_allowed,
+    is_joined_inbox_message_idle_eligible,
+    is_joined_chat_route_key,
+    is_route_authorized_by_session,
+    list_authorized_joined_chat_routes,
+)
 from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_caption, private_message_images
 from .private_json import write_private_json_atomic
 from .routed_inbox import resolve_routed_lark_inbox_route
@@ -129,7 +137,7 @@ def _enrolled(service: Any, actor: Mapping[str, Any], route: str) -> dict[str, A
         or row.get("managed_agent_id") != actor["agent_id"]
         or row.get("goal_id") != actor["goal_id"]
         or not route
-        or route not in authorized_continuation_reply_routes(row)
+        or not is_route_authorized_by_session(route, authorized_continuation_reply_routes(row))
     ):
         raise ValueError("managed Goal continuation no longer authorizes this route")
     return row
@@ -429,6 +437,45 @@ def _resolve_route_inbox(
     return registry, runtime, goal, project, ref
 
 
+def _expand_session_reply_routes(
+    service: Any,
+    actor: Mapping[str, Any],
+    routes: tuple[str, ...] | list[str],
+) -> tuple[str, ...]:
+    """Expand any ``joined:*`` wildcard into currently authorized dynamic joined routes."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+    dynamic_keys: list[str] | None = None
+    for route in routes:
+        if route == JOINED_CHAT_WILDCARD_ROUTE:
+            if dynamic_keys is None:
+                dynamic_keys = []
+                try:
+                    registry, _ = native_goal_source(service.controller, actor["goal_id"])
+                    goal, project, _ = resolve_goal_project_route(
+                        registry_path=registry, goal_id=actor["goal_id"]
+                    )
+                    cfg = goal_inbox_config(goal, agent_id=actor["agent_id"])
+                    if cfg:
+                        dynamic_keys = [
+                            str(dyn["route_key"])
+                            for dyn in list_authorized_joined_chat_routes(
+                                project=project, config_path=cfg
+                            )
+                        ]
+                except (OSError, ValueError):
+                    dynamic_keys = []
+            for key in dynamic_keys:
+                if key not in seen:
+                    seen.add(key)
+                    expanded.append(key)
+            continue
+        if route not in seen:
+            seen.add(route)
+            expanded.append(route)
+    return tuple(expanded)
+
+
 def _running_turn_actor(
     session: Mapping[str, Any],
     turn: Mapping[str, Any],
@@ -549,7 +596,7 @@ def steer_running_inbox(
     observations[sid] = (tid, tick + 5, prev_snapshot)
 
     route_targets: list[tuple[str, Path, Path, Mapping[str, Any], Path, str, Path, int]] = []
-    for route in routes:
+    for route in _expand_session_reply_routes(service, actor, routes):
         try:
             resolved = _resolve_route_inbox(service, actor, route)
         except (OSError, ValueError):
@@ -574,10 +621,15 @@ def steer_running_inbox(
         # Use the enrolled route's private pending projection. Old material in any
         # collector page must not crowd a new mention out of the public drain limit.
         _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
+        source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
         rows = inspect_lark_event_inbox(project=project, config_path=ref, limit=0)["items"]
         agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
         for item in rows:
             if not _live_mention(item, route, started, now):
+                continue
+            if is_joined_chat_route_key(route) and not is_dynamic_joined_inbox_outbound_allowed(
+                source_cfg, source_event=item, source_message_id=str(item.get("message_id") or "")
+            ):
                 continue
             current = _enrolled(service, actor, route)
             if current.get("active_turn_id") != tid:
@@ -780,6 +832,12 @@ def deliver_idle_mention(
     runner: CommandRunner | None = None,
 ) -> dict[str, Any] | None:
     """Convert one pending bound-route @mention into a native same-session Turn."""
+    if route == JOINED_CHAT_WILDCARD_ROUTE:
+        for concrete_route in _expand_session_reply_routes(service, actor, (route,)):
+            delivered = deliver_idle_mention(service, actor, concrete_route, runner=runner)
+            if delivered is not None:
+                return delivered
+        return None
     sid = str(actor["session_id"])
     current = _enrolled(service, actor, route)
     try:
@@ -797,13 +855,20 @@ def deliver_idle_mention(
         return None
     registry, runtime, goal, project, ref = resolved
     _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
+    source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
+    is_dynamic = is_joined_chat_route_key(route)
     rows = inspect_lark_event_inbox(project=project, config_path=ref, limit=0)["items"]
     agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
     delivery_root = _managed_delivery_root(service.controller, fallback_runtime=runtime)
     for item in rows:
-        if not _idle_mention(item, route):
+        message_id = str(item.get("message_id") or "")
+        if is_dynamic:
+            if not message_id or not is_joined_inbox_message_idle_eligible(
+                source_cfg, item, route=route
+            ):
+                continue
+        elif not _idle_mention(item, route):
             continue
-        message_id = str(item["message_id"])
         ingress = _mention_ingress_id(route, message_id)
         existing_turn = service.store.turn_for_client(sid, ingress)
         existing_receipt = service.store.steering_receipt(sid, ingress)
@@ -1107,7 +1172,7 @@ def finalize_managed_inbox_mention_turn(
                 continue
             route = str(entry.get("route") or "")
             message_id = str(entry.get("message_id") or "")
-            if not route or route not in authorized_routes or not message_id:
+            if not route or not is_route_authorized_by_session(route, authorized_routes) or not message_id:
                 continue
             project = Path(str(entry.get("project") or ""))
             config_path = Path(str(entry.get("config_path") or ""))

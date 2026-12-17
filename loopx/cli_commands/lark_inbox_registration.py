@@ -310,6 +310,15 @@ def register_lark_inbox_commands(
     speak_reg.add_argument("--agent-id", required=True)
     speak_reg.add_argument("--reason")
     speak_reg.add_argument("--execute", action="store_true")
+    speak_cards = sub.add_parser(
+        "speak-cards",
+        help="Render Lark Interactive Approval Cards for pending Speak-Grant requests.",
+    )
+    add_subcommand_format(speak_cards)
+    speak_cards.add_argument("--project", default=".")
+    speak_cards.add_argument("--config", required=True)
+    speak_cards.add_argument("--only-unnotified", action="store_true")
+    speak_cards.add_argument("--execute", action="store_true")
     card_templates = sub.add_parser(
         "card-templates",
         help="List, describe, or render built-in preset Lark interactive card templates.",

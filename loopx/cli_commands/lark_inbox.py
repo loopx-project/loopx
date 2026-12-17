@@ -45,6 +45,7 @@ _LAZY_HOST_EXPORTS = {
     "cli_request_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
     "cli_decide_joined_chat_speak_grant": "loopx.extensions.lark.joined_chat_speak_policy",
     "cli_register_agent_created_joined_chat": "loopx.extensions.lark.joined_chat_speak_policy",
+    "cli_render_speak_grant_cards": "loopx.extensions.lark.joined_chat_speak_policy",
     "catch_up_lark_group_history": "loopx.extensions.lark.group_history",
     "complete_lark_event_inbox_reactions": "loopx.extensions.lark.inbox_reactions",
     "mark_lark_event_inbox_processing": "loopx.extensions.lark.inbox_reactions",
@@ -875,6 +876,13 @@ def handle_lark_inbox_command(
                 chat_id=args.chat_id,
                 agent_id=args.agent_id,
                 reason=args.reason,
+                execute=args.execute,
+            )
+        elif args.lark_inbox_command == "speak-cards":
+            payload = _host_export("cli_render_speak_grant_cards")(
+                project=args.project,
+                config_path=args.config,
+                only_unnotified=args.only_unnotified,
                 execute=args.execute,
             )
         else:
