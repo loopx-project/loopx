@@ -172,8 +172,8 @@ function fakeCore(t: TestContext, hooks: Partial<Record<Reply, () => void>> = {}
   return { calls, store };
 }
 
-function dispatch() {
-  return dispatchInlineTask({ token: undefined, binding: binding(), text: '补齐截图', signal: new AbortController().signal });
+function dispatch(text = '补齐截图') {
+  return dispatchInlineTask({ token: undefined, binding: binding(), text, signal: new AbortController().signal });
 }
 
 test('one dispatch creates and assigns a Todo, then submits its managed task turn', async t => {
@@ -221,6 +221,23 @@ for (const [pending, sent, kept] of [
     assert.equal(store.size, kept, 'only a Todo that was created keeps a retry record');
   });
 }
+
+test('unavailable browser storage still cannot duplicate a Todo on same-page retry', async t => {
+  const text = `storage-down-${Date.now()}`;
+  let failFirstPost = true;
+  const { calls } = fakeCore(t, { nativePost: () => {
+    if (failFirstPost) { failFirstPost = false; throw new Error('network response lost'); }
+  } });
+  globalThis.sessionStorage.getItem = () => { throw new Error('storage blocked'); };
+  globalThis.sessionStorage.setItem = () => { throw new Error('storage blocked'); };
+
+  await assert.rejects(dispatch(text), /network response lost/);
+  const result = await dispatch(text);
+  assert.equal(result.todoId, 'todo-1');
+  assert.equal(calls.filter(call => call.url.endsWith('/api/chat/todo/dry-run')).length, 1);
+  assert.equal(calls.filter(call => call.url.endsWith('/api/chat/todo/apply')).length, 1);
+  assert.equal(calls.filter(call => call.url.includes('/native-turn') && call.method === 'POST').length, 2);
+});
 
 test('a retry record stays with its machine, Goal instance and conversation', async t => {
   setLoopxHostId('host-a');

@@ -99,25 +99,47 @@ function pendingKey(hostId: string | null, target: OriginalConversation): string
   ]);
 }
 
+function validPending(value: Partial<PendingAttempt> | undefined | null, text: string): PendingAttempt | null {
+  if (!value || value.text !== text || typeof value.todo !== 'string' || !value.todo
+    || typeof value.operation !== 'string' || !/^[\w.:-]{1,100}$/.test(value.operation)) return null;
+  return { text, todo: value.todo, operation: value.operation };
+}
+
+// A blocked or full sessionStorage must not make an uncertain native-turn response create a second
+// Todo when the user retries in this page. Keep the fallback per Storage object so separate test
+// browser contexts do not inherit attempts; reload recovery still depends on sessionStorage.
+const memoryPending = new WeakMap<object, { failed: boolean; attempts: Map<string, PendingAttempt> }>();
+function memoryForCurrentStorage() {
+  const storage = sessionStorage;
+  let memory = memoryPending.get(storage);
+  if (!memory) {
+    memory = { failed: false, attempts: new Map() };
+    memoryPending.set(storage, memory);
+  }
+  return memory;
+}
+
 function readPending(key: string, text: string): PendingAttempt | null {
+  const memory = memoryForCurrentStorage();
   try {
     const raw = sessionStorage.getItem(key);
-    if (!raw) return null;
-    const value = JSON.parse(raw) as Partial<PendingAttempt>;
-    if (value.text !== text || typeof value.todo !== 'string' || !value.todo
-      || typeof value.operation !== 'string' || !/^[\w.:-]{1,100}$/.test(value.operation)) return null;
-    return { text, todo: value.todo, operation: value.operation };
+    if (raw) return validPending(JSON.parse(raw) as Partial<PendingAttempt>, text);
+    if (!memory.failed) return null;
   } catch {
-    return null;
+    memory.failed = true;
   }
+  return validPending(memory.attempts.get(key), text);
 }
 
 function writePending(key: string, attempt: PendingAttempt | null): void {
+  const memory = memoryForCurrentStorage();
+  if (attempt) memory.attempts.set(key, attempt);
+  else memory.attempts.delete(key);
   try {
     if (attempt) sessionStorage.setItem(key, JSON.stringify(attempt));
     else sessionStorage.removeItem(key);
   } catch {
-    // The in-flight attempt still works without reload recovery when storage is unavailable.
+    memory.failed = true;
   }
 }
 
