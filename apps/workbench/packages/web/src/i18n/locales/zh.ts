@@ -5245,8 +5245,12 @@ export const zh = {
   'loopx.research.timeline.proxySignalLabel': '本地/代理观测指标',
   'loopx.research.timeline.nativeYardstickLabel': '原生标尺结果',
   'loopx.research.timeline.budgetShareLabel': '执行耗时与预算占比',
-  'loopx.research.timeline.budgetShareValue': (elapsed: number, limit: number, pct: number, method: string, stopReason: string) =>
-    `${elapsed}s / ${limit}s（预算占比 ${pct}%）· 方法 ${method} · 结束原因 ${stopReason}`,
+  'loopx.research.timeline.budgetShareValue': (elapsed: string, limit: string, pct: number | null, method: string, stopReason: string) =>
+    `${elapsed} / ${limit}${pct === null ? '' : `（预算占比 ${pct}%）`} · 方法 ${method} · 结束原因 ${stopReason}`,
+  'loopx.research.timeline.executionDetails': '执行详情',
+  'loopx.research.timeline.plannedMethod': (value: string) => `计划方法 · ${value}`,
+  'loopx.research.timeline.iterations': (value: string) => `迭代次数 · ${value}`,
+  'loopx.research.timeline.resultRef': (value: string) => `结果 · ${value}`,
   'loopx.research.timeline.nextDecisionLabel': '下一步计算选择',
   'loopx.research.timeline.nextDecisionValue': (method: string, costBound: string, reason: string) =>
     `${method}（成本上限 ${costBound}）· ${reason}`,
