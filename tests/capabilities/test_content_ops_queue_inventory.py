@@ -101,6 +101,106 @@ def test_normalize_legacy_item_rejects_missing_identity_or_unknown_schema() -> N
             {"item_id": "ops-missing-ts", "created_at": "not-a-timestamp"}
         )
 
+    with pytest.raises(ValueError, match="content_digest must use"):
+        normalize_legacy_content_ops_item(
+            {
+                "item_id": "ops-bad-digest",
+                "created_at": "2026-12-10T00:00:00Z",
+                "content_digest": "not-a-sha256",
+            }
+        )
+
+    with pytest.raises(ValueError, match="item_kind must be one of"):
+        normalize_legacy_content_ops_item(
+            {
+                "item_id": "ops-bad-kind",
+                "created_at": "2026-12-10T00:00:00Z",
+                "item_kind": "newsletter",
+            }
+        )
+
+    with pytest.raises(ValueError, match="updated_at must not precede created_at"):
+        normalize_legacy_content_ops_item(
+            {
+                "item_id": "ops-bad-updated",
+                "created_at": "2026-12-10T05:00:00Z",
+                "updated_at": "2026-12-10T04:00:00Z",
+            }
+        )
+
+    with pytest.raises(ValueError, match="cannot enable autopublish_allowed"):
+        normalize_legacy_content_ops_item(
+            {
+                "item_id": "ops-autopub",
+                "created_at": "2026-12-10T05:00:00Z",
+                "autopublish_allowed": True,
+            }
+        )
+
+
+def test_bare_content_digest_parity_and_token_boundary_item_kind(tmp_path: Path) -> None:
+    # Substring 'particle' must NOT misclassify as 'article'
+    particle_res = normalize_legacy_content_ops_item(
+        {
+            "item_id": "particle",
+            "channel": "web",
+            "created_at": "2026-12-10T00:00:00Z",
+        }
+    )
+    assert particle_res["item"]["item_kind"] == "post"
+
+    # Paired CLI regression: bare 64-hex content_digest values must preserve distinct digests
+    # and match prefixed sha256:<hex> identically.
+    one_in = tmp_path / "one.json"
+    two_in = tmp_path / "two.json"
+    prefixed_in = tmp_path / "prefixed.json"
+    base_fields = {
+        "item_id": "q1",
+        "content_ref": "draft:q1",
+        "channel": "web",
+        "created_at": "2026-12-10T00:00:00Z",
+    }
+    one_in.write_text(json.dumps({**base_fields, "content_digest": "a" * 64}), encoding="utf-8")
+    two_in.write_text(json.dumps({**base_fields, "content_digest": "b" * 64}), encoding="utf-8")
+    prefixed_in.write_text(json.dumps({**base_fields, "content_digest": "sha256:" + "A" * 64}), encoding="utf-8")
+
+    def run_norm(src: Path, name: str) -> dict[str, object]:
+        out_item = tmp_path / f"{name}.item.json"
+        out_side = tmp_path / f"{name}.side.json"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "content-ops",
+                "item-normalize",
+                "--input-json",
+                str(src),
+                "--output-item-json",
+                str(out_item),
+                "--sidecar-json",
+                str(out_side),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        parsed = json.loads(out_item.read_text(encoding="utf-8"))
+        assert isinstance(parsed, dict)
+        return parsed
+
+    item_one = run_norm(one_in, "one")
+    item_two = run_norm(two_in, "two")
+    item_prefixed = run_norm(prefixed_in, "prefixed")
+
+    assert item_one["content_digest"] == "sha256:" + "a" * 64
+    assert item_two["content_digest"] == "sha256:" + "b" * 64
+    assert item_one["content_digest"] != item_two["content_digest"]
+    assert item_one == item_prefixed
+
 
 def test_queue_inventory_distinguishes_canonical_legacy_and_invalid_items(
     tmp_path: Path,

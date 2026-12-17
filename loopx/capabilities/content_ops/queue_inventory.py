@@ -28,6 +28,7 @@ CONTENT_OPS_ITEM_NORMALIZATION_PACKET_SCHEMA_VERSION = "content_ops_item_normali
 
 _MAX_ITEM_FILE_BYTES = 256 * 1024
 _RAW_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/(\d+)/?$")
 _UNSAFE_TOKEN_CHARS_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 
@@ -125,16 +126,25 @@ def _derive_legacy_content_ref(record: Mapping[str, Any], item_id: str) -> str:
     return _sanitize_opaque_token(f"legacy-intake:{item_id}", f"ref-{item_id}")
 
 
+def _normalize_digest_field(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must use sha256:<64 hex> or bare 64-char hex")
+    candidate = value.strip().lower()
+    if candidate.startswith("sha256:"):
+        raw_hex = candidate[7:]
+        if _RAW_SHA256_HEX_RE.fullmatch(raw_hex):
+            return f"sha256:{raw_hex}"
+    elif _RAW_SHA256_HEX_RE.fullmatch(candidate):
+        return f"sha256:{candidate}"
+    raise ValueError(f"{field} must use sha256:<64 hex> or bare 64-char hex")
+
+
 def _derive_legacy_digest(record: Mapping[str, Any], *, item_id: str, content_ref: str, created_at: str) -> str:
-    explicit = record.get("content_digest")
-    if isinstance(explicit, str) and explicit.strip().startswith("sha256:"):
-        candidate = explicit.strip()
-        if _RAW_SHA256_HEX_RE.fullmatch(candidate[7:]):
-            return candidate
+    if record.get("content_digest") is not None:
+        return _normalize_digest_field(record["content_digest"], "content_digest")
     for hex_key in ("draft_sha256", "source_sha256"):
-        raw_hex = record.get(hex_key)
-        if isinstance(raw_hex, str) and _RAW_SHA256_HEX_RE.fullmatch(raw_hex.strip().lower()):
-            return f"sha256:{raw_hex.strip().lower()}"
+        if record.get(hex_key) is not None:
+            return _normalize_digest_field(record[hex_key], hex_key)
     anchor = json.dumps(
         {"item_id": item_id, "content_ref": content_ref, "created_at": created_at},
         ensure_ascii=True,
@@ -145,11 +155,13 @@ def _derive_legacy_digest(record: Mapping[str, Any], *, item_id: str, content_re
 
 
 def _derive_legacy_item_kind(record: Mapping[str, Any], *, item_id: str, channel: str) -> str:
-    explicit = record.get("item_kind")
-    if isinstance(explicit, str) and explicit.strip() in ALLOWED_ITEM_KINDS:
-        return explicit.strip()
-    hint = f"{item_id} {channel} {record.get('status', '')}".lower()
-    if "article" in hint or "essay" in hint or "longform" in hint:
+    raw_kind = record.get("item_kind")
+    if raw_kind is not None:
+        if not isinstance(raw_kind, str) or raw_kind.strip() not in ALLOWED_ITEM_KINDS:
+            raise ValueError(f"item_kind must be one of {sorted(ALLOWED_ITEM_KINDS)}")
+        return raw_kind.strip()
+    tokens = {tok for tok in _TOKEN_SPLIT_RE.split(f"{item_id} {channel}".lower()) if tok}
+    if tokens & {"article", "essay", "longform"}:
         return "article"
     return "post"
 
@@ -157,10 +169,11 @@ def _derive_legacy_item_kind(record: Mapping[str, Any], *, item_id: str, channel
 def _derive_legacy_source_refs(record: Mapping[str, Any]) -> list[str]:
     refs: list[str] = []
     raw_refs = record.get("source_refs")
-    if isinstance(raw_refs, list):
+    if raw_refs is not None:
+        if not isinstance(raw_refs, list) or any(not isinstance(entry, str) or not entry.strip() for entry in raw_refs):
+            raise ValueError("source_refs must be a list of non-empty strings")
         for entry in raw_refs:
-            if isinstance(entry, str) and entry.strip():
-                refs.append(_sanitize_opaque_token(entry, "source-ref"))
+            refs.append(_sanitize_opaque_token(entry, "source-ref"))
     req_id = record.get("source_request_id")
     if isinstance(req_id, str) and req_id.strip():
         refs.append(_sanitize_opaque_token(f"request:{req_id.strip()[:48]}", "request-ref"))
@@ -209,6 +222,9 @@ def normalize_legacy_content_ops_item(
     if raw_record.get("schema_version") is not None:
         raise ValueError("unsupported content item schema_version")
 
+    if raw_record.get("autopublish_allowed") is not None and raw_record.get("autopublish_allowed") is not False:
+        raise ValueError("legacy intake item cannot enable autopublish_allowed")
+
     raw_id = raw_record.get("item_id") or fallback_stem
     if not isinstance(raw_id, str) or not raw_id.strip():
         raise ValueError("legacy intake item requires item_id or fallback_stem")
@@ -245,8 +261,9 @@ def normalize_legacy_content_ops_item(
     raw_updated = raw_record.get("updated_at")
     if raw_updated is not None:
         updated_at = _timestamp(raw_updated, "updated_at")
-        if _timestamp_value(updated_at, "updated_at") >= _timestamp_value(created_at, "created_at"):
-            canonical["updated_at"] = updated_at
+        if _timestamp_value(updated_at, "updated_at") < _timestamp_value(created_at, "created_at"):
+            raise ValueError("updated_at must not precede created_at")
+        canonical["updated_at"] = updated_at
     _require_item(canonical)
 
     promoted_keys = {"item_id", "item_kind", "channel", "content_digest", "content_ref", "source_refs", "created_at", "updated_at", "autopublish_allowed"}
