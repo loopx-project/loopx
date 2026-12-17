@@ -169,6 +169,13 @@ def install_extension(
     }
 
 
+def _installed_entry(state: Mapping[str, object], extension_id: str) -> dict[str, object]:
+    entry = _extensions_dict(state).get(extension_id)
+    if not isinstance(entry, dict):
+        raise ValueError(f"extension `{extension_id}` is not installed")
+    return entry
+
+
 def enable_extension(
     extension_id: str,
     *,
@@ -177,9 +184,7 @@ def enable_extension(
 ) -> dict[str, object]:
     path = Path(state_file).expanduser()
     state = _read_state(path)
-    entry = _extensions_dict(state).get(extension_id)
-    if not isinstance(entry, dict):
-        raise ValueError(f"extension `{extension_id}` is not installed")
+    entry = _installed_entry(state, extension_id)
     active_revision, snapshot, manifest = _active_snapshot_and_manifest(entry)
     already_enabled = bool(entry.get("enabled"))
     incompatibility = _manifest_incompatibility(entry, manifest)
@@ -242,9 +247,7 @@ def disable_extension(
     lock = exclusive_file_lock(path) if execute else nullcontext()
     with lock:
         state = _read_state(path)
-        entry = _extensions_dict(state).get(extension_id)
-        if not isinstance(entry, dict):
-            raise ValueError(f"extension `{extension_id}` is not installed")
+        entry = _installed_entry(state, extension_id)
         changed = bool(entry.get("enabled"))
         if execute and changed:
             entry["enabled"] = False
@@ -262,6 +265,36 @@ def disable_extension(
     }
 
 
+def uninstall_extension(
+    extension_id: str, *, state_file: str | Path, execute: bool = False,
+) -> dict[str, object]:
+    """Remove one registration without executing the provider or touching its files."""
+    path = Path(state_file).expanduser()
+    with exclusive_file_lock(path) if execute else nullcontext():
+        state = _read_state(path)
+        entry = _installed_entry(state, extension_id)
+        if entry.get("enabled") is not False:
+            raise ValueError(f"disable extension `{extension_id}` before uninstalling it")
+        revision = entry.get("active_revision")
+        if entry.get("id") != extension_id or not isinstance(revision, str) or not revision:
+            raise ValueError("invalid extension registration")
+        _entry_for_revision(entry, revision)
+        if execute:
+            del _extensions_dict(state)[extension_id]
+            _write_state(path, state)
+    return {
+        "ok": True,
+        "schema_version": EXTENSION_OPERATION_SCHEMA_VERSION,
+        "operation": "uninstall",
+        "extension_id": extension_id,
+        "revision": revision,
+        "dry_run": not execute,
+        "changed": execute,
+        "would_change": True,
+        "installed": not execute,
+    }
+
+
 def rollback_extension(
     extension_id: str,
     *,
@@ -270,9 +303,7 @@ def rollback_extension(
 ) -> dict[str, object]:
     path = Path(state_file).expanduser()
     state = _read_state(path)
-    entry = _extensions_dict(state).get(extension_id)
-    if not isinstance(entry, dict):
-        raise ValueError(f"extension `{extension_id}` is not installed")
+    entry = _installed_entry(state, extension_id)
     target_revision = str(entry.get("rollback_revision") or "")
     if not target_revision:
         raise ValueError(f"extension `{extension_id}` has no rollback revision")
@@ -415,9 +446,7 @@ def doctor_installed_extension(
 ) -> dict[str, object]:
     path = Path(state_file).expanduser()
     state = _read_state(path)
-    entry = _extensions_dict(state).get(extension_id)
-    if not isinstance(entry, dict):
-        raise ValueError(f"extension `{extension_id}` is not installed")
+    entry = _installed_entry(state, extension_id)
     if not entry.get("enabled"):
         return {
             "ok": True,

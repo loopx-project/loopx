@@ -79,6 +79,19 @@ def attach_turn_context(
     registrations: list[TurnContextHookRegistration] = [memory]
     if anti_entropy.readback_slots:
         registrations.append(anti_entropy)
+    if runtime_root is not None:
+        from .turn_memory.hooks import turn_memory_context_registration
+
+        tm_hook = turn_memory_context_registration(
+            registry_path=registry_path,
+            turn_instance_id=turn_instance_id,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            decision=decision,
+        )
+        if tm_hook is not None:
+            registrations.append(tm_hook)
     resolved_runtime_root: Path | None = None
     if resolved_strategy.get("mode") == "auto" or (
         isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True
@@ -158,6 +171,17 @@ def configured_post_settlement(
     )
     if memory_reg is not None:
         registrations.append(memory_reg)
+    if runtime_root is not None:
+        from .turn_memory.hooks import turn_memory_settlement_registration
+
+        tm_reg = turn_memory_settlement_registration(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+        )
+        if tm_reg is not None:
+            registrations.append(tm_reg)
     resolved_runtime_root: Path | None = None
     if resolved_strategy.get("mode") == "auto" or (
         isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True

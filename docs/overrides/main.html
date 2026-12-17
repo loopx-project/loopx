@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+
+{% block extrahead %}
+  {{ super() }}
+  {% set social_title = (page.title | striptags ~ " · " ~ config.site_name) if (page and page.title and not page.is_homepage) else config.site_name %}
+  {% set social_description = (page.meta.description if (page and page.meta and page.meta.description) else config.site_description) or "" %}
+  {% set social_url = page.canonical_url if (page and page.canonical_url) else config.site_url %}
+  {% set social_image = "https://loopx-project.github.io/loopx/social-preview.png" %}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{{ config.site_name | e }}">
+  <meta property="og:title" content="{{ social_title | e }}">
+  {% if social_description %}
+  <meta property="og:description" content="{{ social_description | e }}">
+  {% endif %}
+  {% if social_url %}
+  <meta property="og:url" content="{{ social_url | e }}">
+  {% endif %}
+  <meta property="og:image" content="{{ social_image }}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="LoopX — Open, local-first stateful control plane for long-running AI agents">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{{ social_title | e }}">
+  {% if social_description %}
+  <meta name="twitter:description" content="{{ social_description | e }}">
+  {% endif %}
+  <meta name="twitter:image" content="{{ social_image }}">
+{% endblock %}

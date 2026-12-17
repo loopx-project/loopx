@@ -57,7 +57,11 @@ test('link login verifies only the selected value, preserves manual login and dr
   });
   const render = (auth: AuthKind | null, localView = true, token = 'current') =>
     React.createElement(AccessSettings, { auth, token, localView, onReplaced: (next: string) => replaced.push(next) });
-  await act(async () => { ui = create(render(null)); });
+  await act(async () => { ui = create(React.cloneElement(render(null), { loading: true })); });
+  assert.deepEqual(ui.root.findByProps({ role: 'status' }).children, [t('access.verifying')]);
+  assert.equal(ui.root.findAllByType('button').length, 0);
+  await act(async () => ui.update(render(null)));
+  assert.deepEqual(ui.root.findByProps({ role: 'status' }).children, [t('access.currentUnknown')]);
   assert.equal(ui.root.findAllByType('button').length, 0);
   await act(async () => ui.update(render(link, false)));
   assert.equal(ui.root.findAllByProps({ type: 'file' }).length, 0);

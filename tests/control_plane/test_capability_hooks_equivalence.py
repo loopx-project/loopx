@@ -21,6 +21,7 @@ from loopx.canary.maintainability_ratchet import (
     collect_oversized_decision_functions,
     module_metrics,
 )
+from loopx.control_plane.collaboration.goal_instance_scope import observe_collaboration_goal
 from loopx.cli_commands.lark_inbox import dispatch_goal_lark_turn_start_hooks
 from loopx.cli_commands.quota_should_run import dispatch_quota_turn_start_hooks
 from loopx.control_plane.capability_hooks import (
@@ -580,6 +581,10 @@ def test_quota_turn_start_hooks_avoid_redundant_registry_reads_and_stale_cache(
             "agent-invalidated"
         )
         registry.write_text(json.dumps(updated3), encoding="utf-8")
+        # Another process changed membership without invalidating our hook scope.
+        with pytest.raises(ValueError, match="Goal changed during observation"):
+            with observe_collaboration_goal(registry, goal_id=GOAL_ID, agents=(AGENT_ID,)) as scope:
+                assert "agent-invalidated" not in scope.goal["coordination"]["registered_agents"]
         invalidate_hook_registry_snapshot(registry)
         second_agents = agent_registry.registered_agent_ids_from_registry(
             registry, GOAL_ID

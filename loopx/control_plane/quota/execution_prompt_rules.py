@@ -83,7 +83,7 @@ def outer_executor_effect_boundary_rule(owner: str = "the outer Turn executor") 
     """Align managed Turn LoopX CLI autonomy with `loopx quota` while reconciling outer settlement."""
     return (
         "Within Goal authority, you may use available LoopX CLI state commands directly "
-        "(todo, lark-inbox, project refresh-state), aligned with loopx quota mode. "
+        "(todo add/update/claim/complete, lark-inbox, project refresh-state), aligned with loopx quota mode. "
         f"When {owner} reconciles Turn settlement, avoid duplicate spend and scheduler ack/fail."
     )
 

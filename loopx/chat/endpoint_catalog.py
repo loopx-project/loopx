@@ -63,6 +63,12 @@ OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS: frozenset[str] = frozenset(
 )
 
 
+def _handoff_access(minimum: str, *additional: str) -> dict[str, Any]:
+    """The minimum and supported modes of the managed transport, not a grant to a Task."""
+    return {"managed_handoff_supported": True, "managed_handoff_permission": minimum,
+            "managed_handoff_permissions": [minimum, *additional], "supports_turn_precondition": True}
+
+
 def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, Any]]:
     """Live PATH-probed capability rows for additional built-in OAR CLI runtimes."""
     rows: list[dict[str, Any]] = []
@@ -83,6 +89,7 @@ def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, A
                 "oar_runtime_id": spec["runtime_id"],
                 **readiness,
                 "executable_installed": executable_installed,
+                **(_handoff_access("unrestricted_explicit") if spec["agent_id"] in OAR_MANAGED_UNRESTRICTED_AGENT_IDS else {}),
                 "managed_unrestricted_available": bool(
                     executable_installed and spec["agent_id"] in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
                 ),
@@ -202,6 +209,7 @@ def builtin_chat_endpoints(
             "agent_id": "codex",
             "display_name": "Codex",
             "adapter_kind": "codex_app_server",
+            **_handoff_access("workspace_write"),
             **_executable_readiness(codex_bin),
             "streaming": True,
             "resume": True,
