@@ -10,6 +10,42 @@ import shlex
 from typing import Any, overload
 
 from ...control_plane.effect_runtime import effect_runtime_request_scope
+from .profile import expand_decision_context_path
+
+_HOOK_FLAG_NAMES = {
+    "execute": "--execute",
+    "profile": "--profile",
+    "cursor_state": "--cursor-state",
+    "spool": "--spool",
+    "mode": "--mode",
+    "expected_revision": "--expected-revision",
+    "operation_id": "--operation-id",
+    "after_cursor": "--after-cursor",
+    "observed_at": "--observed-at",
+}
+
+_DISALLOWED_HOOK_FLAGS: dict[str, tuple[str, ...]] = {
+    "read": (
+        "execute", "profile", "cursor_state", "spool", "mode",
+        "expected_revision", "operation_id", "after_cursor", "observed_at",
+    ),
+    "history": (
+        "execute", "profile", "cursor_state", "spool", "mode",
+        "expected_revision", "operation_id", "observed_at",
+    ),
+    "turn-context": (
+        "execute", "profile", "cursor_state", "spool", "mode",
+        "expected_revision", "operation_id", "after_cursor",
+    ),
+    "unbind": ("profile", "cursor_state", "spool", "mode", "after_cursor", "observed_at"),
+    "bind": ("after_cursor", "observed_at"),
+}
+
+
+def _require_hook_text(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{label} must be a non-empty string")
+    return value.strip()
 
 DECISION_CONTEXT_TURN_HOOK_ID = "decision_context.turn_context"
 DECISION_CONTEXT_HOOK_CAPABILITY_ID = "decision-context"
@@ -31,15 +67,19 @@ def _goal_scope_fields(
         raise ValueError(
             "Decision Context hook requires a registered Goal with a project and state file"
         )
-    project = Path(str(goal["repo"])).expanduser()
+    project = expand_decision_context_path(str(goal["repo"]), label="goal repo")
+    state_file = _require_hook_text(str(goal["state_file"]), "goal state_file")
     if not project.is_absolute():
         project = registry_project_root(registry_path) / project
-    owner = (project / str(goal["state_file"])).resolve()
+    owner = (project / state_file).resolve()
+    resolved_runtime_root = expand_decision_context_path(
+        runtime_root, label="runtime_root"
+    ).resolve()
     return {
         "schema_version": "decision_context_hook_request_v1",
         "goal_state_ref": str(owner),
         "goal_instance_id": goal.get("goal_instance_id"),
-        "runtime_root": str(runtime_root.expanduser().resolve()),
+        "runtime_root": str(resolved_runtime_root),
         "goal_id": goal_id,
         "agent_id": agent_id,
         "registered_agents": registered_agent_ids_for_goal(goal),
@@ -713,7 +753,7 @@ def register_decision_context_hook_commands(
     parser.add_argument(
         "--mode",
         choices=["prepare_evidence", "source_manifest", "capture_status"],
-        default="prepare_evidence",
+        default=None,
         help="Read-only turn-start observation mode for an active binding.",
     )
     parser.add_argument(
@@ -740,13 +780,25 @@ def handle_decision_context_hook(
     runtime_root: Path,
 ) -> dict[str, Any]:
     action = str(args.decision_context_hook_action)
+    for attr in _DISALLOWED_HOOK_FLAGS.get(action, ()):
+        value = getattr(args, attr, None)
+        if (attr == "execute" and bool(value)) or (attr != "execute" and value is not None):
+            raise ValueError(f"{_HOOK_FLAG_NAMES[attr]} is not valid for hook {action}")
+    goal_id = _require_hook_text(args.goal_id, "--goal-id")
+    agent_id = _require_hook_text(args.agent_id, "--agent-id")
     if action == "turn-context":
+        raw_observed = getattr(args, "observed_at", None)
+        observed_at = (
+            _require_hook_text(raw_observed, "--observed-at")
+            if raw_observed is not None
+            else None
+        )
         return read_decision_context_turn_context(
             registry_path=registry_path,
             runtime_root=runtime_root,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            observed_at=getattr(args, "observed_at", None),
+            goal_id=goal_id,
+            agent_id=agent_id,
+            observed_at=observed_at,
         )
     fields: dict[str, Any] = {"execute": bool(args.execute)}
     if action in {"bind", "unbind"}:
@@ -755,22 +807,27 @@ def handle_decision_context_hook(
                 "read hook binding first, then pass --expected-revision "
                 "(or 'none' for an empty store)"
             )
-        if not str(args.operation_id or "").strip():
+        expected_revision = _require_hook_text(
+            args.expected_revision, "--expected-revision"
+        )
+        if not isinstance(args.operation_id, str) or not args.operation_id.strip() or "\x00" in args.operation_id:
             raise ValueError("--operation-id is required for bind and unbind")
         fields["expected_revision"] = (
-            None if args.expected_revision == "none" else args.expected_revision
+            None if expected_revision == "none" else expected_revision
         )
-        fields["operation_id"] = str(args.operation_id).strip()
+        fields["operation_id"] = args.operation_id.strip()
         fields["source_kind"] = "operator_configuration"
     if action == "bind":
         from .profile import resolve_decision_context_activation
 
-        if not str(args.profile or "").strip():
+        if args.profile is None:
             raise ValueError("--profile is required for bind")
-        profile_path = Path(str(args.profile)).expanduser().resolve()
+        profile_path = expand_decision_context_path(
+            args.profile, label="--profile"
+        ).resolve()
         activation, _ = resolve_decision_context_activation(
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
+            goal_id=goal_id,
+            agent_id=agent_id,
             profile_path=profile_path,
         )
         if activation.get("available") is not True:
@@ -780,30 +837,42 @@ def handle_decision_context_hook(
                 or "profile_unavailable"
             )
             raise ValueError(
-                f"profile must be available for {args.goal_id}/{args.agent_id} "
+                f"profile must be available for {goal_id}/{agent_id} "
                 f"before binding ({reason})"
             )
         fields.update(
             profile_path=str(profile_path),
             cursor_state_path=(
-                str(Path(str(args.cursor_state)).expanduser().resolve())
-                if str(args.cursor_state or "").strip()
+                str(
+                    expand_decision_context_path(
+                        args.cursor_state, label="--cursor-state"
+                    ).resolve()
+                )
+                if args.cursor_state is not None
                 else None
             ),
             spool_path=(
-                str(Path(str(args.spool)).expanduser().resolve())
-                if str(args.spool or "").strip()
+                str(
+                    expand_decision_context_path(
+                        args.spool, label="--spool"
+                    ).resolve()
+                )
+                if args.spool is not None
                 else None
             ),
             mode=str(args.mode or "prepare_evidence"),
         )
     if action == "history":
-        fields["after_cursor"] = args.after_cursor
+        fields["after_cursor"] = (
+            _require_hook_text(args.after_cursor, "--after-cursor")
+            if args.after_cursor is not None
+            else None
+        )
     return decision_context_hook_binding(
         registry_path=registry_path,
         runtime_root=runtime_root,
-        goal_id=args.goal_id,
-        agent_id=args.agent_id,
+        goal_id=goal_id,
+        agent_id=agent_id,
         action=action,
         **fields,
     )
