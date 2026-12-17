@@ -4672,8 +4672,8 @@ export const zh = {
   'loopx.controller.retry': '无法确认补充是否送达。可以重试同一条内容。',
 
   // wb-auth: login links, the access settings page, and the All Goals page.
-  'auth.linkNotice': (d: string) => `通过链接登录，${d} 后失效。到 设置 › 访问 填入永久 Token。`,
-  'auth.linkNoticeSoon': (d: string) => `链接 ${d} 到期，请尽快到 设置 › 访问 填入永久 Token。`,
+  'auth.linkNotice': (d: string) => `链接登录 · ${d} 到期 · 切换登录方式`,
+  'auth.linkNoticeSoon': (d: string) => `链接即将到期（${d}）· 切换登录方式`,
   'auth.linkExpired': '登录链接已过期。',
   'auth.linkRevoked': '登录链接已被撤销。',
   'access.title': '访问',
@@ -4704,7 +4704,10 @@ export const zh = {
   'access.localTitle': '使用本机凭据',
   'access.selectFile': '选择 .env 并登录',
   'access.localHint': '只向当前工作台发送永久 Token，不上传文件。',
-  'access.defaultPath': '默认文件位置',
+  'access.defaultPath': '查找 .env（含旧版目录）',
+  'access.resumeLocal': '切回本机登录',
+  'access.otherLogin': '使用其他登录方式',
+  'access.savedUnavailable': '无法验证已保存的登录。请重新选择凭据。',
   'access.findFile': '在文件选择窗口按 ⌘⇧G（Mac）或 Ctrl+L（Linux），粘贴路径。',
   'access.copyPath': '复制路径',
   'access.invalidFile': '无法识别唯一的永久 Token。请选择启动此工作台时使用的 .env，或手动填写。',

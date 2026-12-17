@@ -443,3 +443,44 @@ test('settings changes refresh both projections from the new directory exactly o
   await act(async () => context.mock.timers.tick(200));
   assert.equal(reads.length, 4);
 });
+
+test('the steward ledger yields to each client’s first page unless the board is requested', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const reads: string[] = [];
+  const client = (name: string) => ({
+    demo: false,
+    stewardLedger: async () => { reads.push(name); return { revision: name } as StewardLedgerSnapshot; },
+  });
+  const initial = client('initial'), next = client('next'), stalled = client('stalled');
+  const pendingDirectory = () => undefined;
+  function Page({ api, board }: { api: typeof initial; board: boolean }) {
+    const opening = useConversationOpening(api);
+    useStewardLedger(api, 'reader', {
+      pendingDirectory, reloadDirectory: () => {}, threadsKnown: true, opening: opening.pending && !board,
+      onSteward: true, threadCount: 0, externalCount: 0, externalReady: true, externalNonce: 0,
+    });
+    return createElement('button', { onClick: opening.finish });
+  }
+  const page = (api: typeof initial, board = false) => createElement(Page, { api, board });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(page(initial)); });
+  context.after(async () => { await act(async () => ui.unmount()); });
+  const old = ui.root.findByType('button').props.onClick;
+  const advance = async (ms = 0) => act(async () => context.mock.timers.tick(ms));
+  await advance(300);
+  assert.deepEqual(reads, []);
+  await act(async () => ui.update(page(next)));
+  await act(async () => old());
+  await advance();
+  assert.deepEqual(reads, []);
+  await act(async () => ui.root.findByType('button').props.onClick());
+  await advance();
+  assert.deepEqual(reads, ['next']);
+  await act(async () => ui.update(page(initial, true)));
+  await advance();
+  assert.deepEqual(reads, ['next', 'initial']);
+  await act(async () => ui.update(page(stalled)));
+  await advance(4000);
+  await advance();
+  assert.deepEqual(reads, ['next', 'initial', 'stalled']);
+});

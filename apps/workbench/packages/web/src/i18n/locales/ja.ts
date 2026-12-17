@@ -4670,8 +4670,8 @@ export const ja: Messages = {
   'loopx.controller.retry': '送信を確認できませんでした。同じ内容を再送できます。',
 
   // wb-auth: login links, the access settings page, and the All Goals page.
-  'auth.linkNotice': (d: string) => `リンクでログイン中。${d} まで有効。設定 › アクセス で永久トークンを入力してください。`,
-  'auth.linkNoticeSoon': (d: string) => `リンクは ${d} に失効します。早めに 設定 › アクセス で永久トークンを入力してください。`,
+  'auth.linkNotice': (d: string) => `リンクの有効期限 ${d} · ログイン方法の変更`,
+  'auth.linkNoticeSoon': (d: string) => `リンクの期限間近（${d}）· ログイン方法の変更`,
   'auth.linkExpired': 'ログインリンクの有効期限が切れました。',
   'auth.linkRevoked': 'ログインリンクは失効しました。',
   'access.title': 'アクセス',
@@ -4702,7 +4702,10 @@ export const ja: Messages = {
   'access.localTitle': 'この端末の認証情報を使う',
   'access.selectFile': '.env を選んでログイン',
   'access.localHint': 'このワークベンチには永久トークンだけを送信します。ファイルは端末に残ります。',
-  'access.defaultPath': '既定の場所',
+  'access.defaultPath': '.env を探す（旧バージョンの場所を含む）',
+  'access.resumeLocal': '端末に保存したログインに戻る',
+  'access.otherLogin': '別の方法でログイン',
+  'access.savedUnavailable': '保存したログインを確認できません。認証情報を選び直してください。',
   'access.findFile': 'ファイル選択画面で Mac は ⌘⇧G、Linux は Ctrl+L を押してパスを貼り付けます。',
   'access.copyPath': 'パスをコピー',
   'access.invalidFile': '永久トークンを特定できません。このワークベンチの起動時に使った .env を選ぶか、手動で入力してください。',

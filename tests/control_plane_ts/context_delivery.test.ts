@@ -1220,6 +1220,36 @@ test("the managed first read keeps the attached Quota obligations and an exact s
   assert.equal(prepare({source: {...source, sha256: "f".repeat(64)}}).opening, undefined);
 });
 
+test("oversized acceptance is a required read, including when relevance is unknown", () => {
+  const outcomes = [{id: "required", objective: "核".repeat(24_000)}];
+  const requirements = {schema_version: "loopx_goal_outcomes_v0", outcomes};
+  const source = {source: "goal_acceptance", ordering: "before_work", content: {
+    status: "loaded", outcome_context: {coverage_complete: false},
+    goal_acceptance_contract: {outcome_requirements: requirements},
+  }};
+  function plan(source: JsonObject, enabled = true) {
+    const task = {interaction_contract: {agent_channel: {work_context: {sources: [source]}}}};
+    const context = {instructions: "Verify", request: {task_context: task}};
+    const request = {scope, context, surface: "managed_model_input", capture_id: "work"};
+    const prior = structuredClone(request);
+    const {initial_read_plan, ...wire} = prepareContextDelivery({...request, include_initial_read_plan: enabled});
+    assert.deepEqual(request, prior);
+    assert.deepEqual(wire, prepareContextDelivery(request));
+    return initial_read_plan;
+  }
+  assert.deepEqual(plan(source), {required_outcomes: [{index: 0, selector:
+    "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"}]});
+  assert.equal(plan(source, false), undefined);
+  for (const overrides of [{source: "selected_todo"}, {ordering: "optional"},
+    {content: {...source.content, read_complete: false}}]) assert.equal(plan({...source, ...overrides}), undefined);
+  for (const change of [{schema_version: "other"}, {read_instruction: "Existing required instruction"},
+    {outcomes: []}, {outcomes: [{id: "inline"}]}]) {
+    assert.equal(plan({...source, content: {...source.content, goal_acceptance_contract: {
+      outcome_requirements: {...requirements, ...change},
+    }}}), undefined);
+  }
+});
+
 test("managed file delta restores exactly and keeps unchanged execution controls literal", () => {
   const surface = "managed_model_input";
   const first = {instructions: "Original instruction. ".repeat(500), request: {turn_key: "first",
