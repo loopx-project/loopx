@@ -345,3 +345,187 @@ def test_successor_worker_skips_cross_process_steer_for_codex_session_held_by_dr
             assert sid not in obs
     finally:
         successor.close()
+
+
+def test_successor_worker_rejects_enqueue_when_paused_mid_processing_feedback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pausing continuation while emit_processing_feedback is in flight must prevent enqueueing and clean up feedback."""
+    import threading
+
+    project, runtime_root, registry_path, store, session, _turn, inbox_cfg = _setup_enrolled_session(
+        tmp_path,
+        monkeypatch,
+        adapter_kind="ark_managed_agent",
+        goal_id="goal-drain-pause-race",
+        agent_id="worker-ark-race",
+    )
+    sid = session["session_id"]
+    now_ms = int(time.time() * 1000) - 500
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_drain_race_1",
+                "message_id": "om_drain_race_001",
+                "create_time": str(now_ms),
+                "sender_type": "user",
+                "sender_id": "ou_owner_drain001",
+                "content": "@SyntheticBot message arriving during pause race",
+                "route_key": "primary-route",
+                "attachment_count": 0,
+                "mentions": [{"id": {"open_id": "ou_drainpeer0001"}, "name": "SyntheticBot"}],
+            }
+        ],
+        live_received_at_ms=now_ms,
+        execute=True,
+    )
+
+    queued_replies: list[str] = []
+    finalized_calls: list[str] = []
+    in_feedback = threading.Event()
+    pause_done = threading.Event()
+
+    monkeypatch.setattr(steering_mod, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(steering_mod, "emit_received_feedback", lambda **kw: None)
+
+    def _pausing_processing_feedback(**kw: Any) -> None:
+        in_feedback.set()
+        assert pause_done.wait(timeout=10.0), "concurrent pause did not complete"
+
+    monkeypatch.setattr(steering_mod, "emit_processing_feedback", _pausing_processing_feedback)
+    monkeypatch.setattr(
+        steering_mod,
+        "finalize_feedback",
+        lambda **kw: finalized_calls.append(str(kw["message_id"])),
+    )
+    monkeypatch.setattr(
+        steering_mod,
+        "deliver_lark_markdown_reply",
+        lambda **kw: queued_replies.append(str(kw["message_id"])),
+    )
+
+    retiring_gate = QueueClaimGate()
+    successor_gate = QueueClaimGate()
+    successor = ChatRuntimeController(
+        store=store,
+        registry_path=registry_path,
+        codex_bin="codex",
+    )
+    successor.queue_claims = successor_gate
+
+    pause_result: dict[str, Any] = {}
+
+    def _pause_from_other_thread() -> None:
+        assert in_feedback.wait(timeout=10.0)
+        pauser = ChatRuntimeController(store=store, registry_path=registry_path, codex_bin="codex")
+        try:
+            res = ManagedSessionTurn(pauser).configure_continuation(
+                sid,
+                agent_id="worker-ark-race",
+                continue_goal=False,
+            )
+            pause_result["res"] = res
+            # Before feedback returns: continuation is paused, routes are empty, queue is empty.
+            snap = store.load_session(sid) or {}
+            assert snap.get("continue_goal") is False
+            assert not (snap.get("continuation_reply_routes") or [])
+            assert store.queued_turns(sid) == []
+        finally:
+            pauser.close()
+            pause_done.set()
+
+    pauser_thread = threading.Thread(target=_pause_from_other_thread, daemon=True)
+    pauser_thread.start()
+    try:
+        with retiring_gate.session(store.root, sid) as held:
+            assert held is True
+            pump_managed_session_monitors(successor)
+            pauser_thread.join(timeout=10.0)
+            assert not pauser_thread.is_alive()
+            assert pause_result["res"]["continue_goal"] is False
+
+            # Zero queued turn, zero queued reply, and processing reaction was cleaned up.
+            assert store.queued_turns(sid) == []
+            assert queued_replies == []
+            assert finalized_calls == ["om_drain_race_001"]
+
+            # Subsequent poll while paused also produces zero queued turns.
+            getattr(successor, "_managed_inbox_live_observations", {}).clear()
+            pump_managed_session_monitors(successor)
+            assert store.queued_turns(sid) == []
+            assert queued_replies == []
+    finally:
+        successor.close()
+
+
+def test_successor_worker_idempotent_rescan_with_real_queue_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With real resume_session_queue active, clearing observations and rescanning never duplicates turns or receipts."""
+    project, runtime_root, registry_path, store, session, _turn, inbox_cfg = _setup_enrolled_session(
+        tmp_path,
+        monkeypatch,
+        adapter_kind="ark_managed_agent",
+        goal_id="goal-drain-real-q",
+        agent_id="worker-ark-real-q",
+    )
+    sid = session["session_id"]
+    now_ms = int(time.time() * 1000) - 500
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_cfg,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_drain_realq_1",
+                "message_id": "om_drain_realq_001",
+                "create_time": str(now_ms),
+                "sender_type": "user",
+                "sender_id": "ou_owner_drain001",
+                "content": "@SyntheticBot real queue thread check",
+                "route_key": "primary-route",
+                "attachment_count": 0,
+                "mentions": [{"id": {"open_id": "ou_drainpeer0001"}, "name": "SyntheticBot"}],
+            }
+        ],
+        live_received_at_ms=now_ms,
+        execute=True,
+    )
+
+    queued_replies: list[str] = []
+    monkeypatch.setattr(steering_mod, "_resolve_lark_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(steering_mod, "emit_received_feedback", lambda **kw: None)
+    monkeypatch.setattr(steering_mod, "emit_processing_feedback", lambda **kw: None)
+    monkeypatch.setattr(
+        steering_mod,
+        "deliver_lark_markdown_reply",
+        lambda **kw: queued_replies.append(str(kw["message_id"])),
+    )
+
+    retiring_gate = QueueClaimGate()
+    successor_gate = QueueClaimGate()
+    successor = ChatRuntimeController(
+        store=store,
+        registry_path=registry_path,
+        codex_bin="codex",
+    )
+    successor.queue_claims = successor_gate
+    try:
+        with retiring_gate.session(store.root, sid) as held:
+            assert held is True
+            pump_managed_session_monitors(successor)
+            assert len(store.queued_turns(sid)) == 1
+            assert queued_replies == ["om_drain_realq_001"]
+
+            # Clearing observations and rescanning must stay strictly idempotent.
+            getattr(successor, "_managed_inbox_live_observations", {}).clear()
+            pump_managed_session_monitors(successor)
+            assert len(store.queued_turns(sid)) == 1
+            assert queued_replies == ["om_drain_realq_001"]
+    finally:
+        successor.close()

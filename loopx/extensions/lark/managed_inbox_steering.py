@@ -724,6 +724,18 @@ def steer_running_inbox(
                 agent_scoped=agent_scoped,
             )
             if live_steering_unsupported:
+                def _validate_enqueue_session(live_session: Mapping[str, object]) -> None:
+                    if (
+                        live_session.get("continue_goal") is not True
+                        or str(live_session.get("active_turn_id") or "") != tid
+                        or not is_route_authorized_by_session(
+                            route, authorized_continuation_reply_routes(live_session)
+                        )
+                    ):
+                        raise ValueError(
+                            "managed continuation route or active turn changed before queue commit"
+                        )
+
                 try:
                     enqueue_kwargs: dict[str, Any] = {
                         "session_id": sid,
@@ -732,6 +744,7 @@ def steer_running_inbox(
                         "work_dir": Path(str(actor.get("workspace_path") or project)),
                         "objective": "Handle a queued group mention on the bound Inbox route.",
                         "origin": "lark",
+                        "validate_session": _validate_enqueue_session,
                     }
                     if mention_attachments:
                         enqueue_kwargs["attachments"] = mention_attachments
