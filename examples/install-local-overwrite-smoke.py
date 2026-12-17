@@ -26,6 +26,7 @@ def install_env(root: Path, bin_dir: Path, profile: Path) -> dict[str, str]:
         "LOOPX_BIN_DIR": str(bin_dir),
         "LOOPX_RELEASES_DIR": str(releases_dir),
         "LOOPX_SHELL_PROFILE": str(profile),
+        "LOOPX_INSTALL_DESKTOP_APP": "0",
         "LOOPX_INSTALL_CANARY": "0",
         "LOOPX_INSTALL_SKILL": "0",
         "LOOPX_INSTALL_WORKBENCH": "0",

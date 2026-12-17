@@ -66,6 +66,7 @@ def main() -> int:
             "CODEX_HOME": str(codex_home),
             "LOOPX_BIN_DIR": str(bin_dir),
             "LOOPX_SHELL_PROFILE": str(profile),
+            "LOOPX_INSTALL_DESKTOP_APP": "0",
             "LOOPX_INSTALL_SKILL": "1",
             "LOOPX_INSTALL_CANARY": "1",
             "LOOPX_PYTHON": sys.executable,
