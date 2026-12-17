@@ -1414,7 +1414,7 @@ def _registered_root_command_names(available_commands: frozenset[str] | None) ->
 
 def _available_selected_commands() -> frozenset[str]:
     from .capabilities.agent_turn_recall.catalog_entry import agent_turn_recall_installed
-    from .capabilities.benchmark_toolkit.catalog_entry import benchmark_toolkit_installed
+    from .capabilities.benchmark_catalog.catalog_entry import benchmark_toolkit_installed
     from .capabilities.deep_research.catalog_entry import research_workflows_installed
     from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
     from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
@@ -1602,7 +1602,7 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
         register_machine_configuration_commands(subparsers, add_subcommand_format)
         return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
     if command == "benchmark" and _standalone_core():
-        from .capabilities.benchmark_toolkit.catalog_entry import (
+        from .capabilities.benchmark_catalog.catalog_entry import (
             BENCHMARK_TOOLKIT_INSTALL_HINT, benchmark_toolkit_installed,
         )
 
