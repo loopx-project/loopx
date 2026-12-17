@@ -1526,3 +1526,41 @@ test("empty runnable advancement frontier rejects prose-only fresh_vision_path_o
   assert.equal(withTerminalStop.accepted, true);
   assert.deepEqual(withTerminalStop.satisfying_outcomes, ["coverage_backed_no_followup"]);
 });
+
+test("a cadence choice belongs to one admitted work context, never to a stall or another task", () => {
+  const due = {kind: "periodic_review_due"};
+  const point = {...obligation, triggers: [due], replan_context: {context_id: defaultContextId}};
+  const periodic_review = {reference_obligation_id: defaultObligationId, reference_context_id: defaultContextId,
+    review: false};
+  const contract = (normal_delivery_allowed: boolean) => projectReplanSemantics({
+    operation: "requirements", obligation: point, normal_delivery_allowed,
+  }).writeback_contract as JsonObject;
+  const fields = contract(true).required_fields as string[];
+  assert.ok(fields.includes("agent_vision.periodic_review"));
+  assert.ok(!fields.includes("agent_vision.stride_decision"));
+  assert.equal(contract(false).periodic_review, undefined);
+  assert.ok((contract(false).required_fields as string[]).includes("agent_vision.stride_decision"));
+  const continuing = {state: "active", vision_patch: vision.vision_patch, path_delta: vision.path_delta,
+    todo_delta: ["retain:todo_sum"], periodic_review};
+  const run = (overrides = {}) => projectReplanSemantics({operation: "qualify", obligation: point,
+    agent_vision: continuing, bound_work_todo_id: "todo_sum", open_runnable_advancement_count: 1,
+    observation_delta: {delta_kinds: []}, ...overrides});
+  assert.equal(run().accepted, true);
+  assert.equal(run({agent_vision: {...continuing, periodic_review: undefined}}).accepted, false);
+  assert.equal(run({agent_vision: {...continuing, periodic_review: {...periodic_review, review: true}}}).accepted, false);
+  for (const change of [
+    {open_runnable_advancement_count: undefined}, {open_runnable_advancement_count: -1},
+    {bound_work_todo_id: null}, {bound_work_todo_id: "todo_other"}, {open_runnable_advancement_count: 0},
+    {obligation: {...point, triggers: [due, {kind: "no_progress_streak"}]}},
+    {obligation: {...point, triggers: [{kind: "workspace_guard_stall"}]}},
+    {obligation: {...point, trigger_count: 2}},
+    {obligation: {...point, omitted_trigger_kind_counts: {no_progress_streak: 1}}},
+    {obligation: {...point, replan_context: {context_id: "replan-context-" + "2".repeat(24)}}},
+    {obligation: {...point, obligation_id: "replan-2222222222222222"}},
+  ]) assert.throws(() => run(change), /periodic_review/);
+  for (const change of [
+    {stride_decision: strideDecision()}, {state: "no_followup"}, {periodic_review: null},
+    {path_delta: {...vision.path_delta, outcome: "replan"}}, {path_delta: {outcome: "continue"}},
+    {periodic_review: {...periodic_review, review: "false"}}, {periodic_review: {...periodic_review, reason: "extra"}},
+  ]) assert.throws(() => run({agent_vision: {...continuing, ...change}}), /periodic_review/);
+});
