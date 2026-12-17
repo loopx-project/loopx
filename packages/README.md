@@ -26,8 +26,25 @@ Current co-located distributions, in directory order:
 - [`loopx-ark-turn`](loopx-ark-turn/README.md): an optional host for one
   LoopX-governed work unit on Ark Managed Agents (Python distribution, no
   `extension.toml`; selected with `turn run-once --host generic-cli`);
+- [`loopx-capability-agent-turn-recall`](loopx-capability-agent-turn-recall/README.md):
+  optional wheel supplying the built-in Agent Turn Recall command and
+  implementation for a matching standalone `loopx-core` installation;
 - [`loopx-capability-benchmark-toolkit`](loopx-capability-benchmark-toolkit/README.md)
   adds benchmark commands and registered analysis packs to the matching Core.
+- [`loopx-capability-issue-fix`](loopx-capability-issue-fix/README.md):
+  optional wheel adding the `loopx issue-fix` workflow commands to a matching
+  standalone `loopx-core` installation;
+- [`loopx-capability-pull-request-review`](loopx-capability-pull-request-review/README.md):
+  optional wheel adding the `loopx pr-review` queue observation, exact-head
+  review packets, and readiness checks to a matching standalone `loopx-core`
+  installation;
+- [`loopx-capability-research`](loopx-capability-research/README.md):
+  optional wheel adding Explore, deepresearch evidence ledgers, and
+  external-evidence workflows to a matching standalone `loopx-core`
+  installation;
+- [`loopx-cli-compat`](loopx-cli-compat/README.md):
+  compatibility distribution installed by the split `loopx` metapackage to
+  supply the full CLI parser and canary implementation alongside Core;
 - [`loopx-codex-provider-routing`](loopx-codex-provider-routing/README.md):
   native Codex account slots, allowance observation and automatic handoff at
   safe boundaries, with legacy CPA qualification and rollback compatibility;
@@ -46,6 +63,15 @@ Current co-located distributions, in directory order:
 - [`loopx-jev`](loopx-jev/DESIGN_DECISIONS.md): optional scoped
   progress-shadow observations (distribution `loopx-jev-pilot`, no
   `extension.toml`);
+- [`loopx-media`](loopx-media/README.md): optional content-ops media provider
+  that renders admitted compositions and executes bounded cloud video or image
+  intents while keeping shared admission and transitions in Core;
+- [`loopx-memt-turn`](loopx-memt-turn/README.md): optional experimental host
+  letting a LoopX-governed Turn run on MemT-1.0-Nano with native memory
+  restoration;
+- [`loopx-meta`](loopx-meta/README.md): split `loopx` metapackage installing
+  matching versions of Core, Workspace, and companion distributions staged by
+  the Core preparer;
 - [`loopx-obelisk`](loopx-obelisk/README.md): optional advisory context
   provider for `decision-context`;
 - [`loopx-repo-health`](loopx-repo-health/README.md): public-safe GitHub
