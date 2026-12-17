@@ -8,6 +8,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .m4_session_retrieval import (
+    M4_MAX_HIT_CHARS,
+    M4_MAX_READ_SLICE_CHARS,
+    M4_MAX_SEARCH_TOTAL_CHARS,
+    M4_SCENARIO_IDS,
+    normalize_m4_scenario_id,
+)
 from .metrics import assert_public_safe_payload
 from .models import (
     DEFAULT_ARK_FLASH_MODEL,
@@ -18,7 +25,7 @@ from .models import (
     require_positive_finite_float,
 )
 from .scenarios import MICROBENCH_SCENARIO_IDS
-from .tier0 import run_tier0_differential
+from .tier0 import ALL_MICROBENCH_SCENARIO_IDS, run_tier0_differential
 from .tier1 import run_tier1_dual_model_suite
 
 
@@ -50,6 +57,18 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
                 f"`{d.get('wire_bytes')}` | `{d.get('prompt_tokens')}` |"
             )
         lines.append("")
+        m4_gate = tier0.get("m4_tier0_gate")
+        if isinstance(m4_gate, dict):
+            caps = m4_gate.get("observed_caps", {})
+            bnd = m4_gate.get("boundary", {})
+            lines.append(
+                f"- **M4 Session Retrieval (Workbench TS Engine):** `passed={m4_gate['passed']}` "
+                f"(`scope_rejection={bnd.get('rejection_rate')}`, "
+                f"`max_hit={caps.get('max_hit_chars')}/{M4_MAX_HIT_CHARS}`, "
+                f"`max_search={caps.get('max_search_total_chars')}/{M4_MAX_SEARCH_TOTAL_CHARS}`, "
+                f"`max_slice={caps.get('max_slice_chars')}/{M4_MAX_READ_SLICE_CHARS}`)"
+            )
+            lines.append("")
 
     tier1 = payload.get("tier1")
     if isinstance(tier1, dict):
@@ -107,11 +126,18 @@ def _parser() -> argparse.ArgumentParser:
         help="0 = <15s deterministic differential, 1 = bounded 1-3m dual-model, both = Tier-0 + Tier-1.",
     )
     parser.add_argument(
+        "--suite",
+        choices=("m1_m3", "m4", "all"),
+        default="m1_m3",
+        help="Scenario suite: m1_m3 (default core invariants), m4 (Workbench session retrieval), or all.",
+    )
+    parser.add_argument(
         "--scenario",
         action="append",
-        choices=MICROBENCH_SCENARIO_IDS,
+        type=normalize_m4_scenario_id,
+        choices=ALL_MICROBENCH_SCENARIO_IDS,
         default=None,
-        help="Filter specific scenario(s). Defaults to all M1/M2/M3 scenarios.",
+        help="Filter specific scenario(s). Overrides --suite when provided.",
     )
     parser.add_argument(
         "--base-ref",
@@ -158,14 +184,23 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.scenario:
+        selected_scenarios: tuple[str, ...] = tuple(args.scenario)
+    elif args.suite == "m4":
+        selected_scenarios = M4_SCENARIO_IDS
+    elif args.suite == "all":
+        selected_scenarios = ALL_MICROBENCH_SCENARIO_IDS
+    else:
+        selected_scenarios = MICROBENCH_SCENARIO_IDS
     report: dict[str, Any] = {
         "schema_version": "loopx_microbench_suite_run_v0",
         "passed": True,
+        "suite": args.suite,
         "context_delivery_mode": args.context_delivery,
     }
     if args.tier in {"0", "both"}:
         tier0 = run_tier0_differential(
-            scenarios=args.scenario,
+            scenarios=selected_scenarios,
             base_ref=args.base_ref,
             main_ref=args.main_ref,
             include_cli_output_differential=args.include_cli_output_differential,
@@ -175,7 +210,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["passed"] = report["passed"] and bool(tier0["passed"])
 
     if args.tier in {"1", "both"}:
-        if not args.live:
+        tier1_scenarios = tuple(s for s in selected_scenarios if s in MICROBENCH_SCENARIO_IDS)
+        if not tier1_scenarios:
+            report["tier1"] = {
+                "schema_version": "loopx_microbench_receipt_v0",
+                "tier": "tier1_dual_model",
+                "skipped": True,
+                "reason": "m4_live_replay_requires_workbench_daemon_socket",
+                "passed": True,
+            }
+        elif not args.live:
             report["tier1"] = {
                 "schema_version": "loopx_microbench_receipt_v0",
                 "tier": "tier1_dual_model",
@@ -200,7 +244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 runners.append(DeepSeekArkMicrobenchRunner(model=args.ark_model))
             tier1 = run_tier1_dual_model_suite(
                 runners=runners,
-                scenarios=args.scenario,
+                scenarios=tier1_scenarios,
                 base_ref=args.base_ref,
                 main_ref=args.main_ref,
                 codex_model=args.codex_model,

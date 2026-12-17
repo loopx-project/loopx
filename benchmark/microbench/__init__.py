@@ -10,6 +10,13 @@ claim/block/settle invariants). Long-horizon M4/M5 studies remain in
 
 from __future__ import annotations
 
+from .m4_session_retrieval import (
+    M4_SCENARIO_IDS,
+    M4A_SCENARIO_ID,
+    M4B_SCENARIO_ID,
+    extract_frozen_decision_point_from_jsonl,
+    run_m4_tier0_gate,
+)
 from .metrics import (
     MICROBENCH_DIFF_SCHEMA_VERSION,
     MICROBENCH_RECEIPT_SCHEMA_VERSION,
@@ -41,12 +48,16 @@ __all__ = [
     "DEFAULT_ARK_FLASH_MODEL",
     "DEFAULT_CODEX_MODEL",
     "EfficiencyMetrics",
+    "M4A_SCENARIO_ID",
+    "M4B_SCENARIO_ID",
+    "M4_SCENARIO_IDS",
     "MICROBENCH_DIFF_SCHEMA_VERSION",
     "MICROBENCH_RECEIPT_SCHEMA_VERSION",
     "MICROBENCH_SCENARIO_IDS",
     "assert_public_safe_payload",
     "collect_codex_rollout_metrics",
     "compare_base_vs_head_efficiency",
+    "extract_frozen_decision_point_from_jsonl",
     "measure_text_tokens",
     "prepare_m1_fixture",
     "prepare_m2_fixture",
@@ -54,6 +65,7 @@ __all__ = [
     "run_m1_deterministic_arm",
     "run_m2_deterministic_arm",
     "run_m3_deterministic_arm",
+    "run_m4_tier0_gate",
     "run_tier0_differential",
     "run_tier1_dual_model_suite",
 ]
