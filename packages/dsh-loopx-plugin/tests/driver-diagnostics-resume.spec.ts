@@ -1741,6 +1741,7 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
 
     // Case 2: rmSync(pendingClear) succeeds, while any subsequent statSync(pendingClear) would throw EIO.
     // Because rmSync succeeded, the clear is committed -> Start succeeds AND restart loads 1 time.
+    const mutableFs = fs as { statSync: typeof fs.statSync }
     let removedGuard = false
     try {
       fs.rmSync = ((...args: Parameters<typeof fs.rmSync>) => {
@@ -1748,7 +1749,7 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
         if (String(args[0]) === pendingClearPath) removedGuard = true
         return res
       }) as typeof fs.rmSync
-      fs.statSync = ((...args: Parameters<typeof fs.statSync>) => {
+      mutableFs.statSync = ((...args: Parameters<typeof fs.statSync>) => {
         if (removedGuard && String(args[0]) === pendingClearPath) {
           throw Object.assign(new Error('injected post-delete statSync EIO'), { code: 'EIO' })
         }
@@ -1774,7 +1775,7 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
       await okDriver.dispose()
     } finally {
       fs.rmSync = origRmSync
-      fs.statSync = origStatSync
+      mutableFs.statSync = origStatSync
       syncBuiltinESMExports()
     }
     expect(removedGuard).toBe(true)
