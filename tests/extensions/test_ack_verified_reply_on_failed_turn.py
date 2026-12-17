@@ -132,6 +132,188 @@ def test_cleanup_failed_turn_acks_message_when_sent_verified_reply_receipt_exist
     assert project_lark_event_inbox_urgency(project=project, config_path=cfg_path)["reply_due"] is False
 
 
+def test_live_steer_verified_reply_recovers_after_first_ack_oserror_across_store_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When live_steer has only a delivery receipt (turn_for_client is None) and first ACK fails, re-scan ACKs."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from loopx.chat_store import ChatSessionStore
+    from loopx.extensions.lark.conversation_interaction import deliver_lark_markdown_reply
+    from tests.extensions.test_lark_conversation_interaction import (
+        _FakeLarkRunner,
+        _write_multi_route_collector,
+    )
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir()
+    runtime.mkdir()
+    collector, inbox_a, _, _ = _write_multi_route_collector(project)
+    started = datetime.now(timezone.utc) - timedelta(seconds=30)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    mid = "om_live_steer_retry01"
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_a,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": f"evt_{mid}",
+                "message_id": mid,
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_ls_retry",
+                "sender_type": "user",
+                "content": "@Context Bot summarize status",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            }
+        ],
+        live_received_at_ms=now_ms,
+        execute=True,
+    )
+    monkeypatch.setattr(steering_mod, "native_goal_source", lambda _c, _g: (tmp_path / "reg.json", runtime))
+    monkeypatch.setattr(
+        steering_mod,
+        "resolve_goal_project_route",
+        lambda **_kw: (
+            {"control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(collector)}}},
+            project,
+            None,
+        ),
+    )
+    monkeypatch.setattr(steering_mod, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+
+    store = ChatSessionStore(runtime)
+    session = store.create_session(
+        goal_id="demo",
+        managed_agent_id="codex",
+        managed_workspace_path=str(project),
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thr-live-steer-retry",
+        channel_id="agent.codex",
+    )
+    store.update_session(
+        session["session_id"],
+        continue_goal=True,
+        continuation_reply_route="group_a",
+        continuation_reply_routes=["group_a"],
+    )
+    turn, _ = store.create_turn(
+        session["session_id"],
+        client_turn_id="ordinary-advancement-turn-1",
+        message="continue ordinary work",
+        origin="native_loopx",
+    )
+    store.update_turn(
+        session["session_id"],
+        turn["turn_id"],
+        expected_statuses={"queued", "starting", "running"},
+        status="running",
+        started_at=started.isoformat(),
+    )
+    ingress = steering_mod._mention_ingress_id("group_a", mid)
+    store.create_ingress_receipt(
+        session["session_id"],
+        client_ingress_id=ingress,
+        mode="live_steer",
+        message="@Context Bot summarize status",
+        expected_turn_id=turn["turn_id"],
+    )
+    store.update_ingress_receipt(
+        session["session_id"],
+        ingress,
+        status="delivered",
+        active_turn_id=turn["turn_id"],
+    )
+    assert store.turn_for_client(session["session_id"], ingress) is None
+
+    runner = _FakeLarkRunner()
+    # Step 1: Interim steering notice (does not write a final_answer receipt) + binding.
+    steering_mod._record_managed_delivery_binding(
+        runtime_root=runtime,
+        session_id=session["session_id"],
+        turn_id=turn["turn_id"],
+        goal_id="demo",
+        agent_id="codex",
+        kind="live_steer",
+        route="group_a",
+        message_id=mid,
+        client_ingress_id=ingress,
+        project=project,
+        config_path=inbox_a,
+    )
+    deliver_lark_markdown_reply(
+        project=project,
+        config_path=inbox_a,
+        message_id=mid,
+        text="已送达当前回合。",
+        finalize_reactions=False,
+        acknowledge=False,
+        record_event_receipt=False,
+        delivery_id=f"steer-receipt:{ingress}",
+        runner=runner,
+    )
+    # Step 2: Real final answer delivered before timeout writes receipt_purpose="final_answer".
+    ans_res = deliver_lark_markdown_reply(
+        project=project,
+        config_path=inbox_a,
+        message_id=mid,
+        text="Final verified answer for live steer.",
+        finalize_reactions=True,
+        acknowledge=False,
+        record_event_receipt=True,
+        delivery_id="final-live-steer-answer",
+        runner=runner,
+    )
+    assert ans_res["reply_verified"] is True
+    assert len(runner.sent_replies) == 2
+
+    # Step 3: Turn times out and releases active_turn_id; first ACK raises OSError, marking binding failed_cleaned.
+    store.update_turn(
+        session["session_id"],
+        turn["turn_id"],
+        expected_statuses={"running"},
+        status="timed_out",
+    )
+    store.release_active_turn(session["session_id"], turn["turn_id"])
+    timed_out_turn = store.load_turn(session["session_id"], turn["turn_id"])
+    assert timed_out_turn is not None
+
+    real_ack = steering_mod.acknowledge_lark_event_inbox
+
+    def _fail_ack_once(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("transient disk error")
+
+    monkeypatch.setattr(steering_mod, "acknowledge_lark_event_inbox", _fail_ack_once)
+    controller1 = SimpleNamespace(coordination_runtime_root=runtime, store=store)
+    steering_mod.cleanup_failed_managed_inbox_mention_turn(
+        controller1,
+        session=store.load_session(session["session_id"]) or {},
+        turn=timed_out_turn,
+        runner=runner,
+    )
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id=mid) is False
+    assert project_lark_event_inbox_urgency(project=project, config_path=inbox_a)["reply_due"] is True
+
+    # Step 4: Restore ACK, reopen store, and run deliver_idle_mention twice.
+    monkeypatch.setattr(steering_mod, "acknowledge_lark_event_inbox", real_ack)
+    reopened = ChatSessionStore(runtime)
+    controller2 = SimpleNamespace(coordination_runtime_root=runtime, store=reopened)
+    service2 = SimpleNamespace(controller=controller2, store=reopened)
+    actor = {"session_id": session["session_id"], "goal_id": "demo", "agent_id": "codex"}
+
+    assert steering_mod.deliver_idle_mention(service2, actor, "group_a", runner=runner) is None
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id=mid) is True
+    assert project_lark_event_inbox_urgency(project=project, config_path=inbox_a)["reply_due"] is False
+    assert steering_mod.deliver_idle_mention(service2, actor, "group_a", runner=runner) is None
+    # Exactly 1 steering notice + 1 final answer; zero duplicate replies sent on recovery.
+    assert len(runner.sent_replies) == 2
+
+
 @pytest.mark.parametrize("failed_status", ["failed", "timed_out", "interrupted"])
 def test_steering_feedback_alone_preserves_unanswered_mentions_across_failed_statuses(
     tmp_path: Path,

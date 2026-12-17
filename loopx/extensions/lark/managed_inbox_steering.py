@@ -610,9 +610,19 @@ def _reconcile_existing_ingress_if_settled(
         fallback_session=session,
         runner=runner,
     )
+    target_turn = existing_turn
+    if target_turn is None and target_turn_id:
+        store = getattr(service, "store", None) or getattr(
+            getattr(service, "controller", None), "store", None
+        )
+        load_turn = getattr(store, "load_turn", None)
+        if callable(load_turn):
+            loaded = load_turn(str(actor["session_id"]), target_turn_id)
+            if isinstance(loaded, Mapping):
+                target_turn = loaded
     if (
-        isinstance(existing_turn, Mapping)
-        and str(existing_turn.get("status") or "") in _FAILED_TURN_STATUSES
+        isinstance(target_turn, Mapping)
+        and str(target_turn.get("status") or "") in _FAILED_TURN_STATUSES
         and not is_lark_event_inbox_processed(
             project=project,
             config_path=config_path,
