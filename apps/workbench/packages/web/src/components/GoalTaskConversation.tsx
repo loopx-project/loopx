@@ -13,6 +13,23 @@ import { EntityMarkdown } from './EntityMarkdown';
 import { IconClose, IconSend } from './icons';
 
 /** A focused read/follow-up surface for one Core-owned `task.<todo_id>` Session. */
+const newClientTurnId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+
+/** Reuse ids only for identical text whose outcome is still uncertain. */
+export function createFollowUpTurnIds(randomId: () => string = newClientTurnId) {
+  const pending = new Map<string, string>();
+  return {
+    forText(text: string) {
+      const existing = pending.get(text);
+      if (existing) return existing;
+      const id = randomId();
+      pending.set(text, id);
+      return id;
+    },
+    accepted(text: string) { pending.delete(text); },
+  };
+}
+
 export function GoalTaskConversation({ token, target, readOnly = false, onClose }: {
   token: string | undefined;
   target: TaskSessionOpenTarget;
@@ -25,6 +42,7 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -32,7 +50,9 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottom = useRef(true);
-  const clientTurnId = useRef(globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`);
+  // Replaying the same text after an uncertain failure reuses its id; edited text
+  // gets a different id, so Core dedup cannot swallow the new message.
+  const pendingTurnIds = useRef(createFollowUpTurnIds());
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
@@ -83,11 +103,13 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
         setMessages(snapshot.messages);
         setActiveTurnId(snapshot.session.activeTurnId);
         setError(null);
+        setStale(false);
         setLoading(false);
         timer = setTimeout(load, snapshot.session.activeTurnId ? 2500 : 7000);
       } catch (cause) {
         if (!alive || controller.signal.aborted) return;
         setLoading(false);
+        setStale(true);
         setError(cause instanceof TodoApiError && cause.code === 'host_changed'
           ? t('loopx.tasks.create.scopeChanged')
           : t('loopx.taskConversation.loadFailed'));
@@ -112,13 +134,14 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
     if (!text || sending || getLoopxHostId() !== hostId) return;
     setSending(true);
     setSendError(null);
+    const clientTurnId = pendingTurnIds.current.forText(text);
     try {
       await sendTaskConversationFollowUp(token, target, text, {
         hostId,
-        clientTurnId: clientTurnId.current,
+        clientTurnId,
       });
+      pendingTurnIds.current.accepted(text);
       setDraft('');
-      clientTurnId.current = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
       setRevision(value => value + 1);
     } catch (cause) {
       if (cause instanceof TodoApiError && cause.code === 'host_changed') {
@@ -139,9 +162,9 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
         <div className="goal-task-dialog-heading">
           <span className="goal-task-dialog-eyebrow">{target.agentId ?? t('loopx.tasks.session.open')}</span>
           <h2 id="goal-task-dialog-title">{target.title || t('loopx.taskConversation.title')}</h2>
-          <span className={`goal-task-dialog-state${activeTurnId ? ' is-running' : ''}`}>
-            <span className={`sidebar-ws-dot ${activeTurnId ? 'is-running is-live' : 'is-idle'}`} aria-hidden="true" />
-            {activeTurnId ? t('status.running') : t('loopx.tasks.session.open')}
+          <span className={`goal-task-dialog-state${activeTurnId && !stale ? ' is-running' : ''}`}>
+            <span className={`sidebar-ws-dot ${activeTurnId && !stale ? 'is-running is-live' : 'is-idle'}`} aria-hidden="true" />
+            {stale ? t('loopx.dispatch.staleShort') : activeTurnId ? t('status.running') : t('loopx.tasks.session.open')}
           </span>
         </div>
         <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose}><IconClose size={17} /></button>
@@ -165,7 +188,7 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
       {readOnly ? <footer className="goal-task-dialog-composer">
         <span className="goal-task-dialog-queue">{t('loopx.taskConversation.readOnly')}</span>
       </footer> : <footer className="goal-task-dialog-composer">
-        {activeTurnId ? <span className="goal-task-dialog-queue">{t('loopx.taskConversation.queueHint')}</span> : null}
+        {activeTurnId && !stale ? <span className="goal-task-dialog-queue">{t('loopx.taskConversation.queueHint')}</span> : null}
         <div className="goal-task-dialog-input">
           <textarea
             ref={textareaRef}

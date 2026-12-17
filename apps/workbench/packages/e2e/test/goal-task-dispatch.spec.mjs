@@ -192,6 +192,15 @@ for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
     await shot('task-conversation');
     await dialog.getByRole('button', { name: '关闭' }).click();
 
+    if (device === 'desktop' && theme === 'light') {
+      await page.route('**/api/chat/sessions?*', route => route.fulfill({
+        status: 503, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'synthetic interruption' }),
+      }));
+      const stale = strip.locator('.gs-task-stale');
+      await stale.waitFor({ timeout: 25_000 });
+      await shot('strip-stale');
+    }
+
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'no page-level horizontal overflow');
     assert.deepEqual(errors, []);
   });

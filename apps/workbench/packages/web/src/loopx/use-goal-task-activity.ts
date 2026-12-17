@@ -18,6 +18,8 @@ export function useGoalTaskActivity({
   enabled,
   refreshNonce = 0,
   includeTasks = true,
+  pollMs = POLL_MS,
+  failurePollMs = FAILURE_POLL_MS,
 }: {
   token: string | undefined;
   goalId: string;
@@ -25,6 +27,8 @@ export function useGoalTaskActivity({
   refreshNonce?: number;
   /** Task rows already own the scoped Todo read; they request only session metadata. */
   includeTasks?: boolean;
+  pollMs?: number;
+  failurePollMs?: number;
 }) {
   const hostId = getLoopxHostId();
   const [state, setState] = useState<{
@@ -32,7 +36,8 @@ export function useGoalTaskActivity({
     tasks: GoalTasks | null;
     sessions: GoalTaskSession[];
     taskDispatches: CoreTaskDispatch[];
-  }>({ key: '', tasks: null, sessions: [], taskDispatches: [] });
+    observedAt: string | null;
+  }>({ key: '', tasks: null, sessions: [], taskDispatches: [], observedAt: null });
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -43,7 +48,7 @@ export function useGoalTaskActivity({
     let timer: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | null = null;
 
-    setState(previous => previous.key === key ? previous : { key, tasks: null, sessions: [], taskDispatches: [] });
+    setState(previous => previous.key === key ? previous : { key, tasks: null, sessions: [], taskDispatches: [], observedAt: null });
 
     const once = async () => {
       controller?.abort();
@@ -58,16 +63,21 @@ export function useGoalTaskActivity({
       const tasks = includeTasks
         ? tasksResult.status === 'fulfilled' ? tasksResult.value : previous?.tasks ?? null
         : null;
-      const sessions = sessionsResult.status === 'fulfilled' ? sessionsResult.value : previous?.sessions ?? [];
+      const tasksFailed = includeTasks && tasksResult.status === 'rejected';
+      const sessionsFailed = sessionsResult.status === 'rejected';
+      const failed = tasksFailed || sessionsFailed;
+      const sessions = sessionsResult.status === 'fulfilled'
+        ? sessionsResult.value.map(session => tasksFailed ? { ...session, stale: true } : session)
+        : previous?.sessions.map(session => ({ ...session, stale: true })) ?? [];
       const taskDispatches = tasks
         ? buildCoreTaskDispatches([...tasks.agent.tasks, ...tasks.user.tasks], sessions)
         : previous?.taskDispatches ?? [];
-      setState({ key, tasks, sessions, taskDispatches });
-      const failed = (includeTasks && tasksResult.status === 'rejected') || sessionsResult.status === 'rejected';
+      const observedAt = failed ? previous?.observedAt ?? null : new Date().toISOString();
+      setState({ key, tasks, sessions, taskDispatches, observedAt });
       timer = setTimeout(() => {
         timer = undefined;
         if (pageVisible()) void once();
-      }, failed ? FAILURE_POLL_MS : POLL_MS);
+      }, failed ? failurePollMs : pollMs);
     };
 
     const onVisible = () => {
@@ -81,8 +91,8 @@ export function useGoalTaskActivity({
       controller?.abort();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [token, goalId, enabled, refreshNonce, includeTasks, hostId]);
+  }, [token, goalId, enabled, refreshNonce, includeTasks, hostId, pollMs, failurePollMs]);
 
   const key = JSON.stringify([hostId, goalId]);
-  return state.key === key ? state : { tasks: null, sessions: [], taskDispatches: [] };
+  return state.key === key ? state : { tasks: null, sessions: [], taskDispatches: [], observedAt: null };
 }

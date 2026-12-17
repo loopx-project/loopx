@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Thread } from '../api';
-import { t } from '../i18n';
+import { t, formatDateTime } from '../i18n';
 import { goalDisplayTitle } from '../loopx/goal-summary';
 import { deriveGoalDispatchedAgents, type DispatchedAgentEntry, type DispatchedAgentState, type GoalDispatchedActivitySummary } from '../loopx/goal-dispatch-activity';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
@@ -28,6 +28,7 @@ export interface GoalDispatchProps {
 
 interface StripProps extends GoalDispatchProps {
   goalId?: string;
+  observedAt?: string | null;
   summary: GoalDispatchedActivitySummary;
   coreFailure?: string | null;
 }
@@ -94,7 +95,7 @@ export function DispatchedAgentList(props: StripProps & { dock?: boolean; entrie
           </> : <span className="wb-dispatch-name">{entry.displayName}</span>}
           {!task && <span className="wb-dispatch-source" data-testid="wb-dispatch-source-badge">{t(host ? 'loopx.dispatch.host' : 'loopx.dispatch.core')}</span>}
           {note && <span className="wb-dispatch-note">{note}</span>}
-          <span className={`wb-dispatch-state${entry.state === 'failed' ? ' is-error' : ''}`}>{dispatchLabel(entry.state)}</span>
+          <span className={`wb-dispatch-state${entry.state === 'failed' ? ' is-error' : ''}${entry.stale ? ' is-stale' : ''}`}>{entry.stale ? t('loopx.dispatch.staleShort') : dispatchLabel(entry.state)}</span>
           {open && <IconArrowRight size={15} />}
         </>;
         const className = `wb-dispatch-row${task ? ' wb-dispatch-task-row' : ''}${entry.state === 'completed' || entry.state === 'failed' ? ' is-settled' : ''}`;
@@ -119,11 +120,13 @@ export function DispatchedAgentList(props: StripProps & { dock?: boolean; entrie
   </>;
 }
 
+const isWaitingTask = (entry: DispatchedAgentEntry) => entry.state === 'delivered' || entry.state === 'paused';
+
 function taskCounts(entries: readonly DispatchedAgentEntry[]) {
   const failed = entries.filter(entry => entry.state === 'failed').length;
   const completed = entries.filter(entry => entry.state === 'completed').length;
   const running = entries.filter(entry => entry.state === 'running' || entry.state === 'dispatched').length;
-  const waiting = entries.filter(entry => !['running', 'dispatched', 'completed', 'failed'].includes(entry.state)).length;
+  const waiting = entries.filter(isWaitingTask).length;
   return { failed, completed, running, waiting };
 }
 
@@ -131,7 +134,7 @@ function firstFor(entries: readonly DispatchedAgentEntry[], state: 'running' | '
   if (state === 'running') return entries.find(entry => entry.state === 'running' || entry.state === 'dispatched');
   if (state === 'failed') return entries.find(entry => entry.state === 'failed');
   if (state === 'completed') return entries.find(entry => entry.state === 'completed');
-  return entries.find(entry => !['running', 'dispatched', 'completed', 'failed'].includes(entry.state));
+  return entries.find(isWaitingTask);
 }
 
 export function GoalDispatchedAgentsStrip(props: StripProps) {
@@ -150,6 +153,10 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
   }
 
   const counts = taskCounts(taskEntries);
+  const stale = taskEntries.some(entry => entry.stale);
+  const observedTitle = props.observedAt
+    ? t('loopx.dispatch.lastObserved', formatDateTime(props.observedAt))
+    : undefined;
   const latest = firstFor(taskEntries, 'running') ?? firstFor(taskEntries, 'waiting');
   const recentDone = taskEntries
     .filter(entry => entry.state === 'completed')
@@ -175,6 +182,7 @@ export function GoalDispatchedAgentsStrip(props: StripProps) {
         {countButton('failed', counts.failed, t('loopx.dispatch.failedCount', counts.failed), 'is-failed')}
         {countButton('completed', counts.completed, t('loopx.dispatch.completedCount', counts.completed), 'is-completed')}
       </div>
+      {stale ? <span className="gs-task-stale" role="status" title={observedTitle}>{t('loopx.dispatch.staleShort')}</span> : null}
       {!expanded && peekEntry && <button type="button" className={`gs-task-peek${justDone ? ' is-return' : ''}`} onClick={() => openTask(peekEntry, props)}
         title={goalDisplayTitle(peekEntry.taskTitle ?? peekEntry.displayName)}>
         <span>{justDone ? t('loopx.dispatch.justFinished') : peekEntry.displayName}</span>
@@ -203,5 +211,5 @@ export function GoalDispatchOverview({ goalId, goal, detail, threads, token, ref
   const summary = deriveGoalDispatchedAgents({ goalId, goal, detail, localThreads: threads, agents: props.agents,
     delegations: props.delegations, threadEvents: props.threadEvents, hostSubagents: props.hostSubagents,
     taskDispatches: activity.taskDispatches });
-  return <GoalDispatchedAgentsStrip {...props} goalId={goalId} token={token} refreshNonce={refreshNonce} summary={summary} />;
+  return <GoalDispatchedAgentsStrip {...props} goalId={goalId} observedAt={activity.observedAt} token={token} refreshNonce={refreshNonce} summary={summary} />;
 }

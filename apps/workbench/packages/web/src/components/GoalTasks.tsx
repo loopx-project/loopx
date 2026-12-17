@@ -540,10 +540,11 @@ function TaskSessionAction({ goalId, task, session, onOpen }: {
       : null;
   }
   const state = taskSessionState(task, session);
-  const label = t(`loopx.tasks.session.${state}`);
-  const dot = <span className={`goal-task-session-dot is-${state}`} aria-hidden="true" />;
-  if (!onOpen) return <span className={`goal-task-session is-${state}`}>{dot}{label}</span>;
-  return <button type="button" className={`goal-task-btn goal-task-session is-${state}`}
+  const label = session.stale ? t('loopx.tasks.session.stale') : t(`loopx.tasks.session.${state}`);
+  const visualState = session.stale ? 'paused' : state;
+  const dot = <span className={`goal-task-session-dot is-${visualState}`} aria-hidden="true" />;
+  if (!onOpen) return <span className={`goal-task-session is-${visualState}`}>{dot}{label}</span>;
+  return <button type="button" className={`goal-task-btn goal-task-session is-${visualState}`}
     data-task-session={task.id} data-session-id={session.sessionId}
     title={t('loopx.tasks.session.channel') + ': ' + taskChannelId(task.id)}
     onClick={() => onOpen({

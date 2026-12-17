@@ -31,9 +31,10 @@ export interface DispatchedAgentEntry {
   updatedAt: string | null;
   conversationId: string | null;
   requestId: string | null;
+  stale?: boolean;
   /** Core task rows carry their title and Todo state separately from agent identity. */
   taskTitle?: string | null;
-  todoState?: Task['state'];
+  todoState?: Task['state'] | null;
   completedAt?: string | null;
   target: DispatchedAgentTarget;
 }
@@ -43,9 +44,10 @@ export interface CoreTaskDispatch {
   title: string;
   agentId: string;
   state: DispatchedAgentState;
-  todoState: Task['state'];
+  todoState: Task['state'] | null;
   sessionId: string | null;
   turnId: string | null;
+  stale: boolean;
   summary: string | null;
   updatedAt: string | null;
   completedAt: string | null;
@@ -277,18 +279,21 @@ export function buildCoreTaskDispatches(
         ? 'completed'
         : failed
           ? 'failed'
-          : task?.state === 'blocked' || task?.state === 'deferred'
-            ? 'paused'
-            : 'delivered';
+          : !task
+            ? 'unknown'
+            : task.state === 'blocked' || task.state === 'deferred'
+              ? 'paused'
+              : 'delivered';
     const result = task?.state === 'done' ? task.evidence || task.note : null;
     return {
       todoId: session.todoId,
       title: task?.title ?? session.todoId,
       agentId: task?.owner ?? session.agentId ?? 'Agent',
       state,
-      todoState: task?.state ?? 'open',
+      todoState: task?.state ?? null,
       sessionId: session.sessionId,
       turnId: session.activeTurnId,
+      stale: session.stale === true,
       summary: safe(result, 180) ?? (task?.state === 'blocked' ? safe(task.blockedReason, 180) : null),
       updatedAt: task?.updatedAt ?? session.updatedAt,
       completedAt: task?.completedAt ?? null,
@@ -398,6 +403,8 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
       summary: task.summary,
       updatedAt: task.updatedAt,
       conversationId: task.sessionId,
+      stale: task.stale,
+      ...(task.stale ? { live: false } : {}),
       target: { kind: 'task', goalId, todoId: task.todoId, sessionId: task.sessionId },
     });
   }

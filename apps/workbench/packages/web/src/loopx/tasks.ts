@@ -95,6 +95,8 @@ export interface GoalTaskSession {
   activeTurnId: string | null;
   updatedAt: string | null;
   channelId: string;
+  /** The last session read failed; activeTurnId is previous observations only. */
+  stale?: boolean;
 }
 
 export interface TaskConversationMessage {

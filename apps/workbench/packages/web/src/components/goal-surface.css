@@ -771,6 +771,7 @@ button.gs-task-count:hover { background: var(--goal-wash); color: var(--text); }
 .gs-task-count.is-running { color: var(--goal-violet); }
 .gs-task-count.is-failed { color: var(--danger); }
 .gs-task-count.is-completed { color: var(--muted); }
+.gs-task-stale { flex: none; color: var(--muted); font-size: 11px; line-height: 16px; white-space: nowrap; }
 .gs-task-peek { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; text-align: start; cursor: pointer; }
 .gs-task-peek:hover { background: var(--goal-wash); color: var(--text); }
 .gs-task-peek > span { flex: none; color: var(--muted); }

@@ -300,3 +300,23 @@ test('Core task channels become exact live, follow-up, completed and failed entr
   ]);
   assert.equal(rows.find(row => row.target.kind === 'task' && row.target.todoId === 'todo-done')?.summary, 'Release note verified');
 });
+
+test('a task session missing its Todo is unknown rather than an open follow-up; stale turns lose live liveness', () => {
+  const missing = { sessionId: 's-hidden-done', todoId: 'todo-hidden-done', goalId, agentId: 'worker-a',
+    status: 'ready', activeTurnId: null, updatedAt: at, channelId: 'task.todo-hidden-done' };
+  const staleRunning = { sessionId: 's-stale', todoId: 'todo-stale', goalId, agentId: 'worker-a',
+    status: 'ready', activeTurnId: 'turn-old', updatedAt: at, channelId: 'task.todo-stale', stale: true };
+  const tasks = [{ id: 'todo-stale', title: 'Keep the last turn only as an observation', owner: 'worker-a', state: 'open' }] as any;
+  const dispatches = buildCoreTaskDispatches(tasks, [missing, staleRunning]);
+  assert.deepEqual(dispatches.map(row => [row.todoId, row.state, row.todoState, row.stale]), [
+    ['todo-hidden-done', 'unknown', null, false],
+    ['todo-stale', 'running', 'open', true],
+  ]);
+  const rows = derive({ goalId, taskDispatches: dispatches }).entries;
+  const unknown = rows.find(row => row.target.kind === 'task' && row.target.todoId === 'todo-hidden-done')!;
+  const stale = rows.find(row => row.target.kind === 'task' && row.target.todoId === 'todo-stale')!;
+  assert.equal(unknown.state, 'unknown');
+  assert.equal(unknown.active, false);
+  assert.equal(stale.live, false, 'an old activeTurnId must not keep animating after failed reads');
+  assert.equal(stale.stale, true);
+});
