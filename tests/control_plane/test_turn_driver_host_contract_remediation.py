@@ -104,7 +104,11 @@ def _run_stage(
     }
     return _host_result_stage(
         plan,
-        {"turn_key": turn_key, "session": {}},
+        {
+            "turn_key": turn_key,
+            "session": {},
+            "turn_envelope": {"contract_capsule": {"execution_profile": plan["execution_profile"]}},
+        },
         project=tmp_path,
         argv=None,
         host_runner=host_runner,
@@ -459,6 +463,8 @@ def test_remediation_rejects_raw_mismatched_turn_key_and_plain_text_while_allowi
     partial_fields_only = json.dumps({"delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress"})
     missing_result_kind = json.dumps({k: v for k, v in _valid_result(turn_key).items() if k != "result_kind"})
     unsupported_result_kind = json.dumps({**_valid_result(turn_key), "result_kind": "progress"})
+    missing_work_evidence = json.dumps({k: v for k, v in _valid_result(turn_key).items() if k != "work_evidence"})
+    missing_validation_evidence = json.dumps({k: v for k, v in _valid_result(turn_key).items() if k != "validation_evidence"})
     omitted_key_payload = {k: v for k, v in _valid_result(turn_key).items() if k != "turn_key"}
     explicit_wait_payload = {
         "schema_version": LOOPX_TURN_RESULT_SCHEMA_VERSION,
@@ -478,6 +484,8 @@ def test_remediation_rejects_raw_mismatched_turn_key_and_plain_text_while_allowi
         "{}",
         missing_result_kind,
         unsupported_result_kind,
+        missing_work_evidence,
+        missing_validation_evidence,
     ):
         adapter, posted = _make_adapter(bad_reply)
         remediation_calls: list[str] = []
@@ -490,9 +498,10 @@ def test_remediation_rejects_raw_mismatched_turn_key_and_plain_text_while_allowi
                 {"type": "remote_managed_sandbox", "sandboxEnforced": True, "readOnlyEnforced": True, "admittedWriteScope": "read_only_advisory", "workspacePath": str(tmp_path)},
                 disable_tools=True,
             )
-            if not _remediation_raw_reply_matches_turn(str(resp.get("message") or ""), expected_turn_key=str(native_req["turn_key"])):
+            raw_kind = _remediation_raw_reply_matches_turn(str(resp.get("message") or ""), expected_turn_key=str(native_req["turn_key"]))
+            if raw_kind is None:
                 return None
-            return _finalize_candidate_and_build_result(
+            built = _finalize_candidate_and_build_result(
                 _StubHost(),  # type: ignore[arg-type]
                 native_request=native_req,
                 response=resp,
@@ -510,6 +519,9 @@ def test_remediation_rejects_raw_mismatched_turn_key_and_plain_text_while_allowi
                 normalize_advancement=lambda val: dict(val),
                 normalize_report=lambda val: dict(val),
             )
+            if built.get("result_kind") != raw_kind:
+                return None
+            return built
 
         runner = LocalChatHostRunner(
             run=lambda req: _invalid_enum_result(req["turn_key"]),
@@ -570,12 +582,12 @@ def test_remediation_rejects_raw_mismatched_turn_key_and_plain_text_while_allowi
         json.dumps({**_valid_result(turn_key), "result_kind": "validated_completion"}),
         expected_turn_key=turn_key,
         allow_completion=False,
-    ) is False
+    ) is None
     assert _remediation_raw_reply_matches_turn(
         json.dumps({**_valid_result(turn_key), "result_kind": "validated_completion"}),
         expected_turn_key=turn_key,
         allow_completion=True,
-    ) is True
+    ) == "validated_completion"
     adapter_wait, posted_wait = _make_adapter(json.dumps(explicit_wait_payload))
 
     def _remediate_wait(native_req: dict[str, Any], _rejected: dict[str, Any], guidance: str) -> dict[str, Any] | None:

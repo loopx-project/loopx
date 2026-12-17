@@ -94,7 +94,7 @@ def _remediation_raw_reply_matches_turn(
     *,
     expected_turn_key: str,
     allow_completion: bool = False,
-) -> bool:
+) -> str | None:
     from ...control_plane.turn_driver.host_candidate import (
         ACCEPTED_RESULT_KINDS,
         parse_model_json,
@@ -102,14 +102,17 @@ def _remediation_raw_reply_matches_turn(
 
     raw_candidate = parse_model_json(raw_message)
     if raw_candidate is None:
-        return False
+        return None
     if "turn_key" in raw_candidate and raw_candidate.get("turn_key") != expected_turn_key:
-        return False
+        return None
     accepted_kinds = ACCEPTED_RESULT_KINDS | ({"validated_completion"} if allow_completion else set())
     raw_kind = raw_candidate.get("result_kind")
-    if not isinstance(raw_kind, str) or raw_kind.strip() not in accepted_kinds:
-        return False
-    return True
+    if not isinstance(raw_kind, str):
+        return None
+    normalized_kind = raw_kind.strip()
+    if normalized_kind not in accepted_kinds:
+        return None
+    return normalized_kind
 
 
 def _finalize_candidate_and_build_result(
@@ -1188,11 +1191,12 @@ def execute_steward_turn(
         finally:
             guard_owner._launch_guard = previous_guard
         current(None, allow_settled_self_release=True)
-        if not _remediation_raw_reply_matches_turn(
+        raw_kind = _remediation_raw_reply_matches_turn(
             str(response.get("message") or ""),
             expected_turn_key=str(native_request.get("turn_key") or ""),
             allow_completion=allow_completion,
-        ):
+        )
+        if raw_kind is None:
             return None
         built = _finalize_candidate_and_build_result(
             host,
@@ -1212,6 +1216,8 @@ def execute_steward_turn(
             normalize_advancement=normalize_advancement,
             normalize_report=normalize_report,
         )
+        if built.get("result_kind") != raw_kind:
+            return None
         if write_authorized_undeclared and built.get("result_kind") == "validated_completion":
             return None
         if managed_turn or steward_advancement:
