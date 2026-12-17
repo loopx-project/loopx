@@ -881,6 +881,8 @@ def publish_project_route(
                 runtime_root_override=str(runtime_root) if runtime_root else None,
                 goal_id=goal_id,
                 dry_run=False,
+                expected_runtime_root=str(runtime_root) if runtime_root else None,
+                expected_project=project,
             ))
         except (OSError, RuntimeError, ValueError) as exc:
             # The project transaction may already be durable. Do not let the outer

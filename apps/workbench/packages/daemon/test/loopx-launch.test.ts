@@ -415,6 +415,17 @@ test('a Goal conversation that does its own work is recorded in Core when its co
     assert.match(managed, /loopx status --goal-id g-a/);
     assert.doesNotMatch(managed, /todo claim|todo complete/);
 
+    // Reusing the Workbench data dir against another Core with the same Goal id
+    // must not inherit the first Core's lane confirmation.
+    const otherRegistry = registryFile({});
+    cli.registry = otherRegistry;
+    process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = otherRegistry;
+    const switched = await service.context('launched');
+    assert.match(switched, /`loopx todo claim --goal-id g-a/);
+    assert.equal(service.bindings.get('launched')?.coreRegistry, otherRegistry);
+    assert.deepEqual(JSON.parse(readFileSync(otherRegistry, 'utf8')).goals[0].coordination.thread_agent_bindings,
+      [{ host_surface: 'workbench', thread_id: 'launched', agent_id: 'claude-code' }]);
+
     // Core that refuses is asked once per conversation, not once per message.
     const log = join(mkdtempSync(join(tmpdir(), 'loopx-count-')), 'binds.log');
     const counting = join(root, 'count-binds.mjs');

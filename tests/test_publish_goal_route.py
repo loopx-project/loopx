@@ -333,6 +333,34 @@ def test_a_sync_exception_keeps_the_durable_project_write_and_is_retryable(serve
     assert entry(served_registry, "legacy")["source_registry"] == str(project_registry.resolve())
 
 
+def test_sync_revalidates_the_snapshot_after_the_project_lock_is_released(served, tmp_path, monkeypatch):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    project_registry = project / ".loopx" / "registry.json"
+    served_before = served_registry.read_bytes()
+    sync = loopx.bootstrap.sync_project_registry_to_global
+
+    def switch_runtime_and_roster(**options):
+        payload = json.loads(project_registry.read_text())
+        payload["common_runtime_root"] = str(tmp_path / "other-runtime")
+        for row in payload["goals"]:
+            if row["id"] == "legacy":
+                row["coordination"] = {"registered_agents": ["reviewer"]}
+        project_registry.write_text(json.dumps(payload))
+        return sync(**options)
+
+    monkeypatch.setattr(loopx.bootstrap, "sync_project_registry_to_global", switch_runtime_and_roster)
+    code, published = publish(
+        "--goal-id", "legacy", "--execute", served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 1 and published["ok"] is False
+    assert "project registry now routes its Goals to" in published["results"][0]["error"]
+    assert served_registry.read_bytes() == served_before
+    global_goal = entry(served_registry, "legacy")
+    assert global_goal["coordination"]["registered_agents"] == ["claude-code"]
+    assert "source_registry" not in global_goal
+
+
 def test_one_project_directory_must_own_every_named_goal(served, tmp_path):
     served_registry, project, runtime = served
     legacy(served_registry, project, runtime, "here")

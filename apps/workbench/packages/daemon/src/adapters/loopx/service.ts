@@ -463,7 +463,9 @@ export class LoopxService implements LoopxHooks {
     if (!binding) return '';
     const sessionRetrievalEnabled = this.manager?.references.isSessionRetrievalEnabled() === true;
     const opts = { sessionRetrievalEnabled, coreCli: sessionCoreCli(this.cli) };
-    const current = await this.coreLane(threadId, binding) ?? binding;
+    await this.coreLane(threadId, binding);
+    // A stale Core confirmation may have been cleared during revalidation.
+    const current = this.bindings.get(threadId) ?? binding;
     try { return goalContextBlock(current, await this.states.get(current.goalId), undefined, opts); }
     catch (err) { return goalContextBlock(current, null, err instanceof Error ? err.message : String(err), opts); }
   }
@@ -473,24 +475,32 @@ export class LoopxService implements LoopxHooks {
 
   /**
    * Core's record of a conversation that does its own work, as an Agent lane of its Goal. Core is
-   * asked once per conversation and again a minute after a refusal. A conversation Core manages or
-   * hands off executes nothing and is never bound.
+   * asked once per conversation and again a minute after a refusal. A confirmation is valid only
+   * for the registry that recorded it: switching Core with the same Goal id must reconfirm. A
+   * conversation Core manages or hands off executes nothing and is never bound.
    */
   private coreLane(threadId: string, binding: LoopxBinding): Promise<LoopxBinding | null> {
-    if (binding.coreBinding || binding.goalMissing || binding.managedLaunch || binding.handoff) return Promise.resolve(null);
-    const refused = this.laneRefusals.get(threadId);
+    const registry = this.cli.registry ?? '';
+    if (binding.coreBinding && binding.coreRegistry === registry) return Promise.resolve(null);
+    if (binding.coreBinding) {
+      this.bindings.update(threadId, { coreBinding: undefined, coreRegistry: undefined });
+      binding = this.bindings.get(threadId) ?? { ...binding, coreBinding: undefined, coreRegistry: undefined };
+    }
+    if (binding.goalMissing || binding.managedLaunch || binding.handoff) return Promise.resolve(null);
+    const laneKey = `${threadId}\0${registry}`;
+    const refused = this.laneRefusals.get(laneKey);
     if (refused !== undefined && Date.now() - refused < LANE_RETRY_MS) return Promise.resolve(null);
-    let read = this.laneReads.get(threadId);
+    let read = this.laneReads.get(laneKey);
     if (!read) {
       read = recordWorkbenchThreadBinding(this.cli, binding.goalId, threadId, binding.managedAgentId || binding.goalAgentId)
         .then(result => {
-          if (result.status !== 'recorded') { this.laneRefusals.set(threadId, Date.now()); return null; }
+          if (result.status !== 'recorded') { this.laneRefusals.set(laneKey, Date.now()); return null; }
           if (this.bindings.get(threadId)?.goalId !== binding.goalId) return null;
-          this.bindings.update(threadId, { coreBinding: laneOf(result) });
+          this.bindings.update(threadId, { coreBinding: laneOf(result), coreRegistry: registry || undefined });
           return this.bindings.get(threadId);
         })
-        .finally(() => { this.laneReads.delete(threadId); });
-      this.laneReads.set(threadId, read);
+        .finally(() => { this.laneReads.delete(laneKey); });
+      this.laneReads.set(laneKey, read);
     }
     return read;
   }
@@ -1029,7 +1039,9 @@ export class LoopxService implements LoopxHooks {
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
       const coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
-      if (coreBinding.status === 'recorded') this.bindings.update(thread.id, { coreBinding: laneOf(coreBinding) });
+      if (coreBinding.status === 'recorded') {
+        this.bindings.update(thread.id, { coreBinding: laneOf(coreBinding), coreRegistry: this.cli.registry });
+      }
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
       const receipt = { threadId: thread.id, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
       attempt?.complete(receipt);

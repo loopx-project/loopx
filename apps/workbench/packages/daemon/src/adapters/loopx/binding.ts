@@ -62,6 +62,8 @@ export interface LoopxBinding {
   attachedAgentId?: string | null;
   /** Core's record of this conversation as an Agent lane of its Goal. Set once Core confirms it. */
   coreBinding?: CoreLaneBinding;
+  /** Registry identity of the Core that confirmed `coreBinding`. Absent on legacy entries. */
+  coreRegistry?: string;
 }
 
 export type CoreLaneBinding = Omit<JoinCoreBindingResult, 'hostSurface' | 'threadId'>;
