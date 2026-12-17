@@ -1108,6 +1108,7 @@ def test_managed_turn_admit_allows_inbox_steer_only_for_active_inbox_mention_tur
         (session, request, {**active_inbox_turn, "origin": "web"}),
         (session, request, {**active_inbox_turn, "status": "completed"}),
         (session, request, {**active_inbox_turn, "turn_id": "turn-other"}),
+        (session, request, {**active_inbox_turn, "session_id": "3" * 32}),
         (session, {**request, "turn_instance_id": "managed-session.advancement"}, active_inbox_turn),
         ({**session, "continue_goal": False}, request, active_inbox_turn),
     ]

@@ -8,6 +8,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..cli_rollout import turn_rollout_identity_fields
 from ..control_plane.coordination.local_authority import CanonicalAuthorityRequired
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.quota.error_codes import (
@@ -58,8 +59,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "loopx.control_plane.quota.settlement_cli": (
             "attach_spend_settlement_result",
             "quota_rollout_details",
-            "quota_rollout_replan_obligation_id",
-            "quota_rollout_todo_id",
+            "quota_rollout_settlement_binding",
             "reconcile_existing_heartbeat_receipt_for_turn",
             "render_existing_heartbeat_receipt_payload",
         ),
@@ -376,9 +376,10 @@ def _record_non_guard_quota_event(
         details=rollout_details,
         allow_failed=args.quota_command == "should-run",
         idempotency_fields=(
-            ["goal_id", "event_kind", "agent_id", "run_id"]
-            + (["todo_id"] if rollout_todo_id else [])
-            + (["goal_ref"] if goal_ref is not None else [])
+            turn_rollout_identity_fields(
+                goal_ref=goal_ref,
+                include_todo=bool(rollout_todo_id),
+            )
             if args.quota_command == "spend-slot" and spend_turn_instance_id
             else None
         ),
@@ -756,10 +757,9 @@ def _execute_quota_command(
             payload,
             heartbeat_turn_id=heartbeat_turn_id,
         )
-        rollout_todo_id = _export("quota_rollout_todo_id")(payload, args)
-        rollout_replan_obligation_id = _export("quota_rollout_replan_obligation_id")(
-            payload, args
-        )
+        rollout_todo_id, rollout_replan_obligation_id = _export(
+            "quota_rollout_settlement_binding"
+        )(payload, args)
         rollout_details = _export("quota_rollout_details")(
             payload,
             args,

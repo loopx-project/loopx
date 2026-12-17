@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .authority import authority_registry_summary
 from .control_plane import compact_control_plane_policy, control_plane_policy_summary
+from .control_plane.goals.activation import goal_activation_state
 from .control_plane.goals.contract_health import contract_error_diagnostic
 from .control_plane.projects.registry_codec import load_registry
 from .execution_profile import compact_execution_profile, execution_profile_summary
@@ -500,11 +501,22 @@ def inspect_registry(path: Path) -> dict[str, Any]:
                 goal_id=goal_id or None,
             )
 
+        try:
+            activation_state = goal_activation_state(raw_goal).value
+        except ValueError:
+            activation_state = None
+            add_problem(
+                "registry_goal_invalid_activation",
+                f"{goal_id or '<missing>'}: invalid Goal activation",
+                goal_id=goal_id or None,
+            )
+
         inspected_goals.append(
             {
                 "id": goal_id,
                 "domain": raw_goal.get("domain"),
                 "status": status,
+                "activation_state": activation_state,
                 "role": raw_goal.get("role") or "controller",
                 "parent_goal_id": raw_goal.get("parent_goal_id"),
                 "repo": repo_text,

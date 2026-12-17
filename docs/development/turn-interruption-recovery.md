@@ -234,6 +234,13 @@ and `test_native_worker_resume_history_change_reads_current_full`. The fixture
 uses loopback inference, an isolated Codex home and an installed source-checkout
 CLI. Do not point it at an existing user session or a paid provider.
 
+For App Server qualification on a machine with centrally managed hooks,
+set `LOOPX_NATIVE_ALLOW_MANAGED_HOOKS=1` for the test command only. The
+fixture accepts other handlers only when Codex reports both `isManaged=true`
+and `trustStatus=managed`. It writes trust hashes only for the isolated
+fixture. Omit the variable to require a fixture-only hook list. Record the
+profile with the result. Managed-host results cannot qualify a clean profile.
+
 The bounded model and its action-to-code mapping are in
 [`tests/models/turn_recovery/README.md`](../../tests/models/turn_recovery/README.md).
 For the external-effect distinction, see the primary

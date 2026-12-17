@@ -21,6 +21,7 @@ from ..work_items.autonomous_replan_obligation import (
 )
 from .effect_program import SettlementIdentity
 from .effective_action import EffectiveAction
+from .states import AutomaticTurnPauseCause
 from .error_codes import HeartbeatReceiptIdentityConflictError
 from .execution_preparation import (
     native_preparation_workspace,
@@ -48,8 +49,8 @@ from .semantic_replan_guard_merge import (
 from .settlement import (
     QuotaSettlementReadback,
     attach_settlement_progress,
+    attach_settlement_receipt,
     read_heartbeat_settlement,
-    settlement_result_payload,
 )
 from .settlement_workspace_causality import (
     build_delivery_workspace_causality,
@@ -103,8 +104,7 @@ def reconcile_existing_heartbeat_receipt(
         rollout_todo_id = existing_todo_id
         rollout_replan_obligation_id = existing_replan_obligation_id
     else:
-        rollout_todo_id = quota_rollout_todo_id(payload, args)
-        rollout_replan_obligation_id = quota_rollout_replan_obligation_id(
+        rollout_todo_id, rollout_replan_obligation_id = quota_rollout_settlement_binding(
             payload, args
         )
     if rollout_todo_id or rollout_replan_obligation_id:
@@ -293,14 +293,6 @@ def render_existing_heartbeat_receipt_payload(
     }
 
 
-def quota_rollout_todo_id(
-    payload: Mapping[str, object],
-    args: argparse.Namespace,
-) -> str | None:
-    todo_id, _ = quota_rollout_settlement_binding(payload, args)
-    return todo_id
-
-
 def quota_rollout_settlement_binding(
     payload: Mapping[str, object],
     args: argparse.Namespace,
@@ -327,6 +319,16 @@ def quota_rollout_settlement_binding(
     ):
         # A scoped wait can retain a missing Vision obligation for diagnosis.
         # Its receipt grants no replan or Todo settlement identity on replay.
+        return None, None
+
+    if (
+        getattr(args, "quota_command", None) == "should-run"
+        and payload.get("effective_action") == EffectiveAction.QUOTA_SKIP.value
+        and payload.get("pause_cause") == AutomaticTurnPauseCause.HOST_TURN_INTERRUPTED.value
+        and payload.get("should_run") is False
+    ):
+        # A Codex App Stop interrupt preempts any carried-over --todo-id choice.
+        # Keep the pause receipt identity-less so it never claims a Todo binding.
         return None, None
 
     explicit_todo_id = normalize_todo_id(getattr(args, "todo_id", None))
@@ -369,14 +371,6 @@ def quota_rollout_settlement_binding(
 
     replan_packet = mapping_or_empty(payload.get("replan_action_packet"))
     return None, normalize_todo_replan_obligation_id(replan_packet.get("obligation_id"))
-
-
-def quota_rollout_replan_obligation_id(
-    payload: Mapping[str, object],
-    args: argparse.Namespace,
-) -> str | None:
-    _, replan_obligation_id = quota_rollout_settlement_binding(payload, args)
-    return replan_obligation_id
 
 
 def _cli_rollout_details(
@@ -626,12 +620,9 @@ def attach_spend_settlement_result(
         goal_ref=goal_ref,
     )
     settlement_result = readback.identity if readback.identity.value is None else readback.settlement
-    payload["settlement_result"] = settlement_result_payload(settlement_result)
-    if settlement_result.failure is not None:
-        payload["ok"] = False
-        payload["receipt_repair_required"] = True
-        payload["reason"] = settlement_result.failure.reason
-    elif payload.get("receipt_repair_required"):
-        payload["receipt_repair_required"] = False
-        payload["receipt_repaired"] = True
+    attach_settlement_receipt(
+        payload, settlement_result,
+        repair_requested=bool(payload.get("receipt_repair_required")),
+        failure_field="reason",
+    )
     return readback

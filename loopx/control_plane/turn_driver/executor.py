@@ -12,6 +12,7 @@ from typing import Any
 
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_file_lock
+from ...hosts.errors import CodexChatAgentError
 from ..effect_runtime import EffectRuntimeConflict
 from ..quota.spend_commit import QuotaRunIndexConflict
 from ..effect_program import (
@@ -742,7 +743,7 @@ def _run_task_validator(
         except ValueError:
             return _task_validation_receipt(
                 status="inconclusive",
-                validator_kind="callback",
+                validator_kind="command" if value.get("validator_kind") == "command" else "callback",
                 summary="independent reward memory reflection validation is invalid",
                 recovery_kind=LoopXTurnResultKind.REPAIR_REQUIRED.value,
             )
@@ -848,6 +849,8 @@ def _run_host_runner(
         }
     except FirstPartyHostRuntimeRejected:
         raise
+    except CodexChatAgentError as exc:  # typed by the adapter; its text stays behind this boundary
+        return {"ok": False, "reason": "CodexChatAgentError:" + exc.error_code, "returncode": None, "error_code": exc.error_code}
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
         reason, failure_kind = classify_host_runner_exception(exc)
         return {
@@ -1070,6 +1073,8 @@ def _host_result_stage(
             terminal = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
             if rejected_launch is not None:
                 terminal["error_code"] = rejected_launch
+            elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
+                terminal["error_code"] = host_observation["error_code"]
             return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):
@@ -1786,7 +1791,8 @@ def run_loopx_turn_once(
             if recorded_plan is not None:
                 # Recovery uses the recorded source through Host dispatch,
                 # cached-result validation and settlement.
-                plan, request = recorded_plan, request_builder.recorded(recorded_plan, stopped=journal.get("status") == "stopped")
+                plan = recorded_plan
+                request = request_builder.recorded(recorded_plan, journal_status=journal.get("status"))
             elif request is None:
                 request = build_loopx_turn_host_request(plan)
             agent_id = effective_turn_agent_id(plan, settlement_lineage)

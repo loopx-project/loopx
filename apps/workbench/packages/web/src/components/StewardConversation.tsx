@@ -26,10 +26,10 @@ import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, openGoalStewardSession, openManagerSession,
+  hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
-  streamManagerEvents, switchManagerAgent,
+  managerAdapterBlock, streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot,
@@ -1162,6 +1162,15 @@ export function StewardConversation({
             </button>
           );
         })}
+        {(capabilities?.adapters ?? []).filter(alt => !alternatives.some(other => other.agentId === alt.agentId)).map(alt => {
+          const block = managerAdapterBlock(alt);
+          if (!block) return null;
+          const hint = block.kind === 'managedGoalOnly' ? t('loopx.stewardAgentManagedGoalOnly', alt.displayName)
+            : block.kind === 'notInstalled' ? t('loopx.stewardAgentNotInstalled', alt.displayName, block.executable)
+            : block.kind === 'needEnv' ? t('loopx.stewardAgentNeedEnv', alt.displayName, block.variable)
+            : t('loopx.stewardAgentUnavailable', alt.displayName);
+          return <span key={alt.agentId} className="steward-agent-state">{hint}</span>;
+        })}
       </div>
     </div>;
   }
@@ -1176,7 +1185,7 @@ export function StewardConversation({
   );
   const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
-  const groupedMessages = messages ? groupStewardMessages(messages) : null;
+  const groupedMessages = messages ? groupStewardMessages(managerCardMessages(messages)) : null;
   const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd);
   const handleEntityOpen = (target: EntityTarget) => {
     if (onOpenEntity) {

@@ -313,7 +313,13 @@ for raw in sys.stdin:
         with Path({str(sessions_file)!r}).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(resumed) + "\\n")
         thread_id = {reported_resume_thread_id!r} if resumed else "parent-1"
-        _send({{"id": req_id, "result": {{"thread": {{"id": thread_id, "cwd": params.get("cwd") or os.getcwd(), "turns": []}}, "model": params.get("model") or "fixture-model", "approvalPolicy": "never", "sandbox": {{"type": "readOnly"}}}}}})
+        cwd = params.get("cwd") or os.getcwd()
+        sandbox = {{"type": "readOnly"}}
+        if 'sandbox_mode="workspace-write"' in args:
+            sandbox = {{"type": "workspaceWrite", "writableRoots": [cwd]}}
+        thread = {{"id": thread_id, "cwd": cwd, "turns": []}}
+        _send({{"id": req_id, "result": {{"thread": thread, "model": params.get("model") or "fixture-model",
+                                        "approvalPolicy": "never", "sandbox": sandbox}}}})
     elif method == "turn/start":
         _send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})
         _send({{"method": "turn/started", "params": {{"threadId": thread_id, "turn": {{"id": "turn-1", "status": "inProgress", "items": [], "error": None}}}}}})

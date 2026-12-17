@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shlex
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from ...command_invocation import loopx_cli_argv
 from ...install_contract import render_host_cli_command
@@ -315,6 +315,24 @@ def attach_settled_replan_scheduler_handoff(
         "instruction": "Read the current scheduler projection once before yielding. "
                        "The observation carries no scheduler write or work admission.",
     }
+
+
+def attach_settlement_receipt(
+    payload: dict[str, object],
+    result: SettlementResult[Any],
+    *,
+    repair_requested: bool = False,
+    failure_field: Literal["error", "reason"] = "error",
+) -> None:
+    """Render the selected typed result without inferring repair from a normal replay."""
+    payload["settlement_result"] = settlement_result_payload(result)
+    if result.failure is not None:
+        payload["ok"] = False
+        payload["receipt_repair_required"] = True
+        payload[failure_field] = result.failure.reason
+    elif repair_requested:
+        payload["receipt_repair_required"] = False
+        payload["receipt_repaired"] = True
 
 
 def attach_settlement_progress(

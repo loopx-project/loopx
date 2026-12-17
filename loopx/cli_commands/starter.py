@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
-from pathlib import Path
 
 from ..control_plane.handoff.cross_runtime_impl_review import (
     DEFAULT_GOAL_ID as DEFAULT_IMPL_REVIEW_GOAL_ID,
@@ -21,6 +20,7 @@ from ..demo import (
     DEFAULT_DEMO_USER_TODO,
     render_demo_markdown,
     run_demo,
+    validate_demo_directory_target,
 )
 from .starter_bootstrap import handle_starter_bootstrap_command
 from .starter_bootstrap_registration import register_starter_bootstrap_commands
@@ -32,7 +32,9 @@ PrintPayload = Callable[
 ]
 
 
-def register_starter_commands(subparsers: argparse._SubParsersAction) -> None:
+def register_starter_commands(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
     register_starter_bootstrap_commands(subparsers)
 
     demo_parser = subparsers.add_parser(
@@ -120,9 +122,15 @@ def handle_demo_command(args: argparse.Namespace, print_payload: PrintPayload) -
         return 1
 
     try:
+        project_dir = validate_demo_directory_target(args.project, flag="--project")
+        runtime_root_dir = (
+            validate_demo_directory_target(args.runtime_root, flag="--runtime-root")
+            if args.runtime_root is not None
+            else None
+        )
         payload = run_demo(
-            project=Path(args.project).expanduser(),
-            runtime_root=Path(args.runtime_root).expanduser() if args.runtime_root else None,
+            project=project_dir,
+            runtime_root=runtime_root_dir,
             goal_id=args.goal_id,
             objective=args.objective,
             user_todo=args.user_todo,

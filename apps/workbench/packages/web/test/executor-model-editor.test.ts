@@ -1,0 +1,216 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as React from 'react';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import { ExecutorModelEditor } from '../src/components/ExecutorModelEditor';
+import { readStewardModel, saveStewardModel, stewardPolicyEditable } from '../src/loopx/executor-model';
+import { setLoopxHostId } from '../src/loopx/host-url';
+import { t } from '../src/i18n';
+
+(globalThis as unknown as { React: typeof React }).React = React;
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+function textOf(node: ReactTestInstance | string): string {
+  if (typeof node === 'string') return node;
+  return node.children.map(textOf).join('');
+}
+
+function findButton(node: ReactTestInstance, label: string): ReactTestInstance {
+  const button = node.findAllByType('button').find((b) => textOf(b) === label);
+  assert.ok(button, `no button "${label}"`);
+  return button;
+}
+
+function fieldTrigger(node: ReactTestInstance, label: string): ReactTestInstance {
+  const trigger = node.findAllByProps({ className: 'bridge-model-choice' })
+    .find(b => String(b.props['aria-label']).startsWith(label));
+  assert.ok(trigger, `no field trigger "${label}"`);
+  return trigger;
+}
+
+function radio(node: ReactTestInstance, label: string): ReactTestInstance {
+  const item = node.findAllByProps({ role: 'menuitemradio' }).find(b => textOf(b) === label);
+  assert.ok(item, `no menu item "${label}"`);
+  return item;
+}
+
+const CATALOG = { capability_catalog: { capabilities: [{
+  machine_namespace: 'steward_executor',
+  configuration_editor: { fields: [
+    { key: 'executor_endpoint', options: ['antigravity', 'codex', 'dsh'] },
+    { key: 'selection_policy', options: ['preferred', 'pinned', 'flexible'] },
+  ] },
+}] } };
+
+const ADAPTERS = { adapters: [
+  { agent_id: 'codex', display_name: 'Codex', available: true },
+  { agent_id: 'antigravity', display_name: 'Antigravity', available: true },
+  { agent_id: 'claude-code', display_name: 'Claude Code', available: true },
+] };
+
+const MODEL_OPTIONS = { agent_id: 'codex', supported: true, model: {
+  options: [{ value: 'gpt-5', label: 'GPT-5', reasoning_efforts: ['high', 'medium'] }] } };
+
+const V0 = 'steward_executor_machine_defaults_v0';
+const V1 = 'steward_executor_machine_defaults_v1';
+
+const v0Record = { schema_version: V0, executor_endpoint: 'codex', executor_model: 'gpt-5', executor_reasoning_effort: 'high' };
+const v1Record = { ...v0Record, schema_version: V1, selection_policy: 'preferred', eligible_endpoints: [],
+  endpoint_models: { codex: { model: 'gpt-5', reasoning_effort: 'high' } } };
+
+/** Replays the hub: GET reads, preview/apply writes, and the post-apply readback. */
+function hubFixture(record: object, readbackAfterApply?: (stored: Record<string, unknown>) => object) {
+  const stored: Record<string, unknown> = { ...record };
+  const posts: Record<string, unknown>[] = [];
+  let applied = false;
+  const saved = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const route = String(url).split('/').at(-1)!;
+    const method = init?.method ?? 'GET';
+    if (route === 'capabilities') return Response.json(ADAPTERS);
+    if (route === 'agent-model-options') return Response.json(MODEL_OPTIONS);
+    if (route === 'machine-configuration' && method === 'GET') {
+      const shown = applied ? readbackAfterApply?.(stored) ?? stored : stored;
+      return Response.json({ revision: 'rev-1', machine_configuration: { namespaces: { steward_executor: shown } }, ...CATALOG });
+    }
+    if (route === 'preview' && method === 'POST') {
+      posts.push(JSON.parse(String(init!.body)));
+      return Response.json({ plan_revision: 'plan-2', current_revision: 'rev-1' });
+    }
+    if (route === 'apply' && method === 'POST') {
+      const body = JSON.parse(String(init!.body));
+      posts.push(body);
+      Object.assign(stored, body.namespace_configuration);
+      applied = true;
+      return Response.json({ transaction_id: 'txn-1' });
+    }
+    throw new Error('unexpected ' + method + ' ' + route);
+  };
+  return { posts, stored, applyBodies: () => posts.filter(b => 'expected_plan_revision' in b), restore: () => { globalThis.fetch = saved; } };
+}
+
+test('stewardPolicyEditable mirrors the schema the writer accepts', () => {
+  assert.equal(stewardPolicyEditable(v0Record), false);
+  assert.equal(stewardPolicyEditable(v1Record), true);
+  assert.equal(stewardPolicyEditable(undefined), false);
+  assert.equal(stewardPolicyEditable({}), false);
+});
+
+test('a v0 record keeps the policy read-only while model changes still save', async () => {
+  setLoopxHostId(null);
+  const fx = hubFixture(v0Record);
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ExecutorModelEditor, { hostId: null }));
+      await tick(); await tick();
+    });
+    const root = renderer!.root;
+    // Table row 2 (the reported bug): the policy control used to be offered on v0
+    // and silently dropped on save. It must be closed with the reason visible.
+    assert.equal(fieldTrigger(root, t('loopx.bridge.selectionPolicy')).props.disabled, true);
+    assert.ok(textOf(root).includes(t('loopx.bridge.policyLegacy')));
+    assert.ok(textOf(root).includes(t('loopx.bridge.modelShared')));
+
+    await act(async () => { fieldTrigger(root, t('effort.label')).props.onClick(); });
+    await act(async () => { radio(root, 'medium').props.onClick(); });
+    await act(async () => { findButton(root, t('actions.save')).props.onClick(); await tick(); await tick(); });
+
+    const apply = fx.applyBodies()[0] as { namespace_configuration: Record<string, unknown> };
+    assert.equal(apply.namespace_configuration.schema_version, V0);
+    assert.equal(apply.namespace_configuration.executor_reasoning_effort, 'medium');
+    assert.equal('selection_policy' in apply.namespace_configuration, false);
+    assert.equal('eligible_endpoints' in apply.namespace_configuration, false);
+    assert.equal(root.findAllByProps({ role: 'alert' }).length, 0);
+    assert.ok(textOf(root).includes(t('loopx.bridge.modelSaved', 'gpt-5 · medium')));
+  } finally {
+    renderer?.unmount();
+    fx.restore();
+  }
+});
+
+test('a v0 record cannot select a policy and the writer refuses one anyway', async () => {
+  setLoopxHostId(null);
+  const fx = hubFixture(v0Record);
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ExecutorModelEditor, { hostId: null }));
+      await tick(); await tick();
+    });
+    const root = renderer!.root;
+    // Table row 1: a pinned selection on v0 must not reach the writer. The control
+    // is disabled, so nothing is dirty and no save button is offered.
+    assert.equal(fieldTrigger(root, t('loopx.bridge.selectionPolicy')).props.disabled, true);
+    assert.equal(root.findAllByType('button').some(b => textOf(b) === t('actions.save')), false);
+
+    const source = await readStewardModel(undefined, null);
+    await saveStewardModel(undefined, source, { endpoint: 'codex', model: 'gpt-5', effort: 'high' },
+      { selection_policy: 'pinned', eligible_endpoints: [] });
+    const apply = fx.applyBodies()[0] as { namespace_configuration: Record<string, unknown> };
+    assert.equal(apply.namespace_configuration.schema_version, V0);
+    assert.equal('selection_policy' in apply.namespace_configuration, false);
+    assert.equal('eligible_endpoints' in apply.namespace_configuration, false);
+  } finally {
+    renderer?.unmount();
+    fx.restore();
+  }
+});
+
+test('a v1 record saves the policy and the effort together', async () => {
+  setLoopxHostId(null);
+  const fx = hubFixture(v1Record);
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ExecutorModelEditor, { hostId: null }));
+      await tick(); await tick();
+    });
+    const root = renderer!.root;
+    assert.equal(fieldTrigger(root, t('loopx.bridge.selectionPolicy')).props.disabled, false);
+
+    await act(async () => { fieldTrigger(root, t('loopx.bridge.selectionPolicy')).props.onClick(); });
+    await act(async () => { radio(root, t('loopx.bridge.policyPinned')).props.onClick(); });
+    await act(async () => { fieldTrigger(root, t('effort.label')).props.onClick(); });
+    await act(async () => { radio(root, 'medium').props.onClick(); });
+    await act(async () => { findButton(root, t('actions.save')).props.onClick(); await tick(); await tick(); });
+
+    const apply = fx.applyBodies()[0] as { namespace_configuration: Record<string, unknown> };
+    assert.equal(apply.namespace_configuration.schema_version, V1);
+    assert.equal(apply.namespace_configuration.selection_policy, 'pinned');
+    assert.deepEqual(apply.namespace_configuration.eligible_endpoints, []);
+    assert.equal(apply.namespace_configuration.executor_reasoning_effort, 'medium');
+    assert.deepEqual(apply.namespace_configuration.endpoint_models, { codex: { model: 'gpt-5', reasoning_effort: 'medium' } });
+    assert.equal(root.findAllByProps({ role: 'alert' }).length, 0);
+    // The note under the editor follows the selection instead of claiming the
+    // routing is unchanged.
+    assert.ok(textOf(root).includes(t('loopx.bridge.modelSharedPolicy', t('loopx.bridge.policyPinned'))));
+  } finally {
+    renderer?.unmount();
+    fx.restore();
+  }
+});
+
+test('a policy reverted between apply and readback surfaces as stale with a refresh', async () => {
+  setLoopxHostId(null);
+  const fx = hubFixture(v1Record, stored => ({ ...stored, selection_policy: 'preferred' }));
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ExecutorModelEditor, { hostId: null }));
+      await tick(); await tick();
+    });
+    const root = renderer!.root;
+    await act(async () => { fieldTrigger(root, t('loopx.bridge.selectionPolicy')).props.onClick(); });
+    await act(async () => { radio(root, t('loopx.bridge.policyPinned')).props.onClick(); });
+    await act(async () => { findButton(root, t('actions.save')).props.onClick(); await tick(); await tick(); });
+
+    const alerts = root.findAllByProps({ role: 'alert' });
+    assert.equal(alerts.length, 1);
+    assert.ok(textOf(alerts[0]!).includes(t('loopx.bridge.modelStale')));
+    assert.ok(textOf(root).includes(t('loopx.bridge.refresh')));
+  } finally {
+    renderer?.unmount();
+    fx.restore();
+  }
+});

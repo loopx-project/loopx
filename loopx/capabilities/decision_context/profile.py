@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +20,7 @@ DECISION_CONTEXT_ACTIVATION_STATUS_SCHEMA_VERSION = (
 )
 MAX_DECISION_SOURCES = 64
 MAX_SOURCE_PROVIDER_BINDINGS = 16
+MAX_DECISION_CONTEXT_FILE_BYTES = 4 * 1024 * 1024
 
 _CONFIG_FIELDS = {
     "schema_version",
@@ -392,16 +395,75 @@ def normalize_decision_context_profile(
     )
 
 
+def expand_decision_context_path(value: str | Path, *, label: str) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise ValueError(f"{label} must be a non-empty path")
+    raw = os.fspath(value)
+    if not raw.strip() or "\x00" in raw:
+        raise ValueError(f"{label} must be a non-empty path")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"{label} home directory could not be expanded") from exc
+
+
+def read_bounded_regular_file_bytes(
+    path: str | Path,
+    *,
+    label: str,
+    max_bytes: int | None = None,
+) -> bytes:
+    limit = MAX_DECISION_CONTEXT_FILE_BYTES if max_bytes is None else max_bytes
+    expanded = expand_decision_context_path(path, label=label)
+    try:
+        st = expanded.stat()
+    except OSError as exc:
+        raise ValueError(f"{label} is unavailable") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} must be a readable regular file")
+    if st.st_size > limit:
+        raise ValueError(f"{label} exceeds maximum size")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(expanded, flags)
+    except OSError as exc:
+        raise ValueError(f"{label} is unavailable") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{label} must be a readable regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw_bytes = handle.read(limit + 1)
+    except OSError as exc:
+        raise ValueError(f"{label} is unavailable") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) > limit:
+        raise ValueError(f"{label} exceeds maximum size")
+    return raw_bytes
+
+
+def read_bounded_json_object(
+    path: str | Path,
+    *,
+    label: str,
+    max_bytes: int | None = None,
+) -> dict[str, object]:
+    raw_bytes = read_bounded_regular_file_bytes(path, label=label, max_bytes=max_bytes)
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{label} is unavailable") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} must be an object")
+    return payload
+
+
 def load_decision_context_profile(
     path: Path,
 ) -> DecisionContextProfile:
-    try:
-        with path.expanduser().open(encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError("decision-context profile is unavailable") from exc
-    if not isinstance(payload, Mapping):
-        raise ValueError("decision-context profile must be an object")
+    payload = read_bounded_json_object(path, label="decision-context profile")
     return normalize_decision_context_profile(payload)
 
 

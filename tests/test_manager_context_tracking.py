@@ -1268,6 +1268,67 @@ def test_followup_waits_for_current_revision(tmp_path, monkeypatch, provider):
     assert len(list((_root(root) / "followups").glob("*.json"))) == 1
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_revised_partial_return_resets_followup_clock(tmp_path, monkeypatch, provider):
+    from loopx.capabilities.manager_context import tracking
+    from loopx.capabilities.manager_context.roundtrip import drain, report
+    from loopx.control_plane.collaboration import inbox, request_control_source
+    from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
+    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _, root, _ = promoted_create_fixture(tmp_path, provider=provider, registered_agents=["worker"])
+    registry = tmp_path / "source.json"
+    _write_source_registry(registry, [("goal-a", "ginst_" + "a" * 32)], runtime_root=root)
+    monkeypatch.setattr(tracking, "_now", lambda: "2026-01-01T00:00:00Z")
+    monkeypatch.setattr(request_control_source, "_now", lambda: "2026-01-01T01:00:00Z")
+    store, session, turn, receipt, revised = _revise_handoff(root, registry)
+    rid, ref = receipt["request_id"], receipt["goal_ref"]
+    sid = session["session_id"]
+    transition_goal_acceptance_lifecycle(
+        runtime_root=root, goal_id="goal-a", operation_id="bind-followup",
+        transition={"kind": "bind_existing", "goal_ref": ref},
+    )
+    monkeypatch.setattr(inbox, "_now", lambda: "2026-01-01T02:00:00Z")
+    acknowledge(root, "goal-a", "worker", rid, "adopt", "Check revised task", registry=registry,
+                caller_goal_ref=ref, request_revision=2, request_revision_digest=revised["revision_digest"])
+
+    def inspect(at):
+        monkeypatch.setattr(tracking, "_now", lambda: at)
+        page = query(root, registry, goal_ids=["goal-a"], owner_scope=True,
+                     source_session_id=sid, channel_id="manager", source_store=store)
+        row, = tracking.followthrough_page(root, page, session_id=sid, channel_id="manager", source_store=store)
+        return row["followthrough"]
+
+    key = inspect("2026-01-01T14:00:00Z")["followup_key"]
+    assert key == rid + ".2.in_flight"
+
+    def remind():
+        return deliver(root, registry, session=session, turn=turn, source_store=store,
+                       request={"goal_id": "goal-a", "agent_id": "worker", "followup_key": key})
+
+    store.update_turn(sid, turn["turn_id"], status="completing",
+                      response={"message": "Delivered.", "context_handoff_receipt": receipt})
+    store.finalize_managed_turn_completion(sid, turn["turn_id"])
+    monkeypatch.setattr(inbox, "_now", lambda: "2026-01-01T15:00:00Z")
+    report(root, "goal-a", "worker", rid, "conclusion", "Implementation ready.", registry=registry,
+           caller_goal_ref=ref, request_revision=2,
+           remaining_work={"summary": "Validate the fix", "resume_when": "Package available"})
+    # The partial result is already progress before local Chat delivery.
+    assert inspect("2026-01-01T15:00:00Z")["bucket"] == "active_healthy"
+    with pytest.raises(ValueError, match="no longer needs"):
+        remind()
+    assert drain(root, registry, store, lambda *_: pytest.fail("Unexpected external delivery")) == 1
+    assert inspect("2026-01-02T02:59:59Z")["bucket"] == "active_healthy"
+    with pytest.raises(ValueError, match="no longer needs"):
+        remind()
+    assert not list((_root(root) / "followups").glob("*.json"))
+    assert inspect("2026-01-02T03:00:00Z")["followup_key"] == key
+    assert not remind()["replayed"]
+    assert remind()["replayed"]
+    assert len(list((_root(root) / "followups").glob("*.json"))) == 1
+
+
 def test_query_preserves_unreadable_and_lifecycle_rejection_parity_in_batches(tmp_path, monkeypatch):
     from loopx.capabilities.manager_context import tracking
     from loopx.capabilities.manager_context.roundtrip import report

@@ -683,7 +683,9 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
   const failed = hostFailed || contractValidationFailed;
   const matches = (todo: JsonObject) => todo.task_class === "continuous_monitor" && todo.status === "open"
     && todo.claimed_by === actor.agent_id && todo.todo_id === source.todo_id && todo.next_due_at === source.next_due_at;
-  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || !matches(selected)
+  const monitorAction = decision.effective_action === EffectiveAction.NORMAL_RUN
+    || decision.effective_action === EffectiveAction.MONITOR_DUE;
+  if (!monitorAction || !matches(selected)
       || !text(source.todo_id) || !text(source.target_key) || source.target_key !== selected.target_key
       || !text(source.next_due_at) || !text(source.cadence) || source.todo_id !== origin.todo_id
       || (facts.host !== "codex-app-server" && facts.host !== "ark-managed-agent")

@@ -664,3 +664,273 @@ def test_ark_ma_subprocess_client_tolerates_bad_stderr_but_rejects_corrupt_stdou
         bad_client.send_turn_events(session_id="sesn-clean-01", text="hi")
     assert send_exc.value.failure_kind == "contract_rejected"
     assert "non-UTF-8 stdout" in str(send_exc.value)
+
+
+@pytest.mark.parametrize(
+    ("binding_mode", "expect_model_auth_header"),
+    [
+        (None, True),
+        (True, True),
+        (False, False),
+    ],
+)
+def test_public_cli_turn_run_once_honors_per_agent_use_model_auth_over_loopback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binding_mode: bool | None,
+    expect_model_auth_header: bool,
+) -> None:
+    """Public `loopx turn run-once --host ark-managed-agent --execute` honors per-agent `use_model_auth=False`."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    from loopx.control_plane.turn_driver.ark_ma_machine_config import (
+        ARK_MANAGED_AGENT_NAMESPACE,
+        ARK_MANAGED_AGENT_SCHEMA,
+    )
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    observed_user_message_headers: list[dict[str, str]] = []
+    created_agent_ids: list[str] = []
+    captured_turn_key: dict[str, str] = {}
+
+    class _LoopbackHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path.endswith("/sessions"):
+                raw_agent = body.get("agent")
+                created_agent_ids.append(
+                    str(raw_agent.get("id") if isinstance(raw_agent, dict) else (raw_agent or body.get("agent_id") or ""))
+                )
+                self._send_json(200, {"id": "sesn-loopback-auth", "status": "idle"})
+                return
+            if self.path.endswith("/events"):
+                observed_user_message_headers.append({k.lower(): v for k, v in self.headers.items()})
+                import re as _re
+
+                match = _re.search(r"sha256:[0-9a-f]{64}", json.dumps(body))
+                if match:
+                    captured_turn_key["value"] = match.group(0)
+                self._send_json(200, {"data": [{"id": "sevt-user-1"}]})
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def do_GET(self) -> None:  # noqa: N802
+            if "/events" in self.path:
+                if not observed_user_message_headers:
+                    self._send_json(200, {"data": []})
+                    return
+                turn_result = json.dumps(
+                    {
+                        "schema_version": "loopx_turn_result_v0",
+                        "turn_key": captured_turn_key.get("value", ""),
+                        "result_kind": "wait",
+                        "completed_phases": ["host_execute", "typed_result"],
+                        "summary": "loopback ok",
+                    }
+                )
+                self._send_json(
+                    200,
+                    {
+                        "data": [
+                            {"id": "sevt-user-1", "type": "user.message"},
+                            {
+                                "id": "sevt-agent-2",
+                                "type": "agent.message",
+                                "content": [{"type": "text", "text": turn_result}],
+                            },
+                            {
+                                "id": "sevt-idle-3",
+                                "type": "session.status_idle",
+                                "stop_reason": {"type": "end_turn"},
+                            },
+                        ]
+                    },
+                )
+                return
+            self._send_json(200, {"id": "sesn-loopback-auth", "status": "idle"})
+
+    server = HTTPServer(("127.0.0.1", 0), _LoopbackHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        entry: dict[str, Any] = {"ark_agent_id": "agent-upstream-native-check"}
+        if binding_mode is not None:
+            entry["use_model_auth"] = binding_mode
+        cfg_path = runtime / "machine" / "configuration.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "loopx_machine_configuration_v0",
+                    "namespaces": {
+                        ARK_MANAGED_AGENT_NAMESPACE: {
+                            "schema_version": ARK_MANAGED_AGENT_SCHEMA,
+                            "agent_bindings": {fixture.AGENT_ID: entry},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LOOPX_ARK_MA_BASE_URL", f"http://127.0.0.1:{port}/api/v3")
+        monkeypatch.setenv("ARK_API_KEY", "platform-key")
+        monkeypatch.setenv("LOOPX_ARK_MA_MODEL_AUTH_ENV", "BYOK_SECRET_TOKEN")
+        monkeypatch.setenv("BYOK_SECRET_TOKEN", "secret-byok-token")
+        monkeypatch.setenv("LOOPX_ARK_MA_MODEL_AUTH_HEADER", "X-User-Model-Header-Authorization")
+        monkeypatch.delenv("LOOPX_ARK_MA_CLI", raising=False)
+        monkeypatch.delenv("LOOPX_ARK_MA_AGENT_ID", raising=False)
+
+        run_code, run_payload = fixture._run_cli(
+            [
+                "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+                "turn", "run-once", "--goal-id", fixture.GOAL_ID, "--agent-id", fixture.AGENT_ID,
+                "--project", str(project),
+                "--turn-instance-id", f"cli-auth-{binding_mode}", "--host", "ark-managed-agent",
+                "--execute",
+            ]
+        )
+        assert run_code == 0, run_payload
+        assert created_agent_ids == ["agent-upstream-native-check"]
+        assert len(observed_user_message_headers) == 1
+        headers = observed_user_message_headers[0]
+        if expect_model_auth_header:
+            assert headers.get("x-user-model-header-authorization") == "Bearer secret-byok-token", headers
+        else:
+            assert "x-user-model-header-authorization" not in headers, headers
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ark_ma_turn_host_resumes_pre_upgrade_binding_without_use_model_auth_key(tmp_path: Path, monkeypatch) -> None:
+    """Existing Ark MA session bindings created before `use_model_auth` existed must still resume when unset,
+    while switching to an explicit `use_model_auth=False` or `True` must still reject profile mismatch."""
+    import hashlib
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    fixture = _fixture_module()
+    project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
+    state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+    initialize_canonical_authority(
+        runtime,
+        fixture.GOAL_ID,
+        build_todo_runtime_shadow_projection(
+            goal_id=fixture.GOAL_ID,
+            handoff_mode="soft_claim",
+            todos=summary["agent_todos"]["items"],
+        ),
+        state_path=state,
+        provider="sqlite",
+    )
+
+    req = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="t-pre-upgrade-1", action="start_new")
+    first_events = _ok_turn_events(
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req["turn_key"],
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "summary": "turn 1",
+        }
+    )
+    client = _FakeArkMaClient([first_events])
+    res1 = run_ark_ma_turn_host(
+        req,
+        ark_agent_id="agent-upgrade-compat",
+        runtime_root=runtime,
+        environment_id="env-upgrade-compat",
+        env="sandbox",
+        use_model_auth=None,
+        client=client,
+    )
+    assert res1["result_kind"] == "wait"
+
+    # Verify the persisted digest matches the pre-upgrade schema (no `use_model_auth` key).
+    legacy_digest = hashlib.sha256(
+        json.dumps(
+            {
+                "env": "sandbox",
+                "ark_agent_id": "agent-upgrade-compat",
+                "environment_id": "env-upgrade-compat",
+                "profile": "",
+                "base_url": "",
+                "vault_ids": [],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    binding_docs = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in runtime.rglob("*.json")
+        if "session_profile_digest" in path.read_text(encoding="utf-8")
+    ]
+    assert binding_docs, "expected persisted session binding file"
+    assert any(doc.get("session_profile_digest") == legacy_digest for doc in binding_docs), binding_docs
+
+    # Resuming with use_model_auth=None reuses the pre-upgrade session seamlessly.
+    req2 = _build_captured_request(tmp_path, fixture, project, runtime, registry, tid="t-pre-upgrade-2", action="resume")
+    second_events = _ok_turn_events(
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": req2["turn_key"],
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "summary": "turn 2",
+        },
+        turn_id="turn-ma-002",
+    )
+    client2 = _FakeArkMaClient([second_events])
+    res2 = run_ark_ma_turn_host(
+        req2,
+        ark_agent_id="agent-upgrade-compat",
+        runtime_root=runtime,
+        environment_id="env-upgrade-compat",
+        env="sandbox",
+        use_model_auth=None,
+        client=client2,
+    )
+    assert res2["result_kind"] == "wait"
+    assert len(client2.created_sessions) == 0, "must reuse existing session on upgrade without creating a new one"
+
+    # Switching to explicit use_model_auth=False still rejects incompatible reuse.
+    with pytest.raises(BuiltInHostError, match="profile changed"):
+        run_ark_ma_turn_host(
+            req2,
+            ark_agent_id="agent-upgrade-compat",
+            runtime_root=runtime,
+            environment_id="env-upgrade-compat",
+            env="sandbox",
+            use_model_auth=False,
+            client=_FakeArkMaClient([second_events]),
+        )

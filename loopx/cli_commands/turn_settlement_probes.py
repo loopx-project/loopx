@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from ..cli_rollout import turn_rollout_identity_fields
 from ..control_plane.quota.settlement import (
     QuotaSettlementReadback,
     SettlementIdentity,
@@ -72,15 +73,11 @@ def append_turn_settlement_event(
                 else {}
             ),
         },
-        idempotency_fields=[
-            "goal_id",
-            "event_kind",
-            "agent_id",
-            *(("todo_id",) if settlement_identity.todo_id else ()),
-            "run_id",
-            *(("goal_ref",) if goal_ref is not None else ()),
-            *(("status",) if event_kind == "todo_complete" else ()),
-        ],
+        idempotency_fields=turn_rollout_identity_fields(
+            goal_ref=goal_ref,
+            include_todo=bool(settlement_identity.todo_id),
+            include_status=event_kind == "todo_complete",
+        ),
     )
     if event_payload.get("rollout_event_log_error"):
         raise OSError(f"failed to persist {event_kind} settlement receipt")

@@ -172,6 +172,7 @@ def assert_installer_manpage_surface() -> None:
             "LOOPX_BIN_DIR": str(bin_dir),
             "LOOPX_RELEASES_DIR": str(home / ".local" / "share" / "loopx" / "releases"),
             "LOOPX_SHELL_PROFILE": str(profile),
+            "LOOPX_INSTALL_DESKTOP_APP": "0",
             "LOOPX_INSTALL_SKILL": "0",
             "LOOPX_INSTALL_WORKBENCH": "0",
             "LOOPX_INSTALL_CANARY": "0",

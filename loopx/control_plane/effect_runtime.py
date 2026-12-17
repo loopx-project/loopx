@@ -442,9 +442,9 @@ def _hash_runtime_source_snapshot(
     digest.update(os.fsencode(os.path.normcase(root)))
     digest.update(b"\0")
     paths = (source_root / relative for relative, *_metadata in snapshot)
-    # A fresh CLI hashes these small package files; starting a pool costs more
-    # than sequential local reads. Keep every byte and the freshness recheck.
-    with closing(iter_binary_file_reads(paths, max_workers=1)) as reads:
+    # On macOS first opens dominate hashing a fresh release. Overlap only
+    # full reads, keeping snapshot order and the post-read freshness check.
+    with closing(iter_binary_file_reads(paths, max_workers=8 if sys.platform == "darwin" else 1)) as reads:
         for (relative, *_metadata), read in zip(snapshot, reads, strict=True):
             if read.error is not None:
                 raise read.error
