@@ -296,6 +296,18 @@ test('an agent that flags its default model (pi) gets the same treatment as one 
   assert.equal(rows[0].hint, '当前是 GLM-5.3');
 });
 
+test('a model that carries a full name shows it under its label, on the default row too', () => {
+  // Two gateway models can share one display name; the ID is what tells them apart.
+  const models = [
+    { id: 'relay/GLM-5.4', label: 'GLM-5.4', fullName: 'relay/GLM-5.4' },
+    { id: 'zcode/GLM-5.4', label: 'GLM-5.4', fullName: 'zcode/GLM-5.4', isDefault: true },
+    { id: 'zai/glm', label: 'GLM', description: 'zai' },
+  ];
+  const rows = modelRows(models);
+  assert.deepEqual(rows.map((r) => r.hint), ['当前是 GLM-5.4 · zcode/GLM-5.4', 'relay/GLM-5.4', 'zcode/GLM-5.4', 'zai']);
+  assert.equal(rows[0].label, '默认', 'the row still names the choice, not the model');
+});
+
 test('imagesBlocked says why pictures cannot be sent, and nothing when they can or it is unknown', () => {
   const models = [
     { id: 'a', label: 'Vision', images: true },

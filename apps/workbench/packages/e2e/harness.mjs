@@ -11,6 +11,7 @@ import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { browserTestBlocker } from '../../scripts/browser-preflight.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const repoRoot = join(here, '..');
@@ -245,6 +246,8 @@ export function launchBrowser() {
     '/usr/bin/google-chrome-stable',
   ];
   return (async () => {
+    const blocker = browserTestBlocker();
+    if (blocker) throw new Error(blocker);
     try {
       return inChinese(await chromium.launch({ headless: true, args: ['--no-sandbox'] }));
     } catch {

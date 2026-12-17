@@ -365,14 +365,14 @@ def _render_main(projection: Mapping[str, Any]) -> str:
             + "".join(_session_card(session) for session in sessions)
             + "</section>"
         )
-    else:
+    elif not unassigned:
         session_sections.append(
             '<section class="session-card" data-panel="sessions">'
             '<div class="empty" style="padding:18px">No sessions projected.</div></section>'
         )
 
     unassigned_section = ""
-    if unassigned and not focus:
+    if unassigned:
         unassigned_section = (
             f'<section class="section-title" data-panel="unassigned-head"><h2>Goals without a session</h2>'
             f'<span class="count">{len(unassigned)}</span></section>'

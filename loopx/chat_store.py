@@ -34,6 +34,7 @@ from .chat.ingress import (
 )
 from .chat.ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+    ChatTurnPreconditionFailed,
     QueuedTurnAttachmentRecoveryError,
 )
 from .chat.ingress_discovery import admission_turn_rows
@@ -315,6 +316,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         goal_instance_id: str | None = None,
         managed_agent_id: str | None = None,
         managed_workspace_path: str | None = None,
+        initial_worktree: tuple[Path, str, str] | None = None,
         managed_subscription: dict[str, str] | None = None,
         agent_id: str,
         adapter_kind: str,
@@ -408,9 +410,6 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     or normalized_mode != CHAT_SESSION_MODE_MANAGED or executor_endpoint_id not in (None, "codex")):
                 raise ValueError("A subscription requires a managed Codex Agent.")
             managed_subscription = binding(managed_subscription)
-        session_dir = self._session_dir(token)
-        session_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
-        (session_dir / "turns").mkdir(mode=0o700)
         payload = {
             "schema_version": CHAT_SESSION_SCHEMA_VERSION,
             "session_id": token,
@@ -448,6 +447,13 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             "updated_at": now,
             "last_activity_at": now,
         }
+        if initial_worktree is not None:
+            from .capabilities.native_chat.managed_worktree import bind_initial_worktree
+
+            bind_initial_worktree(self, payload, session_id, initial_worktree)
+        session_dir = self._session_dir(token)
+        session_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
+        (session_dir / "turns").mkdir(mode=0o700)
         _atomic_write_json(self._session_path(token), payload)
         os.chmod(self._session_path(token), 0o600)
         return payload
@@ -605,7 +611,9 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 previous = payload.get("upstream_context_history") or []
                 if not isinstance(history, list) or history[:len(previous)] != previous:
                     raise ValueError("native context provenance must preserve its prior prefix")
-                for item in history:
+                # Only handoff_managed_session may publish a cutover. The
+                # immutable prefix can include earlier executor generations.
+                for item in history[len(previous):]:
                     if (not isinstance(item, dict) or set(item) not in (
                             {"thread_id", "manager_context_version"},
                             {"thread_id", "manager_context_version", "agent_id", "agent_model_id"})
@@ -613,8 +621,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                                 type(item["manager_context_version"]) is not int or item["manager_context_version"] < 0)):
                         raise ValueError("invalid native context provenance")
                     _opaque_id(item["thread_id"], field="upstream_thread_id")
-                    if "agent_id" in item and (item["agent_id"] not in {"codex", "antigravity"}
-                            or not isinstance(item["agent_model_id"], str)):
+                    if "agent_id" in item and (not isinstance(item["agent_model_id"], str)
+                            or item["agent_id"] not in {"codex", "antigravity"}):
                         raise ValueError("invalid historical executor provenance")
             if "external_conversation_binding_id" in changes:
                 identity = _opaque_id(changes["external_conversation_binding_id"], field="external_conversation_binding_id")
@@ -670,7 +678,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             return payload
 
     def bind_managed_worktree(
-        self, expected: dict[str, Any], target: Path, registration: str, *, source: str, restored: bool = False,
+        self, expected: dict[str, Any], target: Path, registration: str, *, source: str | None, restored: bool = False,
     ) -> None:
         """Publish a verified checkout only while the original idle Session is unchanged."""
         sid = expected["session_id"]
@@ -679,12 +687,14 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             if (not row or row != expected or not row.get("managed_agent_id")
                     or row.get("session_mode") != CHAT_SESSION_MODE_MANAGED or row.get("status") == "closed"
                     or row.get("active_turn_id") or not target.is_absolute()
+                    or (source is None and not restored)
                     or ("managed_worktree" in row) != restored
                     or restored and (row.get("managed_worktree") != str(target) or row.get("continue_goal") is not True)):
                 raise ValueError("the original managed Session changed during workspace preparation")
             row["managed_worktree"] = str(target)
             row["managed_worktree_registration"] = registration
-            row["managed_worktree_source"] = source
+            if source is not None:
+                row["managed_worktree_source"] = source
             _atomic_write_json(path, row, preserve_mode=True)
 
     def prepare_managed_session_resume(
@@ -843,7 +853,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                               channel_id: str | None = None,
                               on_error: Callable[[Path, Exception], None] | None = None) -> Iterator[tuple[Path, dict[str, Any]]]:
         """Read discoverable Session records without reading transcript versions."""
-        for path in self.sessions_root.glob("*/session.json"):
+        # glob suppresses directory errors. A conditional create must distinguish
+        # an empty directory from one whose contents could not be enumerated.
+        try:
+            with os.scandir(self.sessions_root) as entries:
+                paths = [self.sessions_root / entry.name / "session.json" for entry in entries if entry.is_dir()]
+        except OSError as exc:
+            if on_error is not None:
+                on_error(self.sessions_root, exc)
+            return
+        for path in paths:
             try:
                 payload = _read_json(path)
             except (UnicodeDecodeError, OSError, ValueError) as exc:
@@ -855,8 +874,11 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 if on_error is not None:
                     on_error(path, ValueError("unreadable or empty session metadata"))
                 continue
-            if (payload.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION
-                    or (goal_id and payload.get("goal_id") != goal_id)
+            if payload.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION:
+                if on_error is not None:
+                    on_error(path, ValueError("unrecognized session metadata"))
+                continue
+            if ((goal_id and payload.get("goal_id") != goal_id)
                     or (agent_id and payload.get("agent_id") != agent_id)
                     or (channel_id and _session_channel(payload) != channel_id)):
                 continue
@@ -1109,6 +1131,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         loopx_execution: bool = False,
         loopx_request: dict[str, object] | None = None,
         automatic_continuation: bool | None = None,
+        expected_updated_at: str | None = None,
     ) -> AcceptedManagedTurn:
         session_token = _opaque_id(session_id, field="session_id")
         client_id = _opaque_id(client_turn_id, field="client_turn_id")
@@ -1174,6 +1197,13 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     else []
                 ),
             )
+            # A pause can land during admission. Compare under the session write lock
+            # before preparing a new Turn, without invalidating an existing receipt.
+            if expected_updated_at is not None and plan.dispatch_required and (
+                not session or session.get("updated_at") != expected_updated_at
+                or any(turn.get("status") == "queued" for turn in turns)
+            ):
+                raise ChatTurnPreconditionFailed("chat session changed before launch")
             if plan.writes.prepare_turn:
                 if plan.turn_id != candidate_turn_id:
                     raise ValueError("chat turn acceptance selected an invalid candidate")
@@ -1577,36 +1607,6 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             _atomic_write_json(path, payload, preserve_mode=True)
             return payload
 
-    def append_completed_response_events(
-        self,
-        session_id: str,
-        turn_id: str,
-        *,
-        response: dict[str, Any],
-        terminal_metadata: dict[str, Any] | None = None,
-        idempotent: bool = False,
-    ) -> None:
-        """Emit the canonical structured-response events for a completed Turn."""
-
-        events: list[tuple[str, dict[str, Any]]] = []
-        for proposal in response.get("proposals") or []:
-            events.append(("proposal.ready", {"proposal": proposal}))
-        if response.get("gate"):
-            events.append(("gate.ready", {"gate": response["gate"]}))
-        events.append(("turn.completed", {**(terminal_metadata or {}), "response": response}))
-        if idempotent:
-            kinds = {kind for kind, _payload in events}
-            existing = [
-                (str(event.get("kind") or ""), event.get("payload"))
-                for event in self.events_after(session_id, turn_id, None)
-                if event.get("kind") in kinds
-            ]
-            if existing != events[: len(existing)]:
-                raise ValueError("chat completion event history conflicts with response")
-            events = events[len(existing) :]
-        for kind, payload in events:
-            self.append_event(session_id, turn_id, kind=kind, payload=payload)
-
     def finalize_managed_turn_completion(
         self,
         session_id: str,
@@ -1657,7 +1657,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             self.release_active_turn(session_id, turn_id, last_activity_at=completed_at, last_error_code=None)
             turn["status"] = "completed"
             _atomic_write_json(path, turn, preserve_mode=True)
-            return turn
+        if coordination_runtime_root is not None and turn.get("origin") == "web" and not turn.get("loopx_execution"):
+            # Observe committed transcript rows only, after releasing the turn lock.
+            with suppress(Exception):
+                from .capabilities.turn_memory.hooks import capture_direct_chat
+
+                capture_direct_chat(
+                    coordination_runtime_root, self.load_session(session_id) or {}, turn,
+                    lambda: self._paged_history_messages(session_id, copy_cached=False),
+                )
+        return turn
 
     def finalize_turn_completion(
         self,
@@ -1772,6 +1781,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             active_error="attached_session_turn_active",
             queue_error="attached_session_queue_pending",
         )
+
+    def handoff_managed_session(self, expected: dict[str, Any], receiver: dict[str, Any]) -> dict[str, Any]:
+        """Publish only the idle snapshot checked before opening the receiver."""
+        from .capabilities.native_chat.managed_handoff import replacement_session
+
+        sid = expected["session_id"]
+        with self._locked_session_path(sid, "handoff_managed_session") as path:
+            row = self.load_session(sid)
+            if (not row or row != expected or row.get("status") != "ready" or row.get("active_turn_id") is not None
+                    or self._settle_expired_queued_turns(sid, now=datetime.now(timezone.utc))):
+                raise RuntimeError("managed_session_changed")
+            updated = replacement_session(self, row, receiver)
+            _atomic_write_json(path, updated, preserve_mode=True)
+            return updated
 
     def close_managed_session(self, session_id: str) -> bool:
         """Close an idle managed Session without stranding background work."""

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from ...chat_store import (
@@ -37,6 +38,7 @@ from .conversation_binding_contracts import (
     BindingStateDict as BindingStateDict,
     LocalSessionSnapshotDict as LocalSessionSnapshotDict,
     ObserveFn as ObserveFn,
+    ProjectStewardPage,
     ProjectContextsProtocol as ProjectContextsProtocol,
     ResolvedBindingDict as ResolvedBindingDict,
     as_binding_payload,
@@ -264,14 +266,34 @@ class ChatConversationBindings:
     def app_steward_target(self) -> AppStewardTargetDict:
         return app_steward_target_flow(self.app_steward_session)
 
-    def app_steward_session(self) -> BindingPayload | None:
-        """Read the Session within the selected source without starting work."""
+    def app_steward_session(self, *, project: ProjectStewardPage | None = None) -> BindingPayload | None:
+        """Read the selected Session. Only one synchronous open may share provider I/O."""
+        if project is None:
+            return self._selected_steward(self.observe)
+        # Both local checks still resolve the current grant, scope, original
+        # Session and fence. Only the provider observation is request-local.
+        observed = self.read()
+        observe = lru_cache(maxsize=1)(self.observe)
+
+        def recheck() -> BindingPayload | None:
+            self._recheck_local_bindings(observed)
+            return self._selected_steward(observe)
+
+        try:
+            selected = self._selected_steward(observe)
+            if selected:
+                project(selected, recheck)
+            return selected
+        finally:
+            observe.cache_clear()
+
+    def _selected_steward(self, observe: ObserveFn) -> BindingPayload | None:
         return app_steward_session_flow(
             controller=self.controller,
             read_fn=self.read,
             core_fn=self._core,
             observe_local_sessions_fn=lambda bid, app_entry: self._observe_local_sessions(
-                bid, app_steward_entry=app_entry
+                bid, app_steward_entry=app_entry, observe=observe
             ),
             recheck_local_bindings_fn=self._recheck_local_bindings,
         )
@@ -451,7 +473,7 @@ class ChatConversationBindings:
             raise ValueError("conversation binding changed during discovery")
 
     def _observe_local_sessions(
-        self, binding_id: str, *, app_steward_entry: bool
+        self, binding_id: str, *, app_steward_entry: bool, observe: ObserveFn | None = None
     ) -> tuple[BindingStateDict, list[BindingPayload], BindingPayload]:
         """Read original targets; metadata hints never replace Core's grant."""
         return observe_local_sessions_flow(
@@ -460,7 +482,7 @@ class ChatConversationBindings:
             controller=self.controller,
             projects=self.projects,
             read_fn=self.read,
-            observe_fn=self.observe,
+            observe_fn=observe or self.observe,
             core_fn=self._core,
             goal_scope_ids_fn=self.goal_scope_ids,
         )

@@ -887,6 +887,100 @@ def test_quota_rollout_details_capability_guard_fallback_boundaries() -> None:
     assert preserved["semantic_replan_frontier_revision"] == cap_guard["frontier_revision"]
 
 
+@pytest.mark.parametrize("mismatch", [None, "agent_id", "obligation_id", "trigger_count"])
+def test_direct_turn_freezes_only_its_own_complete_review_source(
+    tmp_path: Path, mismatch: str | None,
+) -> None:
+    from loopx.control_plane.quota.effect_program import SettlementIdentity
+    from loopx.control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt
+
+    obligation_id = "replan-1111111111111111"
+    identity = SettlementIdentity(GOAL_ID, AGENT_ID, None, TURN_ID, obligation_id)
+    review: dict[str, object] = {
+        "schema_version": "autonomous_replan_obligation_v0", "required": True,
+        "obligation_id": obligation_id, "agent_id": AGENT_ID,
+        "triggers": [{"kind": "periodic_review_due"}], "trigger_count": 1,
+        "stop_condition": "Retain the admitted boundary.",
+        "replan_context": {"task": "Excluded from the compact receipt."},
+    }
+    admitted = dict(review)
+    if mismatch:
+        admitted[mismatch] = {"agent_id": "another-agent", "obligation_id": "replan-2222222222222222",
+                              "trigger_count": 2}[mismatch]
+
+    def bind(source: dict[str, object], dispatch: str | None = None) -> dict[str, object]:
+        event = ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, identity, semantic_replan_guard_scoped=True,
+            semantic_replan_obligation_id=obligation_id,
+            decision_at_admission={"autonomous_replan_obligation": source}, host_dispatch_turn_key=dispatch,
+        )
+        assert "Excluded from the compact receipt." not in json.dumps(event)
+        return {key: value for key, value in event["details"].items()
+                if key.startswith("semantic_replan_review_")}
+
+    expected = {} if mismatch else {
+        "semantic_replan_review_kind": "periodic_review_due",
+        "semantic_replan_review_stop_condition": review["stop_condition"],
+    }
+    assert bind(admitted) == expected
+    # Adding a journal locator cannot replace or retrofit a review source.
+    assert bind({**review, "stop_condition": "Changed boundary."}, "sha256:" + "a" * 64) == expected
+
+
+@pytest.mark.parametrize("change", ["none", "other_turn", "other_goal", "missing_flag", "untyped", "denied", "absent"])
+def test_direct_review_only_transports_its_first_matching_channel(tmp_path: Path, change: str) -> None:
+    from loopx.control_plane.quota.effect_program import SettlementIdentity
+    from loopx.control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt
+
+    oid = "replan-1111111111111111"
+    identity = SettlementIdentity(GOAL_ID, AGENT_ID, None, TURN_ID, oid)
+    flags = {"must_attempt": True, "delivery_allowed": False, "quiet_noop_allowed": False}
+    review = {
+        "schema_version": "autonomous_replan_obligation_v0", "required": True,
+        "obligation_id": oid, "agent_id": AGENT_ID, "trigger_count": 1,
+        "triggers": [{"kind": "periodic_review_due"}], "stop_condition": "Retain the admitted boundary.",
+    }
+
+    def bind(*, replay=False):
+        channel = dict(flags)
+        selected = identity
+        goal = GOAL_ID
+        if not replay:
+            if change == "other_turn":
+                selected = SettlementIdentity(GOAL_ID, AGENT_ID, None, "turn-different", oid)
+            elif change == "other_goal":
+                goal = "different-goal"
+            elif change == "missing_flag":
+                del channel["quiet_noop_allowed"]
+            elif change == "untyped":
+                channel["delivery_allowed"] = 0
+            elif change == "denied":
+                channel["must_attempt"] = False
+            elif change == "absent":
+                channel.clear()
+        ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, identity, semantic_replan_guard_scoped=True,
+            semantic_replan_obligation_id=oid,
+            decision_at_admission={
+                "goal_id": goal, "ok": True, "should_run": True, "autonomous_replan_obligation": review,
+                "interaction_contract": {"mode": "autonomous_replan", "agent_channel": channel,
+                                         "cli_channel": {"settlement_plan": {"identity": selected.as_dict()}}},
+            },
+            host_dispatch_turn_key="sha256:" + "b" * 64 if replay else None,
+        )
+        current = read_heartbeat_settlement(
+            tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID,
+            todo_id=None, replan_obligation_id=oid,
+        )
+        assert current.identity.value == identity
+        if change in {"missing_flag", "untyped", "denied", "absent"}:
+            assert current.native_child_admission["report_permission"] == "not_admitted"
+        return current.replan_execution_pending
+
+    assert bind() is (change == "none")
+    assert bind(replay=True) is (change == "none")
+
+
 def test_turn_guard_rejects_capability_guard_without_obligation_before_lock_and_before_bind(
     tmp_path: Path,
 ) -> None:

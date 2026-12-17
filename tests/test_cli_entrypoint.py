@@ -1094,6 +1094,20 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
     assert all(json.loads(str(r["stdout"]))["ok"] is True for r in results)
 
 
+def test_selected_subcommand_errors_keep_full_diagnostics_without_loading_the_facade() -> None:
+    cases = [
+        ["registry", "--limit", "not-a-number"],
+        ["history", "--limit", "invalid"],
+        ["canary", "--bad-flag"],
+        ["canary", "profiles", "--format", "bad"],
+        ["canary", "release-qualification"],
+    ]
+    env = {"LOOPX_USAGE_PING": "0"}
+    selected = run_cli_batch("loopx.entrypoint", cases, forbidden_modules=("loopx.cli",), environment=env)
+    assert all(result["returncode"] == 2 and result["stderr"] for result in selected)
+    assert selected == run_cli_batch("loopx.cli", cases, environment=env)
+
+
 def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> None:
     invalid_manifest = tmp_path / "invalid.toml"
     invalid_manifest.write_text("not valid TOML [", encoding="utf-8")
@@ -1105,6 +1119,9 @@ def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> 
         "capability",
     ]
     argv_cases: list[list[str]] = [
+        ["preset", "--help"],
+        ["preset", "show", "unknown-preset"],
+        ["preset", "list", "--unknown"],
         # Version & registry parser diagnostics
         ["version", "--help"],
         ["version", "--unknown-option"],
@@ -1216,6 +1233,8 @@ def test_selected_read_and_refusal_parity_without_loading_full_cli(tmp_path: Pat
     cases = [
         [*base, "registry"],
         [*base, "registry-boundary"],
+        [*base, "preset", "list"],
+        ["preset", "show", "pr-watch", "--cli-bin", "my loopx"],
         ["--registry", str(tmp_path / "missing.json"), "--runtime-root", str(runtime), "--format", "json", "registry"],
         [*empty_base, "goal-portfolio"],
         [*empty_base, "global-summary"],
@@ -1503,6 +1522,7 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
 
     arguments = ["preset", "list", "--format", "json"]
     if ready:
+        monkeypatch.setattr(cli_runtime, "_run_full_cli", lambda _: pytest.fail("preset loaded the full parser"))
         assert cli_runtime.main(arguments) == 0
         assert json.loads(capsys.readouterr().out)["presets"]
     else:

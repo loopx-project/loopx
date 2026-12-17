@@ -1,4 +1,4 @@
-import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, type ManagerWorkStep } from './manager-steps';
+import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
 
 /**
@@ -98,6 +98,7 @@ export interface ManagerHistoryPage {
 }
 
 export interface ManagerSessionSnapshot {
+  managerTail?: string;
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
   historyPage: ManagerHistoryPage | null;
@@ -239,21 +240,44 @@ export async function openManagerSession(
   signal?: AbortSignal,
   agentId?: string,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
-  const created = await call<{ session_id: string }>(token, '/api/loopx/api/chat/sessions', {
+): Promise<ManagerSessionSnapshot & { sessionId: string }> {
+  const created = await call<{ session_id: string; session?: unknown; history?: unknown }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST',
-    headers: !agentId && hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
+    headers: agentId ? undefined : {
+      'X-LoopX-Manager-Tail': String(DEFAULT_MANAGER_HISTORY_LIMIT),
+      ...(hostContainer && { 'X-LoopX-Host-Container': hostContainer }),
+    },
     body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }),
     signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
-  const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal);
+  const openingChannel = created.session == null ? undefined : requireManagerChannel(created.session, created.session_id);
+  if (created.history !== undefined) {
+    const page = objectRow(created.history);
+    const active = parseManagerActiveTurn(created.session_id, page);
+    if (agentId || !openingChannel || openingChannel === 'manager'
+        || !isManagerTail(created.session_id, page, active)
+        || objectRow(page.session).channel_id !== openingChannel) {
+      throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+    }
+    return { sessionId: created.session_id, ...parseSessionPage(page, active) };
+  }
+  const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal, { openingChannel });
   return {
     sessionId: created.session_id,
-    messages: snapshot.messages,
-    activeTurn: snapshot.activeTurn,
-    historyPage: snapshot.historyPage,
+    ...snapshot,
   };
+}
+
+function requireManagerChannel(raw: unknown, sessionId: string, expected?: string): string {
+  const session = objectRow(raw);
+  const channel = session.channel_id;
+  if (session.session_id !== sessionId || session.goal_id !== 'loopx-manager'
+      || session.status === 'closed' || session.managed_agent_id != null
+      || typeof channel !== 'string' || !channel.trim() || expected && channel !== expected) {
+    throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+  }
+  return channel;
 }
 
 function requireGoalCoordinator(raw: unknown, sessionId: string, goalId: string) {
@@ -379,7 +403,7 @@ export async function switchManagerAgent(
   agentId: string,
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
-): Promise<{ sessionId: string; messages: ManagerMessage[]; activeTurn: ManagerActiveTurn | null; historyPage: ManagerHistoryPage | null }> {
+): Promise<ManagerSessionSnapshot & { sessionId: string }> {
   const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
 
@@ -739,33 +763,93 @@ export function applyOlderManagerHistoryPage(state: {
   };
 }
 
+export function managerHistoryQuery(options: { limit?: number; cursor?: string | null }) {
+  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? DEFAULT_MANAGER_HISTORY_LIMIT)));
+  const cursor = options.cursor?.trim() || null;
+  const params = new URLSearchParams({ message_limit: String(limit), message_order: 'tail' });
+  if (cursor) params.set('message_cursor', cursor);
+  return params;
+}
+
 /** Read the stored conversation and any currently running turn from `GET /api/chat/sessions/:id`. */
 export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
-  options: { limit?: number; cursor?: string | null; goalId?: string } = {},
+  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string; openingChannel?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
-  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? DEFAULT_MANAGER_HISTORY_LIMIT)));
-  const cursor = options.cursor?.trim() || null;
   const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
-  const params = new URLSearchParams({ message_limit: String(limit), message_order: 'tail' });
-  if (cursor) params.set('message_cursor', cursor);
+  const params = managerHistoryQuery(options);
   let snapshot: Record<string, unknown>;
   try {
-    snapshot = await call<Record<string, unknown>>(token, `${basePath}?${params}`, { signal });
+    snapshot = await call<Record<string, unknown>>(token, `${basePath}?${params}`, {
+      signal, ...(options.openingChannel && { priority: 'high' }),
+    });
   } catch (cause) {
     // Older Core services predating `message_order=tail` return HTTP 400; fall back gracefully once.
-    if (!cursor && cause instanceof ManagerError && cause.status === 400) {
+    if (!params.has('message_cursor') && cause instanceof ManagerError && cause.status === 400) {
       snapshot = await call<Record<string, unknown>>(token, basePath, { signal });
     } else {
       throw cause;
     }
   }
   if (options.goalId) requireGoalCoordinator(snapshot.session, sessionId, options.goalId);
+  const active = parseManagerActiveTurn(sessionId, snapshot);
+  if (!options.goalId && (options.openingChannel || objectRow(snapshot.session).goal_id === 'loopx-manager')) {
+    const channel = requireManagerChannel(snapshot.session, sessionId, options.openingChannel);
+    // Older paged Core versions lack the private marker. Re-check the selected
+    // original through the read-only entry, never by opening another session.
+    if (channel !== 'manager' && !tailMarker(snapshot)) {
+      const target = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/app-steward', { signal, cache: 'no-store' });
+      if (snapshot.manager_tail !== undefined || target.ok !== true || target.session_id !== sessionId
+          || typeof target.binding_id !== 'string' || !target.binding_id.trim()) {
+        throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+      }
+    }
+  }
+  if (options.afterTurnId && !options.goalId && active && active.turnId !== options.afterTurnId
+    && !isManagerTail(sessionId, snapshot, active)) {
+    throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+  }
+  return parseSessionPage(snapshot, active, options.goalId);
+}
+
+/** Passive reads must never negotiate an older Core down to unbounded history. */
+export async function refreshManagerTail(
+  token: string | undefined, sessionId: string, signal: AbortSignal, known?: string,
+): Promise<ManagerSessionSnapshot | null> {
+  const path = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}?${managerHistoryQuery({})}`;
+  const snapshot = await call<Record<string, unknown>>(token, path, {
+    signal, cache: 'no-store', headers: known ? { 'X-LoopX-If-Manager-Tail': known } : {},
+  });
+  if (known && snapshot.ok === true && snapshot.session_id === sessionId && snapshot.unchanged_manager_tail === known) return null;
+  const active = parseManagerActiveTurn(sessionId, snapshot);
+  return isManagerTail(sessionId, snapshot, active) ? parseSessionPage(snapshot, active) : null;
+}
+
+function isManagerTail(sessionId: string, snapshot: Record<string, unknown>, active: ManagerActiveTurn | null): boolean {
+  const session = snapshot.session as Record<string, unknown> | null;
+  if (snapshot.ok !== true || session?.session_id !== sessionId
+    || session.managed_agent_id != null || session.status === 'closed' || !Array.isArray(snapshot.messages)
+    || snapshot.messages.length > DEFAULT_MANAGER_HISTORY_LIMIT) return false;
+  // Only Core can identify the selected private steward. The literal local
+  // channel is also available on older paged services without read hints.
+  if (session.channel_id !== 'manager' && (session.goal_id !== 'loopx-manager' || !tailMarker(snapshot))) return false;
+  return !active || ((session.active_turn_id == null || session.active_turn_id === active.turnId)
+    && active.eventsPath === buildManagerTurnEventsPath(sessionId, active.turnId));
+}
+
+function tailMarker(snapshot: Record<string, unknown>): string | undefined {
+  const marker = snapshot.manager_tail;
+  return typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) ? marker : undefined;
+}
+
+function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
+  const marker = tailMarker(snapshot);
   return {
-    messages: parseManagerHistory(snapshot.messages, { goalId: options.goalId }),
-    activeTurn: parseManagerActiveTurn(sessionId, snapshot),
+    ...(marker && { managerTail: marker }),
+    messages: parseManagerHistory(snapshot.messages, { goalId }),
+    activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
   };
 }
@@ -941,11 +1025,12 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   });
   if (!completed || signal.aborted) throw new Error('Incomplete turn history');
   const steps = [...actions.values()];
+  const commandsAndTools = workActions(steps);
   if (steps.length || !summary?.count) summary = undefined;
   return {
     steps, partial: partial || workWindow.partial, startedAt, endedAt, outcomes: Boolean(summary),
-    count: summary?.count ?? steps.length,
-    failed: summary?.failed ?? steps.filter(step => step.state === 'failed').length,
+    count: summary?.count ?? commandsAndTools.length,
+    failed: summary?.failed ?? commandsAndTools.filter(step => step.state === 'failed').length,
   };
 }
 

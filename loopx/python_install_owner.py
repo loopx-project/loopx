@@ -11,6 +11,7 @@ import base64
 import csv
 import hashlib
 from dataclasses import dataclass
+from functools import cache
 from collections.abc import Callable
 from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution, distributions
 from importlib.util import find_spec
@@ -55,21 +56,16 @@ def inspect_cli_compatibility_distribution(
 
     version = state["core_version"]
     names = ("loopx-core", *CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
-    expected = {f"{name}=={version}" for name in names}
-    try:
-        declared = set(distribution(CLI_COMPAT_DISTRIBUTION).requires or ())
-    except (PackageNotFoundError, OSError, UnicodeError):
-        declared = set()
-    if declared != expected:
-        state.update(ready=False, reason="invalid_companion_metadata", reasons=["invalid_companion_metadata"])
-        return state
-
     unavailable = []
     for name in names:
         try:
-            if distribution(name).version == version:
+            dependency = distribution(name)
+            if name == "loopx-core":
+                if dependency.version == version:
+                    continue
+            elif _companion_metadata_matches(dependency, name, version):
                 continue
-        except (PackageNotFoundError, OSError, UnicodeError):
+        except (PackageNotFoundError, KeyError, OSError, ValueError):
             pass
         unavailable.append(f"{name}=={version}")
     if unavailable:
@@ -170,6 +166,9 @@ def distribution_recorded_files(installed: Distribution) -> list[tuple[str, Path
             )
             for item in installed.files
         ]
+    # csv accepts NULs, but a recorded path containing one cannot be resolved.
+    if "\x00" in record_text:
+        return None
     try:
         rows = list(csv.reader(record_text.splitlines()))
     except csv.Error:
@@ -272,11 +271,20 @@ def inspect_builtin_capability_distribution(
         except (OSError, UnicodeError):
             pass
     editable_flag = read_editable_direct_url(implementation)
-    invalid_metadata = version is None or editable_flag is None
+    invalid_metadata = version is None or editable_flag is None or (
+        (distribution_name == CLI_COMPAT_DISTRIBUTION or distribution_name in CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+        and not _companion_metadata_matches(implementation, distribution_name, version)
+    )
     editable = bool(editable_flag)
     entries = distribution_recorded_files(implementation)
     package_parent = Path(__file__).resolve().parent.parent
-    recorded = {path.resolve() for _name, path in entries or ()}
+    # RECORD, module origins and resources overlap. Resolve each exact spelling
+    # once per inspection so a later call still observes repairs and removals.
+    @cache
+    def resolved(name: str) -> Path:
+        return Path(name).resolve()
+
+    recorded = {resolved(str(path)) for _name, path in entries or ()}
     missing_recorded_assets: list[str] = []
     unowned_recorded_assets: list[str] = []
     if entries is None:
@@ -288,7 +296,7 @@ def inspect_builtin_capability_distribution(
             target = package_parent / name
             if ".." in Path(name).parts or target.is_symlink() or not target.is_file():
                 missing_recorded_assets.append(name)
-            elif path.resolve() != target.resolve():
+            elif resolved(str(path)) != resolved(str(target)):
                 unowned_recorded_assets.append(name)
 
     missing_modules: list[str] = []
@@ -298,7 +306,7 @@ def inspect_builtin_capability_distribution(
         if spec is None or spec.origin is None or not Path(spec.origin).is_file():
             missing_modules.append(module)
             continue
-        if Path(spec.origin).resolve() not in recorded:
+        if resolved(spec.origin) not in recorded:
             unowned_modules.append(module)
     missing_resources: list[str] = list(missing_recorded_assets)
     unowned_resources: list[str] = list(unowned_recorded_assets)
@@ -307,7 +315,7 @@ def inspect_builtin_capability_distribution(
         if target.is_symlink() or not target.is_file():
             if resource not in missing_resources:
                 missing_resources.append(resource)
-        elif target.resolve() not in recorded:
+        elif resolved(str(target)) not in recorded:
             if resource not in unowned_resources:
                 unowned_resources.append(resource)
 
@@ -396,6 +404,31 @@ def core_upgrade_requires_matched_release() -> bool:
     except (OSError, ValueError, csv.Error):
         # Unreadable peer metadata may contain a constraint on Core.
         return True
+
+
+def _companion_metadata_matches(installed: Distribution, name: str, version: str) -> bool:
+    """Match the split builder's exact, unconditional release pins before dispatch."""
+    expected = {"loopx-core"}
+    if name == CLI_COMPAT_DISTRIBUTION:
+        expected.update(CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+    try:
+        metadata = installed.metadata
+        names = metadata.get_all("Name") or []
+        if len(names) != 1 or re.sub(r"[-_.]+", "-", names[0]).lower() != name:
+            return False
+        if metadata.get_all("Version") != [version]:
+            return False
+        for requirement in metadata.get_all("Requires-Dist") or ():
+            match = re.fullmatch(r"([A-Za-z0-9_.-]+)\s*==\s*" + re.escape(version), requirement.strip())
+            if not match:
+                return False
+            dependency = re.sub(r"[-_.]+", "-", match[1]).lower()
+            if dependency not in expected:
+                return False
+            expected.remove(dependency)
+        return not expected and _recorded_metadata_matches(installed)
+    except (KeyError, OSError, ValueError, csv.Error):
+        return False
 
 
 def _recorded_metadata_matches(installed: Distribution) -> bool:

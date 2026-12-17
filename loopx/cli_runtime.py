@@ -94,6 +94,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
         "deepresearch",
         "external-evidence",
         "agent-turn-recall",
+        "preset",
         "upgrade-plan",
     }
 ) | _WORKSPACE_CHAT_COMMANDS
@@ -199,7 +200,10 @@ def build_cli_parser(
         "--cli-bin", dest="control_cli_bin", type=validate_cli_bin,
         help="Preserve this executable name/path in generated control commands; does not execute it or change permissions.",
     )
-    return parser, parser.add_subparsers(dest="command", required=True)
+    # Only the selected root lacks the full command list. Its children use
+    # the canonical grammar and can render their own errors without a reparse.
+    child_class = LoopXArgumentParser if parser_class is _SelectedArgumentParser else parser_class
+    return parser, parser.add_subparsers(dest="command", required=True, parser_class=child_class)
 
 
 def user_supplied_registry(argv: list[str] | None) -> bool:
@@ -679,6 +683,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .capabilities.external_research.cli import register_external_evidence_commands
 
         register_external_evidence_commands(subparsers, add_subcommand_format)
+    elif command == "preset":
+        from .cli_commands.preset import register_preset_commands
+
+        register_preset_commands(subparsers, add_subcommand_format)
     elif command == "upgrade-plan":
         from .cli_commands.support_control_promotion import register_promotion_control_commands
 
@@ -1246,6 +1254,10 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
             runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
         )
+    elif args.command == "preset":
+        from .cli_commands.preset import handle_preset_command
+
+        result = handle_preset_command(args, output_format=output_format, print_payload=print_payload)
     elif args.command == "upgrade-plan":
         from .cli_commands.support_control_promotion import handle_promotion_control_command
 
@@ -1318,6 +1330,19 @@ def _available_selected_commands() -> frozenset[str]:
     if research_workflows_installed(builtin_cli_present=False):
         commands.update(("explore", "deepresearch", "external-evidence"))
     return frozenset(commands)
+
+
+def _select_full_install_command(command: str | None) -> bool:
+    if command not in _FULL_INSTALL_SELECTED_COMMANDS:
+        return False
+    if not _standalone_core():
+        return True
+    # Presets ship in Core, but their CLI requires the complete split installation.
+    if command == "preset":
+        from .python_install_owner import split_cli_compatibility_ready
+
+        return split_cli_compatibility_ready()
+    return False
 
 
 def _standalone_core() -> bool:
@@ -1572,9 +1597,7 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
     if command in _CORE_UPDATE_COMMANDS and _standalone_core():
         args = parse_cli_args(_build_selected_parser(command), raw_argv)
         return _dispatch_selected(args, raw_argv)
-    if command in _SELECTED_COMMANDS or (
-        command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
-    ):
+    if command in _SELECTED_COMMANDS or _select_full_install_command(command):
         try:
             args = parse_cli_args(_build_selected_parser(command), raw_argv)
         except _SelectedParseRejected as exc:

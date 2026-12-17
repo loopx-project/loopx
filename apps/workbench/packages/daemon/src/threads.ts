@@ -13,10 +13,11 @@ import { LoopGoalDraft } from './loop-goal-draft.js';
 import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import type { VoiceTransport } from './voice-sessions.js';
+import type { ObservedHostSubagent } from './subagent-tool.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
 import { UserInputs, type InputSubmission } from './user-input.js';
-import type { HistoryTurn, LoginState, SystemPrompt, WorkMode } from './adapters/types.js';
+import type { HistoryTurn, LoginState, SubagentObservation, SystemPrompt, WorkMode } from './adapters/types.js';
 import { RpcError } from './adapters/jsonrpc.js';
 import { diagnosticFailure, modelLoginFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
@@ -51,6 +52,7 @@ import type { GoalSnapshot } from './adapters/native-goal.js';
 import { findFiles, listDir, readText, type Listing, type TextFile } from './browse.js';
 import { referencedFile } from './artifacts.js';
 import { imagePathNote, isVideoType, MAX_IMAGES, sniffImageType, sniffSvg, type AttachmentStore, type StoredAttachment, type StoredVideo } from './attachments.js';
+import { extractQuotedImages, resolveQuotedImages } from './quoted-images.js';
 import { HttpError } from './errors.js';
 import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } from './handover.js';
 import { McpManager } from './mcp.js';
@@ -146,6 +148,14 @@ export interface ModelQueueView {
 }
 
 type ModelQueueState = ModelQueueView & { turnId: string };
+
+interface SubagentRead {
+  adapter: AgentAdapter;
+  thread: Pick<ThreadRecord, 'id' | 'agent' | 'agentSessionId' | 'cwd'>;
+  listeners: Set<() => void>;
+  result?: SubagentObservation | null;
+  finished?: number;
+}
 
 /** A thread as the API returns it: the stored record plus values worked out from it. */
 export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
@@ -1610,6 +1620,92 @@ export class ThreadManager {
     return this.store.listThreads(opts).map((t) => this.view(t));
   }
 
+  async threadSubagents(id: string): Promise<ObservedHostSubagent[]> {
+    const thread = this.getThread(id);
+    if (!thread.agentSessionId) return [];
+    const adapter = this.adapters.get(thread.agent);
+    if (!adapter?.observeSubagents) return [];
+    return (await adapter.observeSubagents(thread.agentSessionId, thread.cwd)).rows;
+  }
+
+  // A sidebar poll must not queue a second scan behind a multi-GB native
+  // transcript, even when another tab asks for the same threads in a new order.
+  private readonly subagentReads = new Map<string, SubagentRead>();
+
+  private observeThreadChildren(thread: ThreadRecord) {
+    const session = thread.agentSessionId;
+    const adapter = this.adapters.get(thread.agent);
+    if (!session || !adapter?.observeSubagents) return null;
+    const current = this.subagentReads.get(thread.id);
+    if (current && current.adapter === adapter && current.thread.agentSessionId === session
+      && current.thread.cwd === thread.cwd && current.thread.agent === thread.agent) return current;
+    if (this.subagentReads.size >= 128 && !current) return null;
+    const { id, agent, agentSessionId, cwd } = thread;
+    const read: SubagentRead = { adapter, thread: { id, agent, agentSessionId, cwd }, listeners: new Set() };
+    this.subagentReads.set(thread.id, read);
+    const finish = (result: SubagentObservation | null) => {
+      read.result = result;
+      read.finished = Date.now();
+      for (const notify of read.listeners) notify();
+      read.listeners.clear();
+    };
+    const observe = adapter.observeSubagents.bind(adapter);
+    void Promise.resolve().then(() => observe(session, thread.cwd)).then(finish, () => finish(null));
+    return read;
+  }
+
+  async listThreadSubagents(ids?: readonly string[]): Promise<{
+    byThread: Record<string, ObservedHostSubagent[]>;
+    observedThreadIds: string[];
+  }> {
+    let selected: ThreadRecord[];
+    if (ids !== undefined) {
+      const seen = new Set<string>();
+      selected = [];
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id || seen.has(id)) continue;
+        seen.add(id);
+        const thread = this.store.getThread(id);
+        if (thread && !thread.archivedAt) selected.push(thread);
+        if (seen.size >= 64) break;
+      }
+    } else {
+      selected = this.store.listThreads().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 64);
+    }
+    // A late result is available to the next normal poll. Never retain
+    // callbacks from timed-out HTTP requests on an unresponsive adapter.
+    const cutoff = Date.now() - 15_000;
+    for (const [id, read] of this.subagentReads) {
+      if (read.finished !== undefined && read.finished < cutoff) this.subagentReads.delete(id);
+    }
+    const reads = selected.map(thread => this.observeThreadChildren(thread)).filter(read => read !== null);
+    const pending = reads.filter(read => read.result === undefined);
+    if (pending.length) await new Promise<void>(resolve => {
+      let remaining = pending.length;
+      const finish = () => {
+        clearTimeout(timer);
+        for (const read of pending) read.listeners.delete(done);
+        resolve();
+      };
+      const done = () => { if (--remaining === 0) finish(); };
+      const timer = setTimeout(finish, 500);
+      for (const read of pending) read.listeners.add(done);
+    });
+    const byThread: Record<string, ObservedHostSubagent[]> = {};
+    const observedThreadIds: string[] = [];
+    for (const { thread, adapter, result } of reads) {
+      if (result === undefined) continue; // Unknown is different from zero active children.
+      const { id } = thread;
+      if (this.subagentReads.get(id)?.thread === thread) this.subagentReads.delete(id);
+      const now = this.store.getThread(id);
+      if (!result || !now || now.archivedAt || now.agentSessionId !== thread.agentSessionId
+        || now.agent !== thread.agent || now.cwd !== thread.cwd || this.adapters.get(now.agent) !== adapter) continue;
+      if (result.complete || result.rows.length) byThread[id] = result.rows;
+      if (result.complete) observedThreadIds.push(id);
+    }
+    return { byThread, observedThreadIds };
+  }
+
   generalSettings(): GeneralSettings {
     const value = this.store.hubSetting<Partial<GeneralSettings> | null>('general.settings', null);
     return {
@@ -2769,6 +2865,16 @@ export class ThreadManager {
     this.attachments.removeThread(id);
   }
 
+  /** Use the same checks before committing a Goal as when opening its thread. */
+  async validateThreadModel(agent: string, choice: { model?: string | null; effort?: string | null }, refresh = false) {
+    // Confirmation may follow the preview by minutes. Refresh once, on the
+    // explicit action, even if the adapter still considers its cache fresh.
+    if (refresh && (choice.model || choice.effort)) await this.listModels(agent, true);
+    const model = choice.model ? await this.validateModel(agent, choice.model) : null;
+    const effort = choice.effort ? await this.validateEffort(agent, model, choice.effort) : null;
+    return { model, effort };
+  }
+
   /** Model ids come from the adapter's own list, so a stale or invented id is rejected early. */
   private async validateModel(agent: string, model: string): Promise<string> {
     const adapter = this.adapters.get(agent);
@@ -3082,6 +3188,8 @@ export class ThreadManager {
   }
 
   async createThread(input: {
+    /** Synchronous caller check after async validation and immediately before the first store write. */
+    beforePersist?: () => undefined;
     workMode?: WorkMode;
     speed?: string | null;
     agent: string;
@@ -3126,8 +3234,7 @@ export class ThreadManager {
         ? 'auto_edit'
         : this.validatePermissionMode(input.agent, input.permissionMode ?? adapter.capabilities.defaultPermissionMode ?? 'auto_edit');
     const workMode = this.validateWorkMode(input.agent, input.workMode ?? 'execute');
-    const model = input.model ? await this.validateModel(input.agent, input.model) : null;
-    const effort = input.effort ? await this.validateEffort(input.agent, model, input.effort) : null;
+    const { model, effort } = await this.validateThreadModel(input.agent, input);
     const speed = input.speed == null ? null : await this.validateSpeed(input.agent, model, input.speed);
     const title = (input.title ?? '').trim() || 'New thread';
     // A new thread has no conversation to move, so any agent can start in a worktree.
@@ -3155,6 +3262,7 @@ export class ThreadManager {
       : null;
     let thread: ThreadRecord;
     try {
+      input.beforePersist?.();
       thread = this.store.createThread({
         id,
         agent: input.agent,
@@ -3371,18 +3479,30 @@ export class ThreadManager {
     return { turnId: newTurnId, revision: this.store.history.latest(threadId) };
   }
 
-  /** Check before creating a team task or reopening one; invalid pictures must not change its state. */
-  async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
-    if (!images.length) return;
+  /** The adapter and model that would take a picture, after lazy capability discovery. */
+  private async imageTarget(agent: string, model: string | null) {
     const adapter = this.adapters.get(agent);
     if (adapter && !adapter.capabilities.images) {
       // Lazy-probed OAR adapters populate `capabilities.images` during their first availability check.
       await adapter.available();
     }
-    if (!adapter?.capabilities.images) throw new HttpError(400, `${agent} does not accept images`);
+    if (!adapter?.capabilities.images) return { adapter: null, option: null };
     const option = adapter.modelForImages
       ? await adapter.modelForImages(model)
       : await this.modelOption(adapter, model);
+    return { adapter, option };
+  }
+
+  private async canSeeImages(agent: string, model: string | null): Promise<boolean> {
+    const { adapter, option } = await this.imageTarget(agent, model);
+    return Boolean(adapter) && !(option?.images === false && !option.imagesVia);
+  }
+
+  /** Check before creating a team task or reopening one; invalid pictures must not change its state. */
+  async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
+    if (!images.length) return;
+    const { adapter, option } = await this.imageTarget(agent, model);
+    if (!adapter) throw new HttpError(400, `${agent} does not accept images`);
     if (option?.images === false && !option.imagesVia) throw new HttpError(400, `${option.label} cannot read images; pick another model`);
     this.attachments.check(images);
   }
@@ -3585,8 +3705,15 @@ export class ThreadManager {
     const askProgress = !bare && !slashCommand && !input.childTaskReport && Boolean(rawText) && this.progressWanted();
     const text = askProgress ? progressInstructions(withAnchor, gate) : withAnchor;
 
+    const hasQuotedImages = !slashCommand && extractQuotedImages(rawText).length > 0;
+    let canSeeQuoted = false;
     if (rawImages.length > 0) {
       await this.checkImages(thread.agent, thread.model, rawImages);
+      canSeeQuoted = true;
+    } else if (hasQuotedImages) {
+      canSeeQuoted = await this.canSeeImages(thread.agent, thread.model);
+    }
+    if (rawImages.length > 0 || hasQuotedImages) {
       // The model lookup above can take a moment, so check again before claiming the thread.
       if (fromQueue && this.nativeTurns.get(threadId)?.size) throw new NativeTurnPreemptedQueue();
       if (this.running.has(threadId)) throw new HttpError(409, 'a turn is already running in this thread');
@@ -3594,12 +3721,31 @@ export class ThreadManager {
     }
     this.git.assertTurnAllowed(thread.cwd);
     const { stored, images } = this.attachments.save(threadId, rawImages);
+    // Progress, fork and coordination blocks are appended to what the person sent. Resolve the
+    // notes in that original text and keep the appended blocks untouched; if a wrapper ever puts
+    // something before it, resolve the whole prompt instead.
+    const notesLead = text.startsWith(rawText);
+    const quoted = hasQuotedImages
+      ? resolveQuotedImages(notesLead ? rawText : text, {
+          canSee: canSeeQuoted,
+          existingCount: images.length,
+          readAttachment: (id) => this.attachments.image(threadId, id)?.image ?? null,
+          readFileImage: (path) => {
+            try { return this.getThreadImage(threadId, path); } catch { return null; }
+          },
+        })
+      : { text: rawText, images: [] };
+    const quotedText = !hasQuotedImages ? text
+      : notesLead ? quoted.text + text.slice(rawText.length)
+      : quoted.text;
     const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
       && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.childTaskReport;
     const context = personalHuman && !slashCommand ? await this.personal.router.context(threadId) : null;
     const goalContext = !slashCommand && rawText && !bare ? await this.loopx?.context(threadId) ?? '' : '';
-    const promptBody = (context?.text ?? '') + goalContext + text + this.attachments.videoNote(threadId, storedVideos);
+    const promptBody = (context?.text ?? '') + goalContext + quotedText + this.attachments.videoNote(threadId, storedVideos);
     const promptText = interruptedContext ? interruptedFollowupPrompt(interruptedContext, promptBody) : promptBody;
+    // A quoted image reaches a model that can read pictures as one more image of the turn.
+    const modelImages = quoted.images.length ? [...images, ...quoted.images] : images;
 
     const turnId = delivery?.turnId ?? signal?.turnId ?? reservedTurnId ?? randomUUID();
     if (askProgress) this.reportTurns.add(turnId);
@@ -3659,7 +3805,7 @@ export class ThreadManager {
         });
       });
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
-    void this.runTurn(thread, turnId, { text: promptText, images });
+    void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
     return { turnId };
   }
 
@@ -4020,6 +4166,11 @@ export class ThreadManager {
       if (err instanceof RouterSignalConflict && next.coalesce?.parts.every(part => part.kind === 'lark')) return;
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
       console.error(`could not send a queued message: ${err instanceof Error ? err.message : err}`);
+      // A stale handoff belongs to its original task, never to the new parent as a retryable draft.
+      if (next.handoff && err instanceof HttpError && err.status === 409 && err.details?.code === 'parent_goal_mismatch') {
+        next.handoff.onDiscard(err);
+        return;
+      }
       // Transient errors keep the draft and its admission hook for manual retry.
       if (!this.store.getThread(threadId)) next.handoff?.onDiscard();
       else if (err instanceof HttpError && err.status === 409 && err.message === 'user_intervened') next.handoff?.onDiscard(err);

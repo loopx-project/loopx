@@ -113,7 +113,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     assert (staged / skill).read_bytes() == (REPOSITORY / skill).read_bytes()
     assert not (staged / "skills/loopx-pr-merge").exists()
     recall = staged / "loopx/capabilities/agent_turn_recall"
-    for name in ("core.py", "cli.py"):
+    for name in ("core.py", "cli.py", "turn_memory.py"):
         assert not (recall / name).exists()
     for name in ("catalog_entry.py", "runtime.py"):
         assert (recall / name).is_file()
@@ -182,6 +182,24 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
     assert offenders == []
 
 
+def test_installed_core_checks_queue_source_without_workspace(core_python, tmp_path):
+    script = '''
+import sys
+from loopx.capabilities.native_chat.queued_admission import unbound_input_source_denial
+
+assert unbound_input_source_denial({}) is None
+assert unbound_input_source_denial({"steward_context": {}})
+for audience in ("bound_owner", "bound_group"):
+    assert unbound_input_source_denial({"project_context": {"audience": audience}})
+assert "loopx.chat" not in sys.modules
+'''
+    checked = subprocess.run(
+        [core_python, "-I", "-c", script], cwd=tmp_path,
+        env=_environment(core_python), capture_output=True, text=True, timeout=45,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
 def test_installed_core_retains_module_imports_without_optional_wheels(core_python, tmp_path):
     script = '''
 import importlib, importlib.metadata as m
@@ -195,6 +213,8 @@ for name in (
     "loopx.cli_commands.update_artifact",
     "loopx.capabilities.reward_memory.cli",
     "loopx.capabilities.content_ops.cli",
+    "loopx.extensions.lark.conversation_identity",
+    "loopx.extensions.lark.private_topic_lanes",
     "loopx.extensions.lark.reviewer_notification",
     "loopx.capabilities.issue_fix.pr_lifecycle",
     "loopx.capabilities.native_chat.github_pr_evidence",
@@ -1237,6 +1257,29 @@ def test_installed_core_goal_lifecycle_respects_outer_controller(core_python, ta
     assert json.loads(blocked.stderr)["error_code"] == "kunluncode_outer_controller_write_owned"
     assert (registry.read_bytes(), (runtime / "registry.global.json").read_bytes()) == before
     assert _spends(runtime) == 0 and not (workspace / "host-invocations").exists()
+
+
+def _run_installed_turn_memory(core_python, task):
+    from tests.capabilities.test_turn_memory_capability import _consent, _install
+
+    workspace, root, registry, arguments = task
+    # Seed identical local grants and a standalone JSON executable in both
+    # environments. The isolated CLI must never import the checkout.
+    log = _install(root)
+    _consent(root, GOAL, AGENT, capture=["managed_turn"])
+    prefix = ["--registry", str(registry), "--runtime-root", str(root), "--format", "json"]
+    record = json.loads(_run(core_python, [*prefix, "capability", "show", "turn-memory"], workspace).stdout)
+    result = json.loads(_run(core_python, arguments, workspace).stdout)
+    _assert_committed(core_python, workspace, root, result)
+    sync = result["post_settlement"]["results"]["turn-memory.settlement"]
+    return record["capability"]["provider_state"]["ready"], sync, log
+
+
+def test_installed_core_reports_optional_turn_recall_for_bound_memory(core_python, task):
+    ready, sync, log = _run_installed_turn_memory(core_python, task)
+    assert ready is False
+    assert sync["status"] == "runtime_unavailable" and sync["external_writes_performed"] is False
+    assert not log.exists()
 
 
 @pytest.mark.parametrize("ingest", [False, True])

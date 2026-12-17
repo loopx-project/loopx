@@ -19,6 +19,7 @@ from ..extensions.runtime import (
     install_extension,
     rollback_extension,
     run_standalone_extension,
+    uninstall_extension,
 )
 from ..extensions.scaffold import scaffold_extension
 from ..paths import effective_runtime_root
@@ -29,6 +30,14 @@ PrintPayload = Callable[
 ]
 FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
+
+
+_REGISTRATION_COMMANDS = {
+    "enable": enable_extension,
+    "disable": disable_extension,
+    "rollback": rollback_extension,
+    "uninstall": uninstall_extension,
+}
 
 
 def _render(payload: dict[str, object]) -> str:
@@ -45,6 +54,7 @@ def _render(payload: dict[str, object]) -> str:
         "dry_run",
         "executed",
         "enabled",
+        "installed",
         "changed",
         "error",
     ):
@@ -92,7 +102,7 @@ def _add_manifest_source(parser: argparse.ArgumentParser) -> None:
 
 
 def register_extension_commands(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
     parser = subparsers.add_parser(
@@ -130,8 +140,12 @@ def register_extension_commands(
         _add_manifest_source(operation)
         operation.add_argument("--execute", action="store_true")
 
-    for command in ("enable", "disable", "rollback", "doctor"):
-        operation = commands.add_parser(command)
+    for command in (*_REGISTRATION_COMMANDS, "doctor"):
+        detail = (
+            "Remove one disabled registration and its revision history. Keep the package and provider data."
+            if command == "uninstall" else None
+        )
+        operation = commands.add_parser(command, help=detail, description=detail)
         _add_common(operation, add_subcommand_format)
         if command == "doctor":
             operation.add_argument("extension_id", nargs="?")
@@ -236,23 +250,9 @@ def handle_extension_command(
                 operation=args.extension_command,
                 execute=args.execute,
             )
-        elif args.extension_command == "enable":
-            payload = enable_extension(
-                args.extension_id,
-                state_file=state_file,
-                execute=args.execute,
-            )
-        elif args.extension_command == "disable":
-            payload = disable_extension(
-                args.extension_id,
-                state_file=state_file,
-                execute=args.execute,
-            )
-        elif args.extension_command == "rollback":
-            payload = rollback_extension(
-                args.extension_id,
-                state_file=state_file,
-                execute=args.execute,
+        elif args.extension_command in _REGISTRATION_COMMANDS:
+            payload = _REGISTRATION_COMMANDS[args.extension_command](
+                args.extension_id, state_file=state_file, execute=args.execute,
             )
         elif args.extension_command == "run":
             payload = run_standalone_extension(

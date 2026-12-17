@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 BindingPayload = dict[str, object]
 BindingPayloadView = Mapping[str, object]
 ObserveFn = Callable[[str], BindingPayloadView]
+ProjectStewardPage = Callable[[BindingPayload, Callable[[], BindingPayload | None]], None]
 EventSinkFn = Callable[[str, BindingPayload], None]
 CoreEffectFn = Callable[..., BindingPayload]
 ReadJsonFn = Callable[[Path], BindingPayload]
@@ -249,7 +250,9 @@ class BindingSessionStoreProtocol(Protocol):
         expected_statuses: set[str] | None = None,
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
+        expected_updated_at: str | None = None,
         quota_recovery: bool = False,
+        preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
         **changes: object,
     ) -> BindingPayload: ...

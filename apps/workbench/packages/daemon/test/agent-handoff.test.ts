@@ -66,9 +66,13 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'book', repo: dir, attachment: row }] }));
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
-  const facts = { dropPreparation: '', lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
+  const facts = {
+    guardReading: false, readingConditions: [] as unknown[], changeReader: false,
+    transfer: false, dropTransfer: false, transfers: 0, denyTransfer: false,
+    dropPreparation: '' as string | Record<string, unknown>,
+    lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     paused: undefined as boolean | undefined, laterTurn: false, unknownWake: false, guarded: false, conditions: [] as string[], onPrepare: undefined as (() => void) | undefined, onEnable: undefined as (() => void) | undefined,
-    enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
+    enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, createConflict: '', driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { updated_at: 'verified', last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
     agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
@@ -95,7 +99,14 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
           host_thread_activity: { schema_version: 'loopx_host_thread_activity_v0', completeness: 'complete',
             observed_at: new Date().toISOString(), threads: released ? peerActivity : [{ ...row, state: facts.state, reason: facts.reason }, ...peerActivity] } }] } });
       case '/api/chat/capabilities':
-        return ok({ adapters: [{ agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
+        return ok({ adapters: [{ agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only',
+          managed_session_supported: true, source: 'builtin', managed_handoff_supported: facts.transfer,
+          managed_handoff_permission: 'workspace_write', managed_handoff_permissions: ['workspace_write'],
+          ...(facts.guardReading && { supports_turn_precondition: true }) },
+          ...(facts.transfer ? [{ agent_id: 'agy-cli', oar_runtime_id: 'antigravity', source: 'builtin_oar', adapter_kind: 'oar_runtime',
+            available: false, unavailable_reason: 'oar_read_only_unavailable', managed_unrestricted_available: !facts.denyTransfer, tool_calls: true,
+            managed_handoff_permission: 'unrestricted_explicit', managed_handoff_permissions: ['unrestricted_explicit'],
+            managed_session_supported: true, managed_handoff_supported: true, trust_scope: 'unrestricted_native' }] : [])] });
       case '/api/chat/managed-subscriptions':
         return facts.subscription ? ok({ slots: [facts.subscription] }) : res.writeHead(404).end();
       case '/api/chat/agent-model-options':
@@ -109,13 +120,16 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         if (!body) return ok({ schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'writer',
           goal_instance_id: facts.instance, sessions: facts.opens ? [target] : [] });
+        if (facts.createConflict) return res.writeHead(409).end(JSON.stringify({ error_code: facts.createConflict }));
         if (facts.denySlot) return res.writeHead(424).end(JSON.stringify({ error_code: 'model_auth_unavailable' }));
         facts.opens++;
         if (body.subscription_slot) Object.assign(target, { subscription_slot: body.subscription_slot });
         assert.deepEqual(body, { goal_id: 'book', mode: 'new', managed_agent_id: 'writer', agent_id: 'codex',
+          if_no_managed_session: { goal_instance_id: 'edition', ...(facts.subscription ? {} : { subscription_slot: null }) },
           agent_model_id: model, agent_reasoning_effort: effort,
           ...(facts.subscription ? { subscription_slot: facts.subscription } : {}) });
-        return ok({ session_id: receiver, session: target, resumed: false });
+        return ok({ schema_version: 'loopx_chat_session_v1', session_id: receiver, session: target, resumed: false,
+          goal_id: 'book', agent_id: 'codex', agent_model_id: model });
       case '/api/chat/sessions/' + receiver: {
         const key = searchParams.get('client_turn_id');
         const match = key && submitted.get(key);
@@ -127,8 +141,23 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
           messages: key ? messages.filter(m => m.turn_id === match)
             .map(m => facts.lookup === 'edited' ? { ...m, text: 'Another message' } : m)
             : facts.laterTurn ? [...messages, { role: 'agent', turn_id: 'other', text: 'Next answer' }] : messages,
-          session: { ...target, continue_goal: target.continue_goal || undefined, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : model } });
+          session: { ...target, continue_goal: target.continue_goal || undefined, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : target.agent_model_id } });
       }
+      case '/api/chat/sessions/' + receiver + '/managed-handoff':
+        assert.equal(released, true);
+        assert.equal(target.continue_goal, false);
+        assert.equal(target.agent_id, 'codex');
+        assert.equal(facts.turns, facts.reread ? 2 : 1);
+        assert.equal(facts.prepares, facts.reread ? 2 : 1);
+        assert.deepEqual(body, { goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'writer',
+          from_executor: 'codex', executor: 'agy-cli', agent_model_id: 'carbon',
+          agent_reasoning_effort: 'medium', if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true, if_session_updated_at: facts.reread ? 'verified-again' : 'verified' });
+        facts.transfers++;
+        Object.assign(target, { agent_id: 'agy-cli', executor_endpoint_id: 'agy-cli', agent_model_id: 'carbon',
+          agent_reasoning_effort: 'medium', updated_at: 'new-stamp', subscription_slot: undefined,
+          managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' } });
+        if (facts.dropTransfer) return res.writeHead(503).end();
+        return ok({ session: target });
       case '/api/chat/sessions/' + receiver + '/native-turn':
         if (released && !body && facts.noReadback) return res.writeHead(503).end();
         if (released && !body) facts.afterReleaseRead?.();
@@ -156,9 +185,16 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         return ok({ available: facts.native, can_prepare_continuation: true, session_id: receiver, managed_agent_id: 'writer',
           continuation_paused: facts.paused, continue_goal: facts.unknownWake ? undefined : target.continue_goal });
       case '/api/chat/sessions/' + receiver + '/turns': {
+        facts.readingConditions.push(body.if_session_updated_at);
+        if (facts.changeReader) target.updated_at = 'switched';
+        if (body.if_session_updated_at !== undefined && body.if_session_updated_at !== target.updated_at) {
+          return res.writeHead(409, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+            error: 'Session changed', turn_replay_safe: true, delivery_state: 'not_delivered',
+          }));
+        }
         if (facts.dropPreparation === 'refused') {
           return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-            error: 'Goal temporarily unavailable', turn_replay_safe: true, delivery_state: 'not_delivered',
+            ok: false, error: 'Goal temporarily unavailable', turn_replay_safe: true, delivery_state: 'not_delivered',
           }));
         }
         const turn_id = randomUUID().replaceAll('-', '');
@@ -183,6 +219,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         messages.push({ turn_id, role: 'user', text: body.message }, { turn_id, role: 'agent', text });
         if (facts.dropPreparation === 'disconnect') return res.destroy();
         if (facts.dropPreparation === 'unavailable') return res.writeHead(503).end();
+        if (typeof facts.dropPreparation === 'object') return res.writeHead(503).end(JSON.stringify(facts.dropPreparation));
         if (facts.late) append('Final copy');
         return ok({ session_id: receiver, turn_id });
       }
@@ -225,8 +262,9 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   await service.syncSessions([{ agent: host, sessionId, cwd: dir, updatedAt: null,
     loopx: { basis: 'core', goalId: 'book', source: host, goalTitle: 'Book', agentId: 'writer' } }]);
   const thread = manager.threadOfSession(host, sessionId)!;
-  const call = async (body?: object, kind = 'agent-handoff', auth = token) => {
-    const res = await fetch(new URL(`/api/loopx/${kind}/${thread.id}`, url), {
+  const call = async (body?: object, kind = 'agent-handoff', auth = token, transfer = body && 'destination' in body && body.destination !== undefined) => {
+    const path = `/api/loopx/${kind}/${thread.id}` + (transfer ? '/managed-handoff' : '');
+    const res = await fetch(new URL(path, url), {
       headers: { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' },
       ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
     });
@@ -458,10 +496,15 @@ test('a refused preparation allows a newer source revision on the same receiver'
   assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 1]);
 });
 
-for (const loss of ['disconnect', 'unavailable']) {
+for (const [loss, response] of Object.entries({
+  disconnect: 'disconnect', unavailable: 'unavailable',
+  'replay only': { ok: false, error_code: 'chat_turn_acceptance_unavailable', turn_replay_safe: true },
+  'delivery only': { ok: false, delivery_state: 'not_delivered' },
+  contradiction: { ok: true, turn_replay_safe: true, delivery_state: 'not_delivered' },
+})) {
   test('reconcile an unacknowledged preparation before replacing its client ID after restart: ' + loss, async t => {
     const { call, selection, append, manager, service, thread, deps, facts, registryGoal } = await setup(t);
-    facts.dropPreparation = loss;
+    facts.dropPreparation = response;
     const original = await selection();
     assert.equal((await call(original)).status, 502);
     const pending = service.binding(thread.id)!.handoff!;
@@ -924,6 +967,25 @@ test('an idle AGY thread can still hold a native timer and must acknowledge its 
   assert.equal(manager.handoffContinuation(thread.id).parked, false);
 });
 
+for (const definitive of [true, false]) {
+  test('only a pre-creation member conflict releases the creating checkpoint: ' + definitive, async t => {
+    const { call, selection, facts, registryGoal } = await setup(t);
+    const input = await selection();
+    facts.createConflict = definitive ? 'managed_session_conflict' : 'unknown_conflict';
+    const first = await call(input);
+    assert.ok(first.status >= 400);
+    if (definitive) assert.equal(first.code, 'handoff_conflict');
+    assert.equal((await call()).handoff?.phase, definitive ? undefined : 'creating');
+    assert.equal(facts.opens + facts.turns + facts.enables, 0);
+    assert.equal(registryGoal().released, undefined);
+    facts.createConflict = '';
+    const retry = await call(input);
+    if (definitive) assert.equal(retry.handoff.phase, 'completed');
+    else assert.equal(retry.code, 'handoff_conflict');
+    assert.equal(facts.opens, Number(definitive));
+  });
+}
+
 test('an explicit native subscription survives retries and must match before any read or detachment', async t => {
   const { call, selection, facts, registryGoal } = await setup(t);
   const stale = { ...await selection(), subscriptionSlot: 'worker' };
@@ -1078,4 +1140,138 @@ test('a declined enable with unchanged Pi history reuses the same proof', async 
   facts.enableFailure = 0;
   assert.equal((await call(await selection())).handoff.phase, 'completed');
   assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 1]);
+});
+
+const destination = { executor: 'agy-cli', model: 'carbon', effort: 'medium', permissionMode: 'unrestricted_explicit', confirmUnrestricted: true };
+
+for (const autoContinue of [false, true]) test('attached transfer preserves proof and uses only the new stamp, continue=' + autoContinue, async t => {
+  const { facts, manager, call, selection, target, link } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, subscription: 'primary' });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const preview = await call();
+  assert.equal(preview.destinations[0].id, 'agy-cli');
+  const request = { ...await selection(), destination, subscriptionSlot: 'primary', autoContinue };
+  assert.equal((await call(request, 'agent-handoff', link)).status, 403);
+  assert.equal((await call(request, 'agent-handoff', undefined, false)).status, 403);
+  const result = await call(request);
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.equal(result.handoff.phase, 'completed');
+  assert.equal(result.handoff.sessionId, receiver);
+  assert.deepEqual(facts.readingConditions, [undefined]);
+  assert.equal(target.agent_id, 'agy-cli');
+  assert.equal(target.continue_goal, autoContinue);
+  assert.deepEqual(facts.conditions, autoContinue ? ['new-stamp'] : []);
+  assert.equal((await call(request)).status, 200);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 1, 1, Number(autoContinue)]);
+});
+
+test('attached handoff checks receiver consent, models and live availability before retiring the reader', async t => {
+  const { facts, manager, call, selection, registryGoal } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const base = await selection();
+  for (const change of [{ executor: 'foreign' }, { model: 'unknown' }, { effort: null }, { confirmUnrestricted: false },
+    { permissionMode: undefined }, { permissionMode: 'workspace_write' },
+    { subscriptionSlot: 'primary' }]) {
+    assert.equal((await call({ ...base, destination: { ...destination, ...change } })).status, 409);
+  }
+  assert.equal(facts.opens, 0);
+  facts.onPrepare = () => { facts.denyTransfer = true; };
+  assert.equal((await call({ ...base, destination })).status, 409);
+  assert.equal(registryGoal().released, undefined);
+  assert.deepEqual([facts.turns, facts.transfers, facts.enables], [1, 0, 0]);
+});
+
+test('a dropped transfer reply only resumes from the same paused target and original proof', async t => {
+  const { facts, manager, call, selection, target } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, dropTransfer: true });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination };
+  assert.equal((await call(request)).status, 502);
+  assert.equal(target.agent_id, 'agy-cli');
+  assert.equal(target.continue_goal, false);
+  assert.deepEqual((await call()).handoff.destination, destination);
+  assert.equal((await call({ ...request, destination: undefined })).status, 409);
+  facts.laterTurn = true;
+  assert.equal((await call(request)).status, 409);
+  facts.laterTurn = false;
+  assert.equal((await call(request)).status, 200);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 1, 1, 1]);
+  assert.deepEqual(facts.conditions, ['new-stamp']);
+});
+
+for (const failure of ['preflight', 'lost reply', 'enable']) {
+  test(`new Pi content during an interrupted executor transfer recovers after restart: ${failure}`, async t => {
+    const { facts, call, selection, target, deps, manager, thread, append, registryGoal } = await setup(t, 'pi');
+    deps.adapters.set('agy', new AgyAdapter([process.execPath], {}));
+    t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+    const reader = failure === 'preflight';
+    facts.guardReading = true;
+    Object.assign(facts, { transfer: true, guarded: true, paused: false, dropTransfer: failure === 'lost reply',
+      enableFailure: failure === 'enable' ? 503 : 0 });
+    if (reader) facts.afterReleaseRead = () => { facts.denyTransfer = true; };
+    const input = { ...await selection(), destination };
+    assert.equal((await call(input)).status, reader ? 409 : 502);
+    assert.equal(registryGoal().released, true);
+    assert.equal(target.agent_id, reader ? 'codex' : 'agy-cli');
+    assert.equal(target.continue_goal, false);
+    facts.afterReleaseRead = undefined;
+    facts.denyTransfer = facts.dropTransfer = false;
+    facts.enableFailure = 0;
+    append('Latest revision');
+
+    const restarted = new LoopxService(deps);
+    manager.loopx = restarted;
+    const { handoffs, attached } = restarted;
+    const id = thread.id;
+    const preview = await handoffs.preview(manager, id);
+    assert.notEqual(preview.revision, input.revision);
+    assert.equal(preview.handoff?.autoContinue, reader);
+    await assert.rejects(handoffs.apply(manager, id, input), /changed/);
+    const fresh = { ...input, revision: preview.revision!, autoContinue: preview.handoff?.autoContinue };
+    facts.laterTurn = true;
+    await assert.rejects(handoffs.apply(manager, id, fresh), /receiver/);
+    facts.laterTurn = false;
+    assert.equal(handoffs.locked(id), true);
+    facts.changedModel = true;
+    await assert.rejects(handoffs.apply(manager, id, fresh), /receiver/);
+    facts.changedModel = false;
+    assert.equal(target.continue_goal, false);
+    assert.equal(restarted.binding(id)?.handoff?.revision, input.revision);
+    if (failure === 'enable') {
+      target.updated_at = 'edited';
+      await assert.rejects(handoffs.apply(manager, id, fresh), /receiver/);
+      facts.paused = true;
+    }
+    facts.reread = reader;
+    const { handoff } = await handoffs.apply(manager, id, fresh);
+    assert.equal(handoff.phase, 'completed');
+    assert.equal(handoff.sessionId, receiver);
+    assert.equal(handoff.revision, reader ? fresh.revision : input.revision);
+    assert.equal(handoff.autoContinue, reader);
+    assert.equal(target.continue_goal, reader);
+    assert.equal(target.agent_id, 'agy-cli');
+    assert.deepEqual((await handoffs.apply(manager, id, fresh)).handoff, handoff);
+    assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, reader ? 2 : 1, 1, Number(reader)]);
+    assert.deepEqual(facts.conditions, failure === 'lost reply' ? [] : ['new-stamp']);
+    assert.deepEqual(facts.readingConditions, reader ? ['verified', 'verified'] : ['verified']);
+    const timeline = await attached.read(manager, id, { operation: 'timeline' });
+    assert.equal(timeline.events, 3);
+    const last = await attached.read(manager, id, { operation: 'read_slice', event: 3, revision: timeline.revision });
+    assert.ok(last.operation === 'read_slice' && last.text === 'Latest revision');
+  });
+}
+
+test('an edited receiver rejects the read before delivery when Core advertises the version guard', async t => {
+  const { facts, call, selection, manager, target, registryGoal, service, thread } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, guardReading: true, changeReader: true });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const input = { ...await selection(), destination };
+  const result = await call(input);
+  assert.equal(result.code, 'handoff_changed');
+  assert.deepEqual(facts.readingConditions, ['verified']);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 0, 0, 0]);
+  assert.equal(target.continue_goal, false);
+  assert.equal(registryGoal().released, undefined);
+  assert.equal(service.binding(thread.id)?.handoff?.promptDigest, undefined);
 });

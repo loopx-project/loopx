@@ -23,6 +23,7 @@ from ..control_plane.quota.settlement import (
     SettlementStepKind,
     read_heartbeat_settlement,
 )
+from ..control_plane.quota.live_decision import read_live_quota_snapshot
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
@@ -106,7 +107,27 @@ def resolve_turn_host_execution_binding(
             return native_host_runner(request, lambda: native_admission.launch_lifetime(
                 operation="native_conversation_turn_launch"))
 
-        host_runner = LocalChatHostRunner(run_native_host)
+        native_remediate = getattr(native_host_runner, "remediate_contract", None)
+        remediate_native_host = None
+        if callable(native_remediate):
+            def remediate_native_host(
+                request: Mapping[str, Any],
+                rejected_result: Mapping[str, Any],
+                remediation: str,
+            ) -> dict[str, Any] | None:
+                return native_remediate(
+                    request,
+                    rejected_result,
+                    remediation,
+                    lambda: native_admission.running_lifetime(
+                        operation="native_conversation_turn_launch"
+                    ),
+                )
+
+        host_runner = LocalChatHostRunner(
+            run_native_host,
+            remediate_contract=remediate_native_host,
+        )
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":
         if role_preview is not None:
@@ -170,6 +191,7 @@ def resolve_turn_host_execution_binding(
                     runtime_root, goal_admission=goal_admission, host="dsh",
                     session_scope=session_scope,
                     session_file=builtin_native_session_file(args.host, managed_operation=dsh_operation),
+                    include_native_session_digest=not dsh_operation,
                     **({"work_contract": payload["work_contract"]} if "work_contract" in payload
                        else {"turn_envelope": envelope}),
                 ))
@@ -428,6 +450,12 @@ def resolve_turn_execution_wiring(
     )
 
     def admit_managed_start(identity: Mapping[str, Any]) -> dict[str, Any]:
+        # An interrupted reservation can still need its first dispatch without
+        # explicit retry. Cached results bypass this Host admission entirely.
+        if "oar_runtime" in payload and (
+            args.host != "oar" or native_host_runner is not None or args.oar_runtime != payload["oar_runtime"]
+        ):
+            raise ValueError("Host dispatch requires the original OAR runtime")
         if dispatch_operation is not None and not getattr(args, "resume_turn_key", None):
             # The plan can predate another Turn's dispatch. Recheck inside
             # the executing lane before reserving cadence or binding work.
@@ -642,7 +670,7 @@ def build_turn_settlement_callbacks(
 
     def spend_once(effect_ref: str) -> dict[str, object]:
         require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
-        return run_once_module.spend_quota_slot(
+        spent: dict[str, object] = run_once_module.spend_quota_slot(
             current_status(),
             goal_id=args.goal_id,
             slots=1,
@@ -664,6 +692,7 @@ def build_turn_settlement_callbacks(
             registry_path=registry_path,
             goal_ref=goal_ref,
         )
+        return spent
 
     def spend(*, effect_ref: str) -> dict[str, object]:
         try:
@@ -708,7 +737,7 @@ def build_turn_settlement_callbacks(
                     details={"command": "turn run-once"},
                 )
             return {**spent, "appended": True, "effect_ref": effect_ref}
-        return cast(dict[str, object], spent)
+        return spent
 
     def scheduler(_spend_payload: dict[str, object]) -> dict[str, object]:
         turn_scheduler_context = (
@@ -716,8 +745,8 @@ def build_turn_settlement_callbacks(
             if isinstance(payload.get("scheduler_execution_context"), dict)
             else None
         )
-        latest = run_once_module.build_live_quota_should_run_decision(
-            current_status(),
+        decide = partial(
+            run_once_module.build_live_quota_should_run_decision,
             goal_id=args.goal_id,
             agent_id=args.agent_id,
             available_capabilities=args.available_capabilities,
@@ -733,6 +762,7 @@ def build_turn_settlement_callbacks(
             ),
             goal_ref=goal_ref,
         )
+        _, latest = read_live_quota_snapshot(current_status(), decide, current_status)
         hint = (
             latest.get("scheduler_hint")
             if isinstance(latest.get("scheduler_hint"), dict)
@@ -771,6 +801,7 @@ def build_turn_settlement_callbacks(
                 (decision.get("selected_todo") if decision is not None else None)
                 or (selected_todo if selected_todo else None)
             ),
+            decision_at_admission=decision,
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
         )

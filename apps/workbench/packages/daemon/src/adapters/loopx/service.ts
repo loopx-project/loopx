@@ -11,12 +11,13 @@ import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor,
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, workspaceRef, type GoalDraft } from './core.js';
+import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
 import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
-import { coreUrl } from './proxy.js';
-import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
+import { attachedHandoff, coreUrl } from './proxy.js';
+import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -64,12 +65,30 @@ const asText = (v: unknown, field: string, max = 4000): string => {
 // Only clients that can show the managed receiver may opt in. Old clients still own their own first message.
 function managedLaunch(input: any): boolean {
   const managed = input.executionOwner === 'core_turn';
+  if (input.managedAgentId !== undefined && (!managed || typeof input.managedAgentId !== 'string'
+      || !input.managedAgentId || input.managedAgentId.trim() !== input.managedAgentId)) {
+    throw new HttpError(400, 'Invalid initial member', { code: 'launch_owner_mismatch' });
+  }
   if ((!managed && input.executionOwner !== undefined && input.executionOwner !== 'workbench')
       || (input.continueGoal !== undefined && input.continueGoal !== managed)
       || (managed && (input.text != null || input.images != null && (!Array.isArray(input.images) || input.images.length)))) {
     throw new HttpError(400, 'Invalid Goal execution owner or initial message', { code: 'launch_owner_mismatch' });
   }
   return managed;
+}
+
+function launchSelection(input: any) {
+  return {
+    ...(input.model ? { model: asText(input.model, 'model', 200) } : {}),
+    ...(input.effort ? { effort: asText(input.effort, 'effort', 80) } : {}),
+  };
+}
+
+function reviewedAgentForGoalAgent(goalAgentId: string): string | undefined {
+  for (const agent of Object.keys(OAR_MANAGED_WORKBENCH_RUNTIMES)) {
+    if (goalAgentFor(agent) === goalAgentId) return agent;
+  }
+  return undefined;
 }
 
 function checkManagedReceipt(ids: Record<string, unknown>, expectedGoal: string, agentId: string, proposalId: string) {
@@ -154,7 +173,7 @@ export class LoopxService implements LoopxHooks {
    * the confirmation request says. Held in memory: after a restart the person previews again.
    */
   private readonly launching = new Map<string, Promise<unknown>>();
-  private readonly previews = new Map<string, { managed: boolean; goalId: string; agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean; fullObjective?: string }>();
+  private readonly previews = new Map<string, { managed: boolean; managedAgentId?: string; reviewed?: { unrestrictedExecutor: string; model?: string; effort?: string }; goalId: string; agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean; fullObjective?: string }>();
   private readonly runningControllerLaunches = new Set<string>();
 
   constructor(private readonly deps: LoopxDeps) {
@@ -164,7 +183,10 @@ export class LoopxService implements LoopxHooks {
     this.core = deps.core ?? coreUrl();
     this.sessions = new ManagedSessions(this.core);
     this.attached = new AttachedSessions(deps, this.bindings);
-    this.handoffs = new AgentHandoff(deps, this.bindings, this.core, cli);
+    this.handoffs = new AgentHandoff(deps, this.bindings, this.core, cli, executor => {
+      const matches = this.capabilities(true).filter(row => row.reviewedLaunch?.executorId === executor);
+      return matches.length === 1 ? matches[0].agent : undefined;
+    });
     this.inlineTurns = new ManagedGoals(this.core, cli, this.bindings);
   }
 
@@ -172,13 +194,28 @@ export class LoopxService implements LoopxHooks {
 
   get coreEndpoint(): URL { return this.core; }
 
+  // Only requests overlapping a rename need a fence. Never cache directory
+  // data or let one Goal's rename discard updates to other Goals.
+  private readonly pendingTitleReads = new Set<Set<string>>();
+
+  observeGoalTitles(res: ServerResponse) {
+    const renamed = new Set<string>();
+    this.pendingTitleReads.add(renamed);
+    res.once('close', () => this.pendingTitleReads.delete(renamed));
+    return (titles: Map<string, string>) => {
+      for (const id of renamed) titles.delete(id);
+      if (titles.size) this.syncGoalTitles(titles);
+    };
+  }
+
   syncGoalTitle(goalId: string, title: string): void {
-    this.states.syncTitle(goalId, title);
-    for (const id of this.bindings.threadsOf(goalId)) {
-      if (this.bindings.get(id)?.goalTitle === title) continue;
-      this.bindings.update(id, { goalTitle: title });
-      this.manager?.announceLoopx(id);
-    }
+    for (const pending of this.pendingTitleReads) pending.add(goalId);
+    this.syncGoalTitles(new Map([[goalId, title]]));
+  }
+
+  private syncGoalTitles(titles: ReadonlyMap<string, string>): void {
+    for (const [goalId, title] of titles) this.states.syncTitle(goalId, title);
+    for (const id of this.bindings.syncTitles(titles)) this.manager?.announceLoopx(id);
   }
 
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null {
@@ -191,6 +228,8 @@ export class LoopxService implements LoopxHooks {
     // Preview resolves that key through the adapter and checks the live Core binding.
     const candidate = host === 'pi' ? !!sessionId : !this.attachments || !sessionId || listed;
     return { ...binding, ...(host === 'pi' ? {} : { nativeHistory: true }),
+      ...(host !== 'pi' && sessionId && this.attachments && this.managedUpstreamComplete
+        ? { attachedAgentId: listed || null } : {}),
       ...(this.handoffs.inProgress(threadId) ? { handoffInProgress: true } : {}),
       canHandoff: Boolean(binding.handoff || (!binding.goalMissing && candidate)) };
   }
@@ -309,10 +348,10 @@ export class LoopxService implements LoopxHooks {
       const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
       if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
     }
+    const reserved = (sessionId: string) => this.managedUpstream.has(sessionId) || this.bindings.get(sessionId) !== null;
     for (const session of sessions) {
-      if (this.managedUpstream.has(session.sessionId)) continue;
       const info = session.loopx;
-      if (!info || info.missing || info.source === 'workbench' || this.bindings.get(session.sessionId) !== null) continue;
+      if (!info || info.missing || info.source === 'workbench' || reserved(session.sessionId)) continue;
       let thread = manager.threadOfSession(session.agent, session.sessionId);
       if (!thread) {
         // An incomplete Core scan cannot establish that this upstream is free to import.
@@ -334,13 +373,22 @@ export class LoopxService implements LoopxHooks {
       const adapter = this.deps.adapters.get(thread.agent);
       const goalAgentId = adapter ? goalAgentFor(adapter.id) : null;
       if (!adapter || !goalAgentId) continue;
-      const earlier = this.bindings.latest(info.goalId)?.binding;
-      // The core's grant is read from an earlier conversation of the Goal; a Goal with none joins read-only.
-      const permission: LoopxPermission = earlier?.permission === 'workspace_auto' && permissionAvailable(adapter, 'workspace_auto').ok ? 'workspace_auto' : permissionAvailable(adapter, 'read_only').ok ? 'read_only' : 'workspace_auto';
-      let workspace = thread.cwd;
+      let registered: string | undefined;
       const root = await registeredGoalRoot(info.goalId, this.cli).catch(() => null);
-      try { if (root) workspace = realpathSync(root); } catch { /* the root is gone; the thread's own directory stands */ }
-      if (!isWithinWorkdirs(workspace, this.deps.dirs.all())) workspace = thread.cwd;
+      // Import and registry reads can yield to a promotion, a Core takeover or a new session owner.
+      // Leave a changed mapping for the next scan instead of applying this scan to either thread.
+      if (reserved(session.sessionId) || this.bindings.get(thread.id)
+        || manager.threadOfSession(session.agent, session.sessionId)?.id !== thread.id) continue;
+      try { if (root) registered = realpathSync(root); } catch { /* no verified project */ }
+      if (registered && !isWithinWorkdirs(registered, this.deps.dirs.all())) registered = undefined;
+      const workspace = registered ?? thread.cwd;
+      const defaults = this.bindings.joinDefaults(info.goalId);
+      const earlier = defaults?.workspace === registered ? defaults : undefined;
+      // A fallback directory is enough to show history, never to inherit write access.
+      const readOnly = permissionAvailable(adapter, 'read_only').ok;
+      if (!readOnly && (defaults?.permission === 'read_only' || (defaults && !earlier))) continue;
+      const permission: LoopxPermission = earlier?.permission === 'workspace_auto' || !readOnly
+        ? 'workspace_auto' : 'read_only';
       this.bindings.set(thread.id, {
         goalId: info.goalId, goalAgentId, managedAgentId: info.agentId ?? (nativeHost(info) ? null : earlier?.managedAgentId ?? null),
         goalInstanceId: nativeHost(info) ? null : earlier?.goalInstanceId ?? null,
@@ -406,8 +454,9 @@ export class LoopxService implements LoopxHooks {
   async context(threadId: string): Promise<string> {
     const binding = this.bindings.get(threadId);
     if (!binding) return '';
-    try { return goalContextBlock(binding, await this.states.get(binding.goalId)); }
-    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err)); }
+    const sessionRetrievalEnabled = this.manager?.references.isSessionRetrievalEnabled() === true;
+    try { return goalContextBlock(binding, await this.states.get(binding.goalId), undefined, { sessionRetrievalEnabled }); }
+    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err), { sessionRetrievalEnabled }); }
   }
 
   refuse(threadId: string, request: ApprovalRequest): { optionId: string } | { cancelled: true } | null {
@@ -425,14 +474,24 @@ export class LoopxService implements LoopxHooks {
     return agent === 'codex' && goalAgent === 'codex' && localCore(this.core);
   }
 
+  private reviewedExecutor(agent: unknown, goalAgent: string | null) {
+    // The reviewed local default account is distinct from named Workbench accounts.
+    return typeof agent === 'string' && oarRuntimeForAdapter(agent) !== null
+      && goalAgent !== null && goalAgent === goalAgentFor(agent) && localCore(this.core)
+      ? goalAgent
+      : undefined;
+  }
+
   /** Which of this daemon's agents can hold a Goal conversation, and under which permissions. */
-  capabilities() {
+  capabilities(owner = false) {
     return [...this.deps.adapters].map(([agent, adapter]) => {
       const goalAgent = goalAgentFor(adapter.id);
+      const executorId = owner && this.reviewedExecutor(agent, goalAgent);
       return {
         agent,
         goalAgentId: goalAgent,
         available: goalAgent !== null,
+        ...(executorId ? { reviewedLaunch: { ...managedLaunchLimits, executorId } } : {}),
         ...(this.supportsManaged(agent, goalAgent) ? { managedLaunch: managedLaunchLimits } : {}),
         ...(goalAgent === null ? { reason: '该 agent 还不能承载 LoopX Goal' } : {}),
         permissions: LOOPX_PERMISSIONS.map((id) => ({ id, ...(goalAgent ? permissionAvailable(adapter, id) : { ok: false, reason: '该 agent 还不能承载 LoopX Goal' }) }))
@@ -453,24 +512,43 @@ export class LoopxService implements LoopxHooks {
     return { adapter, goalAgentId, permission };
   }
 
-  async setGoalPermission(goalId: string, permission: unknown) {
-    if (!isLoopxPermission(permission)) throw new HttpError(400, 'invalid_goal_permission');
-    const current = this.bindings.latest(goalId);
-    if (!current || current.binding.goalMissing) throw new HttpError(409, 'goal_binding_unavailable');
-    this.requireLocalOwner(current.threadId);
-    if (!this.manager?.availableGoalPermissions(current.threadId).includes(permission)) {
+  async setGoalPermission(goalId: string, input: unknown) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+      || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) {
+      throw new HttpError(400, 'invalid_goal_permission');
+    }
+    const body = input as Record<string, unknown>;
+    if (!isLoopxPermission(body.permission)) throw new HttpError(400, 'invalid_goal_permission');
+    if (typeof body.threadId !== 'string' || !body.threadId.trim()) throw new HttpError(400, 'threadId is required');
+    if (!isLoopxPermission(body.expectedPermission)) throw new HttpError(400, 'expectedPermission is required');
+    if (body.goalInstanceId !== undefined && body.goalInstanceId !== null && typeof body.goalInstanceId !== 'string') {
+      throw new HttpError(400, 'invalid_goal_instance_id');
+    }
+    const threadId = body.threadId.trim();
+    const permission = body.permission;
+    const binding = this.binding(threadId);
+    if (!binding || binding.goalMissing) throw new HttpError(409, 'goal_binding_unavailable');
+    if (binding.goalId !== goalId) throw new HttpError(409, 'goal_permission_changed');
+    this.requireLocalOwner(threadId);
+    if (binding.permission !== body.expectedPermission
+      || (binding.goalInstanceId ?? null) !== (body.goalInstanceId ?? null)) {
+      throw new HttpError(409, 'goal_permission_changed');
+    }
+    if (!this.manager?.availableGoalPermissions(threadId).includes(permission)) {
       throw new HttpError(409, 'goal_permission_unavailable');
     }
-    await this.changePermission(current.threadId, current.binding, permission, true);
-    return { ok: true, goalId, permission };
+    await this.changePermission(threadId, binding, permission);
+    return { ok: true, goalId, threadId, goalInstanceId: binding.goalInstanceId ?? null, permission };
   }
 
-  private async changePermission(threadId: string, binding: LoopxBinding, permission: LoopxPermission, requireLatest = false) {
+  private async changePermission(threadId: string, binding: LoopxBinding, permission: LoopxPermission) {
     if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
     await this.manager.changeGoalPermission(threadId, permission, () => {
+      this.requireLocalOwner(threadId);
       const current = this.binding(threadId);
-      if (current?.goalId !== binding.goalId || current.permission !== binding.permission
-        || (requireLatest && this.bindings.latest(binding.goalId)?.threadId !== threadId)) {
+      if (!current || current.workspace !== binding.workspace || current.goalMissing
+        || current.goalId !== binding.goalId || current.permission !== binding.permission
+        || (current.goalInstanceId ?? null) !== (binding.goalInstanceId ?? null)) {
         throw new HttpError(409, 'goal_permission_changed');
       }
       this.bindings.update(threadId, { permission, permissionChangedAt: new Date().toISOString() });
@@ -518,7 +596,7 @@ export class LoopxService implements LoopxHooks {
   }
 
   /** Step 1 of a launch: have the core review the Goal. Nothing is created yet. */
-  async preview(input: any, acceptLanguage?: unknown) {
+  async preview(input: any, acceptLanguage?: unknown, owner = false) {
     const { goalAgentId, permission } = this.pick(input.agent, input.permission);
     const ws = await this.workspace(input.cwd);
     const objective = asText(input.objective, 'objective', 32000);
@@ -526,7 +604,11 @@ export class LoopxService implements LoopxHooks {
     const completion = typeof input.completion === 'string' ? input.completion.trim() : '';
     const boundary = typeof input.boundary === 'string' ? input.boundary.trim() : '';
     const managed = managedLaunch(input);
-    if (managed && (!this.supportsManaged(input.agent, goalAgentId) || permission !== 'workspace_auto'
+    const unrestrictedExecutor = managed ? this.reviewedExecutor(input.agent, goalAgentId) : undefined;
+    if (unrestrictedExecutor && !owner) throw new HttpError(403, 'Owner access required');
+    if (input.unrestrictedExecutor !== unrestrictedExecutor) throw new HttpError(400, 'Executor consent mismatch', { code: 'launch_owner_mismatch' });
+    const reviewed = unrestrictedExecutor ? { unrestrictedExecutor, ...launchSelection(input) } : undefined;
+    if (managed && ((!reviewed && !this.supportsManaged(input.agent, goalAgentId)) || permission !== 'workspace_auto'
         || !fitsManagedObjective(objective, completion, boundary))) {
       throw new HttpError(400, 'This Goal needs a Workbench conversation', { code: 'managed_launch_unavailable' });
     }
@@ -535,18 +617,26 @@ export class LoopxService implements LoopxHooks {
     const draft: GoalDraft = {
       goalId: `goal-${operationId}`,
       title,
-      objective, completion, boundary, goalAgentId, workspaceRef: ws.ref,
+      objective, completion, boundary, goalAgentId, managedAgentId: input.managedAgentId, workspaceRef: ws.ref,
       ...(ws.granted ? {} : { workspacePath: ws.path }),
       permission: corePermission(permission), operationId, locale: goalLocale(acceptLanguage),
     };
     try {
-      if (managed) await this.sessions.executor();
+      if (managed) await this.sessions.executor(unrestrictedExecutor);
+      if (reviewed) {
+        if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
+        await this.manager.validateThreadModel(input.agent, reviewed);
+      }
       const { proposal } = await previewGoalCreate(draft, this.core);
+      if (proposal.normalized_parameters?.managed_agent_id !== draft.managedAgentId
+          || (draft.managedAgentId && proposal.normalized_parameters.agent_id !== goalAgentId)) {
+        throw new HttpError(409, 'Core did not review this member', { code: 'launch_owner_mismatch' });
+      }
       const resolvedTitle = typeof proposal.normalized_parameters?.title === 'string' && proposal.normalized_parameters.title.trim()
         ? proposal.normalized_parameters.title.trim()
         : draft.title;
-      this.previews.set(proposal.proposal_id, { managed, goalId: draft.goalId, agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted, fullObjective: objective });
-      return { ...(managed ? { executionOwner: 'core_turn' } : {}), proposalId: proposal.proposal_id as string, goalId: draft.goalId, title: resolvedTitle, workspace: ws.path, agent: input.agent, goalAgent: goalAgentId, permission, objective, completion, boundary, status: proposal.status };
+      this.previews.set(proposal.proposal_id, { managed, reviewed, managedAgentId: draft.managedAgentId, goalId: draft.goalId, agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted, fullObjective: objective });
+      return { ...reviewed, ...(draft.managedAgentId && { managedAgentId: draft.managedAgentId }), ...(managed ? { executionOwner: 'core_turn' } : {}), proposalId: proposal.proposal_id as string, goalId: draft.goalId, title: resolvedTitle, workspace: ws.path, agent: input.agent, goalAgent: goalAgentId, permission, objective, completion, boundary, status: proposal.status };
     } catch (err) { return this.fail(err); }
   }
 
@@ -555,13 +645,13 @@ export class LoopxService implements LoopxHooks {
    * Agent, permission and directory come from the preview and the core's reviewed proposal; a request that
    * names different ones is refused. A launch that failed after the core created the Goal is safe to retry.
    */
-  async apply(input: any) {
+  async apply(input: any, owner = false) {
     if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
     const proposalId = asText(input.proposalId, 'proposalId', 200);
     // Confirmations of one proposal run one at a time: a second that arrives while the first is
     // still opening the thread waits for it and then finds that thread, instead of opening another.
     const before = this.launching.get(proposalId) ?? Promise.resolve();
-    const run = before.catch(() => undefined).then(() => this.applyOnce(proposalId, input));
+    const run = before.catch(() => undefined).then(() => this.applyOnce(proposalId, input, owner));
     const tail = run.catch(() => undefined);
     this.launching.set(proposalId, tail);
     void tail.then(() => { if (this.launching.get(proposalId) === tail) this.launching.delete(proposalId); });
@@ -583,17 +673,20 @@ export class LoopxService implements LoopxHooks {
     }
     if (input.agent !== undefined && input.agent !== asked.agent) throw new HttpError(409, '确认的 agent 和预览时不同，请重新预览', { code: 'agent_mismatch' });
     if (input.permission !== undefined && input.permission !== asked.permission) throw new HttpError(409, '确认的权限和预览时不同，请重新预览', { code: 'permission_mismatch' });
-    if (asked.managed !== managed) throw new HttpError(409, 'Goal execution owner changed', { code: 'launch_owner_mismatch' });
+    if (asked.managed !== managed || asked.managedAgentId !== input.managedAgentId) throw new HttpError(409, 'Goal execution owner changed', { code: 'launch_owner_mismatch' });
     const adapter = this.pick(asked.agent, asked.permission).adapter;
-    const selected = {
-      ...(input.model ? { model: asText(input.model, 'model', 200) } : {}),
-      ...(input.effort ? { effort: asText(input.effort, 'effort', 80) } : {}),
-    };
+    const selected = launchSelection(input);
+    if ((asked.reviewed && (input.agent !== asked.agent || input.permission !== asked.permission))
+        || asked.reviewed?.unrestrictedExecutor !== input.unrestrictedExecutor
+        || (asked.reviewed && (asked.reviewed.model !== selected.model || asked.reviewed.effort !== selected.effort))) {
+      throw new HttpError(409, 'The reviewed executor or model changed', { code: 'launch_owner_mismatch' });
+    }
     return { asked, adapter, selected };
   }
 
-  private async startManaged(threadId: string, source: ManagedAddress, selected: { model?: string; effort?: string }) {
+  private async startManaged(threadId: string, source: ManagedAddress, selected: { model?: string; effort?: string; unrestrictedExecutor?: string }) {
     try {
+      if (selected.unrestrictedExecutor) await this.sessions.executor(selected.unrestrictedExecutor);
       const opened = await this.sessions.start({ source, ...selected }, sessionId => {
         this.bindings.update(threadId, { managedLaunch: { sessionId } });
         this.manager!.announceLoopx(threadId);
@@ -607,15 +700,40 @@ export class LoopxService implements LoopxHooks {
     return { threadId, goalId: source.goalId };
   }
 
-  private async applyOnce(proposalId: string, input: any) {
+  private async applyOnce(proposalId: string, input: any, owner: boolean) {
     const manager = this.manager!;
     const managed = managedLaunch(input);
     const known = this.bindings.byProposal(proposalId);
-    if (known) {
-      const bound = this.bindings.get(known)!;
+    const bound = known ? this.bindings.get(known) : undefined;
+    const boundReviewedAgent = bound?.managedLaunch ? reviewedAgentForGoalAgent(bound.goalAgentId) : undefined;
+    const needsOwner = Boolean(this.previews.get(proposalId)?.reviewed || boundReviewedAgent);
+    if (!owner && (needsOwner || input.unrestrictedExecutor !== undefined)) throw new HttpError(403, 'Owner access required');
+    if (known && bound) {
+      const replayAgent = boundReviewedAgent ?? bound.goalAgentId;
+      if (input.unrestrictedExecutor !== (needsOwner ? bound.goalAgentId : undefined)
+          || (managed && (needsOwner || input.agent !== undefined) && input.agent !== replayAgent)
+          || (managed && (needsOwner || input.permission !== undefined) && input.permission !== bound.permission)) {
+        throw new HttpError(409, 'Executor consent mismatch', { code: 'launch_owner_mismatch' });
+      }
+      if (managed && (input.managedAgentId ?? bound.goalAgentId) !== bound.managedAgentId) {
+        throw new HttpError(409, 'Initial member changed', { code: 'launch_owner_mismatch' });
+      }
       if (!!bound.managedLaunch !== managed) throw new HttpError(409, 'Goal execution owner changed', { code: 'launch_owner_mismatch' });
-      if (bound.firstMessage === undefined) return { threadId: known, goalId: bound.goalId, reused: true,
-        ...(bound.managedLaunch && !bound.managedLaunch.confirmed ? { delivery: 'uncertain' } : {}) };
+      if (bound.firstMessage === undefined) {
+        const launch = bound.managedLaunch;
+        let confirmed = launch?.confirmed === true;
+        if (confirmed && needsOwner) {
+          // The saved acknowledgment describes creation only. Do not let a retry
+          // report a paused or replaced unrestricted receiver as still enabled.
+          confirmed = !!launch?.sessionId && !!bound.managedAgentId && await this.sessions.activeUnrestrictedLaunch({
+            source: { goalId: bound.goalId, agentId: bound.managedAgentId, goalInstanceId: bound.goalInstanceId },
+            sessionId: launch.sessionId, unrestrictedExecutor: bound.goalAgentId, ...launchSelection(input),
+          }).catch(() => false);
+        }
+        return { threadId: known, goalId: bound.goalId, reused: true,
+          ...(input.managedAgentId && { managedAgentId: bound.managedAgentId }),
+          ...(launch && !confirmed ? { delivery: 'uncertain' } : {}) };
+      }
       try { return { ...(await this.dispatch(known, bound.firstMessage)), goalId: bound.goalId, reused: true }; } catch (err) { return this.fail(err); }
     }
     const { asked, adapter, selected } = await this.launchSettings(proposalId, managed, input);
@@ -624,19 +742,30 @@ export class LoopxService implements LoopxHooks {
       const params = reviewed.normalized_parameters ?? {};
       const permission = asked.permission;
       if (reviewed.action_kind !== 'goal.create' || params.open_session !== false || params.agent_id !== asked.goalAgentId
-        || params.goal_id !== asked.goalId
+        || params.goal_id !== asked.goalId || params.managed_agent_id !== asked.managedAgentId
         || params.workspace_ref !== asked.ref || params.permission !== corePermission(permission)) throw new HttpError(409, '这份预览不是这次发起的 Goal');
       const done = reviewed.status === 'applied' ? reviewed : await (async () => {
         if (this.allowedDir(asked.path) !== asked.path) throw new HttpError(409, '预览里的目录已不在允许的工作区范围内', { code: 'workspace_not_granted' });
+        if (asked.reviewed) await this.sessions.executor(asked.reviewed.unrestrictedExecutor);
+        await manager.validateThreadModel(asked.agent, selected, !!asked.reviewed);
         return (await applyProposal(proposalId, this.core)).proposal;
       })();
       if (done.status !== 'applied' || done.receipt?.outcome !== 'goal_created') throw new HttpError(409, '核心没有创建这个 Goal（预览可能已过期），请重新预览', { code: 'proposal_not_applied', status: done.status });
       if ((done.normalized_parameters?.permission ?? params.permission) !== corePermission(permission)) throw new HttpError(409, '核心创建的 Goal 权限和预览不一致', { code: 'permission_mismatch' });
       const ids = done.receipt.resource_ids ?? {};
       const goalId = String(ids.goal_id ?? params.goal_id);
-      if (managed) checkManagedReceipt(ids, asked.goalId, asked.goalAgentId, proposalId);
+      const member = asked.managedAgentId ?? asked.goalAgentId;
+      if (asked.managedAgentId && ids.agent_id !== asked.goalAgentId) {
+        throw new HttpError(502, 'Core did not confirm the executor', { code: 'managed_launch_unconfirmed' });
+      }
+      if (managed) checkManagedReceipt(ids, asked.goalId, member, proposalId);
       const thread = await manager.createThread({
         agent: asked.agent, cwd: asked.path, title: String(params.title ?? goalId), ...threadMode(adapter, asked.permission), ...selected,
+      }).catch(err => {
+        // The durable Goal already exists. A changed catalog or directory after
+        // apply must not direct the user to create another Goal.
+        if (!managed) throw err;
+        throw new HttpError(409, 'Check the original Goal before retrying', { code: 'managed_launch_unconfirmed', goalId });
       });
       const defaultPrompt = `开始推进 Goal「${params.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`;
       const fullObjective = asked.fullObjective?.trim();
@@ -655,7 +784,10 @@ export class LoopxService implements LoopxHooks {
       manager.announceLoopx(thread.id);
       // A handover would move the conversation to another agent and leave the Goal's boundary behind.
       manager.autoHandover.setOverride(thread.id, false);
-      if (managed) return this.startManaged(thread.id, { goalId, agentId: asked.goalAgentId, goalInstanceId: ids.goal_instance_id }, selected);
+      if (managed) {
+        const started = await this.startManaged(thread.id, { goalId, agentId: member, goalInstanceId: ids.goal_instance_id }, asked.reviewed ?? selected);
+        return asked.managedAgentId ? { ...started, managedAgentId: member } : started;
+      }
       return { ...(await this.dispatch(thread.id, text, Array.isArray(input.images) ? input.images : [])), goalId, adapter: adapter.id };
     } catch (err) { return this.fail(err); }
   }
@@ -708,19 +840,32 @@ export class LoopxService implements LoopxHooks {
 
   /**
    * Shared join/attach invariant enforcement:
-   * - Permission ceiling comes from an earlier conversation of this Goal (`read_only` by default);
+   * - Permission ceiling is shared by the existing conversations of this Goal (`read_only` by default);
    *   callers may never escalate above the ceiling or silently fall back from `read_only` to `workspace_auto`.
    * - Adapter capability is checked fail-closed via `this.pick()`.
    */
-  private resolveGoalPermission(goalId: string, agent: unknown, requestedPermission: unknown) {
-    const earlier = this.bindings.latest(goalId)?.binding;
-    const ceiling: LoopxPermission = earlier?.permission ?? 'read_only';
-    const asked = requestedPermission === undefined ? ceiling : requestedPermission;
-    if (isLoopxPermission(asked) && exceedsGoalPermission(asked, ceiling)) {
-      throw new HttpError(409, '所选权限超过此 Goal 的权限上限', { code: 'permission_mismatch' });
-    }
-    const picked = this.pick(agent, asked);
-    return { ...picked, earlier, ceiling };
+  private prepareGoalPermission(goalId: string, agent: unknown, requestedPermission: unknown) {
+    const select = (ceiling: LoopxPermission) => {
+      const asked = requestedPermission === undefined
+        ? ceiling === 'full_access' ? 'workspace_auto' : ceiling
+        : requestedPermission;
+      if (isLoopxPermission(asked) && exceedsGoalPermission(asked, ceiling)) {
+        throw new HttpError(409, '所选权限超过此 Goal 的权限上限', { code: 'permission_mismatch' });
+      }
+      return this.pick(agent, asked);
+    };
+    const initial = this.bindings.joinDefaults(goalId);
+    const picked = select(initial?.permission ?? 'read_only');
+    // Core lookups yield to permission changes. Honor reductions without acquiring
+    // a higher default or another project's receiver while the request is pending.
+    return (workspace: string) => {
+      const current = this.bindings.joinDefaults(goalId);
+      const earlier = current?.workspace === workspace && initial?.workspace === workspace
+        && current.goalInstanceId === initial.goalInstanceId ? current : undefined;
+      const limit = earlier?.permission ?? 'read_only';
+      const effective = exceedsGoalPermission(picked.permission, limit) ? select(limit) : picked;
+      return { ...effective, earlier };
+    };
   }
 
   /**
@@ -770,30 +915,71 @@ export class LoopxService implements LoopxHooks {
     const manager = this.manager;
     if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
     const goalId = asText(input.goalId, 'goalId', 200);
-    const { adapter, goalAgentId, permission, earlier } = this.resolveGoalPermission(goalId, input.agent, input.permission);
+    const resolvePermission = this.prepareGoalPermission(goalId, input.agent, input.permission);
     let state: GoalState;
     try { state = await this.states.get(goalId, true); }
     catch (err) { throw new HttpError(404, err instanceof Error && err.message === 'goal_not_found' ? 'LoopX 核心里没有这个 Goal' : `读不到这个 Goal：${err instanceof Error ? err.message : err}`, { code: 'goal_not_found' }); }
     if (state.activation && state.activation !== 'active') throw new HttpError(409, `这个 Goal 当前不是活跃状态（${state.activation}）`, { code: 'goal_not_active' });
     const workspace = await this.resolveGoalWorkspace(goalId, [input.cwd]);
+    const { adapter, goalAgentId, permission, earlier } = resolvePermission(workspace);
     try {
       const text = typeof input.text === 'string' ? input.text.trim() : '';
-      // A join with a message uses the ordinary first-turn title under the shared Goal.
-      const thread = await manager.createThread({
-        agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
-        ...(typeof input.model === 'string' && input.model ? { model: input.model } : {}),
-        ...(typeof input.effort === 'string' && input.effort ? { effort: input.effort } : {}),
-      });
       const namedManagedAgentId = typeof input.managedAgentId === 'string' && input.managedAgentId.trim()
         ? input.managedAgentId.trim()
         : (typeof input.agentId === 'string' && input.agentId.trim() ? input.agentId.trim() : null);
-      const managedAgentId = namedManagedAgentId ?? (earlier?.goalAgentId === goalAgentId ? earlier.managedAgentId : null);
-      this.bindings.set(thread.id, { goalId, goalAgentId, managedAgentId, goalInstanceId: earlier?.goalInstanceId ?? null, workspace, permission, goalTitle: state.title, basis: 'workbench', source: 'join' });
+      const receiver = (defaults: typeof earlier) =>
+        namedManagedAgentId ?? (defaults?.goalAgentId === goalAgentId ? defaults.managedAgentId : null);
+      const managedAgentId = receiver(earlier);
+      const goalInstanceId = earlier?.goalInstanceId ?? null;
+      const model = typeof input.model === 'string' && input.model ? input.model : undefined;
+      const effort = typeof input.effort === 'string' && input.effort ? input.effort : undefined;
+      const binding = { goalId, goalAgentId, managedAgentId, goalInstanceId, workspace, permission };
+      const attempt = input.clientRequestId === undefined ? undefined : reserveJoin(this.deps.dataDir, input.clientRequestId, {
+        ...binding, registry: this.cli.registry, agent: input.agent, model, effort, text,
+      });
+      if (attempt?.receipt) {
+        const { threadId } = attempt.receipt;
+        const current = this.bindings.get(threadId);
+        const thread = manager.threadView(threadId);
+        if (!current || current.goalMissing || current.goalId !== goalId || current.goalInstanceId !== goalInstanceId
+          || current.goalAgentId !== goalAgentId || current.managedAgentId !== managedAgentId || current.workspace !== workspace
+          || current.permission !== permission || thread.agent !== input.agent || thread.cwd !== workspace) {
+          throw new HttpError(409, '上次创建的会话绑定已变化，请重新查看会话列表', { code: 'join_binding_changed' });
+        }
+        return { ...attempt.receipt, goalId, workspace, permission };
+      }
+      // A join with a message uses the ordinary first-turn title under the shared Goal.
+      let releaseReservation = attempt?.cancelBeforeCreate;
+      let thread;
+      try {
+        thread = await manager.createThread({
+          agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
+          beforePersist: () => {
+            // Model discovery can yield to another conversation changing the shared defaults.
+            const current = resolvePermission(workspace);
+            if (current.earlier?.goalInstanceId !== earlier?.goalInstanceId || receiver(current.earlier) !== managedAgentId) {
+              throw new HttpError(409, '会话绑定已变化，请重新查看会话列表', { code: 'join_binding_changed' });
+            }
+            if (exceedsGoalPermission(permission, current.permission)) {
+              throw new HttpError(409, '此 Goal 的权限已收紧，请重新加入', { code: 'permission_mismatch' });
+            }
+            // From here even a rejected create may have stored the thread.
+            releaseReservation = undefined;
+          },
+          ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+        });
+      } catch (error) {
+        releaseReservation?.();
+        throw error;
+      }
+      this.bindings.set(thread.id, { ...binding, goalTitle: state.title, basis: 'workbench', source: 'join' });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
       const coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
-      return { threadId: thread.id, goalId, workspace, permission, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
+      const receipt = { threadId: thread.id, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
+      attempt?.complete(receipt);
+      return { ...receipt, goalId, workspace, permission };
     } catch (err) { return this.fail(err); }
   }
 
@@ -821,7 +1007,7 @@ export class LoopxService implements LoopxHooks {
     }
 
     const agentId = input.agent ?? thread?.agent;
-    const { goalAgentId, permission, earlier } = this.resolveGoalPermission(goalId, agentId, input.permission);
+    const resolvePermission = this.prepareGoalPermission(goalId, agentId, input.permission);
 
     let statusPayload: { run_history?: { goals?: Array<Record<string, unknown>> } };
     try {
@@ -847,9 +1033,13 @@ export class LoopxService implements LoopxHooks {
 
     const threadBaseCwd = thread ? (thread.worktree?.of || thread.cwd) : undefined;
     const workspace = await this.resolveGoalWorkspace(goalId, [input.cwd, threadBaseCwd]);
+    const { goalAgentId, permission, earlier } = resolvePermission(workspace);
 
     if (thread && this.manager) {
       this.requireLocalOwner(thread.id);
+      if (this.bindings.get(thread.id)) {
+        throw new HttpError(409, 'task_not_promotable:thread_already_bound', { code: 'task_not_promotable' });
+      }
       const explicitManagedAgentId = typeof input.managedAgentId === 'string' && input.managedAgentId.trim()
         ? input.managedAgentId.trim()
         : (typeof thread.loopxInfo?.agentId === 'string' && thread.loopxInfo.agentId.trim()
@@ -858,7 +1048,7 @@ export class LoopxService implements LoopxHooks {
       this.bindings.set(thread.id, {
         goalId,
         goalAgentId,
-        managedAgentId: explicitManagedAgentId ?? earlier?.managedAgentId ?? null,
+        managedAgentId: explicitManagedAgentId ?? (earlier?.goalAgentId === goalAgentId ? earlier.managedAgentId : null),
         goalInstanceId: earlier?.goalInstanceId ?? null,
         workspace,
         permission,
@@ -885,9 +1075,18 @@ export class LoopxService implements LoopxHooks {
       proposalId: string;
       goalTitle: string;
     },
-  ): void {
+  ): LoopxBinding | undefined {
     if (!threadId || !this.manager) return;
     this.requireLocalOwner(threadId);
+    const current = this.bindings.get(threadId);
+    if (current) {
+      // A crash may leave this exact binding on disk. Keep any later permission changes.
+      if (current.basis === 'workbench' && current.source === 'promote_create' &&
+          current.proposalId === binding.proposalId && current.goalId === binding.goalId &&
+          current.goalInstanceId === binding.goalInstanceId && current.workspace === binding.workspace &&
+          current.goalAgentId === binding.goalAgentId && current.managedAgentId === binding.managedAgentId) return current;
+      throw new HttpError(409, 'task_promotion_reconcile_uncertain', { code: 'task_promotion_reconcile_uncertain' });
+    }
     try {
       this.manager.threadView(threadId);
     } catch {
@@ -918,7 +1117,7 @@ export class LoopxService implements LoopxHooks {
     const params = done?.normalized_parameters ?? {};
     const goalId = String(ids.goal_id ?? params.goal_id ?? pending.goalId).trim() || pending.goalId;
     const goalTitle = String(params.title ?? pending.goalTitle).trim() || goalId;
-    this.bindPromotedThread(threadId, {
+    const retained = this.bindPromotedThread(threadId, {
       goalId,
       goalAgentId: pending.goalAgentId,
       managedAgentId: typeof ids.managed_agent_id === 'string' ? ids.managed_agent_id : null,
@@ -930,10 +1129,10 @@ export class LoopxService implements LoopxHooks {
     });
     return {
       goalId,
-      goalTitle,
+      goalTitle: retained?.goalTitle ?? goalTitle,
       proposalId: pending.proposalId,
       workspace: pending.workspace,
-      permission: pending.permission,
+      permission: retained?.permission ?? pending.permission,
     };
   }
 
@@ -1006,7 +1205,11 @@ export class LoopxService implements LoopxHooks {
 
     const status = typeof reviewed?.status === 'string' ? reviewed.status.trim().toLowerCase() : '';
     if (status === 'applied') {
-      return { outcome: 'applied', ...this.finalizeAppliedGoalCreate(reviewed, pending, threadId) };
+      try {
+        return { outcome: 'applied', ...this.finalizeAppliedGoalCreate(reviewed, pending, threadId) };
+      } catch (error) {
+        return { outcome: 'uncertain', status, error };
+      }
     }
     if (status === 'rejected' || status === 'cancelled' || status === 'stale' || status === 'expired') {
       return { outcome: 'not_applied', status };
@@ -1019,6 +1222,9 @@ export class LoopxService implements LoopxHooks {
 
     const isRetryable = status === 'preview_ready' || status === 'gated' || status === 'deferred' || (status === 'failed' && hasPartialGoalId);
     if (isRetryable) {
+      if (threadId && this.bindings.get(threadId)) {
+        return { outcome: 'uncertain', status, error: new HttpError(409, 'task_promotion_reconcile_uncertain') };
+      }
       if (!opts.applyIfRetryable) {
         return hasPartialGoalId
           ? {
@@ -1162,6 +1368,9 @@ export class LoopxService implements LoopxHooks {
         startedAt: new Date().toISOString(),
         coreOrigin: this.core.origin,
       };
+      if (input.threadId && this.bindings.get(input.threadId)) {
+        throw new HttpError(409, 'task_not_promotable:thread_already_bound', { code: 'task_not_promotable' });
+      }
       // Persist the task <-> Core proposal correlation BEFORE applying so crashes or lost replies can reconcile.
       input.onProposalReady?.(pending);
 
@@ -1400,7 +1609,7 @@ export class LoopxService implements LoopxHooks {
   }
 
   /** Handles `/api/loopx/...` routes of its own. Returns false for anything it does not own. */
-  async handle(req: IncomingMessage, res: ServerResponse, path: string, url: URL): Promise<boolean> {
+  async handle(req: IncomingMessage, res: ServerResponse, path: string, url: URL, owner = false): Promise<boolean> {
     const method = req.method ?? 'GET';
     const reader = /^\/api\/loopx\/session-reader\/([^/]+)$/.exec(path);
     if (reader && method === 'POST') {
@@ -1408,16 +1617,20 @@ export class LoopxService implements LoopxHooks {
       send(res, 200, await this.attached.read(this.manager, decodeURIComponent(reader[1]), await body(req, 4096)));
       return true;
     }
-    const handoff = /^\/api\/loopx\/agent-handoff\/([^/]+)$/.exec(path);
+    const handoff = attachedHandoff(path);
     if (handoff && (method === 'GET' || method === 'POST')) {
       if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
       const id = decodeURIComponent(handoff[1]);
+      const input = method === 'POST' ? await body(req, 4096) : undefined;
+      if (Boolean(handoff[2]) !== (input?.destination !== undefined) || (handoff[2] && !owner)) {
+        throw new HttpError(403, 'Local owner handoff required', { code: 'handoff_owner' });
+      }
       send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id)
-        : await this.handoffs.apply(this.manager, id, await body(req, 2048)));
+        : await this.handoffs.apply(this.manager, id, input));
       return true;
     }
     if (path === '/api/loopx/health' && method === 'GET') { send(res, 200, await this.health()); return true; }
-    if (path === '/api/loopx/capabilities' && method === 'GET') { send(res, 200, { agents: this.capabilities() }); return true; }
+    if (path === '/api/loopx/capabilities' && method === 'GET') { send(res, 200, { agents: this.capabilities(owner) }); return true; }
     if (path === '/api/loopx/workspaces' && method === 'GET') {
       const granted = await grantedWorkspaces(this.core).catch((err) => { throw new HttpError(502, err.message, { code: 'loopx_core_unavailable' }); });
       const items = granted.map((g) => ({ ...g, path: this.locate(g), granted: true }));
@@ -1435,8 +1648,8 @@ export class LoopxService implements LoopxHooks {
       send(res, 200, { workspaces: items });
       return true;
     }
-    if (path === '/api/loopx/launch/preview' && method === 'POST') { send(res, 200, await this.preview(await body(req), req.headers['accept-language'])); return true; }
-    if (path === '/api/loopx/launch/apply' && method === 'POST') { send(res, 200, await this.apply(await body(req))); return true; }
+    if (path === '/api/loopx/launch/preview' && method === 'POST') { send(res, 200, await this.preview(await body(req), req.headers['accept-language'], owner)); return true; }
+    if (path === '/api/loopx/launch/apply' && method === 'POST') { send(res, 200, await this.apply(await body(req), owner)); return true; }
     if (path === '/api/loopx/launch/join' && method === 'POST') { send(res, 200, await this.join(await body(req))); return true; }
     const inline = /^\/api\/loopx\/goals\/([^/]+)\/(inline-turns|gates\/([^/]+)\/resolve)$/.exec(path);
     if (inline) {
@@ -1448,7 +1661,19 @@ export class LoopxService implements LoopxHooks {
       const id = decode(inline[1]);
       if (!/^[\w][\w.-]{0,159}$/.test(id)) throw new HttpError(400, 'Invalid Goal id');
       try {
-        if (method === 'GET') send(res, 200, await this.inlineTurns.read(id, this.manager));
+        if (method === 'GET') {
+          const rawParent = url.searchParams.get('parentThreadId') ?? url.searchParams.get('threadId');
+          const rawLimit = url.searchParams.get('limit');
+          if (rawParent !== null && (!rawParent.trim() || rawParent.length > 200
+            || /[\u0000-\u001f\u007f]/.test(rawParent))) throw new HttpError(400, 'Invalid parentThreadId');
+          const parentThreadId = rawParent === null ? undefined : rawParent.trim();
+          let limit: number | undefined;
+          if (rawLimit !== null) {
+            limit = Number(rawLimit);
+            if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new HttpError(400, 'Invalid limit');
+          }
+          send(res, 200, await this.inlineTurns.read(id, this.manager, { parentThreadId, limit }));
+        }
         else {
           const input = await body(req, 8192);
           if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, 'Expected a request object');
@@ -1464,12 +1689,8 @@ export class LoopxService implements LoopxHooks {
       if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
       const id = decodeURIComponent(permissionRoute[1]);
       const input = await body(req, 1024);
-      this.requireLocalOwner(id);
-      const binding = this.binding(id);
-      if (!binding) throw new HttpError(404, 'Goal binding not found');
-      if (binding.permission !== input?.expectedPermission) throw new HttpError(409, 'goal_permission_changed');
-      const { permission } = this.pick(this.manager.getThread(id).agent, input.permission);
-      await this.changePermission(id, binding, permission);
+      if (!this.binding(id)) throw new HttpError(404, 'Goal binding not found');
+      await this.setGoalPermission(input?.goalId, { ...input, threadId: id });
       send(res, 200, { binding: this.binding(id) });
       return true;
     }

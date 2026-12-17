@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..hosts.dsh.turn_host_adapter import DshHostConfig, DshSession, run_dsh_host
-from ..hosts.dsh.session_profile import dsh_session_profile_digest
+from ..hosts.dsh.session_profile import dsh_session_profile_digest, has_unbound_sdk_history
 from ..hosts.dsh_capabilities import DSH_SDK_SESSION_FILE
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.turn_driver.codex_sessions import (
@@ -22,7 +22,9 @@ from ..control_plane.turn_driver.host_binding import (
     dsh_operation_module_path,
     dsh_output_token_budget,
 )
-from ..control_plane.turn_driver.host_failure import BuiltInHostError
+from ..control_plane.turn_driver.host_failure import (
+    BuiltInHostError, bind_recovery_native_session, without_recovery_native_session,
+)
 from ..control_plane.effect_program import SettlementBindingKind
 from ..hosts.dsh.turn_host_adapter import resolve_dsh_home
 from ..control_plane.operator_credential import (
@@ -148,6 +150,9 @@ def _prepare_dsh_session(
     if binding_path.exists() or binding_path.is_symlink():
         raise BuiltInHostError("dsh_session_binding_conflict", failure_kind="contract_rejected")
 
+    if session_scope == "todo" and has_unbound_sdk_history(arguments):
+        raise BuiltInHostError("dsh_session_binding_missing", failure_kind="contract_rejected")
+
     def store_created(native_id: str) -> None:
         written_doc: dict[str, Any] | None = None
 
@@ -224,18 +229,34 @@ def build_dsh_host_runner(
 
     def run(request: Mapping[str, Any]) -> dict[str, Any]:
         if config.dsh_runner is not None:
-            return run_dsh_host(request, config=config)
+            return run_dsh_host(bind_recovery_native_session(request, None), config=config)
         candidate: dict[str, Any] = {}
-        result = run_dsh_host(
-            request,
-            config=config,
-            prepare_session=lambda req, identity, arguments: _prepare_dsh_session(
+        resumed_id: str | None = None
+
+        def prepare(req: Mapping[str, Any], identity: Mapping[str, Any],
+                    arguments: Mapping[str, Any]) -> DshSession | None:
+            nonlocal resumed_id
+            selected = _prepare_dsh_session(
                 runtime_root, goal_admission, req, identity, arguments,
                 on_session_stored=on_session_stored,
                 on_epoch_candidate=candidate.update,
-            ),
-            before_prompt=before_prompt,
-        )
+            )
+            native_id = selected.session_id if selected and selected.confirm_resume else None
+            bind_recovery_native_session(request, native_id)
+            resumed_id = native_id
+            return selected
+
+        try:
+            result = run_dsh_host(
+                without_recovery_native_session(request), config=config,
+                prepare_session=prepare, before_prompt=before_prompt,
+            )
+        except BuiltInHostError as exc:
+            if resumed_id is None or exc.native_session_sha256 is not None:
+                raise
+            raise BuiltInHostError(
+                exc.reason, failure_kind=exc.failure_kind, native_session_id=resumed_id,
+            ) from exc
         return HostResultWithSessionCandidate(result, candidate) if candidate else result
 
     return run
