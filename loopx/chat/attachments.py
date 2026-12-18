@@ -5,9 +5,13 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -21,6 +25,13 @@ CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}
 CHAT_IMAGE_MAX_COUNT = 4
 CHAT_IMAGE_MAX_BYTES = 5 * 1024 * 1024
 CHAT_IMAGE_MAX_TOTAL_BYTES = 12 * 1024 * 1024
+CHAT_IMAGE_COMPACT_THRESHOLD_BYTES = 512 * 1024
+CHAT_IMAGE_COMPACT_MAX_DIMENSION = 2048
+_CHAT_IMAGE_EXT_BY_MIME = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
 # Images travel as base64 inside the JSON turn request. Keep the existing
 # non-image envelope budget; only this transport receives the image allowance.
 CHAT_JSON_MAX_BYTES = 64_000
@@ -170,6 +181,83 @@ def normalize_chat_image_attachments(value: Any) -> list[dict[str, Any]]:
             }
         )
     return normalized
+
+
+def _compact_image_bytes_pillow(raw: bytes, *, max_dimension: int) -> bytes | None:
+    try:
+        from PIL import Image, ImageOps  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw)) as opened:
+            img = ImageOps.exif_transpose(opened)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+                canvas.paste(rgba, mask=rgba.split()[-1])
+                img = canvas
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((max_dimension, max_dimension))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=82, optimize=True)
+            return buf.getvalue()
+    except (OSError, ValueError):
+        return None
+
+
+def _compact_image_bytes_ffmpeg(raw: bytes, *, mime_type: str, max_dimension: int) -> bytes | None:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    ext = _CHAT_IMAGE_EXT_BY_MIME.get(mime_type, ".img")
+    scale = f"scale='min({max_dimension},iw)':'min({max_dimension},ih)':force_original_aspect_ratio=decrease"
+    try:
+        with TemporaryDirectory(prefix="loopx-img-compact-") as tmp:
+            root = Path(tmp).resolve()
+            src = root / f"in{ext}"
+            dst = root / "out.jpg"
+            src.write_bytes(raw)
+            proc = subprocess.run(
+                [ffmpeg, "-y", "-v", "error", "-i", str(src), "-vf", scale, "-frames:v", "1", "-q:v", "4", str(dst)],
+                capture_output=True,
+                timeout=10.0,
+                check=False,
+            )
+            if proc.returncode != 0 or dst.is_symlink() or not dst.is_file():
+                return None
+            return dst.read_bytes()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def compact_chat_image_attachment(
+    attachment: Mapping[str, Any],
+    *,
+    max_bytes: int = CHAT_IMAGE_COMPACT_THRESHOLD_BYTES,
+    max_dimension: int = CHAT_IMAGE_COMPACT_MAX_DIMENSION,
+) -> dict[str, Any]:
+    """Best-effort, fail-open downscale/recompress for oversized raster attachments."""
+    out = dict(attachment)
+    mime_type = str(out.get("mime_type") or "")
+    data_url = str(out.get("data_url") or "")
+    if mime_type not in _CHAT_IMAGE_EXT_BY_MIME or "," not in data_url:
+        return out
+    try:
+        raw = base64.b64decode(data_url.split(",", 1)[1], validate=True)
+    except (binascii.Error, ValueError):
+        return out
+    if len(raw) <= max_bytes:
+        return out
+    compacted = _compact_image_bytes_pillow(raw, max_dimension=max_dimension)
+    if compacted is None:
+        compacted = _compact_image_bytes_ffmpeg(raw, mime_type=mime_type, max_dimension=max_dimension)
+    if not compacted or len(compacted) >= len(raw) or not compacted.startswith(b"\xff\xd8\xff"):
+        return out
+    out["mime_type"] = "image/jpeg"
+    out["size"] = len(compacted)
+    out["data_url"] = "data:image/jpeg;base64," + base64.b64encode(compacted).decode("ascii")
+    return out
 
 
 CHAT_TEXT_TYPES = {"text/plain": ".txt", "text/markdown": ".md"}

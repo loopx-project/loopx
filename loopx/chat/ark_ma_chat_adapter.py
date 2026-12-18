@@ -730,9 +730,12 @@ class ArkMaChatAdapter:
         on_usage: Callable[[dict[str, Any]], None] | None = None,
         on_usage_observed: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        from .attachments import normalize_chat_image_attachments
+        from .attachments import compact_chat_image_attachment, normalize_chat_image_attachments
 
-        normalized = normalize_chat_image_attachments(list(attachments or []))
+        normalized = [
+            compact_chat_image_attachment(row)
+            for row in normalize_chat_image_attachments(list(attachments or []))
+        ]
         content_blocks: list[dict[str, Any]] = [
             {
                 "type": "image",

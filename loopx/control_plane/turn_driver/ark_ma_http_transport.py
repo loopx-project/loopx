@@ -603,7 +603,8 @@ class ArkMaHttpClient:
                     "Ark MA HTTP request exceeded timeout_seconds",
                     failure_kind="executor_timeout",
                 )
-            socket_timeout = min(60.0, rem) if rem is not None else 60.0
+            base_socket_timeout = 180.0 if (data is not None and len(data) > 256 * 1024) else 60.0
+            socket_timeout = min(base_socket_timeout, rem) if rem is not None else base_socket_timeout
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=max(0.005, socket_timeout)) as resp:
