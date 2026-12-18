@@ -40,6 +40,7 @@
   "explore.checkpoint_ratchet.evaluate",
   "work_item.external_progress_review.evaluate",
   "goals.goal_channel_projection.policy",
+  "goal.lifecycle_board.project",
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
   "agents.scope.evaluate"
