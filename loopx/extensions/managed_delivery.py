@@ -8,6 +8,7 @@ Authorization, capture matching, and delivery stay with the provider.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -45,6 +46,17 @@ if TYPE_CHECKING:
         ) -> Mapping[str, object]: ...
 
         def read_managed_session_report_lark_receipt(self, folder: Path) -> Mapping[str, object] | None: ...
+
+
+def is_continuation_reply_route(candidate: object) -> bool:
+    """Check route syntax only. The delivery provider still decides who may speak."""
+    if not isinstance(candidate, str):
+        return False
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", candidate):
+        return True
+    from .lark.joined_chat_speak_policy import JOINED_CHAT_WILDCARD_ROUTE
+
+    return candidate == JOINED_CHAT_WILDCARD_ROUTE
 
 
 def authorized_continuation_reply_routes(session: Mapping[str, Any] | None) -> tuple[str, ...]:
