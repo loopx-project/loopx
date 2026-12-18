@@ -552,7 +552,10 @@ export async function fetchLoopxStatus(options: {
     throw error;
   };
   const path = options.url ?? loopxApiPath('/api/loopx/status.json', options.hostId);
-  const initial = options.url || options.directoryRead ? null : await takeLoopxStartupRead(path, options.token, options.signal).catch(readFailed);
+  const startup = options.url || options.directoryRead || options.hostId
+    ? null
+    : takeLoopxStartupRead(path, options.token, options.signal);
+  const initial = startup ? await startup.catch(readFailed) : null;
   const response = initial ?? await fetch(path, {
     headers: options.directoryRead ? { ...headers, 'X-LoopX-Directory-Read': options.directoryRead } : headers,
     signal: options.signal, priority: 'low',

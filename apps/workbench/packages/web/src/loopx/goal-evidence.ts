@@ -150,7 +150,8 @@ export async function fetchRecentGoalEvidence(
 ): Promise<EvidencePage | null> {
   const query = new URLSearchParams({ goal_id: goalId, view: 'recent-evidence' });
   const path = loopxApiPath(`/api/loopx/api/chat/explore-results?${query}`);
-  const response = await takeLoopxStartupRead(path, token, signal) ?? await fetch(path, {
+  const startup = takeLoopxStartupRead(path, token, signal);
+  const response = (startup ? await startup : null) ?? await fetch(path, {
     signal,
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
@@ -179,21 +180,52 @@ export async function fetchRecentGoalEvidence(
 
 export function projectGoalEvidence(items: readonly ExploreHistoryEvent[]) {
   type Observation = MetricPoint & { value: number; confirmed: boolean };
-  const groups = new Map<string, { nodeId: string; profile: RawExploreMeasurement; points: Map<string, Observation> }>();
   const milestones = new Map<string, ExploreHistoryEvent>();
   for (const finding of items) {
     if (finding.event_kind !== 'finding') continue;
     milestones.delete(finding.result_id);
     milestones.set(finding.result_id, finding);
+  }
+
+  const confirmedByResult = new Map<string, Set<string>>();
+  for (const [resultId, latest] of milestones) {
+    if (latest.status !== 'confirmed') continue;
+    const measurements = latest.measurements ?? [];
+    if (measurements.length === 0 || executionMeasurementError(measurements, latest.execution_observation) !== null) {
+      continue;
+    }
+    const active = new Set<string>();
+    for (const measurement of measurements) {
+      if (measurement.value === null) continue;
+      const key = JSON.stringify([latest.node_id, measurementComparisonKey(measurement)]);
+      const id = JSON.stringify([measurement.candidate_ref, measurement.evidence_ref]);
+      active.add(JSON.stringify([key, id, measurement.value]));
+    }
+    if (active.size > 0) confirmedByResult.set(resultId, active);
+  }
+
+  const groups = new Map<string, { nodeId: string; profile: RawExploreMeasurement; points: Map<string, Observation> }>();
+  for (const finding of items) {
+    if (finding.event_kind !== 'finding') continue;
     const measurements = finding.measurements ?? [];
     if (executionMeasurementError(measurements, finding.execution_observation) !== null) continue;
+    const latest = milestones.get(finding.result_id)!;
+    const activeConfirmed = confirmedByResult.get(finding.result_id);
     for (const measurement of measurements) {
       if (measurement.value === null) continue;
       const key = JSON.stringify([finding.node_id, measurementComparisonKey(measurement)]);
       const points = groups.get(key)?.points ?? new Map<string, Observation>();
       const id = JSON.stringify([measurement.candidate_ref, measurement.evidence_ref]);
-      points.set(id, { id, value: measurement.value, best: null, title: finding.title,
-        reference: measurement.evidence_ref, confirmed: finding.status === 'confirmed', rejected: finding.status === 'refuted' });
+      const confirmed = activeConfirmed?.has(JSON.stringify([key, id, measurement.value])) ?? false;
+      points.set(id, {
+        id,
+        value: measurement.value,
+        best: null,
+        title: finding.title,
+        reference: measurement.evidence_ref,
+        confirmed,
+        rejected: !confirmed && latest.status === 'refuted',
+      });
       // Recency follows the evidence window's append order.
       groups.delete(key);
       groups.set(key, { nodeId: finding.node_id, profile: measurement, points });

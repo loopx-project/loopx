@@ -523,3 +523,157 @@ def test_recent_measurements_use_one_batch_and_still_verify_persisted_rows(tmp_p
     write_rows(events)
     with pytest.raises(ValueError, match="different goal"):
         read_recent_explore_findings(log, goal_id="another-goal")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("separate_chat_store", [False, True])
+def test_recent_evidence_revokes_refuted_finding_without_new_measurements(
+    tmp_path, monkeypatch, provider, separate_chat_store
+):
+    import subprocess
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.semantics.production import _require_node_executable
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime = tmp_path / "runtime"
+    registry = tmp_path / "registry.json"
+    state = tmp_path / "active.md"
+    state.write_text("# Metric revision Goal\n")
+    registry.write_text(json.dumps({
+        "common_runtime_root": str(runtime),
+        "goals": [{"id": "metric-goal", "repo": str(tmp_path), "state_file": state.name}],
+    }))
+    initialize_canonical_authority(
+        runtime,
+        "metric-goal",
+        build_todo_runtime_shadow_projection(goal_id="metric-goal", todos=[], handoff_mode="soft_claim"),
+        state_path=state,
+        provider=provider,
+    )
+    metric = {
+        "metric": "score",
+        "unit": "points",
+        "higher_is_better": True,
+        "comparison_scope": "validation:fixed",
+        "input_revision": "dataset-v1",
+        "evaluation_ref": "evaluator:v1",
+    }
+    log = explore_result_log_path(runtime, "metric-goal")
+    append_explore_result_event(log, build_explore_node_event(
+        goal_id="metric-goal", node_id="question_1", title="Candidate ranking",
+    ))
+    append_explore_result_event(log, build_explore_finding_event(
+        goal_id="metric-goal",
+        node_id="question_1",
+        finding_id="finding_90",
+        title="Candidate A",
+        status="confirmed",
+        evidence_refs=["result:cand-a"],
+        measurements=[{**metric, "candidate_ref": "cand:a", "evidence_ref": "result:cand-a", "value": 90}],
+    ))
+    append_explore_result_event(log, build_explore_finding_event(
+        goal_id="metric-goal",
+        node_id="question_1",
+        finding_id="finding_60",
+        title="Candidate B",
+        status="confirmed",
+        evidence_refs=["result:cand-b"],
+        measurements=[{**metric, "candidate_ref": "cand:b", "evidence_ref": "result:cand-b", "value": 60}],
+    ))
+    append_explore_result_event(log, build_explore_finding_event(
+        goal_id="metric-goal",
+        node_id="question_1",
+        finding_id="finding_90",
+        title="Candidate A refuted",
+        status="refuted",
+        summary="Counterexample invalidated Candidate A without a new numeric score.",
+        evidence_refs=["result:cand-a-counterexample"],
+    ))
+    before = log.read_bytes()
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path = registry
+    server.runtime_root_override = str(tmp_path / "private-chat") if separate_chat_store else None
+    server.runtime_root = tmp_path / "private-chat" if separate_chat_store else runtime
+    server.verbose = False
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    base = f"http://127.0.0.1:{server.server_port}/api/chat/explore-results?goal_id=metric-goal"
+    try:
+        with urlopen(base + "&view=findings", timeout=10) as resp:
+            findings_page = json.load(resp)
+        by_id = {row["finding_id"]: row for row in findings_page["items"]}
+        assert by_id["finding_90"]["status"] == "refuted"
+        assert "measurements" not in by_id["finding_90"]
+        assert by_id["finding_60"]["status"] == "confirmed"
+        assert by_id["finding_60"]["measurements"][0]["value"] == 60
+
+        with urlopen(base + "&view=recent-evidence", timeout=10) as resp:
+            recent_page = json.load(resp)
+        assert [row["result_id"] for row in recent_page["items"]] == ["finding_90", "finding_60", "finding_90"]
+        assert [row["status"] for row in recent_page["items"]] == ["confirmed", "confirmed", "refuted"]
+        assert log.read_bytes() == before
+
+        from loopx.capabilities.explore.result_log import (
+            build_explore_result_projection,
+            load_explore_result_events_strict,
+        )
+        from loopx.control_plane.effect_runtime import effect_runtime_result
+
+        projection = build_explore_result_projection(
+            load_explore_result_events_strict(log, goal_id="metric-goal"),
+            goal_id="metric-goal",
+        )
+        turn = effect_runtime_result(
+            "explore.turn_context",
+            {
+                "goal_id": "metric-goal",
+                "agent_id": "worker",
+                "route": ["loopx"],
+                "graph_enabled": True,
+                "harness_gate": {"enabled": True},
+                "projection": projection,
+                "plan": {},
+            },
+        )["graph"]
+        assert turn["measurement_feedback"][0]["best"]["value"] == 60
+        assert turn["measurement_feedback"][0]["measured_count"] == 1
+
+        repo_root = Path(__file__).resolve().parent.parent
+        tsx_bin = repo_root / "apps/workbench/node_modules/.bin/tsx"
+        if tsx_bin.is_file():
+            node_bin = _require_node_executable()
+            explore_mod = (repo_root / "apps/workbench/packages/web/src/loopx/explore.ts").as_uri()
+            evidence_mod = (repo_root / "apps/workbench/packages/web/src/loopx/goal-evidence.ts").as_uri()
+            payload_file = tmp_path / "recent.json"
+            payload_file.write_text(json.dumps(recent_page), encoding="utf-8")
+            script = (
+                f"import fs from 'node:fs';\n"
+                f"import {{ parseExploreHistoryPage }} from {json.dumps(explore_mod)};\n"
+                f"import {{ projectGoalEvidence }} from {json.dumps(evidence_mod)};\n"
+                f"const body = JSON.parse(fs.readFileSync({json.dumps(str(payload_file))}, 'utf8'));\n"
+                f"const parsed = parseExploreHistoryPage(body, 'metric-goal');\n"
+                f"const out = projectGoalEvidence(parsed.items);\n"
+                f"console.log(JSON.stringify({{ milestones: out.milestones.map(m => m.result_id), points: out.series[0].points.map(p => ({{ value: p.value, best: p.best, rejected: p.rejected }})) }}));\n"
+            )
+            env = dict(__import__("os").environ)
+            env["PATH"] = f"{Path(node_bin).parent}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [str(tsx_bin), "--input-type=module", "-e", script],
+                cwd=repo_root / "apps/workbench/packages/web",
+                env=env,
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            web_projected = json.loads(proc.stdout.strip())
+            assert web_projected["milestones"] == ["finding_60"]
+            assert web_projected["points"] == [
+                {"value": 90, "best": None, "rejected": True},
+                {"value": 60, "best": 60, "rejected": False},
+            ]
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()

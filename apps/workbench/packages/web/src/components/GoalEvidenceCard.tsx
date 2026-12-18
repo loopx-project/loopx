@@ -112,7 +112,11 @@ function MetricPlot({ series }: { series: MetricSeries }) {
   const best = points.flatMap((point, index) => {
     if (point.best === null) return [];
     const prior = points[index - 1]?.best;
-    return [prior == null ? `M${x(index)} ${y(point.best)}` : `H${x(index)} V${y(point.best)}`];
+    if (prior != null) return [`H${x(index)} V${y(point.best)}`];
+    if (points[index + 1]?.best != null) return [`M${x(index)} ${y(point.best)}`];
+    const startX = points.length === 1 ? 4 : x(index);
+    const endX = points.length === 1 ? 96 : 100;
+    return [`M${startX} ${y(point.best)} H${endX}`];
   }).join(' ');
 
   return <>
