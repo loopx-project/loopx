@@ -158,7 +158,7 @@ import {
   goalHasFirstScreenAcceptanceTree,
   readAcceptance,
   resolveAcceptanceTreeView,
-  resolveThreadOverviewOpenState,
+  useThreadOverviewOpenState,
   type AcceptanceTreeView,
 } from './loopx/acceptance';
 import { GoalDetailPanel } from './components/GoalDetailPanel';
@@ -2413,41 +2413,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   );
   const currentThreadOverviewKey =
     selected && !isOptimisticThreadId(selected.id) ? `${hostId ?? 'local'}:${selected.id}` : null;
-  const [dismissedAutoOverviewKeys, setDismissedAutoOverviewKeys] = useState<ReadonlySet<string>>(() => new Set());
   const autoOverviewEligible = Boolean(
     !onSteward && !onPage && overviewDock && currentThreadOverviewKey && selectedGoalHasAcceptanceTree,
   );
-  const threadOverviewOpen = resolveThreadOverviewOpenState({
+  const {
+    open: threadOverviewOpen,
+    setOpen: setThreadOverviewOpen,
+  } = useThreadOverviewOpenState({
     storedOpen: overviewOpen,
+    setStoredOpen: setOverviewOpen,
     autoEligible: autoOverviewEligible,
     threadKey: currentThreadOverviewKey,
-    dismissedKeys: dismissedAutoOverviewKeys,
   });
-  const setThreadOverviewOpen = useCallback((next: boolean) => {
-    if (!next) {
-      setOverviewOpen(false);
-      if (currentThreadOverviewKey) {
-        setDismissedAutoOverviewKeys(prev => {
-          if (prev.has(currentThreadOverviewKey)) return prev;
-          const copy = new Set(prev);
-          copy.add(currentThreadOverviewKey);
-          return copy;
-        });
-      }
-      return;
-    }
-    if (currentThreadOverviewKey) {
-      setDismissedAutoOverviewKeys(prev => {
-        if (!prev.has(currentThreadOverviewKey)) return prev;
-        const copy = new Set(prev);
-        copy.delete(currentThreadOverviewKey);
-        return copy;
-      });
-    }
-    if (!autoOverviewEligible) {
-      setOverviewOpen(true);
-    }
-  }, [autoOverviewEligible, currentThreadOverviewKey, setOverviewOpen]);
   const activeOverviewOpen = onSteward ? stewardOverviewOpen : threadOverviewOpen;
   const setActiveOverviewOpen = onSteward ? setStewardOverviewOpen : setThreadOverviewOpen;
   const [overviewDetail, setOverviewDetail] = useState<{ api: Api; threadId: string; section: OverviewSection; returnToPreview: boolean } | null>(null);

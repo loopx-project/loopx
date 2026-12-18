@@ -17,6 +17,7 @@ import {
   pickPreparedPlan,
   resolveAcceptanceTreeView,
   resolveThreadOverviewOpenState,
+  useThreadOverviewOpenState,
   type Checks,
 } from '../src/loopx/acceptance.js';
 import type { LoopxGoal } from '../src/loopx/status.js';
@@ -2790,5 +2791,98 @@ test('overview cache updates do not reissue reads after gate decisions or task c
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
+  }
+});
+
+test('useThreadOverviewOpenState keeps ordinary chats A -> B -> A aligned with global overview toggle while preserving tree-bound manual collapse', async () => {
+  let latestState: { open: boolean; storedOpen: boolean; setOpen: (next: boolean) => void; dismissedSize: number } | null = null;
+
+  function Harness({ threadKey, autoEligible }: { threadKey: string | null; autoEligible: boolean }) {
+    const [storedOpen, setStoredOpen] = React.useState(true);
+    const { open, setOpen, dismissedKeys } = useThreadOverviewOpenState({
+      storedOpen,
+      setStoredOpen,
+      autoEligible,
+      threadKey,
+    });
+    latestState = { open, storedOpen, setOpen, dismissedSize: dismissedKeys.size };
+    return React.createElement('div', {
+      'data-open': String(open),
+      'data-stored': String(storedOpen),
+    });
+  }
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    // 1. Ordinary chat A (no AcceptanceTree -> autoEligible=false), initial global overview open
+    await act(async () => {
+      renderer = create(React.createElement(Harness, { threadKey: 'local:chat-a', autoEligible: false }));
+    });
+    assert.equal(latestState!.storedOpen, true);
+    assert.equal(latestState!.open, true);
+
+    // 2. Close overview in ordinary chat A -> updates global storedOpen=false without recording per-thread dismissal
+    await act(async () => {
+      latestState!.setOpen(false);
+    });
+    assert.equal(latestState!.storedOpen, false);
+    assert.equal(latestState!.open, false);
+    assert.equal(latestState!.dismissedSize, 0);
+
+    // 3. Switch to ordinary chat B -> stays closed, then user reopens overview in B
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:chat-b', autoEligible: false }));
+    });
+    assert.equal(latestState!.open, false);
+    await act(async () => {
+      latestState!.setOpen(true);
+    });
+    assert.equal(latestState!.storedOpen, true);
+    assert.equal(latestState!.open, true);
+
+    // 4. Switch back to ordinary chat A -> follows global storedOpen=true and reopens immediately (stored=true, visible=true)
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:chat-a', autoEligible: false }));
+    });
+    assert.equal(latestState!.storedOpen, true);
+    assert.equal(latestState!.open, true, 'ordinary chat A must follow global reopen in B');
+
+    // 5. Close global overview in A, then switch to tree-bound thread T1 (autoEligible=true) -> T1 auto-expands without mutating storedOpen
+    await act(async () => {
+      latestState!.setOpen(false);
+    });
+    assert.equal(latestState!.storedOpen, false);
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:tree-1', autoEligible: true }));
+    });
+    assert.equal(latestState!.storedOpen, false);
+    assert.equal(latestState!.open, true);
+
+    // 6. Manually collapse tree-bound thread T1 -> T1 records session dismissal while sibling tree-bound T2 still auto-expands
+    await act(async () => {
+      latestState!.setOpen(false);
+    });
+    assert.equal(latestState!.open, false);
+    assert.equal(latestState!.dismissedSize, 1);
+
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:tree-2', autoEligible: true }));
+    });
+    assert.equal(latestState!.open, true, 'sibling tree-bound thread T2 must still auto-expand');
+
+    await act(async () => {
+      renderer!.update(React.createElement(Harness, { threadKey: 'local:tree-1', autoEligible: true }));
+    });
+    assert.equal(latestState!.open, false, 'manually dismissed tree-bound thread T1 must stay collapsed');
+
+    // 7. Reopening T1 clears T1 dismissal without forcing ordinary chats open
+    await act(async () => {
+      latestState!.setOpen(true);
+    });
+    assert.equal(latestState!.open, true);
+    assert.equal(latestState!.storedOpen, false);
+    assert.equal(latestState!.dismissedSize, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
   }
 });

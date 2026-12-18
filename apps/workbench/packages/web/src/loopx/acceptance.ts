@@ -3,6 +3,7 @@
  * the read-only observation (gaps, guards, next action) and the one write path (`/api/chat/goal-acceptance`).
  * Everything here is readback. The core decides what is accepted; this module never infers more than it says.
  */
+import { useCallback, useState } from 'react';
 import {
   parseAcceptanceTree, parseMountedVerifyTree, type AcceptanceTreeView, type GateNodeView, type MountedVerifyTreeView,
 } from '../../../daemon/src/adapters/loopx/acceptance-tree';
@@ -259,7 +260,8 @@ export function goalHasFirstScreenAcceptanceTree(
  * Resolves whether a desktop conversation overview dock should be open:
  * - auto-opens on desktop when the selected bound Goal has an `AcceptanceTree` / `Owner Gate` (`autoEligible`)
  *   without mutating the global `storedOpen` preference for ordinary chats or `{}` legacy Goals;
- * - respects a manual collapse on `threadKey` (`dismissedKeys`) for the rest of the session until explicitly reopened.
+ * - scopes per-thread `dismissedKeys` strictly to `autoEligible` threads so ordinary conversations and
+ *   legacy empty Goals always follow the global `storedOpen` preference across thread switches.
  */
 export function resolveThreadOverviewOpenState(opts: {
   storedOpen: boolean;
@@ -267,10 +269,63 @@ export function resolveThreadOverviewOpenState(opts: {
   threadKey: string | null;
   dismissedKeys: ReadonlySet<string>;
 }): boolean {
-  if (opts.threadKey !== null && opts.dismissedKeys.has(opts.threadKey)) {
-    return false;
+  if (!opts.autoEligible || opts.threadKey === null) {
+    return opts.storedOpen;
   }
-  return opts.storedOpen || (opts.autoEligible && opts.threadKey !== null);
+  return !opts.dismissedKeys.has(opts.threadKey);
+}
+
+export function applyThreadOverviewDismissal(opts: {
+  nextOpen: boolean;
+  autoEligible: boolean;
+  threadKey: string | null;
+  dismissedKeys: ReadonlySet<string>;
+}): ReadonlySet<string> {
+  if (!opts.autoEligible || !opts.threadKey) {
+    return opts.dismissedKeys;
+  }
+  if (!opts.nextOpen) {
+    if (opts.dismissedKeys.has(opts.threadKey)) return opts.dismissedKeys;
+    const copy = new Set(opts.dismissedKeys);
+    copy.add(opts.threadKey);
+    return copy;
+  }
+  if (!opts.dismissedKeys.has(opts.threadKey)) return opts.dismissedKeys;
+  const copy = new Set(opts.dismissedKeys);
+  copy.delete(opts.threadKey);
+  return copy;
+}
+
+export function useThreadOverviewOpenState(opts: {
+  storedOpen: boolean;
+  setStoredOpen: (next: boolean) => void;
+  autoEligible: boolean;
+  threadKey: string | null;
+}) {
+  const { storedOpen, setStoredOpen, autoEligible, threadKey } = opts;
+  const [dismissedKeys, setDismissedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const open = resolveThreadOverviewOpenState({
+    storedOpen,
+    autoEligible,
+    threadKey,
+    dismissedKeys,
+  });
+  const setOpen = useCallback((next: boolean) => {
+    setDismissedKeys(prev =>
+      applyThreadOverviewDismissal({
+        nextOpen: next,
+        autoEligible,
+        threadKey,
+        dismissedKeys: prev,
+      }),
+    );
+    if (!next) {
+      setStoredOpen(false);
+    } else if (!autoEligible) {
+      setStoredOpen(true);
+    }
+  }, [autoEligible, setStoredOpen, threadKey]);
+  return { open, setOpen, dismissedKeys };
 }
 
 /** The contract as the owner supplies it; `{}` (nothing declared) is a contract with nothing in it, not an error. */
