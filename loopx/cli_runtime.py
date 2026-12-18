@@ -1438,8 +1438,8 @@ def _select_full_install_command(command: str | None) -> bool:
         return False
     if not _standalone_core():
         return True
-    # Presets ship in Core, but their CLI requires the complete split installation.
-    if command == "preset":
+    # Both Core commands require the complete CLI compatibility installation.
+    if command in {"preset", "upgrade-plan"}:
         from .python_install_owner import split_cli_compatibility_ready
 
         return split_cli_compatibility_ready()
