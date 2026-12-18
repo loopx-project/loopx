@@ -22,6 +22,20 @@
   white-space: nowrap;
 }
 
+.handoff-composer .handoff-bg-toggle {
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.handoff-composer .handoff-bg-toggle.active {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+  font-weight: 500;
+}
+
 .handoff-composer .handoff-exit-btn {
   display: inline-flex;
   align-items: center;

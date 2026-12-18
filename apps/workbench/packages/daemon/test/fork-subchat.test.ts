@@ -10,6 +10,7 @@ import { AgentRegistry } from '../src/agents.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { CoordinationManager, coordinationServer } from '../src/coordination.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
+import { LinkTokens } from '../src/link-tokens.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { askedText } from '../src/util.js';
@@ -28,19 +29,21 @@ async function setup() {
     null,
   );
   const store = new Store(join(dir, 'data'));
+  const linkTokens = new LinkTokens(join(dir, 'data'));
+  await linkTokens.load();
   const manager = new ThreadManager(store, registry.adapters, [dir], new AttachmentStore(dir));
   const coordination = new CoordinationManager(store, manager, join(dir, 'coord.sock'));
   const ipc = coordinationServer(coordination);
-  const server = createHttpServer({ manager, token: 'fork-subchat-token', webDir: null, version: 'test' });
+  const server = createHttpServer({ manager, linkTokens, token: 'fork-subchat-token', webDir: null, version: 'test' });
   await listenPrivate(ipc, join(dir, 'coord.sock'));
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  const req = async (method: string, path: string, body?: unknown) => {
+  const req = async (method: string, path: string, body?: unknown, bearer = 'fork-subchat-token') => {
     const res = await fetch(base + path, {
       method,
       headers: {
-        Authorization: 'Bearer fork-subchat-token',
+        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -63,11 +66,12 @@ async function setup() {
     ipc.closeAllConnections?.();
     await new Promise<void>((r) => server.close(() => r()));
     await new Promise<void>((r) => ipc.close(() => r()));
+    await linkTokens.flush();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   };
 
-  return { dir, store, manager, coordination, req, idle, close };
+  return { dir, base, store, linkTokens, manager, coordination, req, idle, close };
 }
 
 test('grouped fork keeps same cwd, supports optional firstMessage and forkTag, and enables bidirectional on-demand history', async () => {
@@ -506,6 +510,361 @@ test('lightweight fork accepts images (with text or image-only), validates effor
     assert.equal(withEffort.effort, 'high');
     await h.idle(withEffort.id);
   } finally {
+    await h.close();
+  }
+});
+
+test('path-1 fork result return round-trip: failure recovery, idempotent handback, busy-main guard, idempotent adoption, and sibling preservation', async () => {
+  const h = await setup();
+  try {
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '主对话重构' });
+    await h.manager.startTurn(root.id, { text: '先定主对话接口契约', fromUser: true });
+    await h.idle(root.id);
+    const rootInitialTurns = h.store.listEventsOfType(root.id, 'turn.started').length;
+
+    // 1. Fork childA without firstMessage: before any new child turn finishes, handback is rejected (no_post_fork_turn).
+    const forkARes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      forkTag: '写回执',
+    });
+    assert.equal(forkARes.status, 201);
+    const childA = await forkARes.json();
+
+    const preTurnStatus = await (await h.req('GET', `/api/threads/${childA.id}/fork-result`)).json();
+    assert.equal(preTurnStatus.eligible, false);
+    assert.equal(preTurnStatus.reason, 'no_post_fork_turn');
+    assert.equal(preTurnStatus.rootId, root.id);
+    assert.equal(preTurnStatus.latestReturn, null);
+    assert.equal((await h.req('POST', `/api/threads/${childA.id}/fork-result`)).status, 409);
+
+    // 2. While childA is running, handback is rejected (running).
+    await h.manager.startTurn(childA.id, { text: 'slow 后台跑分析', fromUser: true });
+    for (let i = 0; i < 100 && h.manager.getThread(childA.id).status !== 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const runningStatus = await (await h.req('GET', `/api/threads/${childA.id}/fork-result`)).json();
+    assert.equal(runningStatus.eligible, false);
+    assert.equal(runningStatus.reason, 'running');
+    assert.equal((await h.req('POST', `/api/threads/${childA.id}/fork-result`)).status, 409);
+    await h.manager.cancelTurn(childA.id);
+    await h.idle(childA.id);
+
+    // 3. Cancelled or failed child turn is rejected (turn_not_ok) and does not pollute main mailbox; retry after healthy turn succeeds.
+    await h.manager.startTurn(childA.id, { text: 'fail 子对话报错', fromUser: true });
+    await h.idle(childA.id);
+    const failedStatus = await (await h.req('GET', `/api/threads/${childA.id}/fork-result`)).json();
+    assert.equal(failedStatus.eligible, false);
+    assert.equal(failedStatus.reason, 'turn_not_ok');
+    assert.equal((await h.req('POST', `/api/threads/${childA.id}/fork-result`)).status, 409);
+    assert.deepEqual(await (await h.req('GET', `/api/threads/${root.id}/fork-results`)).json(), []);
+
+    await h.manager.startTurn(childA.id, { text: '已补齐回执字段并跑通 12 个单测', fromUser: true });
+    await h.idle(childA.id);
+    const readyStatus = await (await h.req('GET', `/api/threads/${childA.id}/fork-result`)).json();
+    assert.equal(readyStatus.eligible, true);
+    assert.equal(readyStatus.rootId, root.id);
+    assert.equal(readyStatus.latestReturn, null);
+
+    // 4. Concurrent duplicate handbacks are idempotent and never start a turn on root.
+    const [ret1, ret2] = await Promise.all([
+      h.req('POST', `/api/threads/${childA.id}/fork-result`),
+      h.req('POST', `/api/threads/${childA.id}/fork-result`),
+    ]);
+    assert.equal(ret1.status, 200);
+    assert.equal(ret2.status, 200);
+    const resA = await ret1.json();
+    const resA2 = await ret2.json();
+    assert.equal(resA.id, resA2.id);
+    assert.equal(resA.referenceId, resA2.referenceId);
+    assert.equal(resA.adopted, false);
+    assert.match(String(resA.text), /已补齐回执字段并跑通 12 个单测/);
+    assert.equal(h.store.listEventsOfType(root.id, 'turn.started').length, rootInitialTurns, 'handback must never auto-start a main turn');
+
+    // 5. Fork a second background sub-conversation childB and return its result too.
+    const forkBRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkTag: '查监控',
+      firstMessage: '核对指标基线平稳',
+    });
+    assert.equal(forkBRes.status, 201);
+    const childB = await forkBRes.json();
+    await h.idle(childB.id);
+    const childBEventsBefore = h.store.listEvents(childB.id, 0, -1).length;
+    const retB = await h.req('POST', `/api/threads/${childB.id}/fork-result`);
+    assert.equal(retB.status, 200);
+    const resB = await retB.json();
+
+    const listed = await (await h.req('GET', `/api/threads/${root.id}/fork-results`)).json();
+    assert.equal(listed.length, 2);
+    assert.ok(listed.every((entry: any) => entry.adopted === false));
+
+    // 6. While root is busy, adoption returns 409 and preserves adopted=false for clean retry.
+    await h.manager.startTurn(root.id, { text: 'slow 主线忙', fromUser: true });
+    for (let i = 0; i < 100 && h.manager.getThread(root.id).status !== 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const busyAdopt = await h.req('POST', `/api/threads/${root.id}/fork-results/${resA.id}/continue`, {
+      prompt: '合入主线清单',
+    });
+    assert.equal(busyAdopt.status, 409);
+    const afterBusy = await (await h.req('GET', `/api/threads/${root.id}/fork-results`)).json();
+    assert.equal(afterBusy.find((r: any) => r.id === resA.id).adopted, false);
+    await h.manager.cancelTurn(root.id);
+    await h.idle(root.id);
+
+    // 7. Concurrent duplicate adoption calls start strictly one turn with reserved turnId === result.id.
+    const rootTurnsBeforeAdopt = h.store.listEventsOfType(root.id, 'turn.started').length;
+    const [adopt1, adopt2] = await Promise.all([
+      h.req('POST', `/api/threads/${root.id}/fork-results/${resA.id}/continue`, { prompt: '合入主线清单' }),
+      h.req('POST', `/api/threads/${root.id}/fork-results/${resA.id}/continue`, { prompt: '合入主线清单' }),
+    ]);
+    assert.equal(adopt1.status, 202);
+    assert.equal(adopt2.status, 202);
+    const adoptBody1 = await adopt1.json();
+    const adoptBody2 = await adopt2.json();
+    assert.equal(adoptBody1.turnId, resA.id);
+    assert.equal(adoptBody2.turnId, resA.id);
+    assert.equal(adoptBody1.adopted, true);
+    assert.equal(adoptBody2.adopted, true);
+    assert.ok(adoptBody1.deduplicated !== adoptBody2.deduplicated, 'one winner starts the turn and the concurrent duplicate deduplicates');
+    await h.idle(root.id);
+
+    const rootStartsAfter = h.store.listEventsOfType(root.id, 'turn.started');
+    assert.equal(rootStartsAfter.length, rootTurnsBeforeAdopt + 1, 'duplicate adoption must never execute twice');
+    const adoptedStart = rootStartsAfter.at(-1)!;
+    assert.equal(adoptedStart.turnId, resA.id);
+    assert.equal(adoptedStart.data.userOrigin, 'person');
+    assert.match(String(adoptedStart.data.displayText ?? ''), /<loopx-context kind="references">/);
+    assert.match(String(adoptedStart.data.displayText ?? ''), /带上「写回执」的结果继续：合入主线清单/);
+    assert.match(String(adoptedStart.data.text ?? ''), new RegExp(`loopx-context history ${childA.id} --turns 6`));
+    assert.match(String(adoptedStart.data.text ?? ''), new RegExp(`loopx-context references ${resA.referenceId} --turn '?${resA.sourceTurnId}'?`));
+    assert.doesNotMatch(String(adoptedStart.data.text ?? ''), /\bloochat\b/);
+
+    // Subsequent duplicate adoption after completion is also a harmless deduplicated no-op.
+    const adoptAgain = await h.req('POST', `/api/threads/${root.id}/fork-results/${resA.id}/continue`);
+    assert.equal(adoptAgain.status, 202);
+    assert.deepEqual(await adoptAgain.json(), { turnId: resA.id, adopted: true, deduplicated: true });
+    assert.equal(h.store.listEventsOfType(root.id, 'turn.started').length, rootTurnsBeforeAdopt + 1);
+
+    // 8. Child conversations and unaccepted sibling return (resB) remain intact.
+    const childAAfter = await (await h.req('GET', `/api/threads/${childA.id}/fork-result`)).json();
+    assert.equal(childAAfter.latestReturn.adopted, true);
+    assert.equal(h.store.getThread(childA.id)?.archivedAt, null);
+    assert.equal(h.store.listEvents(childB.id, 0, -1).length, childBEventsBefore);
+    const finalMailbox = await (await h.req('GET', `/api/threads/${root.id}/fork-results`)).json();
+    assert.equal(finalMailbox.find((r: any) => r.id === resA.id).adopted, true);
+    assert.equal(finalMailbox.find((r: any) => r.id === resB.id).adopted, false);
+  } finally {
+    await h.close();
+  }
+});
+
+test('fork-result enforces auth, read-only link tokens, cross-thread 403 isolation, promoted-topic isolation, and #10814 session-retrieval snapshot bounds', async () => {
+  const h = await setup();
+  try {
+    h.store.saveHubSetting('workerSessionRetrieval', { enabled: true });
+    const readLink = await h.linkTokens.issue(1, 'read');
+
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '主线安全评审' });
+    await h.manager.startTurn(root.id, { text: '主线准备安全评审', fromUser: true });
+    await h.idle(root.id);
+
+    const outsider = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '外部独立会话' });
+    await h.manager.startTurn(outsider.id, { text: '外部会话内容', fromUser: true });
+    await h.idle(outsider.id);
+
+    const hop1Res = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkTag: '鉴权前置跳',
+      firstMessage: '前置派发核查准备',
+    });
+    assert.equal(hop1Res.status, 201);
+    const hop1 = await hop1Res.json();
+    await h.idle(hop1.id);
+
+    const childRes = await h.req('POST', `/api/threads/${hop1.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkTag: '鉴权核查',
+      firstMessage: '核查通过：快照锚点 SNAPSHOT_ALPHA_OK',
+    });
+    assert.equal(childRes.status, 201);
+    const child = await childRes.json();
+    await h.idle(child.id);
+
+    // 1. Bad or missing bearer token fails closed with 401.
+    assert.equal((await h.req('GET', `/api/threads/${child.id}/fork-result`, undefined, 'wrong-token')).status, 401);
+    assert.equal((await h.req('POST', `/api/threads/${child.id}/fork-result`, undefined, 'wrong-token')).status, 401);
+    assert.equal((await h.req('GET', `/api/threads/${root.id}/fork-results`, undefined, '')).status, 401);
+
+    // 2. Read-only link token (`wl_...`) permits GET inspection but refuses POST handback with 403.
+    assert.equal((await h.req('GET', `/api/threads/${child.id}/fork-result`, undefined, readLink.token)).status, 200);
+    assert.equal((await h.req('POST', `/api/threads/${child.id}/fork-result`, undefined, readLink.token)).status, 403);
+
+    // Operator returns the child result.
+    const handbackRes = await h.req('POST', `/api/threads/${child.id}/fork-result`);
+    assert.equal(handbackRes.status, 200);
+    const returned = await handbackRes.json();
+    assert.ok(returned.referenceId);
+    assert.equal(typeof returned.snapshotSeq, 'number');
+
+    // Read-only link token can view main fork-results list/detail, but cannot adopt (`continue`) -> 403.
+    assert.equal((await h.req('GET', `/api/threads/${root.id}/fork-results`, undefined, readLink.token)).status, 200);
+    assert.equal((await h.req('GET', `/api/threads/${root.id}/fork-results/${returned.id}`, undefined, readLink.token)).status, 200);
+    assert.equal((await h.req('POST', `/api/threads/${root.id}/fork-results/${returned.id}/continue`, undefined, readLink.token)).status, 403);
+
+    // 3. Cross-thread reads & adoption attempts fail closed with 403 (and 404 only for non-existent result IDs).
+    assert.deepEqual(await (await h.req('GET', `/api/threads/${outsider.id}/fork-results`)).json(), []);
+    assert.equal((await h.req('GET', `/api/threads/${outsider.id}/fork-results/${returned.id}`)).status, 403);
+    assert.equal((await h.req('POST', `/api/threads/${outsider.id}/fork-results/${returned.id}/continue`)).status, 403);
+    assert.equal((await h.req('POST', `/api/threads/${child.id}/fork-results/${returned.id}/continue`)).status, 403);
+    assert.equal((await h.req('GET', `/api/threads/${root.id}/fork-results/nonexistent-result-id`)).status, 404);
+
+    // 4. Root adopts the returned result, receiving the pinned ContextReference grant.
+    const adoptRes = await h.req('POST', `/api/threads/${root.id}/fork-results/${returned.id}/continue`);
+    assert.equal(adoptRes.status, 202);
+    await h.idle(root.id);
+
+    // 5. Promote child to an independent topic (`forkGroup: null`) and run a newer private turn on it.
+    const promoteRes = await h.req('PATCH', `/api/threads/${child.id}`, { forkGroup: null });
+    assert.equal(promoteRes.status, 200);
+    await h.manager.startTurn(child.id, { text: '独立话题后续机密 POST_PROMOTE_SECRET', fromUser: true });
+    await h.idle(child.id);
+
+    // Promoted topic does NOT inherit root's fork-results mailbox.
+    assert.deepEqual(await (await h.req('GET', `/api/threads/${child.id}/fork-results`)).json(), []);
+
+    // Root retains read access to the adopted snapshot up to snapshotSeq (both via ContextReferences.read and #10814 WorkerSessionRetrieval),
+    // and CANNOT read turns appended to the promoted child after snapshotSeq.
+    const refRead = h.manager.references.read(root.id, { id: returned.referenceId, turn: returned.sourceTurnId }) as any;
+    assert.match(JSON.stringify(refRead), /SNAPSHOT_ALPHA_OK/);
+    assert.doesNotMatch(JSON.stringify(refRead), /POST_PROMOTE_SECRET/);
+
+    const sessionHit = await h.manager.references.command(root.id, {
+      op: 'session',
+      scope: 'handover',
+      target: child.id,
+      operation: 'search',
+      query: 'SNAPSHOT_ALPHA_OK',
+      execute: true,
+    }) as any;
+    assert.equal(sessionHit.receipt.status, 'completed');
+    assert.ok((sessionHit.context.hits ?? []).length >= 1);
+
+    const sessionAfterCap = await h.manager.references.command(root.id, {
+      op: 'session',
+      scope: 'handover',
+      target: child.id,
+      operation: 'search',
+      query: 'POST_PROMOTE_SECRET',
+      execute: true,
+    }) as any;
+    assert.equal(sessionAfterCap.receipt.status, 'empty');
+    assert.equal((sessionAfterCap.context.hits ?? []).length, 0);
+
+    // Outsider is strictly refused across ContextReferences.read, history, and #10814 session retrieval.
+    assert.throws(
+      () => h.manager.references.read(outsider.id, { id: returned.referenceId, turn: returned.sourceTurnId }),
+      (err: any) => err?.status === 403,
+    );
+    await assert.rejects(
+      h.manager.references.command(outsider.id, { op: 'history', target: child.id, turns: 2 }),
+      (err: any) => err?.status === 403,
+    );
+    const outsiderSession = await h.manager.references.command(outsider.id, {
+      op: 'session',
+      scope: 'handover',
+      target: child.id,
+      operation: 'search',
+      query: 'SNAPSHOT_ALPHA_OK',
+      execute: true,
+    }) as any;
+    assert.equal(outsiderSession.receipt.status, 'scope_rejected');
+  } finally {
+    await h.close();
+  }
+});
+
+test('multi-hop child handoff returns to root mailbox and emits live fork-results.changed SSE notifications', async () => {
+  const h = await setup();
+  const ac = new AbortController();
+  try {
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '主线多跳验证' });
+    await h.manager.startTurn(root.id, { text: '启动主线', fromUser: true });
+    await h.idle(root.id);
+
+    let forkResultChangedCount = 0;
+    const streamPromise = (async () => {
+      const res = await fetch(`${h.base}/api/threads/${root.id}/stream?view=history&forkResults=1`, {
+        headers: { Authorization: 'Bearer fork-subchat-token' },
+        signal: ac.signal,
+      });
+      assert.equal(res.status, 200);
+      const decoder = new TextDecoder();
+      let buf = '';
+      for await (const chunk of res.body as any) {
+        buf += decoder.decode(chunk, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() ?? '';
+        for (const frame of parts) {
+          if (frame.includes('event: fork-results.changed')) forkResultChangedCount += 1;
+        }
+      }
+    })().catch((err) => {
+      if (!ac.signal.aborted) throw err;
+    });
+
+    for (let i = 0; i < 100 && forkResultChangedCount < 1; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(forkResultChangedCount, 1, 'initial connect emits fork-results.changed');
+
+    // Fork child1, then handoff from child1 -> child2 inside the same forkGroup.
+    const child1 = await (await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkTag: '第一跳',
+      firstMessage: '第一跳排查',
+    })).json();
+    await h.idle(child1.id);
+
+    const child2 = await (await h.req('POST', `/api/threads/${child1.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      agent: 'pi-b',
+      forkKind: 'handoff',
+      forkTag: '第二跳',
+      firstMessage: '第二跳完成最终修复',
+    })).json();
+    await h.idle(child2.id);
+    assert.equal(child2.forkGroup, root.id);
+
+    const retRes = await h.req('POST', `/api/threads/${child2.id}/fork-result`);
+    assert.equal(retRes.status, 200);
+    const returned = await retRes.json();
+    assert.equal(returned.rootId, root.id);
+    assert.equal(returned.childId, child2.id);
+
+    for (let i = 0; i < 100 && forkResultChangedCount < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(forkResultChangedCount >= 2, 'handback emits fork-results.changed on root stream');
+
+    const countBeforeAdopt = forkResultChangedCount;
+    const adoptRes = await h.req('POST', `/api/threads/${root.id}/fork-results/${returned.id}/continue`);
+    assert.equal(adoptRes.status, 202);
+    await h.idle(root.id);
+
+    for (let i = 0; i < 100 && forkResultChangedCount <= countBeforeAdopt; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(forkResultChangedCount > countBeforeAdopt, 'adoption emits fork-results.changed on root stream');
+    ac.abort();
+    await streamPromise;
+  } finally {
+    ac.abort();
     await h.close();
   }
 });

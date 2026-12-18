@@ -11,14 +11,19 @@ import { Composer, type DraftNote } from './Composer';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { effortsForModel, imagesBlocked, imagesNote, ModelPicker, PermissionPicker, speedsForModel, UsageMeter } from './Pickers';
 import { ThreadView } from './ThreadView';
+import { ForkReturnBar } from './ForkResults';
+import { isGoalMainConversationThread } from './ThreadActions';
 import { useImageQuotes } from './NoteImageThumb';
 import { IconChevron, IconClose, IconExternal } from './icons';
 import { t } from '../i18n';
 import { AgentPanelFrame } from './AgentPanelFrame';
 
 /** A conversation reader: overlay for the board, shared team panel beside the assistant. */
-export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClose, onOpen, onChange, side = false, noteSignal, onNoteConsumed, onNotesChange }: {
+export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClose, onOpen, onChange, side = false, readOnly = false, onOpenMain, onForkReturned, noteSignal, onNoteConsumed, onNotesChange }: {
   api: Api; initial: Thread | string; agents?: AgentInfo[]; side?: boolean; draftKey: string; returnFocus: HTMLElement | null;
+  readOnly?: boolean;
+  onOpenMain?: (mainThreadId: string) => void;
+  onForkReturned?: () => void;
   onClose: () => void; onOpen: () => void; onChange: (thread: Thread) => void;
   noteSignal?: { draftKey: string; note: DraftNote & { nonce: number } } | null;
   onNoteConsumed?: (id: string) => void;
@@ -314,10 +319,21 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
         onQuoteImage={peekImageQuotes.quoteImage} quotedImageNumbers={peekImageQuotes.quotedImageNumbers}
         hasOlder={cursor !== null} loadingOlder={loadingOlder} olderError={olderError || undefined} onLoadOlder={() => void loadOlder()} />}
     </div>
+    {thread && thread.forkGroup && !thread.archivedAt && !api.demo && !isGoalMainConversationThread(thread) && (
+      <ForkReturnBar
+        api={api}
+        threadId={thread.id}
+        updatedAt={thread.updatedAt}
+        running={running}
+        readOnly={readOnly}
+        onOpenMain={onOpenMain}
+        onReturned={() => onForkReturned?.()}
+      />
+    )}
     {thread && <Composer attachBlocked={attachBlocked} attachNote={imagesNote(models, thread.model ?? null)} restore={restore} note={peekImageQuotes.note} onNoteConsumed={peekImageQuotes.onNoteConsumed} onNotesChange={peekImageQuotes.onNotesChange} noteImages={{ loadFile, loadImage }} draftKey={draftKey}
       running={running} disabled={modeBusy}
       placeholder={thread.workMode === 'plan' && !running ? t('composerMenu.planOn') : running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')}
-      referenceSource={!api.demo ? { api, cwd: thread.cwd, threadId: thread.id, sourceId: thread.handover?.sourceId } : undefined}
+      referenceSource={!api.demo ? { api, cwd: thread.cwd, threadId: thread.id, sourceId: thread.forkedFrom ?? thread.handover?.sourceId } : undefined}
       planMode={caps?.workModes?.includes('plan') ? { active: thread.workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
       onSend={async (text, images, _mentions, videos = [], _onCreated, references = []) => {
         await sendTurn(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos, references);

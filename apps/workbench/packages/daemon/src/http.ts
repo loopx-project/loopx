@@ -2281,9 +2281,14 @@ export function createHttpServer(deps: HttpDeps): Server {
         manager.getThread(threadId); // 404 before opening the stream
         if (['summary', 'history'].includes(url.searchParams.get('view') ?? '')) {
           const history = manager.history(threadId);
+          const forkResultRoot = url.searchParams.get('forkResults') === '1' ? manager.forkResultWatchRoot(threadId) : null;
+          // Mailbox notices are scoped to the root conversation and carry no history sequence or result content.
+          const signalForkResults = () => res.write('event: fork-results.changed\ndata: {"type":"fork-results.changed"}\n\n');
           let buffer: HistoryEvent[] | null = [];
           // Catch up with summaries, then deliver complete live events without waiting for clicks.
           const off = manager.subscribe(ev => {
+            if (!buffer && forkResultRoot === ev.threadId && ev.type === 'thread.updated'
+              && (ev.data.forkResult || ev.data.forkResultChanged === true)) signalForkResults();
             if (ev.threadId !== threadId) return;
             if (buffer) buffer.push(ev);
             else writeEvent(res, history.summaryEvent(ev));
@@ -2296,6 +2301,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             writeEvent(res, { threadId, turnId: null, type: 'history.reset', seq: backlog.snapshotSeq, ts: new Date().toISOString(), data: backlog });
             for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, history.summaryEvent(ev));
             buffer = null;
+            if (forkResultRoot) signalForkResults(); // Include changes while connecting or disconnected.
             return finishStream(req, res, off);
           } catch (err) { off(); throw err; }
         }
@@ -2343,6 +2349,23 @@ export function createHttpServer(deps: HttpDeps): Server {
           200,
           await manager.handoverSummary(threadId, { carryFailed: true }),
         );
+      }
+
+      if (method === 'GET' && sub === 'fork-result' && !parts[4]) {
+        return sendJson(res, 200, manager.childForkReturnStatus(threadId));
+      }
+      if (method === 'POST' && sub === 'fork-result' && !parts[4]) {
+        return sendJson(res, 200, manager.returnForkResult(threadId));
+      }
+      if (method === 'GET' && sub === 'fork-results' && !parts[4]) {
+        return sendJson(res, 200, manager.forkResults(threadId));
+      }
+      if (method === 'GET' && sub === 'fork-results' && parts[4] && !parts[5]) {
+        return sendJson(res, 200, manager.forkResultDetail(threadId, parts[4]));
+      }
+      if (method === 'POST' && sub === 'fork-results' && parts[4] && parts[5] === 'continue' && !parts[6]) {
+        const body = await readJson(req, MAX_TURN_BODY);
+        return sendJson(res, 202, await manager.continueForkResult(threadId, parts[4], { prompt: body?.prompt }));
       }
 
       // POST /api/threads/:id/turns/:turnId/edit: edit an earlier message and send it again from there.

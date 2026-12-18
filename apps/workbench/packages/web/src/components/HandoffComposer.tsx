@@ -19,6 +19,7 @@ export interface HandoffChoice {
   images: OutgoingImage[];
   references: string[];
   worktree: boolean;
+  background?: boolean;
   lightweight: boolean;
   continueFromSource: boolean;
   forkKind: 'fork' | 'handoff';
@@ -99,6 +100,7 @@ export function HandoffComposer({
   const [effort, setEffort] = useState<string | null>(thread.effort ?? null);
   const [speed, setSpeed] = useState<string | null>(thread.speed ?? null);
   const [worktree, setWorktree] = useState(false);
+  const [background, setBackground] = useState(false);
 
   const apiRef = useRef(api);
   apiRef.current = api;
@@ -130,6 +132,7 @@ export function HandoffComposer({
     setEffort(thread.effort ?? null);
     setSpeed(thread.speed ?? null);
     setWorktree(false);
+    setBackground(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [thread.id, mode]);
 
@@ -211,6 +214,15 @@ export function HandoffComposer({
           onChange={setWorktree}
         />
       )}
+      <button
+        type="button"
+        className={`tool-btn handoff-bg-toggle${background ? ' active' : ''}`}
+        aria-pressed={background}
+        title={t('actions.forkInBackgroundHint')}
+        onClick={() => setBackground((v) => !v)}
+      >
+        <span>{t('actions.forkInBackground')}</span>
+      </button>
       <span className="handoff-context-label">
         {isHandoff ? <IconHandover size={13} /> : <IconFork size={13} />}
         <span>{isHandoff ? t('actions.handoffContinue') : t('sidebar.fork')}</span>
@@ -260,7 +272,9 @@ export function HandoffComposer({
       onEscape={onCancel}
       sendLabel={(hasContent) =>
         hasContent
-          ? (isHandoff ? t('actions.handoffAndSend') : t('actions.forkAndSend'))
+          ? background
+            ? (isHandoff ? t('actions.handoffInBackground') : t('actions.forkAndSendBackground'))
+            : (isHandoff ? t('actions.handoffAndSend') : t('actions.forkAndSend'))
           : (isHandoff ? t('actions.handoffContinue') : t('actions.forkConfirm'))
       }
       placeholder={isHandoff ? t('actions.forkPlaceholder') : t('actions.forkFullPlaceholder')}
@@ -300,6 +314,7 @@ export function HandoffComposer({
           images: images.map(({ data, mimeType }) => ({ data, mimeType })),
           references,
           worktree: worktreeAvailable && worktree,
+          background: background && hasContent,
           lightweight: isHandoff,
           continueFromSource: isHandoff && !hasContent,
           forkKind: isHandoff ? 'handoff' : 'fork',

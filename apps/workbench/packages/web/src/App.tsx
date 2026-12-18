@@ -21,6 +21,7 @@ import {
   type NotificationsSectionId,
 } from './settings-routes';
 import { LoopxBackupSettings } from './components/LoopxBackupSettings';
+import { ForkResults, ForkReturnBar } from './components/ForkResults';
 import { CommandPalette } from './components/CommandPalette';
 import { isPaletteChord, type PaletteItem } from './command-palette';
 import { browserAlertsWanted, browserPermission, newlyWaiting } from './loopx/notify';
@@ -909,6 +910,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [goalDirAsk, setGoalDirAsk] = useState<{ resolve: (cwd: string | null) => void } | null>(null);
   const pickGoalDir = () => new Promise<string | null>(resolve => setGoalDirAsk({ resolve }));
   const [archiveKey, setArchiveKey] = useState(0);
+  const [forkResultsRevision, setForkResultsRevision] = useState(0);
   const [statusOpen, setStatusOpen] = useState(false);
   const [termOpen, setTermOpen] = useState(false);
   // Minimized keeps the connection: coming back shows the same desktop at once, without reconnecting.
@@ -1883,6 +1885,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     stickToBottom.current = true; setAtBottom(true);
     const callbacks: Parameters<typeof watchHistory>[3] = {
       pinned: selectedId === routerThreadId,
+      forkResultsChanged: () => setForkResultsRevision((revision) => revision + 1),
       page: page => {
         setEvents(page.events); optimistic.reconcile(selectedId, page.events);
         setHistoryTurnIds(page.turnIds ?? []); setEventsLoading(false); setHistoryReady(true);
@@ -2709,6 +2712,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
     board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
     isGoalMainThread: (thread) => !api?.demo && isGoalMainThreadRef.current(thread),
+    readOnly: readOnlySession,
     agents,
     sections,
     todos,
@@ -5323,6 +5327,35 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           </>
         )}
         {selectedId && <WorkSummary items={workSources} />}
+        {selected && !selected.forkGroup && !isSelectedGoalMain && !api.demo && !controller.turn && !checkingReceiver && !showReceiver && (
+          Boolean(selected.handover)
+          || threads.some((child) => child.forkGroup === selected.id)
+          || events.some((event) => event.type === 'thread.updated' && Boolean(event.data.forkResult))
+        ) && (
+          <ForkResults
+            key={selected.id}
+            api={api}
+            threadId={selected.id}
+            revision={forkResultsRevision}
+            running={running}
+            readOnly={readOnlySession}
+            onOpen={openReference}
+            onAdopted={() => setForkResultsRevision((revision) => revision + 1)}
+          />
+        )}
+        {selected && selected.forkGroup && !selected.archivedAt && !isSelectedGoalMain && !api.demo && !controller.turn && !checkingReceiver && !showReceiver && (
+          <ForkReturnBar
+            key={selected.id}
+            api={api}
+            threadId={selected.id}
+            updatedAt={selected.updatedAt}
+            running={running}
+            revision={forkResultsRevision}
+            readOnly={readOnlySession}
+            onOpenMain={openThreadById}
+            onReturned={() => setForkResultsRevision((revision) => revision + 1)}
+          />
+        )}
         {(voice.state.active || voice.state.error) && <VoiceOrb session={voice.state} provider={agentLabel(voice.state.providerId ?? selected?.agent ?? '')}
           levels={voice.levels} empty={timeline.items.length === 0} awaitingApproval={Boolean(waitingOn) || teamWaiting}
           tasks={[...(running && selected ? [{ id: selected.id, title: selected.title, since: selected.runningSince }] : []), ...(coordination?.members.filter(m => m.thread?.status === 'running').map(m => ({ id: m.id, title: m.name, since: m.thread?.runningSince })) ?? [])]}
@@ -5643,6 +5676,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       {referenceId && <ThreadPeek key={`${hostId ?? 'local'}:${referenceId}`} side api={api}
         initial={threads.find((item) => item.id === referenceId) ?? referenceId} agents={agents}
         draftKey={hostId ? `host:${hostId}:${referenceId}` : referenceId} returnFocus={null}
+        readOnly={readOnlySession}
+        onOpenMain={(mainId) => { setReferenceId(null); openThreadById(mainId); }}
+        onForkReturned={() => setForkResultsRevision((revision) => revision + 1)}
         noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor}
         onClose={() => setReferenceId(null)} onOpen={() => { referenceOrigin.current = null; setReferenceId(null); openThreadById(referenceId); }}
         onChange={() => { void refreshThreads(); }} />}

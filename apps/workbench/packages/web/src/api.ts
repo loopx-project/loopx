@@ -919,6 +919,30 @@ export interface ThreadBrief {
   result?: { first: string | null; edits: number; files: number };
 }
 
+export interface ForkResult {
+  id: string;
+  rootId: string;
+  mainThreadId?: string;
+  childId: string;
+  childTitle: string;
+  forkTag?: string | null;
+  sourceTurnId: string;
+  referenceId?: string;
+  snapshotSeq?: number;
+  text: string;
+  returnedAt?: string;
+  adopted: boolean;
+}
+
+export interface ChildForkReturnStatus {
+  eligible: boolean;
+  reason?: 'not_child' | 'archived' | 'running' | 'no_post_fork_turn' | 'turn_not_ok';
+  rootId: string | null;
+  mainThreadId: string | null;
+  sourceTurnId: string | null;
+  latestReturn: ForkResult | null;
+}
+
 export interface Thread {
   /** Null on attached pointers with no local conversation. */
   hubTurnAt?: string | null;
@@ -3039,6 +3063,31 @@ export class Api {
   /** What forking this thread can offer besides a copy in the same directory. */
   forkOptions(threadId: string, opts: { lightweight?: boolean } = {}): Promise<ForkOptions> {
     return this.request('GET', `/api/threads/${threadId}/fork-options${opts.lightweight ? '?lightweight=1' : ''}`);
+  }
+
+  childForkReturnStatus(threadId: string): Promise<ChildForkReturnStatus> {
+    return this.request('GET', `/api/threads/${threadId}/fork-result`);
+  }
+
+  returnForkResult(threadId: string): Promise<ForkResult> {
+    return this.request('POST', `/api/threads/${threadId}/fork-result`, {});
+  }
+
+  forkResults(threadId: string): Promise<ForkResult[]> {
+    return this.request('GET', `/api/threads/${threadId}/fork-results`);
+  }
+
+  continueForkResult(
+    threadId: string,
+    resultId: string,
+    opts?: { prompt?: string },
+  ): Promise<{ turnId: string; adopted?: boolean; deduplicated?: boolean }> {
+    const prompt = typeof opts?.prompt === 'string' && opts.prompt.trim() ? opts.prompt.trim() : undefined;
+    return this.request(
+      'POST',
+      `/api/threads/${threadId}/fork-results/${encodeURIComponent(resultId)}/continue`,
+      prompt ? { prompt } : {},
+    );
   }
 
   /** Pulls in turns the terminal added to this thread's session. */

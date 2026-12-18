@@ -577,6 +577,7 @@ export class Store {
         PRIMARY KEY (thread_id, seq)
       );
       CREATE INDEX IF NOT EXISTS idx_events_turn_starts ON events(thread_id, seq) WHERE type = 'turn.started';
+      CREATE INDEX IF NOT EXISTS idx_events_turn_start_id ON events(turn_id) WHERE type = 'turn.started';
       CREATE INDEX IF NOT EXISTS idx_events_conversation_starts ON events(thread_id, seq) WHERE type IN ('turn.started', 'voice.message');
       CREATE INDEX IF NOT EXISTS idx_events_turn_lifecycle ON events(thread_id, seq) WHERE type IN ('turn.started', 'turn.done', 'turn.error');
       CREATE INDEX IF NOT EXISTS idx_events_tool_starts ON events(ts) WHERE type = 'tool.start';
@@ -1969,6 +1970,25 @@ export class Store {
       "SELECT turn_id, seq FROM events WHERE thread_id=? AND type='turn.started' AND turn_id IS NOT NULL ORDER BY seq DESC LIMIT 1",
     ).get(threadId) as { turn_id: string; seq: number } | undefined;
     return row ? { turnId: row.turn_id, seq: row.seq } : null;
+  }
+
+  hasTurnStart(turnId: string): boolean {
+    return Boolean(this.db.prepare(
+      "SELECT 1 FROM events WHERE turn_id = ? AND type = 'turn.started' LIMIT 1",
+    ).get(turnId));
+  }
+
+  forkResultEvents(threadId: string): StoredEvent[] {
+    return (this.db.prepare(
+      "SELECT * FROM events WHERE thread_id = ? AND type = 'thread.updated' AND json_type(data, '$.forkResult') = 'object' ORDER BY seq DESC",
+    ).all(threadId) as unknown as EventRow[]).map(toEvent);
+  }
+
+  findForkResultOwner(resultId: string): string | null {
+    const row = this.db.prepare(
+      "SELECT thread_id FROM events WHERE type = 'thread.updated' AND json_extract(data, '$.forkResult.id') = ? LIMIT 1",
+    ).get(resultId) as { thread_id: string } | undefined;
+    return row?.thread_id ?? null;
   }
 
   /** Bounded conversation context for a voice coordinator; never reads tool payloads. */

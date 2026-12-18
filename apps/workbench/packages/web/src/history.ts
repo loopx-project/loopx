@@ -221,6 +221,7 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
   events: (events: StoredEvent[]) => void;
   error: (error: unknown) => void;
   connection?: (connected: boolean) => void;
+  forkResultsChanged?: () => void;
   minimumSeq?: number;
   /** A historical segment ends before this sequence; it never subscribes to later events. */
   maximumSeq?: number;
@@ -256,7 +257,12 @@ export async function watchHistory(api: Api, id: string, signal: AbortSignal, ca
         }
         if (callbacks.maximumSeq !== undefined) return;
         callbacks.connection?.(true);
-        await api.stream(`/api/threads/${id}/stream?view=history&after=${after}`, (ev: StoredEvent) => {
+        const forkResultsOption = callbacks.forkResultsChanged ? '&forkResults=1' : '';
+        await api.stream<StoredEvent | { type: 'fork-results.changed' }>(`/api/threads/${id}/stream?view=history&after=${after}${forkResultsOption}`, (ev) => {
+          if (!('seq' in ev)) {
+            if (!signal.aborted && ev.type === 'fork-results.changed') callbacks.forkResultsChanged?.();
+            return;
+          }
           after = Math.max(after, ev.seq);
           buffer.push(ev);
           timer ??= setTimeout(flush, 40);

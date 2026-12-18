@@ -16542,3 +16542,149 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 
 .loopx-group:has(.goal-details) .loopx-group-name,
 .overview-goal:has(.goal-details) .overview-goal-title { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+/* Explicit grouped fork/handoff result return & main-conversation pending return strip. */
+.fork-results,
+.fork-return-bar {
+  width: 100%;
+  max-width: var(--content-w);
+  margin: 0 auto 6px;
+  padding: 0 12px;
+  box-sizing: border-box;
+}
+
+.fork-results {
+  display: grid;
+  gap: 6px;
+  max-height: min(32vh, 280px);
+  overflow-y: auto;
+}
+
+.fork-result,
+.fork-return-row,
+.fork-result-alert {
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  font-size: 13px;
+}
+
+.fork-result-head,
+.fork-return-row,
+.fork-result-alert {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fork-return-row,
+.fork-result-alert {
+  justify-content: space-between;
+}
+
+.fork-result-alert {
+  color: var(--warn);
+}
+
+.fork-result-title {
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.fork-result-tag {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.fork-result-status {
+  margin-left: auto;
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.fork-result-expand {
+  width: 24px;
+  height: 24px;
+}
+
+.fork-result-preview {
+  margin: 6px 0 8px;
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.fork-result-body {
+  margin: 6px 0 8px;
+  max-height: 200px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.fork-result-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fork-result-actions > button,
+.fork-return-row > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.fork-return-hint {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.fork-return-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.fork-return-state.pending {
+  color: var(--warn);
+}
+
+.fork-return-state.adopted {
+  color: var(--positive);
+}
+
+@media (max-width: 600px) {
+  .fork-results,
+  .fork-return-bar {
+    padding: 0 8px;
+  }
+  .fork-result-actions {
+    width: 100%;
+    justify-content: stretch;
+  }
+  .fork-result-actions > button {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+}

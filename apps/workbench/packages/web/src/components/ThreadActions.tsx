@@ -53,6 +53,7 @@ interface Deps {
   board?: boolean;
   /** Typed predicate identifying Goal main conversations, which hide fork/handoff actions. */
   isGoalMainThread?: (thread: Thread) => boolean;
+  readOnly?: boolean;
 }
 
 type MenuState = { x: number; y: number; where: 'list' | 'page' } & ({ thread: Thread } | { section: Section });
@@ -101,7 +102,7 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, isGoalMainThread } = deps;
+  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, isGoalMainThread, readOnly = false } = deps;
   const isGoalMain = (thread: Thread): boolean =>
     isGoalMainThread ? isGoalMainThread(thread) : isGoalMainConversationThread(thread);
   const machineId = useReferenceMachine(api?.demo ? null : api);
@@ -188,7 +189,12 @@ export function useThreadActions(deps: Deps) {
         images: choice.images.length ? choice.images : undefined,
         references: choice.references.length ? choice.references : undefined,
       });
-      onThreadOpen(copy);
+      const hasTask = Boolean(choice.firstMessage.trim() || choice.images.length || choice.references.length);
+      if (choice.background && hasTask) {
+        onThreadChange(copy);
+      } else {
+        onThreadOpen(copy);
+      }
     } catch (e) {
       onError(e);
       throw e;
@@ -341,6 +347,23 @@ export function useThreadActions(deps: Deps) {
       : [{ id: 'delete', label: t('archive.delete'), icon: IconTrash, danger: true, onSelect: () => run('delete', thread) }];
   };
 
+  const returnForkResultItem = (thread: Thread, goalMain: boolean): MenuEntry[] => {
+    if (!api || api.demo || readOnly || !thread.forkGroup || thread.archivedAt || goalMain) return [];
+    return [{
+      id: 'return-fork-result',
+      label: t('forkResults.return'),
+      icon: IconHandover,
+      disabled: thread.status === 'running',
+      onSelect: () => {
+        void api
+          .returnForkResult(thread.id)
+          .then((result) => api.thread(result.mainThreadId ?? result.rootId))
+          .then((parent) => onThreadOpen(parent))
+          .catch(onError);
+      },
+    }];
+  };
+
   const listItems = (thread: Thread): MenuEntry[] => {
     const goalMain = isGoalMain(thread);
     const filed = sections.some((s) => s.id === thread.sectionId);
@@ -376,6 +399,7 @@ export function useThreadActions(deps: Deps) {
       snoozeMenu(thread),
       { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
       ...(thread.forkGroup && !goalMain ? [
+        ...returnForkResultItem(thread, goalMain),
         { id: 'fork-tag', label: t('actions.editForkTag'), icon: IconFork, onSelect: () => run('fork-tag', thread) },
         { id: 'fork-promote', label: t('actions.forkPromote'), icon: IconExternal, onSelect: () => void patch(thread, { forkGroup: null }) },
       ] : []),
@@ -484,6 +508,7 @@ export function useThreadActions(deps: Deps) {
     ...managedItems(thread),
     ...(!thread.archivedAt && !goalMain
       ? [
+          ...returnForkResultItem(thread, goalMain),
           { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
           { id: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, onSelect: () => run('handoff', thread) },
         ]
