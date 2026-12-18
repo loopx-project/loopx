@@ -47,7 +47,6 @@ from ..quota.decision_summary import (
 from ..quota.heartbeat_recommendation import (
     build_action_selection_recovery_recommendation,
     build_heartbeat_recommendation,
-    refine_heartbeat_recommendation,
 )
 from ..quota.policy_constants import MONITOR_DUE_ITEM_LIMIT
 from ..quota.selected_todo_projection import (
@@ -833,10 +832,6 @@ def _resolve_quota_should_run_route(
         replan_obligation=prepared.replan_obligation,
         select_replan_obligation=False,
         monitor_due_item_limit=MONITOR_DUE_ITEM_LIMIT,
-    )
-    heartbeat_recommendation = refine_heartbeat_recommendation(
-        heartbeat_recommendation,
-        should_run=should_run,
         capability_gate=prepared.capability_gate,
         capability_monitor_fallback=prepared.capability_monitor_fallback,
         workspace_guard=(None if replan_decision_allowed else prepared.workspace_guard),
@@ -1482,6 +1477,8 @@ def _build_quota_should_run_payload(
     route: _QuotaDecisionRoute,
     *,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
+    quota_preview: bool = False,
     include_agent_todo_detail: bool = False,
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
@@ -1508,6 +1505,8 @@ def _build_quota_should_run_payload(
             prepared.item, selected_todo, project_asset=prepared.project_asset,
             captured_local_workspace=prepared.captured_local_workspace,
         )
+    unbound = not (prepared.receipt_bound_todo_id or prepared.requested_action_todo_id)
+    lease_turn = turn_instance_id if turn_instance_id is not None else execution_turn_instance_id
     apply_selected_todo_execution_preparation(
         payload,
         runtime_root=_interaction_runtime_root(runtime_root, prepared.status_payload),
@@ -1525,6 +1524,11 @@ def _build_quota_should_run_payload(
             else None
         ),
         receipt_bound=prepared.receipt_bound_todo_id is not None,
+        unbound_turn_instance_id=lease_turn if unbound else None,
+        unbound_preview=(
+            unbound and lease_turn is None
+            and (quota_preview or prepared.resolved_scheduler_context.turn_driver_owned)
+        ),
     )
     _attach_automation_cadence_readback(
         payload,

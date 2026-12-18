@@ -685,6 +685,7 @@ test('S4 attach/create fail-closed security probes (PROBE_A & PROBE_B): rejects 
         { id: 'goal-readonly', repo: realRepoA },
         { id: 'goal-writable', repo: realRepoA },
         { id: 'goal-stopped', repo: realRepoA },
+        { id: 'goal-late-stop', repo: realRepoA, status: 'active', activation_state: 'stopped' },
         { id: 'goal-deleted', repo: realRepoA },
         { id: 'goal-repo-b', repo: realRepoB },
       ],
@@ -702,6 +703,7 @@ test('S4 attach/create fail-closed security probes (PROBE_A & PROBE_B): rejects 
             goals: [
               { id: 'goal-readonly', display_name: 'Read-only Goal', status: 'active', activation_state: 'active' },
               { id: 'goal-writable', display_name: 'Writable Goal', status: 'active', activation_state: 'active' },
+              { id: 'goal-late-stop', status: 'active', activation_state: 'active' },
               { id: 'goal-stopped', display_name: 'Stopped Goal', status: 'active', activation_state: 'stopped' },
               { id: 'goal-deleted', display_name: 'Deleted Goal', status: 'deleted', activation_state: 'deleted' },
               { id: 'goal-repo-b', display_name: 'Repo B Goal', status: 'active', activation_state: 'active' },
@@ -850,6 +852,13 @@ test('S4 attach/create fail-closed security probes (PROBE_A & PROBE_B): rejects 
       (err: any) => err.status === 409 && err.details?.code === 'workspace_mismatch',
     );
     assert.equal(loopx.binding(targetRepoBThread.id), null);
+
+    // Status was active, but the registry read for this same workspace already saw Stop.
+    await assert.rejects(
+      loopx.attachExistingThreadToGoal({ goalId: 'goal-late-stop', threadId: targetCodexThread.id, agent: 'codex' }),
+      (err: any) => err.status === 409 && err.details?.code === 'goal_not_active',
+    );
+    assert.equal(loopx.binding(targetCodexThread.id), null);
 
     // PROBE_B: Stopped and deleted Goals MUST be rejected with 409 goal_not_active!
     await assert.rejects(

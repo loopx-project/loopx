@@ -10,7 +10,12 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from .assembler import DecisionContextAssembly
-from .profile import DecisionContextProfile
+from .profile import (
+    DecisionContextProfile,
+    expand_decision_context_path,
+    read_bounded_json_object,
+    read_bounded_regular_file_bytes,
+)
 
 
 DECISION_PENDING_SETTLEMENT_SCHEMA_VERSION = (
@@ -25,15 +30,20 @@ def load_private_decision_cursors(
 ) -> dict[str, str]:
     """Load private cursors without projecting their values into public output."""
 
-    if path is None or not path.expanduser().exists():
+    if path is None:
         return {}
+    expanded = expand_decision_context_path(
+        path, label="decision-context cursor state"
+    )
     try:
-        with path.expanduser().open(encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
+        expanded.lstat()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
         raise ValueError("decision-context cursor state is unavailable") from exc
-    if not isinstance(payload, Mapping):
-        raise ValueError("decision-context cursor state must be an object")
+    payload = read_bounded_json_object(
+        expanded, label="decision-context cursor state"
+    )
 
     source_ids = {source.source_id for source in profile.sources}
     unexpected = sorted(str(key) for key in payload if str(key) not in source_ids)
@@ -52,10 +62,9 @@ def load_private_decision_cursors(
 
 
 def private_file_digest(path: Path) -> str:
-    try:
-        payload = path.expanduser().read_bytes()
-    except OSError as exc:
-        raise ValueError("decision-context private state is unavailable") from exc
+    payload = read_bounded_regular_file_bytes(
+        path, label="decision-context private state"
+    )
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -91,13 +100,9 @@ def load_private_pending_decision_settlement(
 ) -> DecisionContextAssembly:
     """Reload a private pending settlement without exposing cursor values."""
 
-    try:
-        with path.expanduser().open(encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError("decision-context pending settlement is unavailable") from exc
-    if not isinstance(payload, Mapping):
-        raise ValueError("decision-context pending settlement must be an object")
+    payload = read_bounded_json_object(
+        path, label="decision-context pending settlement"
+    )
     allowed = {
         "schema_version",
         "assembly",
@@ -156,7 +161,9 @@ def _write_private_json_atomic(
     path: Path,
     payload: Mapping[str, object],
 ) -> None:
-    destination = path.expanduser()
+    destination = expand_decision_context_path(
+        path, label="decision-context private state"
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{destination.name}.",

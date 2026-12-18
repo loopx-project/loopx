@@ -17,6 +17,14 @@ import type { LoopxCli } from './status.js';
 
 const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 
+// Allow an omitted ok. An explicit success conflicts with a non-delivery claim.
+function preparationNotDelivered(body: unknown): boolean {
+  return typeof body === 'object' && body !== null
+    && (!('ok' in body) || body.ok === false)
+    && 'turn_replay_safe' in body && body.turn_replay_safe === true
+    && 'delivery_state' in body && body.delivery_state === 'not_delivered';
+}
+
 /** Preserve presentation IDs across rereads. Only the current turn can prove adoption. */
 function nextReading(checkpoint: HandoffCheckpoint): HandoffCheckpoint {
   const prior = checkpoint.priorPreparationTurnIds ?? [];
@@ -260,12 +268,9 @@ export class AgentHandoff {
             turnId = await this.core.submit(checkpoint, command, guardReading ? stamp : undefined);
           } catch (err) {
             // A retry refusal cannot disprove a previous delivery with the same client ID.
-            const body = err instanceof CoreError ? err.body : null;
-            if (firstAttempt && body && typeof body === 'object'
-              && 'turn_replay_safe' in body && body.turn_replay_safe === true
-              && 'delivery_state' in body && body.delivery_state === 'not_delivered') {
+            if (firstAttempt && err instanceof CoreError && preparationNotDelivered(err.body)) {
               save({ ...checkpoint, promptDigest: undefined, receiverUpdatedAt: previousStamp });
-              requireHandoff(!guardReading || !(err instanceof CoreError) || err.status !== 409, 'changed');
+              requireHandoff(!guardReading || err.status !== 409, 'changed');
             }
             throw err;
           }
@@ -295,7 +300,8 @@ export class AgentHandoff {
         if (stamp?.trim() && !checkpoint.receiverUpdatedAt) checkpoint = save({ ...checkpoint, receiverUpdatedAt: stamp });
         const guarded = await this.core.prepare(checkpoint);
         if (destination) {
-          requireHandoff(guarded && !view.native.continuation_paused, 'prepare');
+          requireHandoff(guarded, 'launch_guard');
+          requireHandoff(!view.native.continuation_paused, 'prepare');
           await this.preflight(manager, (await this.core.options(origin.goalId)).destinations, destination);
         }
         if (guarded || checkpoint.guardLaunch) {

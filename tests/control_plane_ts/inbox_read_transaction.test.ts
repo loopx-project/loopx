@@ -563,6 +563,14 @@ for (const profile of ["legacy", "exact"] as const) {
         ...(n ? {result_key: key(n), previous_result_key: key(n - 1), update_id: "evidence-" + n} : {})}));
       confirmDelivery(n);
     }
+    const card = await f.call("receipt_states", {rows: [row], include_return_statuses: true});
+    const latest = (card.items as JsonObject[])[0];
+    assert.equal(latest.latest_result_key, key(3));
+    assert.deepEqual(latest.remaining_work, remaining_work);
+    const statuses = (card.return_items as JsonObject[][])[0];
+    assert.deepEqual(statuses.map(r => r.result_key ?? r.phase), [key(0), key(1), key(2), key(3)]);
+    assert.ok(statuses.every(r => r.status === "delivered" && !("text" in r) && !("remaining_work" in r)));
+    assert.equal(card.agenda_items, undefined);
     const original = sourceBytes(replies);
     const pending = (await f.call("pending")).result as JsonObject;
     assert.deepEqual((pending.items as JsonObject[])[0].remaining_work, remaining_work);

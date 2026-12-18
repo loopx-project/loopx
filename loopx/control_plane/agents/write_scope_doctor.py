@@ -76,9 +76,11 @@ def build_autonomous_write_scope_doctor_check(
     runtime_root: Path,
 ) -> dict[str, object] | None:
     """Detect active Goals where ``coordination.write_scope=[]`` silently downgrades autonomous implement Turns."""
-    if registry_path is None or not registry_path.is_file():
+    if registry_path is None:
         return None
     try:
+        if not registry_path.is_file():
+            return None
         registry = load_registry(registry_path)
     except Exception:
         return None

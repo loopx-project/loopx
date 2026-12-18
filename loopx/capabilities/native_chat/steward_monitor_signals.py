@@ -20,9 +20,10 @@ from .steward_monitor_turns import (
     StewardNativeCommandFn,
     StewardReadTodosFn,
     StewardReleaseLeaseFn,
+    StewardTodoRecord,
     _coerce_dict,
+    advancement_turn_id,
     is_exhausted_zero_write_followup_todo,
-    is_terminal_rearmable_followup_todo,
     read_steward_monitor_scope,
     steward_monitor_snapshot_path,
 )
@@ -44,12 +45,14 @@ def _github_repo_slug(task_repository: object) -> str | None:
 
 
 def _signal_scope_uses_stalled_age(signal_scope: Mapping[str, object] | None) -> bool:
-    """Return True when signal_scope filters PRs by positive min_stalled_hours."""
+    """Request complete comment evidence for either normalized age filter."""
     if not isinstance(signal_scope, Mapping):
         return False
     pr_filter = signal_scope.get("pr_filter")
     if not isinstance(pr_filter, Mapping):
         return False
+    if isinstance(pr_filter.get("min_stalled_hours_by_verdict"), Mapping):
+        return True
     min_stalled_hours = pr_filter.get("min_stalled_hours")
     return (
         isinstance(min_stalled_hours, (int, float))
@@ -539,32 +542,36 @@ def rearm_exhausted_followup_if_needed(
     run_command: StewardNativeCommandFn = native_command,
     allow_terminal_rearm: bool = False,
 ) -> bool:
-    """Touch an exhausted zero-write (or reconciled terminal zero-write on new signal/manual run) follow-up Todo so later monitor ticks re-dispatch."""
-    followup_key = f"{FOLLOWUP_TARGET_PREFIX}{monitor_todo['todo_id']}"
-    followup = next(
-        (
-            row
-            for row in read_todos(actor)
+    """Re-arm the same proven zero-write attempt under its current task lease."""
+    monitor_id = monitor_todo["todo_id"]
+    followup_key = f"{FOLLOWUP_TARGET_PREFIX}{monitor_id}"
+
+    def open_followup() -> StewardTodoRecord | None:
+        matches = [
+            row for row in read_todos(actor)
             if row.get("target_key") == followup_key and row.get("status") == "open"
-        ),
-        None,
-    )
+        ]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        if (
+            row.get("task_class") != "advancement_task"
+            or row.get("claimed_by") != actor["agent_id"]
+            or row.get("unblocks_todo_id") != monitor_id
+        ):
+            return None
+        return row
+
+    followup = open_followup()
     if followup is None:
         return False
+    checked_attempt = advancement_turn_id(followup)
     journal_root, journal_root_failed = resolve_followup_journal_runtime_root(controller, actor)
     if journal_root_failed:
         return False
-    eligible = is_exhausted_zero_write_followup_todo(
-        controller.store, actor, followup, runtime_root=journal_root
-    )
-    if not eligible and allow_terminal_rearm:
-        eligible = is_terminal_rearmable_followup_todo(
-            controller.store,
-            actor,
-            followup,
-            runtime_root=journal_root,
-        )
-    if not eligible:
+    if not is_exhausted_zero_write_followup_todo(
+        controller.store, actor, followup, runtime_root=journal_root, allow_terminal_rearm=allow_terminal_rearm,
+    ):
         return False
     rearm_key = f"rearm-followup.{poll_turn_instance_id}"
     rearm_note = f"rearm-followup:{poll_turn_instance_id}"
@@ -577,6 +584,11 @@ def rearm_exhausted_followup_if_needed(
         if not isinstance(raw_lease, Mapping):
             raise ValueError("followup task lease unavailable")
         lease = _coerce_dict(raw_lease)
+        # Acquisition fences future writers, but another poll may already have
+        # replaced our attempt between the evidence check and this lease.
+        current = open_followup()
+        if current is None or advancement_turn_id(current) != checked_attempt:
+            return False
         run_command(
             controller,
             [
@@ -589,7 +601,7 @@ def rearm_exhausted_followup_if_needed(
                 "--agent-id",
                 str(actor["agent_id"]),
                 "--todo-id",
-                followup["todo_id"],
+                current["todo_id"],
                 "--update-operation-id",
                 rearm_key,
                 "--note",

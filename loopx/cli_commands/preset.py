@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 
+from ..command_invocation import validate_cli_bin
 from ..presets import (
     PRESET_IDS,
+    PRESET_PICKER_SCHEMA_VERSION,
     build_beginner_preset_packet,
     render_beginner_preset_markdown,
 )
@@ -16,6 +18,28 @@ PrintPayload = Callable[
 ]
 FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
+
+
+def _require_non_empty_single_line(value: object, flag: str) -> str:
+    text = str(value)
+    if not text.strip():
+        raise ValueError(f"{flag} must not be empty")
+    if any(ord(ch) < 32 for ch in text):
+        raise ValueError(f"{flag} must not contain control characters")
+    return text
+
+
+def _render_preset_markdown(payload: dict[str, object]) -> str:
+    if payload.get("ok") is False and payload.get("error"):
+        return "\n".join(
+            [
+                "# LoopX beginner preset picker",
+                "",
+                "- ok: `False`",
+                f"- error: {payload['error']}",
+            ]
+        )
+    return render_beginner_preset_markdown(payload)
 
 
 def _add_preset_runtime_args(parser: argparse.ArgumentParser) -> None:
@@ -47,7 +71,7 @@ def _add_preset_runtime_args(parser: argparse.ArgumentParser) -> None:
 
 
 def register_preset_commands(
-    subparsers: argparse._SubParsersAction,
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
     preset_parser = subparsers.add_parser(
@@ -84,13 +108,27 @@ def handle_preset_command(
 ) -> int | None:
     if args.command != "preset":
         return None
-    payload = build_beginner_preset_packet(
-        preset_id=getattr(args, "preset_id", None),
-        cli_bin=args.cli_bin,
-        project=args.project,
-        goal_id=args.goal_id,
-        agent_id=args.agent_id,
-        agent_scope=args.agent_scope,
-    )
-    print_payload(payload, output_format(args), render_beginner_preset_markdown)
-    return 0
+    try:
+        cli_bin = validate_cli_bin(str(args.cli_bin))
+        project = _require_non_empty_single_line(args.project, "--project")
+        goal_id = _require_non_empty_single_line(args.goal_id, "--goal-id")
+        agent_id = _require_non_empty_single_line(args.agent_id, "--agent-id")
+        agent_scope = _require_non_empty_single_line(
+            args.agent_scope, "--agent-scope"
+        )
+        payload = build_beginner_preset_packet(
+            preset_id=getattr(args, "preset_id", None),
+            cli_bin=cli_bin,
+            project=project,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            agent_scope=agent_scope,
+        )
+    except ValueError as exc:
+        payload = {
+            "ok": False,
+            "schema_version": PRESET_PICKER_SCHEMA_VERSION,
+            "error": str(exc),
+        }
+    print_payload(payload, output_format(args), _render_preset_markdown)
+    return 0 if payload.get("ok") is True else 1

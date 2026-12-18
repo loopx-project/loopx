@@ -1367,7 +1367,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
     assert recorded_isolated_flags and all(flag is True for flag in recorded_isolated_flags)
 
 
-@pytest.mark.parametrize("conflict_at", ["held", "acquire", "update", "release"])
+@pytest.mark.parametrize("conflict_at", ["held", "acquire", "update", "release", "replaced"])
 def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     steward, tmp_path, monkeypatch, conflict_at,
 ) -> None:
@@ -1521,6 +1521,42 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     # Use the real lease owner at each boundary of the child transition.
     native = monitor_mod.native_command
     route = ["--goal-id", actor["goal_id"], "--todo-id", adv_todo["todo_id"]]
+    if conflict_at == "replaced":
+        # An earlier poll checked A. Before it can acquire the lease another poll
+        # advances the same Todo to B, whose host result is unknown after restart.
+        acquire = monitor._acquire
+        newer = {}
+        source = {"todo_id": monitor_todo_id}
+
+        def acquire_after_replacement(*args):
+            monkeypatch.setattr(monitor, "_acquire", acquire)
+            assert monitor._rearm_exhausted_followup_if_needed(actor, source, "fast-poll")
+            newer.update(_current_followup())
+            new_attempt = advancement_turn_id(newer)
+            assert new_attempt != base_token
+            interrupted = store.accept_managed_turn(
+                sid, client_turn_id=native_steward_client_id(actor, new_attempt),
+                message="Advance the same follow-up.", origin="native_loopx", loopx_execution=True,
+                loopx_request={**failed_turn["loopx_request"], "turn_instance_id": new_attempt},
+            ).turn
+            store.update_turn(sid, interrupted["turn_id"], status="failed", error_code="server_restarted",
+                              completed_at=aged_completed)
+            store.release_active_turn(sid, interrupted["turn_id"], last_activity_at=aged_completed,
+                                      last_error_code="server_restarted")
+            assert not monitor._rearm_exhausted_followup_if_needed(actor, source, "fresh-poll")
+            assert resolve_advancement_turn_id(store, actor, newer) is None
+            return acquire(*args)
+
+        monkeypatch.setattr(monitor, "_acquire", acquire_after_replacement)
+        assert not monitor._rearm_exhausted_followup_if_needed(actor, source, "slow-poll")
+        current = _current_followup()
+        assert current["note"] == newer["note"]
+        assert advancement_turn_id(current) == advancement_turn_id(newer)
+        assert resolve_advancement_turn_id(store, actor, current) is None
+        held = acquire(actor, current, "verify-release")["lease"]
+        monitor._release(actor, current, held)
+        return
+
     held = None
     if conflict_at == "held":
         held = monitor._acquire(actor, adv_todo, "busy-followup")["lease"]

@@ -39,6 +39,33 @@ test('Claude gateway discovery reads account settings and capabilities without s
   assert.equal((await adapter.models(true)).length, 5, 'refresh discovers a new visible model');
 });
 
+test('Claude gateway discovery keeps a model ID in sight when the display name differs from it', async t => {
+  const gateway = await modelGateway();
+  t.after(() => gateway.close());
+  const configDir = mkdtempSync(join(tmpdir(), 'loochat-gateway-full-name-'));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  gateway.state.models = [
+    { id: 'claude-gpt-5-6-sol', display_name: 'Gateway GPT 5.6' },
+    { id: 'relay/claude-gpt-5-6', display_name: 'Gateway GPT 5.6' },
+    { id: 'claude-opus-4-8' },
+    { id: 'claude-haiku-4-5', display_name: '   ' },
+  ];
+  writeFileSync(join(configDir, 'settings.json'), JSON.stringify({
+    env: { ANTHROPIC_BASE_URL: gateway.url, ANTHROPIC_AUTH_TOKEN: 'gateway-test-token', CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '1' },
+    model: 'claude-gpt-5-6-sol',
+  }));
+  const adapter = new ClaudeAcpAdapter(['nonexistent-acp-for-gateway-test'], { CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_BASE_URL: 'http://127.0.0.1:1' });
+  const models = await adapter.models();
+  // Two rows can carry one display name, and a name can stand for another model than it spells.
+  assert.deepEqual(models.map(m => [m.label, m.fullName ?? null]), [
+    ['Gateway GPT 5.6', 'claude-gpt-5-6-sol'],
+    ['Gateway GPT 5.6', 'relay/claude-gpt-5-6'],
+    ['claude-opus-4-8', null],
+    ['claude-haiku-4-5', null],
+  ]);
+  assert.equal(models[0].isDefault, true);
+});
+
 test('Claude gateway discovery preserves the gateway catalog and order while hiding routing groups', async t => {
   const ferryHome = mkdtempSync(join(tmpdir(), 'loochat-gateway-no-ferry-'));
   t.after(() => rmSync(ferryHome, { recursive: true, force: true }));

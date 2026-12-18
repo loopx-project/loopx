@@ -54,6 +54,7 @@ from ..capabilities.native_chat.steward_managed_mode import (
 )
 from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
+from .ark_ma_reattach import ark_ma_reattach_target
 from ..chat_agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
@@ -545,6 +546,7 @@ class ChatSessionLifecycleMixin:
         loopx_tools: bool = False,
         check_preparation: bool = False,
         managed_read_default: bool = False,
+        managed_agent_id: str | None = None,
         executor_model: Mapping[str, str | None] | None = None,
         project_context: dict[str, str] | None = None,
         agent_config: dict[str, str] | None = None,
@@ -647,7 +649,10 @@ class ChatSessionLifecycleMixin:
                 work_dir=work_dir,
                 resume_thread_id=resume_thread_id,
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
+                managed_agent_id=managed_agent_id,
+                runtime_root=self.coordination_runtime_root,
                 timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 600.0,
+                tool_receipt_dir=self.store.root / "ark-ma-tool-receipts",
             )
         endpoint = self.endpoint_registry.get(agent_id)
         if endpoint is not None:
@@ -929,6 +934,7 @@ class ChatSessionLifecycleMixin:
                 project_coordination=conversation_scope(selected_scope)["kind"] == "owner_goal",
                 check_preparation=managed_agent_id is not None,
                 managed_read_default=managed_agent_id is not None,
+                managed_agent_id=managed_agent_id,
                 manager_runtime=manager_runtime,
                 project_context=project_context,
                 executor_model=alloc.manager_executor_model(manager_executor_allocation),
@@ -1361,6 +1367,11 @@ class ChatSessionLifecycleMixin:
                 project_coordination=conversation_scope(session)["kind"] == "owner_goal",
                 loopx_tools=session.get("loopx_tools") is True,
                 managed_read_default=session.get("managed_agent_id") is not None,
+                managed_agent_id=(
+                    str(session["managed_agent_id"])
+                    if isinstance(session.get("managed_agent_id"), str) and session.get("managed_agent_id")
+                    else None
+                ),
                 executor_model=executor_model,
                 manager_runtime=manager_runtime, project_context=session.get("project_context"),
                 agent_config=agent_config or None,
@@ -1562,6 +1573,7 @@ class ChatSessionLifecycleMixin:
                     adapter_healthy
                     or _has_unconfirmed_oar_abort_turn(current, active)
                     or self._has_live_turn_worker(session, active)
+                    or (ark_ma_reattach_target(self, session, active) is not None)
                 )
             with goal_commit():
                 session, active_turn_preserved = self.store.prepare_managed_session_resume(

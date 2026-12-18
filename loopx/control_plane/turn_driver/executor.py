@@ -12,6 +12,7 @@ from typing import Any
 
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_file_lock
+from ...hosts.errors import CodexChatAgentError
 from ..effect_runtime import EffectRuntimeConflict
 from ..quota.spend_commit import QuotaRunIndexConflict
 from ..effect_program import (
@@ -81,6 +82,7 @@ from .host_binding import (
 from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
+    classify_host_runner_exception,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
 )
@@ -741,7 +743,7 @@ def _run_task_validator(
         except ValueError:
             return _task_validation_receipt(
                 status="inconclusive",
-                validator_kind="callback",
+                validator_kind="command" if value.get("validator_kind") == "command" else "callback",
                 summary="independent reward memory reflection validation is invalid",
                 recovery_kind=LoopXTurnResultKind.REPAIR_REQUIRED.value,
             )
@@ -847,8 +849,16 @@ def _run_host_runner(
         }
     except FirstPartyHostRuntimeRejected:
         raise
+    except CodexChatAgentError as exc:  # typed by the adapter; its text stays behind this boundary
+        return {"ok": False, "reason": "CodexChatAgentError:" + exc.error_code, "returncode": None, "error_code": exc.error_code}
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
-        return {"ok": False, "reason": type(exc).__name__, "returncode": None}
+        reason, failure_kind = classify_host_runner_exception(exc)
+        return {
+            "ok": False,
+            "reason": reason,
+            "returncode": None,
+            "failure_kind": failure_kind,
+        }
     if not isinstance(value, dict):
         return {"ok": False, "reason": "built-in host result must be one JSON object"}
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(
@@ -1063,6 +1073,8 @@ def _host_result_stage(
             terminal = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
             if rejected_launch is not None:
                 terminal["error_code"] = rejected_launch
+            elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
+                terminal["error_code"] = host_observation["error_code"]
             return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):
@@ -1072,15 +1084,46 @@ def _host_result_stage(
         completed_phases = list(TRANSACTION_PHASES[:2])
 
     recorded_plan = journal.get("plan")
+    validation_plan = recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan
     if checked_role_receipt is not None and result == checked_role_receipt[0]:
         validation = checked_role_receipt[1]
     else:
         validation = validate_loopx_turn_host_result(
-            recorded_plan if from_journal and isinstance(recorded_plan, Mapping) else plan,
+            validation_plan,
             result or {},
             completion_lifecycle_configured=completion_lifecycle_configured,
             from_journal=from_journal,
         )
+    if (
+        not validation.get("ok")
+        and not from_journal
+        and isinstance(host_runner, LocalChatHostRunner)
+        and host_runner.remediate_contract is not None
+        and isinstance(result, Mapping)
+    ):
+        remediation = host_result_contract_retry_remediation({
+            "plan": validation_plan,
+            "validation_stage": "host_result_contract",
+            "reason": "; ".join(validation.get("errors") or ["host result validation failed"]),
+        })
+        if remediation:
+            try:
+                remediated = host_runner.remediate_contract(request, result, remediation)
+            except Exception:  # noqa: BLE001 - fail closed to original contract failure
+                remediated = None
+            if (
+                isinstance(remediated, Mapping)
+                and remediated.get("turn_key") == result.get("turn_key")
+            ):
+                revalidated = validate_loopx_turn_host_result(
+                    validation_plan,
+                    remediated,
+                    completion_lifecycle_configured=completion_lifecycle_configured,
+                    from_journal=False,
+                )
+                if revalidated.get("ok"):
+                    result = dict(remediated)
+                    validation = revalidated
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
@@ -1748,7 +1791,8 @@ def run_loopx_turn_once(
             if recorded_plan is not None:
                 # Recovery uses the recorded source through Host dispatch,
                 # cached-result validation and settlement.
-                plan, request = recorded_plan, request_builder.recorded(recorded_plan, stopped=journal.get("status") == "stopped")
+                plan = recorded_plan
+                request = request_builder.recorded(recorded_plan, journal_status=journal.get("status"))
             elif request is None:
                 request = build_loopx_turn_host_request(plan)
             agent_id = effective_turn_agent_id(plan, settlement_lineage)

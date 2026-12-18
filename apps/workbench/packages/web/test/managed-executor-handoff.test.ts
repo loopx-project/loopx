@@ -3,6 +3,8 @@ import test, { type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create } from 'react-test-renderer';
 import { HandoffChoice } from '../src/components/HandoffPicker';
+import { AgentHandoffDialog } from '../src/components/AgentHandoffDialog';
+import type { Thread } from '../src/api';
 import { Dialog } from '../src/components/Dialog';
 import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview } from '../src/components/ManagedExecutorHandoff';
 import { setLoopxHostId } from '../src/loopx/host-url';
@@ -49,9 +51,10 @@ function deferredReply() {
 test('only local owner views discover a ready Codex handoff, dropping late results on session change', async ctx => {
   const probes: AbortSignal[] = [];
   const pending = deferredReply();
+  const next = deferredReply();
   ctx.mock.method(globalThis, 'fetch', (_: string, init: RequestInit) => {
     probes.push(init.signal!);
-    return pending.promise;
+    return probes.length === 1 ? pending.promise : next.promise;
   });
   const view = (owner: boolean, row = source) => React.createElement(ManagedHandoffOwner.Provider, { value: owner },
     React.createElement(ManagedExecutorHandoff, { source: row, token: 'test', blocked: false, onPending() {}, onRead: () => assert.fail('no active handoff') }));
@@ -68,6 +71,8 @@ test('only local owner views discover a ready Codex handoff, dropping late resul
   });
   assert.equal(probes[0].aborted, true);
   assert.equal(ui.toJSON(), null);
+  await act(async () => next.resolve(Response.json({ ok: true, adapters: [codex, adapter] })));
+  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
   act(() => ui.unmount());
 });
 
@@ -153,11 +158,94 @@ async function review(ctx: TestContext) {
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.minimum')));
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.full')));
   const picker = ui.root.findByType(HandoffChoice).props;
-  assert.deepEqual(picker.items.map((x: { label: string }) => x.label), ['Carbon · medium', 'Carbon · high', 'fixed']);
-  act(() => picker.onChange(picker.items[1].id));
+  assert.deepEqual(picker.items.map((x: { label: string }) => x.label), ['Carbon', 'fixed']);
+  act(() => picker.onChange('carbon'));
+  assert.equal(ui.root.findByProps({ role: 'group', 'aria-label': t('teams.effort') })
+    .findByProps({ 'aria-pressed': true }).children.join(''), 'high');
   assert.equal(dialog().confirmDisabled, false);
   return { ui, dialog, view, posts, pending, onRead };
 }
+
+test('switching targets drops the old model, supports a catalog retry and keeps compatible effort', async ctx => {
+  let attempts = 0;
+  const other = { ...destination, id: 'other', label: 'Other' };
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === '/api/loopx/capabilities') return Response.json({ agents: [destination, other].map(({ id }) => ({
+      agent: id, goalAgentId: id, available: true, reviewedLaunch: { executorId: id },
+    })) });
+    if (url === '/api/agents/other/models?refresh=1') return Response.json([{ id: 'fixed' }]);
+    assert.equal(url, '/api/agents/agy-cli/models?refresh=1');
+    if (++attempts === 1) throw new Error('disconnected');
+    return Response.json([{ id: 'neon', efforts: ['low', 'medium', 'high'] }, { id: 'carbon', efforts: ['low', 'high'] }]);
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(ManagedHandoffReview, {
+    source: { ...source, effort: 'medium' }, token: 'test', blocked: false, destinations: [destination, other],
+    continuation: '12 h', onPending() {}, onRead: () => assert.fail('unexpected transfer'), close: assert.fail,
+  })); });
+  const click = (label: string) => act(async () => {
+    ui.root.find(node => node.type === 'button' && node.children.join('') === label).props.onClick();
+  });
+  const dialog = () => ui.root.findByType(Dialog).props;
+  const model = () => ui.root.findByType(HandoffChoice).props;
+  const effort = () => ui.root.findByProps({ 'aria-label': t('teams.effort'), role: 'group' })
+    .findByProps({ 'aria-pressed': true }).children.join('');
+  assert.equal(ui.root.findByProps({ className: 'handoff-schedule' }).children.join(''), '12 h');
+  assert.equal(attempts, 0);
+  await click(destination.label);
+  assert.ok(dialog().confirmDisabled);
+  await click(t('common.retry'));
+  act(() => model().onChange('neon'));
+  assert.equal(effort(), 'medium');
+  act(() => model().onChange('carbon'));
+  assert.equal(effort(), 'high');
+  assert.equal(dialog().confirmDisabled, false);
+  await click(other.label);
+  assert.equal(dialog().confirmDisabled, true);
+  assert.equal(model().value, '');
+  act(() => model().onChange('fixed'));
+  assert.equal(ui.root.findAllByProps({ 'aria-label': t('teams.effort') }).length, 0);
+  assert.equal(dialog().confirmDisabled, false);
+  act(() => ui.unmount());
+});
+
+test('attached handoff keeps verification separate from the selected receiver and its effort', async ctx => {
+  const sent: object[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url === '/api/loopx/agent-handoff/external') return Response.json({
+      agentId: 'writer', goalId: 'site', revision: 'v1', subscriptionSlots: ['secondary'],
+      models: [{ id: 'reader', label: 'Reader', efforts: ['low', 'high'] }], destinations: [destination],
+    });
+    if (url === '/api/loopx/capabilities') return Response.json({ agents: [{
+      agent: 'native', goalAgentId: destination.id, available: true, reviewedLaunch: { executorId: destination.id },
+    }] });
+    if (url === '/api/agents/native/models?refresh=1') return Response.json([{ id: 'carbon', efforts: ['medium'] }]);
+    assert.equal(url, '/api/loopx/agent-handoff/external/managed-handoff');
+    sent.push(JSON.parse(String(init.body)));
+    return Response.json({ handoff: { sessionId: 'received' } });
+  });
+  const opened = ctx.mock.fn();
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(AgentHandoffDialog, {
+    thread: { id: 'external', title: 'Proofreading' } as Thread, token: 'test', onOpen: opened, onClose: assert.fail,
+  })); });
+  const dialog = () => ui.root.findByType(Dialog).props;
+  const pick = (value: string, id: string) => ui.root.findAllByType(HandoffChoice)
+    .find(choice => choice.props.value === value)!.props.onChange(id);
+  act(() => pick('', 'secondary'));
+  await act(async () => ui.root.findByProps({ 'aria-pressed': false, children: destination.label }).props.onClick());
+  assert.equal(dialog().confirmDisabled, true);
+  assert.equal(ui.root.findByType('details').findAllByType(HandoffChoice).length, 2);
+  act(() => pick('', 'carbon'));
+  assert.equal(dialog().confirmDisabled, false);
+  assert.equal(dialog().danger, true);
+  await act(async () => { dialog().onConfirm(); });
+  assert.deepEqual(sent, [{ revision: 'v1', model: 'reader', effort: 'high', autoContinue: true,
+    subscriptionSlot: 'secondary', destination: { executor: destination.id, model: 'carbon', effort: 'medium',
+      permissionMode: 'unrestricted_explicit', confirmUnrestricted: true } }]);
+  assert.equal(opened.mock.callCount(), 1);
+  act(() => ui.unmount());
+});
 
 test('a stale review cannot submit, double click submits once and leaving ignores success', async ctx => {
   const { ui, dialog, view, posts, pending, onRead } = await review(ctx);
@@ -315,6 +403,7 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
   await act(async () => { refresh.resolve(new Response()); });
   checkDraft();
   assert.match(JSON.stringify(ui.toJSON()), /carbon/);
+  assert.match(JSON.stringify(ui.toJSON()), new RegExp(t('loopx.switch.done')));
   assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
   const send = () => ui.root.findByProps({ type: 'submit' });
   assert.equal(send().props.disabled, true);

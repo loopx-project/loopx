@@ -135,12 +135,16 @@ Each call reads one JSON object from stdin and writes one JSON object to stdout.
   `operation` and `request_id` plus `items`. Each item contains only `text` and
   `source_ref` (`sha256:` and 64 lowercase hex digits). Up to five items and
   4 KiB of serialized items may reach the model as untrusted context. The
-  status receipt omits the text. The extension call is capped at two seconds.
+  status receipt omits the text. The extension process call is capped at
+  `min(manifest timeout_seconds, 5)` seconds (deployments requiring a tighter
+  bound, such as two seconds, can lower `timeout_seconds` in the extension
+  manifest).
 * `capture` receives `{source, inbound, outbound, compacted}`. Return the same
   envelope plus `status` and `external_writes_performed` (boolean or null when
   unknown). Status is `captured`, `already_captured`, `provider_unavailable` or
-  `uncertain`. The extension call is capped at five seconds. Missing or malformed
-  responses leave the underlying Turn and settlement intact.
+  `uncertain`. The extension process call is capped at
+  `min(manifest timeout_seconds, 5)` seconds. Missing or malformed responses
+  leave the underlying Turn and settlement intact.
 
 OpenViking appends a pair in one batch, archives every third autonomous
 exchange retaining two messages, and archives interactive or explicitly
@@ -148,7 +152,10 @@ compacted exchanges with zero retained. Acceptance confirms a write or archive
 request. Extraction and index readiness are separate. A private SQLite ledger
 keeps step and identity receipts without message bodies. Lost acknowledgements
 stay uncertain pending reconciliation. Search uses a user-scoped `find` and
-checks the returned URI before reading event or entity text.
+checks the returned URI before reading event or entity text; the OpenViking
+reference provider sets an internal 4.2-second network deadline for `recall`
+(and 4.5 seconds for `capture`), which applies only to OpenViking within the
+host's five-second process ceiling.
 
 Only the [explicit preference lifecycle](../semantic_preference/README.md#explicit-agent-preferences)
 can establish, correct or retire an Agent preference. A question, suggestion

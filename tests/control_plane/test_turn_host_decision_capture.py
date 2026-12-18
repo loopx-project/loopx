@@ -2210,7 +2210,10 @@ def test_complete_planning_and_failed_recovery_share_lineage(_shared_complete_ho
         assert envelope["agent_id"] == original["agent_identity"]["agent_id"]
 
 
-def test_stopped_replay_checks_the_source_found_under_the_journal_lock(_shared_complete_host_request, tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", ["stopped", "committed"])
+def test_terminal_replay_checks_the_source_found_under_the_journal_lock(
+    _shared_complete_host_request, tmp_path, monkeypatch, status,
+):
     from copy import deepcopy
 
     from loopx.control_plane.turn_driver import executor
@@ -2218,16 +2221,16 @@ def test_stopped_replay_checks_the_source_found_under_the_journal_lock(_shared_c
 
     _, source = _shared_complete_host_request
     plan = build_loopx_turn_plan(
-        source, host="generic-cli", execution_mode="isolated-headless", turn_instance_id="stopped-replay",
+        source, host="generic-cli", execution_mode="isolated-headless", turn_instance_id=f"{status}-replay",
     )
     assert plan["schema_version"] == "loopx_turn_plan_v1"
     original = deepcopy(plan)
 
     def unexpected_effect(*_args, **_kwargs):
-        pytest.fail("A stopped replay must not invoke a host or settlement effect")
+        pytest.fail("A terminal replay must not invoke a host or settlement effect")
 
     def reject_locked_source(recorded):
-        monkeypatch.setattr(executor, "_load_journal", lambda _path: {"plan": recorded, "status": "stopped"})
+        monkeypatch.setattr(executor, "_load_journal", lambda _path: {"plan": recorded, "status": status})
         with pytest.raises((ValueError, RuntimeError), match="(complete|source|binding)"):
             executor.run_loopx_turn_once(
                 deepcopy(original), explicit_replay=True, project=tmp_path,

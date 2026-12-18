@@ -26,6 +26,10 @@ from .event_inbox import (
 from .private_json import write_private_json_atomic
 from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN, reply_parent_observations
 from .inbox_reactions import complete_lark_event_inbox_reactions
+from .joined_chat_speak_policy import (
+    consume_dynamic_joined_inbox_one_shot_grant,
+    is_dynamic_joined_inbox_outbound_allowed,
+)
 from .presentation.markdown_post import (
     lark_markdown_post_content,
     lark_markdown_preview_matches,
@@ -52,6 +56,7 @@ PublisherAttemptRecorder = Callable[[Mapping[str, str | None], Mapping[str, str]
 SourceAuthorityVerifier = Callable[[str, str, str], tuple[str | None, bool]]
 BOT_IDENTITY_VERIFY_ATTEMPTS = 3
 REPLY_RECEIPT_LEDGER_SCHEMA_VERSION = "lark_event_inbox_reply_receipt_ledger_v0"
+REPLY_RECEIPT_PURPOSE_FINAL_ANSWER = "final_answer"
 _PROVIDER_RECEIPT_PATTERN = re.compile(r"^sha256:[0-9a-f]{16,64}$")
 
 
@@ -88,6 +93,7 @@ def record_verified_reply_receipt(
     event_id: str,
     provider_receipt: str,
     reply_message_id: str | None,
+    receipt_purpose: str = REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
 ) -> bool:
     """Persist an event-bound, content-free receipt for a verified inbox reply."""
     message = str(message_id or "").strip()
@@ -99,17 +105,31 @@ def record_verified_reply_receipt(
     if not isinstance(inbox, Path) or not inbox.is_dir():
         return False
     event_ref = external_event_ref(event_id)
+    normalized_purpose = (
+        str(receipt_purpose).strip()
+        if isinstance(receipt_purpose, str) and str(receipt_purpose).strip()
+        else ""
+    )
     entry: dict[str, Any] = {
         "event_ref": event_ref,
         "provider_receipt": str(provider_receipt),
         "status": "sent_verified",
         **({"message_ref": str(reply_message_id)} if isinstance(reply_message_id, str) and reply_message_id else {}),
+        **({"receipt_purpose": normalized_purpose} if normalized_purpose else {}),
     }
     with exclusive_file_lock(inbox / ".state" / "settlement", operation="record_verified_reply_receipt"):
         ledger_path, ledger = _reply_receipt_ledger(inbox)
         receipts = dict(ledger["receipts"])
         existing = receipts.get(message)
-        if isinstance(existing, dict) and existing.get("event_ref") == event_ref and existing.get("status") == "sent_verified":
+        if (
+            isinstance(existing, dict)
+            and existing.get("event_ref") == event_ref
+            and existing.get("status") == "sent_verified"
+            and (
+                not normalized_purpose
+                or existing.get("receipt_purpose") == normalized_purpose
+            )
+        ):
             return False
         receipts[message] = entry
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,6 +213,11 @@ def read_verified_reply_receipt(
                 **(
                     {"message_ref": str(receipt["message_ref"])}
                     if isinstance(receipt.get("message_ref"), str) and receipt["message_ref"]
+                    else {}
+                ),
+                **(
+                    {"receipt_purpose": str(receipt["receipt_purpose"])}
+                    if isinstance(receipt.get("receipt_purpose"), str) and receipt["receipt_purpose"]
                     else {}
                 ),
             },
@@ -786,6 +811,16 @@ def _deliver_lark_inbox_outbound(
 
     profile = str(reply_config["sender_profile"])
     chat_id = str(reply_config["chat_id"])
+    if not is_dynamic_joined_inbox_outbound_allowed(
+        config, source_event=source_event, source_message_id=source_message_id
+    ):
+        return _result(
+            status="gate_required",
+            ok=False,
+            execute=execute,
+            receipt=None,
+            blocker="lark_inbox_reply_speak_grant_required",
+        )
     placement = reply_placement or _default_reply_placement(
         reply_config["placement_policy"],
         source_event,
@@ -1203,6 +1238,11 @@ def _deliver_lark_inbox_outbound(
         except (OSError, ValueError) as exc:
             receipt_persisted = False
             receipt_persist_error = str(exc) or exc.__class__.__name__
+    if verified and record_event_receipt and receipt_persisted is not False and source_message_id:
+        consume_dynamic_joined_inbox_one_shot_grant(
+            config,
+            source_message_id=source_message_id,
+        )
     reaction_cleanup = (
         complete_lark_event_inbox_reactions(
             project=project,
@@ -1578,7 +1618,8 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path,
                            source_event: Mapping[str, Any] | None = None,
                            provider_receipt: str | None = None,
                            reply_message_id: str | None = None,
-                           record_event_receipt: bool = False) -> dict[str, Any]:
+                           record_event_receipt: bool = False,
+                           consume_one_shot_grant: bool | None = None) -> dict[str, Any]:
     """Completion still waits for the existing reaction-cleanup owner."""
     receipt_persisted: bool | None = None
     if (
@@ -1600,6 +1641,17 @@ def _verified_reply_result(*, project: str | Path, config_path: str | Path,
             receipt_persisted = True
         except (OSError, ValueError):
             receipt_persisted = False
+    should_consume = record_event_receipt if consume_one_shot_grant is None else consume_one_shot_grant
+    if should_consume and receipt_persisted is not False and message_id:
+        resolved_config = (
+            config
+            if config is not None
+            else load_lark_event_inbox_config(project=project, config_path=config_path)
+        )
+        consume_dynamic_joined_inbox_one_shot_grant(
+            resolved_config,
+            source_message_id=message_id,
+        )
     cleanup = complete_lark_event_inbox_reactions(
         project=project,
         config_path=config_path,

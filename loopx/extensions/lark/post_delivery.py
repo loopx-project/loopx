@@ -327,6 +327,7 @@ def _complete_verified_post_batch(
         provider_receipt=str(receipt or "").strip() or None,
         reply_message_id=reply_message_id,
         record_event_receipt=should_record_receipt,
+        consume_one_shot_grant=bool(source_message_id),
     )
 
 

@@ -197,7 +197,8 @@ function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boole
       || !Array.isArray(work.triggers) || work.triggers.length !== 1
       || work.triggers[0] !== "periodic_review_due") return false;
   if (work.bound === null) {
-    return !facts.replan_execution_pending && work.requested === candidate.todo_id
+    return work.requires_separate_replan !== true
+      && !facts.replan_execution_pending && work.requested === candidate.todo_id
       && work.binding === null && work.phase === null && work.receipt_action === null;
   }
   // A normal admission awaiting its projected claim must re-enter preparation.

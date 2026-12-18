@@ -81,15 +81,27 @@ for owner in {UNRELATED_OWNERS!r}:
 
 
 @pytest.mark.parametrize(
-    "argv",
-    [["status", "--unknown-option"],
-     ["todo", "list"], ["quota", "unknown-command"], ["--format", "unknown", "status"],
-     ["delegation", "inspect", "--unknown-option"], ["turn", "run-once", "--exec"],
-     ["turn", "unknown-command"],
-     ["--reg", "fixture", "status"]],
+    ("argv", "loads_full_cli"),
+    [
+        (["status", "--unknown-option"], True),
+        (["todo", "list"], False),
+        (["quota", "unknown-command"], False),
+        (["--format", "unknown", "status"], True),
+        (["delegation", "inspect", "--unknown-option"], False),
+        (["turn", "run-once", "--exec"], False),
+        (["turn", "unknown-command"], False),
+        (["--reg", "fixture", "status"], True),
+    ],
 )
-def test_source_full_fallback_keeps_canonical_results_and_diagnostics(argv: list[str]) -> None:
-    module = run_entry("module", argv, assertions='assert "loopx.cli" in sys.modules')
+def test_source_fallback_policy_keeps_canonical_results_and_diagnostics(
+    argv: list[str], loads_full_cli: bool,
+) -> None:
+    expectation = "in" if loads_full_cli else "not in"
+    module = run_entry(
+        "module",
+        argv,
+        assertions=f'assert "loopx.cli" {expectation} sys.modules',
+    )
     console = run_entry("console", argv)
     assert (module.returncode, module.stdout, module.stderr) == (
         console.returncode, console.stdout, console.stderr

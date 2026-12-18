@@ -392,10 +392,13 @@ export async function readOriginalHistory(
   }
   if (!signal.aborted) onSession?.(observed);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
+  // Older Cores advertise only live steering, which also supports ordinary image turns.
+  const steeringImages = snapshot.session.steering_images === true;
+  const imagesEnabled = snapshot.session.input_images === true || steeringImages;
   return {
     historyPage: parseManagerHistoryPage(snapshot.message_page),
-    imagesEnabled: snapshot.session.steering_images === true,
-    messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: snapshot.session.steering_images === true }),
+    imagesEnabled, steeringImages,
+    messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: imagesEnabled }),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
     activeTurn,

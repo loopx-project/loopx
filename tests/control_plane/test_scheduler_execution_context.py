@@ -1664,3 +1664,46 @@ def test_unbound_rerun_actions_do_not_emit_executable_bare_guards() -> None:
         "rerun the typed quota_guard from the current host packet",
     ]
     assert all("quota should-run" not in action for action in actions)
+
+
+def test_unscoped_antigravity_app_scheduler_hint_omits_ack_requirement() -> None:
+    context = scheduler_execution_context_for_runtime_profile(
+        SchedulerRuntimeProfile.ANTIGRAVITY_APP
+    )
+    unscoped_payload = _active_payload()
+    unscoped_payload.pop("agent_identity", None)
+
+    apply_hint = build_scheduler_hint(
+        unscoped_payload,
+        include_detail=True,
+        scheduler_execution_context=context,
+    )
+    apply_app = apply_hint["app_automation"]
+    assert apply_app["host_surface"] == "antigravity_app"
+    assert apply_app["stateful_backoff"]["apply_needed"] is True
+    assert apply_app["stateful_backoff"]["ack_needed"] is False
+    assert apply_app["host_action"] == "update_current_heartbeat_rrule"
+    assert (
+        apply_app["host_action_contract"]
+        == "automation_update_rrule_without_quota_scheduler_ack"
+    )
+    assert "ack_hint" not in apply_app
+    assert "failure_hint" not in apply_app
+    assert apply_hint["cold_path_detail"]["execution_phase"]["ack_needed"] is False
+
+    matched_hint = build_scheduler_hint(
+        unscoped_payload,
+        include_detail=True,
+        scheduler_execution_context=context,
+        codex_app_current_rrule="FREQ=MINUTELY;INTERVAL=3",
+    )
+    matched_app = matched_hint["app_automation"]
+    assert matched_app["stateful_backoff"]["apply_needed"] is False
+    assert matched_app["stateful_backoff"]["ack_needed"] is False
+    assert matched_app["host_action"] == "none"
+    assert (
+        matched_app["host_action_contract"]
+        == "skip_automation_update_when_apply_needed_false"
+    )
+    assert "ack_hint" not in matched_app
+    assert matched_hint["cold_path_detail"]["execution_phase"]["completed"] is True

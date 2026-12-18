@@ -171,6 +171,10 @@ def test_managed_opening_recovers_only_the_index_from_the_current_quota_file(tmp
     _, warm = deliver(2)
     assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
     index["pointers"][-1] = "/work/criteria/new/review/evidence"
+    index["pointers"] = [f"/other/changed/{item}/check/evidence" for item in range(2400)]
+    # Replacing most of the pointer list makes a delta more expensive than
+    # the current indexed opening. Both paths must recover the new values.
+    check_opening("changed", "start")
     reset = check_opening(3, "compacted")
     assert first != reset
     for i, unexpected in enumerate([{"future_gate": True}, {"coverage_confirmed": True},
@@ -268,7 +272,12 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     guard = json.loads(project_host_interaction(json.dumps({"ok": True, "interaction_contract": {}})))
     vision = guard["interaction_contract"]["mcp_channel"]["vision_authoring"]
     worker_prompt, _ = prepare_codex_cli_input(req1)
-    _, _, assessment = prepare_codex_controller_input(req1)
+    dispatch, _, assessment = prepare_codex_controller_input(req1)
+    for entry in (inline_prompt, prompt1, worker_prompt, dispatch):
+        assert "todo add/update/claim/complete" in entry
+        assert "Leave the selected Todo" in entry
+        assert "todo complete" in entry and "refresh-state" in entry
+        assert "spend-slot" in entry and "scheduler ack/fail" in entry
     for delivered in (prompt1, worker_prompt, assessment):
         assert f"total <={vision['total_text_limit']}" in delivered
         patch = vision["fields"]["vision_patch"]

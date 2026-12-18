@@ -47,6 +47,32 @@ def core_python(tmp_path, wheels):
     return python
 
 
+def test_installed_doctor_rejects_changed_workspace_assets_and_recovers(core_python, wheels, tmp_path):
+    subprocess.run(["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
+                   check=True, timeout=45)
+    entry = Path(_python_json(core_python, tmp_path, """
+import json
+from loopx.dashboard_launcher import default_packaged_assets_dir
+print(json.dumps(str(default_packaged_assets_dir() / "index.html")))
+"""))
+    assert entry.resolve().is_relative_to(tmp_path.resolve())
+    original = entry.read_bytes()
+    # Replace the file instead of writing through a potential uv cache hardlink.
+    entry.unlink()
+    entry.write_bytes(original + b"<!-- changed -->")
+    command = ["--format", "json", "doctor", "--installation-only", "--deep"]
+    broken = json.loads(_run(core_python, command, tmp_path, expected=1).stdout)
+    workspace, = broken["companion_distributions"]
+    assert not broken["ok"] and not workspace["ready"]
+    assert workspace["distribution"] == "loopx-workspace"
+    assert workspace["reason"] == "invalid_chat_bundle"
+    assert f"loopx-workspace=={workspace['core_version']}" in broken["fix"]
+
+    entry.write_bytes(original)
+    restored = json.loads(_run(core_python, command, tmp_path).stdout)
+    assert restored["ok"] and restored["companion_distributions"][0]["ready"]
+
+
 def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
     core, workspace = wheels
     with ZipFile(core) as core_zip, ZipFile(workspace) as workspace_zip:

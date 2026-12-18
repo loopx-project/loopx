@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx.control_plane.todos.monitor_metadata import MonitorPollObservation
+from loopx.control_plane.todos.update_intent import MonitorPollObservation
 from loopx.todos import list_goal_todos, update_goal_todo
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from loopx.control_plane.runtime.time import parse_timestamp
@@ -75,6 +75,29 @@ def test_monitor_effect_replay_and_generation_are_locked_public_writer_semantics
     assert readback["todos"][0]["material_change_generation"] == 1
 
 
+def _creation_scope_monitor_request(expires_at: str) -> dict[str, object]:
+    return {
+        "schema_version": "todo_creation_scope_request_v0",
+        "role": "agent",
+        "goal_id": GOAL_ID,
+        "registered_agents": [AGENT_ID],
+        "intent": {"task_class": "continuous_monitor"},
+        "unblocks_todo_id_declared": False,
+        "unblocks_todo_id": None,
+        "monitor_metadata": {"expires_at": expires_at},
+    }
+
+
+def test_monitor_metadata_python_twin_and_standalone_rpc_are_retired():
+    import loopx.todos as todos_facade
+
+    repo_root = Path(__file__).resolve().parents[2]
+    assert not (repo_root / "loopx/control_plane/todos/monitor_metadata.py").exists()
+    assert not hasattr(todos_facade, "todo_monitor_metadata")
+    with pytest.raises(EffectRuntimeRejected, match="unsupported Effect runtime method"):
+        effect_runtime_result("todo.monitor_metadata.plan", {})
+
+
 @pytest.mark.parametrize("value", [
     "1970-01-01", "19700101", "1970-W01-4", "1970W014", "1970-W01", "1970W01",
     "19700101T00", "1970-01-01X0000", "1970-01-01 00:00:00", "1970-01-01T00:00z",
@@ -93,18 +116,14 @@ def test_monitor_effect_replay_and_generation_are_locked_public_writer_semantics
     "1970-01-01T12:34:56zZ", "1970-01-01T12:34:56z+08:00",
 ])
 def test_monitor_timestamp_input_matches_retained_python_iso_codec(value):
-    request = {
-        "schema_version": "loopx_todo_monitor_metadata_request_v0",
-        "role": "agent", "task_class": "continuous_monitor", "enforce_boundedness": True,
-        "metadata": {"expires_at": value},
-    }
+    request = _creation_scope_monitor_request(value)
     # The retained Python reader defines the stable cross-version wire grammar.
     if parse_timestamp(value) is None:
         with pytest.raises(EffectRuntimeRejected, match="timestamp"):
-            effect_runtime_result("todo.monitor_metadata.plan", request)
+            effect_runtime_result("todo.creation_scope.plan", request)
     else:
-        result = effect_runtime_result("todo.monitor_metadata.plan", request)
-        assert result["metadata"]["expires_at"] == value
+        result = effect_runtime_result("todo.creation_scope.plan", request)
+        assert result["monitor_metadata"]["expires_at"] == value
 
 
 @pytest.mark.parametrize("value", [
@@ -128,12 +147,11 @@ def test_monitor_timestamp_codec_is_stable_across_supported_python_versions(valu
     parsed = parse_timestamp(value)
     assert parsed is not None
     assert parsed.isoformat() == expected_utc
-    result = effect_runtime_result("todo.monitor_metadata.plan", {
-        "schema_version": "loopx_todo_monitor_metadata_request_v0",
-        "role": "agent", "task_class": "continuous_monitor", "enforce_boundedness": True,
-        "metadata": {"expires_at": value},
-    })
-    assert result["metadata"]["expires_at"] == value
+    result = effect_runtime_result(
+        "todo.creation_scope.plan",
+        _creation_scope_monitor_request(value),
+    )
+    assert result["monitor_metadata"]["expires_at"] == value
 
 
 @pytest.mark.parametrize("value", [
@@ -148,11 +166,10 @@ def test_monitor_timestamp_codec_rejects_version_specific_end_of_day():
     value = "2030-01-01T24:00:00"
     assert parse_timestamp(value) is None
     with pytest.raises(EffectRuntimeRejected, match="timestamp"):
-        effect_runtime_result("todo.monitor_metadata.plan", {
-            "schema_version": "loopx_todo_monitor_metadata_request_v0",
-            "role": "agent", "task_class": "continuous_monitor", "enforce_boundedness": True,
-            "metadata": {"expires_at": value},
-        })
+        effect_runtime_result(
+            "todo.creation_scope.plan",
+            _creation_scope_monitor_request(value),
+        )
 
 
 @pytest.mark.parametrize("date", ["1970-01-01", "19700101", "1970-W01-4"])

@@ -40,13 +40,28 @@ from .conversation_interaction import (
     steering_feedback_finalizes_reactions,
 )
 from .event_inbox import (
+    acknowledge_lark_event_inbox,
     inspect_lark_event_inbox,
     is_lark_event_inbox_processed,
     load_lark_event_inbox_config,
     read_captured_material_review_event,
 )
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN
-from .inbox_reply import CommandRunner, _default_runner
+from .inbox_reply import (
+    REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
+    CommandRunner,
+    _default_runner,
+    read_verified_reply_receipt,
+)
+from .joined_chat_speak_policy import (
+    JOINED_CHAT_WILDCARD_ROUTE,
+    consume_dynamic_joined_inbox_ack_pending,
+    is_dynamic_joined_inbox_outbound_allowed,
+    is_joined_inbox_message_idle_eligible,
+    is_joined_chat_route_key,
+    is_route_authorized_by_session,
+    list_authorized_joined_chat_routes,
+)
 from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_caption, private_message_images
 from .private_json import write_private_json_atomic
 from .routed_inbox import resolve_routed_lark_inbox_route
@@ -129,7 +144,7 @@ def _enrolled(service: Any, actor: Mapping[str, Any], route: str) -> dict[str, A
         or row.get("managed_agent_id") != actor["agent_id"]
         or row.get("goal_id") != actor["goal_id"]
         or not route
-        or route not in authorized_continuation_reply_routes(row)
+        or not is_route_authorized_by_session(route, authorized_continuation_reply_routes(row))
     ):
         raise ValueError("managed Goal continuation no longer authorizes this route")
     return row
@@ -429,6 +444,45 @@ def _resolve_route_inbox(
     return registry, runtime, goal, project, ref
 
 
+def _expand_session_reply_routes(
+    service: Any,
+    actor: Mapping[str, Any],
+    routes: tuple[str, ...] | list[str],
+) -> tuple[str, ...]:
+    """Expand any ``joined:*`` wildcard into currently authorized dynamic joined routes."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+    dynamic_keys: list[str] | None = None
+    for route in routes:
+        if route == JOINED_CHAT_WILDCARD_ROUTE:
+            if dynamic_keys is None:
+                dynamic_keys = []
+                try:
+                    registry, _ = native_goal_source(service.controller, actor["goal_id"])
+                    goal, project, _ = resolve_goal_project_route(
+                        registry_path=registry, goal_id=actor["goal_id"]
+                    )
+                    cfg = goal_inbox_config(goal, agent_id=actor["agent_id"])
+                    if cfg:
+                        dynamic_keys = [
+                            str(dyn["route_key"])
+                            for dyn in list_authorized_joined_chat_routes(
+                                project=project, config_path=cfg
+                            )
+                        ]
+                except (OSError, ValueError):
+                    dynamic_keys = []
+            for key in dynamic_keys:
+                if key not in seen:
+                    seen.add(key)
+                    expanded.append(key)
+            continue
+        if route not in seen:
+            seen.add(route)
+            expanded.append(route)
+    return tuple(expanded)
+
+
 def _running_turn_actor(
     session: Mapping[str, Any],
     turn: Mapping[str, Any],
@@ -460,6 +514,44 @@ def _running_turn_actor(
             None,
         )
     return None
+
+
+def _ack_if_verified_reply_exists(
+    *,
+    project: Path,
+    config_path: str | Path,
+    message_id: str,
+) -> bool:
+    """ACK one message on a failed/timed-out Turn strictly when a verified reply receipt exists."""
+    try:
+        inbox_cfg = load_lark_event_inbox_config(project=project, config_path=config_path)
+        observation = read_verified_reply_receipt(inbox_cfg, message_id)
+    except (OSError, ValueError, TypeError):
+        return False
+    if observation.get("status") != "sent_verified":
+        return False
+    receipt_payload = observation.get("receipt")
+    if (
+        not isinstance(receipt_payload, Mapping)
+        or receipt_payload.get("receipt_purpose") != REPLY_RECEIPT_PURPOSE_FINAL_ANSWER
+    ):
+        return False
+    try:
+        receipt = acknowledge_lark_event_inbox(
+            project=project,
+            config_path=config_path,
+            message_ids=[message_id],
+            execute=True,
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+    if receipt.get("ok") is True:
+        try:
+            consume_dynamic_joined_inbox_ack_pending(inbox_cfg, source_message_ids=[message_id])
+        except (OSError, ValueError, TypeError):
+            pass
+        return True
+    return False
 
 
 def _reconcile_existing_ingress_if_settled(
@@ -518,6 +610,49 @@ def _reconcile_existing_ingress_if_settled(
         fallback_session=session,
         runner=runner,
     )
+    target_turn = existing_turn
+    if target_turn is None and target_turn_id:
+        store = getattr(service, "store", None) or getattr(
+            getattr(service, "controller", None), "store", None
+        )
+        load_turn = getattr(store, "load_turn", None)
+        if callable(load_turn):
+            loaded = load_turn(str(actor["session_id"]), target_turn_id)
+            if isinstance(loaded, Mapping):
+                target_turn = loaded
+    if (
+        isinstance(target_turn, Mapping)
+        and str(target_turn.get("status") or "") in _FAILED_TURN_STATUSES
+        and not is_lark_event_inbox_processed(
+            project=project,
+            config_path=config_path,
+            message_id=message_id,
+        )
+    ):
+        _ack_if_verified_reply_exists(
+            project=project,
+            config_path=config_path,
+            message_id=message_id,
+        )
+
+
+def _session_live_steering_unsupported(
+    controller: Any,
+    session: Mapping[str, Any],
+    session_id: str,
+) -> tuple[Any, bool]:
+    adapter_map = getattr(controller, "adapters", None)
+    live_adapter = adapter_map.get(session_id) if isinstance(adapter_map, Mapping) else None
+    adapter_caps = (
+        live_adapter.capabilities()
+        if live_adapter is not None and hasattr(live_adapter, "capabilities")
+        else None
+    )
+    unsupported = (
+        str(session.get("adapter_kind") or "") == "ark_managed_agent"
+        or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
+    )
+    return live_adapter, unsupported
 
 
 def steer_running_inbox(
@@ -527,6 +662,7 @@ def steer_running_inbox(
     observations: dict[str, tuple[str, float, Any]],
     *,
     runner: CommandRunner | None = None,
+    queue_only: bool = False,
 ) -> None:
     """Convert fresh bound-route @mentions into native `steer_active_turn` input."""
     routes = authorized_continuation_reply_routes(session)
@@ -541,6 +677,10 @@ def steer_running_inbox(
         return
     actor, request = actor_info
     sid, tid = str(actor["session_id"]), str(turn["turn_id"])
+    if queue_only:
+        _, precheck_unsupported = _session_live_steering_unsupported(service.controller, session, sid)
+        if not precheck_unsupported:
+            return
     previous = observations.get(sid)
     tick = time.monotonic()
     if previous and previous[0] == tid and tick < previous[1]:
@@ -549,7 +689,7 @@ def steer_running_inbox(
     observations[sid] = (tid, tick + 5, prev_snapshot)
 
     route_targets: list[tuple[str, Path, Path, Mapping[str, Any], Path, str, Path, int]] = []
-    for route in routes:
+    for route in _expand_session_reply_routes(service, actor, routes):
         try:
             resolved = _resolve_route_inbox(service, actor, route)
         except (OSError, ValueError):
@@ -574,10 +714,15 @@ def steer_running_inbox(
         # Use the enrolled route's private pending projection. Old material in any
         # collector page must not crowd a new mention out of the public drain limit.
         _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
+        source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
         rows = inspect_lark_event_inbox(project=project, config_path=ref, limit=0)["items"]
         agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
         for item in rows:
             if not _live_mention(item, route, started, now):
+                continue
+            if is_joined_chat_route_key(route) and not is_dynamic_joined_inbox_outbound_allowed(
+                source_cfg, source_event=item, source_message_id=str(item.get("message_id") or "")
+            ):
                 continue
             current = _enrolled(service, actor, route)
             if current.get("active_turn_id") != tid:
@@ -585,12 +730,14 @@ def steer_running_inbox(
             if request is not None:
                 service.admit(request, turn=turn)
             else:
-                service.admit(service._request(sid, str(actor["agent_id"]), "inbox-steer"))
+                service.admit(service._request(sid, str(actor["agent_id"]), "inbox-steer"), turn=turn)
             message_id = str(item["message_id"])
             ingress = _mention_ingress_id(route, message_id)
             existing_turn = service.store.turn_for_client(sid, ingress)
             existing_receipt = service.store.steering_receipt(sid, ingress)
             if existing_turn is not None or existing_receipt is not None:
+                if queue_only:
+                    continue
                 _reconcile_existing_ingress_if_settled(
                     service,
                     delivery_root=delivery_root,
@@ -606,6 +753,11 @@ def steer_running_inbox(
                     runner=runner,
                 )
                 continue
+            live_adapter, live_steering_unsupported = _session_live_steering_unsupported(
+                service.controller, current, sid
+            )
+            if queue_only and not live_steering_unsupported:
+                continue
             emit_received_feedback(
                 project=project,
                 config_path=ref,
@@ -619,13 +771,6 @@ def steer_running_inbox(
                 message_id=message_id,
                 runner=runner,
                 fail_open=True,
-            )
-            adapter_map = getattr(service.controller, "adapters", None)
-            live_adapter = adapter_map.get(sid) if isinstance(adapter_map, Mapping) else None
-            adapter_caps = live_adapter.capabilities() if live_adapter is not None and hasattr(live_adapter, "capabilities") else None
-            live_steering_unsupported = (
-                str(current.get("adapter_kind") or "") == "ark_managed_agent"
-                or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
             )
             effective_item: Mapping[str, Any] = item
             mention_attachments: list[dict[str, Any]] | None = None
@@ -648,6 +793,18 @@ def steer_running_inbox(
                 agent_scoped=agent_scoped,
             )
             if live_steering_unsupported:
+                def _validate_enqueue_session(live_session: Mapping[str, object]) -> None:
+                    if (
+                        live_session.get("continue_goal") is not True
+                        or str(live_session.get("active_turn_id") or "") != tid
+                        or not is_route_authorized_by_session(
+                            route, authorized_continuation_reply_routes(live_session)
+                        )
+                    ):
+                        raise ValueError(
+                            "managed continuation route or active turn changed before queue commit"
+                        )
+
                 try:
                     enqueue_kwargs: dict[str, Any] = {
                         "session_id": sid,
@@ -656,6 +813,7 @@ def steer_running_inbox(
                         "work_dir": Path(str(actor.get("workspace_path") or project)),
                         "objective": "Handle a queued group mention on the bound Inbox route.",
                         "origin": "lark",
+                        "validate_session": _validate_enqueue_session,
                     }
                     if mention_attachments:
                         enqueue_kwargs["attachments"] = mention_attachments
@@ -694,11 +852,12 @@ def steer_running_inbox(
                         text=format_steering_feedback_text(action="queued"),
                         finalize_reactions=steering_feedback_finalizes_reactions(action="queued"),
                         acknowledge=False,
+                        record_event_receipt=False,
                         delivery_id=f"steer-receipt:{ingress}",
                         runner=runner,
                         fail_open=True,
                     )
-                if target_turn_id:
+                if target_turn_id and not queue_only:
                     _reconcile_turn_binding_if_terminal(
                         service.controller,
                         session_id=sid,
@@ -756,6 +915,7 @@ def steer_running_inbox(
                     text=format_steering_feedback_text(action="delivered"),
                     finalize_reactions=steering_feedback_finalizes_reactions(action="delivered"),
                     acknowledge=False,
+                    record_event_receipt=False,
                     delivery_id=f"steer-receipt:{ingress}",
                     runner=runner,
                     fail_open=True,
@@ -780,6 +940,12 @@ def deliver_idle_mention(
     runner: CommandRunner | None = None,
 ) -> dict[str, Any] | None:
     """Convert one pending bound-route @mention into a native same-session Turn."""
+    if route == JOINED_CHAT_WILDCARD_ROUTE:
+        for concrete_route in _expand_session_reply_routes(service, actor, (route,)):
+            delivered = deliver_idle_mention(service, actor, concrete_route, runner=runner)
+            if delivered is not None:
+                return delivered
+        return None
     sid = str(actor["session_id"])
     current = _enrolled(service, actor, route)
     try:
@@ -797,13 +963,20 @@ def deliver_idle_mention(
         return None
     registry, runtime, goal, project, ref = resolved
     _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
+    source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
+    is_dynamic = is_joined_chat_route_key(route)
     rows = inspect_lark_event_inbox(project=project, config_path=ref, limit=0)["items"]
     agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
     delivery_root = _managed_delivery_root(service.controller, fallback_runtime=runtime)
     for item in rows:
-        if not _idle_mention(item, route):
+        message_id = str(item.get("message_id") or "")
+        if is_dynamic:
+            if not message_id or not is_joined_inbox_message_idle_eligible(
+                source_cfg, item, route=route
+            ):
+                continue
+        elif not _idle_mention(item, route):
             continue
-        message_id = str(item["message_id"])
         ingress = _mention_ingress_id(route, message_id)
         existing_turn = service.store.turn_for_client(sid, ingress)
         existing_receipt = service.store.steering_receipt(sid, ingress)
@@ -1107,7 +1280,7 @@ def finalize_managed_inbox_mention_turn(
                 continue
             route = str(entry.get("route") or "")
             message_id = str(entry.get("message_id") or "")
-            if not route or route not in authorized_routes or not message_id:
+            if not route or not is_route_authorized_by_session(route, authorized_routes) or not message_id:
                 continue
             project = Path(str(entry.get("project") or ""))
             config_path = Path(str(entry.get("config_path") or ""))
@@ -1238,7 +1411,7 @@ def cleanup_failed_managed_inbox_mention_turn(
     turn: Mapping[str, Any],
     runner: CommandRunner | None = None,
 ) -> list[dict[str, Any]]:
-    """Clear active `OnIt` reactions on failed/interrupted Turns without ACKing."""
+    """Clear active `OnIt` reactions on failed/timed-out Turns; ACK only when a verified reply receipt exists."""
     runtime_root = _managed_delivery_root(controller)
     session_id = str(session.get("session_id") or "")
     turn_id = str(turn.get("turn_id") or "")
@@ -1279,6 +1452,11 @@ def cleanup_failed_managed_inbox_mention_turn(
                 continue
             project = Path(str(entry.get("project") or ""))
             config_path = Path(str(entry.get("config_path") or ""))
+            acked_verified_reply = _ack_if_verified_reply_exists(
+                project=project,
+                config_path=config_path,
+                message_id=message_id,
+            )
             cleanup = finalize_feedback(
                 project=project,
                 config_path=config_path,
@@ -1288,6 +1466,8 @@ def cleanup_failed_managed_inbox_mention_turn(
             )
             cleanup_ok = _reaction_cleanup_verified(cleanup)
             entry["reaction_cleanup_verified"] = cleanup_ok
+            if acked_verified_reply:
+                entry["acknowledged_verified_reply"] = True
             if cleanup_ok:
                 entry["status"] = "failed_cleaned"
             else:
@@ -1299,6 +1479,7 @@ def cleanup_failed_managed_inbox_mention_turn(
                     "route": str(entry.get("route") or ""),
                     "message_id": message_id,
                     "status": entry["status"],
+                    "acknowledged_verified_reply": acked_verified_reply,
                     "reaction_cleanup_verified": cleanup_ok,
                     "cleanup": cleanup,
                 }

@@ -154,7 +154,9 @@ class TurnChoiceRequired(ValueError):
 
     code = "action_selection_required"
 
-    def __init__(self, decision: Mapping[str, Any], turn_instance_id: str | None) -> None:
+    def __init__(
+        self, decision: Mapping[str, Any], turn_instance_id: str | None, *, automatic: bool = False,
+    ) -> None:
         self.decision = decision
         self.payload: dict[str, Any] = {"selection_required": True}
         if turn_instance_id:
@@ -164,8 +166,13 @@ class TurnChoiceRequired(ValueError):
             if (portfolio.get("schema_version") != "quota_action_portfolio_v2"
                     or not action_portfolio_requires_explicit_selection(decision)):
                 raise ValueError("Turn selection requires a current explicit-choice portfolio")
-            self.payload["action_portfolio"] = dict(portfolio)
+            # The global portfolio can include attempts this session has
+            # retained. Only a fresh automatic offer can narrow it again.
+            if not automatic:
+                self.payload["action_portfolio"] = dict(portfolio)
         super().__init__(
+            "No task was bound. The managed session must recheck available tasks before retrying."
+            if automatic else
             "Choose any currently eligible Todo. Retry with --todo-id and keep the same Turn identity."
         )
 
@@ -181,6 +188,30 @@ class TurnTodoSelectionError(ValueError):
             "Requested Turn Todo is not currently eligible; no alternate task was selected"
             + (f"; reason={reason}" if reason else "")
         )
+
+
+class TurnQuotaDecisionError(ValueError):
+    """Preserve a pre-contract Quota refusal instead of failing downstream envelope checks."""
+
+    def __init__(self, decision: Mapping[str, Any]) -> None:
+        raw_code = decision.get("error_code") or decision.get("status")
+        self.code = (
+            raw_code.strip()
+            if isinstance(raw_code, str) and raw_code.strip()
+            else "quota_decision_failed"
+        )
+        self.payload: dict[str, Any] = {
+            key: value.strip()
+            for key in ("status", "state", "recommended_action")
+            if isinstance(value := decision.get(key), str) and value.strip()
+        }
+        reason = decision.get("reason") or decision.get("error")
+        message = (
+            reason.strip()
+            if isinstance(reason, str) and reason.strip()
+            else f"quota decision failed ({self.code})"
+        )
+        super().__init__(message)
 
 
 def collect_turn_status_payload(
@@ -259,10 +290,18 @@ def _build_turn_decision(
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
             requested_action_todo_id=requested_action_todo_id,
+            requires_separate_replan=getattr(args, "requires_separate_replan", False),
             retained_action_selection_todo_id=retained_action_selection_todo_id,
             receipt_bound_todo_id=receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
             turn_instance_id=bound_turn,
+            # A fresh execution can already own the lease after adopting a
+            # claim. Its identity must not start the receipt recovery clock.
+            execution_turn_instance_id=(
+                turn_instance_id
+                if getattr(args, "turn_command", None) == "run-once" and getattr(args, "execute", False)
+                else None
+            ),
             inspect_bound_todo_as_prior=receipt_bound_todo_id is not None,
             turn_start_hook_dispatch=dict(turn_start_hook_dispatch or {}),
             turn_context_projector=turn_context_projector,
@@ -272,6 +311,10 @@ def _build_turn_decision(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             ),
         )
+        if decision.get("ok") is False and not isinstance(
+            decision.get("interaction_contract"), Mapping
+        ):
+            raise TurnQuotaDecisionError(decision)
         decision = _attach_request_settlement(decision, registry_path=registry_path,
             runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             request_subject=request_subject, turn_instance_id=turn_instance_id, goal_ref=goal_ref)
@@ -674,6 +717,7 @@ def build_fresh_envelope_for_managed_step(
 __all__ = [
     "FreshTurnDecisionOwner",
     "TURN_DECISION_ROUTE_SOURCE",
+    "TurnQuotaDecisionError",
     "build_fresh_envelope_for_managed_step",
     "build_fresh_turn_decision_owner",
     "collect_turn_status_payload",

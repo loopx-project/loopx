@@ -18,7 +18,7 @@ def main():
     from loopx.control_plane.projects.registry_codec import load_registry
     from loopx.control_plane.goals.activation import goal_is_stopped
     from loopx.hosts.codex_checkpoint import native_session_checkpoint, _complete_history
-    from loopx.control_plane.turn_driver.codex_stdio import native_checkpoint_reader
+    from loopx.extensions.codex_stdio import native_checkpoint_reader
 
     if Path(loopx.__file__).resolve() != root / "loopx/__init__.py":
         raise ValueError("Source observer imported a different kernel")

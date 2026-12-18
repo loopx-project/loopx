@@ -323,6 +323,8 @@ jobs:
           --extend-select W191
           tests
           loopx
+          scripts
+          packages
 
   kernel-contracts:
     needs: [changes, chat-bundle]

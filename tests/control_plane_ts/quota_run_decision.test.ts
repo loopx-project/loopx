@@ -12,6 +12,20 @@ for (const scenario of fixture.cases) {
   });
 }
 
+test("a separate governance validator must run before fresh periodic work", () => {
+  for (const separate of [true, false]) {
+    const result = resolveQuotaRunDecision({...fixture.base_facts, replan_required: true, replan_applies: true,
+      periodic_replan_work: {
+        requested: "chosen", bound: null, phase: null, binding: null, receipt_action: null,
+        candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
+        lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
+        requires_separate_replan: separate, replan_obligation_id: "current",
+      }});
+    assert.equal(result.normal_delivery_allowed, !separate);
+    assert.equal(result.replan_decision_allowed, separate);
+  }
+});
+
 test("periodic replan work resumes only for the same receipt obligation", () => {
   const work = {
     bound: "chosen", phase: "open", binding: "heartbeat_receipt",

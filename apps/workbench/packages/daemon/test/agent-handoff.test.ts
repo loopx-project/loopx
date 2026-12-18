@@ -69,7 +69,8 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const facts = {
     guardReading: false, readingConditions: [] as unknown[], changeReader: false,
     transfer: false, dropTransfer: false, transfers: 0, denyTransfer: false,
-    dropPreparation: '', lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
+    dropPreparation: '' as string | Record<string, unknown>,
+    lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     paused: undefined as boolean | undefined, laterTurn: false, unknownWake: false, guarded: false, conditions: [] as string[], onPrepare: undefined as (() => void) | undefined, onEnable: undefined as (() => void) | undefined,
     enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, createConflict: '', driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
   const target = { updated_at: 'verified', last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
@@ -193,7 +194,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         if (facts.dropPreparation === 'refused') {
           return res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-            error: 'Goal temporarily unavailable', turn_replay_safe: true, delivery_state: 'not_delivered',
+            ok: false, error: 'Goal temporarily unavailable', turn_replay_safe: true, delivery_state: 'not_delivered',
           }));
         }
         const turn_id = randomUUID().replaceAll('-', '');
@@ -218,6 +219,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         messages.push({ turn_id, role: 'user', text: body.message }, { turn_id, role: 'agent', text });
         if (facts.dropPreparation === 'disconnect') return res.destroy();
         if (facts.dropPreparation === 'unavailable') return res.writeHead(503).end();
+        if (typeof facts.dropPreparation === 'object') return res.writeHead(503).end(JSON.stringify(facts.dropPreparation));
         if (facts.late) append('Final copy');
         return ok({ session_id: receiver, turn_id });
       }
@@ -494,10 +496,15 @@ test('a refused preparation allows a newer source revision on the same receiver'
   assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 1, 1]);
 });
 
-for (const loss of ['disconnect', 'unavailable']) {
+for (const [loss, response] of Object.entries({
+  disconnect: 'disconnect', unavailable: 'unavailable',
+  'replay only': { ok: false, error_code: 'chat_turn_acceptance_unavailable', turn_replay_safe: true },
+  'delivery only': { ok: false, delivery_state: 'not_delivered' },
+  contradiction: { ok: true, turn_replay_safe: true, delivery_state: 'not_delivered' },
+})) {
   test('reconcile an unacknowledged preparation before replacing its client ID after restart: ' + loss, async t => {
     const { call, selection, append, manager, service, thread, deps, facts, registryGoal } = await setup(t);
-    facts.dropPreparation = loss;
+    facts.dropPreparation = response;
     const original = await selection();
     assert.equal((await call(original)).status, 502);
     const pending = service.binding(thread.id)!.handoff!;
@@ -1156,6 +1163,22 @@ for (const autoContinue of [false, true]) test('attached transfer preserves proo
   assert.deepEqual(facts.conditions, autoContinue ? ['new-stamp'] : []);
   assert.equal((await call(request)).status, 200);
   assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 1, 1, Number(autoContinue)]);
+});
+
+test('an older Core keeps the source bound and a retry reuses the same verified reader', async t => {
+  const { facts, manager, call, selection, registryGoal } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: false, paused: false });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination };
+  assert.equal((await call(request)).code, 'handoff_launch_guard');
+  assert.notEqual(registryGoal().released, true);
+  assert.deepEqual([facts.turns, facts.prepares, facts.transfers, facts.enables], [1, 1, 0, 0]);
+  // Count the replacement Core's preparation independently of the old process.
+  facts.prepares = 0;
+  facts.guarded = true;
+  const result = await call(request);
+  assert.equal(result.handoff.phase, 'completed');
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers], [1, 1, 1]);
 });
 
 test('attached handoff checks receiver consent, models and live availability before retiring the reader', async t => {

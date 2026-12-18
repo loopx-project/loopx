@@ -12,7 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
-from ...control_plane.todos.monitor_metadata import MonitorPollObservation
+from ...control_plane.todos.update_intent import MonitorPollObservation
 from ...control_plane.coordination.local_authority import LOCAL_AUTHORITY_SOURCES
 from ...control_plane.todos.provider_projection import settle_canonical_todo_projection
 from ...control_plane.work_items.task_lease import (

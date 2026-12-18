@@ -1,7 +1,7 @@
 """Execution orchestration for native Steward Turn workers."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from functools import partial
 import json
@@ -89,6 +89,65 @@ def _resolve_turn_selection_recovery(
     return original, selection_recovery
 
 
+def _remediation_raw_reply_matches_turn(
+    raw_message: str,
+    *,
+    expected_turn_key: str,
+    allow_completion: bool = False,
+) -> str | None:
+    from ...control_plane.turn_driver.host_candidate import (
+        ACCEPTED_RESULT_KINDS,
+        parse_model_json,
+    )
+
+    raw_candidate = parse_model_json(raw_message)
+    if raw_candidate is None:
+        return None
+    if "turn_key" in raw_candidate and raw_candidate.get("turn_key") != expected_turn_key:
+        return None
+    accepted_kinds = ACCEPTED_RESULT_KINDS | ({"validated_completion"} if allow_completion else set())
+    raw_kind = raw_candidate.get("result_kind")
+    if not isinstance(raw_kind, str):
+        return None
+    normalized_kind = raw_kind.strip()
+    if normalized_kind not in accepted_kinds:
+        return None
+    return normalized_kind
+
+
+def _build_queued_operator_yield_notice(
+    store: object,
+    session_id: str,
+) -> str | None:
+    """Build a public-safe yield advisory when interactive input waits behind an autonomous turn."""
+    queued_fn = getattr(store, "queued_turns", None)
+    if not callable(queued_fn):
+        return None
+    try:
+        queued = queued_fn(session_id)
+    except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+        return None
+    if not isinstance(queued, Sequence) or isinstance(queued, (str, bytes)):
+        return None
+    waiting = [
+        row
+        for row in queued
+        if isinstance(row, Mapping)
+        and str(row.get("origin") or "").strip() != "native_loopx"
+    ]
+    if not waiting:
+        return None
+    head_id = str(waiting[0].get("turn_id") or "").strip()[:8] or "pending"
+    tail_id = str(waiting[-1].get("turn_id") or "").strip()[:8] or "pending"
+    return (
+        f"[LoopX Runtime Notice] {len(waiting)} queued operator message(s) "
+        f"(queue_head={head_id}, queue_tail={tail_id}) are waiting behind this autonomous turn. "
+        "Finish or checkpoint your current atomic step cleanly within your admitted write scope "
+        "and return your structured turn result now so "
+        "the queued operator input can run promptly."
+    )
+
+
 def _finalize_candidate_and_build_result(
     host: StewardTurnHostProtocol,
     *,
@@ -116,6 +175,11 @@ def _finalize_candidate_and_build_result(
 
     candidate = parse_model_json(str(response.get("message") or ""))
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
+    if isinstance(adapter, ArkMaChatAdapter) and kernel_candidate is not None:
+        for json_field in ("agent_vision_json", "replan_successor_json", "progress_observation_json"):
+            raw_value = kernel_candidate.get(json_field)
+            if isinstance(raw_value, Mapping):
+                kernel_candidate[json_field] = json.dumps(raw_value, ensure_ascii=False, separators=(",", ":"))
     if kernel_candidate is not None and actor.get("schema_version") == "loopx_managed_session_actor_v0":
         kernel_candidate.pop("inbox_actions", None)
         kernel_candidate.pop("inbox_read", None)
@@ -652,6 +716,8 @@ def execute_steward_turn(
         )
         return todo_id
 
+    last_run_remediation_state: dict[str, object] = {}
+
     def run(native_request: Mapping[str, object], launch_scope: Callable[[], AbstractContextManager[None]]) -> dict[str, object]:
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
@@ -986,10 +1052,23 @@ def execute_steward_turn(
                 from .managed_handoff import delivered_context, previous_context
 
                 prompt = previous_context(host.store, host.store.load_session(session_id) or {}, adapter, prompt)
+            ark_ma_queue_notice = (
+                (lambda: _build_queued_operator_yield_notice(host.store, session_id))
+                if isinstance(adapter, ArkMaChatAdapter)
+                else None
+            )
             if managed_native and dispatch_governance:
-                response = as_mapping(typed_adapter.start_native_task_turn(
-                    prompt, invocation_sink, observation_policy(),
-                ))
+                if isinstance(adapter, ArkMaChatAdapter):
+                    response = as_mapping(adapter.start_native_task_turn(
+                        prompt,
+                        invocation_sink,
+                        observation_policy(),
+                        pending_queue_notice=ark_ma_queue_notice,
+                    ))
+                else:
+                    response = as_mapping(typed_adapter.start_native_task_turn(
+                        prompt, invocation_sink, observation_policy(),
+                    ))
             elif managed_todo_execution:
                 assert managed_policy is not None
                 from ...control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
@@ -1001,6 +1080,14 @@ def execute_steward_turn(
                     prompt, completed = prepare_codex_task_fold(adapter.session, native_request, prompt)
                     response = as_mapping(adapter.start_native_task_turn(
                         prompt, invocation_sink, managed_policy, on_task_completed=completed, **usage_callback,
+                    ))
+                elif isinstance(adapter, ArkMaChatAdapter):
+                    response = as_mapping(adapter.start_native_task_turn(
+                        prompt,
+                        invocation_sink,
+                        managed_policy,
+                        pending_queue_notice=ark_ma_queue_notice,
+                        **usage_callback,
                     ))
                 else:
                     response = as_mapping(typed_adapter.start_native_task_turn(
@@ -1060,6 +1147,20 @@ def execute_steward_turn(
             receivers[key] = receiver
         if managed_turn or steward_advancement:
             managed_answer = str(built.get("summary") or "")
+        last_run_remediation_state.clear()
+        if isinstance(adapter, ArkMaChatAdapter) and not report_work and not observation_only:
+            last_run_remediation_state.update(
+                {
+                    "remediated": False,
+                    "authority": authority,
+                    "dispatch_governance": dispatch_governance,
+                    "write_authorized_undeclared": write_authorized_undeclared,
+                    "managed_todo_execution": managed_todo_execution,
+                    "undeclared_task": undeclared_task,
+                    "invocation_sink": invocation_sink,
+                    "usage_callback": dict(usage_callback),
+                }
+            )
         kind = built.get("result_kind")
         if managed_native and not dispatch_governance and kind in ("user_action_required", "wait"):
             # An observation in the original Chat result, never a grant for a later task.
@@ -1078,6 +1179,107 @@ def execute_steward_turn(
             stop_answers[(built["turn_key"], kind)] = (stopped_answer, read_only)
         return built
 
+    def remediate_contract(
+        native_request: Mapping[str, object],
+        _rejected_result: Mapping[str, object],
+        remediation: str,
+        launch_scope: Callable[[], AbstractContextManager[None]],
+    ) -> dict[str, object] | None:
+        nonlocal managed_answer
+        if not isinstance(adapter, ArkMaChatAdapter) or not last_run_remediation_state:
+            return None
+        if last_run_remediation_state.get("remediated") is True:
+            return None
+        last_run_remediation_state["remediated"] = True
+        authority = as_mapping(last_run_remediation_state.get("authority"))
+        dispatch_governance = bool(last_run_remediation_state.get("dispatch_governance"))
+        write_authorized_undeclared = bool(last_run_remediation_state.get("write_authorized_undeclared"))
+        managed_todo_execution = bool(last_run_remediation_state.get("managed_todo_execution"))
+        undeclared_task = bool(last_run_remediation_state.get("undeclared_task"))
+        invocation_sink = last_run_remediation_state.get("invocation_sink")
+        usage_callback = as_dict(last_run_remediation_state.get("usage_callback"))
+        from ...control_plane.quota.execution_prompt_rules import build_structured_result_schema_rules
+
+        allow_completion = bool(
+            not dispatch_governance
+            and managed_todo_execution
+            and not undeclared_task
+            and request.get("validation_command") is not None
+        )
+        schema_rules = build_structured_result_schema_rules(
+            allow_completion=allow_completion,
+            has_execution_profile=bool(authority.get("execution_profile")),
+            include_replan_rules=dispatch_governance or bool(authority.get("replan_action_packet")),
+        )
+        reformat_prompt = (
+            "Your previous Turn result JSON failed host_result_contract validation. "
+            "Do NOT call any tools, do NOT perform new work or edits, and do NOT invent facts. "
+            "Return the COMPLETE Turn result JSON object (preserving all other valid fields, "
+            "including result_kind) with ONLY the rejected fields corrected using evidence "
+            "already verified in this turn.\n"
+            f"{remediation}\n\n"
+            f"{schema_rules}"
+        )
+        guard_owner = cast(_GuardOwnerProtocol, adapter)
+        previous_guard = guard_owner._launch_guard
+
+        @contextmanager
+        def reformat_launch() -> Iterator[None]:
+            with ExitStack() as stack:
+                if previous_guard is not None:
+                    stack.enter_context(previous_guard())
+                stack.enter_context(launch_scope())
+                yield
+
+        guard_owner._launch_guard = reformat_launch
+        try:
+            response = as_mapping(
+                adapter.start_native_task_turn(
+                    reformat_prompt,
+                    cast(Callable[[str, dict[str, object]], None] | None, invocation_sink),
+                    observation_policy(),
+                    disable_tools=True,
+                    **usage_callback,
+                )
+            )
+        finally:
+            guard_owner._launch_guard = previous_guard
+        current(None, allow_settled_self_release=True)
+        raw_kind = _remediation_raw_reply_matches_turn(
+            str(response.get("message") or ""),
+            expected_turn_key=str(native_request.get("turn_key") or ""),
+            allow_completion=allow_completion,
+        )
+        if raw_kind is None:
+            return None
+        built = _finalize_candidate_and_build_result(
+            host,
+            native_request=native_request,
+            response=response,
+            actor=actor,
+            request=request,
+            context=context,
+            adapter=adapter,
+            reports=reports,
+            governance_work=dispatch_governance,
+            report_work=False,
+            managed_turn_active=managed_todo_execution and not undeclared_task,
+            steward_advancement=steward_advancement,
+            steward_actions_state=steward_actions_state,
+            current_fn=current,
+            normalize_advancement=normalize_advancement,
+            normalize_report=normalize_report,
+        )
+        if built.get("result_kind") != raw_kind:
+            return None
+        if write_authorized_undeclared and built.get("result_kind") == "validated_completion":
+            return None
+        if managed_turn or steward_advancement:
+            managed_answer = str(built.get("summary") or "")
+        return built
+
+    setattr(run, "remediate_contract", remediate_contract)
+
     argv = [
         "turn", "run-once", "--goal-id", str(actor["goal_id"]), "--agent-id", str(actor["agent_id"]),
         "--project", str(admitted["workspace_path"]), "--host", "generic-cli", "--execute",
@@ -1092,6 +1294,9 @@ def execute_steward_turn(
         argv += ["--validation-command-json", json.dumps(request["validation_command"])]
     args = _build_selected_parser("turn").parse_args(argv)
     args.host, args.session_scope = str(request["host"]), "agent"
+    # Chat validates read-only governance separately from Todo delivery.
+    # Ask Quota for that route before claiming work or binding a receipt.
+    args.requires_separate_replan = True
     if isinstance(adapter, OarChatAdapter):
         args.oar_runtime = adapter.runtime_id
     elif args.host == "ark-managed-agent":
@@ -1102,8 +1307,16 @@ def execute_steward_turn(
             DEFAULT_ARK_MA_CLI_ENV,
             DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV,
         )
-        args.ark_ma_agent_id = os.environ.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or None
-        args.ark_ma_environment_id = os.environ.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or None
+        args.ark_ma_agent_id = (
+            adapter.ark_agent_id
+            if isinstance(adapter, ArkMaChatAdapter) and adapter.ark_agent_id
+            else (os.environ.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or None)
+        )
+        args.ark_ma_environment_id = (
+            adapter.environment_id
+            if isinstance(adapter, ArkMaChatAdapter) and adapter.environment_id
+            else (os.environ.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or None)
+        )
         args.ark_ma_base_url = os.environ.get(DEFAULT_ARK_MA_BASE_URL_ENV) or None
         args.ark_ma_cli = os.environ.get(DEFAULT_ARK_MA_CLI_ENV) or None
     if managed_native:

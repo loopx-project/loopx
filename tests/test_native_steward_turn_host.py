@@ -630,14 +630,15 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", next_todo)["todo"]["status"] == "open"
 
 
-def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch, provider):
     """Use the real Quota, Chat and settlement. The synthetic host returns an inadmissible delivery."""
     from types import SimpleNamespace
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
     from loopx.configure_goal import configure_goal
     from loopx.control_plane.runtime.time import parse_timestamp
 
-    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, "sqlite")
+    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     sid = row["session_id"]
     assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"],
@@ -711,12 +712,38 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
     assert preview()["state"] == "eligible"
     assert continuation._pending_replan(service, actor, guard, obligation) == operation + ".review.2"
 
+    # The second wait survives a lost first Chat receipt. A cold scheduler
+    # must not offer the original operation again, even past both deadlines.
+    from loopx.chat_store import ChatSessionStore
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+    path = store._turn_path(sid, done["turn_id"])
+    assert tmp_path.resolve() in path.resolve().parents
+    original_bytes = path.read_bytes()
+    path.unlink()
+    remaining = set(path.parent.glob("*.json"))
+    saved = capture.read_bytes()
+    try:
+        for _ in range(2):
+            cold = ChatSessionStore(store.root.parent, startup_maintenance=False)
+            with monkeypatch.context() as patch_store:
+                patch_store.setattr(runtime, "store", cold)
+                restarted = ManagedSessionTurn(runtime)
+                assert continuation._pending_replan(restarted, actor, guard, obligation) is None
+                assert continuation.advance_idle_session(restarted, actor) is None
+                assert continuation.continuation_status(runtime, cold.load_session(sid))["state"] == "blocked"
+            assert set(path.parent.glob("*.json")) == remaining
+            assert capture.read_bytes() == saved
+    finally:
+        path.write_bytes(original_bytes)
+    assert continuation._pending_replan(service, actor, guard, obligation) == operation + ".review.2"
+
     # A valid last wait cannot erase an earlier conflicting effect.
     changed = {**receipt, "effects": {**receipt["effects"], "state_written": True}}
     broken = {**done, "response": {"native_loopx": changed}}
     reader = store.turn_for_client
     monkeypatch.setattr(store, "turn_for_client",
-                        lambda session, client: broken if client == pending["client_turn_id"] else reader(session, client))
+                        lambda session, client, **kw: broken if client == pending["client_turn_id"] else reader(session, client, **kw))
     assert continuation._pending_replan(service, actor, guard, obligation) is None
     assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "blocked"
     assert preview()["state"] == "blocked"
@@ -1186,7 +1213,9 @@ def test_preclaimed_task_uses_its_execution_lease_at_admission(steward, tmp_path
     )
     assert created
     result = finish(runtime, accepted)["response"]["native_loopx"]
-    assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == todo_id
+    assert result.get("status") == "committed", result
+    assert result["receipt"]["lineage"]["todo_id"] == todo_id
+    assert result["quota_slot_spend_count"] == 1
     assert result["effects"]["state_written"] and result["effects"]["quota_spent"]
     assert sum(json.loads(row)["method"] == "turn/start" for row in capture.read_bytes()[len(before):].splitlines()) == 1
     settled = cli(runtime, "task-lease", "inspect", *target)["lease"]
@@ -1199,17 +1228,25 @@ def test_preclaimed_task_uses_its_execution_lease_at_admission(steward, tmp_path
     assert settled["idempotency_key"] == accepted["loopx_request"]["turn_instance_id"]
 
 
-@pytest.mark.parametrize("provider", ["sqlite"])
-def test_managed_host_does_not_borrow_another_execution_lease(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_managed_host_does_not_borrow_another_execution_lease(steward, tmp_path, monkeypatch, provider, explicit):
     service, session, actor, todo_id, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     original = cli(runtime, "task-lease", "acquire", "--goal-id", actor["goal_id"],
         "--todo-id", todo_id, "--owner", actor["agent_id"], "--idempotency-key", "another-execution")["lease"]
     before_calls = capture.read_bytes()
     accepted, _ = service.submit(session["session_id"], agent_id=actor["agent_id"],
-        operation_id="lease-conflict", todo_id=todo_id)
-    failed = finish(runtime, accepted)
-    assert failed["status"] == "failed"
+        operation_id="lease-conflict", todo_id=todo_id if explicit else None)
+    completed = finish(runtime, accepted)
+    if explicit:
+        assert completed["status"] == "failed"
+    else:
+        # Implicit selection can return a non-executable decision to the
+        # conversation. Completing that response must not execute the task.
+        result = completed["response"]["native_loopx"]
+        assert result["ok"] is False
+        assert not result["effects"]["host_invoked"] and not result["effects"]["quota_spent"]
     calls = [json.loads(row) for row in capture.read_bytes()[len(before_calls):].splitlines()]
     assert not [row for row in calls if row["method"] == "turn/start"]
     retained = cli(runtime, "task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", todo_id)

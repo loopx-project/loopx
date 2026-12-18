@@ -220,6 +220,19 @@ def register_lark_inbox_commands(
     collector_route.add_argument("--chat-id", required=True)
     collector_route.add_argument("--event-inbox-config", required=True)
     collector_route.add_argument("--execute", action="store_true")
+    collector_route.add_argument(
+        "--sync-registry-binding",
+        action="store_true",
+        help=(
+            "Atomically refresh matching previously-verified lark_event_inboxes "
+            "config_digest entries in --registry after updating the collector config."
+        ),
+    )
+    collector_route.add_argument(
+        "--goal-id",
+        default=None,
+        help="Optional Goal id to narrow --sync-registry-binding.",
+    )
     collector_status = sub.add_parser(
         "collector-status",
         help="Inspect collector installation, supervisor state, and event evidence.",
@@ -234,6 +247,78 @@ def register_lark_inbox_commands(
     collector_run.add_argument("--config", required=True)
     collector_run.add_argument("--lark-cli-executable", required=True)
     collector_run.add_argument("--node-executable")
+    speak_status = sub.add_parser(
+        "speak-status",
+        help="Inspect per-chat speak policies and pending Speak-Grant requests for joined Lark groups.",
+    )
+    add_subcommand_format(speak_status)
+    speak_status.add_argument("--project", default=".")
+    speak_status.add_argument("--config", required=True)
+    speak_request = sub.add_parser(
+        "speak-request",
+        help="Preview or submit a strong (@Bot) or weak (proactive ambient) Speak-Grant request.",
+    )
+    add_subcommand_format(speak_request)
+    speak_request.add_argument("--project", default=".")
+    speak_request.add_argument("--config", required=True)
+    speak_request.add_argument("--chat-id", required=True)
+    speak_request.add_argument(
+        "--trigger-kind",
+        choices=("mention_in_observe_only_chat", "proactive_ambient_intervention"),
+        default="proactive_ambient_intervention",
+    )
+    speak_request.add_argument("--message-id")
+    speak_request.add_argument("--sender-id")
+    speak_request.add_argument("--intent", default="")
+    speak_request.add_argument("--preview", default="")
+    speak_request.add_argument(
+        "--reopen",
+        action="store_true",
+        help="Open a new generation request_id if an identical request was already decided.",
+    )
+    speak_request.add_argument("--execute", action="store_true")
+    speak_decide = sub.add_parser(
+        "speak-decide",
+        help="Preview or apply an Owner Speak-Grant decision without restarting ingress.",
+    )
+    add_subcommand_format(speak_decide)
+    speak_decide.add_argument("--project", default=".")
+    speak_decide.add_argument("--config", required=True)
+    speak_decide.add_argument("--request-id")
+    speak_decide.add_argument("--chat-id")
+    speak_decide.add_argument(
+        "--decision",
+        required=True,
+        choices=(
+            "approve_once",
+            "grant_reply_on_mention",
+            "grant_full_participant",
+            "set_read_only_alert",
+            "deny",
+        ),
+    )
+    speak_decide.add_argument("--actor-id")
+    speak_decide.add_argument("--execute", action="store_true")
+    speak_reg = sub.add_parser(
+        "speak-register-created",
+        help="Fast-track register an Agent-created collaboration group as reply_on_mention.",
+    )
+    add_subcommand_format(speak_reg)
+    speak_reg.add_argument("--project", default=".")
+    speak_reg.add_argument("--config", required=True)
+    speak_reg.add_argument("--chat-id", required=True)
+    speak_reg.add_argument("--agent-id", required=True)
+    speak_reg.add_argument("--reason")
+    speak_reg.add_argument("--execute", action="store_true")
+    speak_cards = sub.add_parser(
+        "speak-cards",
+        help="Render Lark Interactive Approval Cards for pending Speak-Grant requests.",
+    )
+    add_subcommand_format(speak_cards)
+    speak_cards.add_argument("--project", default=".")
+    speak_cards.add_argument("--config", required=True)
+    speak_cards.add_argument("--only-unnotified", action="store_true")
+    speak_cards.add_argument("--execute", action="store_true")
     card_templates = sub.add_parser(
         "card-templates",
         help="List, describe, or render built-in preset Lark interactive card templates.",
