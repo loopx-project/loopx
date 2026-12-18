@@ -377,10 +377,19 @@ PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE = (
     r"\bpypi-[a-z0-9_-]{20,}|"
     r"\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b"
 )
+_SHORT_BEARER_SOURCE = r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"
+_DIAGNOSTIC_LABEL_SOURCE = r"\b(?:api[_-]?key|token|csrf[_-]?token|secret|password)"
 # Local host diagnostics also mask short provider fragments and assignments
 # before truncating the error. This does not classify a message for publication.
 HOST_DIAGNOSTIC_CREDENTIAL_PATTERN = re.compile(
-    r"(?i)(?:\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|ghp|gho|ghu|ghs|ghr|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\b(?:api[_-]?key|token|csrf[_-]?token|secret|password)\s*[=:]\s*[^\s,;\"']+)"
+    rf"(?i)(?:{_SHORT_BEARER_SOURCE}|\b(?:sk|ghp|gho|ghu|ghs|ghr|xox[baprs])[-_][A-Za-z0-9_-]{{8,}}|"
+    rf"{_DIAGNOSTIC_LABEL_SOURCE}\s*[=:]\s*[^\s,;\"']+)"
+)
+# A report can contain quoted, multi-word values. Consume escaped quotes and
+# mask through the end of the field if the closing quote is missing.
+REPORT_CREDENTIAL_PATTERN = re.compile(
+    rf"(?i)(?:{_SHORT_BEARER_SOURCE}|{_DIAGNOSTIC_LABEL_SOURCE}[\"']?\s*[=:]\s*"
+    r"(?:\"(?:[^\"\\]|\\.)*(?:\"|\\?$)|'(?:[^'\\]|\\.)*(?:'|\\?$)|[^\s,;]+))"
 )
 # Anchor each candidate scan at the start of a maximal `[a-z0-9+.-]` run so
 # long hyphen/dot/plus runs without `://` cannot retry `\b[a-z]` at every

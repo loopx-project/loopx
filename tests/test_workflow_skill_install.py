@@ -19,10 +19,10 @@ from loopx import python_install_owner
 from loopx import skill_install_readback
 from loopx import workflow_skill_install as install_module
 from loopx.skill_install_readback import (
-    ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
     PACKAGED_HOST_SKILL_IDS,
     PYTHON_DISTRIBUTION_SKILL_INSTALL_MODE,
     PYTHON_DISTRIBUTION_SKILL_INSTALL_OWNER,
+    REQUIRED_HOST_SKILL_IDS,
     SKILL_INSTALL_READBACK_FILENAME,
     SKILL_VERSION_MARKER_FILENAME,
 )
@@ -96,7 +96,7 @@ def test_entry_metadata_repair_is_previewed_recorded_and_uninstalled(tmp_path: P
     # Model an older install whose receipt legitimately omitted metadata.
     skill_install_readback.write_skill_install_readback(
         skills_dir=skills_dir,
-        skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        skill_ids=REQUIRED_HOST_SKILL_IDS,
         source_root=Path(__file__).resolve().parents[1],
     )
     preview = workflow_skill_install(skills_dir=skills_dir, execute=False)
@@ -162,7 +162,7 @@ def test_install_is_idempotent_and_uninstall_removes_managed_skills(
     assert installed["ok"] is True
     assert installed["after"]["ready"] is True
     assert sorted(installed["after"]["materialized_skill_ids"]) == sorted(
-        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS
+        REQUIRED_HOST_SKILL_IDS
     )
     assert set(installed["installed"]) == set(PACKAGED_HOST_SKILL_IDS)
     assert (skills_dir / "loopx-benchmark" / "SKILL.md").is_file()
@@ -173,7 +173,7 @@ def test_install_is_idempotent_and_uninstall_removes_managed_skills(
     assert manifest["owner"] == PYTHON_DISTRIBUTION_SKILL_INSTALL_OWNER
     assert manifest["integration_mode"] == PYTHON_DISTRIBUTION_SKILL_INSTALL_MODE
     assert manifest["loopx_version"] == install_module.__version__
-    for skill_id in ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS:
+    for skill_id in REQUIRED_HOST_SKILL_IDS:
         marker = json.loads(
             (skills_dir / skill_id / SKILL_VERSION_MARKER_FILENAME).read_text(
                 encoding="utf-8"
@@ -196,7 +196,7 @@ def test_install_is_idempotent_and_uninstall_removes_managed_skills(
 
     assert removed["ok"] is True
     assert sorted(removed["result"]["removed"]) == sorted(
-        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS
+        REQUIRED_HOST_SKILL_IDS
     )
     assert not (skills_dir / SKILL_INSTALL_READBACK_FILENAME).exists()
 
@@ -269,7 +269,7 @@ def test_install_upgrades_legacy_unversioned_skills(tmp_path: Path) -> None:
     manifest_path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8")
-    for skill_id in ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS:
+    for skill_id in REQUIRED_HOST_SKILL_IDS:
         (skills_dir / skill_id / SKILL_VERSION_MARKER_FILENAME).unlink()
 
     preview = workflow_skill_install(skills_dir=skills_dir)
@@ -281,7 +281,7 @@ def test_install_upgrades_legacy_unversioned_skills(tmp_path: Path) -> None:
     assert upgraded["after"]["loopx_version_matches"] is True
     assert not upgraded["after"]["version_marker_mismatches"]
     assert set(upgraded["installed"].values()) == {"unchanged"}
-    for skill_id in ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS:
+    for skill_id in REQUIRED_HOST_SKILL_IDS:
         assert (skills_dir / skill_id / SKILL_VERSION_MARKER_FILENAME).is_file()
 
 
@@ -533,7 +533,7 @@ def test_frozen_bundle_install_lifecycle(
     shutil.rmtree(bundled_skills)
     removed = workflow_skill_install(skills_dir=target, execute=True, uninstall=True)
     assert removed["ok"] is True
-    assert sorted(removed["result"]["removed"]) == sorted(ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS)
+    assert sorted(removed["result"]["removed"]) == sorted(REQUIRED_HOST_SKILL_IDS)
 
 
 def test_frozen_bundle_missing_shared_scorer_does_not_borrow_ambient_code(tmp_path, monkeypatch):

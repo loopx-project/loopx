@@ -190,7 +190,6 @@ def register_quota_command(
         "-H",
         "--host-surface",
         choices=[
-            "ark_managed_agent",
             "codex_app",
             "codex_app_ssh",
             "codex_cli",

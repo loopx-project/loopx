@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -115,6 +116,9 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
             "loopx/capabilities/native_chat/steward_monitor.py",
             "loopx/capabilities/native_chat/steward_reports.py",
             "loopx/capabilities/native_chat/session_calendar_tasks.py",
+            "loopx/attached_session.py",
+            "loopx/attached_session_api.py",
+            "loopx/cli_commands/worker_bridge.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
             "loopx/presentation/codex_attached_api.py",
             "loopx/presentation/configuration_api.py",
@@ -458,7 +462,7 @@ print(json.dumps({
     combined = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
     assert combined["package_fingerprint"] != before["package_fingerprint"]
     help_text = _run(core_python, ["--help"], workspace).stdout
-    assert "loopx dashboard" in help_text
+    assert "loopx chat" in help_text and "loopx dashboard" not in help_text
     endpoint_help = _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
     assert "chat-endpoint" in endpoint_help
 
@@ -471,7 +475,7 @@ print(json.dumps({
         backup = target.with_name(target.name + suffix)
         target.rename(backup)
         try:
-            assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+            assert "loopx chat" not in _run(core_python, ["--help"], workspace).stdout
             commands_payload = json.loads(_run(core_python, ["commands", "--format", "json"], workspace).stdout)
             listed_names = {
                 match[1]
@@ -492,7 +496,7 @@ print(json.dumps({
         finally:
             backup.rename(target)
         assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == combined
-        assert "loopx dashboard" in _run(core_python, ["--help"], workspace).stdout
+        assert "loopx chat" in _run(core_python, ["--help"], workspace).stdout
         assert "chat-endpoint" in _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
         assert "dashboard" in _run(core_python, ["dashboard", "--help"], workspace).stdout
     native_spend = _python_json(core_python, workspace, f"""
@@ -536,10 +540,28 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
             assert Path(status["runtime_root"]).resolve() == expected_runtime.resolve()
             assert status["goal_count"] == goal_count
 
+    deprecated_dashboard = json.loads(
+        _run(core_python, [*route, "dashboard", "--format", "json"], workspace, expected=1).stdout
+    )
+    assert deprecated_dashboard["deprecated"] is True
+    assert deprecated_dashboard["workbench_cli_available"] is False
+    recommended_tokens = shlex.split(deprecated_dashboard["recommended_command"])
+    if os.name == "nt" and recommended_tokens[:1] == ["&"]:
+        recommended_tokens = recommended_tokens[1:]
+    assert Path(recommended_tokens[0]).resolve() == Path(core_python).resolve()
+    assert recommended_tokens[1:4] == ["-I", "-m", "loopx.entrypoint"]
+    assert [recommended_tokens[4], recommended_tokens[6], *recommended_tokens[8:]] == [
+        "--registry",
+        "--runtime-root",
+        "chat",
+    ]
+    assert Path(recommended_tokens[5]).resolve() == registry.resolve()
+    assert Path(recommended_tokens[7]).resolve() == runtime.resolve()
+
     observed = []
     for command in ("dashboard", "chat"):
         log = tmp_path / f"{command}.log"
-        argv = [*route, command, *options]
+        argv = [*route, command, *(["--legacy"] if command == "dashboard" else []), *options]
         if command == "chat":
             argv.append("--no-private-reactions")
         with _running_workspace(core_python, workspace, argv, log, port) as identity:
@@ -578,7 +600,7 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
         assert manager_view(view, expected=1)["error"] == "workspace_unavailable"
 
     assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == before
-    assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+    assert "loopx chat" not in _run(core_python, ["--help"], workspace).stdout
     _run(core_python, ["dashboard"], workspace, expected=2)
     absent = _run(core_python, ["serve-status"], workspace, expected=2)
     assert "install the matching loopx-workspace wheel" in absent.stderr
