@@ -86,7 +86,8 @@ const COORDINATION_HOOKS_TREE_LEAF: VerifierLeafBinding = {
   lifecycle: "active",
   transitionalPythonBridge: true,
   writeBoundaryIsolated: true,
-  summary: "LOOPX_VERIFY_BIN local coordination authority CAS/lease and post-writeback hook contracts (L0/L1)",
+  summary:
+    "LOOPX_VERIFY_BIN local coordination authority CAS/lease, post-writeback hook, and Steward inbox/channel idempotency & public-boundary contracts (L0/L1)",
 };
 
 const PROJECTION_OUTPUT_BUDGET_TREE_LEAF: VerifierLeafBinding = {
@@ -341,6 +342,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         PORTABLE_CLI_TREE_LEAF,
         CLI_ENTRYPOINT_TREE_LEAF,
         CONTEXT_DELIVERY_TREE_LEAF,
+        COORDINATION_HOOKS_TREE_LEAF,
         PROJECTION_OUTPUT_BUDGET_TREE_LEAF,
       ],
       ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],

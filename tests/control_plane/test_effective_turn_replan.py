@@ -26,7 +26,7 @@ from tests.control_plane.test_quota_settlement_cli import (
     _spend_run_count,
     ALTERNATIVE_TODO_ID,
 )
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.work_items.replan_history_codec import (
     effective_turn_cadence_context,
 )
@@ -36,9 +36,18 @@ from loopx.control_plane.work_items.semantic_replan_writeback import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(
+        tmp_path_factory,
+        "effective-turn-replan-runtime",
+        inprocess_settlement_cli=True,
+    ):
+        yield
+
+
 def test_refresh_and_spend_survive_an_unrelated_invalid_review_receipt(tmp_path, monkeypatch):
     provider = "sqlite"
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
     rc, configured = _run_cli(registry, runtime, "configure-goal", "--goal-id", GOAL_ID,
         "--execution-replan-after-turns", "6", "--execute")
@@ -452,8 +461,6 @@ def test_due_stride_replan_survives_successor_transition_until_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, changed_context: bool,
     stride_action: str, followthrough_count: int,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     data = json.loads(registry.read_text())
     data["goals"][0]["quota"]["allowed_slots"] = 12

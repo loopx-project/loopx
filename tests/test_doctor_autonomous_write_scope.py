@@ -12,9 +12,15 @@ from loopx.control_plane.agents.write_scope_doctor import build_autonomous_write
 from loopx.control_plane.goals.activation_service import set_goal_activation_state
 from loopx.doctor import collect_doctor
 from tests.control_plane.canonical_authority_fixture import (
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "doctor-autonomous-write-scope-runtime"):
+        yield
 
 
 def _run_cli_json(argv: list[str]) -> dict:
@@ -32,7 +38,6 @@ def test_doctor_warns_when_empty_write_scope_blocks_open_implement_todos(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path, runtime_root, _ = promoted_create_fixture(
         tmp_path,
         provider="sqlite",
@@ -100,7 +105,6 @@ def test_doctor_write_scope_guard_does_not_flag_read_only_monitor_goals(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path, runtime_root, _ = promoted_create_fixture(
         tmp_path,
         provider="sqlite",
@@ -142,7 +146,6 @@ def test_doctor_write_scope_guard_skips_canonically_stopped_goals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path, runtime_root, _ = promoted_create_fixture(
         tmp_path,
         provider=provider,
@@ -200,7 +203,6 @@ def test_doctor_write_scope_guard_distinguishes_unreadable_todo_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry_path, runtime_root, _ = promoted_create_fixture(
         tmp_path,
         provider="sqlite",
@@ -238,7 +240,6 @@ def test_doctor_remediation_preview_binds_diagnosed_registry_and_leaves_other_pr
     project_b = tmp_path / "project b"
     project_a.mkdir()
     project_b.mkdir()
-    isolate_sqlite_runtime(project_a, monkeypatch)
 
     reg_a, rt_a, _ = promoted_create_fixture(
         project_a,

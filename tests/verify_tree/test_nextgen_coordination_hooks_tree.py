@@ -20,6 +20,10 @@ Covers the five core coordination authority and post-writeback hook invariants:
   authority commits, lease transfers, and post-writeback capability hook dispatch.
 - VT-COORD-HOOK-05: Display resilience across missing/malformed Markdown mirrors
   during lease renewal and stale-hold acceptance restoration with idempotent replay.
+- VT-COORD-HOOK-06: Steward/Manager Inbox observation delivery, external channel
+  grant/revoke scope isolation, `--operation-id` & `--update-id` request/conclusion
+  idempotency, unbound return-consumption fail-closed guard, `loopx check` public
+  boundary isolation, and File vs SQLite storage-authority parity.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -1414,6 +1418,9 @@ def _vt_scenarios(
         jobs["vt04_sqlite"] = (_exec_vt04_provider, (base / "vt04_sqlite", "sqlite"))
     if "test_vt_coord_hook_05_display_resilience_and_lease_recovery" in selected:
         jobs["vt05"] = (_exec_vt05, (base / "vt05",))
+    if "test_vt_coord_hook_06_steward_inbox_observation_idempotency_and_public_boundary" in selected:
+        jobs["vt06_file"] = (_exec_vt06_provider, (base / "vt06_file", "file"))
+        jobs["vt06_sqlite"] = (_exec_vt06_provider, (base / "vt06_sqlite", "sqlite"))
 
     with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
         futures = {key: pool.submit(fn, *args) for key, (fn, args) in jobs.items()}
@@ -1550,3 +1557,520 @@ def test_vt_coord_hook_05_display_resilience_and_lease_recovery(
         assert restored[field] == confirmed[field]
     assert res["next_acquire"]["acquired"] is True
     assert res["next_acquire"]["lease"]["version"] == 4
+
+
+def _exec_vt06_provider(root: Path, provider: str) -> dict[str, Any]:
+    ws, todo_id = _bootstrap_workspace(
+        root,
+        goal_id=f"vt-coord-inbox-{provider}",
+        agents=("agent-a", "agent-b"),
+        provider=provider,
+        initial_todo_text="[P1] Verify Steward inbox delivery and channel idempotency",
+        initial_todo_op="vt06-seed-todo",
+    )
+    assert todo_id is not None
+
+    # 1. External channel delivery scope boundary + grant/revoke idempotency.
+    rc_bad_chan, bad_chan, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "configure-delivery-scope",
+        "--channel-id",
+        "ext-steward-chan",
+        "--local-delivery-scope",
+        "selected",
+        "--sender-id",
+        "owner-ops",
+        "--execute",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_bad_chan != 0 and bad_chan["ok"] is False
+
+    ext_channel = "manager.external." + ("a1b2c3" * 4)
+    rc_scope, cfg_scope, p_scope = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "configure-delivery-scope",
+        "--channel-id",
+        ext_channel,
+        "--local-delivery-scope",
+        "selected",
+        "--sender-id",
+        "owner-ops",
+        "--execute",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_scope == 0 and cfg_scope["ok"] is True, (cfg_scope, p_scope.stderr)
+    assert cfg_scope["readback_verified"] is True
+
+    rc_grant1, grant1, p_grant1 = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "grant-delivery-target",
+        "--channel-id",
+        ext_channel,
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--execute",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_grant1 == 0 and grant1["ok"] is True, (grant1, p_grant1.stderr)
+    assert grant1["changed"] is True and grant1["readback_verified"] is True
+
+    rc_grant2, grant2, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "grant-delivery-target",
+        "--channel-id",
+        ext_channel,
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--execute",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_grant2 == 0 and grant2["ok"] is True, grant2
+    assert grant2["changed"] is False and grant2["readback_verified"] is True
+
+    rc_revoke, revoked, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "revoke-delivery-target",
+        "--channel-id",
+        ext_channel,
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--execute",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_revoke == 0 and revoked["ok"] is True, revoked
+    assert revoked["changed"] is True and revoked["readback_verified"] is True
+
+    # 2. Audience boundary negative checks + `--operation-id` request idempotency.
+    brief_path = root / "brief.json"
+    brief_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "collaboration_brief_v0",
+                "purpose": "Audit portable VerifyTree state-machine invariants",
+                "context": "Synthetic public-safe VerifyTree coordination contract check.",
+                "constraints": ["Keep all artifacts public-safe"],
+                "inputs": [],
+                "acceptance": ["Return concise verified conclusion"],
+                "return_requirement": "Report verified conclusion to requester",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc_ghost, ghost_refusal, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "request",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-a",
+        "--peer-agent-id",
+        "unregistered-ghost",
+        "--operation-id",
+        "vt06-ghost-op",
+        "--brief-file",
+        str(brief_path),
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_ghost != 0 and ghost_refusal["ok"] is False
+    assert ghost_refusal.get("error_code") == "peer_request_same_goal_required"
+
+    rc_self, self_refusal, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "request",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-a",
+        "--peer-agent-id",
+        "agent-a",
+        "--operation-id",
+        "vt06-self-op",
+        "--brief-file",
+        str(brief_path),
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_self != 0 and self_refusal["ok"] is False
+
+    rc_req1, req1, p_req1 = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "request",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-a",
+        "--peer-agent-id",
+        "agent-b",
+        "--operation-id",
+        "vt06-review-op-1",
+        "--brief-file",
+        str(brief_path),
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_req1 == 0 and req1["ok"] is True, (req1, p_req1.stderr)
+    request_id = str(req1["request_id"])
+    assert req1.get("replayed") is False
+
+    rc_req2, req2, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "request",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-a",
+        "--peer-agent-id",
+        "agent-b",
+        "--operation-id",
+        "vt06-review-op-1",
+        "--brief-file",
+        str(brief_path),
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_req2 == 0 and req2["ok"] is True
+    assert req2["request_id"] == request_id
+    assert req2.get("replayed") is True
+
+    # 3. Steward / Manager Inbox `--attention-only` observation, hijack refusal,
+    #    adoption + Todo linkage + idempotent conclusion delivery.
+    rc_obs, observed, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "read",
+        "--attention-only",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_obs == 0 and observed["ok"] is True
+    assert [row["request_id"] for row in observed["items"]] == [request_id]
+
+    # Cross-agent acknowledge hijack must fail closed.
+    rc_hijack, hijack_ack, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "acknowledge",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-a",
+        "--request-id",
+        request_id,
+        "--decision",
+        "adopt",
+        "--reason",
+        "Attempted sender self-adoption hijack",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_hijack != 0 and hijack_ack["ok"] is False
+
+    rc_ack, acked, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "acknowledge",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--request-id",
+        request_id,
+        "--decision",
+        "adopt",
+        "--reason",
+        "Adopted VerifyTree contract check",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_ack == 0 and acked["ok"] is True, acked
+
+    # Unclaimed Todo link must fail closed until receiving Agent owns the Todo.
+    rc_unclaimed_link, unclaimed_link, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "link",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--request-id",
+        request_id,
+        "--related-todo-id",
+        todo_id,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_unclaimed_link != 0 and unclaimed_link["ok"] is False
+
+    _claim_todo(
+        ws,
+        todo_id=todo_id,
+        agent_id="agent-b",
+        claim_operation_id="vt06-claim-b",
+        lease_key="vt06-lease-b",
+    )
+
+    rc_link, linked, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "link",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--request-id",
+        request_id,
+        "--related-todo-id",
+        todo_id,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_link == 0 and linked["ok"] is True, linked
+
+    # Supplying `--update-id` before an initial conclusion must fail closed.
+    rc_premature_upd, premature_upd, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "report",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--request-id",
+        request_id,
+        "--phase",
+        "conclusion",
+        "--update-id",
+        "vt06-premature-upd",
+        "--reply-text",
+        "Premature update without initial conclusion",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_premature_upd != 0 and premature_upd["ok"] is False
+
+    # Initial milestone conclusion + later `--update-id` conclusion with idempotent retry.
+    rc_init_rep, init_rep, p_init_rep = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "report",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--request-id",
+        request_id,
+        "--phase",
+        "conclusion",
+        "--reply-text",
+        "Initial milestone verified; running final boundary check.",
+        "--remaining-work",
+        "Run final public-boundary scan",
+        "--resume-when",
+        "Immediately in the current verification segment",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_init_rep == 0 and init_rep["ok"] is True, (init_rep, p_init_rep.stderr)
+
+    reply_text = "Verified portable contract slice with zero boundary findings."
+    rc_rep1, rep1, p_rep1 = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "report",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--request-id",
+        request_id,
+        "--phase",
+        "conclusion",
+        "--update-id",
+        "vt06-concl-1",
+        "--reply-text",
+        reply_text,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_rep1 == 0 and rep1["ok"] is True, (rep1, p_rep1.stderr)
+
+    rc_rep2, rep2, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "report",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--request-id",
+        request_id,
+        "--phase",
+        "conclusion",
+        "--update-id",
+        "vt06-concl-1",
+        "--reply-text",
+        reply_text,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_rep2 == 0 and rep2["ok"] is True, rep2
+    assert rep2.get("result_key") == rep1.get("result_key")
+
+    # Requester sees both initial milestone and updated conclusion in peer_returns, while
+    # unbound CLI `acknowledge-return` without an authenticated work-Turn readback fails closed.
+    rc_ret_read, ret_view, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "read",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-a",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_ret_read == 0 and ret_view["ok"] is True, ret_view
+    peer_items = ret_view.get("peer_returns", {}).get("items", [])
+    assert len(peer_items) == 2
+    assert all(item["request_id"] == request_id for item in peer_items)
+    assert any(item["text"] == reply_text for item in peer_items)
+
+    rc_unbound, unbound_consume, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "acknowledge-return",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-a",
+        "--request-id",
+        request_id,
+        "--turn-instance-id",
+        "spoofed-unbound-turn-1",
+        "--disposition",
+        "accepted",
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_unbound != 0 and unbound_consume["ok"] is False
+
+    rc_status, status_view, _ = _run_json(
+        *ws.base_args,
+        "manager-inbox",
+        "status",
+        "--goal-id",
+        ws.goal_id,
+        "--agent-id",
+        "agent-b",
+        "--request-id",
+        request_id,
+        cwd=ws.project_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_status == 0 and status_view["ok"] is True, status_view
+
+    # 4. Public-boundary `loopx check` passes on clean receipt summary and fails closed on secret leak.
+    scan_dir = root / "public_scan"
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    clean_artifact = scan_dir / "public_summary.json"
+    clean_artifact.write_text(
+        json.dumps(
+            {
+                "decision": acked.get("decision", "adopt"),
+                "linked_todo_count": len(linked.get("todo_ids", [])),
+                "peer_return_count": len(peer_items),
+                "reply_text": reply_text,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc_chk_ok, chk_ok, _ = _run_json(
+        *ws.base_args,
+        "check",
+        "--scan-path",
+        str(clean_artifact),
+        cwd=scan_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_chk_ok == 0 and chk_ok["ok"] is True, chk_ok
+
+    leaked_artifact = scan_dir / "leaked_summary.txt"
+    fake_sk = "sk-" + ("a1B2c3D4" * 6)
+    leaked_artifact.write_text(f"{'tok'}en={fake_sk}\n", encoding="utf-8")
+    rc_chk_fail, chk_fail, _ = _run_json(
+        *ws.base_args,
+        "check",
+        "--scan-path",
+        str(leaked_artifact),
+        cwd=scan_dir,
+        home_dir=ws.home_dir,
+    )
+    assert rc_chk_fail != 0 and chk_fail["ok"] is False, chk_fail
+
+    return {
+        "ghost_error_code": ghost_refusal.get("error_code"),
+        "self_rejected": rc_self != 0,
+        "request_replayed": req2.get("replayed"),
+        "observed_count": len(observed["items"]),
+        "hijack_rejected": rc_hijack != 0,
+        "linked_has_todo": todo_id in (linked.get("todo_ids") or []),
+        "report_result_key": rep1.get("result_key", "conclusion"),
+        "peer_return_count": len(peer_items),
+        "peer_return_text": peer_items[0]["text"],
+        "unbound_consume_rejected": rc_unbound != 0,
+        "status_ok": status_view.get("ok"),
+        "status_row_count": len(status_view.get("rows") or []),
+        "public_check_clean_ok": chk_ok["ok"],
+        "public_check_leak_blocked": chk_fail["ok"] is False,
+    }
+
+
+def test_vt_coord_hook_06_steward_inbox_observation_idempotency_and_public_boundary(
+    _vt_scenarios: dict[str, Future[dict[str, Any]]],
+) -> None:
+    """VT-COORD-HOOK-06: Steward inbox delivery, channel scope & request/report idempotency, unbound return guard, public boundary check, and File/SQLite parity."""
+    file_res = _vt_scenarios["vt06_file"].result()
+    sqlite_res = _vt_scenarios["vt06_sqlite"].result()
+
+    assert file_res == sqlite_res
+    assert file_res["ghost_error_code"] == "peer_request_same_goal_required"
+    assert file_res["self_rejected"] is True
+    assert file_res["request_replayed"] is True
+    assert file_res["observed_count"] == 1
+    assert file_res["hijack_rejected"] is True
+    assert file_res["linked_has_todo"] is True
+    assert file_res["peer_return_count"] == 2
+    assert file_res["unbound_consume_rejected"] is True
+    assert file_res["status_ok"] is True
+    assert file_res["public_check_clean_ok"] is True
+    assert file_res["public_check_leak_blocked"] is True

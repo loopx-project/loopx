@@ -339,8 +339,15 @@ def isolate_sqlite_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @contextmanager
-def managed_module_sqlite_runtime(tmp_path_factory, prefix: str):
+def managed_module_sqlite_runtime(
+    tmp_path_factory,
+    prefix: str,
+    *,
+    inprocess_settlement_cli: bool = False,
+):
     """Share one disposable SQLite/Effect runtime across a test module and tear it down cleanly."""
+    import importlib
+    import sys
     import pytest
     from tests.managed_effect_runtime_fixture import (
         capture_disposable_effect_runtimes,
@@ -350,6 +357,18 @@ def managed_module_sqlite_runtime(tmp_path_factory, prefix: str):
     runtime_tmp = tmp_path_factory.mktemp(prefix)
     mp = pytest.MonkeyPatch()
     isolate_sqlite_runtime(runtime_tmp, mp)
+    mp.setenv("LOOPX_USAGE_PING", "0")
+    if inprocess_settlement_cli:
+        settlement_path = (Path(__file__).resolve().parent / "test_quota_settlement_cli.py").resolve()
+        matched_modules = [
+            mod
+            for mod in list(sys.modules.values())
+            if getattr(mod, "__file__", None) and Path(str(mod.__file__)).resolve() == settlement_path
+        ]
+        if not matched_modules:
+            matched_modules = [importlib.import_module("tests.control_plane.test_quota_settlement_cli")]
+        for mod in matched_modules:
+            mp.setattr(mod, "_INPROCESS_CLI_ENABLED", True)
     try:
         yield runtime_tmp
     finally:
