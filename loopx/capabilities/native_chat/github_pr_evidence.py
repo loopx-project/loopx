@@ -1210,13 +1210,11 @@ def _is_transient_github_graphql_gateway_error(completed: Any) -> bool:
         return False
     # The CLI can fail to decode a large GraphQL page before emitting JSON.
     # Discard the page and retry the same cursor within the existing size budget.
-    if not getattr(completed, "stdout", "") and str(getattr(completed, "stderr", "")).strip() == "invalid UTF-8 string":
+    stdout = getattr(completed, "stdout", "") or ""
+    stderr = str(getattr(completed, "stderr", "") or "").strip()
+    if not stdout and stderr in ("invalid UTF-8 string", "unexpected end of JSON input"):
         return True
-    diagnostic = (
-        f"{getattr(completed, 'stderr', '') or ''}\n"
-        f"{getattr(completed, 'stdout', '') or ''}"
-    )
-    return bool(_TRANSIENT_GITHUB_GATEWAY_RE.search(diagnostic))
+    return bool(_TRANSIENT_GITHUB_GATEWAY_RE.search(f"{stderr}\n{stdout}"))
 
 
 def observe_github_repository_prs(

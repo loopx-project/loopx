@@ -393,8 +393,8 @@ def test_observe_github_repository_prs_rejects_incomplete_coverage(coverage) -> 
     }
 
 
-@pytest.mark.parametrize("invalid_bytes", [False, True])
-def test_pr_page_encoding_failure_retries_only_that_cursor_and_never_uses_partial_results(invalid_bytes) -> None:
+@pytest.mark.parametrize("diagnostic", [None, "invalid UTF-8 string", "unexpected end of JSON input"])
+def test_pr_page_decoding_failure_retries_only_that_cursor_and_never_uses_partial_results(diagnostic) -> None:
     attempts = []
 
     def runner(cmd, **_kwargs):
@@ -403,9 +403,9 @@ def test_pr_page_encoding_failure_retries_only_that_cursor_and_never_uses_partia
         size = int(re.search(r"first:\s*(\d+),", query).group(1))
         attempts.append((size, cursor))
         if cursor and size == 50:
-            if invalid_bytes:
+            if diagnostic is None:
                 raise UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte")
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="invalid UTF-8 string\n")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=diagnostic + "\n")
         page = _graphql_page([_graphql_node(_sample_pr(number=22 if cursor else 11))],
                              has_next_page=not cursor, end_cursor=None if cursor else "next")
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(page), stderr="")
@@ -416,7 +416,9 @@ def test_pr_page_encoding_failure_retries_only_that_cursor_and_never_uses_partia
     assert attempts == [(50, None), (50, "cursor=next"), (25, "cursor=next")]
 
     def broken(cmd, **_kwargs):
-        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="invalid UTF-8 string\n")
+        if diagnostic is None:
+            raise UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=diagnostic + "\n")
 
     assert observe_github_repository_prs("org/repo", runner=broken) == {
         "status": "unavailable", "repository": "org/repo",
