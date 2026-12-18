@@ -49,13 +49,10 @@ from ..goal_vision_state import goal_vision_state_is_closed
 from ..goal_vision_wait import build_goal_vision_wait_state
 from . import outcome_continuity
 from .acceptance import (
-    incoming_delegation_gap,
-    GOAL_ACCEPTANCE_HOLD_TRIGGERS,
-    VISION_PROFILE_MISSING_TRIGGER as VISION_PROFILE_MISSING_TRIGGER,
+    GOAL_ACCEPTANCE_HOLD_TRIGGERS, VISION_PROFILE_MISSING_TRIGGER as VISION_PROFILE_MISSING_TRIGGER,
     acceptance_gaps_from_agent_profile_requirement as acceptance_gaps_from_agent_profile_requirement,
-    acceptance_gaps_from_held_goal_binding,
-    acceptance_gaps_from_outcomes,
-    project_legacy_acceptance_hold_ack,
+    acceptance_gaps_from_held_goal_binding, acceptance_gaps_from_outcomes,
+    executor_handoff_replan_obligation, incoming_delegation_gap, project_legacy_acceptance_hold_ack,
 )
 from .ack_policy import (
     _replan_evidence_acknowledged as _replan_evidence_acknowledged,
@@ -891,6 +888,13 @@ def build_goal_frontier_projection_context_from_status(
     )
     if (
         frontier_replan_obligation is None and replan_obligation is None
+        and goal_status == "active" and agent_id
+        and not _blocking_user_open_count(user_todo_summary)
+        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
+    ):
+        frontier_replan_obligation = executor_handoff_replan_obligation(status_payload, agent_id=agent_id)
+    if (
+        frontier_replan_obligation is None and replan_obligation is None
         and goal_status == "active" and agent_id and agent_todo_source_items
         and not vision_wait_state and not selectable_advancement_count
         and not _ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id)
@@ -901,13 +905,12 @@ def build_goal_frontier_projection_context_from_status(
     ):
         from ...work_items.replan_context_codec import project_blocked_backlog_trigger
 
-        trigger = project_blocked_backlog_trigger(
+        if (trigger := project_blocked_backlog_trigger(
             goal_id=goal_id, agent_id=agent_id, source_status=status_payload, todo_items=agent_todo_source_items,
-        )
-        if trigger is not None:
+        )) is not None:
             frontier_replan_obligation = build_autonomous_replan_obligation_payload(
-                schema_version="autonomous_replan_obligation_v0", stall_threshold=1,
-                trigger_count=1, triggers=[trigger], guidance_actions=[], todo_actions=[],
+                schema_version="autonomous_replan_obligation_v0", stall_threshold=1, trigger_count=1,
+                triggers=[trigger], guidance_actions=[], todo_actions=[],
                 stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION, agent_id=agent_id,
                 recommended_action=(
                     "Review the bounded stale blocked Todo candidates against current Goal evidence and authority. "
@@ -989,12 +992,8 @@ def build_goal_frontier_projection_context_from_status(
         "replan_transition_ack": replan_transition_ack,
         "run_replan_transition_ack": run_replan_transition_ack,
         "replan_transition_candidates": [
-            run_transition_candidate,
-            live_candidate,
-            *([vision_candidate] if vision_candidate else []),
-            *historical_ack_candidates,
-            *capability_transitions,
-            *([lifecycle_candidate] if lifecycle_candidate else []),
-            *([delegation_candidate] if delegation_candidate else []),
+            run_transition_candidate, live_candidate, *([vision_candidate] if vision_candidate else []),
+            *historical_ack_candidates, *capability_transitions,
+            *([lifecycle_candidate] if lifecycle_candidate else []), *([delegation_candidate] if delegation_candidate else []),
         ],
     })

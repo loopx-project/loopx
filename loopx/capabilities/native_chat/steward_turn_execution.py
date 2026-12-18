@@ -645,9 +645,16 @@ def execute_steward_turn(
 
         owner._launch_guard = launch
         try:
+            selection_prompt = prompt
+            if managed_native:
+                from .managed_handoff import selection_previous_context
+
+                selection_prompt = selection_previous_context(
+                    host.store, host.store.load_session(session_id) or {}, adapter, prompt,
+                )
             usage = {"on_usage_observed": on_usage} if usage_callback else {}
             response = cast(_TurnAdapterProtocol, adapter).start_native_task_turn(
-                prompt, None, observation_policy(), **usage,
+                selection_prompt, None, observation_policy(), **usage,
             )
         finally:
             owner._launch_guard = previous
@@ -1049,9 +1056,11 @@ def execute_steward_turn(
                 else sink_fn
             )
             if managed_native:
-                from .managed_handoff import delivered_context, previous_context
+                from .managed_handoff import previous_context
 
-                prompt = previous_context(host.store, host.store.load_session(session_id) or {}, adapter, prompt)
+                prompt = previous_context(
+                    host.store, host.store.load_session(session_id) or {}, adapter, prompt, lane="native_loopx",
+                )
             ark_ma_queue_notice = (
                 (lambda: _build_queued_operator_yield_notice(host.store, session_id))
                 if isinstance(adapter, ArkMaChatAdapter)
@@ -1110,8 +1119,6 @@ def execute_steward_turn(
                     )
                 else:
                     response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
-            if managed_native:
-                delivered_context(adapter)
         finally:
             guard_owner._launch_guard = previous_guard
         current(None, allow_settled_self_release=not report_work)
@@ -1327,13 +1334,21 @@ def execute_steward_turn(
         failure = as_mapping(result.get("host_failure"))
         return report_launch_rejected and failure.get("kind") == "contract_rejected" and failure.get("attempt") == 1
 
-    from ...control_plane.quota.live_decision_turn_reads import idle_delegation_review
+    from ...control_plane.quota.live_decision_turn_reads import handoff_replan_review, idle_delegation_review
+    from .managed_handoff import handoff_replan_revision
 
     intake = request.get("idle_delegation")
+    handoff_revision = (
+        handoff_replan_revision(host.store, host.store.load_session(session_id) or {})
+        if managed_native and str(request.get("turn_instance_id") or "").startswith("managed-session.replan.")
+        else None
+    )
     with (
         managed_leases,
         (idle_delegation_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], intake)
          if isinstance(intake, dict) else nullcontext()),
+        (handoff_replan_review(Path(runtime_root), str(actor["goal_id"]), str(actor["agent_id"]), handoff_revision)
+         if handoff_revision is not None else nullcontext()),
         (
             host._task_execution_lease(
                 request,
@@ -1599,6 +1614,15 @@ def execute_steward_turn(
         if read_only:
             result["task_read_only"] = True
     apply_receiver_actions(result)
+    if managed_native and result.get("ok") is True:
+        from .managed_handoff import acknowledge_handoff_context, delivered_context
+
+        if result.get("status") == "committed" and result.get("result_kind") == "replan_required":
+            acknowledge_handoff_context(host.store, session_id, adapter)
+        elif handoff_revision is None and result.get("result_kind") in {
+            "validated_progress", "validated_completion", "wait", "user_action_required",
+        }:
+            delivered_context(adapter, lane="native_loopx")
     _append_native_result_with_readback(host, session_id=session_id, turn_id=turn_id, result=result)
     return finalize_steward_execution_response(
         host,

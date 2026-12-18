@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
   AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
+  EXECUTOR_HANDOFF_REPLAN_KIND,
   projectReplanSemantics,
   requiredSemanticOutcomes,
 } from "../../loopx/control_plane/work_items/replan_semantics.ts";
@@ -1565,4 +1566,56 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
     {path_delta: {...vision.path_delta, outcome: "replan"}}, {path_delta: {outcome: "continue"}},
     {periodic_review: {...periodic_review, review: "false"}}, {periodic_review: {...periodic_review, reason: "extra"}},
   ]) assert.throws(() => run({agent_vision: {...continuing, ...change}}), /periodic_review/);
+});
+
+test("executor_handoff_replan_required preserves cutover checkpoint across receipt-bound writeback and successor review", () => {
+  const cutoverRevision = "a".repeat(64);
+  const obligation = {
+    schema_version: "autonomous_replan_obligation_v0",
+    required: true,
+    obligation_id: defaultObligationId,
+    agent_id: "runner",
+    trigger_count: 1,
+    triggers: [{kind: EXECUTOR_HANDOFF_REPLAN_KIND, agent_id: "runner", frontier_revision: cutoverRevision}],
+    stop_condition: AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+  };
+  assert.equal(requiredSemanticOutcomes(obligation).includes("fresh_vision_path_outcome"), true);
+  assert.equal(requiredSemanticOutcomes(obligation).includes("new_runnable_successor"), true);
+
+  const source = projectReplanSemantics({
+    operation: "receipt_review_source", agent_id: "runner", obligation,
+  }).review_source as Record<string, unknown>;
+  assert.deepEqual(source, {
+    kind: EXECUTOR_HANDOFF_REPLAN_KIND,
+    stop_condition: AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+    trigger_checkpoints: cutoverRevision,
+  });
+
+  const stopDigest = createHash("sha256").update(AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION, "utf8").digest("hex");
+  const contractReceiptReview = {
+    kind: EXECUTOR_HANDOFF_REPLAN_KIND,
+    stop_contract_id: AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
+    stop_condition_sha256: stopDigest,
+    trigger_checkpoints: cutoverRevision,
+  };
+  const reconstructed = projectReplanSemantics({
+    operation: "receipt_bound_obligation",
+    guard_scoped: true,
+    selected_obligation_id: defaultObligationId,
+    agent_id: "runner",
+    replay_phase: "open",
+    current_obligation: null,
+    receipt_review: contractReceiptReview,
+    transition_candidates: [],
+  }).obligation as Record<string, unknown>;
+  assert.equal(reconstructed.obligation_id, defaultObligationId);
+  assert.deepEqual(reconstructed.triggers, [{kind: EXECUTOR_HANDOFF_REPLAN_KIND, frontier_revision: cutoverRevision}]);
+
+  const successorReview = projectReplanSemantics({
+    operation: "receipt_bound_successor_review",
+    selected_obligation_id: defaultObligationId,
+    agent_id: "runner",
+    receipt_review: contractReceiptReview,
+  }).obligation as Record<string, unknown>;
+  assert.equal(successorReview.obligation_id, defaultObligationId);
 });

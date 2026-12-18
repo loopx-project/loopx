@@ -15,6 +15,8 @@ from ...agents.profile import agent_profile_requires_vision
 from ...effect_runtime import CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, effect_runtime_result
 from ...todos.contract import normalize_todo_replan_obligation_id
 from ...todos.todo_semantics import advancement_snapshot_digest
+from ...work_items.autonomous_replan_obligation import build_autonomous_replan_obligation_payload
+from ...work_items.autonomous_replan_policy import AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION
 from ..acceptance_readback import configured_checks
 from ..goal_vision_read_model import (
     GOAL_ACCEPTANCE_HOLD_TRIGGERS as GOAL_ACCEPTANCE_HOLD_TRIGGERS,
@@ -56,6 +58,52 @@ def incoming_delegation_gap(
             "Assess authority, disposition the request or link existing or new work, "
             "then verify ordinary selection. Preserve existing dependency waits.",
     }
+
+
+def executor_handoff_replan_obligation(status: PayloadView, *, agent_id: str | None) -> Payload | None:
+    """Build the post-handoff three-pillar replan obligation when an executor cutover is unacknowledged."""
+    request = _as_mapping(status.get("executor_handoff_replan_request"))
+    revision = request.get("frontier_revision")
+    if (
+        not agent_id
+        or request.get("agent_id") != agent_id
+        or not isinstance(revision, str)
+        or len(revision) != 64
+        or any(ch not in "0123456789abcdef" for ch in revision)
+    ):
+        return None
+    return build_autonomous_replan_obligation_payload(
+        schema_version="autonomous_replan_obligation_v0",
+        stall_threshold=1,
+        trigger_count=1,
+        triggers=[
+            {
+                "kind": "executor_handoff_replan_required",
+                "section": "managed_executor_handoff",
+                "agent_id": agent_id,
+                "frontier_revision": revision,
+                "text": (
+                    "managed session cut over to a new executor and requires post-handoff "
+                    "session review, LoopX state verification, and task replanning"
+                ),
+            }
+        ],
+        guidance_actions=[
+            "read_prior_session_context",
+            "verify_inherited_loopx_state",
+            "reconcile_todos_and_vision",
+        ],
+        todo_actions=[],
+        stop_condition=AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
+        agent_id=agent_id,
+        recommended_action=(
+            "complete the three-pillar post-handoff replan before ordinary edits: "
+            "(1) read prior session messages, Manager Inbox receipts, and worktree git status/log; "
+            "(2) verify inherited LoopX goal/agent identity, canonical Todos, authority sources, and cadence; "
+            "(3) reconcile stalled or unfinished Todos and record an evidence-linked Vision/replan writeback "
+            "or runnable successor"
+        ),
+    )
 
 
 def acceptance_gaps_from_agent_profile_requirement(

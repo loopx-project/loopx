@@ -1239,7 +1239,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
                         from .capabilities.native_chat.managed_handoff import delivered_context, previous_context
 
-                        message = previous_context(self.store, session, adapter, message)
+                        message = previous_context(self.store, session, adapter, message, lane="chat")
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
                             session, current_turn, scope_kind=scope["kind"]):
                         response = adapter.start_turn(message, event_sink, attachments=attachments, reply_documents=True)
@@ -1249,7 +1249,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         from .capabilities.native_chat.external_conversations import ChatExternalConversations
                         response = ChatExternalConversations.execute_turn(self, adapter, session, current_turn, message, event_sink)
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
-                        delivered_context(adapter)
+                        delivered_context(adapter, lane="chat")
             if execution_ended():
                 event_buffer.close()
                 return

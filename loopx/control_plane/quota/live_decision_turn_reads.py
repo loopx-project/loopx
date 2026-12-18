@@ -17,6 +17,9 @@ from .live_decision_contracts import (
 # A host may retain every otherwise runnable attempt. This observation is
 # local to the current check, never authority to acknowledge or resume work.
 _idle_request: ContextVar[tuple[Path, str, str, str, str] | None] = ContextVar("idle_request", default=None)
+_handoff_replan_request: ContextVar[tuple[Path, str, str, str] | None] = ContextVar(
+    "handoff_replan_request", default=None
+)
 
 
 @contextmanager
@@ -27,6 +30,30 @@ def idle_delegation_review(root: Path, goal: str, agent: str, evidence: Mapping[
         yield
     finally:
         _idle_request.reset(token)
+
+
+@contextmanager
+def handoff_replan_review(root: Path, goal: str, agent: str, frontier_revision: str) -> Iterator[None]:
+    token = _handoff_replan_request.set((root.resolve(), goal, agent, frontier_revision))
+    try:
+        yield
+    finally:
+        _handoff_replan_request.reset(token)
+
+
+def handoff_replan_request(
+    agent_id: str | None, *, root: Path, goal_id: str, unbound: bool,
+) -> dict[str, object] | None:
+    """Project the scoped post-handoff replan witness for unbound automatic continuation."""
+    witness = _handoff_replan_request.get()
+    if not unbound or not agent_id or witness is None:
+        return None
+    observed_root, observed_goal, observed_agent, revision = witness
+    if (observed_root, observed_goal, observed_agent) != (root.resolve(), goal_id, agent_id):
+        return None
+    if len(revision) != 64 or any(c not in "0123456789abcdef" for c in revision):
+        return None
+    return {"agent_id": agent_id, "frontier_revision": revision}
 
 
 def _new_revision(request: Mapping[str, object]) -> str | None:

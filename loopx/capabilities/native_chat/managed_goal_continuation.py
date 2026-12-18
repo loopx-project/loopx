@@ -835,16 +835,27 @@ def workspace_repair_decision(
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
                        session: Mapping[str, Any] | None = None, enrolling: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     """Use the same admitted directory in the idle preview, binding and execution."""
+    from ...control_plane.quota.live_decision_turn_reads import handoff_replan_review
+    from .managed_handoff import handoff_replan_revision
     from .steward_managed_mode import managed_session_host_for_session
 
     controller, sid = service.controller, actor["session_id"]
     turn_host = managed_session_host_for_session(session or {})
+    handoff_revision = handoff_replan_revision(service.store, session or {})
+    handoff_root: Path | None = None
+    if handoff_revision is not None and getattr(controller, "registry_path", None) is not None:
+        try:
+            _, handoff_root = native_goal_source(controller, actor["goal_id"])
+        except (OSError, ValueError):
+            handoff_root = None
     for attempt in range(2):
         path = actor.get("workspace_path")
-        guard = _should_run_guard(
-            controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
-            workspace=Path(path) if path else None, turn_host=turn_host,
-        )
+        with (handoff_replan_review(handoff_root, actor["goal_id"], actor["agent_id"], handoff_revision)
+              if handoff_revision is not None and handoff_root is not None else nullcontext()):
+            guard = _should_run_guard(
+                controller, goal_id=actor["goal_id"], agent_id=actor["agent_id"], allowed_reply_routes=routes,
+                workspace=Path(path) if path else None, turn_host=turn_host,
+            )
         action = guard.get("effective_action")
         drift_facts = _inbox_binding_drift_facts(guard)
         eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}

@@ -546,7 +546,12 @@ def _decode_error(decoded: dict[str, object]) -> OarHostError:
     code = str(err.get("code") or "oar_host_error")
     message = str(err.get("message") or "OAR Session Host request failed")
     failure_kind: str | None = None
-    if code in {"oar_session_not_found", "oar_resume_cwd_mismatch"}:
+    if code in {
+        "oar_session_not_found",
+        "oar_resume_cwd_mismatch",
+        "oar_resume_cwd_unlisted",
+        "oar_resume_cwd_unverified",
+    }:
         failure_kind = "session_missing"
     elif code in {
         "oar_unsupported_session_option",
