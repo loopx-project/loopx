@@ -35,7 +35,7 @@ test("both transaction handlers dispatch and replay without state changes", asyn
     const first = await dispatchEffectRuntimeMethod(handlers, method, input);
     assert.deepEqual(await dispatchEffectRuntimeMethod(handlers, method, input), first);
     assert.deepEqual(input, before);
-    assert.equal((first.projection_envelope as JsonObject).complete, false);
+    assert.equal(((first as JsonObject).projection_envelope as JsonObject).complete, false);
   }
 });
 
@@ -49,7 +49,7 @@ test("gates reject malformed source facts before filtering samples", () => {
 });
 
 test("gate projection consumes source eligibility without reclassifying quota", () => {
-  const quota = {interaction_contract: {user_channel: {action_required: true}}};
+  const quota: JsonObject = {interaction_contract: {user_channel: {action_required: true}}};
   const samples = [{item: {goal_id: "synthetic"}, quota,
     gate_source_facts: {eligible: false, formal_gate: null}}];
   assert.deepEqual(projectGlobalGates({...request(), samples}).gates, []);

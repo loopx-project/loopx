@@ -374,11 +374,11 @@ test("pending periodic report projects generation with configured standing deliv
   });
   assert.equal(result.status, "projected");
   assert.equal(
-    (result.projection as JsonObject).external_delivery_authorized,
+    (result.projection as Record<string, unknown>).external_delivery_authorized,
     true,
   );
   assert.equal(
-    (result.projection as JsonObject).agent_read_required,
+    (result.projection as Record<string, unknown>).agent_read_required,
     true,
   );
 });

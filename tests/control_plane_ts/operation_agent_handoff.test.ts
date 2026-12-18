@@ -109,7 +109,7 @@ function nativeStartInput(): JsonObject {
 }
 
 test("callback wake is an exact-session launch fence, never domain execution authority", () => {
-  const value = {...nativeStartInput(), action: "wake",
+  const value: JsonObject = {...nativeStartInput(), action: "wake",
     launch_context: {host: "codex-cli", operation_tools: true, iteration_context: "resume"}};
   value.executor_route = value.actor;
   const plan = planAgentOperationHandoff(value);
@@ -193,7 +193,7 @@ test("native start refuses drift, expiry, missing acceptance identity and effect
 
 test("exact managed scope is filtered before bounded inbox pagination", () => {
   const route = nativeStartInput().actor as JsonObject;
-  const items = Array.from({length: 25}, (_, index) => ({operation_id: `operation-${index}`, route: {...route, todo_id: "other-todo"}}));
+  const items: Array<{operation_id: string; route: JsonObject}> = Array.from({length: 25}, (_, index) => ({operation_id: `operation-${index}`, route: {...route, todo_id: "other-todo"}}));
   items.push({operation_id: "operation-matching", route: {...route}});
   const projected = projectAgentOperationInbox({items, executor_route: route, cursor_scope: "a".repeat(64)});
   assert.equal(projected.pending_count, 1);

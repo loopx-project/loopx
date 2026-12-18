@@ -6,6 +6,7 @@ import {
   evaluateCoordinationTodoSuccessorDerivation,
   TODO_SUCCESSOR_DERIVATION_REQUEST_SCHEMA,
   TODO_SUCCESSOR_DERIVATION_RESULT_SCHEMA,
+  type TodoSuccessorDerivationInput,
 } from "../../loopx/control_plane/coordination/todo_successor_derivation.ts";
 
 const predecessor = {
@@ -20,7 +21,7 @@ const predecessor = {
 };
 
 test("complete derives priority, authority bindings, exclusions, and predecessor relation once", () => {
-  const input = {
+  const input: TodoSuccessorDerivationInput = {
     schema_version: TODO_SUCCESSOR_DERIVATION_REQUEST_SCHEMA,
     command: "complete" as const,
     predecessor,

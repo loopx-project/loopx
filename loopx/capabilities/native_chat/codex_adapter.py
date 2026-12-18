@@ -1343,18 +1343,18 @@ class CodexAppServerAdapter:
 def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, message: str,
                           event_sink: EventSink, attachments: list[JsonDict]) -> JsonDict:
     """Keep attachment support and recovered source-route checks at the adapter."""
-    from ...chat.attachments import require_text_document_route
-    from ...chat.ark_ma_chat_adapter import ArkMaChatAdapter, ark_ma_supports_image_attachments
+    from ...chat.attachments import managed_image_runtime, require_text_document_route
+    from ...chat.oar_chat_adapter import OarChatAdapter
     from .antigravity_adapter import AntigravityAdapter
     require_text_document_route(session, attachments, origin=str(turn.get("origin") or "web"))
-    if not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter, ArkMaChatAdapter)):
+    if isinstance(adapter, OarChatAdapter):
+        if turn.get("origin") != "web" or managed_image_runtime(session) != adapter.runtime_id:
+            raise ValueError("Image input does not match this local managed conversation")
+        return adapter.start_turn_with_attachments(message, event_sink, attachments)
+    if not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError(
-            "attachments currently require the Codex, Antigravity, or Ark Managed Agent endpoint"
+            "attachments currently require the Codex or Antigravity endpoint"
         )
-    if isinstance(adapter, ArkMaChatAdapter) and not ark_ma_supports_image_attachments(adapter=adapter):
-        if str(turn.get("origin") or "") == "lark":
-            return adapter.start_turn(message, event_sink)
-        raise ValueError("image attachments require the Ark Managed Agent HTTP transport")
     return adapter.start_turn_with_attachments(message, event_sink, attachments)
 
 

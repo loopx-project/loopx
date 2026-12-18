@@ -76,6 +76,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
   };
   const distinct = (text: string) => !isRedundantGoalSummary(title, text) && !isRedundantGoalSummary(objective, text);
   const acceptance = goal?.acceptance?.goalId === detail.goalId ? goal.acceptance : null;
+  const hasAcceptanceCriteria = !!tree?.gates.length || !!acceptance?.contract?.checks?.criteria.length;
   const failed = tree?.gates.find(row => row.verdict === 'failed');
   const gap = acceptance?.coverage === 'unavailable' ? undefined : acceptance?.gaps.find(row => row.reason);
   const unverified = tree?.gates.find(row => row.verdict === 'unverified');
@@ -204,7 +205,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     }
     const experiment = tasks?.failed ? 'retry' : tasks?.awaitingReview ? 'e2e' : tasks?.running ? 'dependencies' : 'evidence';
     add('test-delivery', t(`loopx.delivery.${experiment}`), last?.title || evidence, 'draft', taskLabel, evidence);
-    if (!data?.mountedVerifyTree) add('criteria', t('loopx.delivery.criteria'), t('loopx.home.testReason'), 'draft', check, evidence);
+    if (!data?.mountedVerifyTree && !hasAcceptanceCriteria) add('criteria', t('loopx.delivery.criteria'), t('loopx.home.testReason'), 'draft', check, evidence);
     return { title, heading, objective, directions, scene, reading, hasMetric: !!metric, completed };
   }
   if (requirement) {
@@ -224,10 +225,10 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     const suggest = (id: string, label: string, reason: string, section: Direction['destination'] = 'draft') =>
       add(id, label, reason, section, t('loopx.home.summary'), objective);
     const bare = !directions.length;
-    const criteria = tree?.gates.length || acceptance?.contract?.checks?.criteria.length ? 'acceptance' : 'draft';
+    const criteria = hasAcceptanceCriteria ? 'acceptance' : 'draft';
     if (bare && (detail.agentTodos.done || detail.userTodos.done)) suggest('results', t('loopx.home.reviewResults'), t('loopx.home.userReason'));
     else if (bare) suggest('slice', t('loopx.home.slice'), t('loopx.home.sliceReason'));
-    if (data?.verifySummary?.packStatus === 'absent') suggest('criteria', t('loopx.delivery.criteria'), t('loopx.home.testReason'));
+    if (data?.verifySummary?.packStatus === 'absent' && !hasAcceptanceCriteria) suggest('criteria', t('loopx.delivery.criteria'), t('loopx.home.testReason'));
     else suggest('output', t('loopx.home.output'), t('loopx.home.outputReason'), 'files');
     if (bare || directions.length < 4) suggest('finish', t('loopx.home.finish'), t('loopx.home.finishReason'), criteria);
     if (bare || directions.length < 4) suggest('risk', t('loopx.home.risk'), t('loopx.home.riskReason'));

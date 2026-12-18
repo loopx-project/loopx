@@ -46,8 +46,9 @@ def test_generic_cli_validator_uses_the_result_writeback_lease_policy(
     goal = "loopx-turn-fixture"
     agent = "codex-fixture"
     binding = ["--goal-id", goal, "--todo-id", "todo_fixture0001", "--owner", agent]
+    turn_instance_id = "original-validation-lease"
     code, acquired = run_json_cli_result(
-        "task-lease", "acquire", *binding, "--idempotency-key", "original-validation-lease",
+        "task-lease", "acquire", *binding, "--idempotency-key", turn_instance_id,
         "--ttl-seconds", "600", registry_path=registry, runtime_root=runtime,
     )
     assert code == 0, acquired
@@ -94,6 +95,7 @@ def test_generic_cli_validator_uses_the_result_writeback_lease_policy(
     validator = f"import sys; from pathlib import Path; sys.stdin.read(); Path({str(marker)!r}).touch()"
     code, payload = run_json_cli_result(
         "turn", "run-once", "--goal-id", goal, "--agent-id", agent, "--host", "generic-cli",
+        "--turn-instance-id", turn_instance_id,
         "--project", str(project), "--host-adapter-request-schema", "loopx_turn_host_request_v1",
         "--host-adapter-command-json", json.dumps([sys.executable, str(host_script)]),
         "--validation-command-json", json.dumps([sys.executable, "-c", validator]),

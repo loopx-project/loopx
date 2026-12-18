@@ -219,7 +219,6 @@ test("canonical ready-plan verification rejects semantic mutations", () => {
         plan: mutatedPlan,
         receipt: receipt(currentPlan),
       }),
-      undefined,
       label,
     );
   }
