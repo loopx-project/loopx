@@ -495,7 +495,7 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
         def load_session(self, _sid):
             return {"continue_goal": True}
 
-        def turn_for_client(self, _sid, client_id):
+        def turn_for_client(self, _sid, client_id, *, observe_client=None):
             return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
 
     class _Service:

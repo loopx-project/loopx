@@ -13,6 +13,14 @@ from loopx.capabilities.native_chat.turn_feedback import (
 from loopx.chat_server import ChatRequestHandler
 
 
+def test_confirmed_oversize_refusal_is_distinct_from_a_model_failure():
+    result = {"ok": False, "error_code": "input_too_large",
+              "effects": {"host_invoked": True, "state_written": False}}
+    assert incomplete_turn_feedback(result) == "请求超过执行器的输入上限，模型尚未启动。未写回任务状态。"
+    result.update(error_code="protocol_error", error="input_too_large")
+    assert "尚未启动" not in incomplete_turn_feedback(result)
+
+
 def test_failed_binding_with_unknown_effects_never_claims_saved_state():
     result = {
         "ok": False,
@@ -33,6 +41,31 @@ def test_known_stop_and_deferral_have_distinct_feedback():
     feedback = incomplete_turn_feedback(result)
     assert all(term in feedback for term in ("执行器请求协助", "负责人", "已调用执行器", "未写回"))
     assert "任务选择已推迟" in incomplete_turn_feedback({"error_code": "turn_todo_selection_deferred"})
+
+
+def test_model_refusal_names_the_cause_and_the_repair():
+    result = {"ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "unsupported_model",
+              "effects": {"host_invoked": True, "state_written": False}}
+    assert incomplete_turn_feedback(result) == (
+        "本轮执行失败。执行器当前不支持会话所选的模型。本次调用已调用执行器，未写回任务状态。"
+        "请为该执行器换一个当前账户可用的模型，或修正它的默认模型后再继续。")
+    # Any other code, or none, keeps the generic failure text that history already holds.
+    assert incomplete_turn_feedback({**result, "error_code": "host_gate"}) == "本轮执行失败。本次调用已调用执行器，未写回任务状态。"
+    assert incomplete_turn_feedback({k: v for k, v in result.items() if k != "error_code"}) == (
+        "本轮执行失败。本次调用已调用执行器，未写回任务状态。")
+
+
+def test_a_saved_model_refusal_reply_is_shown_as_recorded():
+    reply = incomplete_turn_feedback({
+        "ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "unsupported_model",
+        "effects": {"host_invoked": True, "state_written": False},
+    })
+    rows = [{"turn_id": "turn", "role": "agent", "text": reply, "message_id": "managed.turn.completed"}]
+
+    def load_turn(*_args):
+        raise AssertionError("a reply that already names its cause must not reopen its Turn")
+
+    assert project_native_turn_feedback(rows, "session", load_turn) == rows
 
 
 @pytest.mark.parametrize("variant,project", [
@@ -183,6 +216,8 @@ def test_session_snapshot_resolves_store_load_turn_lazily(tmp_path: Path):
 
     class Handler:
         path = "/api/chat/sessions/s1?message_limit=200"
+        headers = {}
+        _render_history = ChatRequestHandler._render_history
 
         class server:
             registry_path = tmp_path / "registry.json"

@@ -250,8 +250,6 @@ for (const retired of [
   "settlement.receipt_bound_terminal_phase",
   "todo.completion.reduce",
   "todo.monitor_metadata.plan",
-  "todo.terminal.decide",
-  "todo.mutation.decide",
 ]) {
   test(`unused leaf RPC ${retired} fails closed`, async () => {
     assert.equal(handlers.has(retired), false);
@@ -259,6 +257,11 @@ for (const retired of [
       {code: "unsupported_method"});
   });
 }
+
+test("coordination todo lifecycle decision RPCs remain registered for authority_core.decide", () => {
+  assert.equal(handlers.has("todo.terminal.decide"), true);
+  assert.equal(handlers.has("todo.mutation.decide"), true);
+});
 
 
 test("explicit Host retry is registered and requires a valid typed failure and intent", async () => {

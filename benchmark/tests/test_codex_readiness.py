@@ -79,7 +79,7 @@ for line in sys.stdin:
 @contextmanager
 def native_python_receiver(env):
     """Launch the stdlib fixture with the current interpreter, inside the budget."""
-    from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport
+    from loopx.extensions.codex_stdio import StdioNativeGoalTransport
 
     spawn = StdioNativeGoalTransport.spawn
 
@@ -211,7 +211,7 @@ def test_real_native_cli_retry_and_failure_boundaries(tmp_path, mode, ok, attemp
 def test_total_deadline_cannot_be_reset_by_retry(tmp_path, monkeypatch, expire_at):
     from contextlib import contextmanager
     from benchmark.runtime import codex_readiness
-    from loopx.control_plane.turn_driver.codex_stdio import NativeGoalProtocolError
+    from loopx.extensions.codex_stdio import NativeGoalProtocolError
     env, _, _, _ = native_fixture(tmp_path, "success")
     now = [100.0]
     monkeypatch.setattr(codex_readiness.time, "monotonic", lambda: now[0])
@@ -253,7 +253,7 @@ def test_total_deadline_cannot_be_reset_by_retry(tmp_path, monkeypatch, expire_a
 def test_retry_charges_cleanup_and_backoff_and_uses_a_fresh_home(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from benchmark.runtime import codex_readiness
-    from loopx.control_plane.turn_driver.codex_stdio import NativeGoalProtocolError
+    from loopx.extensions.codex_stdio import NativeGoalProtocolError
     env, _, home, _ = native_fixture(tmp_path, "success")
     now = [100.0]
     monkeypatch.setattr(codex_readiness.time, "monotonic", lambda: now[0])
@@ -290,7 +290,7 @@ def test_retry_charges_cleanup_and_backoff_and_uses_a_fresh_home(tmp_path, monke
 @pytest.mark.parametrize("expiry", ["spawn", "initialize"])
 def test_native_reader_rechecks_deadline_after_spawn_and_before_notify(tmp_path, monkeypatch, expiry):
     from benchmark.runtime import codex_readiness
-    from loopx.control_plane.turn_driver import codex_stdio
+    from loopx.extensions import codex_stdio
     env, _, _, _ = native_fixture(tmp_path, "success")
     now = [100.0]
     monkeypatch.setattr(codex_readiness.time, "monotonic", lambda: now[0])

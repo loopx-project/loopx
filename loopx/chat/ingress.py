@@ -184,8 +184,10 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     ) -> dict[str, object]:
         return _matched_discovered_turn(session_id, client_id, path, fresh)
 
-    def turn_for_client(self, session_id: str, client_turn_id: str) -> dict[str, object] | None:
-        return _turn_for_client(self, session_id, client_turn_id)
+    def turn_for_client(
+        self, session_id: str, client_turn_id: str, *, observe_client: Callable[[str], None] | None = None,
+    ) -> dict[str, object] | None:
+        return _turn_for_client(self, session_id, client_turn_id, observe_client=observe_client)
 
     def runtime_activation_lock(self) -> AbstractContextManager[Path]:
         return chat_runtime_activation_lock(self.root.parent)
@@ -272,6 +274,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         origin: str = "external",
         external_agent_target: Mapping[str, object] | None = None,
         collaboration_request: Mapping[str, object] | None = None,
+        validate_session: Callable[[Mapping[str, object]], None] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Persist one follow-up without replacing the active Turn."""
         return _create_queued_turn(
@@ -285,6 +288,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             origin=origin,
             external_agent_target=external_agent_target,
             collaboration_request=collaboration_request,
+            validate_session=validate_session,
             max_pending=as_int(SESSION_QUEUE_MAX_PENDING, 20),
             lock_fn=exclusive_file_lock,
         )

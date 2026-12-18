@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "loopx", specifier = ">=1.1.0" }]
+requires-dist = [{ name = "loopx", specifier = ">=1.2.0" }]
 
 [[package]]
 name = "tzdata"

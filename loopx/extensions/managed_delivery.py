@@ -28,6 +28,7 @@ if TYPE_CHECKING:
         def steer_running_inbox(
             self, service: object, session: Mapping[str, object], turn: Mapping[str, object],
             observations: dict[str, tuple[str, float, Any]],
+            *, queue_only: bool = False,
         ) -> None: ...
 
     class _ReportDelivery(Protocol):

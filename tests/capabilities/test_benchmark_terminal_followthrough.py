@@ -173,7 +173,7 @@ def test_write_failure_keeps_original_slot_then_replay_preserves_new_metrics(cam
 def test_board_failure_or_readback_failure_cannot_release(campaign, monkeypatch):
     args, board, envelope, _ = campaign
     before = envelope.read_bytes()
-    monkeypatch.setattr(tf, "_replace_domain_state_jsonl", lambda *a: None)
+    monkeypatch.setattr("loopx.domain_state.write_bytes_atomic", lambda *a: None)
     with pytest.raises(ValueError, match="board readback"):
         tf.reconcile_benchmark_terminal(**args, execute=True)
     assert envelope.read_bytes() == before
