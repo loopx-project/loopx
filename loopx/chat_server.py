@@ -31,8 +31,7 @@ from .chat.action_normalization import WorkspaceNotGranted
 from .chat.attachments import (
     CHAT_JSON_MAX_BYTES,
     CHAT_TURN_MAX_BODY_BYTES,
-    normalize_local_chat_attachments,
-    supports_steering_images,
+    local_image_capabilities,
     validate_chat_turn_envelope,
 )
 from .chat_actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
@@ -616,9 +615,8 @@ class ChatRequestHandler(
             return
         try:
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
-            validate_chat_turn_envelope(body)
-            message, version = local_turn_input(session, body)
-            attachments = normalize_local_chat_attachments(session, body.get("attachments"))
+            message, version, attachments = local_turn_input(
+                session, body, loopback=is_loopback_host(str(self.server.server_address[0])))
             client_turn_id = _compact_text(body.get("client_turn_id"), limit=160) or uuid.uuid4().hex
         except (ValueError, TypeError, OverflowError) as exc:
             self._send_error(str(exc), turn_replay_safe=True, delivery_state="not_delivered")
@@ -759,10 +757,11 @@ class ChatRequestHandler(
                 rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
             project_provider=lambda rows: self._link_history_images(
                 session_id, session, selection, project_private_reply_history(store, session, rows)))
-        if "session" in payload and supports_steering_images(session) and is_loopback_host(str(self.server.server_address[0])):
-            payload["session"] = {**payload["session"], "steering_images": True}
-        if markers and "session" in payload:
-            payload["session"] = media.summary(payload["session"], markers)
+        if "session" in payload:
+            if (caps := local_image_capabilities(session)) and is_loopback_host(str(self.server.server_address[0])):
+                payload["session"] = {**payload["session"], **caps}
+            if markers:
+                payload["session"] = media.summary(payload["session"], markers)
         return payload
 
     @effect_runtime_request_scope()
