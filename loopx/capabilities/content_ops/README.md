@@ -351,20 +351,22 @@ distinct `source_refs` differing only in trailing `-._:` characters), encodes
 every entry of a legacy `channels` list into canonical `channel` without
 dropping trailing channels (rejecting duplicate/colliding channels or combined
 tokens over the 128-character canonical limit fail-closed), recovers complete
-unversioned lifecycle items (including terminal `skipped` / `superseded`
-states) through the canonical lifecycle validator without reopening them as
-`captured` or inferring approval authority, restricts explicit legacy `status`
-values on fresh intake records to an explicit initial intake allowlist
-(rejecting unknown, non-ASCII, camelCase, or post-intake statuses and
-unverified delivery evidence fail-closed), rejects colliding normalized
-references and local filesystem paths fail-closed, derives fallback
-`content_ref` stems only from verified document path values (falling back to
-`legacy-intake:<item_id>` whenever `draft_markdown` /
-`archived_source_markdown` carries inline prose so draft bodies stay strictly
-confined to the optional `0600` sidecar), binds `content_digest` strictly to
-explicit `content_digest` / `draft_sha256` or the exact UTF-8 bytes of inline
+unversioned lifecycle items (including terminal `skipped` / `superseded` and
+`approved` states) through the canonical lifecycle validator only after
+verifying that any accompanying `draft_markdown` or `draft_sha256` on the raw
+record agrees with `content_digest` (never rewriting an approved digest or
+inferring approval authority), restricts explicit legacy `status` values on
+fresh intake records to an explicit initial intake allowlist (rejecting
+unknown, non-ASCII, camelCase, or post-intake statuses and unverified delivery
+evidence fail-closed), rejects colliding normalized references and local
+filesystem paths fail-closed, separates document-path detection (including
+paths whose filenames contain spaces or non-ASCII characters) from safe ASCII
+`content_ref` stem extraction (falling back to `legacy-intake:<item_id>` when
+no safe ASCII stem exists while keeping inline prose strictly confined to the
+optional `0600` sidecar), binds `content_digest` strictly to explicit
+`content_digest` / `draft_sha256` or the exact UTF-8 bytes of inline
 `draft_markdown` without reading external file paths or synthesizing digests
-from metadata or `source_sha256`, retains unpromoted or transformed raw
-fields in the optional `0600` sidecar, unlinks any newly created partial output
-files on write interruption while refusing to overwrite pre-existing files, and
-never grants publication or external write authority.
+from metadata or `source_sha256`, retains unpromoted or transformed raw fields
+in the optional `0600` sidecar, unlinks any newly created partial output files
+on write interruption while refusing to overwrite pre-existing files, and never
+grants publication or external write authority.

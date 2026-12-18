@@ -1515,3 +1515,222 @@ def test_inline_draft_digest_binds_approval_and_rejects_stale_or_missing_content
     ):
         with pytest.raises(ValueError):
             normalize_legacy_content_ops_item(unanchored)
+
+
+def test_unversioned_approved_recovery_rejects_conflicting_draft_or_digest_across_cli(
+    tmp_path: Path,
+) -> None:
+    monday_text = "Launch on Monday."
+    friday_text = "Launch on Friday."
+    friday_hex = hashlib.sha256(friday_text.encode("utf-8")).hexdigest()
+
+    def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json", "content-ops", *cli_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    monday_in = tmp_path / "monday.intake.json"
+    monday_in.write_text(
+        json.dumps(
+            {
+                "item_id": "launch-item",
+                "channel": "blog",
+                "created_at": "2026-12-16T01:00:00Z",
+                "draft_markdown": monday_text,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monday_norm = run_cli("item-normalize", "--input-json", str(monday_in))
+    assert monday_norm.returncode == 0, (monday_norm.stdout, monday_norm.stderr)
+    monday_item = json.loads(monday_norm.stdout)["item"]
+    monday_item_file = tmp_path / "monday.canonical.json"
+    monday_item_file.write_text(json.dumps(monday_item), encoding="utf-8")
+
+    submit_ev = tmp_path / "submit.ev.json"
+    submit_ev.write_text(
+        json.dumps(
+            {
+                "event_id": "ev-sub-1",
+                "action": "submit_review",
+                "expected_state": "captured",
+                "expected_revision": 1,
+                "occurred_at": "2026-12-16T01:05:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    sub_res = run_cli("item-transition", "--item-json", str(monday_item_file), "--event-json", str(submit_ev))
+    assert sub_res.returncode == 0
+    review_item_file = tmp_path / "monday.review_ready.json"
+    review_item_file.write_text(json.dumps(json.loads(sub_res.stdout)["item"]), encoding="utf-8")
+
+    approve_ev = tmp_path / "approve.ev.json"
+    approve_ev.write_text(
+        json.dumps(
+            {
+                "event_id": "ev-apr-1",
+                "action": "approve",
+                "expected_state": "review_ready",
+                "expected_revision": 1,
+                "occurred_at": "2026-12-16T01:10:00Z",
+                "payload": {
+                    "approval_ref": "apr-monday-1",
+                    "revision": 1,
+                    "content_digest": monday_item["content_digest"],
+                    "effect_kind": "publish",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    apr_res = run_cli("item-transition", "--item-json", str(review_item_file), "--event-json", str(approve_ev))
+    assert apr_res.returncode == 0
+    approved_item = json.loads(apr_res.stdout)["item"]
+    assert approved_item["state"] == "approved"
+
+    unversioned_base = dict(approved_item)
+    del unversioned_base["schema_version"]
+
+    # Same-body recovery succeeds and keeps approved state in both commands.
+    same_dir = tmp_path / "same_body"
+    same_dir.mkdir()
+    same_in = same_dir / "item.json"
+    same_in.write_text(json.dumps({**unversioned_base, "draft_markdown": monday_text}), encoding="utf-8")
+    same_out = tmp_path / "same.out.json"
+    same_side = tmp_path / "same.side.json"
+    same_norm = run_cli(
+        "item-normalize",
+        "--input-json",
+        str(same_in),
+        "--output-item-json",
+        str(same_out),
+        "--sidecar-json",
+        str(same_side),
+    )
+    assert same_norm.returncode == 0, (same_norm.stdout, same_norm.stderr)
+    assert json.loads(same_out.read_text(encoding="utf-8"))["state"] == "approved"
+    same_inv = run_cli("queue-inventory", "--items-dir", str(same_dir), "--allow-legacy-compat")
+    assert same_inv.returncode == 0
+    assert json.loads(same_inv.stdout)["projection"]["items"][0]["state"] == "approved"
+
+    # Conflicting body or conflicting draft_sha256 fails closed without creating outputs or delivery projection.
+    for idx, conflict_extra in enumerate(
+        (
+            {"draft_markdown": friday_text},
+            {"draft_sha256": friday_hex},
+        ),
+        start=1,
+    ):
+        c_dir = tmp_path / f"conflict_{idx}"
+        c_dir.mkdir()
+        c_in = c_dir / "item.json"
+        c_in.write_text(json.dumps({**unversioned_base, **conflict_extra}), encoding="utf-8")
+        c_out = tmp_path / f"conflict_{idx}.out.json"
+        c_side = tmp_path / f"conflict_{idx}.side.json"
+
+        c_norm = run_cli(
+            "item-normalize",
+            "--input-json",
+            str(c_in),
+            "--output-item-json",
+            str(c_out),
+            "--sidecar-json",
+            str(c_side),
+        )
+        assert c_norm.returncode == 1
+        assert not c_out.exists()
+        assert not c_side.exists()
+
+        c_inv = run_cli("queue-inventory", "--items-dir", str(c_dir), "--allow-legacy-compat")
+        assert c_inv.returncode == 1
+        c_inv_payload = json.loads(c_inv.stdout)
+        assert c_inv_payload["ok"] is False
+        assert c_inv_payload["projection"] is None
+
+
+@pytest.mark.parametrize(
+    ("rel_doc_path", "expected_ref"),
+    [
+        ("notes/team note.md", "team-note"),
+        ("notes/活动.md", "legacy-intake:path-item"),
+    ],
+)
+def test_doc_paths_with_spaces_or_non_ascii_require_explicit_digest_and_never_hash_path_string(
+    tmp_path: Path,
+    rel_doc_path: str,
+    expected_ref: str,
+) -> None:
+    # Create the actual file on disk and mutate it from Monday to Friday to verify:
+    # (1) path-only without digest is rejected (never hashes path text, never reads external file),
+    # (2) supplying each draft's explicit draft_sha256 produces distinct digests while keeping safe content_ref.
+    disk_doc = tmp_path / rel_doc_path
+    disk_doc.parent.mkdir(parents=True, exist_ok=True)
+    monday_bytes = b"Launch on Monday."
+    friday_bytes = b"Launch on Friday."
+
+    def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json", "content-ops", *cli_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for idx, raw_bytes in enumerate((monday_bytes, friday_bytes), start=1):
+        disk_doc.write_bytes(raw_bytes)
+        no_digest_dir = tmp_path / f"missing_digest_{idx}"
+        no_digest_dir.mkdir()
+        no_digest_in = no_digest_dir / "in.json"
+        no_digest_in.write_text(
+            json.dumps(
+                {
+                    "item_id": "path-item",
+                    "channel": "blog",
+                    "created_at": "2026-12-16T01:00:00Z",
+                    "draft_markdown": rel_doc_path,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        missing_norm = run_cli("item-normalize", "--input-json", str(no_digest_in))
+        missing_inv = run_cli("queue-inventory", "--items-dir", str(no_digest_dir), "--allow-legacy-compat")
+        assert missing_norm.returncode == 1
+        assert missing_inv.returncode == 1
+
+    mon_with_digest = normalize_legacy_content_ops_item(
+        {
+            "item_id": "path-item",
+            "channel": "blog",
+            "created_at": "2026-12-16T01:00:00Z",
+            "draft_markdown": rel_doc_path,
+            "draft_sha256": hashlib.sha256(monday_bytes).hexdigest(),
+        }
+    )
+    fri_with_digest = normalize_legacy_content_ops_item(
+        {
+            "item_id": "path-item",
+            "channel": "blog",
+            "created_at": "2026-12-16T01:00:00Z",
+            "draft_markdown": rel_doc_path,
+            "draft_sha256": hashlib.sha256(friday_bytes).hexdigest(),
+        }
+    )
+    assert mon_with_digest["item"]["content_ref"] == expected_ref
+    assert fri_with_digest["item"]["content_ref"] == expected_ref
+    assert mon_with_digest["item"]["content_digest"] != fri_with_digest["item"]["content_digest"]
+
+    # Contrast: single-line inline prose without path structure continues to compute UTF-8 digest.
+    inline_single = normalize_legacy_content_ops_item(
+        {
+            "item_id": "path-item",
+            "channel": "blog",
+            "created_at": "2026-12-16T01:00:00Z",
+            "draft_markdown": "Launch on Monday.",
+        }
+    )
+    assert inline_single["item"]["content_digest"] == "sha256:" + hashlib.sha256(monday_bytes).hexdigest()

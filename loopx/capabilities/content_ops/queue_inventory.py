@@ -37,9 +37,7 @@ _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/(\d+)/?$")
 _UNSAFE_TOKEN_CHARS_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 _WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_LEGACY_DOC_FILE_PATH_RE = re.compile(
-    r"^(?:[A-Za-z]:/|~?/)?(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:md|markdown|mdx|txt|rst|org|html|json)$"
-)
+_KNOWN_DOC_EXTENSION_RE = re.compile(r"\.(?:md|markdown|mdx|txt|rst|org|html|json)$")
 _LEGACY_EXPLICIT_PATH_BASENAME_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.[A-Za-z0-9]{1,16}$"
 )
@@ -252,7 +250,33 @@ def _write_exclusive_private_json(path_text: str, payload: Mapping[str, Any], *,
     return target
 
 
-def _extract_legacy_path_stem(raw_value: Any, *, strict_no_spaces: bool) -> str | None:
+def _looks_like_legacy_doc_path(raw_value: Any) -> bool:
+    if not isinstance(raw_value, str):
+        return False
+    if "\n" in raw_value or "\r" in raw_value or "\0" in raw_value or "\t" in raw_value:
+        return False
+    text = raw_value.strip()
+    if not text or len(text) > 512 or text.startswith("#"):
+        return False
+    lowered = text.lower()
+    if (
+        text.startswith(_LOCAL_PATH_PREFIXES)
+        or lowered.startswith("file:")
+        or _WINDOWS_DRIVE_PATH_RE.match(text) is not None
+    ):
+        return True
+    normalized_sep = text.replace("\\", "/")
+    if _KNOWN_DOC_EXTENSION_RE.search(normalized_sep.lower()) is None:
+        return False
+    if any(ch in normalized_sep for ch in ("#", ">", "`", "*", "?", "!")) or ". " in normalized_sep:
+        return False
+    if "/" in normalized_sep:
+        segments = normalized_sep.split("/")
+        return all(bool(seg.strip()) for seg in segments)
+    return not any(ch.isspace() for ch in normalized_sep)
+
+
+def _extract_legacy_path_stem(raw_value: Any, *, strict_doc_path: bool) -> str | None:
     if not isinstance(raw_value, str):
         return None
     if "\n" in raw_value or "\r" in raw_value or "\0" in raw_value or "\t" in raw_value:
@@ -261,10 +285,8 @@ def _extract_legacy_path_stem(raw_value: Any, *, strict_no_spaces: bool) -> str 
     if not text or len(text) > 512 or text.startswith("#"):
         return None
     normalized_sep = text.replace("\\", "/")
-    if strict_no_spaces:
-        if any(ch.isspace() for ch in normalized_sep):
-            return None
-        if _LEGACY_DOC_FILE_PATH_RE.fullmatch(normalized_sep) is None:
+    if strict_doc_path:
+        if not _looks_like_legacy_doc_path(raw_value):
             return None
     else:
         path_without_drive = (
@@ -278,9 +300,12 @@ def _extract_legacy_path_stem(raw_value: Any, *, strict_no_spaces: bool) -> str 
         if _LEGACY_EXPLICIT_PATH_BASENAME_RE.fullmatch(basename) is None:
             return None
     stem = Path(normalized_sep).stem
-    if not stem or stem in {".", ".."} or not _has_ascii_alnum(stem):
+    if not stem or stem in {".", ".."} or not _has_ascii_alnum(stem) or len(stem) > 128:
         return None
-    return stem
+    try:
+        return _normalize_legacy_token(stem, field="content_ref")
+    except ValueError:
+        return None
 
 
 def _derive_legacy_content_ref(record: Mapping[str, Any], item_id: str) -> str:
@@ -288,13 +313,13 @@ def _derive_legacy_content_ref(record: Mapping[str, Any], item_id: str) -> str:
     if explicit is not None:
         return _normalize_legacy_token(explicit, field="content_ref")
     for explicit_path_key in ("draft_path", "essay_path"):
-        stem = _extract_legacy_path_stem(record.get(explicit_path_key), strict_no_spaces=False)
+        stem = _extract_legacy_path_stem(record.get(explicit_path_key), strict_doc_path=False)
         if stem is not None:
-            return _normalize_legacy_token(stem, field="content_ref")
+            return stem
     for markdown_field_key in ("draft_markdown", "archived_source_markdown"):
-        stem = _extract_legacy_path_stem(record.get(markdown_field_key), strict_no_spaces=True)
+        stem = _extract_legacy_path_stem(record.get(markdown_field_key), strict_doc_path=True)
         if stem is not None:
-            return _normalize_legacy_token(stem, field="content_ref")
+            return stem
     return _normalize_legacy_token(f"legacy-intake:{item_id}", field="content_ref")
 
 
@@ -315,7 +340,7 @@ def _extract_inline_draft_markdown(record: Mapping[str, Any]) -> str | None:
         return None
     if not isinstance(raw_md, str) or not raw_md.strip() or "\0" in raw_md:
         raise ValueError("draft_markdown must be a non-empty string without NUL when present")
-    if _extract_legacy_path_stem(raw_md, strict_no_spaces=True) is not None:
+    if _looks_like_legacy_doc_path(raw_md):
         return None
     return raw_md
 
@@ -473,6 +498,9 @@ def _recover_unversioned_lifecycle_item(raw_record: Mapping[str, Any]) -> dict[s
             _reject_local_path_value(entry, field="source_ref")
 
     canonical = _require_item(candidate)
+    derived_digest = _derive_legacy_digest(raw_record)
+    if derived_digest != canonical["content_digest"]:
+        raise ValueError("unversioned lifecycle item content_digest conflicts with raw draft evidence")
     if _timestamp_value(canonical["updated_at"], "updated_at") < _timestamp_value(
         canonical["created_at"], "created_at"
     ):
