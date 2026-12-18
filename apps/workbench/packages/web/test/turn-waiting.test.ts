@@ -1,6 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTimeline, workWaitDuration, type StoredEvent } from '../src/timeline.js';
+import * as React from 'react';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { buildTimeline, workWaitDuration, type Item, type StoredEvent } from '../src/timeline.js';
+import { ThreadView } from '../src/components/ThreadView.js';
+import { t as translate } from '../src/i18n/index.js';
+
+(globalThis as unknown as { React: typeof React }).React = React;
 
 const event = (type: string, data = {}, seq = 1): StoredEvent => ({
   threadId: 'thread', turnId: 'turn', seq, type, data, ts: '2026-10-19T13:00:00.000Z',
@@ -65,5 +72,118 @@ test('a quiet reply waits for updates without settling the turn, including after
       event('turn.error', { message: 'failed' }, 6)]) {
       assert.equal(elapsed([next]), '', next.type);
     }
+  }
+});
+
+const nodeText = (node: ReactTestInstance): string => node.children
+  .map(child => typeof child === 'string' ? child : nodeText(child))
+  .join('');
+
+const workButtons = (renderer: ReactTestRenderer) => renderer.root.findAll(node => node.type === 'button'
+  && typeof node.props.className === 'string' && node.props.className.split(' ').includes('work-toggle'));
+
+async function renderThread(items: Item[]): Promise<ReactTestRenderer> {
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(React.createElement(ThreadView, {
+      items, roots: [], loadImage: async () => new Blob(), loadFile: async () => new Blob(),
+    }));
+  });
+  return renderer;
+}
+
+function crossBlockEvents(turnId: string, t0: number, aEnded: boolean, deferred: boolean): StoredEvent[] {
+  const at = (ms: number) => new Date(t0 + ms).toISOString();
+  const ev = (type: string, data: Record<string, unknown>, seq: number, ms: number): StoredEvent => ({
+    ...event(type, data, seq), turnId, ts: at(ms),
+  });
+  return [
+    ev('turn.started', { text: 'hello' }, 1, 0),
+    ...(deferred
+      ? [ev('history.work', { count: 1, version: 3 }, 2, 10)]
+      : [ev('tool.start', { id: 'a', title: 'Tool A', kind: 'execute', status: 'in_progress' }, 2, 10)]),
+    ev('approval.request', { approvalId: 'optional', title: 'Optional approval', options: [] }, 3, 20),
+    ev('approval.resolved', { approvalId: 'optional', decision: { optionId: 'reject' } }, 4, 30),
+    ev('tool.start', { id: 'b', title: 'Tool B', kind: 'execute', status: 'in_progress' }, 5, 40),
+    ev('tool.end', { id: 'b', status: 'completed' }, 6, 500),
+    ev('message.delta', { text: 'Progress' }, 7, 1000),
+    ...(aEnded ? [ev('tool.end', { id: 'a', status: 'completed' }, 8, 1100)] : []),
+  ];
+}
+
+test('ThreadView keeps the last work label working while an earlier block in the same turn is active', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'] });
+  const t0 = Date.now() - 1000;
+  let renderer = await renderThread(buildTimeline(crossBlockEvents('turn-live', t0, false, false)).items);
+  try {
+    const advance = async (ms: number) => { await act(async () => { t.mock.timers.tick(ms); }); };
+    await advance(15_000);
+    let labels = workButtons(renderer).map(nodeText);
+    assert.equal(labels.length, 2);
+    assert.equal(labels[0]!.includes(translate('view.working')), true);
+    assert.equal(labels[1]!.includes(translate('view.waitingUpdate')), false, labels[1]);
+
+    await advance(16_000);
+    labels = workButtons(renderer).map(nodeText);
+    assert.equal(labels[1]!.includes(translate('view.waitingUpdate')), false, 'the conflict remains at 31s');
+
+    await act(async () => {
+      renderer.update(React.createElement(ThreadView, {
+        items: buildTimeline(crossBlockEvents('turn-live', t0, true, false)).items,
+        roots: [], loadImage: async () => new Blob(), loadFile: async () => new Blob(),
+      }));
+    });
+    await advance(1000);
+    labels = workButtons(renderer).map(nodeText);
+    assert.equal(labels[1]!.includes(translate('view.waitingUpdate')), true, labels[1]);
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
+test('static first render also counts an earlier active block before effects run', () => {
+  const t0 = Date.now() - 17_000;
+  const items = buildTimeline(crossBlockEvents('turn-static', t0, false, false)).items;
+  const html = renderToStaticMarkup(React.createElement(ThreadView, {
+    items, roots: [], loadImage: async () => new Blob(), loadFile: async () => new Blob(),
+  }));
+  assert.equal(html.includes(translate('view.waitingUpdate')), false);
+});
+
+test('ThreadView treats an earlier unloaded work page as busy but excludes ended turns', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'] });
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCancel = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.cancelAnimationFrame = () => {};
+  const t0 = Date.now() - 1000;
+  try {
+    const renderer = await renderThread(buildTimeline(crossBlockEvents('turn-deferred', t0, false, true)).items);
+    try {
+      await act(async () => { t.mock.timers.tick(15_000); });
+      const labels = workButtons(renderer).map(nodeText);
+      assert.equal(labels[1]!.includes(translate('view.waitingUpdate')), false, labels[1]);
+    } finally {
+      await act(async () => renderer.unmount());
+    }
+
+    const oldEvents: StoredEvent[] = [
+      { ...event('turn.started', { text: 'old' }, 1), turnId: 'old-turn', ts: new Date(t0).toISOString() },
+      { ...event('tool.start', { id: 'old-a', status: 'in_progress' }, 2), turnId: 'old-turn', ts: new Date(t0 + 10).toISOString() },
+      { ...event('turn.done', { stopReason: 'end_turn' }, 3), turnId: 'old-turn', ts: new Date(t0 + 20).toISOString() },
+    ];
+    const newEvents = crossBlockEvents('new-turn', t0, true, false).map((ev, i) => ({ ...ev, seq: i + 11 }));
+    const oldRenderer = await renderThread(buildTimeline([...oldEvents, ...newEvents]).items);
+    try {
+      await act(async () => { t.mock.timers.tick(15_000); });
+      const labels = workButtons(oldRenderer).map(nodeText);
+      assert.equal(labels.length, 3);
+      assert.equal(labels[2]!.includes(translate('view.waitingUpdate')), true, labels[2]);
+    } finally {
+      await act(async () => oldRenderer.unmount());
+    }
+  } finally {
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCancel;
   }
 });
