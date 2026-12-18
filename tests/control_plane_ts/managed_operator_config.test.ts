@@ -290,6 +290,40 @@ test("stagnationSelectiveReset preserves historical best artifact and failed fac
     last_refresh_after_turn_id: "t3",
   });
   assert.equal(suppressed.should_refresh_prefix, false);
+
+  // Once `last_refresh_after_turn_id` ages out of the 16-turn window in a 30+ turn session,
+  // selective reset remains eligible instead of permanently deadlocking.
+  const agedOutWindow = Array.from({length: 14}, (_, i) => ({
+    turn_id: `t_adv_${i + 10}`,
+    todo_id: "todo_c",
+    result_kind: "validated_progress",
+    delivery_outcome: "outcome_progress",
+    validation_passed: true,
+    summary: "Advancing step",
+  })).concat([
+    {
+      turn_id: "t_stag_30",
+      todo_id: "todo_d",
+      result_kind: "repair_required",
+      validation_passed: false,
+      summary: "New failure 1",
+    },
+    {
+      turn_id: "t_stag_31",
+      todo_id: "todo_d",
+      result_kind: "iteration_failed",
+      validation_passed: false,
+      summary: "New failure 2",
+    },
+  ]);
+  const refiredAfterEviction = evaluateStagnationSelectiveReset({
+    enabled: true,
+    no_progress_turn_threshold: 2,
+    recent_turns: agedOutWindow,
+    last_refresh_after_turn_id: "t3",
+  });
+  assert.equal(refiredAfterEviction.should_refresh_prefix, true);
+  assert.equal(refiredAfterEviction.refresh_anchor_turn_id, "t_stag_31");
 });
 
 test("resolveTurnExecutionConfig bridges Goal and Session managed_operators with explicit off override", () => {

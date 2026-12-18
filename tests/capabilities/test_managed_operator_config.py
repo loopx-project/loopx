@@ -167,6 +167,21 @@ def test_goal_and_session_structured_api_hot_apply_and_off_parity(managed_operat
     assert sess_initial["pending_next_turn"] is None
     assert sess_initial["effective"]["adopted"] is False
 
+    # Untouched default-off Goal/Session leaves dispatch byte-for-byte isolated (no sidecar or hook).
+    untouched_adopt = adopt_session_managed_operators_for_turn(
+        store=store,
+        registry_path=env["registry_path"],
+        runtime_root=env["runtime_root"],
+        session_id=sid,
+        turn_id="turn_untouched_0",
+        turn_instance_id="managed-session.turn_untouched_0",
+        workspace_path=env["workspace"],
+        permission_mode="workspace_write",
+        local_reader=True,
+    )
+    assert untouched_adopt is None
+    assert not (store._session_dir(sid) / "managed_operators.json").exists()
+
     # 2. Apply Goal-level `interactive` preset without raw JSON or CLI flags.
     status, goal_updated = request_json(
         "POST",
@@ -205,6 +220,9 @@ def test_goal_and_session_structured_api_hot_apply_and_off_parity(managed_operat
     assert sess_effective_t1["effective"]["adopted_turn_id"] == "turn_001"
     fp_t1 = sess_effective_t1["launch_fingerprint"]["launch_fingerprint"]
     assert len(fp_t1) == 64
+    pub_t1 = store.public_session(store.load_session(sid))["managed_operators"]
+    assert pub_t1["state"] == "effective"
+    assert pub_t1["preset"] == "interactive"
 
     # 4. While Turn 1 is actively running (`busy`), operator switches session to `long_horizon_bench`.
     store.update_session(sid, status="busy", active_turn_id="turn_001")
@@ -442,7 +460,8 @@ def test_stagnation_selective_reset_rotates_prefix_and_arms_t_gated_retrieval(ma
         adapter=fake_adapter,
     )
     assert adopted is not None
-    assert fake_adapter.session.context_generation != "gen_before"
+    first_rotated_gen = fake_adapter.session.context_generation
+    assert first_rotated_gen != "gen_before"
     assert fake_adapter.session._primed_turn_prompt_mode is None
     assert adopted["session_retrieval_gated_triggered"] is True
     refresh = adopted["checkpoint_context_refresh"]
@@ -450,6 +469,23 @@ def test_stagnation_selective_reset_rotates_prefix_and_arms_t_gated_retrieval(ma
     assert refresh["preserved_best_artifact"]["turn_id"] == "t_good"
     assert len(refresh["failed_facts"]) == 2
     assert all(("/" + "Users/") not in fact for fact in refresh["failed_facts"])
+
+    # Same-turn re-entry (e.g. post-inline-replan primary execution) preserves refresh context without rotating twice.
+    reentered = adopt_session_managed_operators_for_turn(
+        store=store,
+        registry_path=env["registry_path"],
+        runtime_root=env["runtime_root"],
+        session_id=sid,
+        turn_id="t_reset_3",
+        turn_instance_id="managed-session.t_reset_3",
+        workspace_path=env["workspace"],
+        permission_mode="workspace_write",
+        local_reader=True,
+        adapter=fake_adapter,
+    )
+    assert reentered is not None
+    assert fake_adapter.session.context_generation == first_rotated_gen
+    assert reentered["checkpoint_context_refresh"] == refresh
 
     from loopx.control_plane.hook_runtime.turn_context import (
         host_context_projection,

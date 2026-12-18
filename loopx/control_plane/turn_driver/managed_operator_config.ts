@@ -1406,6 +1406,11 @@ export function evaluateStagnationSelectiveReset(params: JsonObject): JsonObject
       turnsSinceLastRefresh += 1;
     }
   }
+  if (!sawRefreshAnchor) {
+    // `lastRefreshTurnId` aged out of the bounded `recent_turns` window, so at
+    // least `rawTurns.length` turns have elapsed since that selective refresh.
+    turnsSinceLastRefresh = rawTurns.length;
+  }
 
   for (let idx = rawTurns.length - 1; idx >= 0; idx -= 1) {
     const row = jsonObject(rawTurns[idx]);

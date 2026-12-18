@@ -259,10 +259,14 @@ def _empty_session_record(session: Mapping[str, Any], goal_instance_id: Any) -> 
         "goal_instance_id": goal_instance_id,
         "managed_agent_id": str(session.get("managed_agent_id") or ""),
         "session_override": None,
+        "last_configured": None,
         "explicitly_configured": False,
         "adopted_snapshot": None,
         "recent_turns": [],
         "last_refresh_after_turn_id": None,
+        "last_refresh_for_turn_id": None,
+        "last_refresh_generation": None,
+        "last_refresh_payload": None,
         "updated_at": None,
     }
 
@@ -294,6 +298,7 @@ def read_session_managed_operator_record(
     return {
         **base,
         "session_override": _as_dict(loaded.get("session_override")) or None,
+        "last_configured": _as_dict(loaded.get("last_configured")) or None,
         "explicitly_configured": loaded.get("explicitly_configured") is True,
         "adopted_snapshot": _as_dict(loaded.get("adopted_snapshot")) or None,
         "recent_turns": [
@@ -305,6 +310,19 @@ def read_session_managed_operator_record(
             and loaded["last_refresh_after_turn_id"]
             else None
         ),
+        "last_refresh_for_turn_id": (
+            str(loaded["last_refresh_for_turn_id"])
+            if isinstance(loaded.get("last_refresh_for_turn_id"), str)
+            and loaded["last_refresh_for_turn_id"]
+            else None
+        ),
+        "last_refresh_generation": (
+            str(loaded["last_refresh_generation"])
+            if isinstance(loaded.get("last_refresh_generation"), str)
+            and loaded["last_refresh_generation"]
+            else None
+        ),
+        "last_refresh_payload": _as_dict(loaded.get("last_refresh_payload")) or None,
         "updated_at": loaded.get("updated_at"),
     }
 
@@ -724,6 +742,7 @@ def configure_session_managed_operators(
                 **record,
                 "goal_instance_id": current_instance_id,
                 "session_override": next_override,
+                "last_configured": resolved,
                 "explicitly_configured": next_explicit,
                 "updated_at": _now_iso(),
             }
@@ -855,6 +874,19 @@ def adopt_session_managed_operators_for_turn(
                 ),
             },
         )
+        has_goal_managed_policy = (
+            "managed_operators" in goal_policy and goal_policy.get("managed_operators") is not None
+        )
+        explicitly_configured = bool(record.get("explicitly_configured") or has_goal_managed_policy)
+        has_any_configured_or_prior = bool(
+            configured.get("active") is True
+            or explicitly_configured
+            or record.get("adopted_snapshot") is not None
+            or sidecar.is_file()
+        )
+        if not has_any_configured_or_prior:
+            return None
+
         caps, stagnation_eval = collect_managed_operator_dispatch_capabilities(
             registry_path=registry_path,
             runtime_root=runtime_root,
@@ -873,7 +905,7 @@ def adopt_session_managed_operators_for_turn(
             "turn_driver.managed_operators.evaluate_effective",
             {
                 "configured": configured,
-                "explicitly_configured": bool(record.get("explicitly_configured")),
+                "explicitly_configured": explicitly_configured,
                 "active_turn_id": turn_id,
                 "adopted_snapshot": record.get("adopted_snapshot"),
                 "capabilities": caps,
@@ -889,28 +921,41 @@ def adopt_session_managed_operators_for_turn(
         effective = _as_dict(evaluated.get("effective"))
         meta_ops = _as_dict(effective.get("metaDecisionOperators"))
         stag_eff = _as_dict(meta_ops.get("stagnationSelectiveReset"))
+        same_turn_reentry = (
+            stag_eff.get("active") is True
+            and record.get("last_refresh_for_turn_id") == turn_id
+            and record.get("last_refresh_payload") is not None
+        )
         prefix_rotated_generation: str | None = None
         next_refresh_anchor = record.get("last_refresh_after_turn_id")
-        if stag_eff.get("active") is True and stagnation_eval.get("should_refresh_prefix") is True:
+        next_refresh_turn_id = record.get("last_refresh_for_turn_id")
+        next_refresh_payload: dict[str, Any] | None = (
+            _as_dict(record.get("last_refresh_payload")) or None
+        )
+        if same_turn_reentry:
+            prefix_rotated_generation = record.get("last_refresh_generation")
+        elif stag_eff.get("active") is True and stagnation_eval.get("should_refresh_prefix") is True:
             if adapter is not None:
                 prefix_rotated_generation = rotate_managed_adapter_prefix(adapter)
             next_refresh_anchor = stagnation_eval.get("refresh_anchor_turn_id")
+            next_refresh_turn_id = turn_id
+            next_refresh_payload = _as_dict(stagnation_eval.get("checkpoint_context_refresh")) or None
+        else:
+            next_refresh_turn_id = None
+            next_refresh_payload = None
 
-        has_any_configured_or_prior = bool(
-            configured.get("active") is True
-            or record.get("explicitly_configured")
-            or record.get("adopted_snapshot") is not None
-            or ("managed_operators" in goal_policy and goal_policy.get("managed_operators") is not None)
-        )
-        if has_any_configured_or_prior or sidecar.is_file():
-            updated_record = {
-                **record,
-                "goal_instance_id": current_instance_id,
-                "adopted_snapshot": effective,
-                "last_refresh_after_turn_id": next_refresh_anchor,
-                "updated_at": _now_iso(),
-            }
-            _atomic_write_private_json(sidecar, updated_record)
+        updated_record = {
+            **record,
+            "goal_instance_id": current_instance_id,
+            "last_configured": configured,
+            "adopted_snapshot": effective,
+            "last_refresh_after_turn_id": next_refresh_anchor,
+            "last_refresh_for_turn_id": next_refresh_turn_id,
+            "last_refresh_generation": prefix_rotated_generation if next_refresh_turn_id else None,
+            "last_refresh_payload": next_refresh_payload,
+            "updated_at": _now_iso(),
+        }
+        _atomic_write_private_json(sidecar, updated_record)
 
     auto_fold_eff = _as_dict(effective.get("autoFold"))
     ratchet_eff = _as_dict(meta_ops.get("ratchetGate"))
@@ -949,8 +994,8 @@ def adopt_session_managed_operators_for_turn(
         }
 
     refresh_payload = (
-        _as_dict(stagnation_eval.get("checkpoint_context_refresh"))
-        if stag_eff.get("active") is True and stagnation_eval.get("should_refresh_prefix") is True
+        next_refresh_payload
+        if stag_eff.get("active") is True and next_refresh_payload is not None
         else None
     )
     retrieval_gated_active = (
@@ -1084,32 +1129,35 @@ def managed_operator_public_session_summary(
         and record.get("session_override") is None
     ):
         return None
-    configured = _call_ts(
-        "turn_driver.managed_operators.resolve",
+    if record.get("session_override") is not None:
+        configured = _call_ts(
+            "turn_driver.managed_operators.resolve",
+            {"session_override": record["session_override"]},
+        )
+    elif isinstance(record.get("last_configured"), Mapping) and record["last_configured"]:
+        configured = dict(record["last_configured"])
+    else:
+        configured = _call_ts("turn_driver.managed_operators.resolve", {})
+    evaluated = _call_ts(
+        "turn_driver.managed_operators.evaluate_effective",
         {
-            **(
-                {"session_override": record["session_override"]}
-                if record.get("session_override") is not None
-                else {}
+            "configured": configured,
+            "explicitly_configured": bool(
+                record.get("explicitly_configured") or configured.get("source") != "default"
             ),
+            "active_turn_id": payload.get("active_turn_id"),
+            "adopted_snapshot": record.get("adopted_snapshot"),
+            "session_identity": _session_identity(payload, payload.get("goal_instance_id")),
         },
     )
     adopted = _as_dict(record.get("adopted_snapshot")) or None
-    adopted_cfg_fp = adopted.get("configured_fingerprint") if adopted else None
-    cfg_fp = configured.get("configured_fingerprint")
-    if adopted is not None and adopted_cfg_fp == cfg_fp:
-        state = "effective"
-    elif payload.get("active_turn_id") or adopted is not None or record.get("explicitly_configured"):
-        state = "pending_next_turn"
-    else:
-        state = "configured"
     return {
         "schema_version": "loopx_managed_operator_session_summary_v0",
-        "state": state,
+        "state": evaluated.get("state"),
         "preset": configured.get("preset"),
         "autoFold": configured.get("autoFold"),
         "metaDecisionOperators": configured.get("metaDecisionOperators"),
-        "configured_fingerprint": cfg_fp,
+        "configured_fingerprint": configured.get("configured_fingerprint"),
         "effective_fingerprint": adopted.get("effective_fingerprint") if adopted else None,
         "launch_fingerprint": adopted.get("launch_fingerprint") if adopted else None,
         "adopted_turn_id": adopted.get("adopted_turn_id") if adopted else None,
