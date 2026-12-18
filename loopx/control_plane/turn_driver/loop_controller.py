@@ -236,6 +236,8 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(settlement, Mapping):
         facts["settlement_result"] = {k: settlement.get(k) for k in ("ok", "failure", "receipts")}
     facts.update(selection_facts(execution))
+    if execution.get("live_steered_diversion") is True:
+        facts["live_steered_diversion"] = True
     return facts
 
 
@@ -373,8 +375,6 @@ def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
         facts["host_failure"] = None
     if "todo_completion" in execution:
         facts["todo_completion"] = execution["todo_completion"]
-    if execution.get("live_steered_diversion") is True:
-        facts["live_steered_diversion"] = True
     return facts
 
 

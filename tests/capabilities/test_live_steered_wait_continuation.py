@@ -80,7 +80,7 @@ def _real_quota_decision(tmp_path: Path) -> tuple[str, str, str, dict[str, Any]]
     todo_id = str(added["todo_id"])
     decision = _cli(
         "--registry", str(registry), "quota", "should-run", "--goal-id", goal_id,
-        "--agent-id", agent_id, "--context-delivery", "off",
+        "--agent-id", agent_id, "--runtime-profile", "codex_app_server", "--context-delivery", "off",
     )
     return goal_id, agent_id, todo_id, decision
 
@@ -177,3 +177,22 @@ def test_live_steered_wait_resumes_one_step_while_unsteered_wait_stops(tmp_path:
         decision_for=lambda _tid, _: real_decision,
     )
     assert op_after_second_wait is None
+
+
+def test_scheduled_turn_followups_does_not_hold_live_steered_wait_choice(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
+
+    goal_id, agent_id, todo_id, decision = _real_quota_decision(tmp_path)
+    actor = {"goal_id": goal_id, "agent_id": agent_id}
+    base_exec = {
+        **_unspent_wait_execution(goal_id, agent_id, todo_id, "choice-wait-1"),
+        "agent_selection": {"host_invoked": True, "todo_id": todo_id},
+    }
+    ordinary = scheduled_turn_followups(decision, [ScheduledTurnCheck(base_exec)], actor=actor)
+    assert ordinary == [{"exclude_todo_id": todo_id}]
+    steered = scheduled_turn_followups(
+        decision,
+        [ScheduledTurnCheck({**base_exec, "live_steered_diversion": True})],
+        actor=actor,
+    )
+    assert steered == [{}]

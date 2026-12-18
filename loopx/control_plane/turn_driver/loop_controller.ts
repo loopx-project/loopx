@@ -823,7 +823,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
       || !origin.todo_id || object(result.agent_selection).todo_id !== origin.todo_id) return {};
   // A request for input on one selected task stays visible and cannot be
   // retried here. Only fresh, independently eligible siblings may proceed.
-  const heldChoice = stopped && (result.result_kind === "wait"
+  const heldChoice = stopped && ((result.result_kind === "wait" && result.live_steered_diversion !== true)
     || (result.result_kind === "user_action_required"
       && object(result.agent_selection).host_invoked === true
       && object(receipt.commit_eligibility).scheduler_ack === false));
