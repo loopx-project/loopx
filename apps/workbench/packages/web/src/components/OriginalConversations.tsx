@@ -114,7 +114,7 @@ type View =
   | { kind: 'loading' }
   | { kind: 'error'; status?: number }
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
-  | ({ kind: 'history'; imagesEnabled: boolean } & ManagerHistoryReconcileResult);
+  | ({ kind: 'history'; imagesEnabled: boolean; steeringImages: boolean } & ManagerHistoryReconcileResult);
 
 type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'> & {
   steered: SteeringUpdate[];
@@ -628,7 +628,7 @@ function AgentConversations({
             setView(prev => {
               const current = prev.kind === 'history' && result.historyPage ? prev : null;
               return {
-                kind: 'history', imagesEnabled: result.imagesEnabled,
+                kind: 'history', imagesEnabled: result.imagesEnabled, steeringImages: result.steeringImages,
                 ...reconcileManagerSnapshot({
                   existing: current?.messages ?? null, currentHistoryPage: current?.historyPage ?? null,
                   gap: current?.gap ?? null, expandedOlder: current?.expandedOlder ?? false,
@@ -1132,7 +1132,7 @@ function AgentConversations({
           blocked={controlBusy || !!activeTurn || refreshError} onRead={row => {
             handedOff.current = row;
             setReceipt(row);
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false } : prev);
+            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steeringImages: false } : prev);
             select(row);
             setObserved(row);
             setControl(null);
@@ -1160,6 +1160,7 @@ function AgentConversations({
         target={selected}
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
+        steeringImages={view.steeringImages}
         messageReadOnly={control?.messageReadOnly}
         onHistory={messages => {
           setRefreshError(false);
