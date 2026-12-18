@@ -25,8 +25,14 @@ from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_reque
 from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "ark-ma-turn-host-runtime"):
+        yield
 
 
 def _fixture_module():
@@ -187,7 +193,6 @@ def test_reduce_ark_ma_turn_events_parses_error_and_usage_shapes():
 def test_ark_ma_turn_host_lifecycle_delta_compaction_and_fail_closed_guards(tmp_path: Path, monkeypatch):
     if os.name != "posix" or not hasattr(os, "getuid"):
         pytest.skip("private capture context-read requires POSIX")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     local = tmp_path / "skills"
     local.mkdir()
     monkeypatch.setenv("LOOPX_SKILLS_DIR", str(local))
@@ -378,7 +383,6 @@ def test_public_cli_turn_plan_and_run_once_end_to_end_for_ark_managed_agent(tmp_
     """Public `loopx turn plan` and `turn run-once --host ark-managed-agent --execute` create, resume, validate, and settle once."""
     if os.name != "posix" or not hasattr(os, "getuid"):
         pytest.skip("executable fake CLI and private captures require POSIX")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, workspace, registry = fixture._write_fixture(tmp_path, turn_count=3)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -552,7 +556,6 @@ def test_public_cli_ark_managed_agent_enforces_explicit_timeout_seconds(tmp_path
     """An Ark Managed Agent Turn exceeding --timeout-seconds must fail closed without validating or spending quota."""
     if os.name != "posix" or not hasattr(os, "getuid"):
         pytest.skip("executable fake CLI and private captures require POSIX")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -689,7 +692,6 @@ def test_public_cli_turn_run_once_honors_per_agent_use_model_auth_over_loopback(
         ARK_MANAGED_AGENT_SCHEMA,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=1)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -837,7 +839,6 @@ def test_ark_ma_turn_host_resumes_pre_upgrade_binding_without_use_model_auth_key
     while switching to an explicit `use_model_auth=False` or `True` must still reject profile mismatch."""
     import hashlib
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"

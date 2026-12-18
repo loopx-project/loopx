@@ -26,6 +26,17 @@ from loopx.control_plane.collaboration.turn_context_observation import (
     read_delegation_turn_context,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(
+        tmp_path_factory,
+        "delegation-turn-context-runtime",
+        inprocess_settlement_cli=True,
+    ):
+        yield
 
 
 @pytest.fixture
@@ -182,13 +193,11 @@ def test_codex_app_peer_return_acknowledges_only_current_prepared_turn(
     tmp_path, monkeypatch, provider, location, claim_via_hook,
 ):
     from loopx.control_plane.turn_driver.codex_context import codex_context_directory, codex_context_hook
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _initialize_fixture_authority, _run_cli, _write_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     session = "83c54a45-d582-4637-8aa3-e4ff63cb8d27"
     monkeypatch.setenv("CODEX_THREAD_ID", session)
     project, runtime, registry = _write_fixture(tmp_path)
@@ -681,7 +690,6 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
     from loopx.control_plane.turn_driver.decision_capture import (
         read_context_read_reference,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.test_context_first_read import read_selection
     from tests.control_plane.test_quota_settlement_cli import (
         AGENT_ID,
@@ -694,7 +702,6 @@ def test_unbound_cli_first_read_leaves_inbox_rows_to_its_required_read(
         _write_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
     if reader_output_bytes == 64_000:
         monkeypatch.setenv("LOOPX_CONTEXT_PAGE_OUTPUT_BYTES", str(reader_output_bytes))
@@ -923,7 +930,6 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
 ):
     from control_plane.canonical_authority_fixture import (
         initialize_canonical_authority,
-        isolate_sqlite_runtime,
     )
 
     from loopx.control_plane.coordination.runtime_shadow import (
@@ -934,8 +940,6 @@ def test_actual_cli_guards_and_host_envelopes_preserve_the_agenda(
     from loopx.control_plane.todos.goal_todo_projection import (
         retained_todo_summary_fields,
     )
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     # A module launched from the checkout can mask a stale inherited package.
     # Exercise the installed console from the fixture project instead.
     stale_package = tmp_path / "stale-release" / "loopx"

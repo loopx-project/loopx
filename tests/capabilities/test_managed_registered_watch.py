@@ -15,10 +15,16 @@ from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTu
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
 from loopx.chat_runtime import ChatRuntimeController
 from loopx.chat_store import ChatSessionStore
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_native_steward_managed_mode import original, storage
 from tests.test_native_steward_private import steward, finish  # noqa: F401
 from tests.test_native_steward_turn_host import cli
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "managed-registered-watch-runtime"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -26,7 +32,6 @@ from tests.test_native_steward_turn_host import cli
 def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
     steward, tmp_path, monkeypatch, provider, failure,  # noqa: F811
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, capture, _ = steward
     initial, managed = original(steward)
     storage(runtime, provider)
@@ -268,7 +273,6 @@ def test_ark_managed_agent_registered_watch_admits_readonly_sandbox_and_next_win
     from loopx.control_plane.effect_runtime import effect_runtime_result
     from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, _, _, binding, _, _ = steward
     initial, managed = original(steward)
     storage(runtime, "sqlite")
@@ -430,7 +434,6 @@ def test_regular_non_watch_wait_with_empty_write_scope_does_not_report_task_read
     from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from loopx.chat.oar_chat_adapter import OarChatAdapter
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, _, _ = steward
     initial, managed = original(steward)
     storage(runtime, "sqlite")
@@ -525,7 +528,6 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
     from loopx.control_plane.runtime.time import now_utc
     from loopx.control_plane.turn_driver.loop_controller import scheduled_turn_followups
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, _, _ = steward
     initial, managed = original(steward)
     storage(runtime, "sqlite")
@@ -692,7 +694,6 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
 def test_monitor_only_peer_runs_due_watch_alongside_unclaimed_advancement_and_opens_next_window(
     steward, tmp_path, monkeypatch,  # noqa: F811
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, _, _ = steward
     initial, managed = original(steward)
     storage(runtime, "sqlite")
