@@ -1,4 +1,4 @@
-import { test, before, after } from 'node:test';
+import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdirSync } from 'node:fs';
@@ -26,13 +26,14 @@ const baseTodos = [
     evidence: 'Todo、session_id、turn_id 均已读回，主机切换负向用例通过。',
   }),
 ];
-const sessions = [
+const initialSessions = () => [
   { session_id: 'session-run-1', goal_id: GOAL, channel_id: 'task.todo-run-1', agent_id: 'worker-a', status: 'ready', active_turn_id: 'turn-run-1', updated_at: iso(1) },
   { session_id: 'session-run-2', goal_id: GOAL, channel_id: 'task.todo-run-2', agent_id: 'worker-b', status: 'ready', active_turn_id: 'turn-run-2', updated_at: iso(2) },
   { session_id: 'session-wait', goal_id: GOAL, channel_id: 'task.todo-wait', agent_id: 'worker-a', status: 'ready', active_turn_id: null, updated_at: iso(7) },
   { session_id: 'session-failed', goal_id: GOAL, channel_id: 'task.todo-failed', agent_id: 'worker-b', status: 'failed', active_turn_id: null, updated_at: iso(9) },
   { session_id: 'session-done', goal_id: GOAL, channel_id: 'task.todo-done', agent_id: 'worker-a', status: 'ready', active_turn_id: null, updated_at: iso(5) },
 ];
+let sessions = initialSessions();
 let dispatched = false;
 let daemon, browser, core;
 
@@ -58,6 +59,13 @@ function goalPayload(scoped) {
     attention_queue: { items: scoped ? [row] : [row] },
   };
 }
+
+beforeEach(() => {
+  // Each viewport/theme must photograph the same before/after boundary. In
+  // particular, no earlier case may leave todo-new or session-new behind.
+  dispatched = false;
+  sessions = initialSessions();
+});
 
 before(async () => {
   core = createServer((req, res) => {
@@ -150,6 +158,7 @@ for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
     await details.waitFor({ timeout: 15_000 });
     await page.locator('.managed-goal-sections').getByRole('button', { name: '任务', exact: true }).click();
     await page.locator('[data-task-id="todo-run-1"]').waitFor();
+    assert.equal(await page.locator('[data-task-id="todo-new"]').count(), 0, 'before state has no dispatched todo from an earlier case');
 
 
     const shot = async name => {
@@ -176,6 +185,7 @@ for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
     assert.equal(await form.locator('textarea').count(), 1, 'the form stays ready for another dispatch');
 
     await page.getByRole('button', { name: '收起表单', exact: true }).click();
+    await page.locator('[data-task-id="todo-new"]').waitFor();
     await shot('tasks-after-dispatch');
 
     await page.locator('.managed-goal-sections').getByRole('button', { name: '概览', exact: true }).click();

@@ -44,6 +44,7 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
   const [sendError, setSendError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
   const [draft, setDraft] = useState('');
+  const draftRevision = useRef(0);
   const [sending, setSending] = useState(false);
   const [revision, setRevision] = useState(0);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -58,7 +59,7 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
 
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    textareaRef.current?.focus({ preventScroll: true });
+    textareaRef.current?.focus?.({ preventScroll: true });
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -132,6 +133,7 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
   const submit = async () => {
     const text = draft.trim();
     if (!text || sending || getLoopxHostId() !== hostId) return;
+    const submittedRevision = draftRevision.current;
     setSending(true);
     setSendError(null);
     const clientTurnId = pendingTurnIds.current.forText(text);
@@ -141,7 +143,9 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
         clientTurnId,
       });
       pendingTurnIds.current.accepted(text);
-      setDraft('');
+      // The composer stays editable while the Turn is being admitted. Never erase
+      // a newer draft B merely because the delayed acknowledgement belongs to A.
+      if (draftRevision.current === submittedRevision) setDraft('');
       setRevision(value => value + 1);
     } catch (cause) {
       if (cause instanceof TodoApiError && cause.code === 'host_changed') {
@@ -196,7 +200,7 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
             value={draft}
             placeholder={t('loopx.taskConversation.placeholder')}
             aria-label={t('loopx.taskConversation.placeholder')}
-            onChange={event => { setDraft(event.target.value); setSendError(null); }}
+            onChange={event => { draftRevision.current++; setDraft(event.target.value); setSendError(null); }}
             onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();

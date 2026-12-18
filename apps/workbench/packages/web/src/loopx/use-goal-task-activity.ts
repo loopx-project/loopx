@@ -37,7 +37,9 @@ export function useGoalTaskActivity({
     sessions: GoalTaskSession[];
     taskDispatches: CoreTaskDispatch[];
     observedAt: string | null;
-  }>({ key: '', tasks: null, sessions: [], taskDispatches: [], observedAt: null });
+    sessionsLoaded: boolean;
+    sessionsError: boolean;
+  }>({ key: '', tasks: null, sessions: [], taskDispatches: [], observedAt: null, sessionsLoaded: false, sessionsError: false });
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -48,7 +50,7 @@ export function useGoalTaskActivity({
     let timer: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | null = null;
 
-    setState(previous => previous.key === key ? previous : { key, tasks: null, sessions: [], taskDispatches: [], observedAt: null });
+    setState(previous => previous.key === key ? previous : { key, tasks: null, sessions: [], taskDispatches: [], observedAt: null, sessionsLoaded: false, sessionsError: false });
 
     const once = async () => {
       controller?.abort();
@@ -73,7 +75,8 @@ export function useGoalTaskActivity({
         ? buildCoreTaskDispatches([...tasks.agent.tasks, ...tasks.user.tasks], sessions)
         : previous?.taskDispatches ?? [];
       const observedAt = failed ? previous?.observedAt ?? null : new Date().toISOString();
-      setState({ key, tasks, sessions, taskDispatches, observedAt });
+      const sessionsLoaded = sessionsResult.status === 'fulfilled' || previous?.sessionsLoaded === true;
+      setState({ key, tasks, sessions, taskDispatches, observedAt, sessionsLoaded, sessionsError: sessionsFailed });
       timer = setTimeout(() => {
         timer = undefined;
         if (pageVisible()) void once();
@@ -94,5 +97,5 @@ export function useGoalTaskActivity({
   }, [token, goalId, enabled, refreshNonce, includeTasks, hostId, pollMs, failurePollMs]);
 
   const key = JSON.stringify([hostId, goalId]);
-  return state.key === key ? state : { tasks: null, sessions: [], taskDispatches: [], observedAt: null };
+  return state.key === key ? state : { tasks: null, sessions: [], taskDispatches: [], observedAt: null, sessionsLoaded: false, sessionsError: false };
 }

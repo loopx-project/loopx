@@ -139,6 +139,7 @@ function CreateTodoPanel({
   const [error, setError] = useState<string | null>(null);
   const [gate, setGate] = useState<TodoActionGate | null>(null);
   const [dispatchNotice, setDispatchNotice] = useState<{ title: string; agent: string; receipt: TaskDispatchReceipt } | null>(null);
+  const draftRevision = useRef(0);
   const owner = claimedBy.trim();
   const canStart = role === 'agent' && Boolean(owner);
   const startBlockedByDependency = Boolean(prereqId);
@@ -148,6 +149,10 @@ function CreateTodoPanel({
     setExistingNotice(null);
     setError(null);
     setGate(null);
+  };
+  const editDraft = () => {
+    draftRevision.current++;
+    resetPreview();
   };
 
   const draftInput = () => ({
@@ -170,6 +175,7 @@ function CreateTodoPanel({
     setExistingNotice(null);
     setDispatchNotice(null);
     const taskTitle = text.trim();
+    const submittedRevision = draftRevision.current;
     try {
       if (willStart) {
         const result = await dispatchGoalTodoOneClick(token, {
@@ -180,9 +186,13 @@ function CreateTodoPanel({
         }, { signal, isCurrentGoal });
         if (result.receipt) {
           setDispatchNotice({ title: taskTitle, agent: owner, receipt: result.receipt });
-          setText('');
-          setPriority('');
-          setPrereqId('');
+          // A delayed receipt belongs to submission A. Preserve any B drafted in
+          // the meantime instead of clearing its text, priority and dependency.
+          if (draftRevision.current === submittedRevision) {
+            setText('');
+            setPriority('');
+            setPrereqId('');
+          }
           setExistingNotice(null);
           onCreated(true);
           return;
@@ -237,13 +247,13 @@ function CreateTodoPanel({
             rows={2}
             value={text}
             placeholder={t('loopx.tasks.create.textPlaceholder')}
-            onChange={e => { setText(e.target.value); resetPreview(); }}
+            onChange={e => { setText(e.target.value); editDraft(); }}
           />
         </label>
 
         <label className="goal-task-field">
           <span>{t('loopx.tasks.create.roleLabel')}</span>
-          <select value={role} onChange={e => { setRole(e.target.value === 'user' ? 'user' : 'agent'); resetPreview(); }}>
+          <select value={role} onChange={e => { setRole(e.target.value === 'user' ? 'user' : 'agent'); editDraft(); }}>
             <option value="agent">{t('loopx.tasks.role.agent')}</option>
             <option value="user">{t('loopx.tasks.role.user')}</option>
           </select>
@@ -251,7 +261,7 @@ function CreateTodoPanel({
 
         <label className="goal-task-field">
           <span>{t('loopx.tasks.create.priorityLabel')}</span>
-          <select value={priority} onChange={e => { setPriority(e.target.value); resetPreview(); }}>
+          <select value={priority} onChange={e => { setPriority(e.target.value); editDraft(); }}>
             {PRIORITIES.map(level => (
               <option key={level || 'none'} value={level}>{level || t('loopx.tasks.create.priorityNone')}</option>
             ))}
@@ -266,7 +276,7 @@ function CreateTodoPanel({
               value={claimedBy}
               list={`create-agents-${goalId}`}
               placeholder={t('loopx.tasks.field.ownerPlaceholder')}
-              onChange={e => { setClaimedBy(e.target.value); resetPreview(); }}
+              onChange={e => { setClaimedBy(e.target.value); editDraft(); }}
             />
             <datalist id={`create-agents-${goalId}`}>
               {availableAgents.map(agent => <option key={agent} value={agent} />)}
@@ -276,7 +286,7 @@ function CreateTodoPanel({
 
         <label className="goal-task-field">
           <span>{t('loopx.tasks.create.dependsOnLabel')}</span>
-          <select value={prereqId} onChange={e => { setPrereqId(e.target.value); resetPreview(); }}>
+          <select value={prereqId} onChange={e => { setPrereqId(e.target.value); editDraft(); }}>
             <option value="">{t('loopx.tasks.create.dependsOnNone')}</option>
             {knownTasks.map(item => (
               <option key={`${item.role}:${item.id}`} value={item.id}>{goalDisplayTitle(item.title)} ({item.id})</option>
@@ -292,7 +302,7 @@ function CreateTodoPanel({
             data-testid="goal-task-start-execution"
             checked={startExecution && !startBlockedByDependency}
             disabled={startBlockedByDependency || busy}
-            onChange={e => { setStartExecution(e.target.checked); resetPreview(); }}
+            onChange={e => { setStartExecution(e.target.checked); editDraft(); }}
           />
           <span>{t('loopx.tasks.create.startExecution')}</span>
         </label>
@@ -527,17 +537,28 @@ function taskSessionState(task: Task, session: GoalTaskSession): 'running' | 'wa
   return 'waiting';
 }
 
-function TaskSessionAction({ goalId, task, session, onOpen }: {
+interface TaskSessionReadState {
+  enabled: boolean;
+  loaded: boolean;
+  failed: boolean;
+}
+
+function TaskSessionAction({ goalId, task, session, read, onOpen }: {
   goalId: string;
   task: Task;
   session?: GoalTaskSession | null;
+  read: TaskSessionReadState;
   onOpen?: (target: TaskSessionOpenTarget) => void;
 }) {
   if (task.role !== 'agent') return null;
   if (!session) {
-    return task.state !== 'done' && task.owner
-      ? <span className="goal-task-session is-unstarted">{t('loopx.tasks.session.unstarted')}</span>
-      : null;
+    if (task.state === 'done' || !task.owner || !read.enabled) return null;
+    if (read.failed) {
+      return <span className="goal-task-session is-paused">{t('loopx.tasks.session.stale')}</span>;
+    }
+    // Never confuse an unread/failed session index with a successful empty list.
+    if (!read.loaded) return null;
+    return <span className="goal-task-session is-unstarted">{t('loopx.tasks.session.unstarted')}</span>;
   }
   const state = taskSessionState(task, session);
   const label = session.stale ? t('loopx.tasks.session.stale') : t(`loopx.tasks.session.${state}`);
@@ -565,6 +586,7 @@ function TaskCard({
   runReceipt,
   runFailure,
   taskSession,
+  sessionRead,
   onOpenTaskSession,
   onToggle,
   onInspect,
@@ -585,6 +607,7 @@ function TaskCard({
   runReceipt?: string | null;
   runFailure?: string | null;
   taskSession?: GoalTaskSession | null;
+  sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   onToggle: () => void;
   onInspect: () => void;
@@ -632,7 +655,7 @@ function TaskCard({
           {isRunningNow ? t('loopx.stewardMonitors.triggering') : t('loopx.monitors.runNow')}
         </button>
       ) : null}
-      <TaskSessionAction goalId={taskSession?.goalId ?? ''} task={task} session={taskSession} onOpen={onOpenTaskSession} />
+      <TaskSessionAction goalId={taskSession?.goalId ?? ''} task={task} session={taskSession} read={sessionRead} onOpen={onOpenTaskSession} />
       <button type="button" className="goal-task-btn" onClick={onInspect}>{t('loopx.tasks.action.inspect')}</button>
       <DiscussItem task={task} />
       {!readOnly && task.role === 'agent' && task.state !== 'done' ? (
@@ -787,6 +810,7 @@ function Lane({
   runReceipts,
   runFailures,
   sessionsByTodo,
+  sessionRead,
   onOpenTaskSession,
   onToggle,
   onInspect,
@@ -813,6 +837,7 @@ function Lane({
   runReceipts?: Record<string, SharedMonitorRunReceipt>;
   runFailures?: Record<string, SharedMonitorRunFailure>;
   sessionsByTodo?: ReadonlyMap<string, GoalTaskSession>;
+  sessionRead: TaskSessionReadState;
   onOpenTaskSession?: (target: TaskSessionOpenTarget) => void;
   onToggle: (id: string) => void;
   onInspect: (task: Task) => void;
@@ -842,6 +867,7 @@ function Lane({
           runReceipt={runReceipts?.[cardKey]?.message}
           runFailure={failure ? formatMonitorRunFailure(failure) : null}
           taskSession={sessionsByTodo?.get(task.id)}
+          sessionRead={sessionRead}
           onOpenTaskSession={onOpenTaskSession}
           onToggle={() => onToggle(task.id)}
           onInspect={() => onInspect(task)}
@@ -892,6 +918,11 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
     token, goalId, enabled: Boolean(onOpenTaskSession), refreshNonce: effectiveRefresh, includeTasks: false,
   });
   const sessionsByTodo = useMemo(() => new Map(taskActivity.sessions.map(session => [session.todoId, session])), [taskActivity.sessions]);
+  const sessionRead = useMemo<TaskSessionReadState>(() => ({
+    enabled: Boolean(onOpenTaskSession),
+    loaded: taskActivity.sessionsLoaded,
+    failed: taskActivity.sessionsError,
+  }), [onOpenTaskSession, taskActivity.sessionsLoaded, taskActivity.sessionsError]);
   const [browse, setBrowse] = useState<Browse>(() => ({ ...DEFAULT_BROWSE, view: 'list' }));
   const [mode, setMode] = useState<DisplayMode>('list');
   const laneRenderActions = (onOpenReport || renderActions)
@@ -1334,6 +1365,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
               activeMutation={cardMutation}
               inFlightByCard={inFlightByCard}
               sessionsByTodo={sessionsByTodo}
+              sessionRead={sessionRead}
               onOpenTaskSession={onOpenTaskSession}
               onToggle={toggle}
               onInspect={task => openInspectorById(task.id, task.role)}
@@ -1360,6 +1392,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
               activeMutation={cardMutation}
               inFlightByCard={inFlightByCard}
               sessionsByTodo={sessionsByTodo}
+              sessionRead={sessionRead}
               onOpenTaskSession={onOpenTaskSession}
               onToggle={toggle}
               onInspect={task => openInspectorById(task.id, task.role)}
@@ -1388,6 +1421,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
               runReceipts={runReceipts}
               runFailures={runFailures}
               sessionsByTodo={sessionsByTodo}
+              sessionRead={sessionRead}
               onOpenTaskSession={onOpenTaskSession}
               onToggle={toggle}
               onInspect={task => openInspectorById(task.id, task.role)}
@@ -1417,6 +1451,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
               activeMutation={cardMutation}
               inFlightByCard={inFlightByCard}
               sessionsByTodo={sessionsByTodo}
+              sessionRead={sessionRead}
               onOpenTaskSession={onOpenTaskSession}
               onToggle={toggle}
               onInspect={task => openInspectorById(task.id, task.role)}
