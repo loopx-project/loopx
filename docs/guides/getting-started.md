@@ -476,7 +476,7 @@ ready. Legacy `loopx_skill_install_readback_v0` manifests require a one-time
 reinstall using a CLI that includes this version-marker fix. Reinstalling with
 an unpatched pinned CLI still writes unversioned metadata; upgrade that runtime
 or backport the fix first. This readiness rule also applies to
-Ark Managed Agent doctor, Ark/DeepSeek filesystem onboarding, and isolated
+DeepSeek filesystem onboarding and isolated
 native profiles. An isolated profile compares against its own installed CLI,
 even when its supervisor uses another LoopX version.
 

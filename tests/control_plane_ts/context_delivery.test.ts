@@ -1010,7 +1010,7 @@ test("quota and Turn use one codec but cannot borrow another surface's baseline"
 
 
 test("legacy quota fields are bound by the existing adapter, never caller data", () => {
-  const value = {...packet(), heartbeat_recommendation: {reason: long}};
+  const value: JsonObject = {...packet(), heartbeat_recommendation: {reason: long}};
   const baseline = evaluateTurnEnvelope({operation: "context_delivery", context: value,
     scope, capture_id: "capture-a", surface: "quota_packet"});
   const request = {context: value, scope, capture_id: "capture-b", surface: "quota_packet", baseline,

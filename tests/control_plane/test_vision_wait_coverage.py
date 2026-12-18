@@ -284,8 +284,12 @@ def test_cli_wait_coverage_is_independent_of_display_size(
         GOAL,
         "--agent-id",
         AGENT,
-        "--runtime-profile",
-        "ark_managed_agent_goal",
+        "--host-surface",
+        "generic_cli",
+        "--scheduler-owner",
+        "goal_runtime",
+        "--execution-mode",
+        "interactive",
     ]
     assert cli_main(args) == 0
     missing = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
@@ -523,7 +527,8 @@ def test_cli_current_agent_wait_preserves_canonical_blocker_priority(
     assert cli_main([
         "--format", "json", "--registry", str(registry), "--runtime-root", str(runtime),
         "quota", "should-run", "--verbose", "--goal-id", GOAL, "--agent-id", AGENT,
-        "--runtime-profile", "ark_managed_agent_goal",
+        "--host-surface", "generic_cli", "--scheduler-owner", "goal_runtime",
+        "--execution-mode", "interactive",
     ]) == 0
     result = read_cli_policy_payload(capsys.readouterr().out, returncode=0)
     wait = result["goal_frontier_projection"]["vision_wait_state"]

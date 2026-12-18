@@ -13,9 +13,6 @@ from loopx.control_plane.effect_program import (
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
-from loopx.control_plane.scheduler.execution_context import (
-    scheduler_execution_context_for_runtime_profile,
-)
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload
 from loopx.control_plane.turn_driver import (
     build_loopx_turn_host_request,
@@ -108,9 +105,11 @@ def test_quota_should_run_capability_gate_is_structured_around_decision() -> Non
         payload,
         goal_id=GOAL_ID,
         available_capabilities=["shell"],
-        scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
-            "ark_managed_agent_goal"
-        ),
+        scheduler_execution_context={
+            "host_surface": "generic_cli",
+            "scheduler_owner": "goal_runtime",
+            "execution_mode": "interactive",
+        },
     )
     turn = interpret_quota_should_run_packet(
         packet,

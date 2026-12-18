@@ -6,7 +6,7 @@ import { Dialog } from './Dialog';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { Menu, type MenuEntry } from './Menu';
 import { Popover } from './Popover';
-import { AgentMark, IconBack, IconChevron, IconClock, IconClose, IconFolder, IconMore, IconPlay, IconPlus } from './icons';
+import { AgentMark, IconAlertTriangle, IconBack, IconChevron, IconClock, IconClose, IconFolder, IconMore, IconPlay, IconPlus } from './icons';
 import { formatDate, formatList, t } from '../i18n';
 
 interface Props {
@@ -298,14 +298,6 @@ export function SchedulesPage({ api, path, onNavigate, schedules, agents, workdi
   );
 }
 
-/** A thread the form can bind, distilled to what choosing one needs. */
-interface PickThread {
-  id: string;
-  title: string;
-  agent: string;
-  cwd: string;
-}
-
 interface EditorProps {
   api: Api;
   schedule: Schedule | null;
@@ -335,18 +327,36 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
   const [tzError, setTzError] = useState(false);
   const [catchUp, setCatchUp] = useState(schedule?.catchUp ?? false);
   const [mode, setMode] = useState<'new' | 'same'>(schedule?.mode ?? 'new');
-  const [boundThread, setBoundThread] = useState<PickThread | null>(null);
+  // Only the picker changes the binding: undefined keeps the saved target, null explicitly unbinds.
+  const [threadChoice, setThreadChoice] = useState<Thread | null>();
   const [permission, setPermission] = useState(schedule?.permissionMode ?? '');
   const [runs, setRuns] = useState<ScheduleRun[] | null>(null);
-  const [threads, setThreads] = useState<Thread[] | null>(null);
+  const [{ threads, loading: threadsLoading, error: threadError }, setThreadRead] =
+    useState<{ threads: Thread[] | null; loading: boolean; error?: string }>({ threads: null, loading: true });
+  const [threadRetry, setThreadRetry] = useState(0);
   const [showRuns, setShowRuns] = useState(false);
   const [runsError, setRunsError] = useState('');
-  const [threadError, setThreadError] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [preview, setPreview] = useState<{ cron: string; description: string; fires: string[] } | null>(null);
 
-  const agentInfo = agents.find((a) => a.id === agent);
+  // A late or missing thread list can change the label, never the user's choice.
+  const selectedId = threadChoice === undefined ? schedule?.threadId : threadChoice?.id;
+  const selected = selectedId ? threads?.find(thread => thread.id === selectedId) ?? {
+    id: selectedId,
+    agent: threadChoice?.agent ?? schedule?.agent ?? agent,
+    cwd: threadChoice?.cwd ?? schedule?.cwd ?? cwd,
+    title: null,
+  } : null;
+  const bound = mode === 'same' ? selected : null;
+  const boundLoadFailed = !!bound && !!threadError;
+  const boundStatus = bound && (boundLoadFailed
+    ? t(bound.title === null ? 'sched.boundLoadFailed' : 'sched.boundRefreshFailed')
+    : threadsLoading
+      ? t(bound.title === null ? 'sched.boundLoading' : 'sched.boundRefreshing')
+      : bound.title === null ? t('sched.boundNotListed') : null);
+  const effectiveAgent = bound?.agent ?? agent;
+  const agentInfo = agents.find((a) => a.id === effectiveAgent);
   const modes = agentInfo?.capabilities.permissionModes ?? [];
   const permissionValue = modes.includes(permission) ? permission : modes.length ? startingPermission(agentInfo!.capabilities) : '';
 
@@ -384,43 +394,39 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
     setRunsError(''); setRuns(null);
     void api.scheduleRuns(schedule.id).then(setRuns).catch(e => setRunsError(String(e)));
   };
-  const loadThreads = () => {
-    setThreadError('');
-    void api.threads().then(value => setThreads(value.filter(thread => !thread.archivedAt))).catch(e => setThreadError(String(e)));
-  };
-  useEffect(() => { if (mode === 'same') loadThreads(); }, [api, mode]);
-
-  // A bound thread carries its own agent and directory along.
+  const retryThreads = () => setThreadRetry(value => value + 1);
   useEffect(() => {
-    if (!schedule?.threadId || !threads) return;
-    const found = threads.find((t) => t.id === schedule.threadId);
-    if (found) setBoundThread({ id: found.id, title: found.title, agent: found.agent, cwd: found.cwd });
-    // Bound threads that are gone or archived are not offered again; the problem line says so.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threads, schedule?.threadId]);
+    if (mode !== 'same') return;
+    let stale = false;
+    setThreadRead(read => ({ threads: read.threads, loading: true }));
+    void api.threads().then(value => {
+      if (!stale) setThreadRead({ threads: value.filter(thread => !thread.archivedAt), loading: false });
+    }, e => {
+      if (!stale) setThreadRead(read => ({ ...read, loading: false, error: String(e) }));
+    });
+    return () => { stale = true; };
+  }, [api, mode, threadRetry]);
 
-  const bound = boundThread && mode === 'same' ? boundThread : null;
-  const effectiveCwd = bound ? bound.cwd : cwd;
   const dirOptions = useMemo(() => {
     const dirs = new Set<string>(workdirs);
     for (const t of threads ?? []) dirs.add(t.cwd);
     return [...dirs].slice(0, 12);
   }, [workdirs, threads]);
 
-  const draft = JSON.stringify([name, agent, cwd, prompt, preset, time, weekday, day, interval, customCron, timezone, catchUp, mode, permission, boundThread?.id ?? schedule?.threadId ?? null]);
+  const draft = JSON.stringify([name, agent, cwd, prompt, preset, time, weekday, day, interval, customCron, timezone, catchUp, mode, permission, selected?.id ?? null]);
   const [initialDraft] = useState(draft);
   const release = usePageDraft(draft !== initialDraft, saving);
   const save = async () => {
     setError(''); setSaving(true);
     try {
+      const keepBinding = schedule && mode === 'same' && threadChoice === undefined;
       const body: Record<string, unknown> = {
         name,
-        agent: bound ? bound.agent : agent,
-        cwd: effectiveCwd,
+        ...(keepBinding && bound ? {} : { agent: effectiveAgent, cwd: bound?.cwd ?? cwd }),
         prompt,
         cron,
         mode,
-        threadId: bound ? bound.id : null,
+        ...(keepBinding ? {} : { threadId: bound?.id ?? null }),
         timezone: timezone.trim() || null,
         catchUp,
         ...(permissionValue ? { permissionMode: permissionValue } : {}),
@@ -457,7 +463,7 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
         </label>
 
         <div className="personal-setting-line"><span>{t('personal.agent')}</span>
-          <Popover label={t('sched.pickAgent')} placement="below" align="end" triggerClassName="context-btn" trigger={<>{usable.find(item => item.id === agent)?.label ?? agent}<IconChevron size={12} open /></>}>
+          <Popover label={t('sched.pickAgent')} disabled={!!bound} placement="below" align="end" triggerClassName="context-btn" trigger={<>{agentInfo?.label ?? effectiveAgent}<IconChevron size={12} open /></>}>
             {close => usable.map(item => <button key={item.id} className="pop-item compact" role="menuitemradio" aria-checked={agent === item.id} onClick={() => { setAgent(item.id); close(); }}>
               {item.icon && <AgentMark path={item.icon} size={16} />}<span className="pop-item-label">{item.label}</span>{item.account && <span className="pop-item-hint">{item.account}</span>}
             </button>)}
@@ -601,21 +607,20 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
             </button>
           </div>
           {mode === 'same' && (
-            <div className="field-inline">
+            <div className={boundStatus ? 'field-inline sched-binding-status' : 'field-inline'}>
               {bound ? (
                 <>
-                  <span className="field-static" title={bound.cwd}>
-                    {bound.title}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => {
-                      setBoundThread(null);
-                    }}
-                  >
-                    {t('sched.unbind')}
-                  </button>
+                  {bound.title !== null && <span className="field-static" title={bound.cwd}>{bound.title}</span>}
+                  {boundStatus && (
+                    <span className={boundLoadFailed ? 'field-inline field-hint bad' : 'field-hint'} role={boundLoadFailed ? 'alert' : 'status'}>
+                      {boundLoadFailed && <IconAlertTriangle size={14} />}
+                      {boundStatus}
+                    </span>
+                  )}
+                  <div className="field-inline">
+                    {boundLoadFailed && <button type="button" className="btn-secondary" onClick={retryThreads}>{t('common.retry')}</button>}
+                    <button type="button" className="btn-secondary" onClick={() => setThreadChoice(null)}>{t('sched.unbind')}</button>
+                  </div>
                 </>
               ) : (
                 <>
@@ -623,14 +628,14 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
                   <Popover label={t('sched.pickSession')} triggerLabel={t('sched.pickExisting')} trigger={<IconPlus size={14} />} triggerClassName="btn-secondary" triggerTitle={t('sched.pickExistingHint')}>
                     {(close) => (
                       <ul className="pick-list">
-                        {threadError && <li role="alert">{threadError} <button onClick={loadThreads}>{t('common.retry')}</button></li>}
-                        {!threads && !threadError && <li role="status">{t('common.loading')}</li>}
+                        {threadError && <li role="alert">{threadError} <button type="button" onClick={retryThreads}>{t('common.retry')}</button></li>}
+                        {threadsLoading && !threads && <li role="status">{t('common.loading')}</li>}
                         {(threads ?? []).slice(0, 30).map((t) => (
                           <li key={t.id}>
                             <button
                               title={t.cwd}
                               onClick={() => {
-                                setBoundThread({ id: t.id, title: t.title, agent: t.agent, cwd: t.cwd });
+                                setThreadChoice(t);
                                 close();
                               }}
                             >

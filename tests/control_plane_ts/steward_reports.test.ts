@@ -27,7 +27,7 @@ test("an executor handoff keeps the same registered conversation and requires th
     }
     assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
     for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
-      {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"}, {executor: "ark-managed-agent"},
+      {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"},
       {if_permission_mode: "read_only"}, {if_permission_mode: undefined},
       {confirm_unrestricted: !handoff.confirm_unrestricted}, ...(to === "codex" ? [] : [{subscription_slot: "a"}])]) {
       assert.throws(() => admitManagedSessionIdentity({...request, handoff: {...handoff, ...change}}));
@@ -999,7 +999,7 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   // The original worker did not invoke even the selection model. The next
   // automatic check may repeat admission for exactly the same obligation.
   for (const [host, endpoint, adapter_kind] of [
-    ["oar", "agy-cli", "oar_runtime"], ["ark-managed-agent", "ark-managed-agent", "ark_managed_agent"],
+    ["oar", "agy-cli", "oar_runtime"],
     ["codex-app-server", "codex", "codex_app_server"],
   ]) {
     const current = {...request, host};

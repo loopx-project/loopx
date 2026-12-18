@@ -5,7 +5,6 @@
 [Workflow contract](docs/protocols/issue-fix-workflow-contract-v0.md) ·
 [Discovered issue promotion](docs/protocols/issue-fix-discovered-issue-promotion-v0.md) ·
 [Acceptance loop](docs/protocols/issue-fix-acceptance-loop-v0.md) ·
-[Ark Managed Agent qualification](../../../docs/reference/protocols/ark-managed-agent-issue-fix-qualification-v0.md) ·
 [Reviewer recommendation](docs/protocols/issue-fix-reviewer-recommendation-v0.md) ·
 [Reviewer request](docs/protocols/issue-fix-reviewer-request-v0.md) ·
 [Reviewer notification sinks](docs/protocols/issue-fix-reviewer-notification-sinks-v0.md) ·
