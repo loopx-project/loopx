@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -116,6 +117,7 @@ def test_normalize_legacy_item_rejects_missing_identity_or_unknown_schema() -> N
             {
                 "item_id": "ops-bad-kind",
                 "created_at": "2026-12-10T00:00:00Z",
+                "content_digest": DIGEST,
                 "item_kind": "newsletter",
             }
         )
@@ -126,6 +128,7 @@ def test_normalize_legacy_item_rejects_missing_identity_or_unknown_schema() -> N
                 "item_id": "ops-bad-updated",
                 "created_at": "2026-12-10T05:00:00Z",
                 "updated_at": "2026-12-10T04:00:00Z",
+                "content_digest": DIGEST,
             }
         )
 
@@ -134,6 +137,7 @@ def test_normalize_legacy_item_rejects_missing_identity_or_unknown_schema() -> N
             {
                 "item_id": "ops-autopub",
                 "created_at": "2026-12-10T05:00:00Z",
+                "content_digest": DIGEST,
                 "autopublish_allowed": True,
             }
         )
@@ -146,6 +150,7 @@ def test_bare_content_digest_parity_and_token_boundary_item_kind(tmp_path: Path)
             "item_id": "particle",
             "channel": "web",
             "created_at": "2026-12-10T00:00:00Z",
+            "content_digest": DIGEST,
         }
     )
     assert particle_res["item"]["item_kind"] == "post"
@@ -216,6 +221,7 @@ def test_queue_inventory_distinguishes_canonical_legacy_and_invalid_items(
                 "created_at": "2026-12-11T10:00:00+08:00",
                 "channels": ["longform_essay"],
                 "archived_source_markdown": "notes/deep_essay_20261211.md",
+                "draft_sha256": "d" * 64,
             }
         ),
         encoding="utf-8",
@@ -276,7 +282,7 @@ def test_cli_item_normalize_and_queue_inventory_end_to_end(tmp_path: Path) -> No
                 "created_at": "2026-12-10T00:13:00+08:00",
                 "channels": ["x_zh", "xiaohongshu"],
                 "raw_prompt": "workflow is not general rsi",
-                "source_sha256": "c" * 64,
+                "draft_sha256": "c" * 64,
             }
         ),
         encoding="utf-8",
@@ -442,6 +448,7 @@ def test_source_refs_preserve_distinct_valid_tokens_and_reversible_sidecar(
                     "created_at": "2026-12-10T00:00:00Z",
                     "channel": "web",
                     "content_ref": f"ref:{tok}",
+                    "content_digest": DIGEST,
                     "source_refs": ["post-", "post"],
                 }
             ),
@@ -466,6 +473,7 @@ def test_source_refs_preserve_distinct_valid_tokens_and_reversible_sidecar(
             "item_id": "legacy space id",
             "created_at": "2026-12-10T00:00:00Z",
             "channel": "x zh",
+            "content_digest": DIGEST,
             "source_refs": ["post 1", "post 2", f"{long_prefix}-alpha", f"{long_prefix}-beta"],
         }
     )
@@ -504,6 +512,7 @@ def test_source_refs_collisions_and_invalid_tokens_fail_closed(
         "item_id": "collision-probe",
         "created_at": "2026-12-10T00:00:00Z",
         "channel": "web",
+        "content_digest": DIGEST,
         "source_refs": bad_refs,
     }
     with pytest.raises(ValueError):
@@ -552,6 +561,7 @@ def test_overwrite_refusal_is_atomic_and_rejects_aliased_paths(tmp_path: Path) -
                 "item_id": "atomic-item",
                 "created_at": "2026-12-10T00:00:00Z",
                 "channel": "web",
+                "content_digest": DIGEST,
                 "raw_note": "keep private",
             }
         ),
@@ -632,6 +642,7 @@ def test_privacy_negative_cases_reject_local_paths_without_leaking_text(
         "item_id": "privacy-probe",
         "created_at": "2026-12-10T00:00:00Z",
         "channel": "web",
+        "content_digest": DIGEST,
         field_name: field_value,
     }
     in_file = tmp_path / "probe.json"
@@ -684,6 +695,7 @@ def test_windows_draft_path_extracts_clean_basename_without_directory_leak() -> 
             "created_at": "2026-12-10T00:00:00Z",
             "channel": "web",
             "draft_path": r"C:\Users\synthetic_alice\drafts\CLEAN_TOPIC_STEM.md",
+            "draft_sha256": "e" * 64,
         }
     )
     assert packet["item"]["content_ref"] == "CLEAN_TOPIC_STEM"
@@ -739,6 +751,7 @@ def test_unversioned_skipped_lifecycle_item_preserves_terminal_state_vs_fresh_in
                 "item_id": "ops-fresh-intake",
                 "created_at": "2026-12-10T02:00:00Z",
                 "channels": ["x_zh"],
+                "draft_markdown": "# Fresh intake\n\nSynthetic body for fresh intake.",
                 "raw_prompt": "brand new intake note",
             }
         ),
@@ -938,6 +951,7 @@ def test_explicit_legacy_status_uses_closed_intake_allowlist_across_cli_commands
                 "item_id": "sample",
                 "channel": "web",
                 "created_at": "2026-12-10T00:00:00Z",
+                "content_digest": DIGEST,
                 "status": raw_status,
             },
             ensure_ascii=False,
@@ -1041,6 +1055,7 @@ def test_legacy_channels_preserves_fourth_and_later_entries_and_rejects_overflow
     base = {
         "item_id": "sample",
         "created_at": "2026-12-10T00:00:00Z",
+        "content_digest": DIGEST,
         "status": "draft",
     }
     three_file = three_dir / "one.json"
@@ -1113,6 +1128,7 @@ def test_interrupted_item_or_sidecar_write_cleans_up_partial_files_and_allows_re
             {
                 "item_id": "sample",
                 "created_at": "2026-12-10T00:00:00Z",
+                "content_digest": DIGEST,
                 "status": "draft",
                 "channels": ["web", "blog", "feed"],
                 "note": "n" * 4096,
@@ -1130,6 +1146,7 @@ def test_interrupted_item_or_sidecar_write_cleans_up_partial_files_and_allows_re
             {
                 "item_id": "sample-heavy",
                 "created_at": "2026-12-10T00:00:00Z",
+                "content_digest": DIGEST,
                 "status": "draft",
                 "channels": ["web", "blog", "feed"],
                 "source_refs": [f"source:long-identifier-segment-{idx:02d}-" + ("x" * 40) for idx in range(18)],
@@ -1313,6 +1330,188 @@ def test_inline_draft_markdown_never_leaks_into_canonical_content_ref(
             "channel": "blog",
             "created_at": "2026-12-14T01:35:00Z",
             "draft_markdown": "notes/spring_note.md",
+            "draft_sha256": "a" * 64,
         }
     )
     assert md_path_compat_res["item"]["content_ref"] == "spring_note"
+
+
+def test_inline_draft_digest_binds_approval_and_rejects_stale_or_missing_content_digest(
+    tmp_path: Path,
+) -> None:
+    monday_body = "# Spring\n\nThe event starts on Monday."
+    friday_body = "# Spring\n\nThe event starts on Friday."
+    friday_hex = hashlib.sha256(friday_body.encode("utf-8")).hexdigest()
+
+    monday_in = tmp_path / "monday.in.json"
+    friday_in = tmp_path / "friday.in.json"
+    friday_explicit_in = tmp_path / "friday_explicit.in.json"
+    base_meta = {
+        "item_id": "spring",
+        "channel": "blog",
+        "created_at": "2026-12-16T01:00:00Z",
+    }
+    monday_in.write_text(json.dumps({**base_meta, "draft_markdown": monday_body}), encoding="utf-8")
+    friday_in.write_text(json.dumps({**base_meta, "draft_markdown": friday_body}), encoding="utf-8")
+    friday_explicit_in.write_text(
+        json.dumps({**base_meta, "draft_markdown": friday_body, "draft_sha256": friday_hex}),
+        encoding="utf-8",
+    )
+
+    def run_cli(*cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "loopx.cli", "--format", "json", "content-ops", *cli_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    mon_item_path = tmp_path / "monday.item.json"
+    mon_side_path = tmp_path / "monday.side.json"
+    fri_item_path = tmp_path / "friday.item.json"
+    fri_side_path = tmp_path / "friday.side.json"
+    fri_exp_item_path = tmp_path / "friday_exp.item.json"
+    fri_exp_side_path = tmp_path / "friday_exp.side.json"
+
+    mon_norm = run_cli(
+        "item-normalize",
+        "--input-json",
+        str(monday_in),
+        "--output-item-json",
+        str(mon_item_path),
+        "--sidecar-json",
+        str(mon_side_path),
+    )
+    fri_norm = run_cli(
+        "item-normalize",
+        "--input-json",
+        str(friday_in),
+        "--output-item-json",
+        str(fri_item_path),
+        "--sidecar-json",
+        str(fri_side_path),
+    )
+    fri_exp_norm = run_cli(
+        "item-normalize",
+        "--input-json",
+        str(friday_explicit_in),
+        "--output-item-json",
+        str(fri_exp_item_path),
+        "--sidecar-json",
+        str(fri_exp_side_path),
+    )
+    assert mon_norm.returncode == 0 and fri_norm.returncode == 0 and fri_exp_norm.returncode == 0
+
+    mon_item = json.loads(mon_item_path.read_text(encoding="utf-8"))
+    fri_item = json.loads(fri_item_path.read_text(encoding="utf-8"))
+    fri_exp_item = json.loads(fri_exp_item_path.read_text(encoding="utf-8"))
+
+    assert mon_item["content_ref"] == "legacy-intake:spring"
+    assert fri_item["content_ref"] == "legacy-intake:spring"
+    assert mon_item["content_digest"] != fri_item["content_digest"]
+    assert fri_item == fri_exp_item
+    assert "Monday" not in mon_norm.stdout and "Monday" not in json.dumps(mon_item)
+    assert "Friday" not in fri_norm.stdout and "Friday" not in json.dumps(fri_item)
+    assert json.loads(mon_side_path.read_text(encoding="utf-8"))["preserved_private_fields"]["draft_markdown"] == monday_body
+    assert json.loads(fri_side_path.read_text(encoding="utf-8"))["preserved_private_fields"]["draft_markdown"] == friday_body
+    if os.name != "nt":
+        assert (mon_side_path.stat().st_mode & 0o777) == 0o600
+        assert (fri_side_path.stat().st_mode & 0o777) == 0o600
+
+    # Transition Friday to review_ready via CLI, then verify Monday's digest is rejected on approve
+    # while Friday's digest succeeds.
+    submit_event = tmp_path / "submit.event.json"
+    submit_event.write_text(
+        json.dumps(
+            {
+                "event_id": "evt-submit-fri",
+                "action": "submit_review",
+                "expected_state": "captured",
+                "expected_revision": 1,
+                "occurred_at": "2026-12-16T01:05:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    submit_proc = run_cli(
+        "item-transition",
+        "--item-json",
+        str(fri_item_path),
+        "--event-json",
+        str(submit_event),
+    )
+    assert submit_proc.returncode == 0, (submit_proc.stdout, submit_proc.stderr)
+    fri_review_ready = tmp_path / "friday.review_ready.json"
+    fri_review_ready.write_text(
+        json.dumps(json.loads(submit_proc.stdout)["item"]),
+        encoding="utf-8",
+    )
+
+    stale_approve_event = tmp_path / "approve_monday_digest.event.json"
+    stale_approve_event.write_text(
+        json.dumps(
+            {
+                "event_id": "evt-approve-stale",
+                "action": "approve",
+                "expected_state": "review_ready",
+                "expected_revision": 1,
+                "occurred_at": "2026-12-16T01:10:00Z",
+                "payload": {
+                    "approval_ref": "approval-monday",
+                    "revision": 1,
+                    "content_digest": mon_item["content_digest"],
+                    "effect_kind": "publish",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_proc = run_cli(
+        "item-transition",
+        "--item-json",
+        str(fri_review_ready),
+        "--event-json",
+        str(stale_approve_event),
+    )
+    assert stale_proc.returncode == 1
+
+    valid_approve_event = tmp_path / "approve_friday_digest.event.json"
+    valid_approve_event.write_text(
+        json.dumps(
+            {
+                "event_id": "evt-approve-friday",
+                "action": "approve",
+                "expected_state": "review_ready",
+                "expected_revision": 1,
+                "occurred_at": "2026-12-16T01:10:00Z",
+                "payload": {
+                    "approval_ref": "approval-friday",
+                    "revision": 1,
+                    "content_digest": fri_item["content_digest"],
+                    "effect_kind": "publish",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    valid_proc = run_cli(
+        "item-transition",
+        "--item-json",
+        str(fri_review_ready),
+        "--event-json",
+        str(valid_approve_event),
+    )
+    assert valid_proc.returncode == 0, (valid_proc.stdout, valid_proc.stderr)
+    assert json.loads(valid_proc.stdout)["item"]["state"] == "approved"
+
+    # Metadata-only, unread path-only, source_sha256-only, or mismatched explicit digest fail closed.
+    for unanchored in (
+        base_meta,
+        {**base_meta, "draft_path": "drafts/spring.md"},
+        {**base_meta, "draft_markdown": "notes/spring_note.md"},
+        {**base_meta, "source_sha256": "c" * 64},
+        {**base_meta, "draft_markdown": friday_body, "draft_sha256": "0" * 64},
+        {**base_meta, "content_digest": "a" * 64, "draft_sha256": "b" * 64},
+    ):
+        with pytest.raises(ValueError):
+            normalize_legacy_content_ops_item(unanchored)

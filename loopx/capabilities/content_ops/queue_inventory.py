@@ -309,19 +309,51 @@ def _normalize_digest_field(value: Any, field: str) -> str:
     raise ValueError(f"{field} must use sha256:<64 hex> or bare 64-char hex")
 
 
-def _derive_legacy_digest(record: Mapping[str, Any], *, item_id: str, content_ref: str, created_at: str) -> str:
-    if record.get("content_digest") is not None:
-        return _normalize_digest_field(record["content_digest"], "content_digest")
-    for hex_key in ("draft_sha256", "source_sha256"):
-        if record.get(hex_key) is not None:
-            return _normalize_digest_field(record[hex_key], hex_key)
-    anchor = json.dumps(
-        {"item_id": item_id, "content_ref": content_ref, "created_at": created_at},
-        ensure_ascii=True,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return "sha256:" + hashlib.sha256(anchor).hexdigest()
+def _extract_inline_draft_markdown(record: Mapping[str, Any]) -> str | None:
+    raw_md = record.get("draft_markdown")
+    if raw_md is None:
+        return None
+    if not isinstance(raw_md, str) or not raw_md.strip() or "\0" in raw_md:
+        raise ValueError("draft_markdown must be a non-empty string without NUL when present")
+    if _extract_legacy_path_stem(raw_md, strict_no_spaces=True) is not None:
+        return None
+    return raw_md
+
+
+def _derive_legacy_digest(record: Mapping[str, Any]) -> str:
+    explicit_content_digest = (
+        _normalize_digest_field(record["content_digest"], "content_digest")
+        if record.get("content_digest") is not None
+        else None
+    )
+    explicit_draft_digest = (
+        _normalize_digest_field(record["draft_sha256"], "draft_sha256")
+        if record.get("draft_sha256") is not None
+        else None
+    )
+    if (
+        explicit_content_digest is not None
+        and explicit_draft_digest is not None
+        and explicit_content_digest != explicit_draft_digest
+    ):
+        raise ValueError("content_digest and draft_sha256 must match when both are provided")
+
+    inline_draft = _extract_inline_draft_markdown(record)
+    inline_digest = (
+        "sha256:" + hashlib.sha256(inline_draft.encode("utf-8")).hexdigest()
+        if inline_draft is not None
+        else None
+    )
+    explicit_digest = explicit_content_digest or explicit_draft_digest
+    if explicit_digest is not None and inline_digest is not None and explicit_digest != inline_digest:
+        raise ValueError("explicit draft digest does not match inline draft_markdown bytes")
+    if explicit_digest is not None:
+        return explicit_digest
+    if inline_digest is not None:
+        return inline_digest
+    raise ValueError(
+        "legacy intake item requires content_digest, draft_sha256, or inline draft_markdown to bind approval digest"
+    )
 
 
 def _derive_legacy_item_kind(record: Mapping[str, Any], *, item_id: str, channel: str) -> str:
@@ -545,12 +577,7 @@ def normalize_legacy_content_ops_item(
         channel = "unspecified_channel"
     item_kind = _derive_legacy_item_kind(raw_record, item_id=item_id, channel=channel)
     content_ref = _derive_legacy_content_ref(raw_record, item_id)
-    content_digest = _derive_legacy_digest(
-        raw_record,
-        item_id=item_id,
-        content_ref=content_ref,
-        created_at=created_at,
-    )
+    content_digest = _derive_legacy_digest(raw_record)
     source_refs = _derive_legacy_source_refs(raw_record)
 
     canonical = build_content_ops_item(

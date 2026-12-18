@@ -361,7 +361,10 @@ references and local filesystem paths fail-closed, derives fallback
 `content_ref` stems only from verified document path values (falling back to
 `legacy-intake:<item_id>` whenever `draft_markdown` /
 `archived_source_markdown` carries inline prose so draft bodies stay strictly
-confined to the optional `0600` sidecar), retains unpromoted or transformed raw
+confined to the optional `0600` sidecar), binds `content_digest` strictly to
+explicit `content_digest` / `draft_sha256` or the exact UTF-8 bytes of inline
+`draft_markdown` without reading external file paths or synthesizing digests
+from metadata or `source_sha256`, retains unpromoted or transformed raw
 fields in the optional `0600` sidecar, unlinks any newly created partial output
 files on write interruption while refusing to overwrite pre-existing files, and
 never grants publication or external write authority.
