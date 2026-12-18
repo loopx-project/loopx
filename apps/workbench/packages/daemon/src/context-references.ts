@@ -52,6 +52,18 @@ export function referenceDisplay(text: string, references: ContextReference[]): 
   return references.length ? `<loopx-context kind="references">\n${JSON.stringify(references)}\n</loopx-context>\n\n${body}`.trim() : body;
 }
 
+const FAILED_EVENT_SQL = `(
+  e.type = 'turn.error'
+  OR (
+    e.type = 'tool.end'
+    AND (
+      json_extract(e.data, '$.status') IN ('error', 'failed')
+      OR (json_type(e.data, '$.exitCode') IN ('integer', 'real') AND json_extract(e.data, '$.exitCode') != 0)
+      OR (json_type(e.data, '$.exit_code') IN ('integer', 'real') AND json_extract(e.data, '$.exit_code') != 0)
+    )
+  )
+)`;
+
 /** Browser attachment metadata and read grants are deliberately separate from prompt text. */
 export class ContextReferences {
   readonly history: ContextHistory;
@@ -263,7 +275,8 @@ export class ContextReferences {
         continue;
       }
       const sourceThread = this.store.getThread(reference.sourceId);
-      if (!sourceThread || sourceThread.archivedAt) {
+      if (!sourceThread) continue;
+      if (sourceThread.archivedAt) {
         hasOtherThreadRef = true;
         continue;
       }
@@ -306,22 +319,10 @@ export class ContextReferences {
                    SELECT 1 FROM events e
                    WHERE e.thread_id = st.thread_id
                      AND (
-                       e.type = 'turn.error'
-                       OR (
-                         e.type = 'tool.end'
-                         AND (
-                           json_extract(e.data, '$.status') IN ('error', 'failed')
-                           OR (
-                             json_type(e.data, '$.exitCode') IN ('integer', 'real')
-                             AND json_extract(e.data, '$.exitCode') != 0
-                           )
-                           OR (
-                             json_type(e.data, '$.exit_code') IN ('integer', 'real')
-                             AND json_extract(e.data, '$.exit_code') != 0
-                           )
-                         )
-                       )
+                       (st.last_turn_id IS NOT NULL AND e.turn_id = st.last_turn_id)
+                       OR (st.last_turn_id IS NULL AND e.ts >= COALESCE(st.started_at, st.created_at))
                      )
+                     AND ${FAILED_EVENT_SQL}
                  )
                )
              LIMIT 1`,
@@ -334,32 +335,24 @@ export class ContextReferences {
       hasOtherThreadRef ||
       this.manager.handoverChain({ id: owner }).some((seg) => seg.id !== owner) ||
       [...this.manager.forkFamilyIds(owner)].some((id) => id !== owner);
-    if (!handover) {
+    if (!handover && !peers) {
       const repeatedFailures = this.store.db
         .prepare(
-          `SELECT COUNT(DISTINCT e.turn_id) AS failed_turns
+          `WITH recent_turns AS (
+             SELECT turn_id
+             FROM events
+             WHERE thread_id = ? AND turn_id IS NOT NULL
+             GROUP BY turn_id
+             ORDER BY MAX(seq) DESC
+             LIMIT 4
+           )
+           SELECT COUNT(DISTINCT e.turn_id) AS failed_turns
            FROM events e
+           JOIN recent_turns rt ON rt.turn_id = e.turn_id
            WHERE e.thread_id = ?
-             AND e.turn_id IS NOT NULL
-             AND (
-               e.type = 'turn.error'
-               OR (
-                 e.type = 'tool.end'
-                 AND (
-                   json_extract(e.data, '$.status') IN ('error', 'failed')
-                   OR (
-                     json_type(e.data, '$.exitCode') IN ('integer', 'real')
-                     AND json_extract(e.data, '$.exitCode') != 0
-                   )
-                   OR (
-                     json_type(e.data, '$.exit_code') IN ('integer', 'real')
-                     AND json_extract(e.data, '$.exit_code') != 0
-                   )
-                 )
-               )
-             )`,
+             AND ${FAILED_EVENT_SQL}`,
         )
-        .get(owner) as { failed_turns?: number } | undefined;
+        .get(owner, owner) as { failed_turns?: number } | undefined;
       handover = (repeatedFailures?.failed_turns ?? 0) >= 2;
     }
 

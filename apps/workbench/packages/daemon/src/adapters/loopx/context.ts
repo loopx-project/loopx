@@ -55,7 +55,7 @@ export function goalContextBlock(
   );
   const promptMode: SessionRetrievalPromptMode = !opts.sessionRetrievalEnabled
     ? 'off'
-    : (opts.sessionRetrievalPromptMode ?? 'passive');
+    : (opts.sessionRetrievalPromptMode ?? 'off');
   if (promptMode === 'passive') {
     if (peerEligible) {
       lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');

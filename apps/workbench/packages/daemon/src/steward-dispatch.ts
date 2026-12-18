@@ -350,7 +350,7 @@ const THREAD_HANDOFF_ORDER = 'created_at DESC, rowid DESC';
 const STARTED_TASK = '(started_at IS NOT NULL OR last_turn_id IS NOT NULL)';
 
 /** Pure SQL scope predicate shared by dispatch supervision and gated retrieval hints. */
-export function buildTaskScopeFilter(input: {
+function buildTaskScopeFilter(input: {
   goalId?: string | null;
   parentThreadId?: string | null;
   goalInstanceId?: string | null;
@@ -379,7 +379,7 @@ export function buildTaskScopeFilter(input: {
  * Query live current-handoff child task rows (`id`, `thread_id`) for the given Main/Goal scope.
  * Shared across `StewardDispatch` and `ContextReferences.gatedRetrievalHints`.
  */
-export function scopedChildTaskRows(
+function scopedChildTaskRows(
   db: Store['db'],
   scope: { goalId?: string | null; parentThreadId?: string | null; goalInstanceId?: string | null },
 ): Array<{ id: string; thread_id: string | null }> {

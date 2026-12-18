@@ -802,12 +802,17 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     assert.equal(disabledHandoverExec.receipt.provider_call_count, 0);
     assert.deepEqual(retrievalTables(), []);
 
-    // Independently opt in via canonical Workbench hubSetting: Goal prompt, lazy schema, and both routes activate cleanly.
+    // Independently opt in via canonical Workbench hubSetting: default promptMode stays 'off' unless 'passive' or 'gated' is requested.
     h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
     assert.equal(h.ledger.isSessionRetrievalEnabled(), true);
     assert.equal(h.manager.references.isSessionRetrievalEnabled(), true);
+    const defaultPrompt = goalContextBlock(binding, null, undefined, {
+      sessionRetrievalEnabled: h.manager.references.isSessionRetrievalEnabled(),
+    });
+    assert.ok(!defaultPrompt.includes('loopx-context session'));
     const enabledPrompt = goalContextBlock(binding, null, undefined, {
       sessionRetrievalEnabled: h.manager.references.isSessionRetrievalEnabled(),
+      sessionRetrievalPromptMode: 'passive',
     });
     assert.match(enabledPrompt, /loopx-context"?\s+session/);
 
@@ -2425,6 +2430,35 @@ test('promptMode decouples off, gated, and passive Goal prompt hints from backen
     });
     assert.match(await h.loopx.context('goal-retry'), /--scope handover --execute/);
 
+    // Recovering with 3 consecutive healthy turns clears the recent-window repeated-failure handover hint.
+    for (const idx of [1, 2, 3]) {
+      appendTurnEvents(h.store, 'goal-retry', `ok-${idx}`, {
+        ask: `Healthy turn ${idx}`,
+        tools: [{ name: 'run_command', command: 'pytest', exitCode: 0, output: 'ok' }],
+        answer: 'Green.',
+      });
+    }
+    assert.doesNotMatch(await h.loopx.context('goal-retry'), /--scope handover/);
+
+    // Same-Goal peer references suppress the self repeated-failure handover fallback so `--scope peers` is not shadowed.
+    h.bindGoalMain('goal-peer-only', 'goal-prompt', 'Goal Peer Only');
+    h.loopx.bindings.update('goal-peer-only', { goalInstanceId: 'inst-prompt' });
+    const peerSelfRef = h.manager.references.create({ kind: 'thread', sourceId: 'goal-peer' });
+    h.manager.references.grant('goal-peer-only', [peerSelfRef]);
+    appendTurnEvents(h.store, 'goal-peer-only', 'peer-fail-1', { ask: 'Try 1', turnError: 'err 1' });
+    appendTurnEvents(h.store, 'goal-peer-only', 'peer-fail-2', { ask: 'Try 2', turnError: 'err 2' });
+    const peerOnlyContext = await h.loopx.context('goal-peer-only');
+    assert.match(peerOnlyContext, /--scope peers --execute/);
+    assert.doesNotMatch(peerOnlyContext, /--scope handover/);
+
+    // Dangling/deleted sourceThread references do not emit a dead `--scope handover` hint.
+    createThreadRow(h.store, 'deleted-ref-source', h.cwd, 'Deleted Ref');
+    const danglingRef = h.manager.references.create({ kind: 'thread', sourceId: 'deleted-ref-source' });
+    h.bindGoalMain('goal-dangling', 'goal-dangling-id', 'Goal Dangling');
+    h.manager.references.grant('goal-dangling', [danglingRef]);
+    h.store.deleteThread('deleted-ref-source');
+    assert.doesNotMatch(await h.loopx.context('goal-dangling'), /--scope handover/);
+
     // Passive mode injects standing instructions even on routine turns; env override and malformed env fail closed to 'off'.
     process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT = 'passive';
     const passiveText = await h.loopx.context('goal-retry');
@@ -2602,10 +2636,11 @@ test('gatedRetrievalHints isolates workers hints across sibling parents, Goal in
     assert.equal(locateBRebuilt.receipt.status, 'empty');
     assert.equal(locateBRebuilt.receipt.reason_code, 'target_not_found');
 
-    // 3. Restoring B to inst-1 recovers the hint/binding, then a newer task taking over shared-worker under A drops B's stale hint.
+    // 3. Restoring B to inst-1 recovers the hint/binding, then a newer healthy task taking over shared-worker under A drops B's stale hint without leaking turn-err-b into A.
     h.loopx.bindings.update('main-b', { goalInstanceId: 'inst-1' });
     assert.match(await h.loopx.context('main-b'), /--scope workers --execute/);
 
+    await new Promise((r) => setTimeout(r, 10));
     h.registerWorkerTask({
       taskId: 'task-a-takeover',
       goalId: 'goal-shared',
@@ -2613,7 +2648,6 @@ test('gatedRetrievalHints isolates workers hints across sibling parents, Goal in
       workerThreadId: 'shared-worker',
       title: 'shared-worker-takeover',
       status: 'running',
-      createdAt: '2026-12-17T02:00:00.000Z',
       returnRoute: {
         channel: 'main_conversation',
         originId: 'main-a',
@@ -2627,11 +2661,18 @@ test('gatedRetrievalHints isolates workers hints across sibling parents, Goal in
     assert.equal(locateBAfterTakeover.receipt.status, 'empty');
     assert.equal(locateBAfterTakeover.receipt.reason_code, 'target_not_found');
 
-    // A now owns the latest task on shared-worker (which still carries turn-err-b in its thread events).
-    assert.match(await h.loopx.context('main-a'), /--scope workers --execute/);
+    // A owns the latest healthy task on shared-worker, so locate succeeds while gated prompt stays clean until A's own task fails.
+    assert.equal(await h.loopx.context('main-a'), offContextA);
     const locateAAfterTakeover = await h.runMainCli('main-a', ['session', 'locate', '--scope', 'workers', '--execute']);
     assert.equal(locateAAfterTakeover.receipt.status, 'completed');
     assert.deepEqual(locateAAfterTakeover.context.bindings?.map((b) => b.target_agent_id), ['shared-worker']);
+
+    await new Promise((r) => setTimeout(r, 10));
+    appendTurnEvents(h.store, 'shared-worker', 'turn-err-a', {
+      ask: 'Run failing check under A',
+      turnError: 'failed inside A task',
+    });
+    assert.match(await h.loopx.context('main-a'), /--scope workers --execute/);
   } finally {
     await h.close();
   }

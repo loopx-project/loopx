@@ -46,11 +46,9 @@ import {
   opaqueSessionRef,
   parseSessionRetrievalInput,
   resolveScopedSessionTargets,
-  resolveWorkerSessionRetrievalPromptMode,
   WorkbenchSessionRetrievalProvider,
   WorkerSessionRetrieval,
   WORKER_SESSION_SCOPE_SCHEMA,
-  type SessionRetrievalPromptMode,
   type WorkerSessionBindingTarget,
   type WorkerSessionRetrievalResponse,
 } from './worker-session-retrieval.js';
@@ -589,10 +587,6 @@ export class StewardLedgerService {
 
   isSessionRetrievalEnabled(): boolean {
     return isWorkerSessionRetrievalEnabled(this.deps.store);
-  }
-
-  sessionRetrievalPromptMode(): SessionRetrievalPromptMode {
-    return resolveWorkerSessionRetrievalPromptMode(this.deps.store);
   }
 
   private getSessionRetrieval(): WorkerSessionRetrieval {
