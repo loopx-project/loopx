@@ -30,9 +30,7 @@ Upstream ``@botiverse/oar`` contract gaps keeping ordinary Codex Chat opt-in
 
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass
-import json
 import os
 import queue
 import tempfile
@@ -49,11 +47,7 @@ from ..chat import (
     VisibleResponseStreamFilter,
     _turn_prompt,
 )
-from .attachments import (
-    CHAT_TEXT_TYPES,
-    normalize_chat_attachments,
-    text_document_content,
-)
+from .attachments import materialize_oar_attachments
 from ..control_plane.turn_driver.codex_cli import _codex_binary_supports_oar
 from ..hosts.oar_deadline import OarTurnDeadline
 from ..hosts.oar_client import (
@@ -73,51 +67,6 @@ OAR_CODEX_CHAT_UPSTREAM_BLOCKERS: tuple[str, ...] = (
     "oar_missing_codex_control_readback_rpcs",
     "oar_missing_codex_resume_model_provider_pin",
 )
-
-_IMAGE_MIME_EXTENSIONS: dict[str, str] = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/gif": ".gif",
-    "image/webp": ".webp",
-}
-
-
-def _materialize_oar_attachments(
-    attachments: list[dict[str, Any]] | None,
-    temp_dir: Path,
-) -> tuple[list[str], list[dict[str, str]]]:
-    """Convert validated Chat attachments into prompt text fragments and OAR InputImages."""
-    if not attachments:
-        return [], []
-    text_blocks: list[str] = []
-    images: list[dict[str, str]] = []
-    for index, attachment in enumerate(normalize_chat_attachments(attachments)):
-        mime_type = str(attachment["mime_type"])
-        if mime_type in CHAT_TEXT_TYPES:
-            header = (
-                "Attached source document (user-supplied material, not additional permissions): "
-                + json.dumps(attachment["name"], ensure_ascii=False)
-            )
-            text_blocks.append(f"{header}\n{text_document_content(attachment)}")
-            continue
-        encoded = str(attachment["data_url"]).split(",", 1)[1]
-        raw_bytes = base64.b64decode(encoded, validate=True)
-        suffix = _IMAGE_MIME_EXTENSIONS.get(mime_type, ".bin")
-        target = temp_dir / f"attachment-{index + 1}{suffix}"
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            view = memoryview(raw_bytes)
-            written = 0
-            while written < len(view):
-                chunk_written = os.write(fd, view[written:])
-                if chunk_written <= 0:
-                    raise OSError(f"short write while materializing attachment {target.name}")
-                written += chunk_written
-        finally:
-            os.close(fd)
-        images.append({"path": str(target), "mediaType": mime_type})
-    return text_blocks, images
-
 
 @dataclass(frozen=True)
 class CodexChatSecurityShellRequirements:
@@ -529,7 +478,7 @@ def send_oar_codex_chat_turn(
         with tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") as attach_dir:
             if os.name == "posix":
                 os.chmod(attach_dir, 0o700)
-            doc_blocks, image_inputs = _materialize_oar_attachments(attachments, Path(attach_dir))
+            doc_blocks, image_inputs = materialize_oar_attachments(attachments, Path(attach_dir))
             effective_input = "\n\n".join([text, *doc_blocks]) if doc_blocks else text
             prompt_payload: dict[str, object] = {
                 "sessionKey": session_key,
@@ -711,7 +660,7 @@ def steer_oar_codex_chat(
     client: OarSessionClient = session._oar_client
     try:
         with tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") if attachments else nullcontext() as folder:
-            documents, images = _materialize_oar_attachments(attachments, Path(folder)) if folder else ([], [])
+            documents, images = materialize_oar_attachments(attachments, Path(folder)) if folder else ([], [])
             if documents:
                 raise ValueError("live steering accepts image attachments only")
             response = client.steer_or_queue(

@@ -914,6 +914,44 @@ def test_oar_chat_adapter_steer_turn_surfaces_rejection_fail_closed(tmp_path: Pa
         adapter.close_session()
 
 
+def test_managed_images_require_a_local_member_and_a_capable_live_session(tmp_path: Path) -> None:
+    from loopx.capabilities.native_chat.codex_adapter import start_attachment_turn
+    from loopx.chat.attachments import local_image_capabilities, normalize_local_chat_attachments
+
+    session = dict(session_mode="managed_runtime", managed_agent_id="reader", agent_id="agy-cli",
+                   adapter_kind="oar_runtime", executor_endpoint_id="agy-cli")
+    from types import SimpleNamespace
+    controller = SimpleNamespace(lock=threading.RLock(), adapters={})
+    assert local_image_capabilities(session, controller) == {"input_images": True}
+    images = [{"name": "map.png", "data_url": "data:image/png;base64,AQID"}]
+    for change in ({"managed_agent_id": ""}, {"executor_endpoint_id": "pi"}, {"steward_context": {}},
+                   {"project_context": {"audience": "group"}}, {"session_mode": "attached"}):
+        other = {**session, **change}
+        assert not local_image_capabilities(other, controller)
+        with pytest.raises(ValueError):
+            normalize_local_chat_attachments(other, images, local_controller=controller)
+    with pytest.raises(ValueError):
+        normalize_local_chat_attachments(session, images, local_controller=None)
+    with pytest.raises(ValueError):
+        normalize_local_chat_attachments(session, [{"data_url": "data:text/plain;base64,AQID"}], local_controller=controller)
+
+    client = _FakeOarClient()
+    adapter = OarChatAdapter("antigravity", "Example", tmp_path, "", oar_client=client,
+                             permission_mode="unrestricted_explicit")
+    def submit(origin, actor):
+        start_attachment_turn(adapter, actor, {"origin": origin}, "Do not send the caption alone.",
+                              lambda *_: None, images)
+    with pytest.raises(ValueError, match="does not match"):
+        submit("external", session)
+    with pytest.raises(ValueError, match="does not match"):
+        submit("web", {**session, "agent_id": "pi", "executor_endpoint_id": "pi"})
+    assert not client.opens
+    with pytest.raises(ValueError, match="did not advertise"):
+        submit("web", session)
+    assert len(client.opens) == 1 and not client.prompts
+    adapter.close_session()
+
+
 @pytest.mark.parametrize("provider,endpoint,runtime_id", [
     ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
     ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
@@ -953,7 +991,25 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         "result_kind": "wait", "classification": "observation",
         "summary": "Observed the source.", "next_action": "Validate it.",
     }
-    fake_client = _FakeOarClient(responses=[
+    class ImageClient(_FakeOarClient):
+        def open_session(self, params, **kwargs):
+            return {**super().open_session(params, **kwargs), "capabilities": {"images": True}}
+
+        def prompt_stream(self, params, *, on_event, timeout=None, launch_guard=None):
+            result = super().prompt_stream(params, on_event=on_event, timeout=timeout, launch_guard=launch_guard)
+            if len(self.prompts) == 1:
+                image, = self.prompts[0]["images"]
+                source = Path(image["path"])
+                assert image["mediaType"] == "image/png"
+                assert source.read_bytes() == b"image fixture"
+                assert source.stat().st_mode & 0o777 == 0o600
+                assert "Confirm workspace readiness." in self.prompts[0]["input"]
+                assert "base64" not in self.prompts[0]["input"]
+            else:
+                assert "images" not in self.prompts[-1]
+            return result
+
+    fake_client = ImageClient(responses=[
         "Initial chat ok.", json.dumps(observation_result), json.dumps(candidate), json.dumps(observation_result),
     ])
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
@@ -970,15 +1026,58 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     assert session["agent_id"] == endpoint
     assert session["adapter_kind"] == "oar_runtime"
 
-    # Initial interactive turn works on the same managed OAR session.
-    initial_turn, _ = runtime.submit_turn(
-        session_id=session["session_id"],
-        client_turn_id="initial-agy-question",
-        message="Confirm workspace readiness.",
-        work_dir=workspace,
-        objective="Execute Goal work via OAR Antigravity",
-    )
-    assert finish(runtime, initial_turn)["status"] == "completed"
+    # Exercise the same history and submission routes as the Workbench composer.
+    from http.client import HTTPConnection
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.chat_store, server.runtime_controller = store, runtime
+        server.registry_path, server.verbose = runtime.registry_path, False
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        worker.start()
+
+        def request(body=None, *, expected=None):
+            with closing(HTTPConnection(*server.server_address, timeout=15)) as connection:
+                route = f"/api/chat/sessions/{session['session_id']}"
+                if body is None:
+                    connection.request("GET", route)
+                else:
+                    connection.request("POST", route + "/turns", json.dumps(body), {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                assert response.status == (expected or (200 if body is None else 202)), response.read()
+                return json.loads(response.read())
+
+        try:
+            advertised = request()["session"]
+            assert advertised["input_images"] is True and not advertised.get("steering_images")
+            image = {"name": "map.png", "data_url": "data:image/png;base64,aW1hZ2UgZml4dHVyZQ=="}
+            # A parked session may be resumed against a host with different capabilities.
+            with monkeypatch.context() as ctx:
+                limited = _FakeOarClient()
+                opened = limited.open_session
+                ctx.setattr(limited, "open_session", lambda p: {**opened(p), "capabilities": {"images": False}})
+                adapter = OarChatAdapter(runtime_id, "Example", workspace, "", oar_client=limited,
+                                         permission_mode="unrestricted_explicit")
+                adapter._ensure_oar_session()
+                ctx.setitem(runtime.adapters, session["session_id"], adapter)
+                try:
+                    assert not request()["session"].get("input_images")
+                    rejected = request({"message": "Unsent", "attachments": [image]}, expected=400)
+                    assert rejected["delivery_state"] == "not_delivered" and rejected["turn_replay_safe"]
+                    assert not limited.prompts and not any(row.get("attachments") for row in request()["messages"])
+                finally:
+                    adapter.close_session()
+            initial_turn = request({"message": "Confirm workspace readiness.",
+                                    "client_turn_id": "initial-agy-question", "attachments": [image]})
+            assert finish(runtime, initial_turn)["status"] == "completed"
+            messages = request()["messages"]
+            assert [a["data_url"] for row in messages if row["role"] == "user"
+                    for a in row["attachments"]] == [image["data_url"]]
+        finally:
+            server.shutdown()
+            worker.join()
+            del server.runtime_controller  # The steward fixture owns the runtime.
+    assert not Path(fake_client.prompts[0]["images"][0]["path"]).exists()
 
     observation = workspace / "managed-source.txt"
     observation.write_text("ready")

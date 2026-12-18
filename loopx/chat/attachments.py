@@ -6,11 +6,15 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .runtime import ChatRuntimeController
 
 
 CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}
@@ -45,12 +49,54 @@ def validate_chat_turn_envelope(body: dict[str, Any]) -> None:
         raise ValueError("message and attachment metadata exceed the 64KB limit")
 
 
-def supports_steering_images(session: Mapping[str, object]) -> bool:
-    """Only a local managed Codex conversation can accept inline steering images."""
+def _local_managed(session: Mapping[str, object]) -> bool:
     project = session.get("project_context")
-    return (session.get("session_mode") == "managed_runtime" and session.get("agent_id") == "codex"
-            and session.get("adapter_kind") == "codex_app_server" and session.get("steward_context") is None
+    return (session.get("session_mode") == "managed_runtime" and session.get("steward_context") is None
             and (project is None or isinstance(project, Mapping) and project.get("audience") == "local_owner"))
+
+
+def supports_steering_images(session: Mapping[str, object]) -> bool:
+    """Image steering has a stricter transport contract than starting a turn."""
+    return (_local_managed(session) and session.get("agent_id") == "codex"
+            and session.get("adapter_kind") == "codex_app_server")
+
+
+def managed_image_runtime(session: Mapping[str, object]) -> str | None:
+    """Resolve a local member's OAR route. The opened session must also accept images."""
+    from .endpoint_catalog import (
+        OAR_CHAT_ADAPTER_KIND, OAR_CHAT_RUNTIME_BY_AGENT_ID, OAR_MANAGED_UNRESTRICTED_AGENT_IDS,
+    )
+
+    agent = session.get("agent_id")
+    if (not _local_managed(session) or not session.get("managed_agent_id")
+            or session.get("adapter_kind") != OAR_CHAT_ADAPTER_KIND
+            or not isinstance(agent, str) or agent not in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+            or session.get("executor_endpoint_id") != agent):
+        return None
+    return OAR_CHAT_RUNTIME_BY_AGENT_ID[agent]["runtime_id"]
+
+
+def local_image_capabilities(
+    session: Mapping[str, object], controller: ChatRuntimeController | None,
+) -> dict[str, bool]:
+    """Use the same live capability for history and admission without waking a parked host."""
+    from .oar_chat_adapter import OarChatAdapter
+
+    if controller is None:
+        return {}
+    if supports_steering_images(session):
+        return {"steering_images": True, "input_images": True}
+    runtime = managed_image_runtime(session)
+    if not runtime:
+        return {}
+    with controller.lock:
+        adapter = controller.adapters.get(str(session.get("session_id")))
+    # A cold session can resume on demand. Dispatch rechecks the new handshake.
+    if adapter is not None and not (
+        isinstance(adapter, OarChatAdapter) and adapter.runtime_id == runtime and adapter.accepts_images
+    ):
+        return {}
+    return {"input_images": True}
 
 
 def steering_image_digest(url: str) -> str:
@@ -220,10 +266,64 @@ def normalize_reply_documents(value: Any, *, message: str, protected_paths: Iter
     return documents
 
 
-def normalize_local_chat_attachments(session: dict[str, Any], value: Any) -> list[dict[str, Any]]:
+def normalize_local_chat_attachments(
+    session: dict[str, Any], value: Any, *, local_controller: ChatRuntimeController | None = None,
+) -> list[dict[str, Any]]:
+    from .endpoint_catalog import OAR_CHAT_ADAPTER_KIND
+
+    if value and session.get("adapter_kind") == OAR_CHAT_ADAPTER_KIND:
+        if not local_image_capabilities(session, local_controller).get("input_images"):
+            raise ValueError("Images require a local managed conversation with image input support")
+        return normalize_chat_image_attachments(value)
     attachments = normalize_chat_attachments(value)
     require_text_document_route(session, attachments)
     return attachments
+
+
+_IMAGE_MIME_EXTENSIONS: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+
+
+def materialize_oar_attachments(
+    attachments: list[dict[str, Any]] | None,
+    temp_dir: Path, *, images_only: bool = False,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Convert validated Chat attachments into prompt text fragments and OAR InputImages."""
+    if not attachments:
+        return [], []
+    text_blocks: list[str] = []
+    images: list[dict[str, str]] = []
+    normalize = normalize_chat_image_attachments if images_only else normalize_chat_attachments
+    for index, attachment in enumerate(normalize(attachments)):
+        mime_type = str(attachment["mime_type"])
+        if mime_type in CHAT_TEXT_TYPES:
+            header = (
+                "Attached source document (user-supplied material, not additional permissions): "
+                + json.dumps(attachment["name"], ensure_ascii=False)
+            )
+            text_blocks.append(f"{header}\n{text_document_content(attachment)}")
+            continue
+        encoded = str(attachment["data_url"]).split(",", 1)[1]
+        raw_bytes = base64.b64decode(encoded, validate=True)
+        suffix = _IMAGE_MIME_EXTENSIONS.get(mime_type, ".bin")
+        target = temp_dir / f"attachment-{index + 1}{suffix}"
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            view = memoryview(raw_bytes)
+            written = 0
+            while written < len(view):
+                chunk_written = os.write(fd, view[written:])
+                if chunk_written <= 0:
+                    raise OSError(f"short write while materializing attachment {target.name}")
+                written += chunk_written
+        finally:
+            os.close(fd)
+        images.append({"path": str(target), "mediaType": mime_type})
+    return text_blocks, images
 
 
 def native_user_inputs(text: str, attachments: Any) -> list[dict[str, Any]]:
