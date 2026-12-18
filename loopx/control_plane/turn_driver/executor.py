@@ -850,7 +850,7 @@ def _run_host_runner(
     except FirstPartyHostRuntimeRejected:
         raise
     except CodexChatAgentError as exc:  # typed by the adapter; its text stays behind this boundary
-        return {"ok": False, "reason": "CodexChatAgentError:" + exc.error_code, "returncode": None, "error_code": exc.error_code}
+        return {"ok": False, "reason": "CodexChatAgentError:" + exc.error_code, "returncode": None, "error_code": exc.error_code, "failure_kind": classify_host_runner_exception(exc)[1]}
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
         reason, failure_kind = classify_host_runner_exception(exc)
         return {

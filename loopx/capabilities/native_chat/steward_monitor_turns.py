@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager
 import hashlib
 import json
 from pathlib import Path
+import time
 from typing import Literal, NoReturn, Protocol, overload
 
 from ...chat_store import ChatSessionStore, _atomic_write_json
@@ -521,6 +522,11 @@ def _is_precommit_retryable_advancement_turn(
         return True
     nl = _zero_write_advancement_response(turn, now=now)
     if nl is None:
+        return False
+    from .managed_retry import quota_cooldown_due_ms
+    due_ms = quota_cooldown_due_ms(turn)
+    now_ms = int((now if now is not None else time.time()) * 1000)
+    if due_ms is not None and due_ms > now_ms:
         return False
     effects = nl.get("effects")
     if nl.get("error_code") == "action_selection_required":

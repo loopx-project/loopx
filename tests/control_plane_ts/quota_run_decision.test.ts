@@ -127,4 +127,8 @@ test("Quota distinguishes new replan evidence from quiet waits and repeated reje
     {deliveredContext: "other"}, {obligation: "other"}, {deliveredObligation: "other"}]) {
     assert.deepEqual(replanFollowup(decision, 1, {...rejected, ...patch}), {});
   }
+  assert.deepEqual(replanFollowup(decision, 1, null, 600), {recheck_after_seconds: 600});
+  assert.deepEqual(replanFollowup(decision, 4, null, 600), {recheck_after_seconds: 600});
+  assert.deepEqual(replanFollowup(decision, 5, null, 600), {recheck_after_seconds: 960});
+  assert.deepEqual(replanFollowup(decision, 8, null, 600), {recheck_after_seconds: 3600});
 });

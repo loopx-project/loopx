@@ -170,6 +170,10 @@ def build_turn_error_payload(
             "journal_ref": f"turn:{turn_key.removeprefix('sha256:')[:16]}",
         }
     error_code = getattr(exc, "code", None)
+    if not isinstance(error_code, str) or not error_code:
+        raw_error_code = getattr(exc, "error_code", None)
+        if isinstance(raw_error_code, str) and raw_error_code:
+            error_code = raw_error_code
     if not isinstance(error_code, str) and isinstance(exc, EffectRuntimeRemoteError):
         error_code = exc.diagnostic_code
     error_payload = getattr(exc, "payload", None)
