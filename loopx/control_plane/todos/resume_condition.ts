@@ -8,6 +8,7 @@ import {
 } from "../runtime/receipt_log_snapshot.ts";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { compactPythonWhitespace } from "../coordination/python_whitespace.ts";
 import { monitorScopeGeneration, normalizeMonitorChangeScope } from "./monitor_scope.ts";
 import {
   jsonObject,
@@ -264,6 +265,17 @@ export function normalizeTodoResumeWhen(value: unknown): string | null {
     throw new EffectRuntimeRequestError("Todo resume normalize request schema mismatch");
   }
   return parseResumeWhen(request.resume_when)?.normalized ?? null;
+}
+
+/** Normalize a persisted public-safe resume token, including historical grammar values. */
+export function normalizePersistedTodoResumeWhen(value: unknown): string | null {
+  if (value === null || value === undefined || value === false) return null;
+  const candidate = compactPythonWhitespace(value === true ? "True" : String(value));
+  const resumeAt = parsedResumeAt(candidate);
+  if (resumeAt) return `resume_at:${resumeAt.iso}`;
+  const lowered = candidate.toLowerCase();
+  if (!lowered || lowered.startsWith("resume_at:")) return null;
+  return PR_RESUME_PATTERN.test(lowered) || RESUME_PATTERN.test(lowered) ? lowered : null;
 }
 
 interface PrRef {
