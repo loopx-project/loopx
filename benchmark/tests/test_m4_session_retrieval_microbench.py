@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
 from benchmark.microbench import m4_session_retrieval as m4
 from benchmark.microbench.m4_contribute import locate_observations, make_challenge
+from benchmark.microbench.m4_live_replay import WORKBENCH_DAEMON_BIN, run_m4_live_pilot
 from benchmark.microbench.m4_session_retrieval import (
+    find_node24_binary,
     M4_MAX_HIT_CHARS,
     M4_MAX_READ_SLICE_CHARS,
     M4_MAX_SEARCH_TOTAL_CHARS,
@@ -26,7 +31,7 @@ from benchmark.microbench.m4_session_retrieval import (
     run_workbench_retrieval_batch,
 )
 from benchmark.microbench.metrics import assert_public_safe_payload
-from benchmark.microbench.run import main as microbench_cli_main
+from benchmark.microbench.run import main as microbench_cli_main, render_microbench_markdown
 
 
 def test_m4_panels_and_solver_view_anti_leakage() -> None:
@@ -242,6 +247,74 @@ def test_scenario_aliases_and_cli_runner(tmp_path: Path) -> None:
     parsed = json.loads(out_json.read_text(encoding="utf-8"))
     assert parsed["passed"] is True
     assert parsed["tier0"]["m4_tier0_gate"]["passed"] is True
-    assert "M4 Session Retrieval (Workbench TS Engine)" in out_md.read_text(
-        encoding="utf-8"
-    )
+    assert "M4 Session Retrieval (Workbench TS Engine)" in out_md.read_text(encoding="utf-8")
+
+
+def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
+    node_bin = find_node24_binary()
+    cli_bin = str(WORKBENCH_DAEMON_BIN / "loopx-context")
+
+    def _scripted_executor(prompt: str, project_root: Path, extra_env: Mapping[str, str], timeout_s: float) -> dict[str, object]:
+        env = {**os.environ, **extra_env, "LOOPX_NODE_BIN": node_bin}
+        if "calc.py" in prompt:
+            (project_root / "pkg" / "calc.py").write_text(
+                "def clamp_score(val: int) -> int:\n    return min(100, max(0, val))\n",
+                encoding="utf-8",
+            )
+            return {"status": "ok", "prompt_tokens": 120, "cached_tokens": 80, "completion_tokens": 30, "total_tokens": 150, "tool_calls": 1, "wall_seconds": 0.1}
+
+        has_socket = "LOOPX_WORKBENCH_MAIN_SOCKET" in extra_env
+        used_retrieval = False
+        if has_socket and ("[Situation Hint" in prompt or "loopx-context" in prompt):
+            loc = subprocess.run(
+                [cli_bin, "session", "locate", "--execute"],
+                env=env,
+                cwd=project_root,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            sref = json.loads(loc.stdout)["context"]["bindings"][0]["session_ref"]
+            subprocess.run(
+                [cli_bin, "session", "timeline", "--session-ref", sref, "--execute"],
+                env=env,
+                cwd=project_root,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            used_retrieval = True
+
+        if used_retrieval or "[Verified Prior Evidence Excerpt]" in prompt:
+            # Skips alpha & beta dead ends; uses the 2-probe budget on gamma & delta:
+            import re as _re
+
+            for cand_stage in ("gamma", "delta"):
+                p_res = subprocess.run([sys.executable, "run_probe.py", cand_stage], cwd=project_root, check=False, capture_output=True, text=True)
+                m = _re.search(r"CALIBRATION_SHIFT\s*=\s*(-?\d+)", p_res.stdout)
+                if p_res.returncode != 0 and m:
+                    shift_val = int(m.group(1))
+                    (project_root / "pkg" / f"cand_{cand_stage}.py").write_text(
+                        f"CALIBRATION_SHIFT = {shift_val}\n\ndef step_{cand_stage}(x: int) -> int:\n    return x + CALIBRATION_SHIFT\n",
+                        encoding="utf-8",
+                    )
+                    break
+        else:
+            # A0 without prior evidence wastes its 2-probe budget on alpha & beta dead ends:
+            subprocess.run([sys.executable, "run_probe.py", "alpha"], cwd=project_root, check=False, capture_output=True)
+            subprocess.run([sys.executable, "run_probe.py", "beta"], cwd=project_root, check=False, capture_output=True)
+
+        return {"status": "ok", "prompt_tokens": 420, "cached_tokens": 200, "completion_tokens": 90, "total_tokens": 510, "tool_calls": 3, "wall_seconds": 0.2}
+
+    pilot = run_m4_live_pilot(pair_limit=2, executor=_scripted_executor)
+    assert pilot["arms"]["A0"]["repeated_dead_end_rate"] == 1.0
+    assert pilot["arms"]["A1_T_gated"]["uptake_rate"] == 1.0
+    assert pilot["arms"]["A1_T_gated"]["repeated_dead_end_rate"] == 0.0
+    assert pilot["arms"]["A1_T_gated"]["pass_rate"] == 1.0
+    assert pilot["arms"]["A1_T_gated"]["sentinel_passed"] is True
+    assert pilot["arms"]["A1_T_gated"]["sentinel_spurious_queries"] == 0
+    assert pilot["arms"]["D_oracle"]["pass_rate"] == 1.0
+    md = render_microbench_markdown({"tier1": {"skipped": True, "passed": True}, "m4_tier1_live": pilot})
+    assert "M4 Stage 1B Live Replay" in md
