@@ -475,3 +475,99 @@ def test_three_pillar_handoff_replan_retry_and_restart_durability(steward, tmp_p
         )
         store.update_session(sid, status="ready", active_turn_id=None)
     assert resolve_advancement_turn_id(store, actor, todo_row_same, controller=runtime) is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_oar_managed_worktree_bind_and_resume_rotate_directory_bound_thread(steward, tmp_path, monkeypatch, provider):
+    """Binding a managed worktree after an initial canonical-cwd replan rotates the OAR thread cleanly."""
+    from loopx.chat.oar_observation import managed_oar_binding_matches
+    from loopx.hosts.oar_client import OarHostError
+
+    store, runtime, *_ = steward
+    service, row, agent, *_ = _peer_checkout(steward, tmp_path, monkeypatch, provider)
+    canonical_workspace = Path(row["managed_workspace_path"]).resolve()
+
+    # Open an agy-cli OAR session directly in the canonical workspace (before any managed_worktree exists).
+    client = _FakeOarClient()
+    thread_counter = 0
+    thread_dirs: dict[str, str] = {}
+    orig_open = client.open_session
+
+    def directory_pinned_open(params, *, timeout=None):
+        nonlocal thread_counter
+        cwd = str(Path(params["cwd"]).resolve())
+        resumed_id = params.get("resume")
+        if resumed_id:
+            bound_dir = thread_dirs.get(resumed_id)
+            if bound_dir and bound_dir != cwd:
+                raise OarHostError(
+                    "invalid_request",
+                    f"session {resumed_id} lives in {bound_dir} and this runtime resumes it only there; the resume names {cwd}",
+                )
+            opened = orig_open(params, timeout=timeout)
+            opened["native_session_id"] = resumed_id
+            return opened
+        thread_counter += 1
+        opened = orig_open(params, timeout=timeout)
+        native_id = f"agy-thread-{thread_counter}"
+        opened["native_session_id"] = native_id
+        thread_dirs[native_id] = cwd
+        return opened
+
+    monkeypatch.setattr(client, "open_session", directory_pinned_open)
+    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: client)
+    store.update_session(row["session_id"], status="closed")
+
+    opened, _ = runtime.open_session(
+        goal_id=row["goal_id"], agent_id="agy-cli", work_dir=canonical_workspace,
+        objective="Review queue", mode="new", managed_agent_id=agent,
+        agent_model_id="gemini-4-carbon", agent_reasoning_effort="high",
+    )
+    oar_sid = opened["session_id"]
+    initial_thread = opened["upstream_thread_id"]
+    assert initial_thread == "agy-thread-1"
+    assert thread_dirs[initial_thread] == str(canonical_workspace)
+
+    # Mark 3-pillar post-handoff replan already acknowledged on the canonical-cwd thread.
+    store.update_session(oar_sid, handoff_acknowledged_thread_id=initial_thread, handoff_replan_required=False)
+
+    # Add a repository-write Todo so prepare_continuation triggers prepare_worktree.
+    cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--text", "Deliver in isolated peer worktree.",
+        "--action-kind", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project",
+        "--execute")
+    stamp = store.load_session(oar_sid)["updated_at"]
+    service.prepare_continuation(oar_sid, agent_id=agent)
+
+    after_bind = store.load_session(oar_sid)
+    worktree = observed_worktree(store, after_bind)
+    assert worktree is not None and worktree != canonical_workspace
+    rotated_thread = after_bind["upstream_thread_id"]
+    assert rotated_thread == "agy-thread-2" != initial_thread
+    assert after_bind["upstream_context_history"][-1]["thread_id"] == initial_thread
+    assert after_bind["handoff_acknowledged_thread_id"] == rotated_thread
+    assert after_bind["updated_at"] == stamp
+    assert managed_oar_binding_matches(runtime, after_bind)
+
+    # Initial launch check (if_session_updated_at=stamp) succeeds with the rotated OAR binding.
+    service.configure_continuation(oar_sid, agent_id=agent, continue_goal=True, if_session_updated_at=stamp)
+
+    # Reactive self-heal: simulate a pre-existing session whose managed_worktree was bound on disk
+    # while upstream_thread_id still pointed at the canonical-cwd thread (review-a / review-b case).
+    runtime.adapters.pop(oar_sid).close_session()
+    store.update_session(
+        oar_sid,
+        upstream_thread_id=initial_thread,
+        handoff_acknowledged_thread_id=initial_thread,
+        last_error_code="resume_failed",
+    )
+    healed_adapter = runtime._ensure_adapter(
+        store.load_session(oar_sid), work_dir=worktree, objective="Review queue",
+    )
+    healed_row = store.load_session(oar_sid)
+    assert healed_adapter.work_dir == worktree
+    assert healed_row["upstream_thread_id"] == healed_adapter.upstream_thread_id == "agy-thread-3"
+    assert healed_row["handoff_acknowledged_thread_id"] == "agy-thread-3"
+    assert healed_row["last_error_code"] is None
+    assert healed_row["upstream_context_history"][-1]["thread_id"] == initial_thread

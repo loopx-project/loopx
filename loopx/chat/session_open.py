@@ -243,6 +243,27 @@ class ManagedSessionConflict(ValueError):
     """The observed empty member directory is no longer current."""
 
 
+def _is_oar_worktree_directory_mismatch(
+    exc: BaseException, *, session: Mapping[str, Any], work_dir: Path,
+) -> bool:
+    """Return true when a directory-bound OAR thread from the canonical workspace is resumed in its managed worktree."""
+    registered = session.get("managed_workspace_path")
+    if not session.get("managed_worktree") or not isinstance(registered, str) or not registered:
+        return False
+    try:
+        canonical = Path(registered).resolve()
+        target = work_dir.resolve()
+    except OSError:
+        return False
+    if canonical == target:
+        return False
+    detail = f"{exc} {exc.__cause__ or ''}"
+    return (
+        f"lives in {canonical} and this runtime resumes it only there" in detail
+        and str(target) in detail
+    )
+
+
 def _unreadable_receiver(_path: Path, error: Exception) -> None:
     raise ManagedSessionConflict("Could not verify existing conversations. Refresh before retrying.") from error
 
@@ -1359,10 +1380,11 @@ class ChatSessionLifecycleMixin:
                         "project_context_migration": legacy_project_context, "manager_profile_changed": manager_profile_changed,
                         "settings_changed": settings_changed, "executor_reallocated": model_allocation is not None,
                         "isolated_answer_review": answer_fallback})
-            adapter = self._start_adapter(
+            oar_worktree_rotated = False
+            start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
                 goal_id=MANAGER_AGENT_GOAL_ID if manager_runtime is not None else session["goal_id"],
-                objective=objective, resume_thread_id=native_resume, history=native_history,
+                objective=objective, history=native_history,
                 execution_mode=str(session.get("channel_id") or "").startswith("task."),
                 project_coordination=conversation_scope(session)["kind"] == "owner_goal",
                 loopx_tools=session.get("loopx_tools") is True,
@@ -1381,7 +1403,19 @@ class ChatSessionLifecycleMixin:
                 answer_review_context=session.get("steward_context") if answer_fallback else None,
                 history_check=history_restore.check,
                 working_continuation=working_continuation,
-                oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only")
+                oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only",
+            )
+            try:
+                adapter = self._start_adapter(**start_kwargs, resume_thread_id=native_resume)
+            except CodexChatAgentError as exc:
+                if not (
+                    resume_unrestricted_oar
+                    and native_resume is not None
+                    and _is_oar_worktree_directory_mismatch(exc, session=session, work_dir=work_dir)
+                ):
+                    raise
+                adapter = self._start_adapter(**start_kwargs, resume_thread_id=None)
+                oar_worktree_rotated = True
             try:
                 # Recovery reads back the provider-restored configuration.
                 # Only an explicit selection pins the provider across restarts.
@@ -1485,7 +1519,18 @@ class ChatSessionLifecycleMixin:
                     # finishing. It must not acquire the replacement identity.
                     self.store.update_session(session_id, expected_statuses={session["status"], "resuming"}, **changes)
                 elif conversation_scope(session)["kind"] == "owner_goal" and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE:
-                    self.store.update_session(session_id, coordination_context_version=PROJECT_CONTEXT_VERSION)
+                    goal_changes: dict[str, Any] = {"coordination_context_version": PROJECT_CONTEXT_VERSION}
+                    if oar_worktree_rotated and adapter.upstream_thread_id != session.get("upstream_thread_id"):
+                        old_thread = str(session["upstream_thread_id"])
+                        goal_changes["upstream_context_history"] = [
+                            *(session.get("upstream_context_history") or []),
+                            {"thread_id": old_thread, "manager_context_version": session.get("manager_context_version")},
+                        ]
+                        goal_changes["upstream_thread_id"] = adapter.upstream_thread_id
+                        goal_changes["last_error_code"] = None
+                        if session.get("handoff_acknowledged_thread_id") == old_thread:
+                            goal_changes["handoff_acknowledged_thread_id"] = adapter.upstream_thread_id
+                    self.store.update_session(session_id, **goal_changes)
                 self.store.restore_managed_session_if_idle(
                     session_id, upstream_thread_id=adapter.upstream_thread_id,
                     upstream_mode=("chat" if selected_agent == "codex" else "default")

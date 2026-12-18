@@ -229,6 +229,19 @@ def _replace_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     os.replace(temporary, path)
 
 
+def _validate_upstream_context_history(previous: list[dict[str, Any]], history: Any, *, allow_executor_provenance: bool = True) -> None:
+    if not isinstance(history, list) or history[:len(previous)] != previous:
+        raise ValueError("native context provenance must preserve its prior prefix")
+    allowed = ({"thread_id", "manager_context_version"}, {"thread_id", "manager_context_version", "agent_id", "agent_model_id"}) if allow_executor_provenance else ({"thread_id", "manager_context_version"},)
+    for item in history[len(previous):]:
+        if (not isinstance(item, dict) or set(item) not in allowed
+                or item["manager_context_version"] is not None and (type(item["manager_context_version"]) is not int or item["manager_context_version"] < 0)):
+            raise ValueError("invalid native context provenance")
+        _opaque_id(item["thread_id"], field="upstream_thread_id")
+        if "agent_id" in item and (not isinstance(item["agent_model_id"], str) or item["agent_id"] not in {"codex", "antigravity"}):
+            raise ValueError("invalid historical executor provenance")
+
+
 class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     """Filesystem store kept outside project and public LoopX run history."""
 
@@ -608,23 +621,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                         or changes.get("upstream_thread_id") in {None, payload["upstream_thread_id"]}):
                     raise ValueError("executor transition requires one unstarted steward Turn and preserved native provenance")
             if "upstream_context_history" in changes:
-                history = changes["upstream_context_history"]
-                previous = payload.get("upstream_context_history") or []
-                if not isinstance(history, list) or history[:len(previous)] != previous:
-                    raise ValueError("native context provenance must preserve its prior prefix")
-                # Only handoff_managed_session may publish a cutover. The
-                # immutable prefix can include earlier executor generations.
-                for item in history[len(previous):]:
-                    if (not isinstance(item, dict) or set(item) not in (
-                            {"thread_id", "manager_context_version"},
-                            {"thread_id", "manager_context_version", "agent_id", "agent_model_id"})
-                            or item["manager_context_version"] is not None and (
-                                type(item["manager_context_version"]) is not int or item["manager_context_version"] < 0)):
-                        raise ValueError("invalid native context provenance")
-                    _opaque_id(item["thread_id"], field="upstream_thread_id")
-                    if "agent_id" in item and (not isinstance(item["agent_model_id"], str)
-                            or item["agent_id"] not in {"codex", "antigravity"}):
-                        raise ValueError("invalid historical executor provenance")
+                _validate_upstream_context_history(payload.get("upstream_context_history") or [], changes["upstream_context_history"])
             if "external_conversation_binding_id" in changes:
                 identity = _opaque_id(changes["external_conversation_binding_id"], field="external_conversation_binding_id")
                 if payload.get("session_mode") != CHAT_SESSION_MODE_ATTACHED or payload.get("external_conversation_binding_id") not in {None, identity}:
@@ -691,9 +688,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             _atomic_write_json(path, payload, preserve_mode=True)
             return payload
 
-    def bind_managed_worktree(
-        self, expected: dict[str, Any], target: Path, registration: str, *, source: str | None, restored: bool = False,
-    ) -> None:
+    def bind_managed_worktree(self, expected: dict[str, Any], target: Path, registration: str, *, source: str | None,
+                              restored: bool = False, upstream_thread_id: str | None = None,
+                              upstream_context_history: list[dict[str, Any]] | None = None,
+                              handoff_acknowledged_thread_id: str | None = None) -> None:
         """Publish a verified checkout only while the original idle Session is unchanged."""
         sid = expected["session_id"]
         with self._locked_session_path(sid, "bind_managed_worktree") as path:
@@ -705,6 +703,15 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     or ("managed_worktree" in row) != restored
                     or restored and (row.get("managed_worktree") != str(target) or row.get("continue_goal") is not True)):
                 raise ValueError("the original managed Session changed during workspace preparation")
+            if upstream_thread_id is not None:
+                new_thread = _upstream_id(upstream_thread_id)
+                _validate_upstream_context_history(row.get("upstream_context_history") or [], upstream_context_history, allow_executor_provenance=False)
+                assert upstream_context_history is not None
+                if new_thread == row.get("upstream_thread_id") or any(e.get("thread_id") == new_thread for e in upstream_context_history):
+                    raise ValueError("expected a new OAR thread when rotating into a managed worktree")
+                row.update(upstream_thread_id=new_thread, upstream_context_history=upstream_context_history, last_error_code=None)
+                if handoff_acknowledged_thread_id is not None:
+                    row["handoff_acknowledged_thread_id"] = _upstream_id(handoff_acknowledged_thread_id)
             row["managed_worktree"] = str(target)
             row["managed_worktree_registration"] = registration
             if source is not None:

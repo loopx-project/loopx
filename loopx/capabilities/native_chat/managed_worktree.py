@@ -360,6 +360,10 @@ def rollback_unpublished_worktree(
 
 def prepare_worktree(service: Any, actor: dict[str, Any], guard: dict[str, Any], *, enrolling: bool = False) -> dict[str, Any]:
     """A dry repair decision permits one checkout and a fresh admission, never a Turn."""
+    from contextlib import suppress
+
+    from ...chat.endpoint_catalog import OAR_CHAT_ADAPTER_KIND, OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+
     sid, agent = actor["session_id"], actor["agent_id"]
     with service.controller._session_adapter_lock(sid):
         row = service.store.load_session(sid)
@@ -378,5 +382,56 @@ def prepare_worktree(service: Any, actor: dict[str, Any], guard: dict[str, Any],
         tip = _git_command_output(target, "rev-parse", "HEAD")
         if not tip:
             raise ValueError("the original managed worktree branch is unavailable")
-        service.store.bind_managed_worktree(row, target, registration, source=_branch_source(project, branch, tip))
+        replacement_adapter = None
+        rotation_kwargs: dict[str, Any] = {}
+        if (row.get("adapter_kind") == OAR_CHAT_ADAPTER_KIND
+                and row.get("agent_id") in OAR_MANAGED_UNRESTRICTED_AGENT_IDS):
+            model = row.get("requested_agent_model_id") or row.get("agent_model_id")
+            effort = row.get("requested_agent_reasoning_effort") or row.get("agent_reasoning_effort")
+            agent_cfg: dict[str, Any] = {
+                **({"model": model} if model else {}),
+                **({"reasoning_effort": effort} if effort else {}),
+            }
+            replacement_adapter = service.controller._start_adapter(
+                agent_id=str(row["agent_id"]),
+                work_dir=target,
+                goal_id=row.get("goal_id"),
+                objective=str(row.get("goal_id") or ""),
+                resume_thread_id=None,
+                project_coordination=True,
+                managed_read_default=True,
+                managed_agent_id=str(agent),
+                agent_config=agent_cfg or None,
+                oar_permission_mode="unrestricted_explicit",
+            )
+            old_thread = str(row["upstream_thread_id"])
+            new_thread = str(replacement_adapter.upstream_thread_id)
+            if new_thread != old_thread:
+                rotation_kwargs["upstream_thread_id"] = new_thread
+                rotation_kwargs["upstream_context_history"] = [
+                    *(row.get("upstream_context_history") or []),
+                    {"thread_id": old_thread, "manager_context_version": row.get("manager_context_version")},
+                ]
+                if row.get("handoff_acknowledged_thread_id") == old_thread:
+                    rotation_kwargs["handoff_acknowledged_thread_id"] = new_thread
+        try:
+            service.store.bind_managed_worktree(
+                row,
+                target,
+                registration,
+                source=_branch_source(project, branch, tip),
+                **rotation_kwargs,
+            )
+        except BaseException:
+            if replacement_adapter is not None:
+                with suppress(Exception):
+                    replacement_adapter.close_session()
+            raise
+        if replacement_adapter is not None:
+            with service.controller.lock:
+                previous_adapter = service.controller.adapters.pop(sid, None)
+                service.controller.adapters[sid] = replacement_adapter
+            if previous_adapter is not None and previous_adapter is not replacement_adapter:
+                with suppress(Exception):
+                    previous_adapter.close_session()
         return dict(service._request(sid, agent, "preview")["actor"])
