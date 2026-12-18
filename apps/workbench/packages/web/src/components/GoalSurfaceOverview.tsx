@@ -57,10 +57,17 @@ export function CoreSummary({ turns }: { turns: GoalTurns }) {
 }
 
 /** Compare once with the look that lands. Later changes stay unacknowledged until the next visit. */
-function useSinceLooked(detail: LoopxGoalDetail | undefined, goalId: string) {
+function useSinceLooked(detail: LoopxGoalDetail | undefined, goalId: string, canDisplay: boolean) {
   const host = getLoopxHostId() ?? 'local';
   const scope = `${host}:${goalId}`;
   const compared = useRef<string | null>(null);
+  const pending = useRef<{
+    scope: string;
+    storage: ReturnType<typeof seenMarkerStorage>;
+    key: string;
+    marker: ReturnType<typeof buildSeenMarker>;
+    displayed: boolean;
+  } | null>(null);
   const [look, setLook] = useState<{ scope: string; delta: SinceYouLookedDelta | null } | null>(null);
   useEffect(() => {
     if (!detail || compared.current === scope) return;
@@ -70,10 +77,25 @@ function useSinceLooked(detail: LoopxGoalDetail | undefined, goalId: string) {
     const previous = readSeenMarker(storage, key);
     const input = goalSeenInput(detail);
     const delta = previous ? compareSeenMarker(previous, input) : null;
-    // Persist this comparison immediately; a change arriving later in the visit is not folded in.
-    writeSeenMarker(storage, key, buildSeenMarker(input));
+    // Keep this exact first observation pending. Advancing immediately would consume
+    // a delta that is hidden by a stopped/finished Goal, or changes arriving later.
+    pending.current = { scope, storage, key, marker: buildSeenMarker(input), displayed: false };
     setLook({ scope, delta });
   }, [detail, goalId, host, scope]);
+  useEffect(() => {
+    if (canDisplay && look?.scope === scope && pending.current?.scope === scope) {
+      // A material delta renders in the pulse for every non-terminal Goal. With no
+      // previous marker this also establishes the baseline on a normal visible visit.
+      pending.current.displayed = true;
+    }
+  }, [canDisplay, look, scope]);
+  useEffect(() => {
+    return () => {
+      const current = pending.current;
+      if (current?.scope !== scope || !current.displayed) return;
+      writeSeenMarker(current.storage, current.key, current.marker);
+    };
+  }, [scope]);
   return look?.scope === scope ? look.delta : null;
 }
 
@@ -183,7 +205,6 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
   const [source, setSource] = useState(false);
   const [basis, setBasis] = useState(false);
   const [batch, setBatch] = useState(0);
-  const since = useSinceLooked(detail, goal.goalId);
   const tree = data.acceptanceTree ?? reader.tree;
   const { directions, reading, scene } = goalHome(detail ?? null, goal.objective ? goal : { ...goal, objective: goal.title }, tree, data);
   const [step, ...ideas] = directions;
@@ -206,6 +227,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
   const attention = decision || gate || scene === 'decision' ||
     ['blocked', 'pending_approval', 'awaiting_approval', 'active_state_user_gate', 'active_state_user_todo'].includes(status);
   const stopped = goal.activationState === 'stopped' || status === 'stopped';
+  const since = useSinceLooked(detail, goal.goalId, !finished && !stopped);
   const idle = finished || stopped || (!active && (status === 'connected_without_run' || status === 'idle'));
   const candidates = active ? [step?.title ?? executionNext(tasks)?.title, data.goal.recommendedAction]
     : [data.goal.recommendedAction, step?.title];

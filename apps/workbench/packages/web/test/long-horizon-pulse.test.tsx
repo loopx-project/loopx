@@ -264,11 +264,71 @@ test('the pulse reports a material change since the previous visit without stori
     });
     const text = JSON.stringify(view.toJSON());
     assert.match(text, /自上次看过：新完成 1/);
+    assert.equal(JSON.parse(store.get(key)!).counts.done, 8, 'display alone does not advance the marker');
+    await act(async () => view.unmount());
+    view = undefined!;
     const marker = JSON.parse(store.get(key)!);
-    assert.equal(marker.counts.done, 9);
+    assert.equal(marker.counts.done, 9, 'leaving the Goal after displaying the line advances the marker');
     assert.equal(JSON.stringify(marker).includes('Backfill March'), false, 'marker keeps ids and counts only');
   } finally {
     await act(async () => view?.unmount());
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+test('a stopped visit preserves an unseen completion for the next active visit', async () => {
+  const store = new Map<string, string>();
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { localStorage: {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => { store.set(key, value); },
+  } } });
+  const key = seenMarkerStorageKey('local', goalId);
+  store.set(key, JSON.stringify(buildSeenMarker({
+    observedAt: '2026-12-17T00:00:00Z',
+    counts: { open: 3, blocked: 0, done: 8, decisions: null },
+    decisionIds: [], doneTodoIds: ['b'], blockedTodoIds: [], resultIds: [],
+  })));
+  const parsed = detail();
+  const data = synthesizeLocalGoalSurface(parsed, 'explore').dataModel;
+
+  let mounted: ReactTestRenderer | undefined;
+  const mount = async (status: 'active' | 'stopped') => {
+    let view!: ReactTestRenderer;
+    await act(async () => {
+      view = create(React.createElement(React.StrictMode, null, React.createElement(GoalSurfaceOverview, {
+        reader: { goal, threads: [], tree: null, onOpen() {} },
+        detail: { ...parsed, status }, data, children: null,
+      })));
+      await tick();
+    });
+    mounted = view;
+    return view;
+  };
+
+  try {
+    const stopped = await mount('stopped');
+    assert.equal(stopped.root.findAllByProps({ 'data-testid': 'goal-long-horizon-pulse' }).length, 0);
+    assert.equal(JSON.parse(store.get(key)!).counts.done, 8, 'a hidden delta must not be consumed');
+    await act(async () => stopped.unmount());
+    mounted = undefined;
+    assert.equal(JSON.parse(store.get(key)!).counts.done, 8, 'leaving a stopped Goal without a shown line keeps the marker');
+
+    const active = await mount('active');
+    assert.match(JSON.stringify(active.toJSON()), /自上次看过：新完成 1/);
+    assert.equal(JSON.parse(store.get(key)!).counts.done, 8, 'the shown snapshot is not committed before leaving');
+    await act(async () => active.unmount());
+    mounted = undefined;
+    assert.equal(JSON.parse(store.get(key)!).counts.done, 9);
+
+    const revisit = await mount('active');
+    assert.doesNotMatch(JSON.stringify(revisit.toJSON()), /自上次看过/);
+    await act(async () => revisit.unmount());
+    mounted = undefined;
+    assert.equal(JSON.parse(store.get(key)!).counts.done, 9);
+  } finally {
+    if (mounted) await act(async () => mounted?.unmount());
     if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
     else Reflect.deleteProperty(globalThis, 'window');
   }
