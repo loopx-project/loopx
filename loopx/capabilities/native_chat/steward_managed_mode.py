@@ -671,7 +671,7 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
-        from ...extensions.lark.joined_chat_speak_policy import JOINED_CHAT_WILDCARD_ROUTE
+        from ...extensions.managed_delivery import JOINED_CHAT_WILDCARD_ROUTE
 
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")

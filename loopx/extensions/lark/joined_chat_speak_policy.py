@@ -29,6 +29,7 @@ import shlex
 from typing import Any
 
 from ...file_lock import exclusive_file_lock
+from ..managed_delivery import JOINED_CHAT_WILDCARD_ROUTE as JOINED_CHAT_WILDCARD_ROUTE
 from .event_inbox import (
     inspect_lark_event_inbox,
     lark_event_mentions_bot,
@@ -40,7 +41,6 @@ from .private_json import write_private_json_atomic
 JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION = "lark_joined_chat_speak_policy_v0"
 JOINED_CHAT_MODE_EXPLICIT = "explicit_routes_only"
 JOINED_CHAT_MODE_OBSERVE_ALL = "observe_all_joined"
-JOINED_CHAT_WILDCARD_ROUTE = "joined:*"
 SUPPORTED_JOINED_CHAT_MODES = frozenset(
     {JOINED_CHAT_MODE_EXPLICIT, JOINED_CHAT_MODE_OBSERVE_ALL}
 )
