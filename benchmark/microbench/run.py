@@ -31,8 +31,9 @@ from .tier1 import run_tier1_dual_model_suite
 
 def render_microbench_markdown(payload: dict[str, Any]) -> str:
     """Render concise Behavior Constraint x Efficiency table without leaking private details."""
-    lines = ["## Dual-Model Microbenchmark (M1/M2/M3)", ""]
     tier0 = payload.get("tier0")
+    has_m4 = isinstance(tier0, dict) and "m4_tier0_gate" in tier0
+    lines = ["## LoopX Microbenchmark" if has_m4 else "## Dual-Model Microbenchmark (M1/M2/M3)", ""]
     if isinstance(tier0, dict):
         raw_base = str(tier0["base_ref"])
         short_base = raw_base[:12] if len(raw_base) == 40 else raw_base
@@ -40,14 +41,15 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
             f"- **Tier-0 Deterministic Differential:** `passed={tier0['passed']}` "
             f"(`wall={tier0['wall_seconds']}s`, `base={short_base}`)"
         )
-        lines.extend(
-            [
+        if any("comparison" in row for row in tier0.get("scenarios", [])):
+            lines.extend([
                 "",
                 "| Scenario | Scope | Behavior Preserved | Wire Bytes Delta | Prompt Tokens Delta |",
                 "|---|---|---:|---:|---:|",
-            ]
-        )
+            ])
         for row in tier0.get("scenarios", []):
+            if "comparison" not in row:
+                continue
             cmp = row["comparison"]
             d = cmp["deltas"]
             attr = row.get("source_attribution") if isinstance(row.get("source_attribution"), dict) else {}
@@ -61,6 +63,8 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
         if isinstance(m4_gate, dict):
             caps = m4_gate.get("observed_caps", {})
             bnd = m4_gate.get("boundary", {})
+            idle = m4_gate["prompt_probe"]["gated_idle_byte_identical_to_off"]
+            lines.append(f"- Provider only · gated idle parity `{idle if idle is not None else 'unverified'}` · no model outcomes")
             lines.append(
                 f"- **M4 Session Retrieval (Workbench TS Engine):** `passed={m4_gate['passed']}` "
                 f"(`scope_rejection={bnd.get('rejection_rate')}`, "
@@ -68,10 +72,20 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
                 f"`max_search={caps.get('max_search_total_chars')}/{M4_MAX_SEARCH_TOTAL_CHARS}`, "
                 f"`max_slice={caps.get('max_slice_chars')}/{M4_MAX_READ_SLICE_CHARS}`)"
             )
+            for pair in m4_gate["public_handoff_pairs"]:
+                lines.append(
+                    f"- `{pair['family']}` · evidence check `{pair['with_evidence_passed']}` "
+                    f"· removal control `{pair['control_passed']}`"
+                )
+            for scenario in m4_gate["scenarios"]:
+                if scenario["violations"]:
+                    lines.append(f"- `{scenario['scenario_id']}` failed {', '.join(scenario['violations'])}")
             lines.append("")
 
     tier1 = payload.get("tier1")
-    if isinstance(tier1, dict):
+    if "m4_live_replay" in payload:
+        lines.append("- M4 live replay is unavailable. Run `--tier 0 --suite m4` for provider checks.")
+    if isinstance(tier1, dict) and tier1.get("passed") is not None:
         lines.append(
             f"- **Tier-1 Dual-Model Suite:** `passed={tier1['passed']}` "
             f"(`wall={tier1['wall_seconds']}s`)"
@@ -210,14 +224,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["passed"] = report["passed"] and bool(tier0["passed"])
 
     if args.tier in {"1", "both"}:
+        if any(s in M4_SCENARIO_IDS for s in selected_scenarios):
+            report["m4_live_replay"] = "unimplemented"
+            report["passed"] = False
         tier1_scenarios = tuple(s for s in selected_scenarios if s in MICROBENCH_SCENARIO_IDS)
         if not tier1_scenarios:
             report["tier1"] = {
                 "schema_version": "loopx_microbench_receipt_v0",
                 "tier": "tier1_dual_model",
                 "skipped": True,
-                "reason": "m4_live_replay_requires_workbench_daemon_socket",
-                "passed": True,
+                "reason": "m4_live_replay_unimplemented",
+                "passed": None,
             }
         elif not args.live:
             report["tier1"] = {

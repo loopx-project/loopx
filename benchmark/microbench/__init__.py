@@ -14,7 +14,6 @@ from .m4_session_retrieval import (
     M4_SCENARIO_IDS,
     M4A_SCENARIO_ID,
     M4B_SCENARIO_ID,
-    extract_frozen_decision_point_from_jsonl,
     run_m4_tier0_gate,
 )
 from .metrics import (
@@ -57,7 +56,6 @@ __all__ = [
     "assert_public_safe_payload",
     "collect_codex_rollout_metrics",
     "compare_base_vs_head_efficiency",
-    "extract_frozen_decision_point_from_jsonl",
     "measure_text_tokens",
     "prepare_m1_fixture",
     "prepare_m2_fixture",
