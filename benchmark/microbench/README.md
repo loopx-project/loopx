@@ -1,4 +1,6 @@
-# Dual-Model `Behavior Constraint × Efficiency` Microbenchmark (M1/M2/M3)
+# LoopX microbenchmarks
+
+**[Contribute a session retrieval case with your agent](m4_cases/README.md)** · [中文起步指令](m4_cases/README.md#give-this-brief-to-your-agent)
 
 This suite measures whether control-plane efficiency optimizations preserve strict behavioral constraints across two real host/model paths:
 
@@ -12,7 +14,7 @@ This suite measures whether control-plane efficiency optimizations preserve stri
   - **M2 (`m2_epoch_prefetch_semantic_fold`):** Stage-then-Swap Epoch Prefetch & Semantic-Unit Fold (`#9503`): verifies net-positive folding (`EpochReset` / `FoldToReceipt`) retains all `failure_facts` and `open_obligations` while failing closed to `KeepRaw` on negative token savings or missing completion receipts.
   - **M3 (`m3_claim_block_settle_invariants`):** Basic claim, gate, and settle invariants: blocking `user_gate` refuses delivery/spend; single-owner `todo claim` rejects competing peer steals; C1 settlement spends at most once and stays idempotent on replay.
 - **Owns (Orthogonal M4 Session Retrieval — `--suite m4` / `--suite all`):**
-  - **`M4a_handoff_and_peer_diagnosis` (`12` paired decision points) & `M4b_noisy_dead_end_retry` (`24` paired decision points):** Executes the shipped TypeScript Workbench `worker-session-retrieval.ts` provider (`#10814`) across `locate`, `timeline`, `search`, and `read_slice`, checking preview-first zero-provider gating, `100%` cross-scope/bad-handle rejection, Tier-3 dump exclusion, retry-storm collapse, pre-cutoff freeze, `A0` vs `A1 (T_gated/T_passive)` vs `D_oracle` vs cache-stratified `A3`, and redacted `.local/` JSONL trajectory extraction ([RFC](../../docs/architecture/rfcs/session-retrieval-benchmark-study-v0.md)).
+  - The offline runner exercises Workbench TypeScript and SQLite on 12 synthetic handoffs, 24 noisy retries and public [evidence-removal pairs](m4_cases/README.md). It checks scope, preview, binding, budgets, cutoff and retry collapse. Unsupported gated prompts stay unverified. [Live paired comparisons](../../docs/architecture/rfcs/session-retrieval-benchmark-study-v0.md) require separate experiments.
 - **Excludes (Long-Horizon Container Benchmarks):** Multi-hour FrontierCS-2 BLC (5h), multi-wake SForge FFmpeg trials, H1C / H2 cliff-guard evaluations, and online judge containers in [`../edgebench/README.md`](../edgebench/README.md).
 
 ## Running Locally
