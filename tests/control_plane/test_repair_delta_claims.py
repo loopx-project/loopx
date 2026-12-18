@@ -627,3 +627,208 @@ def test_no_followup_claim_rejects_stale_older_local_closure() -> None:
     assert accepted == []
     assert evidence == []
     assert rejected[0]["kind"] == "no_followup"
+
+
+def test_validate_rejects_unknown_and_deduplicates_repeated_claims() -> None:
+    accepted, evidence, rejected = validate_repair_delta_claims(
+        ["  user_gate ", "user_gate", "unknown_claim_kind"],
+        agent_todo_summary=_summary(),
+        agent_id="quality-agent",
+        advancement_policy="as_needed",
+        next_action_changed=False,
+        vision_patch_written=False,
+        observed_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+    )
+
+    assert accepted == ["user_gate"]
+    assert evidence == []
+    assert rejected == [{"kind": "unknown_claim_kind", "reason": "unknown repair_delta_kind"}]
+
+
+def test_successor_claim_filters_old_direction_on_repeated_stall_and_records_fingerprint() -> None:
+    blocker = {
+        "todo_id": "todo_blocker1234",
+        "status": "open",
+        "task_class": "blocker",
+        "claimed_by": "quality-agent",
+        "reason": "same dependency is still unavailable",
+        "evidence": "probe-result-v1",
+    }
+    old_source = {
+        "todo_id": "todo_old_src1234",
+        "status": "done",
+        "done": True,
+        "task_class": "advancement_task",
+        "successor_todo_ids": ["todo_old_direction"],
+    }
+    old_direction = {
+        "todo_id": "todo_old_direction",
+        "status": "open",
+        "task_class": "advancement_task",
+        "claimed_by": "quality-agent",
+        "action_kind": "probe",
+        "text": "Retry the same dependency probe.",
+    }
+    _, evidence, _ = _validate(
+        "blocker",
+        items=(blocker, old_source, old_direction),
+        selected_todo_id="todo_selected123",
+    )
+    previous = _blocker_ack(evidence[0])
+
+    new_source = {
+        "todo_id": "todo_new_src1234",
+        "status": "done",
+        "done": True,
+        "task_class": "advancement_task",
+        "successor_todo_ids": ["todo_new_direction"],
+    }
+    new_direction = {
+        "todo_id": "todo_new_direction",
+        "status": "open",
+        "task_class": "advancement_task",
+        "claimed_by": "quality-agent",
+        "action_kind": "local_fallback",
+        "text": "Validate a local fallback path.",
+    }
+    accepted, successor_evidence, rejected = _validate(
+        "successor_or_supersede",
+        items=(blocker, old_source, old_direction, new_source, new_direction),
+        selected_todo_id="todo_selected123",
+        newest_first_runs=[previous],
+    )
+
+    assert accepted == ["successor_or_supersede"]
+    assert successor_evidence[0]["todo_ids"] == ["todo_new_src1234", "todo_new_direction"]
+    assert successor_evidence[0]["resolves_stall_fingerprint"] == evidence[0]["stall_fingerprint"]
+    assert rejected == []
+
+
+def test_build_repair_delta_contract_treats_empty_vision_dict_as_unwritten() -> None:
+    from loopx.control_plane.work_items.repair_delta import build_repair_delta_contract
+
+    contract = build_repair_delta_contract(
+        requested_delta_kinds=["goal_vision_patch"],
+        active_state_next_action_update={"updated": False, "would_update": False},
+        agent_vision={},
+        existing_agent_vision=None,
+        agent_todo_summary=_summary(),
+        agent_id="quality-agent",
+        dry_run=False,
+    )
+
+    assert contract["delta_present"] is False
+    assert contract["delta_kinds"] == []
+    assert contract["rejected_claims"] == [
+        {"kind": "goal_vision_patch", "reason": "no vision patch was written"}
+    ]
+
+
+def test_repair_delta_bounds_oversized_run_history_without_request_too_large(
+    monkeypatch,
+) -> None:
+    import json
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.work_items import repair_delta as repair_delta_mod
+
+    assert "work_item.repair_delta.evaluate" in effect_runtime.LOCAL_SNAPSHOT_METHODS
+
+    blocker = {
+        "todo_id": "todo_blocker1234",
+        "status": "open",
+        "task_class": "blocker",
+        "claimed_by": "quality-agent",
+        "reason": "same dependency is still unavailable",
+        "evidence": "probe-result-v1",
+    }
+    _, evidence, _ = _validate(
+        "blocker",
+        items=(blocker,),
+        selected_todo_id="todo_selected123",
+    )
+    prior_ack = _blocker_ack(evidence[0])
+    prior_ack["autonomous_replan_ack"]["delta_contract"]["auto_evidence"].append(
+        {"kind": "goal_vision_patch", "large_unused_blob": "x" * 2048}
+    )
+
+    bulky_payload = "z" * 1900
+    oversized_runs = [
+        {
+            "agent_id": "quality-agent",
+            "classification": "state_refreshed",
+            "uninspected_blob": bulky_payload,
+        }
+        for _ in range(5000)
+    ]
+    raw_bytes = len(json.dumps(oversized_runs).encode("utf-8"))
+    assert raw_bytes > effect_runtime.MAX_REQUEST_BYTES
+
+    captured_params: list[dict] = []
+    real_projection = repair_delta_mod.effect_runtime_projection_result
+
+    def spy_projection(method: str, params: dict):
+        captured_params.append(params)
+        return real_projection(method, params)
+
+    monkeypatch.setattr(repair_delta_mod, "effect_runtime_projection_result", spy_projection)
+
+    # Index 19 is inside the 20-run stall window, so a matching blocker must reject.
+    runs_within_window = list(oversized_runs)
+    runs_within_window[19] = prior_ack
+    accepted, _, rejected = _validate(
+        "blocker",
+        items=(blocker,),
+        selected_todo_id="todo_selected123",
+        newest_first_runs=runs_within_window,
+    )
+    assert accepted == []
+    assert "repeated stall fingerprint" in rejected[0]["reason"]
+    assert len(captured_params[-1]["newest_first_runs"]) == 20
+    assert len(json.dumps(captured_params[-1]).encode("utf-8")) < 16 * 1024
+
+    # Index 20 is outside the 20-run stall window, matching TS runs.slice(0, 20).
+    runs_outside_window = list(oversized_runs)
+    runs_outside_window[20] = prior_ack
+    accepted_outside, evidence_outside, rejected_outside = _validate(
+        "blocker",
+        items=(blocker,),
+        selected_todo_id="todo_selected123",
+        newest_first_runs=runs_outside_window,
+    )
+    assert accepted_outside == ["blocker"]
+    assert evidence_outside[0]["stall_fingerprint"] == evidence[0]["stall_fingerprint"]
+    assert rejected_outside == []
+
+    # build_repair_delta_contract must also bound newest_first_runs while keeping Todo source_proof.
+    done_item = _completed_quality_todo(
+        todo_id="todo_done12345678",
+        completed_at="2026-08-01T00:00:00Z",
+    )
+    summary_with_proof = {
+        "schema_version": "todo_summary_v0",
+        "source_section": "Agent Todo",
+        "total_count": 1,
+        "open_count": 0,
+        "done_count": 1,
+        "deferred_count": 0,
+        "items": [done_item],
+        "source_proof": {
+            "schema_version": "todo_source_proof_v0",
+            "role": "agent",
+            "item_count": 1,
+            "derived": True,
+        },
+    }
+    contract = repair_delta_mod.build_repair_delta_contract(
+        requested_delta_kinds=["no_followup"],
+        active_state_next_action_update={"updated": False, "would_update": False},
+        agent_vision={},
+        existing_agent_vision=None,
+        agent_todo_summary=summary_with_proof,
+        agent_id="quality-agent",
+        dry_run=False,
+        newest_first_runs=runs_within_window,
+    )
+    assert contract["delta_present"] is True
+    assert contract["delta_kinds"] == ["no_followup"]
+    assert captured_params[-1]["agent_todo_summary"]["source_proof"] == summary_with_proof["source_proof"]

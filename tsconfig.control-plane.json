@@ -57,6 +57,7 @@
     "tests/control_plane_ts/receipt_log_snapshot.test.ts",
     "tests/control_plane_ts/refresh_external_delivery.test.ts",
     "tests/control_plane_ts/replan_context.test.ts",
+    "tests/control_plane_ts/repair_delta_policy.test.ts",
     "tests/control_plane_ts/replan_semantics.test.ts",
     "tests/control_plane_ts/source_transfer.test.ts",
     "tests/control_plane_ts/steward_managed_mode.test.ts",
