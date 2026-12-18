@@ -1,3 +1,4 @@
+import { GoalManagedOperators } from './ManagedOperatorsPanel';
 import { GoalReviewPolicy } from './GoalReviewPolicy';
 import { GoalAutomationCadence, type CadenceContext } from './GoalAutomationCadence';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -1178,17 +1179,26 @@ export function GoalGovernance({
   token,
   goalId,
   readOnly = false,
+  operatorsReadOnly,
   onChanged,
 }: {
   token?: string;
   goalId: string;
   readOnly?: boolean;
+  operatorsReadOnly?: boolean;
   onChanged?: () => void;
   cadenceContext?: CadenceContext;
   machineAvailable?: boolean;
 }) {
   return (
     <div className="goal-governance" data-goal-governance={goalId}>
+      <GoalManagedOperators
+        token={token}
+        goalId={goalId}
+        readOnly={operatorsReadOnly ?? readOnly}
+        machineAvailable={machineAvailable}
+        onChanged={onChanged}
+      />
       <GoalReviewPolicy token={token} goalId={goalId} {...cadenceContext} machineAvailable={machineAvailable} />
       <GoalAutomationCadence token={token} goalId={goalId} {...cadenceContext} machineAvailable={machineAvailable} />
       <ObjectiveGovernancePanel token={token} goalId={goalId} readOnly={readOnly} onChanged={onChanged} />

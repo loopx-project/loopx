@@ -48,7 +48,9 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
-import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
+import { ManagedExecutorHandoff, ManagedHandoffOwner } from './ManagedExecutorHandoff';
+import { ManagedLaunchFingerprintView, ManagedSessionOperatorsBar } from './ManagedOperatorsPanel';
+import type { SessionManagedOperatorsReadback } from '../loopx/managed-operators';
 import { IconChevron, IconCheck, IconCheckCircle } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
@@ -447,8 +449,13 @@ function AgentConversations({
   }, [receipt]);
   const [techOpen, setTechOpen] = useState(false);
   const [observed, setObserved] = useState<OriginalConversation | null>(null);
+  const [liveOperators, setLiveOperators] = useState<SessionManagedOperatorsReadback | null>(null);
+  const owner = useContext(ManagedHandoffOwner);
   const [view, setView] = useState<View>({ kind: 'loading' });
-  useEffect(() => setTechOpen(false), [selected?.sessionId]);
+  useEffect(() => {
+    setTechOpen(false);
+    setLiveOperators(null);
+  }, [selected?.sessionId]);
   useEffect(() => {
     if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
   }, [active, view.kind, onOpened]);
@@ -1139,6 +1146,16 @@ function AgentConversations({
           }} />}
         {!initial && continuationSwitch}
       </div>
+      {owner && active && token && !linked && (
+        <ManagedSessionOperatorsBar
+          key={selected.sessionId}
+          target={selected}
+          token={token}
+          writable={canManage}
+          activeTurnId={activeTurn?.turnId ?? null}
+          onReadbackChange={setLiveOperators}
+        />
+      )}
       {activeStartContinueError && (
         <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
       )}
@@ -1302,6 +1319,8 @@ function AgentConversations({
             {observed?.subscriptionSlot ?? selected.subscriptionSlot ?? t('common.unknown')}
           </div>}
         </div>
+        {techOpen && !linked && view.kind === 'history' && selected && owner && token &&
+          <ManagedLaunchFingerprintView key={`fp:${selected.sessionId}`} target={selected} token={token} liveReadback={liveOperators} />}
         {techOpen && !linked && view.kind === 'history' && selected &&
           <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
         {techOpen && view.kind === 'history' && selected && canManage &&
