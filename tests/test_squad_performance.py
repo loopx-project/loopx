@@ -44,11 +44,80 @@ def test_cost_needs_a_single_native_task_with_matching_identity_and_interval(tmp
     monkeypatch.setattr(panel, "indexed_active_codex_rollout", lambda *_:path)
     lo, hi = panel._time(start),panel._time(end)
     assert panel._usage(tmp_path,"thread",lo,hi,expected_turn="one") == {"total":132,"uncached":42}
+    with path.open("a") as stream:
+        stream.write(json.dumps({"type": "event_msg", "timestamp": end,
+                                 "payload": {"type": "token_count", "info": None}}) + "\n")
+    assert panel._usage(tmp_path, "thread", lo, hi) == {"total": 132, "uncached": 42}
     assert panel._usage(tmp_path,"wrong",lo,hi) is None
     assert panel._usage(tmp_path,"thread",lo,hi,expected_turn="two") is None
     assert panel._usage(tmp_path,"thread",lo+1,hi) is None
     path.write_text(path.read_text()*2)
     assert panel._usage(tmp_path,"thread",lo,hi) is None
+
+
+@pytest.mark.parametrize("source", ["lead", "member"])
+@pytest.mark.parametrize("case", [
+    "later_increment", "appended_same_time", "before_start", "late_timestamp",
+    "early_timestamp", "wrong_turn", "wrong_context", "second_task", "reversed_counts",
+    "unknown_timestamp", "wrong_envelope", "wrong_info", "aborted",
+])
+def test_squad_usage_rejects_unbound_counters(tmp_path, monkeypatch, source, case):
+    path = tmp_path / "capture.jsonl"
+    monkeypatch.setattr(panel, "indexed_active_codex_rollout", lambda *_: path)
+    start, end = "2026-01-01T00:00:00Z", "2026-01-01T00:00:02Z"
+    middle, later = "2026-01-01T00:00:01Z", "2026-01-01T00:10:00Z"
+
+    def event(kind, timestamp, **fields):
+        return {"type": "event_msg", "timestamp": timestamp, "payload": {"type": kind, **fields}}
+
+    def count(timestamp, inputs, cached, outputs, **fields):
+        return event("token_count", timestamp, info={"total_token_usage": {
+            "input_tokens": inputs, "cached_input_tokens": cached, "output_tokens": outputs,
+        }}, **fields)
+
+    records = [
+        {"type": "session_meta", "timestamp": start, "payload": {"id": "thread"}},
+        event("task_started", start, turn_id="one"),
+        {"type": "turn_context", "timestamp": start, "payload": {"model": "fixture", "turn_id": "one"}},
+        count(start, 12, 3, 1),
+        count(middle, 120, 90, 12, turn_id="one"),
+        event("task_completed", end, turn_id="one"),
+    ]
+
+    def read():
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        return panel._usage(tmp_path, "thread", panel._time(start), panel._time(later),
+                            expected_turn="one" if source == "lead" else None)
+
+    assert read() == {"total": 132, "uncached": 42}
+    if case == "later_increment":
+        records.append(count(later, 700, 100, 120))
+    elif case == "appended_same_time":
+        records.append(count(end, 700, 100, 120))
+    elif case == "before_start":
+        records.insert(1, count(start, 5, 1, 0))
+    elif case == "late_timestamp":
+        records[4]["timestamp"] = later
+    elif case == "early_timestamp":
+        records[3]["timestamp"] = "2025-12-31T23:59:59Z"
+    elif case == "wrong_turn":
+        records[3]["payload"]["turn_id"] = "other"
+    elif case == "wrong_context":
+        records[2]["payload"]["turn_id"] = "other"
+    elif case == "second_task":
+        records.extend([event("task_started", end, turn_id="two"),
+                        event("task_complete", later, turn_id="two")])
+    elif case == "reversed_counts":
+        records[3]["timestamp"] = end
+    elif case == "unknown_timestamp":
+        del records[4]["timestamp"]
+    elif case == "wrong_envelope":
+        records[4]["turn_id"] = "other"
+    elif case == "wrong_info":
+        records[4]["payload"]["info"]["turn_id"] = "other"
+    elif case == "aborted":
+        records[-1]["payload"]["type"] = "turn_aborted"
+    assert read() is None
 
 
 def test_library_scope_is_server_selected_and_no_squad_never_reads_history():

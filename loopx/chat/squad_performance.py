@@ -34,6 +34,56 @@ def _time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
+def _single_task_capture(capture, start, end, expected_turn):
+    """Fence every cumulative sample in file order, including equal timestamps."""
+    native = None
+    closed = False
+    previous = start
+    for line in capture.splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        payload = event.get("payload") or {}
+        if event.get("type") == "turn_context":
+            if payload.get("turn_id", native) != native:
+                return False
+            continue
+        if event.get("type") != "event_msg":
+            continue
+        kind = payload.get("type")
+        if kind == "turn_aborted":
+            return False
+        if kind == "token_count":
+            info = payload.get("info")
+            if not isinstance(info, dict) or not isinstance(info.get("total_token_usage"), dict):
+                continue  # Rate-limit notifications carry no cumulative observation.
+            if info.get("turn_id", native) != native:
+                return False
+        elif kind not in {"task_started", "task_complete", "task_completed"}:
+            continue
+
+        if closed:
+            return False
+        if kind == "task_started":
+            if native is not None:
+                return False
+            native = payload.get("turn_id")
+            if not isinstance(native, str) or not native.strip() or (expected_turn and native != expected_turn):
+                return False
+        elif kind in {"task_complete", "task_completed"}:
+            if payload.get("turn_id") != native:
+                return False
+            closed = True
+
+        if native is None or any(record.get("turn_id", native) != native for record in (event, payload)):
+            return False
+        stamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None or not previous <= stamp.timestamp() <= end:
+            return False
+        previous = stamp.timestamp()
+    return closed
+
+
 def _usage(home, thread, start, end, *, expected_turn=None):
     """An absolute counter is attributable only for a single, fenced native task."""
     if not home or not thread or not isinstance(thread, str):
@@ -44,24 +94,7 @@ def _usage(home, thread, start, end, *, expected_turn=None):
             return None
         with os.fdopen(open_regular_capture(path), "rb") as stream:
             capture = stream.read(8_000_001)
-        if len(capture) > 8_000_000:
-            return None
-        marks = []
-        for line in capture.splitlines():
-            if b'"event_msg"' not in line:
-                continue
-            event = json.loads(line)
-            payload = event.get("payload") or {}
-            if event.get("type") == "event_msg" and payload.get("type") in {
-                "task_started", "task_complete", "task_completed", "turn_aborted",
-            }:
-                marks.append((payload["type"], payload["turn_id"], _time(event["timestamp"])))
-        if len(marks) != 2:
-            return None
-        (opening, native, begin), (closing, finished, stop) = marks
-        if (opening != "task_started" or closing not in {"task_complete", "task_completed"}
-                or not native or native != finished or (expected_turn and native != expected_turn)
-                or not start <= begin <= stop <= end):
+        if len(capture) > 8_000_000 or not _single_task_capture(capture, start, end, expected_turn):
             return None
         row = read_captured_codex_session_usage(path, capture, expected_session_id=thread)
         if not row or row.get("cache_tokens") is None:

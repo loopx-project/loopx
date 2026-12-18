@@ -1448,11 +1448,22 @@ test('squad performance loads only on demand and compares matched runs without l
   assert.match(await page.locator('.gp-measure').last().innerText(),/1,010,000/);
   await page.locator('.gp-run button').nth(1).click();
   assert.match(await page.locator('.gp-detail').innerText(),/checkout-4/);
+  // A later, unbound session counter invalidates only the cost observation.
+  runs[1].lead = null;
+  await page.locator('.gp .gt-toggle').click();
+  const unbound = page.locator('.gp-run').nth(1);
+  await unbound.getByText('—',{exact:true}).waitFor({timeout:5000});
+  assert.match(await page.locator('.gp-measure').last().innerText(),/—/);
+  await button('含缓存命中').click();
+  assert.equal(await unbound.locator('button > span').last().innerText(),'—');
+  await unbound.locator('button').click();
+  assert.match(await unbound.locator('.gp-detail').innerText(),/checkout-4/);
+  assert.deepEqual(await unbound.locator('.gp-detail > div > b:last-child').allInnerTexts(),['—','200,000','210,000']);
   await page.setViewportSize({width:390,height:844});
   assert.ok(await page.locator('.gt-board').evaluate(el=>el.scrollWidth<=el.clientWidth));
   await button('返回带队').click();
   await button('战队效能').waitFor();
-  assert.equal(reads,2);
+  assert.equal(reads,3);
 });
 
 test('artifact lineage previews the exact downstream branch and rechecks only a confirmed assignment', async t => {
