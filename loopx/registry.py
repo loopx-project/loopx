@@ -111,14 +111,22 @@ _GIT_PROBE_TIMEOUT_SECONDS = 1.5
 _GIT_PROBE_DRAIN_SECONDS = 1.0
 
 
-def _definitely_outside_git_worktree(probe_dir: Path) -> bool:
+def _definitely_outside_git_worktree(probe_dir: Path) -> bool | None:
+    """None requests explicit root discovery. Only Git decides worktree membership."""
     if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
-        return False
+        return None
     try:
         current = probe_dir.resolve(strict=True)
     except OSError:
-        return False
-    return not any(os.path.lexists(parent / ".git") for parent in (current, *current.parents))
+        return None
+    ceilings = os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep)
+    past_ceiling = False
+    for parent in (current, *current.parents):
+        if str(parent) in ceilings:
+            past_ceiling = True
+        if os.path.lexists(parent / ".git"):
+            return None if past_ceiling else False
+    return True
 
 
 def _release_probe_pipes(process: subprocess.Popen[str]) -> None:
@@ -198,7 +206,8 @@ def _registry_git_probe(path: Path) -> dict[str, Any]:
     # same registry more than once per command, so avoid a guaranteed-failing
     # subprocess while retaining the Git path for worktrees, submodules, and
     # explicit environment overrides.
-    if _definitely_outside_git_worktree(probe_dir):
+    outside = _definitely_outside_git_worktree(probe_dir)
+    if outside:
         if shutil.which("git") is None:
             return unavailable()
         return {
@@ -210,24 +219,46 @@ def _registry_git_probe(path: Path) -> dict[str, Any]:
             "worktree_root_recorded": False,
         }
 
-    root = run_git("rev-parse", "--show-toplevel")
-    if root is None or root.returncode != 0:
-        return {**unavailable(), "worktree_discovery_unknown": True}
+    # check-ignore requires a worktree, so a normal answer establishes discovery.
+    # Its default index matching can select a sibling for a name like a[1].
+    # Ask only for ignore rules, then check the literal index entry separately.
+    lookup_dir = probe_dir
+    rel_path = f"./{path.name}"
+    ignored_result = None
+    if (
+        outside is False and not path.is_symlink() and not path.is_dir()
+        and not os.environ.get("GIT_COMMON_DIR") and not os.environ.get("GIT_INDEX_FILE")
+    ):
+        ignored_result = run_git("check-ignore", "--no-index", "-q", "--", rel_path)
+        if ignored_result is None:
+            return {**unavailable(), "worktree_discovery_unknown": True}
+    if ignored_result is None or ignored_result.returncode not in (0, 1):
+        # Resolve aliases and explicit worktrees from the root. An ignore-rule
+        # error must not suppress an otherwise available tracking decision.
+        root = run_git("rev-parse", "--show-toplevel")
+        if root is None or root.returncode != 0:
+            return {**unavailable(), "worktree_discovery_unknown": True}
+        lookup_dir = Path(root.stdout.removesuffix("\n"))
+        try:
+            rel_path = "./" + os.path.relpath(path.resolve(), lookup_dir)
+        except (OSError, ValueError):
+            return {**unavailable(), "inside_worktree": True}
+        if ignored_result is None:
+            ignored_result = run_git("check-ignore", "--no-index", "-q", "--", rel_path, cwd=lookup_dir)
 
-    root_path = Path(root.stdout.strip())
-    try:
-        rel_path = os.path.relpath(path.resolve(), root_path)
-    except (OSError, ValueError):
-        rel_path = path.name
-    tracked_result = run_git("ls-files", "--error-unmatch", "--", rel_path, cwd=root_path)
-    ignored_result = run_git("check-ignore", "-q", "--", rel_path, cwd=root_path)
+    tracked_result = run_git(
+        "--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel_path, cwd=lookup_dir,
+    )
     tracking_available = tracked_result is not None and tracked_result.returncode in (0, 1)
     return {
         "available": tracking_available,
         "probe_status": "ok" if tracking_available else "git_unavailable",
         "inside_worktree": True,
         "tracked": tracked_result is not None and tracked_result.returncode == 0,
-        "ignored": ignored_result is not None and ignored_result.returncode == 0,
+        "ignored": (
+            tracked_result is not None and tracked_result.returncode == 1
+            and ignored_result is not None and ignored_result.returncode == 0
+        ),
         "worktree_root_recorded": False,
     }
 
@@ -308,7 +339,7 @@ def _boundary_kind_from_classification(classification: str) -> str:
     }.get(classification, "unknown_registry_boundary")
 
 
-def inspect_registry_boundary(path: Path) -> dict[str, Any]:
+def inspect_registry_boundary(path: Path, *, registry: dict[str, Any] | None = None) -> dict[str, Any]:
     expanded = path.expanduser()
     if not expanded.exists():
         return {
@@ -319,7 +350,7 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
             "exists": False,
             "error": "registry file does not exist",
         }
-    payload = load_registry(expanded)
+    payload = registry if registry is not None else load_registry(expanded)
     markers = registry_private_markers(payload)
     classification = classify_registry_boundary(expanded, payload, markers)
     git = _registry_git_probe(expanded)
@@ -342,9 +373,9 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
     if classification == "public_safe_projection" and not github_push_allowed:
         risks.append("public_safe_projection_is_not_runtime_publish_artifact")
 
-    goal_count = len(registry_goals(payload))
+    goals = registry_goals(payload)
     authority_source_count = 0
-    for goal in registry_goals(payload):
+    for goal in goals:
         sources = goal.get("authority_sources")
         if isinstance(sources, list):
             authority_source_count += len(sources)
@@ -362,7 +393,7 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
         "registry_role": _registry_role(payload) or None,
         "classification": classification,
         "boundary_kind": _boundary_kind_from_classification(classification),
-        "goal_count": goal_count,
+        "goal_count": len(goals),
         "authority_source_count": authority_source_count,
         "private_marker_count": len(markers),
         "private_markers": markers,
@@ -383,7 +414,7 @@ def inspect_registry_boundary(path: Path) -> dict[str, Any]:
     }
 
 
-def inspect_registry(path: Path) -> dict[str, Any]:
+def inspect_registry(path: Path, *, registry: dict[str, Any] | None = None) -> dict[str, Any]:
     from .quota import goal_quota_config
 
     if not path.exists():
@@ -393,7 +424,7 @@ def inspect_registry(path: Path) -> dict[str, Any]:
             "error": "registry file does not exist",
         }
 
-    payload = load_registry(path)
+    payload = registry if registry is not None else load_registry(path)
     goals = validated_registry_goals(payload)
 
     inspected_goals: list[dict[str, Any]] = []
