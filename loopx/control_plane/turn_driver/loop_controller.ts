@@ -161,6 +161,8 @@ function progressHistory(params: JsonObject): JsonObject {
   const latest = new Map<string, JsonObject>();
   const turns = new Set<string>(), effects = new Set<string>();
   let finalTodo = "";
+  let resumableLiveSteeredWait = false;
+  const liveObservations = jsonObject(params.live_steered_stop_observations);
   for (const [index, value] of runs.entries()) {
     const run = object(value), receipt = qualifyExecution(run);
     const source = lineage(receipt.lineage);
@@ -170,9 +172,21 @@ function progressHistory(params: JsonObject): JsonObject {
     requireThat(!turns.has(key), "progress history cannot reuse a Turn");
     turns.add(key);
     if (receipt.result_kind === "wait" || receipt.result_kind === "user_action_required") {
-      requireThat(index === runs.length - 1 && originalScheduledExecution(run, bounds.lineage)
-        && unspentStop(run, params.stop_observation),
-        "only a verified final stop may describe a retained wait");
+      const stopEvidence = index === runs.length - 1
+        ? (params.stop_observation ?? (run.live_steered_diversion === true ? liveObservations?.[key] : undefined))
+        : (run.live_steered_diversion === true ? liveObservations?.[key] : undefined);
+      const liveSteeredWait = receipt.result_kind === "wait"
+        && receipt.status === "stopped"
+        && run.live_steered_diversion === true
+        && originalScheduledExecution(run, bounds.lineage)
+        && unspentStop(run, stopEvidence);
+      if (liveSteeredWait) {
+        if (index === runs.length - 1) resumableLiveSteeredWait = true;
+      } else {
+        requireThat(index === runs.length - 1 && originalScheduledExecution(run, bounds.lineage)
+          && unspentStop(run, params.stop_observation),
+          "only a verified final stop may describe a retained wait");
+      }
     } else {
       requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
         && receipt.status === "committed" && run.status === "committed"
@@ -187,8 +201,14 @@ function progressHistory(params: JsonObject): JsonObject {
   }
   requireThat(latest.size === ids.length && finalTodo === bounds.lineage.todo_id,
     "progress history must cover every Todo and end on the requested lineage");
-  const exhausted = latest.get(finalTodo)?.status === "committed" && bounds.completed_turns === bounds.max_turns;
-  return {latest: [...latest.values()], exhausted};
+  const latestFinal = latest.get(finalTodo);
+  const exhausted = (latestFinal?.status === "committed" || resumableLiveSteeredWait)
+    && bounds.completed_turns === bounds.max_turns;
+  return {
+    latest: [...latest.values()],
+    exhausted,
+    ...(resumableLiveSteeredWait ? {resumable_live_steered_wait: true} : {}),
+  };
 }
 
 interface Rule {id: string; when: Record<string, readonly (string | boolean)[]>;

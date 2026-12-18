@@ -373,6 +373,8 @@ def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
         facts["host_failure"] = None
     if "todo_completion" in execution:
         facts["todo_completion"] = execution["todo_completion"]
+    if execution.get("live_steered_diversion") is True:
+        facts["live_steered_diversion"] = True
     return facts
 
 
@@ -403,6 +405,7 @@ def resolve_validated_progress_continuation_step(
     allow_host_execution_preparation: bool = False,
     on_stop: Callable[[ValidatedTurnReceipt], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
+    live_steered_stop_observations: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
     """Resolve the next bounded validated_progress step via the canonical TS controller.
 
@@ -443,6 +446,8 @@ def resolve_validated_progress_continuation_step(
         args: dict[str, Any] = {}
         if stop_observation is not None:
             args["stop_observation"] = stop_observation
+        if live_steered_stop_observations:
+            args["live_steered_stop_observations"] = dict(live_steered_stop_observations)
         if isinstance(decision_builder, Mapping):
             builders = dict(decision_builder)
             args["todo_ids"] = list(builders)
@@ -458,7 +463,8 @@ def resolve_validated_progress_continuation_step(
         except (ValueError, KeyError, TypeError):
             return None
         final = receipts[expected_todo]
-        if final.status == "stopped" or history.get("exhausted") is True:
+        resumable_live_steered_wait = history.get("resumable_live_steered_wait") is True
+        if (final.status == "stopped" and not resumable_live_steered_wait) or history.get("exhausted") is True:
             if on_stop is not None:
                 on_stop(final)
             return None
@@ -475,6 +481,7 @@ def resolve_validated_progress_continuation_step(
                 receipt, decision, budget=BoundedTurnBudget(
                     lineage=receipt.lineage, max_turns=max_turns, completed_turns=len(prior_executions),
                 ), allow_host_execution_preparation=allow_host_execution_preparation,
+                resumable_live_steered_wait=(resumable_live_steered_wait and tid == expected_todo),
             ):
                 return None
     return len(prior_executions)
@@ -483,11 +490,15 @@ def resolve_validated_progress_continuation_step(
 def _allows_progress_continuation(
     latest_receipt: ValidatedTurnReceipt, quota_decision: Mapping[str, Any] | None, *,
     budget: BoundedTurnBudget, allow_host_execution_preparation: bool,
+    resumable_live_steered_wait: bool = False,
 ) -> bool:
     expected_goal = latest_receipt.lineage["goal_id"]
     expected_agent = latest_receipt.lineage["agent_id"]
     expected_todo = latest_receipt.lineage["todo_id"]
-    if latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED and quota_decision is None:
+    if (
+        latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED
+        or resumable_live_steered_wait
+    ) and quota_decision is None:
         return False
     if quota_decision is not None:
         from ..quota.turn_envelope import compose_turn_decision
@@ -512,6 +523,33 @@ def _allows_progress_continuation(
         except (ValueError, KeyError, TypeError):
             return False
         effective_disposition = disposition
+        if resumable_live_steered_wait and latest_receipt.result_kind is LoopXTurnResultKind.WAIT:
+            action_block = quota_decision.get("action")
+            selected_todo = quota_decision.get("selected_todo") or (
+                action_block.get("selected_todo")
+                if isinstance(action_block, Mapping)
+                else None
+            )
+            disp_lineage = disposition.get("lineage")
+            if not (
+                disposition.get("disposition") == LoopDisposition.WAIT.value
+                and isinstance(disp_lineage, Mapping)
+                and disp_lineage.get("goal_id") == expected_goal
+                and disp_lineage.get("agent_id") == expected_agent
+                and disp_lineage.get("todo_id") == expected_todo
+                and isinstance(selected_todo, Mapping)
+                and selected_todo.get("todo_id") == expected_todo
+                and selected_todo.get("claimed_by") in (None, expected_agent)
+            ):
+                return False
+            try:
+                effective_disposition = decide_loop_disposition(
+                    turn_receipt=None,
+                    quota_decision=decision_for_controller,
+                    bounded_turn_budget=budget,
+                )
+            except (ValueError, KeyError, TypeError):
+                return False
         if latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED:
             action_block = quota_decision.get("action")
             selected_todo = quota_decision.get("selected_todo") or (
