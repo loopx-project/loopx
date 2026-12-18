@@ -26,6 +26,11 @@ from ...capabilities.periodic_report.request_action import (
 )
 from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
 from ..hook_adapters import HOOK_ADAPTER_FACTORY_CONTEXT_SCHEMA_VERSION
+from ..ts_runtime import (
+    TsExtensionInvocationError,
+    TsExtensionRuntimeUnavailableError,
+    invoke_ts_module_export,
+)
 from .event_collector import load_lark_event_collector_config
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
@@ -49,6 +54,20 @@ from .routed_inbox import lark_inbox_config_kind
 
 
 LARK_REQUEST_ADAPTER_ID = "lark-periodic-report-source"
+_TS_PERIODIC_REPORT_MODULE = "packages/loopx-lark/src/periodic_report_source.ts"
+
+
+def _invoke_ts_periodic_report(payload: Mapping[str, Any]) -> Any:
+    try:
+        return invoke_ts_module_export(
+            _TS_PERIODIC_REPORT_MODULE,
+            "periodicReportSourceRpcDispatch",
+            dict(payload),
+        )
+    except TsExtensionInvocationError as exc:
+        if exc.error_type in {"ValueError", "TypeError"}:
+            raise ValueError(exc.error_message) from None
+        raise RuntimeError(exc.error_message) from exc
 
 
 def _terminal_settlement_failure(failure_code: str) -> dict[str, Any]:
@@ -73,7 +92,7 @@ def _digest(value: object) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def _observed_at(value: object) -> str:
+def _python_observed_at(value: object) -> str:
     raw = str(value or "").strip()
     try:
         if raw.isdigit():
@@ -88,6 +107,13 @@ def _observed_at(value: object) -> str:
     except (OSError, OverflowError, ValueError) as exc:
         raise ValueError("Lark periodic-report source timestamp is invalid") from exc
     return parsed.isoformat().replace("+00:00", "Z")
+
+
+def _observed_at(value: object) -> str:
+    try:
+        return str(_invoke_ts_periodic_report({"op": "observed_at", "value": value}))
+    except TsExtensionRuntimeUnavailableError:
+        return _python_observed_at(value)
 
 
 def _goal_agent_inbox_config(goal: Mapping[str, Any], agent_id: str) -> str:
@@ -243,7 +269,7 @@ def _resolved_request_context(
     }
 
 
-def _addressing_source(event: Mapping[str, Any]) -> str:
+def _python_addressing_source(event: Mapping[str, Any]) -> str:
     source = str(event.get("addressing_source") or "")
     mention_count = event.get("provider_mention_count")
     target_count = event.get("target_mention_count")
@@ -265,14 +291,29 @@ def _addressing_source(event: Mapping[str, Any]) -> str:
     raise ValueError("Lark periodic-report source addressing is ambiguous")
 
 
-def _source_receipt(
+def _addressing_source(event: Mapping[str, Any]) -> str:
+    if isinstance(event.get("provider_mention_count"), bool) or isinstance(
+        event.get("target_mention_count"), bool
+    ):
+        raise ValueError("Lark periodic-report source is not an addressed user item")
+    try:
+        return str(
+            _invoke_ts_periodic_report(
+                {"op": "addressing_source", "event": dict(event)}
+            )
+        )
+    except TsExtensionRuntimeUnavailableError:
+        return _python_addressing_source(event)
+
+
+def _python_source_receipt(
     event: Mapping[str, Any], *, goal_id: str, agent_id: str, binding_revision: str
 ) -> dict[str, Any]:
     source_ref = str(event.get("message_id") or "")
     if not MESSAGE_ID_PATTERN.fullmatch(source_ref):
         raise ValueError("Lark periodic-report source reference is invalid")
-    observed_at = _observed_at(event.get("create_time"))
-    addressing_source = _addressing_source(event)
+    observed_at = _python_observed_at(event.get("create_time"))
+    addressing_source = _python_addressing_source(event)
     identity = {
         "provider": "lark",
         "goal_id": goal_id,
@@ -290,6 +331,33 @@ def _source_receipt(
         "raw_content_returned": False,
         "external_writes_performed": False,
     }
+
+
+def _source_receipt(
+    event: Mapping[str, Any], *, goal_id: str, agent_id: str, binding_revision: str
+) -> dict[str, Any]:
+    if isinstance(event.get("provider_mention_count"), bool) or isinstance(
+        event.get("target_mention_count"), bool
+    ):
+        raise ValueError("Lark periodic-report source is not an addressed user item")
+    try:
+        result = _invoke_ts_periodic_report(
+            {
+                "op": "source_receipt",
+                "event": dict(event),
+                "goalId": goal_id,
+                "agentId": agent_id,
+                "bindingRevision": binding_revision,
+            }
+        )
+        return dict(result)
+    except TsExtensionRuntimeUnavailableError:
+        return _python_source_receipt(
+            event,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            binding_revision=binding_revision,
+        )
 
 
 def bind_lark_periodic_report_source(
@@ -345,29 +413,56 @@ def settle_lark_periodic_report_source(
     except ValueError:
         return _terminal_settlement_failure("source_binding_drift")
     source_ref = str(source_receipt.get("source_ref") or "")
-    if (
-        source_receipt.get("schema_version") != SOURCE_BINDING_RECEIPT_SCHEMA
-        or source_receipt.get("goal_id") != goal_id
-        or source_receipt.get("agent_id") != agent_id
-        or source_receipt.get("binding_revision") != context["binding_revision"]
-        or not MESSAGE_ID_PATTERN.fullmatch(source_ref)
-    ):
-        return _terminal_settlement_failure("source_binding_drift")
     inbox = context["config"]["inbox_path"]
-    event = _event_from_file(inbox / f"{source_ref}.json")
-    if not isinstance(event, Mapping):
-        return _terminal_settlement_failure("source_unavailable")
+    raw_event = (
+        _event_from_file(inbox / f"{source_ref}.json")
+        if MESSAGE_ID_PATTERN.fullmatch(source_ref)
+        else None
+    )
+    event_dict = (
+        dict(raw_event)
+        if isinstance(raw_event, Mapping)
+        and not isinstance(raw_event.get("provider_mention_count"), bool)
+        and not isinstance(raw_event.get("target_mention_count"), bool)
+        else None
+    )
     try:
-        current = _source_receipt(
-            event,
-            goal_id=goal_id,
-            agent_id=agent_id,
-            binding_revision=str(context["binding_revision"]),
+        precheck = _invoke_ts_periodic_report(
+            {
+                "op": "settlement_precheck",
+                "goalId": goal_id,
+                "agentId": agent_id,
+                "bindingRevision": str(context["binding_revision"]),
+                "sourceReceipt": dict(source_receipt),
+                "event": event_dict if isinstance(raw_event, Mapping) else None,
+            }
         )
-    except ValueError:
-        return _terminal_settlement_failure("source_receipt_drift")
-    if current != dict(source_receipt):
-        return _terminal_settlement_failure("source_receipt_drift")
+        if isinstance(raw_event, Mapping) and event_dict is None:
+            return _terminal_settlement_failure("source_receipt_drift")
+        if not precheck.get("ok"):
+            return dict(precheck["failure"])
+    except TsExtensionRuntimeUnavailableError:
+        if (
+            source_receipt.get("schema_version") != SOURCE_BINDING_RECEIPT_SCHEMA
+            or source_receipt.get("goal_id") != goal_id
+            or source_receipt.get("agent_id") != agent_id
+            or source_receipt.get("binding_revision") != context["binding_revision"]
+            or not MESSAGE_ID_PATTERN.fullmatch(source_ref)
+        ):
+            return _terminal_settlement_failure("source_binding_drift")
+        if not isinstance(raw_event, Mapping):
+            return _terminal_settlement_failure("source_unavailable")
+        try:
+            current = _python_source_receipt(
+                raw_event,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                binding_revision=str(context["binding_revision"]),
+            )
+        except ValueError:
+            return _terminal_settlement_failure("source_receipt_drift")
+        if current != dict(source_receipt):
+            return _terminal_settlement_failure("source_receipt_drift")
     receipt = acknowledge_lark_event_inbox(
         project=context["project"],
         config_path=context["selected_config_ref"],

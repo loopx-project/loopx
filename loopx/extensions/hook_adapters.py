@@ -1,16 +1,24 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Any, cast
 
+from .readiness import extension_runtime
 from .runtime import (
     EXTENSION_DISABLED_STATUS,
     EXTENSION_DOCTOR_NOT_READY_STATUS,
+    _resolved_active_extension,
     extension_catalog_entries,
     resolve_extension_activation,
+)
+from .ts_runtime import (
+    call_ts_extension_host,
+    is_typescript_callable_reference,
+    parse_typescript_callable_reference,
+    resolve_typescript_module_artifact,
 )
 
 
@@ -64,6 +72,109 @@ class ExtensionHookAdapterDiscovery:
     ports: tuple[ExtensionHookAdapterPortBinding, ...]
     failures: tuple[ExtensionHookAdapterFailure, ...]
     state_error_code: str | None = None
+
+
+def _json_safe_value(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe_value(child) for key, child in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(_json_safe_value(item) for item in value)
+    return value
+
+
+def _make_ts_port_handler(
+    *,
+    module_path: str,
+    export_name: str,
+    cache_key: str,
+    port_name: str,
+    serialized_context: dict[str, Any],
+    timeout_seconds: int,
+) -> Callable[..., Any]:
+    def _invoke_port(*args: Any, **kwargs: Any) -> Any:
+        call_kwargs: Mapping[str, Any]
+        if args:
+            if len(args) == 1 and isinstance(args[0], Mapping) and not kwargs:
+                call_kwargs = args[0]
+            else:
+                raise TypeError("TypeScript hook adapter port expects keyword arguments")
+        else:
+            call_kwargs = kwargs
+        response = call_ts_extension_host(
+            "hook_port_invoke",
+            {
+                "modulePath": module_path,
+                "exportName": export_name,
+                "cacheKey": cache_key,
+                "portName": port_name,
+                "context": serialized_context,
+                "kwargs": _json_safe_value(call_kwargs),
+            },
+            timeout_seconds=timeout_seconds,
+        )
+        if response.get("ok") is True:
+            return response.get("result")
+        error_type = str(response.get("error_type") or "RuntimeError")
+        error_msg = str(response.get("error") or "hook adapter port failed")
+        if error_type in {"ValueError", "TypeError"}:
+            raise ValueError(error_msg)
+        raise RuntimeError(error_msg)
+
+    return _invoke_port
+
+
+def _load_ts_factory(
+    reference: str,
+    *,
+    expected_ports: Sequence[str],
+    search_roots: Sequence[Path],
+    timeout_seconds: int,
+) -> Callable[..., Mapping[str, Callable[..., Any]]]:
+    module_specifier, export_name = parse_typescript_callable_reference(
+        reference,
+        context="hook adapter factory",
+    )
+    artifact = resolve_typescript_module_artifact(
+        module_specifier,
+        search_roots=search_roots,
+    )
+    if artifact is None:
+        raise ValueError("hook adapter factory is unavailable")
+
+    def _factory(context: Mapping[str, Any]) -> Mapping[str, Callable[..., Any]]:
+        serialized_context = cast(dict[str, Any], _json_safe_value(dict(context)))
+        response = call_ts_extension_host(
+            "hook_factory_validate",
+            {
+                "modulePath": str(artifact.module_path),
+                "exportName": export_name,
+                "cacheKey": artifact.tree_sha256,
+                "context": serialized_context,
+                "expectedPorts": [str(port) for port in expected_ports],
+            },
+            timeout_seconds=timeout_seconds,
+        )
+        if response.get("ok") is not True:
+            raise ValueError(
+                str(response.get("error") or "hook adapter factory is unavailable")
+            )
+        return {
+            str(port_name): _make_ts_port_handler(
+                module_path=str(artifact.module_path),
+                export_name=export_name,
+                cache_key=artifact.tree_sha256,
+                port_name=str(port_name),
+                serialized_context=serialized_context,
+                timeout_seconds=timeout_seconds,
+            )
+            for port_name in expected_ports
+        }
+
+    return _factory
 
 
 def _load_factory(reference: str) -> Callable[..., Mapping[str, Callable[..., Any]]]:
@@ -166,7 +277,26 @@ def discover_extension_hook_adapters(
                     state_file=state_file,
                     required_permissions=tuple(adapter["required_permissions"]),
                 )
-                factory = _load_factory(str(adapter["factory"]))
+                factory_ref = str(adapter["factory"])
+                if is_typescript_callable_reference(factory_ref):
+                    _, verified_ep, active_manifest = _resolved_active_extension(
+                        extension_id,
+                        state_file=state_file,
+                    )
+                    runtime_cfg = extension_runtime(active_manifest)
+                    search_roots = (
+                        (Path(verified_ep.extension_root),)
+                        if verified_ep.extension_root
+                        else ()
+                    )
+                    factory = _load_ts_factory(
+                        factory_ref,
+                        expected_ports=tuple(str(port) for port in adapter["ports"]),
+                        search_roots=search_roots,
+                        timeout_seconds=int(runtime_cfg["timeout_seconds"]),
+                    )
+                else:
+                    factory = _load_factory(factory_ref)
                 produced = factory(
                     {
                         "schema_version": (

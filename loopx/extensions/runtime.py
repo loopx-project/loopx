@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .process_runtime import run_capped_process as run_capped_process
 from .readiness import runtime_process_environment
+from .ts_runtime import TsExtensionRuntimeUnavailableError, call_ts_extension_host
 from .runtime_bindings import (
     _capability_binding_from_entry as _capability_binding_from_entry,
     _matching_capability_implementations as _matching_capability_implementations,
@@ -205,6 +206,115 @@ def _execute_standalone_process(
     }
 
 
+def _execute_standalone_ts_ipc(
+    receipt: dict[str, object],
+    *,
+    ts_module: str,
+    cache_key: str,
+    args: list[str],
+    request: Mapping[str, object],
+    timeout_seconds: int,
+) -> dict[str, object]:
+    try:
+        response = call_ts_extension_host(
+            "standalone_run",
+            {
+                "modulePath": ts_module,
+                "cacheKey": cache_key,
+                "args": args,
+                "request": dict(request),
+            },
+            timeout_seconds=timeout_seconds,
+        )
+    except TimeoutError:
+        return {
+            **receipt,
+            "ok": False,
+            "executed": True,
+            "status": "provider_failed",
+            "failure_kind": "timeout",
+            "exit_code": None,
+        }
+    except (OSError, TsExtensionRuntimeUnavailableError):
+        return {
+            **receipt,
+            "ok": False,
+            "executed": True,
+            "status": "provider_failed",
+            "failure_kind": "execution_failed",
+            "exit_code": None,
+        }
+    except ValueError as exc:
+        if "response exceeds" in str(exc):
+            return {
+                **receipt,
+                "ok": False,
+                "executed": True,
+                "status": "invalid_provider_output",
+                "failure_kind": "response_too_large",
+                "exit_code": 0,
+            }
+        return {
+            **receipt,
+            "ok": False,
+            "executed": True,
+            "status": "provider_failed",
+            "failure_kind": "execution_failed",
+            "exit_code": None,
+        }
+
+    if response.get("ok") is not True:
+        if response.get("error") == "response_not_json_object":
+            return {
+                **receipt,
+                "ok": False,
+                "executed": True,
+                "status": "invalid_provider_output",
+                "failure_kind": "response_not_json_object",
+                "exit_code": 2,
+            }
+        return {
+            **receipt,
+            "ok": False,
+            "executed": True,
+            "status": "provider_failed",
+            "exit_code": 2,
+        }
+    provider_result = response.get("provider_result")
+    if not isinstance(provider_result, dict):
+        return {
+            **receipt,
+            "ok": False,
+            "executed": True,
+            "status": "invalid_provider_output",
+            "failure_kind": "response_not_json_object",
+            "exit_code": 2,
+        }
+    encoded_result = json.dumps(
+        provider_result,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(encoded_result) > MAX_EXTENSION_RESPONSE_BYTES:
+        return {
+            **receipt,
+            "ok": False,
+            "executed": True,
+            "status": "invalid_provider_output",
+            "failure_kind": "response_too_large",
+            "exit_code": 0,
+        }
+    succeeded = provider_result.get("ok") is not False
+    return {
+        **receipt,
+        "ok": succeeded,
+        "executed": True,
+        "status": "succeeded" if succeeded else "provider_failed",
+        "exit_code": 0 if succeeded else 1,
+        "provider_result": provider_result,
+    }
+
+
 def run_standalone_extension(
     extension_id: str,
     *,
@@ -241,10 +351,19 @@ def run_standalone_extension(
 
     raw_args = runtime.get("args")
     args = [str(value) for value in raw_args] if isinstance(raw_args, list) else []
-    argv = [*verified_entrypoint.argv_prefix, *args]
     raw_timeout = runtime["timeout_seconds"]
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
         raise ValueError("extension runtime timeout is invalid")
+    if verified_entrypoint.ts_module is not None:
+        return _execute_standalone_ts_ipc(
+            receipt,
+            ts_module=verified_entrypoint.ts_module,
+            cache_key=verified_entrypoint.ts_module_sha256 or "",
+            args=args,
+            request=request,
+            timeout_seconds=int(raw_timeout),
+        )
+    argv = [*verified_entrypoint.argv_prefix, *args]
     return _execute_standalone_process(
         receipt,
         argv=argv,
