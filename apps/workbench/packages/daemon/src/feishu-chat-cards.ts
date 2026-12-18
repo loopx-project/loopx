@@ -1,6 +1,15 @@
 import { maskSecrets as maskFeishuSecrets } from './mask-secrets.js';
 import { mergeQuestionCompanions } from './adapters/questions.js';
 import type { PermissionOption, UserQuestion } from './adapters/types.js';
+// Feishu card rendering delegates to agent-lark-ui's adaptive Card 2.0 renderer
+// (npm: agent-lark-ui@0.7.0, repo: https://github.com/JustinIanAI/agent-lark-ui).
+// Vendored render layer: packages/daemon/src/vendor/agent-lark-ui/ — see that
+// directory's package.json for the pinned source. Import path: 'agent-lark-ui'.
+import {
+  renderDecisionCard,
+  normalizeDecisionRequest,
+  renderTableCard,
+} from 'agent-lark-ui';
 
 /** Hard byte budget under Feishu's ~30 KB interactive card limit. */
 export const FEISHU_CARD_MAX_BYTES = 28 * 1024;
@@ -651,31 +660,70 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
   // A tool title can be the command itself, so it gets the same masking as the command summary.
   const actionTitle = maskToolText(oneLine(input.title || '待确认操作'), 140);
   const summary = redactToolParams(input.toolCall);
-  const elements: Array<Record<string, unknown>> = [
-    mdElement(`**请求操作**：${actionTitle}`),
-  ];
-  if (summary) {
-    const safeFence = summary.replace(/```/g, "'''");
-    elements.push(mdElement(`\`\`\`\n${safeFence}\n\`\`\``));
-  }
-
-  const options = input.options.slice(0, 6);
-  const buttons = options.map((opt, idx) => callbackButton(
-    approvalOptionLabel(opt),
-    { a: 'approval', id: input.approvalId, opt: opt.optionId },
-    approvalButtonStyle(opt.kind, idx),
-  ));
-  if (buttons.length === 0) {
-    buttons.push(callbackButton('取消', { a: 'approval', id: input.approvalId, opt: '__cancel__' }, 'danger'));
-  }
-  const row = buttonRow(buttons);
-  if (row) elements.push(row);
+  // Semantic choice stays here: agent-lark-ui renders the adaptive buttons, but the
+  // LoopX decision protocol (approval id + option id + /approve /deny text reply) is
+  // preserved so the existing callback path stays authoritative.
+  const approvalOptions = input.options.slice(0, 6);
+  // agent-lark-ui requires at least two options for an approval; a lone option gets a
+  // cancel button, matching the previous manual card.
+  const decisionOptions = approvalOptions.length >= 2
+    ? approvalOptions.map(opt => ({
+        id: opt.optionId,
+        label: approvalOptionLabel(opt),
+        style: approvalButtonStyle(opt.kind, 0).includes('danger') ? 'danger' : 'primary',
+      }))
+    : [
+        ...approvalOptions.map(opt => ({
+          id: opt.optionId,
+          label: approvalOptionLabel(opt),
+          style: approvalButtonStyle(opt.kind, 0).includes('danger') ? 'danger' : 'primary',
+        })),
+        { id: '__cancel__', label: '取消', style: 'danger' },
+      ];
+  const decision = normalizeDecisionRequest({
+    request_id: input.approvalId,
+    source_bot: 'loopx',
+    kind: 'approval',
+    title: actionTitle,
+    summary: summary || actionTitle,
+    detail_markdown: summary || undefined,
+    options: decisionOptions,
+  });
+  const rendered = renderDecisionCard(decision);
+  const elements: Array<Record<string, unknown>> = [...(rendered.body.elements as Array<Record<string, unknown>>)];
+  // agent-lark-ui emits agent_hitl_v1 choice_id values; keep LoopX's approval callback
+  // protocol ({ a: 'approval', id, opt }) authoritative on every button.
+  const rewriteApprovalValue = (value: unknown) => {
+    if (!value || typeof value !== 'object') return;
+    const v = value as Record<string, unknown>;
+    if (typeof v.choice_id === 'string') {
+      v.a = 'approval';
+      v.id = input.approvalId;
+      v.opt = v.choice_id;
+      delete v.choice_id;
+      delete v.protocol;
+      delete v.request_id;
+      delete v.source_bot;
+    }
+  };
+  const walk = (node: unknown) => {
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (!node || typeof node !== 'object') return;
+    const el = node as Record<string, unknown>;
+    if (el.tag === 'button' && Array.isArray(el.behaviors)) {
+      for (const b of el.behaviors as Array<Record<string, unknown>>) {
+        if (b.type === 'callback') rewriteApprovalValue(b.value);
+      }
+    }
+    for (const k of Object.keys(el)) walk(el[k]);
+  };
+  walk(elements);
 
   const url = safeUrl(input.threadUrl);
   if (url) elements.push(openUrlButton('在 LoopX 中查看', url));
 
-  const optionGuide = options.length > 0
-    ? options.map((opt, idx) => `${idx + 1}. ${approvalOptionLabel(opt)}`).join(' / ')
+  const optionGuide = input.options.length > 0
+    ? input.options.map((opt, idx) => `${idx + 1}. ${approvalOptionLabel(opt)}`).join(' / ')
     : '';
   elements.push(noteElement(
     `也可直接引用此卡片回复：/approve（同意）、/deny（拒绝）${optionGuide ? `，或序号（${optionGuide}）` : ''}。`,
@@ -765,21 +813,50 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
 
   const single = normalized.length === 1 ? normalized[0] : null;
   if (single && !single.multiple && single.options.length > 0 && single.options.length <= 4) {
-    const qLines = [`**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`];
-    single.options.forEach((opt, idx) => {
-      const desc = opt.description ? ` — ${clipRunes(oneLine(maskFeishuEmails(opt.description)), 100)}` : '';
-      qLines.push(`${idx + 1}. **${clipRunes(oneLine(maskFeishuEmails(opt.label)), 80)}**${desc}`);
+    // agent-lark-ui renders the single-choice question body (markdown + adaptive
+    // buttons) so the question presentation matches the rest of the cards.
+    const qDecision = normalizeDecisionRequest({
+      request_id: input.inputId,
+      source_bot: 'loopx',
+      kind: 'single_choice',
+      title: single.question,
+      summary: single.question,
+      options: single.options.map(opt => ({ id: opt.value, label: opt.label })),
+      allow_input: single.freeText || single.customFieldId ? true : false,
     });
-    elements.push(mdElement(qLines.join('\n')));
-    fallbackLines.push(...qLines);
-
-    const optButtons = single.options.map((opt, idx) => callbackButton(
-      `${idx + 1}. ${opt.label}`,
-      { a: 'input_opt', id: input.inputId, q: single.id, v: opt.value },
-      idx === 0 ? 'primary_filled' : 'default',
-    ));
-    const row = buttonRow(optButtons);
-    if (row) elements.push(row);
+    // agent-lark-ui renders the single-choice question body (markdown + adaptive
+    // buttons); we keep LoopX's own custom-text form below it.
+    const renderedQuestion = renderDecisionCard(qDecision);
+    const qElements = renderedQuestion.body.elements as Array<Record<string, unknown>>;
+    // agent-lark-ui emits agent_hitl_v1 choice_id values; keep LoopX's per-question
+    // callback protocol ({ a: 'input_opt', id, q, v }) authoritative on every button.
+    const rewriteInputValue = (value: unknown) => {
+      if (!value || typeof value !== 'object') return;
+      const v = value as Record<string, unknown>;
+      if (typeof v.choice_id === 'string') {
+        v.a = 'input_opt';
+        v.id = input.inputId;
+        v.q = single.id;
+        v.v = v.choice_id;
+        delete v.choice_id;
+        delete v.protocol;
+        delete v.request_id;
+        delete v.source_bot;
+      }
+    };
+    const walkInput = (node: unknown) => {
+      if (Array.isArray(node)) { node.forEach(walkInput); return; }
+      if (!node || typeof node !== 'object') return;
+      const el = node as Record<string, unknown>;
+      if (el.tag === 'button' && Array.isArray(el.behaviors)) {
+        for (const b of el.behaviors as Array<Record<string, unknown>>) {
+          if (b.type === 'callback') rewriteInputValue(b.value);
+        }
+      }
+      for (const k of Object.keys(el)) walkInput(el[k]);
+    };
+    walkInput(qElements);
+    elements.push(...qElements);
 
     if (single.freeText || single.customFieldId) {
       elements.push({
@@ -805,8 +882,11 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
         ],
       });
     }
-    elements.push(noteElement('也可直接引用此卡片回复序号（如 1）或输入自定义文字。'));
-    fallbackLines.push('可直接引用此消息回复选项序号（如 1）或自定义文字。');
+    fallbackLines.push(`**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`);
+    single.options.forEach((opt, idx) => {
+      const desc = opt.description ? ` — ${clipRunes(oneLine(maskFeishuEmails(opt.description)), 100)}` : '';
+      fallbackLines.push(`${idx + 1}. **${clipRunes(oneLine(maskFeishuEmails(opt.label)), 80)}**${desc}`);
+    });
   } else if (normalized.length > 0 && normalized.length <= 6) {
     const formElements: Array<Record<string, unknown>> = [];
     normalized.forEach((q, qIdx) => {
