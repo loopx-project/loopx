@@ -3696,6 +3696,7 @@ export const ja: Messages = {
   'loopx.pulse.autoRunning': '自動推進中',
   'loopx.pulse.autoQueued': '自動ターン待機中',
   'loopx.pulse.autoTurns': (n: number) => `自動継続 ${n} 回`,
+  'loopx.pulse.autoTurnsAtLeast': (n: number) => `自動ターンは少なくとも ${n} 回`,
   'loopx.pulse.autoIdle': '自動ターンはまだありません',
   'loopx.pulse.noMonitors': '定期モニターなし',
   'loopx.pulse.monitorsUnscheduled': 'モニター未スケジュール',

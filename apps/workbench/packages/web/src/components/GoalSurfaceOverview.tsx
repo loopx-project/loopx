@@ -105,8 +105,10 @@ function LongHorizonPulse({ goalId, token, detail, turns, latestProgress, latest
 
   const auto = pulse.autoRunning ? t('loopx.pulse.autoRunning')
     : pulse.autoQueued ? t('loopx.pulse.autoQueued')
-      : pulse.autoCount > 0 ? t('loopx.pulse.autoTurns', pulse.autoCount)
-        : pulse.turnRead ? t('loopx.pulse.autoIdle') : null;
+      : pulse.autoCount > 0
+        ? pulse.autoCountExact ? t('loopx.pulse.autoTurns', pulse.autoCount)
+          : t('loopx.pulse.autoTurnsAtLeast', pulse.autoCount)
+        : pulse.autoIdle ? t('loopx.pulse.autoIdle') : null;
   const nextAt = pulse.nextMonitor?.nextDueAt ?? null;
   const monitor = !detail ? null : !pulse.monitorsComplete
     ? pulse.dueCount > 0 ? t('loopx.pulse.monitorsDuePartial', pulse.dueCount) : t('loopx.pulse.monitorsPartial')

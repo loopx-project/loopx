@@ -3698,6 +3698,7 @@ export const zh = {
   'loopx.pulse.autoRunning': '自动推进中',
   'loopx.pulse.autoQueued': '自动轮次排队中',
   'loopx.pulse.autoTurns': (n: number) => `自动续跑 ${n} 轮`,
+  'loopx.pulse.autoTurnsAtLeast': (n: number) => `至少 ${n} 轮自动推进`,
   'loopx.pulse.autoIdle': '暂无自动轮次',
   'loopx.pulse.noMonitors': '暂无定时巡检',
   'loopx.pulse.monitorsUnscheduled': '巡检未排期',

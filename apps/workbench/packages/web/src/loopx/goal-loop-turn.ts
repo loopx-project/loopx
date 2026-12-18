@@ -98,6 +98,7 @@ type Snapshot = {
   legacy?: boolean;
   budget: Partial<GoalQuotaBudgetSnapshot>;
   turns: DisplayTurn[];
+  coverage?: GoalInlineTurnsCoverage;
 };
 
 function legacySnapshot(detail: Awaited<ReturnType<Api['getGoalDetail']>> | null,

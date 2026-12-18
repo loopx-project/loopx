@@ -3700,6 +3700,7 @@ export const en: Messages = {
   'loopx.pulse.autoRunning': 'Auto-advance running',
   'loopx.pulse.autoQueued': 'Auto turn queued',
   'loopx.pulse.autoTurns': (n: number) => `${n} automatic ${n === 1 ? 'turn' : 'turns'}`,
+  'loopx.pulse.autoTurnsAtLeast': (n: number) => `At least ${n} automatic ${n === 1 ? 'turn' : 'turns'}`,
   'loopx.pulse.autoIdle': 'No automatic turns yet',
   'loopx.pulse.noMonitors': 'No scheduled patrols',
   'loopx.pulse.monitorsUnscheduled': 'Patrol unscheduled',

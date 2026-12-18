@@ -40,6 +40,11 @@ export interface GoalPulseSnapshot {
     tokensUsed?: number | null;
     tokenBudget?: number | null;
   };
+  coverage?: {
+    truncated?: boolean;
+    turnsReturned?: number;
+    bounded?: boolean;
+  } | null;
 }
 
 function pulseTimestamp(value: string | null | undefined): number | null {
@@ -61,6 +66,17 @@ export function goalPulse(
 ) {
   const valid = !!snapshot && !snapshot.legacy;
   const autoTurns = valid ? snapshot.turns.filter(turn => turn.source === 'auto_turn') : [];
+  const windowAutoCount = autoTurns.length;
+  const budgetCount = valid ? snapshot.budget.autoTurnCount : undefined;
+  const budgetAutoCount = typeof budgetCount === 'number' && Number.isSafeInteger(budgetCount) && budgetCount >= 0
+    ? budgetCount : null;
+  // The budget summary is computed before the 40-row presentation window. Keep it as a lower bound
+  // whenever coverage is incomplete; the rows alone cannot prove an empty or exact total.
+  const autoCount = Math.max(windowAutoCount, budgetAutoCount ?? 0);
+  const autoTruncated = valid && snapshot.coverage?.truncated === true;
+  const autoCountExact = valid && snapshot.coverage?.truncated === false;
+  const autoIdle = valid && autoCount === 0 && !autoTruncated
+    && (autoCountExact || budgetAutoCount === 0);
   const latestAuto = autoTurns.at(-1) ?? null;
   const monitors = detail?.monitors ?? [];
   let dueCount = 0;
@@ -90,7 +106,12 @@ export function goalPulse(
   }
   return {
     turnRead: valid,
-    autoCount: autoTurns.length,
+    autoCount,
+    windowAutoCount,
+    budgetAutoCount,
+    autoTruncated,
+    autoCountExact,
+    autoIdle,
     autoRunning: autoTurns.some(turn => turn.status === 'running'),
     autoQueued: autoTurns.some(turn => turn.status === 'queued'),
     latestAuto,

@@ -8,12 +8,13 @@ import { synthesizeLocalGoalSurface } from '../src/a2ui/goal-surface';
 import { t } from '../src/i18n';
 import { en } from '../src/i18n/locales/en';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
-import { goalPulse } from '../src/loopx/goal-home';
+import { goalPulse, type GoalPulseSnapshot } from '../src/loopx/goal-home';
 import { formatWakeLabel } from '../src/loopx/next-wake';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import { buildSeenMarker, seenMarkerStorageKey } from '../src/loopx/since-you-looked';
 import type { Thread, Api } from '../src/api';
 import type { LoopxGoal } from '../src/loopx/status';
+import { mergeTurns, type GoalInlineTurnItem } from '../../daemon/src/adapters/loopx/inline-turns';
 
 Object.assign(globalThis, { React });
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -36,6 +37,48 @@ function detail(monitors: Array<Record<string, unknown>> = [], listedComplete = 
     }] },
     run_history: { goals: [{ id: goalId, title: goal.title, activation_state: 'active', status: 'active' }] },
   }, goalId);
+}
+
+const DEFAULT_TURN_WINDOW = 40;
+
+/** Build the full merged feed, then apply ManagedGoals' default last-40 selection. */
+function windowedFeed(autoCount: number, coCreateCount: number) {
+  const turn = (source: 'auto_turn' | 'co_create', index: number): GoalInlineTurnItem => {
+    const at = new Date(now - (100 - index) * 60_000).toISOString();
+    return { id: `${source}-${index}`, turnNumber: 0, source, title: `${source} ${index}`, status: 'completed',
+      startedAt: at, updatedAt: at, elapsedMs: 60_000, tokensUsed: null };
+  };
+  const auto = Array.from({ length: autoCount }, (_, i) => turn('auto_turn', i));
+  const co = Array.from({ length: coCreateCount }, (_, i) => turn('co_create', autoCount + i));
+  const merged = mergeTurns({}, {}, undefined, auto, co);
+  const selected = new Set(merged.turns.filter(item => item.gate).slice(-DEFAULT_TURN_WINDOW));
+  for (let i = merged.turns.length - 1; i >= 0 && selected.size < DEFAULT_TURN_WINDOW; i--) selected.add(merged.turns[i]);
+  const turns = merged.turns.filter(item => selected.has(item));
+  const truncated = turns.length < merged.turns.length;
+  return { ...merged, turns, coverage: { scope: 'goal' as const, bounded: true, sessionsInspected: 1,
+    sessionsTotal: 1, turnsReturned: turns.length, truncated } };
+}
+
+async function mountAutoPulse(snapshot: GoalPulseSnapshot) {
+  const parsed = detail([
+    { todo_id: 'm1', text: 'Watch CI', title: 'Watch CI', status: 'open', task_class: 'continuous_monitor', next_due_at: '2099-01-01T10:00:00Z' },
+  ]);
+  const data = synthesizeLocalGoalSurface(parsed, 'explore').dataModel;
+  const turns = { readFailed: false, turns: snapshot.turns, snapshot } as unknown as
+    React.ComponentProps<typeof GoalSurfaceOverview>['reader']['turns'];
+  let view!: ReactTestRenderer;
+  await act(async () => {
+    view = create(React.createElement(GoalSurfaceOverview, {
+      reader: { goal, threads: [], tree: null, turns, onOpen() {} }, detail: parsed, data, children: null,
+    }));
+    await tick();
+  });
+  return { view, pulse: goalPulse(parsed, snapshot, null, now) };
+}
+
+function renderedAutoLabel(view: ReactTestRenderer): string | null {
+  const nodes = view.root.findAllByProps({ className: 'gs-pulse-auto' });
+  return nodes.length ? nodes[0].children.join('') : null;
 }
 
 test('wake labels stay short and honest at each horizon', () => {
@@ -95,6 +138,53 @@ test('goalPulse reads only observed auto turns and Core monitor deadlines', () =
     'Undated Core progress', now, null);
   assert.equal(ambiguous.recent, 'Undated Core progress');
   assert.equal(ambiguous.secondaryRecent, 'Old auto evidence', 'both notes survive when recency cannot be compared');
+});
+
+const autoPulseMatrix = [
+  { name: '0 auto + 40 co, complete -> no automatic turns', auto: 0, co: 40, windowAuto: 0, truncated: false, idle: true },
+  { name: '1 auto + 39 co, complete -> exact one', auto: 1, co: 39, windowAuto: 1, truncated: false, idle: false },
+  { name: '1 auto + 40 co, truncated with zero rows -> never idle', auto: 1, co: 40, windowAuto: 0, truncated: true, idle: false },
+  { name: '2 auto + 39 co, truncated with one row -> budget lower bound two', auto: 2, co: 39, windowAuto: 1, truncated: true, idle: false },
+];
+for (const entry of autoPulseMatrix) {
+  test(`auto pulse matrix: ${entry.name}`, async () => {
+    const feed = windowedFeed(entry.auto, entry.co);
+    assert.equal(feed.turns.length, DEFAULT_TURN_WINDOW);
+    assert.equal(feed.budget.autoTurnCount, entry.auto, 'mergeTurns summarizes the full feed before slicing');
+    assert.equal(feed.coverage.truncated, entry.truncated);
+    const { view, pulse } = await mountAutoPulse(feed);
+    try {
+      assert.equal(pulse.windowAutoCount, entry.windowAuto);
+      assert.equal(pulse.budgetAutoCount, entry.auto);
+      assert.equal(pulse.autoCount, entry.auto);
+      assert.equal(pulse.autoTruncated, entry.truncated);
+      assert.equal(pulse.autoCountExact, !entry.truncated);
+      assert.equal(pulse.autoIdle, entry.idle);
+      const label = renderedAutoLabel(view);
+      if (entry.idle) assert.equal(label, t('loopx.pulse.autoIdle'));
+      else if (entry.truncated) {
+        assert.equal(label, t('loopx.pulse.autoTurnsAtLeast', entry.auto));
+        assert.notEqual(label, t('loopx.pulse.autoIdle'));
+        if (entry.windowAuto > 0) assert.notEqual(label, t('loopx.pulse.autoTurns', entry.windowAuto),
+          'a partial row count must not be presented as the exact total');
+      } else assert.equal(label, t('loopx.pulse.autoTurns', entry.auto));
+    } finally {
+      await act(async () => view.unmount());
+    }
+  });
+}
+
+test('a truncated zero-auto window hides the unprovable idle state', async () => {
+  const feed = windowedFeed(0, 41);
+  assert.equal(feed.coverage.truncated, true);
+  const { view, pulse } = await mountAutoPulse(feed);
+  try {
+    assert.equal(pulse.autoCount, 0);
+    assert.equal(pulse.autoIdle, false);
+    assert.equal(renderedAutoLabel(view), null);
+  } finally {
+    await act(async () => view.unmount());
+  }
 });
 
 test('the overview renders one pulse capsule and routes the patrol prompt through the existing chat action', async () => {
