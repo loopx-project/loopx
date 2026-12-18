@@ -688,8 +688,16 @@ def build_replan_task_validator(
                                 "recovery_kind": "repair_required",
                             }
                 elif spec.get("mode") == "settle_no_followup":
-                    settled = _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
-                                                    runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=True)
+                    try:
+                        settled = _settle_trigger_todos(plan, registry_path=registry_path, runtime_root=runtime_root,
+                                                        runtime_root_arg=runtime_root_arg, settlement_identity=settlement_identity, dry_run=True)
+                    except LocalCoordinationAuthorityRejection as settle_exc:
+                        return {
+                            "status": "failed",
+                            "validator_kind": "callback",
+                            "summary": _safe_validation_summary("independent native semantic replan preview rejected", settle_exc),
+                            "recovery_kind": "replan_required",
+                        }
                     try:
                         preview = refresh_candidate(dict(result), dry_run=True)
                     except ReplanWritebackRejected as preview_exc:

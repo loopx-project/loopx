@@ -17,6 +17,7 @@ import {
   interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask,
 } from "./turn_journal_effect_readback.ts";
 import { normalizeHostFailure } from "./host_failure.ts";
+import { decideNextExecutionAction } from "./next_execution_action.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
   type LoopXTurnRouteValue, type LoopDispositionValue } from "./turn_contract_generated.ts";
@@ -415,6 +416,17 @@ export function decideManagedStep(params: JsonObject): JsonObject {
     "capability_action", "capability_action_required", "user_action", "retry_continuation"])
     if (has(disposition, key)) result[key] = disposition[key];
   if (jsonObject(disposition.retry_continuation)) result.max_attempts = object(disposition.retry_continuation).max_attempts;
+  result.next_execution_action = decideNextExecutionAction({
+    host: object(journal.host).kind,
+    goal_id: text(params.goal_id),
+    agent_id: text(params.agent_id),
+    turn_key: text(params.turn_key),
+    journal,
+    decision,
+    retry_failed: true,
+    source_number_tokens: params.source_number_tokens,
+    decision_source_number_tokens: params.decision_source_number_tokens,
+  });
   return result;
 }
 
@@ -658,14 +670,27 @@ function provenReplanRejection(result: JsonObject, observed: JsonObject, obligat
       && recovery.reason === "retry_failed_phase" && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
   }
   if (observed.validation_stage !== "task_postcondition" || observed.host_kind !== "replan_required"
-      || observed.cited_obligation !== obligation || observed.cited !== observed.context
       || !isDeepStrictEqual(observed.validation, result.validation)) return false;
+  const citesExactBasis = has(observed, "cited") || has(observed, "cited_obligation")
+    ? observed.cited_obligation === obligation && observed.cited === observed.context
+    : observed.replan_successor_mode === "settle_no_followup"
+      && observed.no_followup_stop === true
+      && observed.obligation === obligation
+      && observed.delivered_obligation === obligation
+      && typeof observed.context === "string" && !!observed.context
+      && observed.delivered === observed.context;
+  if (!citesExactBasis) return false;
   if (result.result_kind === "writeback_failed") return rejectedReplanWriteback(result, observed, recovery);
   if (result.result_kind !== "validation_failed" || result.settlement_result != null || observed.settlement_matches === true
       || recovery.reinvoke_host !== true || recovery.resume_from !== "host_execute") return false;
   try {
     const failure = object(taskValidationFailure(result).failure);
-    return failure.validator_kind === "callback" && failure.status === "failed" && failure.recovery_kind === "replan_required";
+    const lifecycleCloseoutPreviewRejected = failure.recovery_kind === "repair_required"
+      && observed.replan_successor_mode === "settle_no_followup"
+      && typeof failure.summary === "string"
+      && failure.summary.startsWith("independent native semantic replan preview rejected: Lifecycle closeout ");
+    return failure.validator_kind === "callback" && failure.status === "failed"
+      && (failure.recovery_kind === "replan_required" || lifecycleCloseoutPreviewRejected);
   } catch (error) {
     if (error instanceof EffectRuntimeRequestError) return false;
     throw error;
@@ -778,6 +803,56 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   return {};
 }
 
+function evaluateReplanFollowupsForNextAction(params: JsonObject): {
+  eligible: boolean;
+  followups: JsonObject[];
+  basis_unchanged: boolean;
+  unverified_effects: boolean;
+} {
+  const scheduled = scheduledFollowup(params);
+  const followups = Array.isArray(scheduled.followups)
+    ? scheduled.followups.map(object)
+    : [];
+  const checks = Array.isArray(params.checks) ? params.checks.map(object) : [];
+  if (!Array.isArray(scheduled.followups) || followups.length !== checks.length) {
+    return { eligible: false, followups: [], basis_unchanged: false, unverified_effects: false };
+  }
+  const decision = object(params.decision);
+  const actor = object(params.actor);
+  const obligation = object(decision.replan_action_packet).obligation_id;
+  const liveContext = object(object(decision.autonomous_replan_obligation).replan_context).context_id;
+  let basisUnchanged = false;
+  let unverifiedEffects = false;
+  for (let i = 0; i < checks.length; i++) {
+    if (typeof followups[i]?.recheck_after_seconds === "number") continue;
+    const candidate = checks[i]!;
+    const result = object(candidate.execution);
+    const observed = object(candidate.review_observation);
+    if (
+      obligation &&
+      params.obligation === obligation &&
+      originalScheduledExecution(result, actor, false) &&
+      provenReplanRejection(result, observed, obligation) &&
+      typeof liveContext === "string" &&
+      liveContext.length > 0 &&
+      liveContext === observed.context
+    ) {
+      basisUnchanged = true;
+    } else if (
+      result.result_kind === "host_failure" &&
+      !has(candidate, "review_observation")
+    ) {
+      unverifiedEffects = true;
+    }
+  }
+  return {
+    eligible: true,
+    followups,
+    basis_unchanged: basisUnchanged,
+    unverified_effects: unverifiedEffects,
+  };
+}
+
 /** One request carries all facts for the chosen public boundary. Preserve Python
  * input-error classes/messages; transport/internal failures remain runtime errors. */
 export function controllerRequest(params: JsonObject): JsonObject {
@@ -803,6 +878,7 @@ export function controllerRequest(params: JsonObject): JsonObject {
       case "reviewed_work": return {ok: true, value: reviewedWork(params)};
       case "scheduled_followup": return {ok: true, value: scheduledFollowup(params)};
       case "managed": return {ok: true, value: decideManagedStep(params)};
+      case "next_execution_action": return {ok: true, value: decideNextExecutionAction(params, evaluateReplanFollowupsForNextAction)};
       default: throw new EffectRuntimeRequestError("unsupported Turn controller operation");
     }
   } catch (error) {

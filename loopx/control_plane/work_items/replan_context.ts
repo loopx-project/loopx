@@ -131,6 +131,61 @@ function repeatedAccounting(rows: JsonObject[]): Map<JsonObject, JsonObject> {
   return repeated;
 }
 
+/** Track completed lifecycle triggers whose writeback is visible in history
+ * without its matching quota_slot_spent receipt, so recovering the missing
+ * spend receipt deterministically advances context_id even when repeated
+ * accounting rows are collapsed out of the display list. */
+function unsettledLifecycleTriggerIds(
+  obligation: JsonObject | null,
+  rows: JsonObject[],
+): string[] {
+  if (!obligation || !Array.isArray(obligation.triggers)) return [];
+  const spentEffects = new Set<string>();
+  for (const row of rows) {
+    if (row.classification !== "quota_slot_spent") continue;
+    const receipt = objectOrNull(objectOrNull(row._source_facts)?.quota_spend_commit);
+    if (
+      receipt?.schema_version === "quota_spend_commit_receipt_v0" &&
+      typeof receipt.effect_id === "string" &&
+      receipt.effect_id.length > 0
+    ) {
+      spentEffects.add(receipt.effect_id);
+    }
+  }
+  const unsettled = new Set<string>();
+  for (const rawTrigger of obligation.triggers) {
+    const trigger = objectOrNull(rawTrigger);
+    if (
+      trigger?.kind !== "completed_advancement_without_successor" ||
+      typeof trigger.todo_id !== "string" ||
+      !trigger.todo_id ||
+      typeof trigger.completion_turn_key !== "string" ||
+      !trigger.completion_turn_key
+    ) {
+      continue;
+    }
+    for (const row of rows) {
+      if (isAccountingRow(row)) continue;
+      const identity = objectOrNull(objectOrNull(row._source_facts)?.settlement_identity);
+      if (
+        !identity ||
+        !isRecordedTodoSettlement(identity) ||
+        identity.todo_id !== trigger.todo_id ||
+        typeof identity.effect_id !== "string" ||
+        !identity.effect_id ||
+        (identity.turn_instance_id !== trigger.completion_turn_key &&
+          identity.effect_id !== trigger.completion_turn_key)
+      ) {
+        continue;
+      }
+      if (!spentEffects.has(`${identity.effect_id}#quota_spend`)) {
+        unsettled.add(`${trigger.todo_id}:${identity.effect_id}`);
+      }
+    }
+  }
+  return [...unsettled].sort();
+}
+
 function readableEvidenceRow(row: JsonObject): JsonObject {
   const {observed_at: _time, _source_facts: _source, ...readableRow} = row;
   return readableRow;
@@ -1532,6 +1587,7 @@ export function projectReplanContext(
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(({current_passing_verification_ref: _passingRef, ...entry}) => ({...entry,
     evidence: (entry.evidence as JsonObject[]).map(({measurement_preview: _measurements, verification_result: _verification, ...evidence}) => evidence)}));
+  const unsettledLifecycleTriggers = unsettledLifecycleTriggerIds(obligation, rows);
   const contextId = "replan-context-" + digest({goal, agent, obligationId, core: reviewCoreBasis(core, agent), ledger, shown, frontier,
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     stride_strategy: strideStrategy,
@@ -1539,7 +1595,8 @@ export function projectReplanContext(
     ...(backlogReview && reviewRevision ? {backlog_review_revision: backlogReview.frontier_revision} : {}),
     ...(metaGoalBasis.length ? {todo_meta_goals: metaGoalBasis} : {}),
     ...(exploreBasis ? {explore_basis: exploreBasis} : {}),
-    ...(triageRecommended && reviewDigest ? {todo_backlog_hygiene_digest: reviewDigest} : {})});
+    ...(triageRecommended && reviewDigest ? {todo_backlog_hygiene_digest: reviewDigest} : {}),
+    ...(unsettledLifecycleTriggers.length ? {unsettled_lifecycle_triggers: unsettledLifecycleTriggers} : {})});
   const context: JsonObject = {
     schema_version: CONTEXT_SCHEMA, context_id: contextId, goal_id: goal, agent_id: agent,
     obligation_id: obligationId, evidence_source: "compact_run_history", delivery: "host_projected",

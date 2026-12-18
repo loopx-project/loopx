@@ -714,6 +714,105 @@ def build_fresh_envelope_for_managed_step(
         )
 
 
+def resolve_native_next_execution_action(
+    *,
+    registry_path: Any,
+    runtime_root: Any,
+    goal_id: str,
+    agent_id: str,
+    host: str = "generic-cli",
+    executor_id: str | None = None,
+    todo_id: str | None = None,
+    turn_instance_id: str | None = None,
+    turn_key: str | None = None,
+    retry_failed: bool = False,
+    workspace_path: Any = None,
+    decision: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read live native Quota/Turn/lease authorities and decide the next legal execution action."""
+    from ..control_plane.todos.list_readback import list_goal_todos
+    from ..control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+    from ..control_plane.turn_driver.loop_controller import decide_next_execution_action
+
+    reg_path = Path(registry_path).expanduser().resolve()
+    rt_root = Path(runtime_root).expanduser().resolve()
+    ws_path = Path(workspace_path).expanduser().resolve() if workspace_path is not None else None
+    live_decision = decision
+    if live_decision is None:
+        status = collect_status(
+            registry_path=reg_path,
+            runtime_root_override=str(rt_root),
+            limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
+            goal_id=goal_id,
+            agent_lane_id=agent_id,
+            available_capabilities=None,
+            include_presentation_projections=False,
+        )
+        live_decision = build_live_quota_should_run_decision(
+            status,
+            inline_goal_source=True,
+            available_capabilities=None,
+            include_scheduler_detail=False,
+            codex_app_current_rrule=None,
+            route_source=TURN_DECISION_ROUTE_SOURCE,
+            requested_action_todo_id=todo_id,
+            turn_instance_id=turn_instance_id,
+            workspace_path=ws_path,
+            scheduler_execution_context=scheduler_execution_context_for_turn(
+                host=host,
+                execution_mode="isolated-headless",
+            ),
+            **live_admission_inputs(
+                registry_path=reg_path,
+                runtime_root=rt_root,
+                goal_id=goal_id,
+                agent_id=agent_id,
+            ),
+        )
+    execution_holds: set[str] = set()
+    listed = list_goal_todos(
+        registry_path=reg_path,
+        runtime_root_arg=str(rt_root),
+        goal_id=goal_id,
+        agent_id=agent_id,
+        role="agent",
+        execution_holds=execution_holds,
+    )
+    open_candidate_ids = [
+        str(row["todo_id"])
+        for row in (listed.get("todos") or [])
+        if isinstance(row, Mapping)
+        and isinstance(row.get("todo_id"), str)
+        and row.get("status") == "open"
+        and row.get("claimed_by") == agent_id
+        and row.get("task_class") == "advancement_task"
+        and (todo_id is None or row.get("todo_id") == todo_id)
+    ]
+    journal = (
+        load_turn_journal(turn_journal_path(rt_root, goal_id=goal_id, turn_key=turn_key))
+        if turn_key
+        else None
+    )
+    return decide_next_execution_action(
+        decision=live_decision,
+        host=host,
+        executor_id=executor_id,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        turn_key=turn_key,
+        journal=journal,
+        retry_failed=retry_failed,
+        lease_hold=(
+            {
+                "candidate_todo_ids": open_candidate_ids,
+                "active_lease_todo_ids": sorted(execution_holds),
+            }
+            if execution_holds
+            else None
+        ),
+    )
+
+
 __all__ = [
     "FreshTurnDecisionOwner",
     "TURN_DECISION_ROUTE_SOURCE",
@@ -721,4 +820,5 @@ __all__ = [
     "build_fresh_envelope_for_managed_step",
     "build_fresh_turn_decision_owner",
     "collect_turn_status_payload",
+    "resolve_native_next_execution_action",
 ]

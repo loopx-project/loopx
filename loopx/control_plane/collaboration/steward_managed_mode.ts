@@ -13,11 +13,15 @@ import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
-import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
+import {
+  decideNextExecutionAction,
+  managedEndpointForExecutor,
+  OAR_MANAGED_AGENT_ENDPOINTS,
+  OAR_MANAGED_RUNTIME_IDS,
+} from "../turn_driver/next_execution_action.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
 import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
-import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalWriteScopes} from "../todos/work_requirements.ts";
@@ -439,19 +443,8 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
-const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
-const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
-
-function managedEndpoint(agent: unknown) {
-  if (agent === "codex") return {host: "codex-app-server", adapter: "codex_app_server"} as const;
-  if (typeof agent === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(agent)) {
-    return {host: "oar", adapter: "oar_runtime"} as const;
-  }
-  return null;
-}
-
 function managedSessionHostForSession(session: JsonObject) {
-  const endpoint = managedEndpoint(session.agent_id);
+  const endpoint = managedEndpointForExecutor(session.agent_id);
   return endpoint && session.executor_endpoint_id === session.agent_id && session.adapter_kind === endpoint.adapter
     ? endpoint.host : null;
 }
@@ -544,192 +537,6 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
 function hasWorktreeRegistration(session: JsonObject): boolean {
   return typeof session.managed_worktree_registration === "string"
     && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
-}
-
-function matchesReplanAttempt(prior: JsonObject, request: JsonObject, operation: string, obligation: unknown): boolean {
-  if (obligation == null) return !operation.startsWith("replan.");
-  if (typeof obligation !== "string" || !obligation || request.todo_id != null) return false;
-  const replan = "replan." + createHash("sha256").update(obligation).digest("hex").slice(0, 40);
-  // Match the current Quota obligation, including later automatic reviews.
-  const attempt = prior.status === "failed" && operation.endsWith(".precommit-retry")
-    ? operation.slice(0, -".precommit-retry".length) : operation;
-  if (attempt === replan) return true;
-  const prefix = replan + ".review.", index = attempt.slice(prefix.length);
-  return prior.automatic_advancement === true && attempt.startsWith(prefix)
-    && /^[1-9][0-9]*$/u.test(index) && Number.isSafeInteger(Number(index));
-}
-
-/** The immediately preceding executor may differ. Never change the
- * revision set, checkout or actor and never authorize a task replay. */
-function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
-  const history = session.upstream_context_history;
-  const previous = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
-  const source = managedEndpoint(previous?.agent_id);
-  if (!previous || !source || previous.agent_id === session.agent_id
-      || typeof previous.thread_id !== "string" || !previous.thread_id
-      || typeof session.upstream_thread_id !== "string" || !session.upstream_thread_id
-      || previous.thread_id === session.upstream_thread_id
-      || !isDeepStrictEqual(prior.loopx_request, {...request, host: source.host})) return false;
-  // Original cutovers recorded only the endpoint. Within one transport
-  // we must know the interruption preceded this particular handoff.
-  if (previous.handoff_at === undefined) return source.host !== request.host
-    && (receiverStart === undefined || Array.isArray(history) && history.length === 1);
-  const end = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
-  const cutover = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
-  return end !== null && cutover !== null && end <= cutover
-    && (receiverStart === undefined || cutover <= receiverStart);
-}
-
-/** The read-only selector reserves cadence before proposing a Todo.
- * Preserve that start. Quota, leases and cadence are checked afresh. */
-function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean): boolean {
-  const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
-  const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
-  const interrupted = moved && prior.status === "interrupted" && prior.response === null;
-  return !!event && (completed || interrupted) && prior.has_error === false && prior.error_code === null
-    && typeof prior.started_at === "string" && typeof prior.first_event_at === "string"
-    && event.ok === false && event.schema_version === "loopx_turn_execution_v0" && event.mode === "run_once"
-    && event.effects_scope === "current_invocation" && choice?.host_invoked === true && choice.todo_id === null
-    && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && isDeepStrictEqual(event.effects, {
-      host_invoked: true, state_written: true, scheduler_acknowledged: false, quota_spent: false,
-    })
-    && Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
-      "agent_selection", "error_code", "selection_required", "turn_instance_id"].includes(k))
-    && (event.error_code === undefined && event.selection_required === undefined && event.turn_instance_id === undefined
-      || event.error_code === "action_selection_required" && event.selection_required === true
-        && event.turn_instance_id === request.turn_instance_id);
-}
-
-/** The first selection on a new executor can itself fail before
- * binding. Only that completed attempt can use the remaining admission
- * retry. The source attempt is independently checked in the same chain. */
-function receiverSelection(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject): boolean {
-  const source = jsonObject(basis.selection_source);
-  const instance = String(request.turn_instance_id).slice(0, -".precommit-retry".length);
-  const end = typeof source?.completed_at === "string" ? parseTodoTimestampMicros(source.completed_at) : null;
-  const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
-  return !!source && prior.status === "completed"
-    && source.session_id === session.session_id && source.origin === "native_loopx"
-    && source.client_turn_id === "managed." + instance.slice("managed-session.".length)
-    && end !== null && start !== null && end < start
-    && sameWorkAfterHandoff(session, {...request, turn_instance_id: instance}, source, start);
-}
-
-/** Recheck all current work constraints for each bounded retry. */
-function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonObject): boolean {
-  const prior = jsonObject(basis.prior);
-  const response = jsonObject(prior?.response);
-  const result = jsonObject(response?.native_loopx);
-  const effects = jsonObject(result?.effects);
-  const actor = requireJsonObject(request.actor, "managed actor");
-  const instance = String(request.turn_instance_id);
-  const operation = instance.slice("managed-session.".length);
-  if (session.continue_goal !== true || request.work_kind !== "native_turn"
-      || request.creation_request !== undefined || !instance.startsWith("managed-session.")
-      || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
-      || prior.origin !== "native_loopx" || prior.loopx_execution !== true
-      || prior.delta_count !== 0 || prior.upstream_turn_id != null
-      || basis.cooled !== true || basis.before_start !== true
-      || !matchesReplanAttempt(prior, request, operation, basis.obligation)) return false;
-  const codex = request.host === "codex-app-server";
-  const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
-  const automatic = prior.automatic_advancement === true && basis.journal === "absent" && basis.obligation == null
-    && request.registered_watch === undefined && request.idle_delegation === undefined
-    && operation.startsWith("advancement.") && (request.advancement_choices !== undefined || request.todo_id != null)
-    && session.status === "ready" && session.active_turn_id == null;
-  const moved = automatic && sameWorkAfterHandoff(session, request, prior);
-  if (basis.selection_event !== undefined) {
-    const receiver = operation.endsWith(".precommit-retry");
-    return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
-      && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
-      && (receiver ? sameRequest && receiverSelection(session, request, prior, basis) : basis.selection_source === undefined)
-      && unboundSelection(prior, request, basis, moved);
-  }
-  if (!sameRequest && !moved) {
-    // The current checkout and Goal lifetime have already been admitted.
-    // An automatic attempt that never started may predate checkout isolation.
-    // Only that one directory change is allowed, never a different revision.
-    // Before the origin flag, only the automatic path supplied a choice
-    // set, validated by requireAdvancementChoices. Explicit IDs are arbitrary.
-    const legacyChoice = prior.automatic_advancement === undefined && request.advancement_choices !== undefined;
-    if (!codex || basis.journal !== "absent" || basis.obligation != null || (!legacyChoice && prior.automatic_advancement !== true)
-        || request.registered_watch !== undefined || !operation.startsWith("advancement.")
-        || (request.advancement_choices === undefined && request.todo_id === null)
-        || typeof session.managed_worktree !== "string" || actor.workspace_path !== session.managed_worktree
-        || !hasWorktreeRegistration(session)
-        || !isDeepStrictEqual(prior.loopx_request, {
-          ...request, actor: {...actor, workspace_path: session.managed_workspace_path},
-        })) return false;
-  }
-  const changed = result?.error_code === "quota_canonical_source_changed";
-  const refused = changed || result?.error_code === "lock_acquire_timeout";
-  if (!sameRequest && moved && !refused) return false;
-  if (prior.status === "failed") {
-    return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
-      && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
-      && !operation.endsWith(".admission-retry");
-  }
-  if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
-      || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
-      || result.ok !== false || (result.replayed != null && result.replayed !== false)
-      || !effects) return false;
-  if (result.error_code === "stale_goal_authority") {
-    // The journal still blocks replay. Only a refused launch corroborated by
-    // the original idle thread and Quota can offer a fresh admission once.
-    const launch = jsonObject(basis.refused_launch), original = jsonObject(basis.observation);
-    const current = jsonObject(basis.inspection);
-    return codex && sameRequest && prior.automatic_advancement === true && basis.obligation == null
-      && (session.upstream_context_history == null || isDeepStrictEqual(session.upstream_context_history, []))
-      && /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/.test(operation)
-      && request.registered_watch === undefined && request.advancement_choices === undefined
-      && typeof request.todo_id === "string" && !!request.todo_id && result.agent_selection == null
-      && result.effects_scope === "current_invocation" && result.receipt == null && result.result_kind == null
-      && result.status == null && result.quota_slot_spend_count == null && basis.journal === "unknown"
-      && isDeepStrictEqual(effects, {host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null})
-      && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
-      && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
-      && launch?.source_thread_id === basis.idle_thread && launch.turn_key === result.resume_turn_key
-      && launch.attempts === 1 && launch.result_present === false
-      && launch.settlement_phase === "open" && launch.recorded === false
-      && original?.scope === "original_turn" && original.status === "observed" && unresolvedHostStart(original)
-      && current?.schema_version === "loopx_turn_journal_inspection_v1" && current.ok === true
-      && current.goal_matches === true && current.owner_matches === true && current.turn_key_matches === true
-      && isDeepStrictEqual(current.host_attempt_usage, {recorded_attempts: 1, measurements: [], unobserved_attempts: 1})
-      && unresolvedHostStart(current);
-  }
-  if (effects.state_written !== false
-      || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
-  // Admission already bound the host to this session. A refusal before any
-  // model started has the same evidence on all hosts. Only legacy Codex
-  // lock failures may use the original checkout migration above.
-  if (refused) {
-    if ((changed || !codex) && ((!sameRequest && !moved) || prior.automatic_advancement !== true)) return false;
-    const selection = jsonObject(result.agent_selection);
-    return result.effects_scope === "current_invocation" && effects.host_invoked === false
-      && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
-      && result.resume_turn_key == null && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
-      && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
-  }
-  if (!codex) return false;
-  const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
-  const eligibility = jsonObject(receipt?.commit_eligibility);
-  const inspection = jsonObject(basis.inspection), recovery = jsonObject(inspection?.recovery_decision);
-  return basis.obligation != null && basis.journal === "zero_write"
-    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
-    && effects.host_invoked === true && result.status === "failed" && result.result_kind === "host_failure"
-    && result.replayed === false && result.quota_slot_spend_count === 0 && result.agent_selection == null
-    && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
-    && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
-    && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
-    && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
-    && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
-    && lineage?.replan_obligation_id === basis.obligation
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
-    && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
-    && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
-    && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
 }
 
 function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {
@@ -947,14 +754,38 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
   if (params.progress_settlement !== undefined) {
-    const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
-      ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))
-      : null;
-    return {resume_progress: resolution !== null, ...resolution};
+    const verdict = decideNextExecutionAction({
+      host: expectedHost,
+      executor_id: session.agent_id,
+      managed_settlement: {
+        session,
+        request,
+        actor,
+        facts: requireJsonObject(params.progress_settlement, "managed progress"),
+        allow: !turn && params.workspace_repair === undefined && params.continuation_retry === undefined,
+      },
+    });
+    return {
+      resume_progress: verdict.action === "retry_original_settlement",
+      ...(typeof verdict.lease_key === "string" ? {lease_key: verdict.lease_key} : {}),
+      next_execution_action: verdict,
+    };
   }
   if (params.continuation_retry !== undefined) {
-    return {retry_allowed: !turn && params.workspace_repair === undefined
-      && retryBeforeStart(session, request, requireJsonObject(params.continuation_retry, "prior attempt"))};
+    const verdict = decideNextExecutionAction({
+      host: expectedHost,
+      executor_id: session.agent_id,
+      managed_retry: {
+        session,
+        request,
+        basis: requireJsonObject(params.continuation_retry, "prior attempt"),
+        allow: !turn && params.workspace_repair === undefined,
+      },
+    });
+    return {
+      retry_allowed: verdict.action === "resume_original_turn",
+      next_execution_action: verdict,
+    };
   }
   if (params.workspace_repair !== undefined) {
     if (turn !== null || observationOnly || reportWork || scheduledWork || request.todo_id != null

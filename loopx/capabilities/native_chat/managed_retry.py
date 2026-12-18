@@ -11,7 +11,7 @@ from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCH
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.loop_controller import (
-    ScheduledTurnCheck, scheduled_turn_followups,
+    ScheduledTurnCheck, decide_next_execution_action, scheduled_turn_followups,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -29,7 +29,9 @@ from .steward_monitor_turns import (
     ADVANCEMENT_ATTEMPT_SUFFIXES,
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
-    _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES, _is_zero_effect_pre_dispatch_failed_turn,
+    _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES,
+    _PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES,
+    _is_zero_effect_pre_dispatch_failed_turn,
 )
 
 if TYPE_CHECKING:
@@ -447,21 +449,32 @@ def retained_choice_owner(
     return actor
 
 
+def _is_pre_dispatch_task_preparation_failure(turn: Mapping[str, Any]) -> bool:
+    if not _is_zero_effect_pre_dispatch_failed_turn(turn) or turn.get("first_event_at") is not None:
+        return False
+    code = turn.get("error_code")
+    if code in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES:
+        return True
+    return (
+        code == "runtime_error"
+        and str(turn.get("error") or "").startswith(_PRE_EXECUTION_STEWARD_LEASE_ERROR_PREFIXES)
+    )
+
+
 def progress_after_failed_start(
     store: Any, actor: Mapping[str, Any], todo_id: str, operation: str,
     first: Mapping[str, Any], retry: Mapping[str, Any], following: Mapping[str, Any] | None,
+    *, controller: Any = None, index: ManagedHistory | None = None,
 ) -> Mapping[str, Any] | None:
     """Only later direct work can advance past two failed preparations. Never replenish retries."""
     sid = actor.get("session_id")
     if not sid or actor.get("schema_version") != "loopx_managed_session_actor_v0" or not todo_id:
         return None
-    # Unlike a single retry, advancing the chain must never depend on legacy error text.
     retry_key = operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
     for turn, key in ((first, operation), (retry, retry_key)):
         if (turn.get("session_id") != sid or turn.get("client_turn_id") != "managed." + key
                 or turn.get("_automatic_continuation") is not True
-                or turn.get("error_code") not in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES
-                or not _is_zero_effect_pre_dispatch_failed_turn(turn)):
+                or not _is_pre_dispatch_task_preparation_failure(turn)):
             return None
     original = first.get("loopx_request")
     if (not isinstance(original, Mapping) or original.get("todo_id") != todo_id
@@ -474,7 +487,37 @@ def progress_after_failed_start(
     start, stop = parse_timestamp(retry.get("created_at")), parse_timestamp(retry.get("completed_at"))
     if not end or not start or not stop or not end < start <= stop:
         return None
-    return direct_progress_in_gap(store, actor, todo_id, retry, following)
+    if index is None or controller is None:
+        return direct_progress_in_gap(store, actor, todo_id, retry, following)
+    _, root = native_goal_source(controller, actor["goal_id"])
+    if root is None:
+        return None
+    key = index.explicit_before(todo_id, following)
+    if not key:
+        return None
+    direct = store.load_turn(sid, key)
+    session = store.load_session(sid)
+    if (not direct or direct.get("turn_id") != key or direct.get("_automatic_continuation") is not False
+            or not session or session.get("continue_goal") is not True
+            or (following is None and session.get("active_turn_id") is not None)
+            or not isinstance(direct.get("loopx_request"), Mapping)
+            or direct["loopx_request"].get("todo_id") != todo_id):
+        return None
+    for failed_turn in (first, retry):
+        req = failed_turn["loopx_request"]
+        if _inspect_turn_native_journals(
+            root,
+            actor=req["actor"],
+            turn=failed_turn,
+            attempt_turn_instance_id=req["turn_instance_id"],
+            primary_resume_keys=[],
+            replan_resume_keys=[],
+            exact_attempt=True,
+        ) != "absent":
+            return None
+    return _qualify_direct_progress(
+        store, session, actor, todo_id, retry, direct, following, runtime_root=root, retained_stop=True,
+    )
 
 
 def direct_progress_in_gap(
@@ -702,11 +745,30 @@ def _journal_observation(
                 delivered_obligation=packet["stride_control"]["reference_obligation_id"],
             )
             if "host_result" in journal:
-                stride = journal["host_result"]["agent_vision"]["stride_decision"]
-                facts.update(
-                    validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
-                    cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
-                )
+                host_result = journal["host_result"]
+                vision = host_result.get("agent_vision") if isinstance(host_result, Mapping) else None
+                stride = vision.get("stride_decision") if isinstance(vision, Mapping) else None
+                successor = host_result.get("replan_successor") if isinstance(host_result, Mapping) else None
+                successor_mode = successor.get("mode") if isinstance(successor, Mapping) else None
+                if isinstance(stride, Mapping):
+                    facts.update(
+                        validation=journal["task_validation"], host_kind=host_result["result_kind"],
+                        cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
+                        **({"replan_successor_mode": successor_mode} if isinstance(successor_mode, str) else {}),
+                    )
+                elif (
+                    successor_mode == "settle_no_followup"
+                    and isinstance(vision, Mapping)
+                    and vision.get("state") == "no_followup"
+                    and isinstance(vision.get("path_delta"), Mapping)
+                    and vision["path_delta"].get("outcome") == "stop"
+                ):
+                    facts.update(
+                        validation=journal["task_validation"], host_kind=host_result["result_kind"],
+                        replan_successor_mode="settle_no_followup", no_followup_stop=True,
+                    )
+                else:
+                    return None
         return facts
     except (KeyError, OSError, ValueError, TypeError, RuntimeError):
         # Never infer zero task effects from an unavailable or ambiguous journal.
@@ -768,6 +830,16 @@ def next_replan_attempt(
             prior = service.store.turn_for_client(actor["session_id"], "managed." + operation, observe_client=observe)
             if prior is None:
                 if later or retries:
+                    decide_next_execution_action(
+                        decision=guard,
+                        executor_id=actor.get("agent_id"),
+                        replan_attempts={
+                            "obligation": obligation,
+                            "has_gap": True,
+                            "actor": {key: actor.get(key) for key in ("goal_id", "agent_id")},
+                            "now_ms": now_ms,
+                        },
+                    )
                     return None, None
                 candidate = operation
                 break
@@ -776,6 +848,16 @@ def next_replan_attempt(
             )
             if candidate:
                 if later or any(not candidate.startswith(key + ".") for key in retries):
+                    decide_next_execution_action(
+                        decision=guard,
+                        executor_id=actor.get("agent_id"),
+                        replan_attempts={
+                            "obligation": obligation,
+                            "has_gap": True,
+                            "actor": {key: actor.get(key) for key in ("goal_id", "agent_id")},
+                            "now_ms": now_ms,
+                        },
+                    )
                     return None, None
                 break
             completed = parse_timestamp(previous.get("completed_at"))
@@ -801,20 +883,27 @@ def next_replan_attempt(
             )
             ends.append(completed.timestamp())
             attempt += 1
-        checks = scheduled_turn_followups(
-            guard, waits, actor=actor, obligation=obligation, wait_count=attempt - len(waits) + 1,
+        verdict = decide_next_execution_action(
+            decision=guard,
+            executor_id=actor.get("agent_id"),
+            replan_attempts={
+                "obligation": obligation,
+                "actor": {key: actor.get(key) for key in ("goal_id", "agent_id")},
+                "wait_count": attempt - len(waits) + 1,
+                "checks": [check.facts() for check in waits],
+                "ends_ms": [end * 1000.0 for end in ends],
+                "now_ms": now_ms,
+                **({"candidate_operation": candidate} if candidate else {}),
+            },
         )
-        if len(checks) != len(waits):
-            return None, None
-        for end, check in zip(ends, checks, strict=True):
-            delay = check.get("recheck_after_seconds")
-            if type(delay) is not int or delay < 0:
-                return None, None
-            due = int((end + delay) * 1000)
-            if due > now_ms:
-                return None, due
-        if candidate:
-            return candidate, None
+        if verdict.get("action") == "replan_on_changed_basis":
+            if candidate:
+                return candidate, None
+            continue
+        due = verdict.get("next_eligible_at_ms")
+        if verdict.get("action") == "hold_boundary" and type(due) is int:
+            return None, due
+        return None, None
 
 
 def choice_operation(revisions: Mapping[str, str]) -> str:

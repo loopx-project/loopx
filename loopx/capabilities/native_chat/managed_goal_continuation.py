@@ -639,7 +639,10 @@ def _next_advancement(
             if choices and controller is not None and first is turn:
                 result = progress_after_failed_choice(controller, store, actor, choices, key, turn, following)
             elif len(todo_ids) == 1:
-                result = progress_after_failed_start(store, actor, next(iter(todo_ids)), key, first, turn, following)
+                result = progress_after_failed_start(
+                    store, actor, next(iter(todo_ids)), key, first, turn, following,
+                    controller=controller, index=index,
+                )
         if result is None:
             # A missing earlier selection in an already advanced sequence
             # is an admission failure, not the wait of an excluded sibling.
@@ -933,6 +936,36 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     drift_facts = _inbox_binding_drift_facts(guard)
     operation: str | None
     if action == "autonomous_replan_required":
+        if session_row.get("continue_goal") and session_row.get("last_activity_at") and getattr(
+            service.controller, "registry_path", None
+        ) is not None:
+            from .managed_history import managed_history
+            from .managed_progress import settle_displaced_progress
+            from .managed_route import persisted_revisions
+
+            open_agent_rows = [
+                row
+                for row in native_agent_todos(service.controller, actor)
+                if isinstance(row, dict)
+                and isinstance(row.get("todo_id"), str)
+                and row.get("claimed_by") == agent
+                and row.get("status") == "open"
+                and row.get("task_class") == "advancement_task"
+            ]
+            if open_agent_rows:
+                displaced_revisions = {
+                    str(row["todo_id"]): advancement_turn_id(row) for row in open_agent_rows
+                }
+                displaced_history = recent_automatic_turns(
+                    service.store, session_row, actor, displaced_revisions,
+                )
+                displaced_index = managed_history(service.store, session, displaced_revisions)
+                displaced_revisions = persisted_revisions(
+                    service.store, service.controller, actor, displaced_revisions, index=displaced_index,
+                )
+                if settle_displaced_progress(service, actor, displaced_revisions, displaced_history):
+                    record_check(service.controller, session, "checking", **drift_facts)
+                    return None
         obligation = _replan_obligation(guard)
         if not obligation:
             record_check(
@@ -1076,9 +1109,29 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     # Recover original settlements first. A lease on any remaining task
     # must not consume a fresh choice, advancement slot or retry.
     if execution_holds:
+        from ...control_plane.turn_driver.loop_controller import decide_next_execution_action
+        from .steward_managed_mode import managed_session_host_for_session
+
+        candidate_ids = [str(row["todo_id"]) for row in rows]
         rows = [row for row in rows if row["todo_id"] not in execution_holds]
         if not rows:
-            record_check(service.controller, session, "waiting", **drift_facts)
+            verdict = decide_next_execution_action(
+                decision=guard,
+                host=managed_session_host_for_session(session_row),
+                executor_id=agent,
+                lease_hold={
+                    "candidate_todo_ids": candidate_ids,
+                    "active_lease_todo_ids": sorted(execution_holds),
+                },
+            )
+            record_check(
+                service.controller,
+                session,
+                "waiting",
+                next_execution_action=verdict.get("action"),
+                reason=verdict.get("reason_code"),
+                **drift_facts,
+            )
             return None
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
         # Existing retained attempts stay retained. With a single remaining

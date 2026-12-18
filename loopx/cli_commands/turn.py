@@ -852,8 +852,27 @@ def _handle_turn_command_scoped(
                 # The typed settlement plan is used by validation and
                 # execution, but is not part of the agent-facing CLI contract.
                 transaction = payload.get("transaction")
+                plan_turn_key = (
+                    str(getattr(args, "resume_turn_key", None) or "")
+                    or (str(transaction.get("turn_key") or "") if isinstance(transaction, Mapping) else "")
+                )
                 if isinstance(transaction, dict):
                     transaction.pop("settlement_plan", None)
+                if getattr(args, "include_next_execution_action", False):
+                    from .turn_decision import resolve_native_next_execution_action
+
+                    payload["next_execution_action"] = resolve_native_next_execution_action(
+                        registry_path=registry_path,
+                        runtime_root=runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        host=args.host,
+                        executor_id=getattr(args, "oar_runtime", None),
+                        todo_id=getattr(args, "todo_id", None),
+                        turn_key=plan_turn_key or None,
+                        retry_failed=bool(getattr(args, "retry_failed_turn", False)),
+                        decision=decision,
+                    )
         elif args.turn_command == "run-once":
             if payload.get("route", {}).get("kind") == "capability_action_required":
                 # The normal host transaction forbids Core mutations. A

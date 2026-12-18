@@ -128,6 +128,11 @@ def register_turn_commands(
         action="store_true",
         help="Include session binding, registered host capabilities, and transaction receipt planning detail.",
     )
+    plan.add_argument(
+        "--include-next-execution-action",
+        action="store_true",
+        help="Include the unified TypeScript Core next legal execution action decision.",
+    )
     plan.add_argument("--limit", type=int, default=5)
 
     managed_step = command_sub.add_parser(

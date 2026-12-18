@@ -23,6 +23,7 @@ from .turn_contract_generated import LoopDisposition as LoopDisposition
 LOOP_CONTROLLER_DISPOSITION_SCHEMA_VERSION = "loop_turn_loop_disposition_v0"
 BOUNDED_TURN_BUDGET_SCHEMA_VERSION = "loop_bounded_turn_budget_v0"
 VALIDATED_TURN_RECEIPT_SCHEMA_VERSION = "loop_validated_turn_receipt_v0"
+NEXT_EXECUTION_ACTION_SCHEMA_VERSION = "loopx_next_execution_action_v0"
 
 
 def _controller_result(operation: str, **facts: Any) -> dict[str, Any]:
@@ -559,3 +560,51 @@ def _allows_progress_continuation(
             ):
                 return False
     return True
+
+
+def decide_next_execution_action(
+    *,
+    decision: Mapping[str, Any] | None = None,
+    host: str | None = None,
+    executor_id: str | None = None,
+    goal_id: str | None = None,
+    agent_id: str | None = None,
+    turn_key: str | None = None,
+    journal: Mapping[str, Any] | None = None,
+    journal_inspection: Mapping[str, Any] | None = None,
+    retry_failed: bool = False,
+    lease_hold: Mapping[str, Any] | None = None,
+    replan_attempts: Mapping[str, Any] | None = None,
+    candidate_state: Mapping[str, Any] | None = None,
+    registered_watch: bool | None = None,
+) -> dict[str, Any]:
+    """Resolve the next legal execution action via the canonical TS Core owner."""
+    facts: dict[str, Any] = {}
+    if decision is not None:
+        facts["decision"] = dict(decision)
+    if host is not None:
+        facts["host"] = host
+    if executor_id is not None:
+        facts["executor_id"] = executor_id
+    if goal_id is not None:
+        facts["goal_id"] = goal_id
+    if agent_id is not None:
+        facts["agent_id"] = agent_id
+    if turn_key is not None:
+        facts["turn_key"] = turn_key
+    if journal is not None:
+        facts["journal"] = dict(journal)
+    if journal_inspection is not None:
+        facts["journal_inspection"] = dict(journal_inspection)
+    if retry_failed:
+        facts["retry_failed"] = True
+    if lease_hold is not None:
+        facts["lease_hold"] = dict(lease_hold)
+    if replan_attempts is not None:
+        facts["replan_attempts"] = dict(replan_attempts)
+    if candidate_state is not None:
+        facts["candidate_state"] = dict(candidate_state)
+    if registered_watch is not None:
+        facts["registered_watch"] = registered_watch
+    with effect_runtime_request_scope():
+        return _controller_result("next_execution_action", **facts)
