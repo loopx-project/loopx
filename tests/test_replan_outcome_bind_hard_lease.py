@@ -32,6 +32,9 @@ from loopx.control_plane.work_items.semantic_replan_writeback import ReplanWrite
 from test_loopx_turn_driver import _write_live_fixture
 
 
+_INITIAL_TURN_ID = "seed-outcome-fixture"
+
+
 def _cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -102,7 +105,7 @@ def _setup_hard_lease_outcome_fixture(
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "todo", "claim", "--goal-id", "loopx-turn-fixture", "--todo-id", "todo_fixture0001",
         "--agent-id", "codex-fixture", "--claimed-by", "codex-fixture",
-        *(["--task-lease-idempotency-key", "claim-fixture-initial-001"] if handoff_mode == "hard_lease" else []),
+        *(["--task-lease-idempotency-key", _INITIAL_TURN_ID] if handoff_mode == "hard_lease" else []),
     ])
     assert rc_claim == 0 and claim_out.get("ok") is True, claim_out
     return project, runtime, registry, host_project
@@ -163,7 +166,7 @@ def _run_initial_turn(
         "turn", "run-once", "--host", "codex-cli", "--execution-mode", "isolated-headless",
         "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--project", str(host_project),
-        "--turn-instance-id", f"seed-{result_kind}",
+        "--turn-instance-id", _INITIAL_TURN_ID,
         "--validation-command-json", json.dumps([sys.executable, "-c", val_script]),
         "--execute",
     ])
