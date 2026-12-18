@@ -27,6 +27,69 @@ from .steward_turn_context import (
 )
 
 
+_INTERNAL_CONTROL_PAYLOAD_MARKERS = (
+    "<loopx-review-json>",
+    "</loopx-review-json>",
+    "loopx_turn_result_v0",
+    "loopx_chat_agent_response_v0",
+    '"schema_version"',
+    '"inbox_actions"',
+    '"inbox_read"',
+    '"read_token"',
+    '"peer_read_tokens"',
+    '"acknowledge_command"',
+    '"completed_phases"',
+    '"steward_actions"',
+    '"result_kind"',
+    '"turn_key"',
+    '"delivery_batch_scale"',
+    '"vision_unchanged_reason"',
+)
+
+
+def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
+    """Reject raw or truncated LoopX/ManagedInbox control JSON from user-visible reply promotion."""
+    text = raw_visible.strip()
+    if not text:
+        return False
+    if text[0] in "{[":
+        return False
+    if text.startswith("```"):
+        lines = text.splitlines()
+        body = "\n".join(lines[1:]).lstrip() if len(lines) > 1 else ""
+        if body.startswith(("{", "[")):
+            return False
+    lowered = text.lower()
+    return not any(marker in lowered for marker in _INTERNAL_CONTROL_PAYLOAD_MARKERS)
+
+
+def _resolve_live_steered_wait_answer(
+    store: object,
+    *,
+    session_id: str,
+    turn_id: str,
+    built: Mapping[str, object],
+    response: Mapping[str, object],
+    managed_answer: str,
+) -> str:
+    """Return a safe user-visible answer for a wait Turn only after a confirmed mid-turn steer."""
+    steer_checker = getattr(store, "has_delivered_live_steer", None)
+    live_steered = False
+    if callable(steer_checker):
+        try:
+            live_steered = bool(steer_checker(session_id, turn_id))
+        except (OSError, ValueError):
+            live_steered = False
+    if not live_steered:
+        return ""
+    if built.get("classification") == "no_typed_host_result":
+        raw_visible = str(response.get("message") or "").strip()
+        return raw_visible if _is_safe_visible_steered_answer(raw_visible) else ""
+    if managed_answer and _is_safe_visible_steered_answer(managed_answer):
+        return managed_answer
+    return ""
+
+
 class _GuardOwnerProtocol(Protocol):
     _launch_guard: Callable[[], AbstractContextManager[None]] | None
 
@@ -1021,6 +1084,15 @@ def execute_steward_turn(
             next_action = built.get("next_action")
             if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
                 stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
+            if kind == "wait" and not stopped_answer:
+                stopped_answer = _resolve_live_steered_wait_answer(
+                    host.store,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    built=built,
+                    response=response,
+                    managed_answer=managed_answer,
+                )
             stop_answers[(built["turn_key"], kind)] = (stopped_answer, read_only)
         return built
 

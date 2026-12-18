@@ -1272,9 +1272,21 @@ def _extract_turn_response_markdown(response: object) -> str:
     """
     from ...chat import CHAT_AGENT_RESPONSE_SCHEMA_VERSION
 
+    def _clean_response_mapping(payload: Mapping[str, Any]) -> str:
+        message = payload.get("message")
+        extracted = str(message).strip() if isinstance(message, str) else ""
+        if not extracted:
+            return ""
+        native_loopx = payload.get("native_loopx")
+        if isinstance(native_loopx, Mapping):
+            from ...capabilities.native_chat.turn_feedback import incomplete_turn_feedback
+
+            if extracted == incomplete_turn_feedback(native_loopx).strip():
+                return ""
+        return extracted
+
     if isinstance(response, Mapping):
-        message = response.get("message")
-        return str(message).strip() if isinstance(message, str) else ""
+        return _clean_response_mapping(response)
     text = str(response or "").strip()
     if text.startswith("{") and CHAT_AGENT_RESPONSE_SCHEMA_VERSION in text:
         parsed: object = None
@@ -1289,8 +1301,7 @@ def _extract_turn_response_markdown(response: object) -> str:
             isinstance(parsed, Mapping)
             and parsed.get("schema_version") == CHAT_AGENT_RESPONSE_SCHEMA_VERSION
         ):
-            message = parsed.get("message")
-            return str(message).strip() if isinstance(message, str) else ""
+            return _clean_response_mapping(parsed)
     return text
 
 
