@@ -85,8 +85,10 @@ async function makeControllerHarness(dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-
     title: string;
     status?: string;
     clientRequestId?: string;
+    returnRoute?: Record<string, unknown>;
+    createdAt?: string;
   }) => {
-    const now = new Date().toISOString();
+    const now = opts.createdAt ?? new Date().toISOString();
     store.db
       .prepare(
         `INSERT INTO steward_tasks (
@@ -107,7 +109,7 @@ async function makeControllerHarness(dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-
         JSON.stringify({ mode: 'shared', path: cwd, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null }),
         opts.workerThreadId,
         opts.status ?? 'running',
-        JSON.stringify({ goalId: opts.goalId, parentThreadId: opts.parentThreadId }),
+        JSON.stringify(opts.returnRoute ?? { goalId: opts.goalId, parentThreadId: opts.parentThreadId }),
         opts.goalId,
         opts.parentThreadId,
         opts.clientRequestId ?? opts.taskId,
@@ -2535,6 +2537,101 @@ test('CLI supports --todo-id target filtering and multi-value --event-kind queri
     assert.equal(invalidKind.receipt.status, 'scope_rejected');
     assert.equal(invalidKind.receipt.reason_code, 'missing_scope');
     assert.equal(invalidKind.receipt.provider_call_count, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('gatedRetrievalHints isolates workers hints across sibling parents, Goal instance rebuilds, and worker thread takeovers', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main-a', 'goal-shared', 'Goal Main A');
+    h.bindGoalMain('main-b', 'goal-shared', 'Goal Main B');
+    h.loopx.bindings.update('main-a', { goalInstanceId: 'inst-1' });
+    h.loopx.bindings.update('main-b', { goalInstanceId: 'inst-1' });
+    createThreadRow(h.store, 'shared-worker', h.cwd, 'shared-worker');
+
+    // Only B has a failed child task on inst-1 with an explicit main_conversation route.
+    h.registerWorkerTask({
+      taskId: 'task-b-failed',
+      goalId: 'goal-shared',
+      parentThreadId: 'main-b',
+      workerThreadId: 'shared-worker',
+      title: 'shared-worker',
+      status: 'failed',
+      createdAt: '2026-12-17T01:00:00.000Z',
+      returnRoute: {
+        channel: 'main_conversation',
+        originId: 'main-b',
+        goalId: 'goal-shared',
+        goalInstanceId: 'inst-1',
+        parentThreadId: 'main-b',
+      },
+    });
+    appendTurnEvents(h.store, 'shared-worker', 'turn-err-b', {
+      ask: 'Run failing check',
+      turnError: 'failed inside B task',
+    });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'off' });
+    const offContextA = await h.loopx.context('main-a');
+    const offContextB = await h.loopx.context('main-b');
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'gated' });
+
+    // 1. Sibling Goal conversation A (same goalId + goalInstanceId) receives no workers hint and no locate bindings.
+    assert.equal(await h.loopx.context('main-a'), offContextA);
+    const locateA = await h.runMainCli('main-a', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateA.receipt.status, 'empty');
+    assert.equal(locateA.receipt.reason_code, 'target_not_found');
+
+    // Meanwhile B receives the gated workers hint and resolves the worker binding.
+    const gatedContextB = await h.loopx.context('main-b');
+    assert.match(gatedContextB, /--scope workers --execute/);
+    const locateB = await h.runMainCli('main-b', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateB.receipt.status, 'completed');
+    assert.deepEqual(locateB.context.bindings?.map((b) => b.target_agent_id), ['shared-worker']);
+
+    // 2. Rebinding B to a rebuilt instance invalidates both the hint and --scope workers locate.
+    h.loopx.bindings.update('main-b', { goalInstanceId: 'inst-2' });
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'off' });
+    const offContextBInst2 = await h.loopx.context('main-b');
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'gated' });
+    assert.equal(await h.loopx.context('main-b'), offContextBInst2);
+    const locateBRebuilt = await h.runMainCli('main-b', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateBRebuilt.receipt.status, 'empty');
+    assert.equal(locateBRebuilt.receipt.reason_code, 'target_not_found');
+
+    // 3. Restoring B to inst-1 recovers the hint/binding, then a newer task taking over shared-worker under A drops B's stale hint.
+    h.loopx.bindings.update('main-b', { goalInstanceId: 'inst-1' });
+    assert.match(await h.loopx.context('main-b'), /--scope workers --execute/);
+
+    h.registerWorkerTask({
+      taskId: 'task-a-takeover',
+      goalId: 'goal-shared',
+      parentThreadId: 'main-a',
+      workerThreadId: 'shared-worker',
+      title: 'shared-worker-takeover',
+      status: 'running',
+      createdAt: '2026-12-17T02:00:00.000Z',
+      returnRoute: {
+        channel: 'main_conversation',
+        originId: 'main-a',
+        goalId: 'goal-shared',
+        goalInstanceId: 'inst-1',
+        parentThreadId: 'main-a',
+      },
+    });
+    assert.equal(await h.loopx.context('main-b'), offContextB);
+    const locateBAfterTakeover = await h.runMainCli('main-b', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateBAfterTakeover.receipt.status, 'empty');
+    assert.equal(locateBAfterTakeover.receipt.reason_code, 'target_not_found');
+
+    // A now owns the latest task on shared-worker (which still carries turn-err-b in its thread events).
+    assert.match(await h.loopx.context('main-a'), /--scope workers --execute/);
+    const locateAAfterTakeover = await h.runMainCli('main-a', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateAAfterTakeover.receipt.status, 'completed');
+    assert.deepEqual(locateAAfterTakeover.context.bindings?.map((b) => b.target_agent_id), ['shared-worker']);
   } finally {
     await h.close();
   }

@@ -9,6 +9,7 @@ import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 import type { LoopxBinding } from './adapters/loopx/binding.js';
 import type { GoalContextRetrievalHints } from './adapters/loopx/context.js';
+import { queryScopedStewardChildren } from './steward-dispatch.js';
 import {
   DisabledSessionRetrievalProvider,
   isWorkerSessionRetrievalEnabled,
@@ -281,17 +282,23 @@ export class ContextReferences {
       }
     }
 
+    const scopedTaskIds = [
+      ...queryScopedStewardChildren(this.store.db, {
+        goalId: binding.goalId,
+        parentThreadId: owner,
+        goalInstanceId: binding.goalInstanceId ?? null,
+      }).taskIds,
+    ];
+
     let workers = false;
-    const hasStewardTasks = Boolean(
-      this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='steward_tasks'").get(),
-    );
-    if (hasStewardTasks) {
+    if (scopedTaskIds.length > 0) {
+      const placeholders = scopedTaskIds.map(() => '?').join(', ');
       workers = Boolean(
         this.store.db
           .prepare(
             `SELECT 1 FROM steward_tasks st
-             WHERE st.thread_id IS NOT NULL AND st.thread_id != :owner
-               AND (st.parent_thread_id = :owner OR st.parent_goal_id = :goalId)
+             WHERE st.id IN (${placeholders})
+               AND st.thread_id IS NOT NULL AND st.thread_id != ?
                AND (
                  st.status IN ('failed', 'cancelled', 'user_intervened')
                  OR (st.error_message IS NOT NULL AND TRIM(st.error_message) != '')
@@ -319,7 +326,7 @@ export class ContextReferences {
                )
              LIMIT 1`,
           )
-          .get({ owner, goalId: binding.goalId }),
+          .get(...scopedTaskIds, owner),
       );
     }
 
