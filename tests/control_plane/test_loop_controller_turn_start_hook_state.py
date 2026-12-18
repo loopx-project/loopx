@@ -293,7 +293,7 @@ def test_registered_watch_wait_allows_turn_start_hook_local_state_only_with_unsp
         "status": "stopped",
         "result_kind": "wait",
         "quota_slot_spend_count": 0,
-        "host": {"kind": "ark-managed-agent", "executable": "built-in"},
+        "host": {"kind": "codex-app-server", "executable": "built-in"},
         "scheduler": {"completed": False},
         "receipt": receipt,
         "effects": {
@@ -334,7 +334,7 @@ def test_registered_watch_wait_allows_turn_start_hook_local_state_only_with_unsp
             },
         },
     }
-    watch_obs = {"source": watch_source, "host": "ark-managed-agent", "journal": journal_obs}
+    watch_obs = {"source": watch_source, "host": "codex-app-server", "journal": journal_obs}
     actor = {"goal_id": goal_id, "agent_id": agent_id}
     assert scheduled_turn_followups(
         guard, [ScheduledTurnCheck(execution, watch_observation=watch_obs)], actor=actor
@@ -347,7 +347,7 @@ def test_registered_watch_wait_allows_turn_start_hook_local_state_only_with_unsp
         ) == [{"next_window": True}]
 
     refused = [
-        ScheduledTurnCheck(execution, watch_observation={"source": watch_source, "host": "ark-managed-agent"}),
+        ScheduledTurnCheck(execution, watch_observation={"source": watch_source, "host": "codex-app-server"}),
         ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch(mutated=False)}, watch_observation=watch_obs),
         ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows([True, None])}, watch_observation=watch_obs),
         ScheduledTurnCheck({**execution, "turn_start_capability_hook_dispatch": _hook_dispatch_rows([None, True])}, watch_observation=watch_obs),

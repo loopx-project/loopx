@@ -449,7 +449,6 @@ def build_steward_turn_prompt(
     report_context: str,
     steward_actions_state: dict[str, object] | None = None,
     deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
-    remote_only_sandbox: bool | None = None,
 ) -> str:
     """Assemble the complete model prompt with portfolio context, reminders, and task criteria."""
     from ...control_plane.turn_driver.host_candidate import render_prompt
@@ -484,24 +483,11 @@ def build_steward_turn_prompt(
             )
         ) + report_context
     else:
-        from ...control_plane.turn_driver.ark_ma_turn_host import (
-            ARK_MA_HOST_KIND,
-            ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION,
-        )
-
-        is_ark_ma_host = str(request.get("host") or "") == ARK_MA_HOST_KIND
-        remote_ma_host = (
-            remote_only_sandbox
-            if remote_only_sandbox is not None
-            else is_ark_ma_host
-        )
         prompt = str(
             render_prompt(
                 authority,
                 allow_completion=not governance_work and bool(managed_turn_active or steward_advancement),
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
-                inline_provenance_note=remote_ma_host,
-                detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION if remote_ma_host else None,
             )
         )
         if not single_goal_managed:

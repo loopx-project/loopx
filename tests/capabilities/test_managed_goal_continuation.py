@@ -20,7 +20,7 @@ def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeyp
     for endpoint, adapter, host in [
         ("codex", "codex_app_server", "codex-app-server"),
         ("pi", "oar_runtime", "oar"), ("opencode", "oar_runtime", "oar"),
-        ("agy-cli", "oar_runtime", "oar"), ("ark-managed-agent", "ark_managed_agent", "ark-managed-agent"),
+        ("agy-cli", "oar_runtime", "oar"),
     ]:
         session = {"agent_id": endpoint, "executor_endpoint_id": endpoint, "adapter_kind": adapter}
         facts = continuation._bound_continuation_decision(Mock(), actor=actor, session=session,

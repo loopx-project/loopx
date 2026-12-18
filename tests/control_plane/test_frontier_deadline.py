@@ -21,9 +21,6 @@ def _recheck(payload, monkeypatch):
         SchedulerArbitration,
         SchedulerDisposition,
     )
-    from loopx.control_plane.scheduler.execution_context import (
-        scheduler_execution_context_for_runtime_profile,
-    )
 
     monkeypatch.setattr(scheduler_hint, "now_utc", lambda: NOW)
     hint = scheduler_hint.build_scheduler_hint(
@@ -31,9 +28,11 @@ def _recheck(payload, monkeypatch):
         arbitration=SchedulerArbitration(
             SchedulerDisposition.QUIET_WAIT, "quiet_wait", "quiet_wait"
         ),
-        scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
-            "ark_managed_agent_goal"
-        ),
+        scheduler_execution_context={
+            "host_surface": "generic_cli",
+            "scheduler_owner": "goal_runtime",
+            "execution_mode": "interactive",
+        },
         include_detail=True,
     )
     return hint["cold_path_detail"].get("frontier_recheck")
@@ -192,7 +191,8 @@ def test_installed_cli_keeps_full_source_deadline_after_compaction(tmp_path, mon
     before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a")
     child = subprocess.run([sys.executable, "-m", "loopx.cli", "--format", "json", "--registry", str(registry),
         "quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
-        "--runtime-profile", "ark_managed_agent_goal", "--include-detail", "scheduler",
+        "--host-surface", "generic_cli", "--scheduler-owner", "goal_runtime",
+        "--execution-mode", "interactive", "--include-detail", "scheduler",
         "--context-delivery", "off"],
         capture_output=True, text=True, timeout=60)
     assert child.returncode == 0, child.stdout or child.stderr

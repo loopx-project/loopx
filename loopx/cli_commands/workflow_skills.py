@@ -49,7 +49,6 @@ def register_workflow_skills_command(
     parser.add_argument(
         "--host-surface",
         choices=[
-            "ark-managed-agent",
             "deepseek-harness-native",
             "agy",
             "antigravity-app",
