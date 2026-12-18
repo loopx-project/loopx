@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { realPath } from '../../workdirs.js';
 import { compactGoalText } from './goal-title.js';
 import { coreUrl } from './proxy.js';
+import { canonicalLoopxSessionEnvironment } from './session-env.js';
 import type { LoopxCli } from './status.js';
 
 /** The core refused or failed; `status` is the core's own, `code` its error_code when it gave one. */
@@ -144,6 +145,43 @@ export interface JoinCoreBindingResult {
   threadId: string;
   agentId: string;
   reason?: string;
+}
+
+/** The part of a confirmed Core binding a conversation keeps. */
+export function laneOf(result: JoinCoreBindingResult): Omit<JoinCoreBindingResult, 'hostSurface' | 'threadId'> {
+  const { status, agentId, reason } = result;
+  return { status, agentId, ...(reason ? { reason } : {}) };
+}
+
+/** Canonical identity for a registry used by persisted Core-scoped state. */
+export function coreRegistryIdentity(cli: Pick<LoopxCli, 'registry' | 'cwd'>): string {
+  const registry = cli.registry ?? '';
+  if (!registry) return '';
+  const absolute = isAbsolute(registry) ? registry : resolve(cli.cwd ?? process.cwd(), registry);
+  try { return realpathSync(absolute); }
+  catch { return resolve(absolute); }
+}
+
+function sameRegistryPath(left: string, leftCwd: string | undefined, right: string, rightCwd: string | undefined): boolean {
+  // The shim resolves a relative registry after its own `cd`; without the
+  // corresponding base we cannot prove that both sides name the same Core.
+  if ((!isAbsolute(left) && !leftCwd) || (!isAbsolute(right) && !rightCwd)) return false;
+  return coreRegistryIdentity({ registry: left, cwd: leftCwd })
+    === coreRegistryIdentity({ registry: right, cwd: rightCwd });
+}
+
+/** Whether `loopx` on a hosted session's PATH reaches the same Core registry as the service. */
+export function sessionCoreCli(
+  cli: LoopxCli, env: NodeJS.ProcessEnv = process.env, daemonCwd: string = process.cwd(),
+): boolean {
+  const session = canonicalLoopxSessionEnvironment(env, daemonCwd);
+  const command = session.LOOPX_WORKBENCH_LOOPX_CMD?.trim() ?? '';
+  const registry = session.LOOPX_WORKBENCH_LOOPX_REGISTRY;
+  // The shim refuses a bare `loopx` because it would select itself and then falls
+  // through to another install on PATH. Do not advertise Core-only commands in that case.
+  if (!command || command.split(/\s+/, 1)[0] === 'loopx' || !registry || !cli.registry) return false;
+  const cliCwd = cli.cwd ? (isAbsolute(cli.cwd) ? cli.cwd : resolve(daemonCwd, cli.cwd)) : undefined;
+  return sameRegistryPath(registry, session.LOOPX_WORKBENCH_LOOPX_CWD, cli.registry, cliCwd);
 }
 
 /** Only Core can verify the binding in both registries. A failed bind leaves the local chat usable. */

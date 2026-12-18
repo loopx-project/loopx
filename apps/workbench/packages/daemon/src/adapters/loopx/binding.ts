@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import type { HandoffCheckpoint } from './handoff-core.js';
 import type { PermissionMode } from '../types.js';
+import type { JoinCoreBindingResult } from './core.js';
 
 /** What a Goal conversation may do. Only an explicit user selection grants full access. */
 export const LOOPX_PERMISSIONS = ['read_only', 'workspace_auto', 'full_access'] as const;
@@ -59,7 +60,15 @@ export interface LoopxBinding {
   nativeHistory?: boolean;
   /** Read projection only. Null means absent from a complete Core attachment scan. */
   attachedAgentId?: string | null;
+  /** Core's record of this conversation as an Agent lane of its Goal. Set once Core confirms it. */
+  coreBinding?: CoreLaneBinding;
+  /** Registry identity of the Core that confirmed `coreBinding`. Absent on legacy entries. */
+  coreRegistry?: string;
+  /** Goal/Agent/workspace/permission version covered by `coreBinding`. */
+  coreBindingVersion?: string;
 }
+
+export type CoreLaneBinding = Omit<JoinCoreBindingResult, 'hostSurface' | 'threadId'>;
 
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
 export class LoopxBindings {

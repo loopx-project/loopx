@@ -32,9 +32,13 @@ def _legacy_dashboard_dir(repo_root: Path = ROOT) -> Path:
     return repo_root / LEGACY_DASHBOARD_CANDIDATES[-1]
 
 
-# The second run starts the Goal with a picture, the way the composer sends one.
-@pytest.mark.parametrize("with_picture", [False, True])
-def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch, with_picture):
+def _run_packaged_journey(tmp_path, monkeypatch, *, with_picture: bool, shared: bool):
+    """Drive the packaged Workbench against a real Core.
+
+    A project registry names its own runtime root. The shared registry lives in the selected
+    default runtime root, which is where Core's `chat --global-registry` reads it, as the
+    Workbench's resident Core does.
+    """
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     home = tmp_path / "home"
     home.mkdir()
@@ -43,7 +47,7 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     project = tmp_path / "project"
     project.mkdir()
-    runtime = tmp_path / "runtime"
+    runtime = home / ".loopx" if shared else tmp_path / "runtime"
     configuration = runtime / "machine/configuration.json"
     configuration.parent.mkdir(parents=True)
     configuration.write_text(json.dumps({
@@ -52,17 +56,22 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
             "canonical_creation": True, "new_goal_handoff_mode": "hard_lease",
         }},
     }))
-    registry = tmp_path / "registry.json"
-    registry.write_text(json.dumps({"schema_version": 1, "common_runtime_root": str(runtime), "goals": []}))
+    registry = runtime / ("registry.global.json" if shared else "registry.json")
+    registry.write_text(json.dumps({
+        "schema_version": 1, "common_runtime_root": str(runtime), "goals": [],
+        **({"registry_role": "global-local"} if shared else {}),
+    }))
     with socket.socket() as listener:
         listener.bind(("localhost", 0))
         port = listener.getsockname()[1]
-    command = [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--runtime-root", str(runtime)]
+    command = [sys.executable, "-m", "loopx.cli"]
+    command += ["--registry", str(registry), "--runtime-root", str(runtime)] if not shared else []
     # Only Workbench's prebuilt UI is visited; Core serves its real API from the CLI.
     core_log = tmp_path / "core.log"
     with core_log.open("w+") as log:
         core = subprocess.Popen(command + [
-            "chat", "--host", "localhost", "--port", str(port), "--no-open",
+            "chat", *(["--global-registry"] if shared else []),
+            "--host", "localhost", "--port", str(port), "--no-open",
             "--scan-path", str(project), "--scan-root", str(project),
             "--project-workspace-grant", "workspace_read",
             "--assets-dir", str(_legacy_dashboard_dir(ROOT)),
@@ -96,6 +105,7 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
             assert report["completedResults"] == 2
             assert report["interruptedTurns"] == 1
             print(json.dumps(report))
+            return report, registry, project
         finally:
             core.terminate()
             try:
@@ -104,3 +114,22 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
                 core.kill()
                 core.wait(timeout=5)
             restart_effect_runtime(wait_for_exit=True)
+
+
+# The second run starts the Goal with a picture, the way the composer sends one.
+@pytest.mark.parametrize("with_picture", [False, True])
+def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch, with_picture):
+    _run_packaged_journey(tmp_path, monkeypatch, with_picture=with_picture, shared=False)
+
+
+def test_goal_created_through_the_shared_registry_gets_its_project_route(tmp_path, monkeypatch):
+    report, shared, project = _run_packaged_journey(tmp_path, monkeypatch, with_picture=False, shared=True)
+    goal_id = report["goalId"]
+    project_registry = project / ".loopx" / "registry.json"
+    projected = next(goal for goal in json.loads(shared.read_text())["goals"] if goal["id"] == goal_id)
+    assert projected["source_registry"] == str(project_registry.resolve())
+    source = next(goal for goal in json.loads(project_registry.read_text())["goals"] if goal["id"] == goal_id)
+    assert "source_registry" not in source
+    # The conversation that does the Goal's work is recorded in Core as its Agent lane.
+    assert [(binding["host_surface"], binding["thread_id"], binding["agent_id"])
+            for binding in source["coordination"]["thread_agent_bindings"]] == [("workbench", report["threadId"], "codex")]

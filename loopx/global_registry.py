@@ -480,6 +480,8 @@ def _sync_project_registry_to_global_once(
     goal_id: str | None = None,
     dry_run: bool = False,
     allow_route_replacement: bool = False,
+    expected_runtime_root: str | None = None,
+    expected_project: Path | None = None,
     _global_registry_lock_held: bool = False,
     _expected_global_registry: Path | None = None,
     _lock_write_denied: OSError | None = None,
@@ -487,6 +489,29 @@ def _sync_project_registry_to_global_once(
     registry_path, project_registry, runtime_root, global_path = _load_sync_route(
         registry_path, runtime_root_override
     )
+    if expected_runtime_root is not None:
+        # Validate the exact snapshot this sync will merge. The publication
+        # transaction has already ended by the time the global lock is taken,
+        # so checking only its earlier payload leaves a runtime-switch window.
+        expected_runtime = Path(expected_runtime_root).expanduser().resolve()
+        source_runtime = resolve_runtime_root(
+            project_registry, None, registry_path=registry_path
+        ).resolve()
+        if source_runtime != expected_runtime:
+            raise ValueError(
+                f"{goal_id or 'Goal route'}: project registry now routes its Goals to "
+                f"{source_runtime}, not {expected_runtime}"
+            )
+        if expected_project is not None and goal_id:
+            source_goal = next(
+                (goal for goal in registry_goals(project_registry) if str(goal.get("id")) == goal_id),
+                None,
+            )
+            source_repo = str((source_goal or {}).get("repo") or "")
+            if not source_repo or Path(source_repo).expanduser().resolve() != expected_project.expanduser().resolve():
+                raise ValueError(
+                    f"{goal_id}: project registry no longer keeps this Goal in {expected_project}"
+                )
     if (
         _expected_global_registry is not None
         and global_path.absolute() != _expected_global_registry.absolute()
@@ -645,6 +670,8 @@ def sync_project_registry_to_global(
     goal_id: str | None = None,
     dry_run: bool = False,
     allow_route_replacement: bool = False,
+    expected_runtime_root: str | None = None,
+    expected_project: Path | None = None,
     _global_registry_lock_held: bool = False,
 ) -> dict[str, object]:
     """Sync a fresh source snapshot while holding the target registry lock."""
@@ -656,6 +683,8 @@ def sync_project_registry_to_global(
             goal_id=goal_id,
             dry_run=dry_run,
             allow_route_replacement=allow_route_replacement,
+            expected_runtime_root=expected_runtime_root,
+            expected_project=expected_project,
             _global_registry_lock_held=_global_registry_lock_held,
         )
 
@@ -675,6 +704,8 @@ def sync_project_registry_to_global(
             goal_id=goal_id,
             dry_run=False,
             allow_route_replacement=allow_route_replacement,
+            expected_runtime_root=expected_runtime_root,
+            expected_project=expected_project,
             _global_registry_lock_held=False,
         )
     with ExitStack() as lock:
@@ -696,6 +727,8 @@ def sync_project_registry_to_global(
             goal_id=goal_id,
             dry_run=False,
             allow_route_replacement=allow_route_replacement,
+            expected_runtime_root=expected_runtime_root,
+            expected_project=expected_project,
             _global_registry_lock_held=lock_write_denied is None,
             _expected_global_registry=target_registry,
             _lock_write_denied=lock_write_denied,
