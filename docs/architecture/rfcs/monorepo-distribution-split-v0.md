@@ -720,7 +720,9 @@ Omit the probe on new Turns to disable this path.
 
 For a protected dispatch, a private Todo locator points to the original
 journal before prompting. Starting a new Turn for that Todo, even without
-the probe, cannot bypass an in-progress journal. If a tool already wrote an
+the probe, cannot bypass an in-progress journal or a failed Turn with a
+dispatch capture. A rejected result can still have effects. Reconcile that
+dispatch using the original Turn key. If a tool already wrote an
 artifact or a surviving child writes after interruption, preserve the original
 Turn for reconciliation. Blocking a retry neither accepts the Todo nor spends
 a quota slot. This guard covers newly indexed dispatches only.

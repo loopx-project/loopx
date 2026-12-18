@@ -182,12 +182,17 @@ def check_pending_codex_dispatch(
         if digest == path.stem:
             return  # Same-key continuation stays with the existing recovery owner.
         prior = load_turn_journal(path.with_name(f"{digest}.json"))
-        if (prior is None or prior.get("turn_key") != f"sha256:{digest}"
-                or prior.get("status") not in {"committed", "stopped", "failed"}):
-            raise ValueError(
-                f"Unsettled Codex dispatch for this Todo. Reconcile the original Turn "
-                f"with --resume-turn-key sha256:{digest} before starting another."
-            )
+        if prior is not None and prior.get("turn_key") == f"sha256:{digest}":
+            if prior.get("status") in {"committed", "stopped"}:
+                return
+            # A failed result contract says nothing about effects of a dispatched
+            # prompt. Only the original Turn can reconcile its private capture.
+            if prior.get("status") == "failed" and "host_dispatch_capture" not in prior:
+                return
+        raise ValueError(
+            f"Unsettled Codex dispatch for this Todo. Reconcile the original Turn "
+            f"with --resume-turn-key sha256:{digest} before starting another."
+        )
 
     if not publish:
         check()

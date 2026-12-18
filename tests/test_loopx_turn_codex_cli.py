@@ -172,8 +172,13 @@ def test_unsettled_codex_dispatch_follows_todo_across_turn_keys(tmp_path):
     first.unlink()
     with pytest.raises(ValueError, match=first.stem):
         check_pending_codex_dispatch(other, plan)
-    first.write_text(json.dumps({**journal, "status": "committed"}))
-    check_pending_codex_dispatch(other, plan)
+    for status in ("failed", "stopped", "committed"):
+        first.write_text(json.dumps({**journal, "status": status}))
+        check_pending_codex_dispatch(other, plan)
+    first.write_text(json.dumps({**journal, "status": "failed", "host_dispatch_capture": {}}))
+    for publish in (False, True):
+        with pytest.raises(ValueError, match=first.stem):
+            check_pending_codex_dispatch(other, plan)
 
 
 def _session_files(runtime_root: Path) -> list[Path]:
@@ -2605,10 +2610,14 @@ print(json.dumps(dict(dispatch_sha256=hashlib.sha256(data).hexdigest(),
         "--timeout-seconds", "18", "--no-global-sync", "--execute",
     ]
 
-    def invoke(*extra):
+    def invoke(*extra, with_probe=True):
+        command = [*args, *extra]
+        if not with_probe:
+            index = command.index("--host-recovery-command-json")
+            del command[index:index + 2]
         output = io.StringIO()
         with redirect_stdout(output):
-            code = cli_main([*args, *extra])
+            code = cli_main(command)
         return code, json.loads(output.getvalue())
 
     code, first = invoke()
@@ -2638,3 +2647,22 @@ print(json.dumps(dict(dispatch_sha256=hashlib.sha256(data).hexdigest(),
     else:
         assert original["status"] == "in_progress"
     assert len(log.read_text().splitlines()) == 1
+
+    if failure == "contract":
+        # A fresh scheduler pass must not bypass the refused retry, even
+        # when it no longer supplies a recovery command.
+        checked.unlink()
+        turns = runtime / "goals" / "loopx-turn-fixture" / "turns"
+        locator, = turns.glob("*.codex-dispatch")
+        for with_probe in (True, False):
+            code, fresh = invoke(with_probe=with_probe)
+            assert effect.read_text() == "X"
+            assert code != 0 and original["turn_key"] in fresh["error"], fresh
+            assert not checked.exists()
+            assert len(log.read_text().splitlines()) == 1
+            assert len(list(turns.glob("*.json"))) == 1
+            assert _turn_journal(runtime) == original
+            assert locator.read_text() == original["turn_key"].removeprefix("sha256:")
+            index = turns.parent / "runs" / "index.jsonl"
+            rows = [json.loads(line) for line in index.read_text().splitlines()] if index.exists() else []
+            assert not any(row.get("classification") == "quota_slot_spent" for row in rows)
