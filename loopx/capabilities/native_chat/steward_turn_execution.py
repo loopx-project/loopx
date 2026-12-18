@@ -1,7 +1,7 @@
 """Execution orchestration for native Steward Turn workers."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from functools import partial
 import json
@@ -87,65 +87,6 @@ def _resolve_turn_selection_recovery(
         if selection_recovery is None:
             raise ValueError("the original admission probe has no canonical journal")
     return original, selection_recovery
-
-
-def _remediation_raw_reply_matches_turn(
-    raw_message: str,
-    *,
-    expected_turn_key: str,
-    allow_completion: bool = False,
-) -> str | None:
-    from ...control_plane.turn_driver.host_candidate import (
-        ACCEPTED_RESULT_KINDS,
-        parse_model_json,
-    )
-
-    raw_candidate = parse_model_json(raw_message)
-    if raw_candidate is None:
-        return None
-    if "turn_key" in raw_candidate and raw_candidate.get("turn_key") != expected_turn_key:
-        return None
-    accepted_kinds = ACCEPTED_RESULT_KINDS | ({"validated_completion"} if allow_completion else set())
-    raw_kind = raw_candidate.get("result_kind")
-    if not isinstance(raw_kind, str):
-        return None
-    normalized_kind = raw_kind.strip()
-    if normalized_kind not in accepted_kinds:
-        return None
-    return normalized_kind
-
-
-def _build_queued_operator_yield_notice(
-    store: object,
-    session_id: str,
-) -> str | None:
-    """Build a public-safe yield advisory when interactive input waits behind an autonomous turn."""
-    queued_fn = getattr(store, "queued_turns", None)
-    if not callable(queued_fn):
-        return None
-    try:
-        queued = queued_fn(session_id)
-    except (KeyError, OSError, RuntimeError, ValueError, TypeError):
-        return None
-    if not isinstance(queued, Sequence) or isinstance(queued, (str, bytes)):
-        return None
-    waiting = [
-        row
-        for row in queued
-        if isinstance(row, Mapping)
-        and str(row.get("origin") or "").strip() != "native_loopx"
-    ]
-    if not waiting:
-        return None
-    head_id = str(waiting[0].get("turn_id") or "").strip()[:8] or "pending"
-    tail_id = str(waiting[-1].get("turn_id") or "").strip()[:8] or "pending"
-    return (
-        f"[LoopX Runtime Notice] {len(waiting)} queued operator message(s) "
-        f"(queue_head={head_id}, queue_tail={tail_id}) are waiting behind this autonomous turn. "
-        "Finish or checkpoint your current atomic step cleanly within your admitted write scope "
-        "and return your structured turn result now so "
-        "the queued operator input can run promptly."
-    )
 
 
 def _finalize_candidate_and_build_result(
@@ -677,12 +618,7 @@ def execute_steward_turn(
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
         current(None)
-        authority = as_mapping(
-            extract_turn_authority(
-                native_request,
-                allow_local_capture_reader=True,
-            )
-        )
+        authority = as_mapping(extract_turn_authority(native_request))
         # The checked envelope can select governance even on an ordinary managed
         # submission. Only the core replan validator owns this Todo-less result.
         dispatch_work_lane = bool(
