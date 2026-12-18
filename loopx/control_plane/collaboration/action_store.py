@@ -38,6 +38,7 @@ from .action_store_common import (
     store_idempotency,
     store_proposals,
 )
+from ..runtime.file_paths import open_regular_capture, windows_extended_path
 from .operation_delivery_journal import OperationDeliveryJournal
 from ...file_lock import exclusive_file_lock
 from ...public_safe_text import OPAQUE_ID_PATTERN as _OPAQUE_ID
@@ -91,6 +92,40 @@ __all__ = [
 ]
 
 
+def _parse_action_store(text: str) -> JsonDict:
+    try:
+        payload: object = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("typed Chat action store is unreadable") from exc
+    if (
+        not is_str_dict(payload)
+        or payload.get("schema_version") != CHAT_ACTION_STORE_SCHEMA_VERSION
+    ):
+        raise ValueError("typed Chat action store has an unsupported schema")
+    if not is_str_dict(payload.get("proposals")) or not is_str_dict(
+        payload.get("idempotency")
+    ):
+        raise ValueError("typed Chat action store is malformed")
+    return payload
+
+
+def read_action_proposals(runtime_root: Path, *, goal_id: str) -> list[JsonDict]:
+    """Read one existing Chat snapshot without writer initialization."""
+    if not goal_id.strip():
+        raise ValueError("Chat action readback requires one Goal")
+    root = windows_extended_path(runtime_root).resolve()
+    path = windows_extended_path(root / "chat" / "actions" / "actions.json")
+    try:
+        if path.parent.is_symlink() or path.parent.parent.is_symlink():
+            raise ValueError("redirected action directory")
+        with os.fdopen(open_regular_capture(path), encoding="utf-8") as stream:
+            text = stream.read()
+    except (OSError, ValueError) as exc:
+        raise ValueError("LoopX Chat action receipts are unavailable") from exc
+
+    return _common.list_proposals(_parse_action_store(text), goal_id=goal_id)
+
+
 class ChatActionStore:
     """Persist typed action previews and receipts in an explicit local root."""
 
@@ -128,19 +163,10 @@ class ChatActionStore:
 
     def _read(self) -> JsonDict:
         try:
-            payload: object = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            text = self.path.read_text(encoding="utf-8")
+        except OSError as exc:
             raise ValueError("typed Chat action store is unreadable") from exc
-        if (
-            not is_str_dict(payload)
-            or payload.get("schema_version") != CHAT_ACTION_STORE_SCHEMA_VERSION
-        ):
-            raise ValueError("typed Chat action store has an unsupported schema")
-        if not is_str_dict(payload.get("proposals")) or not is_str_dict(
-            payload.get("idempotency")
-        ):
-            raise ValueError("typed Chat action store is malformed")
-        return payload
+        return _parse_action_store(text)
 
     def _write(self, payload: JsonDict) -> None:
         atomic_write_json(self.path, payload, preserve_mode=True)
@@ -463,7 +489,7 @@ class ChatActionStore:
         status: str | None = None,
     ) -> list[JsonDict]:
         return _common.list_proposals(
-            self, goal_id=goal_id, context_kind=context_kind, status=status
+            self._read(), goal_id=goal_id, context_kind=context_kind, status=status
         )
 
     def cancel(self, proposal_id: str) -> JsonDict:

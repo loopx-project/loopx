@@ -1,7 +1,7 @@
 """Queued Chat turn discovery, admission, mutation, steering, and recovery helpers."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
@@ -421,6 +421,7 @@ def create_queued_turn(
     origin: str = "external",
     external_agent_target: Mapping[str, object] | None = None,
     collaboration_request: Mapping[str, object] | None = None,
+    validate_session: Callable[[Mapping[str, object]], None] | None = None,
     max_pending: int,
     lock_fn: LockFileFn,
 ) -> tuple[dict[str, object], bool]:
@@ -491,6 +492,8 @@ def create_queued_turn(
             session = host.load_session(session_id)
             if session is None or session.get("status") == "closed":
                 raise KeyError("chat session was not found")
+            if validate_session is not None:
+                validate_session(session)
             now = datetime.now(timezone.utc)
             active_turn_id = str(session.get("active_turn_id") or "")
             filtered_candidates = [

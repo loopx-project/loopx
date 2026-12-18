@@ -117,6 +117,8 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
         assert not (package / "capabilities/native_chat" / name).exists()
     for name in ("entrypoint.py", "control_plane/collaboration/action_store.py", "control_plane/turn_driver/executor.py",
                  "control_plane/coordination/sqlite_authority_store.ts",
+                 "hosts/zcode_goal_mode/images/native-error-mobile.png",
+                 "hosts/zcode_goal_mode/images/native-quota-desktop.png",
                  "extensions/lark/extension.toml"):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
     assert not (staged / ".loopx").exists()

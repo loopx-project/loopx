@@ -23,6 +23,7 @@ from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
     private_capture_supported,
 )
+from ..hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE, UNSUPPORTED_MODEL_NEXT_ACTION, UNSUPPORTED_MODEL_SUMMARY
 from ..hosts.errors import CodexChatAgentError as CodexChatAgentError
 from ..presentation.codex_activity import CodexActivitySteps
 from . import (
@@ -272,6 +273,7 @@ def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:
         "contextWindowExceeded": ("context_window_exceeded", "Codex 上下文超过限制，本轮未完成。"),
         "unauthorized": ("unauthorized", "Codex 上游身份验证失败，本轮未完成。"),
         "badRequest": ("upstream_invalid_request", "Codex 上游拒绝了本轮请求参数。"),
+        "modelNotFound": (UNSUPPORTED_MODEL_ERROR_CODE, UNSUPPORTED_MODEL_SUMMARY),
     }
     selected = known.get(info) if isinstance(info, str) else None
     # Reuse the v2 envelope validator. A prior retry is not the terminal
@@ -303,6 +305,7 @@ def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:
                 if code == "server_overloaded"
                 else "保留原会话并核对已有结果；连接错误不证明本轮没有产生副作用，不自动重放。"
                 if code == "upstream_transport_failure"
+                else UNSUPPORTED_MODEL_NEXT_ACTION if code == UNSUPPORTED_MODEL_ERROR_CODE
                 else "在设置中核对所选模型与 Codex 账户、服务商配置是否匹配，再重试；本次请求不会自动重放。"
                 if code == "upstream_invalid_request"
                 else "请处理对应的上游限制后再继续。"

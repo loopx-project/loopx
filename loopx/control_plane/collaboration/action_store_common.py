@@ -496,7 +496,7 @@ def replay_or_reuse_preview(
 
 
 def list_proposals(
-    store: ActionStoreBackend,
+    payload: JsonDict,
     *,
     goal_id: str | None = None,
     context_kind: str | None = None,
@@ -510,7 +510,7 @@ def list_proposals(
     if status and status not in PROPOSAL_STATES:
         raise ValueError("status must be a supported typed action state")
     proposals: list[JsonDict] = []
-    for raw in store_proposals(store._read()).values():
+    for raw in store_proposals(payload).values():
         if not is_str_dict(raw) or raw.get("status") not in PROPOSAL_STATES:
             continue
         raw_context = raw.get("context")

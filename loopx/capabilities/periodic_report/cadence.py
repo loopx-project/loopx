@@ -36,8 +36,18 @@ def normalize_report_cadence(raw: object) -> dict[str, str] | None:
     allowed = {"FREQ", "BYHOUR", "BYMINUTE", "INTERVAL"}
     if fields["FREQ"] == "WEEKLY":
         allowed.add("BYDAY")
-        if fields.get("BYDAY") not in _DAYS:
-            raise ValueError("weekly report cadence requires one BYDAY, MO through SU")
+        raw_days = fields.get("BYDAY", "")
+        day_tokens = raw_days.split(",") if raw_days else []
+        if (
+            not day_tokens
+            or any(token not in _DAYS for token in day_tokens)
+            or len(set(day_tokens)) != len(day_tokens)
+        ):
+            raise ValueError(
+                "weekly report cadence requires unique BYDAY values from MO through SU"
+            )
+        ordered_days = sorted(day_tokens, key=_DAYS.index)
+        fields["BYDAY"] = ",".join(ordered_days)
     if set(fields) - allowed or fields.get("INTERVAL", "1") != "1":
         raise ValueError("local report cadence supports one daily or weekly occurrence")
     for key, maximum in (("BYHOUR", 23), ("BYMINUTE", 59)):
@@ -55,6 +65,11 @@ def normalize_report_cadence(raw: object) -> dict[str, str] | None:
 def _occurrences(schedule: dict[str, str], center: date) -> list[datetime]:
     zone = ZoneInfo(schedule["timezone"])
     fields = dict(item.split("=", 1) for item in schedule["rrule"].split(";"))
+    allowed_weekdays = (
+        {_DAYS.index(token) for token in fields["BYDAY"].split(",")}
+        if fields["FREQ"] == "WEEKLY"
+        else None
+    )
     occurrences: list[datetime] = []
     # Two previous valid weekly boundaries even across a skipped DST date,
     # and the next valid boundary. Fixed bounds avoid unbounded RRULE work.
@@ -63,7 +78,7 @@ def _occurrences(schedule: dict[str, str], center: date) -> list[datetime]:
             day = center + timedelta(days=offset)
         except OverflowError:
             continue
-        if fields["FREQ"] == "WEEKLY" and day.weekday() != _DAYS.index(fields["BYDAY"]):
+        if allowed_weekdays is not None and day.weekday() not in allowed_weekdays:
             continue
         wall = datetime.combine(day, time(int(fields["BYHOUR"]), int(fields["BYMINUTE"])))
         try:

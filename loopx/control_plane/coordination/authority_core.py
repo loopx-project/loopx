@@ -220,11 +220,16 @@ def _typescript_todo_decision(
 
     todo = snapshot.todo
     terminal = command.action in {TodoAction.COMPLETE, TodoAction.SUPERSEDE}
-    operation = "terminal" if terminal else "mutation"
+    method = "todo.terminal.decide" if terminal else "todo.mutation.decide"
+    schema_version = (
+        "loopx_coordination_todo_terminal_decision_request_v0"
+        if terminal
+        else "loopx_coordination_todo_mutation_decision_request_v0"
+    )
     payload = effect_runtime_result(
-        f"todo.{operation}.decide",
+        method,
         {
-            "schema_version": f"loopx_coordination_todo_{operation}_decision_request_v0",
+            "schema_version": schema_version,
             "command": command.action.value,
             "handoff_mode": snapshot.handoff_mode.value,
             "registered_agents": list(snapshot.registered_agents),
@@ -255,9 +260,12 @@ def _typescript_todo_decision(
             "ownership_mutation": command.ownership_mutation,
         },
     )
-    if not isinstance(payload, dict) or payload.get("schema_version") != (
-        f"loopx_coordination_todo_{operation}_decision_result_v0"
-    ):
+    result_schema_version = (
+        "loopx_coordination_todo_terminal_decision_result_v0"
+        if terminal
+        else "loopx_coordination_todo_mutation_decision_result_v0"
+    )
+    if not isinstance(payload, dict) or payload.get("schema_version") != result_schema_version:
         raise RuntimeError("TypeScript Todo lifecycle decision result shape mismatch")
     try:
         outcome = DecisionOutcome(str(payload["outcome"]))

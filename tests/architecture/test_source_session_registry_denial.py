@@ -14,6 +14,7 @@ from tests.architecture._repo_ast_cache import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIRECT_LOADER_ALLOWLIST = {
+    "loopx/extensions/lark/event_collector_routes.py",
     "loopx/runtime.py",
     "loopx/authority.py",
     "loopx/control_plane/coordination/new_goal_storage_transport.py",
@@ -130,6 +131,13 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
             callers.add(path.relative_to(REPO_ROOT).as_posix())
 
     assert callers == DIRECT_LOADER_ALLOWLIST
+    # Binding sync validates the registry before preview and verifies its own write.
+    # Keep the general runtime-compatibility check below as well.
+    routes = REPO_ROOT / "loopx/extensions/lark/event_collector_routes.py"
+    _assert_direct_loader_functions(ast.parse(routes.read_text(encoding="utf-8")), {
+        "_reconcile_lark_event_collector_route_once",
+        "_apply_route_reconcile_with_registry_sync",
+    })
     source_session_owners = {
         "loopx/control_plane/goals/goal_amendment_runtime.py",
         "loopx/control_plane/goals/source_session_registration.py",
@@ -302,3 +310,21 @@ def test_cold_snapshot_rejects_routed_source_session_registry(tmp_path: Path) ->
             tmp_path / "runtime",
             source_registry,
         )
+
+
+def test_registered_request_root_rejects_unregistered_storage(tmp_path: Path) -> None:
+    import json
+
+    from loopx.control_plane.collaboration.goal_instance_scope import registered_request_root
+
+    registry = tmp_path / "registry.json"
+    root = tmp_path / "runtime"
+    registry.write_text(json.dumps({"common_runtime_root": str(root)}), encoding="utf-8")
+    assert registered_request_root(registry, None) == root.resolve()
+    assert registered_request_root(registry, root) == root.resolve()
+    with pytest.raises(ValueError, match="runtime differs"):
+        registered_request_root(registry, tmp_path / "other")
+
+    registry.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="registered runtime root"):
+        registered_request_root(registry, root)

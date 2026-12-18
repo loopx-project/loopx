@@ -30,7 +30,7 @@ from sforge.harness.constants import get_admin_secret
 from sforge.harness.run_agent import run_agent
 from sforge.harness.task_spec import make_task_spec
 
-from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES, TASK_ENTRIES
+from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES, TASK_ENTRIES, native_goal_stop_handled
 from loopx.reasoning_effort import REASONING_EFFORTS
 from benchmark.runtime.sforge import (
     DEFAULT_TIMEOUT_SECONDS, PROFILES, SForgeWorker, profile_execution,
@@ -79,7 +79,7 @@ def _result_status(*, interrupted, started, runtime_seconds, exit_code, timed_ou
         return "launch_failed"
     if native_goal_outcome == "cancelled":
         return "cancelled"
-    if native_goal_outcome in {"failed", "usage_limited", "unknown"}:
+    if native_goal_outcome is not None and not native_goal_stop_handled(native_goal_outcome):
         return "runner_failed"
     if not execution_started or runtime_seconds <= 0 or (not timed_out and exit_code != 0):
         return "runner_failed"
@@ -636,8 +636,11 @@ def main(argv=None):
     # Observe the signal independently; never infer cancellation from output prose.
     execution = backend.execution_receipt or {}
     native = backend.native_goal_receipt or {}
-    if args.worker == "native-goal" and not native.get("native_goal_outcome"):
-        native["native_goal_outcome"] = "unknown"
+    outcome = native.get("native_goal_outcome")
+    if args.worker == "native-goal" or outcome is not None:
+        # Keep unknown wire values out of public receipts and retain partial scores.
+        if not native_goal_stop_handled(outcome) and outcome not in ("failed", "usage_limited", "cancelled"):
+            native = {**native, "native_goal_outcome": "unknown"}
     status = _result_status(interrupted=was_interrupted,
                             started=(trial / "started_at").is_file(),
                             runtime_seconds=result.runtime_seconds,

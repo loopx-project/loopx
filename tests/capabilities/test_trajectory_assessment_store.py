@@ -1567,6 +1567,34 @@ def test_human_attention_registration_discovery_and_evidence_need_no_analysis(pa
     assert not list(scope["runtime_root"].glob("benchmark/trajectory-assessments/*/jobs/*"))
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX receipt permissions and links")
+@pytest.mark.parametrize("redirect", [False, True])
+def test_attention_read_never_initializes_or_reprotects_chat_store(tmp_path, redirect):
+    from loopx.capabilities.benchmark_toolkit.trajectory_human_attention_capture import (
+        prepare_verified_loopx_human_attention,
+    )
+
+    store = ChatActionStore(tmp_path / "chat" / "actions")
+    original = store.path
+    if redirect:
+        original = store.path.with_name("other.json")
+        store.path.rename(original)
+        store.path.symlink_to(original)
+    original.chmod(0o400)
+    before = original.stat()
+    args = dict(runtime_root=tmp_path, source_root=tmp_path,
+                input_value={"scope": {"goal_id": "solver"}, "sources": []},
+                start="2026-01-01T00:00:00Z", end="2026-01-01T01:00:00Z")
+    if redirect:
+        with pytest.raises(ValueError, match="unavailable"):
+            prepare_verified_loopx_human_attention(**args)
+    else:
+        prepare_verified_loopx_human_attention(**args)
+    assert original.stat().st_mode == before.st_mode
+    assert original.stat().st_ctime_ns == before.st_ctime_ns
+    assert store.path.is_symlink() == redirect
+
+
 def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
     pack, tmp_path
 ):
@@ -1730,6 +1758,14 @@ def test_authenticated_loopx_card_decisions_capture_through_registration_cli(
         event_id="evt_spoofed_surface", surface_kind="dashboard"
     )
     stored_actions["proposals"][spoofed_operation["proposal_id"]] = spoofed_operation
+
+    # Absence on both sides is not evidence of matching deliveries.
+    incomplete = json.loads(json.dumps(stored_actions["proposals"][operation["proposal_id"]]))
+    incomplete["proposal_id"] = "proposal-missing-message"
+    incomplete["operation"]["confirmation"]["event_id"] = "evt_missing_message"
+    for side in ("confirmation", "delivery"):
+        del incomplete["operation"][side]["message_id"]
+    stored_actions["proposals"][incomplete["proposal_id"]] = incomplete
 
     incomplete_legacy = json.loads(
         json.dumps(stored_actions["proposals"][review["proposal_id"]])

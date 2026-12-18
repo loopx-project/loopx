@@ -332,6 +332,7 @@ def build_live_quota_should_run_decision(
     progress_review_context_reader: ProgressReviewContextReader | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
+    requires_separate_replan: bool = False,
     receipt_bound_replan_obligation_id: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     turn_instance_id: str | None = None,
@@ -445,6 +446,7 @@ def build_live_quota_should_run_decision(
             else operator_inbox_urgency_projector
         ),
         receipt_bound_todo_id=receipt_bound_todo_id,
+        requires_separate_replan=requires_separate_replan,
         requested_action_todo_id=requested_action_todo_id,
         retained_action_selection_todo_id=retained_action_selection_todo_id,
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,

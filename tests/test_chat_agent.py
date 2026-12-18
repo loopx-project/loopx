@@ -2895,6 +2895,36 @@ def test_typed_bad_request_error_classifies_without_leaking_prose() -> None:
     assert "不会自动重放" in error.gate["next_action"]
 
 
+@pytest.mark.parametrize("terminal_method", ["error", "turn/completed"])
+def test_typed_model_not_found_names_the_cause_without_leaking_prose(monkeypatch, tmp_path, terminal_method):
+    error = {"codexErrorInfo": "modelNotFound", "message":
+             "The 'private-account-model' model is not supported when using Codex with a ChatGPT account."}
+    classified = chat_agent._terminal_turn_error(error, "generic fallback")
+    assert classified.error_code == chat_agent.UNSUPPORTED_MODEL_ERROR_CODE
+    assert str(classified) == "执行器当前不支持会话所选的模型，本轮未完成。"
+    assert classified.gate["kind"] == "host_tool_gate"
+    assert "换一个当前账户可用的模型" in classified.gate["next_action"]
+    assert "不会自动重放" in classified.gate["next_action"]
+    assert "private-account-model" not in str(classified) + json.dumps(classified.gate)
+
+    session = chat_agent.CodexChatAgentSession(
+        process=_FakeAppServerProcess(), messages=queue.Queue(),
+        thread_id="model-fixture", work_dir=tmp_path,
+    )
+    params = {"threadId": "model-fixture", "turnId": "refused-turn"}
+    if terminal_method == "error":
+        params.update(error=error, willRetry=False)
+    else:
+        params["turn"] = {"id": "refused-turn", "status": "failed", "error": error}
+    monkeypatch.setattr(session, "_request", lambda *a, **kw: {"turn": {"id": "refused-turn"}})
+    monkeypatch.setattr(session, "_next_event", lambda **kw: {"method": terminal_method, "params": params})
+    events = []
+    with pytest.raises(chat_agent.CodexChatAgentError) as caught:
+        session.send("Answer this synthetic request.", on_event=lambda k, p: events.append((k, p)))
+    assert caught.value.error_code == chat_agent.UNSUPPORTED_MODEL_ERROR_CODE
+    assert not any(k == "answer.final" for k, _ in events)
+
+
 @pytest.mark.parametrize("retry_info", [
     "rateLimitExceeded", "serverOverloaded",
     {"responseStreamConnectionFailed": {"httpStatusCode": 429}},

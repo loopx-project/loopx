@@ -202,3 +202,45 @@ test('a failed add keeps the draft unchanged and can be retried; long lists stay
     assert.equal(await page.locator('.composer').getByTitle(remote.workdir, { exact: true }).count(), 1);
   } finally { await page.context().close(); }
 });
+
+test('roots entry picks a directory from the tree instead of typing it', async () => {
+  const name = '浏览入选项目';
+  const project = join(remoteHome, name);
+  mkdirSync(project);
+  const page = await newPage();
+  try {
+    await page.locator('.composer').getByTitle(remote.workdir, { exact: true }).click();
+    await page.getByRole('menuitem', { name: '可用目录…', exact: true }).click();
+    const roots = page.getByRole('dialog', { name: '可用目录', exact: true });
+    await roots.waitFor();
+    await roots.getByRole('button', { name: '浏览…', exact: true }).click();
+    const browse = page.getByRole('dialog', { name: '在哪个目录里工作？' });
+    await browse.waitFor();
+    await browse.getByRole('button', { name: '家目录', exact: true }).click();
+    await browse.getByRole('button', { name, exact: true }).click();
+    await browse.getByRole('button', { name: '添加并使用', exact: true }).click();
+    await roots.waitFor({ state: 'detached' });
+    assert.ok((await (await api(remote, '/api/config')).json()).workdirs.includes(project));
+  } finally { await page.context().close(); }
+});
+
+test('with no configured roots the picker opens on the home directory', async () => {
+  const context = await browser.newContext({ viewport: { width: 1400, height: 900 }, colorScheme: 'light' });
+  await context.addInitScript(() => localStorage.setItem('calli.host', 'devbox'));
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  // The remote machine's config is answered with no roots; the tree must still open on home.
+  await page.route('**/hosts/devbox/proxy/config', async (route) => {
+    const response = await route.fetch();
+    const config = await response.json();
+    await route.fulfill({ response, json: { ...config, workdirs: [], roots: [], scratch: false } });
+  });
+  try {
+    await openUi(page, hub);
+    await page.locator('.topbar-sub', { hasText: 'devbox' }).waitFor();
+    await page.locator('.composer').getByRole('button', { name: /选择项目|不在项目中/ }).click();
+    await page.getByRole('menuitem', { name: '打开其他目录…' }).click();
+    const dialog = page.getByRole('dialog', { name: '在哪个目录里工作？' });
+    await dialog.getByText('remote-home', { exact: true }).waitFor();
+  } finally { await context.close(); }
+});

@@ -942,7 +942,8 @@ def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
     monkeypatch.setattr(monitor, "_release", lambda *_a, **_kw: None)
     monkeypatch.setattr(steward_monitor, "native_command", fake_native_command)
     open_todos[-1] = {
-        "todo_id": "followup-1", "target_key": f"{FOLLOWUP_TARGET_PREFIX}todo-sig-1", "status": "open", "note": ""
+        "todo_id": "followup-1", "target_key": f"{FOLLOWUP_TARGET_PREFIX}todo-sig-1", "status": "open", "note": "",
+        "task_class": "advancement_task", "claimed_by": actor["agent_id"], "unblocks_todo_id": "todo-sig-1",
     }
     assert monitor._rearm_exhausted_followup_if_needed(actor, todo, "poll-seam-1") is True
     assert any("--note" in cmd and "rearm-followup:poll-seam-1" in cmd for cmd in seen_rearm_cmds)

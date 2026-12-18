@@ -119,7 +119,7 @@ def test_host_runner_classifies_chat_agent_errors_and_persists_journal_readback(
 
     from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from loopx.chat.oar_chat_adapter import OarChatAdapter
-    from loopx.chat_agent import CodexChatTimeoutError
+    from loopx.chat.agent import CodexChatTimeoutError
     from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaClientError
     from loopx.control_plane.turn_driver.executor import _host_result_stage, _run_host_runner
     from loopx.control_plane.turn_driver.journal_store import (

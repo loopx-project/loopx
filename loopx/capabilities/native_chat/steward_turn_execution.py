@@ -1,7 +1,7 @@
 """Execution orchestration for native Steward Turn workers."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from functools import partial
 import json
@@ -113,6 +113,39 @@ def _remediation_raw_reply_matches_turn(
     if normalized_kind not in accepted_kinds:
         return None
     return normalized_kind
+
+
+def _build_queued_operator_yield_notice(
+    store: object,
+    session_id: str,
+) -> str | None:
+    """Build a public-safe yield advisory when interactive input waits behind an autonomous turn."""
+    queued_fn = getattr(store, "queued_turns", None)
+    if not callable(queued_fn):
+        return None
+    try:
+        queued = queued_fn(session_id)
+    except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+        return None
+    if not isinstance(queued, Sequence) or isinstance(queued, (str, bytes)):
+        return None
+    waiting = [
+        row
+        for row in queued
+        if isinstance(row, Mapping)
+        and str(row.get("origin") or "").strip() != "native_loopx"
+    ]
+    if not waiting:
+        return None
+    head_id = str(waiting[0].get("turn_id") or "").strip()[:8] or "pending"
+    tail_id = str(waiting[-1].get("turn_id") or "").strip()[:8] or "pending"
+    return (
+        f"[LoopX Runtime Notice] {len(waiting)} queued operator message(s) "
+        f"(queue_head={head_id}, queue_tail={tail_id}) are waiting behind this autonomous turn. "
+        "Finish or checkpoint your current atomic step cleanly within your admitted write scope "
+        "and return your structured turn result now so "
+        "the queued operator input can run promptly."
+    )
 
 
 def _finalize_candidate_and_build_result(
@@ -1019,10 +1052,23 @@ def execute_steward_turn(
                 from .managed_handoff import delivered_context, previous_context
 
                 prompt = previous_context(host.store, host.store.load_session(session_id) or {}, adapter, prompt)
+            ark_ma_queue_notice = (
+                (lambda: _build_queued_operator_yield_notice(host.store, session_id))
+                if isinstance(adapter, ArkMaChatAdapter)
+                else None
+            )
             if managed_native and dispatch_governance:
-                response = as_mapping(typed_adapter.start_native_task_turn(
-                    prompt, invocation_sink, observation_policy(),
-                ))
+                if isinstance(adapter, ArkMaChatAdapter):
+                    response = as_mapping(adapter.start_native_task_turn(
+                        prompt,
+                        invocation_sink,
+                        observation_policy(),
+                        pending_queue_notice=ark_ma_queue_notice,
+                    ))
+                else:
+                    response = as_mapping(typed_adapter.start_native_task_turn(
+                        prompt, invocation_sink, observation_policy(),
+                    ))
             elif managed_todo_execution:
                 assert managed_policy is not None
                 from ...control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
@@ -1034,6 +1080,14 @@ def execute_steward_turn(
                     prompt, completed = prepare_codex_task_fold(adapter.session, native_request, prompt)
                     response = as_mapping(adapter.start_native_task_turn(
                         prompt, invocation_sink, managed_policy, on_task_completed=completed, **usage_callback,
+                    ))
+                elif isinstance(adapter, ArkMaChatAdapter):
+                    response = as_mapping(adapter.start_native_task_turn(
+                        prompt,
+                        invocation_sink,
+                        managed_policy,
+                        pending_queue_notice=ark_ma_queue_notice,
+                        **usage_callback,
                     ))
                 else:
                     response = as_mapping(typed_adapter.start_native_task_turn(
@@ -1240,6 +1294,9 @@ def execute_steward_turn(
         argv += ["--validation-command-json", json.dumps(request["validation_command"])]
     args = _build_selected_parser("turn").parse_args(argv)
     args.host, args.session_scope = str(request["host"]), "agent"
+    # Chat validates read-only governance separately from Todo delivery.
+    # Ask Quota for that route before claiming work or binding a receipt.
+    args.requires_separate_replan = True
     if isinstance(adapter, OarChatAdapter):
         args.oar_runtime = adapter.runtime_id
     elif args.host == "ark-managed-agent":
@@ -1250,8 +1307,16 @@ def execute_steward_turn(
             DEFAULT_ARK_MA_CLI_ENV,
             DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV,
         )
-        args.ark_ma_agent_id = os.environ.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or None
-        args.ark_ma_environment_id = os.environ.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or None
+        args.ark_ma_agent_id = (
+            adapter.ark_agent_id
+            if isinstance(adapter, ArkMaChatAdapter) and adapter.ark_agent_id
+            else (os.environ.get(DEFAULT_ARK_MA_AGENT_ID_ENV) or None)
+        )
+        args.ark_ma_environment_id = (
+            adapter.environment_id
+            if isinstance(adapter, ArkMaChatAdapter) and adapter.environment_id
+            else (os.environ.get(DEFAULT_ARK_MA_ENVIRONMENT_ID_ENV) or None)
+        )
         args.ark_ma_base_url = os.environ.get(DEFAULT_ARK_MA_BASE_URL_ENV) or None
         args.ark_ma_cli = os.environ.get(DEFAULT_ARK_MA_CLI_ENV) or None
     if managed_native:

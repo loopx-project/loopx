@@ -310,8 +310,10 @@ def turn_for_client(
     host: IngressStoreHostProtocol,
     session_id: str,
     client_turn_id: str,
+    *,
+    observe_client: Callable[[str], None] | None = None,
 ) -> dict[str, object] | None:
-    """Return the persisted Turn owned by ``client_turn_id`` in ``session_id`` if any."""
+    """Return the verified match. Only a miss visits every other client ID."""
     hinted = host._read_verified_client_hint(session_id, client_turn_id)
     if hinted is not None:
         return hinted
@@ -319,7 +321,10 @@ def turn_for_client(
     if not turns_dir.is_dir():
         return None
     for path, observation, fresh in host._turn_discovery_rows(session_id, turns_dir, read_chat_json):
-        if observation.get("client_turn_id") != client_turn_id:
+        client = observation.get("client_turn_id")
+        if client != client_turn_id:
+            if observe_client is not None and isinstance(client, str):
+                observe_client(client)
             continue
         matched = host._matched_discovered_turn(session_id, client_turn_id, path, fresh)
         host._remember_client_turn_hint(session_id, client_turn_id, path)

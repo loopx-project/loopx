@@ -398,6 +398,8 @@ def test_prompt_reconciliation_is_independent_of_optional_extension_health(
     real_run = subprocess.run
     calls = []
     def run(command, **kwargs):
+        if "sync-installed" not in command:
+            return real_run(command, **kwargs)
         calls.append(command)
         # Exercise real new-runtime CLI and SQLite/TOML readback.
         return real_run(command, capture_output=True, text=True, timeout=60)

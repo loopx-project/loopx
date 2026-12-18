@@ -14,13 +14,9 @@ import json
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
-from ...control_plane.collaboration.action_store import (
-    AUTHENTICATED_LARK_CARD_CALLBACK,
-    HUMAN_ACTOR_CLASS,
-    ChatActionStore,
-)
 from ...control_plane.runtime.document_io import atomic_write_state_text
 from ...control_plane.runtime.file_paths import windows_extended_path
+from ...extensions.chat_receipts import CardDecision, read_card_decisions
 
 
 _CHANNELS = (
@@ -32,38 +28,6 @@ _OMITTED = (
     "dashboard_and_private_chat_actions_without_authenticated_callbacks",
     "pending_and_expired_requests",
     "runtime_native_approvals",
-)
-_LEGACY_LARK_CALLBACK = "legacy_lark_authenticated_card_callback_v0"
-_LEGACY_OPERATION_CONFIRMATION_FIELDS = frozenset(
-    {
-        "provider",
-        "event_id",
-        "principal",
-        "message_id",
-        "chat_id",
-        "app_id",
-        "surface_kind",
-        "interaction_kind",
-        "confirmation_digest",
-        "card_digest",
-        "confirmed_at",
-        "decision",
-    }
-)
-_LEGACY_REVIEW_CONFIRMATION_FIELDS = frozenset(
-    {
-        "provider",
-        "event_id",
-        "principal",
-        "message_id",
-        "chat_id",
-        "app_id",
-        "audience_id",
-        "state_fingerprint",
-        "card_digest",
-        "confirmed_at",
-        "decision",
-    }
 )
 
 
@@ -95,169 +59,23 @@ def _object(value: object) -> Mapping[str, Any] | None:
     return value if isinstance(value, Mapping) else None
 
 
-def _matches_delivery(
-    confirmation: Mapping[str, Any],
-    delivery: Mapping[str, Any],
-    fields: tuple[str, ...],
-) -> bool:
-    return all(confirmation.get(field) == delivery.get(field) for field in fields)
-
-
-def _proposal_goal_id(proposal: Mapping[str, Any]) -> str | None:
-    """Return one unambiguous Goal binding, never a precedence guess."""
-
-    parameters = _object(proposal.get("normalized_parameters")) or {}
-    context = _object(proposal.get("context")) or {}
-    goal_ids = {
-        token
-        for value in (parameters.get("goal_id"), context.get("goal_id"))
-        if (token := str(value or "").strip())
-    }
-    return next(iter(goal_ids)) if len(goal_ids) == 1 else None
-
-
-def _verified_confirmation(
-    value: object, *, legacy_fields: frozenset[str]
-) -> tuple[Mapping[str, Any], str] | None:
-    confirmation = _object(value)
-    if (
-        confirmation is None
-        or confirmation.get("provider") != "lark"
-        or confirmation.get("decision") not in {"confirm", "reject"}
-    ):
-        return None
-    if (
-        confirmation.get("actor_class") == HUMAN_ACTOR_CLASS
-        and confirmation.get("verification_kind") == AUTHENTICATED_LARK_CARD_CALLBACK
-    ):
-        return confirmation, AUTHENTICATED_LARK_CARD_CALLBACK
-    if (
-        set(confirmation) == legacy_fields
-        and "actor_class" not in confirmation
-        and "verification_kind" not in confirmation
-    ):
-        return confirmation, _LEGACY_LARK_CALLBACK
-    return None
-
-
-def _operation_decision(
-    proposal: Mapping[str, Any],
-) -> tuple[dict[str, Any], str] | None:
-    operation = _object(proposal.get("operation"))
-    parameters = _object(proposal.get("normalized_parameters"))
-    goal_id = _proposal_goal_id(proposal)
-    if operation is None or parameters is None or goal_id is None:
-        return None
-    verified = _verified_confirmation(
-        operation.get("confirmation"),
-        legacy_fields=_LEGACY_OPERATION_CONFIRMATION_FIELDS,
-    )
-    delivery = _object(operation.get("delivery"))
-    if verified is None or delivery is None:
-        return None
-    confirmation, verification_kind = verified
-    if (
-        confirmation.get("surface_kind") != "group_message_card"
-        or confirmation.get("interaction_kind") != "button_callback"
-    ):
-        return None
-    if not _matches_delivery(
-        confirmation,
-        delivery,
-        ("provider", "message_id", "chat_id", "app_id", "card_digest"),
-    ):
-        return None
-    if confirmation.get("confirmation_digest") != operation.get(
-        "confirmation_digest"
-    ) or confirmation.get("principal") not in set(
-        parameters.get("authorized_principals") or []
-    ):
-        return None
-    return _decision(
-        proposal,
-        confirmation,
-        delivery,
-        source_channel=_CHANNELS[0],
-        kind="approval",
-        verification_kind=verification_kind,
-        goal_id=goal_id,
-    )
-
-
-def _review_decision(
-    proposal: Mapping[str, Any],
-) -> tuple[dict[str, Any], str] | None:
-    review = _object(proposal.get("review_card"))
-    goal_id = _proposal_goal_id(proposal)
-    if review is None or goal_id is None:
-        return None
-    verified = _verified_confirmation(
-        review.get("confirmation"), legacy_fields=_LEGACY_REVIEW_CONFIRMATION_FIELDS
-    )
-    deliveries = _object(review.get("deliveries"))
-    if verified is None or deliveries is None:
-        return None
-    confirmation, verification_kind = verified
-    delivery = _object(deliveries.get(confirmation.get("audience_id")))
-    if delivery is None or not _matches_delivery(
-        confirmation,
-        delivery,
-        ("provider", "message_id", "chat_id", "app_id", "card_digest"),
-    ):
-        return None
-    if confirmation.get("principal") != review.get(
-        "authorized_principal"
-    ) or confirmation.get("state_fingerprint") != review.get("state_fingerprint"):
-        return None
-    return _decision(
-        proposal,
-        confirmation,
-        delivery,
-        source_channel=_CHANNELS[1],
-        kind="review",
-        verification_kind=verification_kind,
-        goal_id=goal_id,
-    )
-
-
-def _decision(
-    proposal: Mapping[str, Any],
-    confirmation: Mapping[str, Any],
-    delivery: Mapping[str, Any],
-    *,
-    source_channel: str,
-    kind: str,
-    verification_kind: str,
-    goal_id: str,
-) -> tuple[dict[str, Any], str]:
-    identity = json.dumps(
-        [proposal.get("proposal_id"), confirmation.get("event_id")],
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    receipt_id = "loopx-card-" + hashlib.sha256(identity).hexdigest()[:32]
-    decision = str(confirmation["decision"])
+def _receipt(decision: CardDecision, goal_id: str) -> dict[str, str]:
+    operation = decision.action_kind == "operation.execute"
     return {
         "schema_version": "loopx_human_attention_receipt_v1",
-        "receipt_id": receipt_id,
-        "proposal_id": str(proposal.get("proposal_id") or ""),
+        "receipt_id": "loopx-card-" + decision.identity_digest[:32],
+        "proposal_id": decision.proposal_id,
         "goal_id": goal_id,
-        "action_kind": str(proposal.get("action_kind") or ""),
-        "source_channel": source_channel,
-        "actor_class": HUMAN_ACTOR_CLASS,
-        "verification_kind": verification_kind,
-        "decision_outcome": decision,
-        "authority_effect": "granted" if decision == "confirm" else "denied",
-        "delivered_at": _canonical(
-            _instant(delivery.get("delivered_at"), field="delivery.delivered_at")
-        ),
-        "confirmed_at": _canonical(
-            _instant(
-                confirmation.get("confirmed_at"), field="confirmation.confirmed_at"
-            )
-        ),
-        "attention_kind": kind,
-    }, str(confirmation["principal"])
+        "action_kind": decision.action_kind,
+        "source_channel": _CHANNELS[0] if operation else _CHANNELS[1],
+        "actor_class": decision.actor_class,
+        "verification_kind": decision.verification_kind,
+        "decision_outcome": decision.decision,
+        "authority_effect": "granted" if decision.decision == "confirm" else "denied",
+        "delivered_at": _canonical(decision.delivered_at),
+        "confirmed_at": _canonical(decision.confirmed_at),
+        "attention_kind": "approval" if operation else "review",
+    }
 
 
 def _publish(path: Path, text: str) -> None:
@@ -299,35 +117,9 @@ def prepare_verified_loopx_human_attention(
     end_at, canonical_end = _capture_instant(end, field="LoopX attention end")
     if end_at < start_at:
         raise ValueError("LoopX attention end must not precede start")
-    action_root = windows_extended_path(
-        windows_extended_path(runtime_root).resolve() / "chat" / "actions"
-    )
-    if not (action_root / "actions.json").is_file():
-        raise ValueError("LoopX Chat action receipts are unavailable")
-
-    projected_with_principals: list[tuple[dict[str, Any], str]] = []
-    store = ChatActionStore(action_root)
-    for proposal in store.list(goal_id=goal_id):
-        decision = (
-            _operation_decision(proposal)
-            if proposal.get("action_kind") == "operation.execute"
-            else _review_decision(proposal)
-            if proposal.get("action_kind") == "team.plan"
-            else None
-        )
-        if decision is None or decision[0]["goal_id"] != goal_id:
-            continue
-        confirmed_at = _instant(
-            decision[0]["confirmed_at"], field="confirmation.confirmed_at"
-        )
-        if start_at <= confirmed_at <= end_at:
-            projected_with_principals.append(decision)
-    projected_with_principals.sort(
-        key=lambda item: (item[0]["confirmed_at"], item[0]["receipt_id"])
-    )
-    if len({principal for _, principal in projected_with_principals}) > 1:
-        raise ValueError("LoopX attention capture requires one human principal")
-    projected = [decision for decision, _principal in projected_with_principals]
+    decisions = read_card_decisions(runtime_root, goal_id=goal_id, start=start_at, end=end_at)
+    projected = [_receipt(decision, goal_id) for decision in decisions]
+    projected.sort(key=lambda row: (row["confirmed_at"], row["receipt_id"]))
     if len(projected) > 10_000:
         raise ValueError("LoopX attention capture exceeds 10000 decisions")
 

@@ -397,7 +397,7 @@ def test_real_record_missing_asset_fails_closed_despite_filtered_dist_files(
     original = record.read_bytes()
     record.write_bytes(original + b"loopx/broken\x00path.py,,\n")
     assert not install_owner.builtin_capability_installed(
-        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat_store",), builtin_cli_present=False,
+        install_owner.WORKSPACE_DISTRIBUTION, ("loopx.chat.store",), builtin_cli_present=False,
     )
     assert "package_fingerprint" not in manifest.release_runtime_identity()
     record.write_bytes(original)
