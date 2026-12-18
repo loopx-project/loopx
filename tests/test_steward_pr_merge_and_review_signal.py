@@ -261,7 +261,8 @@ def _graphql_node(row: dict[str, Any], *, contexts: list[dict[str, Any]] | None 
     copied = dict(row)
     default_contexts = copied.pop("statusCheckRollup", [])
     rollup_contexts = contexts if contexts is not None else default_contexts
-    copied["reviews"] = {"nodes": copied.get("reviews") or []}
+    copied["reviews"] = {"nodes": copied.get("reviews") or [], "pageInfo": {"hasPreviousPage": False}}
+    copied["latestReviews"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
     copied["commits"] = {
         "nodes": [
             {
@@ -388,6 +389,38 @@ def test_observe_github_repository_prs_rejects_incomplete_coverage(coverage) -> 
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(next(pages)), stderr="")
 
     assert observe_github_repository_prs("org/repo", runner=run) == {
+        "status": "unavailable", "repository": "org/repo",
+    }
+
+
+@pytest.mark.parametrize("diagnostic", [None, "invalid UTF-8 string", "unexpected end of JSON input"])
+def test_pr_page_decoding_failure_retries_only_that_cursor_and_never_uses_partial_results(diagnostic) -> None:
+    attempts = []
+
+    def runner(cmd, **_kwargs):
+        query = next(arg for arg in cmd if arg.startswith("query="))
+        cursor = next((arg for arg in cmd if arg.startswith("cursor=")), None)
+        size = int(re.search(r"first:\s*(\d+),", query).group(1))
+        attempts.append((size, cursor))
+        if cursor and size == 50:
+            if diagnostic is None:
+                raise UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=diagnostic + "\n")
+        page = _graphql_page([_graphql_node(_sample_pr(number=22 if cursor else 11))],
+                             has_next_page=not cursor, end_cursor=None if cursor else "next")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(page), stderr="")
+
+    observed = observe_github_repository_prs("org/repo", runner=runner)
+    assert observed["status"] == "ok"
+    assert [item["number"] for item in observed["items"]] == [11, 22]
+    assert attempts == [(50, None), (50, "cursor=next"), (25, "cursor=next")]
+
+    def broken(cmd, **_kwargs):
+        if diagnostic is None:
+            raise UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=diagnostic + "\n")
+
+    assert observe_github_repository_prs("org/repo", runner=broken) == {
         "status": "unavailable", "repository": "org/repo",
     }
 
@@ -1824,6 +1857,19 @@ def test_steward_monitor_gates_backfill_and_preserves_non_age_hashes(
     assert obs_age["scoped_repository_items"][0]["stalled_bucket"] == "awaiting_maintainer_reply"
     assert "--next-agent-todo" in succ_age
 
+    mixed_scope = {
+        **no_age_scope,
+        "pr_filter": {
+            "author_mode": "exclude", "authors": ["maintainer"], "exclude_drafts": True,
+            "min_stalled_hours_by_verdict": {"REQUEST_CHANGES": 24, "NONE": 48},
+        },
+    }
+    mixed = _create_monitor("steward-mixed-age-backfill", mixed_scope)
+    obs_mixed, succ_mixed, cmds_mixed = _collect_with_gh(mixed, _age_backfill_runner)
+    assert len(cmds_mixed) == 2 and any("before=c20" in cmd for cmd in cmds_mixed)
+    assert obs_mixed["scoped_repository_items"] == obs_age["scoped_repository_items"]
+    assert "--next-agent-todo" in succ_mixed
+
     # And backfill failure on age-filtered monitor fails closed (RuntimeError -> no hash overwrite).
     age_todo_with_hash = {**age_todo, "result_hash": obs_age["result_hash"]}
     with pytest.raises(RuntimeError, match="temporarily unavailable"):
@@ -1867,6 +1913,59 @@ def test_observe_github_repository_prs_query_expansion_and_contexts_truncation()
     assert observed["status"] == "ok"
     checks = observed["items"][0]["checks_summary"]
     assert checks == {"total": 50, "pass_count": 49, "fail_count": 1, "pending_count": 0, "truncated": True}
+
+
+def test_unknown_review_connections_hold_the_previous_observation_across_pages() -> None:
+    first, second = (_graphql_node(_sample_pr(number=n)) for n in (42, 55))
+    scope = {
+        "schema_version": "steward_signal_monitor_scope_v0",
+        "include_portfolio": False,
+        "include_inbox": False,
+        "pr_filter": {"min_stalled_hours_by_verdict": {"REQUEST_CHANGES": 2, "NONE": 24}},
+    }
+
+    def observe(last=None, previous=None):
+        def runner(cmd, **_kwargs):
+            if "cursor=second" in cmd:
+                page = _graphql_page([last])
+            else:
+                page = _graphql_page([first], has_next_page=last is not None, end_cursor="second")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(page), stderr="")
+
+        snapshot = observe_github_repository_prs("org/repo", runner=runner, backfill_comments=True)
+        assert snapshot["status"] == "ok"
+        assert len(snapshot["items"]) == (1 if last is None else 2)
+        return ChatConversationBindings._core(
+            "collaboration.steward.monitor.signal_observation",
+            {
+                "signal_scope": scope,
+                "repository_snapshot": snapshot,
+                "observed_at": "2030-01-02T09:00:00Z",
+                "previous_hash": previous,
+            },
+        )
+
+    initial = observe()
+    assert [item["number"] for item in initial["scoped_repository_items"]] == [42]
+    previous = initial["result_hash"]
+    for gap in (
+        {"reviews": None, "latestReviews": None},
+        {"reviews": None},
+        {"latestReviews": None},
+        {"reviews": {"nodes": []}},
+        {"reviews": {"nodes": [None], "pageInfo": {"hasPreviousPage": False}}},
+        {"latestReviews": {"nodes": [], "pageInfo": {"hasNextPage": 0}}},
+        {"latestReviews": {"nodes": None, "pageInfo": {"hasNextPage": False}}},
+    ):
+        held = observe({**second, **gap}, previous)
+        assert held["observation_incomplete"] is True, gap
+        assert held["material_change"] is False
+        assert held["result_hash"] == previous
+
+    complete = observe(second, previous)
+    assert complete["observation_incomplete"] is False
+    assert complete["material_change"] is True
+    assert [item["number"] for item in complete["scoped_repository_items"]] == [42, 55]
 
 
 def test_observe_github_repository_prs_merges_latest_reviews_and_backfills_evicted_reviews() -> None:
@@ -1953,6 +2052,18 @@ def test_observe_github_repository_prs_merges_latest_reviews_and_backfills_evict
     )
     assert failed_observed["items"][0]["reviews_coverage_incomplete"] is True
     assert failed_observed["items"][0]["review_summary"]["reviews_coverage_incomplete"] is True
+
+    # A malformed older page cannot discharge the initial evidence gap.
+    def incomplete_backfill(cmd, **kwargs):
+        completed = backfill_runner(cmd, **kwargs)
+        if "before=rev-cur-20" in cmd:
+            payload = json.loads(completed.stdout)
+            del payload["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"]["hasPreviousPage"]
+            completed.stdout = json.dumps(payload)
+        return completed
+
+    missing_page = observe_github_repository_prs("org/repo", runner=incomplete_backfill)
+    assert missing_page["items"][0]["reviews_coverage_incomplete"] is True
 
     # Overflowing latestReviews (>20 distinct formal reviewers) also marks coverage incomplete.
     overflow_node = json.loads(json.dumps(node))

@@ -79,6 +79,21 @@ def _input_text(request):
     return "\n".join(text)
 
 
+def _fixture_handlers(listed, path, count, *, allow_managed_hooks=False):
+    """Only fixture handlers may receive trust, even on a managed host."""
+    source = str(path.resolve())
+    managed = allow_managed_hooks or os.environ.get("LOOPX_NATIVE_ALLOW_MANAGED_HOOKS") == "1"
+    handlers = []
+    for entry in listed["data"]:
+        for handler in entry["hooks"]:
+            if handler["sourcePath"] == source:
+                handlers.append(handler)
+            else:
+                assert managed and handler.get("isManaged") is True and handler.get("trustStatus") == "managed"
+    assert count > 0 and len(handlers) == count
+    return handlers
+
+
 def _app_server(binary, env, workspace, home, trusted, additional_context=None, *, sandbox="read-only", resume=None,
                 turn_timeout_sec=30, before_turn=None, allow_managed_hooks=False):
     with (home / "stderr.txt").open("w") as stderr, StdioNativeGoalTransport.spawn(
@@ -94,19 +109,11 @@ def _app_server(binary, env, workspace, home, trusted, additional_context=None, 
             # Never read/alter the operator's hook trust or treat a global CLI
             # bypass flag as app-server trust propagation.
             listed = native.request("hooks/list", {"cwds": [str(workspace)]})
-            handlers = [h for entry in listed["data"] for h in entry["hooks"]]
             fixture_hooks = json.loads((home / "hooks.json").read_text())["hooks"]
             expected_handlers = sum(len(group["hooks"]) for groups in fixture_hooks.values() for group in groups)
-            fixture_path = str((home / "hooks.json").resolve())
-            fixture_handlers = [h for h in handlers if h["sourcePath"] == fixture_path]
-            other_handlers = [h for h in handlers if h["sourcePath"] != fixture_path]
-            assert expected_handlers > 0 and len(fixture_handlers) == expected_handlers
-            if allow_managed_hooks:
-                # A qualified installed profile may retain native-managed policy.
-                # Never grant trust to an unexpected user/plugin handler.
-                assert all(h.get("isManaged") is True and h.get("trustStatus") == "managed" for h in other_handlers)
-            else:
-                assert not other_handlers
+            fixture_handlers = _fixture_handlers(
+                listed, home / "hooks.json", expected_handlers, allow_managed_hooks=allow_managed_hooks,
+            )
             params["config"] = {"hooks.state": {
                 h["key"]: {"trusted_hash": h["currentHash"]} for h in fixture_handlers}}
         if resume:
@@ -280,17 +287,15 @@ def test_native_late_hook_discovery_does_not_deliver_session_context(tmp_path, s
             (home / "hooks.json").write_text(json.dumps({"hooks": {
                 name: [{"hooks": [handler]}] for name in ("SessionStart", "PostToolUse")}}))
         listed = native.request("hooks/list", {"cwds": [str(workspace)]})
-        handlers = [handler for entry in listed["data"] for handler in entry["hooks"]]
-        assert len(handlers) == 2
         expected_path = home / ("config.toml" if source == "inline" else "hooks.json")
-        assert all(handler["sourcePath"] == str(expected_path.resolve()) for handler in handlers)
+        handlers = _fixture_handlers(listed, expected_path, 2)
         with (home / "config.toml").open("a") as config:
             for handler in handlers:
                 config.write(f"\n[hooks.state.{json.dumps(handler['key'])}]\n"
                              f"trusted_hash={json.dumps(handler['currentHash'])}\n")
         trusted = native.request("hooks/list", {"cwds": [str(workspace)]})
         assert all(handler["enabled"] and handler["trustStatus"] == "trusted"
-                   for entry in trusted["data"] for handler in entry["hooks"])
+                   for handler in _fixture_handlers(trusted, expected_path, 2))
 
     def response(request, number, message):
         if number % 2:

@@ -310,7 +310,9 @@ def collect_companion_distribution_diagnostics(
     runtime_identity: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Inspect installed companions and companions required by the matching Meta."""
-    from .python_install_owner import inspect_cli_compatibility_distribution, monolithic_cli_available
+    from .python_install_owner import (
+        WORKSPACE_DISTRIBUTION, inspect_cli_compatibility_distribution, monolithic_cli_available,
+    )
 
     if monolithic_cli_available():
         return [], [], None
@@ -344,6 +346,16 @@ def collect_companion_distribution_diagnostics(
     ]
     checks: list[dict[str, Any]] = []
     fix_parts: list[str] = []
+    # RECORD ownership alone cannot prove the dashboard can serve the bundle.
+    # Keep content verification on the Doctor path, off ordinary CLI dispatch.
+    for item in companions:
+        if item["distribution"] == WORKSPACE_DISTRIBUTION and item["ready"]:
+            from .presentation.chat_bundle import validate_bundle
+
+            try:
+                validate_bundle(Path(__file__).resolve().parent / "web" / "chat")
+            except RuntimeError:
+                item.update(ready=False, reason="invalid_chat_bundle", reasons=["invalid_chat_bundle"])
     if companions:
         failing = [item for item in companions if not item["ready"]]
         if failing:

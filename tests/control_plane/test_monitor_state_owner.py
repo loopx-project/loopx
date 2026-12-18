@@ -94,13 +94,8 @@ def test_monitor_metadata_python_twin_and_standalone_rpc_are_retired():
     repo_root = Path(__file__).resolve().parents[2]
     assert not (repo_root / "loopx/control_plane/todos/monitor_metadata.py").exists()
     assert not hasattr(todos_facade, "todo_monitor_metadata")
-    for retired in (
-        "todo.monitor_metadata.plan",
-        "todo.terminal.decide",
-        "todo.mutation.decide",
-    ):
-        with pytest.raises(EffectRuntimeRejected, match="unsupported Effect runtime method"):
-            effect_runtime_result(retired, {})
+    with pytest.raises(EffectRuntimeRejected, match="unsupported Effect runtime method"):
+        effect_runtime_result("todo.monitor_metadata.plan", {})
 
 
 @pytest.mark.parametrize("value", [

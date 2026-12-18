@@ -230,6 +230,14 @@ def resolve_turn_host_execution_binding(
             ark_ma_turn_session_file,
             build_ark_ma_turn_host_runner,
         )
+        from ..control_plane.turn_driver.ark_ma_machine_config import resolve_ark_ma_agent_binding
+
+        resolved_ark_binding = resolve_ark_ma_agent_binding(
+            runtime_root,
+            managed_agent_id=getattr(args, "agent_id", None),
+            ark_agent_id=getattr(args, "ark_ma_agent_id", None),
+            environment_id=getattr(args, "ark_ma_environment_id", None),
+        )
 
         def _observe_ark_summary(summary: Any) -> None:
             if observe_usage is None:
@@ -255,7 +263,7 @@ def resolve_turn_host_execution_binding(
                 session_scope=session_scope,
                 session_file=ark_ma_turn_session_file(
                     getattr(args, "ark_ma_env", None),
-                    str(getattr(args, "ark_ma_agent_id", None) or ""),
+                    str(resolved_ark_binding.ark_agent_id or ""),
                 ),
                 include_native_session_digest=True,
                 **({"work_contract": payload["work_contract"]} if "work_contract" in payload

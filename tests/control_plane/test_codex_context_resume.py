@@ -17,6 +17,30 @@ from loopx.control_plane.turn_driver import codex_context as context
 from tests.control_plane.test_codex_context_lifecycle import project, read_pages, setup
 
 
+def test_managed_host_qualification_only_trusts_fixture_hooks(tmp_path, monkeypatch):
+    from tests.control_plane.test_codex_context_boundary import _fixture_handlers
+
+    path = tmp_path / "hooks.json"
+    fixture = {"sourcePath": str(path.resolve()), "key": "fixture"}
+    policy = {"sourcePath": "policy", "key": "other", "isManaged": True, "trustStatus": "managed"}
+
+    def select(*handlers):
+        return _fixture_handlers({"data": [{"hooks": list(handlers)}]}, path, 1)
+
+    monkeypatch.delenv("LOOPX_NATIVE_ALLOW_MANAGED_HOOKS", raising=False)
+    assert select(fixture) == [fixture]
+    with pytest.raises(AssertionError):
+        select(fixture, policy)
+    monkeypatch.setenv("LOOPX_NATIVE_ALLOW_MANAGED_HOOKS", "1")
+    assert select(policy, fixture) == [fixture]
+    for extra in ({**policy, "isManaged": False}, {**policy, "trustStatus": "trusted"},
+                  {"sourcePath": "plugin"}, fixture):
+        with pytest.raises(AssertionError):
+            select(fixture, extra)
+    with pytest.raises(AssertionError):
+        select(policy)
+
+
 def assert_file_delta(wire, previous, expected):
     baseline = {"schema_version": "context_delivery_v1", "mode": "full", "ancestry": 0,
         "target": previous["target"], "context": json.loads(Path(previous["path"]).read_text())}
@@ -86,7 +110,7 @@ def observed_read(root, monkeypatch, *, complete=True, shell_wrapper=False, lost
 
 
 @pytest.mark.parametrize("version", ["0.163.0-alpha.11.2", "0.166.0-alpha.5.1", "0.167.0-alpha.3.2",
-    "0.169.0-alpha.11.1", "0.171.0-alpha.13"])
+    "0.169.0-alpha.11.1", "0.171.0-alpha.13", "0.172.0"])
 def test_failed_tool_result_cannot_qualify_new_native_writer(tmp_path, monkeypatch, version):
     """A successful page nested in a failed tool result is not replay evidence."""
     event = setup(tmp_path, monkeypatch)
@@ -129,7 +153,7 @@ def test_failed_tool_result_cannot_qualify_new_native_writer(tmp_path, monkeypat
 
 @pytest.mark.parametrize("shell_wrapper", [False, True])
 @pytest.mark.parametrize("version", ["0.162.1", "0.163.0-alpha.11.1", "0.163.0-alpha.11.2",
-    "0.166.0-alpha.5.1", "0.167.0-alpha.3.2", "0.169.0-alpha.11.1", "0.171.0-alpha.13"])
+    "0.166.0-alpha.5.1", "0.167.0-alpha.3.2", "0.169.0-alpha.11.1", "0.171.0-alpha.13", "0.172.0"])
 def test_completed_native_resume_keeps_delta_without_old_capture_prefetch(tmp_path, monkeypatch, shell_wrapper, version):
     event, history, payload = observed_read(tmp_path, monkeypatch, shell_wrapper=shell_wrapper, version=version)
     before = context._state(tmp_path)
@@ -432,7 +456,7 @@ def test_resume_loss_or_unknown_continuity_falls_back_to_current_full(tmp_path, 
 
 
 @pytest.mark.parametrize("version", ["0.163.0", "0.163.0-alpha.11.3", "0.166.0-alpha.5.2",
-    "0.167.0", "0.167.0-alpha.3.3", "0.169.0-alpha.11.2", "unknown"])
+    "0.167.0", "0.167.0-alpha.3.3", "0.169.0-alpha.11.2", "0.172.1", "0.172.0-alpha.1", "unknown"])
 def test_unqualified_native_version_cannot_retain_resume_baseline(tmp_path, monkeypatch, version):
     event, _, payload = observed_read(tmp_path, monkeypatch, version=version)
     before = context._state(tmp_path)

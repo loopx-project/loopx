@@ -19,6 +19,7 @@ from .event_inbox import (
 )
 from ..external_connector_runtime import EFFECT_RECEIPT_SCHEMA_VERSION, ExternalEffectKind
 from ...file_lock import exclusive_file_lock
+from ...hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE
 from .goal_channel_targets import goal_channel_target_for_name
 from .private_json import write_private_json_atomic
 from .turn_start_sync import sync_lark_turn_start_inbox
@@ -63,6 +64,9 @@ def manager_failure_reply(
         "runtime_unavailable": "本地运行环境初始化失败，请检查 LoopX 安装与运行配置，修复后重试",
         "resume_failed": "原 Agent 会话恢复失败，请检查执行器状态，修复后重试",
         "model_auth_unavailable": "账户模型连接暂时不可用",
+        # A configuration to repair. Unlike a dropped connection it is never a
+        # preparation-recovery candidate, so it takes the no-replay reply below.
+        UNSUPPORTED_MODEL_ERROR_CODE: "执行器当前不支持会话所选的模型，请为该执行器换一个当前账户可用的模型",
         "manager_channel_executor_rebind_required": (
             "管家的执行器已由本机设置更改，需要重新应用一次管家连接"
         ),
