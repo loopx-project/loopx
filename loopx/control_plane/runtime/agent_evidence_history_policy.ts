@@ -23,11 +23,11 @@ export const AGENT_EVIDENCE_HISTORY_POLICY_REQUEST_SCHEMA =
 export const AGENT_EVIDENCE_HISTORY_POLICY_RESULT_SCHEMA =
   "agent_evidence_history_policy_result_v0";
 
-export const SCHEMA_VERSION = "agent_scoped_evidence_log_v0";
+export const AGENT_EVIDENCE_LOG_SCHEMA_VERSION = "agent_scoped_evidence_log_v0";
 export const READ_RECEIPT_SCHEMA_VERSION = "evidence_log_read_receipt_v0";
 export const MAX_PROJECTED_READ_RECEIPTS = 12;
 
-const POLICY_OPERATIONS = [
+const AGENT_EVIDENCE_HISTORY_OPERATIONS = [
   "read_receipt",
   "project_read_receipts",
   "build_evidence_log",
@@ -471,7 +471,7 @@ export function buildAgentScopedEvidenceLog(rawParams: JsonObject): JsonObject {
 
   const baseEnvelope: JsonObject = {
     ok: true,
-    schema_version: SCHEMA_VERSION,
+    schema_version: AGENT_EVIDENCE_LOG_SCHEMA_VERSION,
     mode: "thin",
     goal_id: safeGoalId,
     agent_id: safeAgentId,
@@ -553,7 +553,7 @@ export function evaluateAgentEvidenceHistoryPolicy(
   }
   const operation = requireStringLiteral(
     request.operation,
-    POLICY_OPERATIONS,
+    AGENT_EVIDENCE_HISTORY_OPERATIONS,
     "operation",
     "operation must be read_receipt, project_read_receipts, or build_evidence_log",
   );
