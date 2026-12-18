@@ -1,6 +1,6 @@
 # LoopX microbenchmarks
 
-**[Contribute a session retrieval case with your agent](m4_cases/README.md)** · [中文起步指令](m4_cases/README.md#give-this-brief-to-your-agent)
+**[Contribute a session retrieval case with your agent](m4_cases/README.md)** · [Open evaluation and private holdouts](m4_cases/OPEN_EVALUATION.md) · [中文起步指令](m4_cases/README.md#give-this-brief-to-your-agent)
 
 This suite measures whether control-plane efficiency optimizations preserve strict behavioral constraints across two real host/model paths:
 
