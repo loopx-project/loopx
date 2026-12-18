@@ -280,3 +280,72 @@ def test_the_owner_reason_renders_one_notice_while_the_payload_keeps_every_one()
     assert "Confirm the production rollout window" not in reason
     # The payload keeps the full set for whoever needs to read it.
     assert len(payload["blocked_transition_notices"]) == 2
+
+
+def test_collect_blocked_transition_notices_uses_o1_rpc_and_handles_enums_and_sets(
+    monkeypatch: Any,
+) -> None:
+    import copy
+    from enum import Enum
+    from loopx.control_plane.quota import blocked_transition_notice
+
+    class StatusEnum(str, Enum):
+        BLOCKED = "blocked"
+
+    calls: list[tuple[str, str, int]] = []
+    real_rpc = blocked_transition_notice.effect_runtime_projection_result
+
+    def spy_rpc(method: str, params: dict[str, Any]) -> object:
+        calls.append(
+            (method, str(params.get("operation")), len(params.get("observed_items", [])))
+        )
+        return real_rpc(method, params)
+
+    monkeypatch.setattr(
+        blocked_transition_notice, "effect_runtime_projection_result", spy_rpc
+    )
+
+    items = [
+        _advancement_item(
+            f"todo_blk_{index:04d}",
+            f"[P0] Blocked task {index}",
+            status=StatusEnum.BLOCKED,
+            reason=f"Reason {index}",
+        )
+        for index in range(8)
+    ]
+    status = {
+        "attention_queue": {
+            "items": [
+                {"goal_id": "demo", "agent_todos": {"items": items}, "user_todos": {"items": []}}
+            ]
+        }
+    }
+    quota_packet = {
+        "blocked_priority_fallback": {
+            "selected_executable": _fallback(),
+            "blocked_transition_notices": [
+                {
+                    "blocker_identity": "todo:todo_prior",
+                    "blocker_revision": "sha256:prior",
+                    "tags": {"set-value"},
+                }
+            ],
+        }
+    }
+    before = copy.deepcopy((status, quota_packet))
+    notices, observed = blocked_transition_notice.collect_blocked_transition_notices(
+        status, "demo", quota_packet
+    )
+    assert (status, quota_packet) == before
+    assert calls == [("quota.blocked_transition_notice.project", "collect", 8)]
+    assert len(observed) == 8
+    assert len(notices) == 9
+    # Verify Enum and plain string produce identical blocker_revision digest.
+    enum_notice = build_blocked_transition_notice(
+        _advancement_item("todo_enum", "Check enum parity", status=StatusEnum.BLOCKED, reason="Same")
+    )
+    str_notice = build_blocked_transition_notice(
+        _advancement_item("todo_enum", "Check enum parity", status="blocked", reason="Same")
+    )
+    assert enum_notice == str_notice
