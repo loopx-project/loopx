@@ -507,9 +507,13 @@ def apply_blocker_digest_anti_fatigue(
     """Fold consecutive unchanged blocker digests after ``collapse_after_runs`` runs.
 
     Never emits auto-mentions and never overrides empty-state suppression.
-    When the digest fingerprint or verified delivery target changes (or target
-    continuity cannot be confirmed), the unchanged streak resets to 1 and full
-    rendering resumes immediately.
+    Folding always requires a comparable matching previous delivery (same digest
+    fingerprint and verified delivery target). When there is no previous
+    delivery, or when the digest fingerprint or verified delivery target changes
+    (or target continuity cannot be confirmed), the unchanged streak resets to 1
+    and full rendering resumes immediately — including when
+    ``collapse_after_runs == 1`` (which folds starting on the first consecutive
+    repeat). Setting ``collapse_after_runs=None`` disables folding completely.
     """
 
     threshold = _normalize_collapse_after_runs(collapse_after_runs)
@@ -547,16 +551,21 @@ def apply_blocker_digest_anti_fatigue(
             and previous_target_digest == current_target_digest
         )
 
-    if (
+    matches_previous = bool(
         previous_digest_sha256
         and previous_digest_sha256 == digest_sha256
         and target_matches
-    ):
+    )
+    if matches_previous:
         unchanged_streak = max(1, previous_unchanged_streak) + 1
     else:
         unchanged_streak = 1
 
-    collapsed = threshold is not None and unchanged_streak >= threshold
+    collapsed = (
+        matches_previous
+        and threshold is not None
+        and unchanged_streak >= threshold
+    )
     delivery_mode = "collapsed_unchanged" if collapsed else "full"
     result["anti_fatigue"] = {
         "collapsed": collapsed,

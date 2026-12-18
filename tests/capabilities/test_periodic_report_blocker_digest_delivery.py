@@ -1715,3 +1715,216 @@ def test_anti_fatigue_folding_resets_when_goal_channel_or_bot_rebinds_across_win
     bot_cards = list(bot_rebound_state["sent_cards_by_chat"]["oc_demo_chat_1"].values())
     assert blocker_title in json.dumps(bot_cards[2], ensure_ascii=False)
     assert "无变化折叠" not in json.dumps(bot_cards[2], ensure_ascii=False)
+
+
+def test_anti_fatigue_folding_threshold_one_expands_first_rebind_and_new_blocker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_title = "Await initial release sign-off"
+    added_title = "Resolve newly escalated staging gate"
+
+    # Unit-level contract for collapse_after_runs=1 vs None.
+    sample = {
+        "goal_id": "demo-blocker-goal",
+        "generated_at": "2026-12-14T01:35:00Z",
+        "should_deliver": True,
+        "digest_sha256": "sha256:" + "a" * 64,
+        "counts": {"total_active_blockers": 1, "blocked_agent_todos": 1, "open_user_gates": 0},
+        "blocked_agent_todos": [{"todo_id": "todo_1", "priority": "P0", "text": initial_title}],
+        "open_user_gates": [],
+        "markdown": f"# Blockers\n- {initial_title}",
+    }
+    target_a = "sha256:" + "1" * 64
+    target_b = "sha256:" + "2" * 64
+    first = apply_blocker_digest_anti_fatigue(
+        sample,
+        previous_digest_sha256=None,
+        previous_unchanged_streak=0,
+        previous_target_digest=None,
+        current_target_digest=target_a,
+        require_matching_target=True,
+        collapse_after_runs=1,
+        locale="zh",
+    )
+    assert first["anti_fatigue"]["collapsed"] is False
+    assert first["anti_fatigue"]["unchanged_streak"] == 1
+    assert initial_title in first["markdown"]
+
+    repeat_same = apply_blocker_digest_anti_fatigue(
+        sample,
+        previous_digest_sha256=sample["digest_sha256"],
+        previous_unchanged_streak=1,
+        previous_target_digest=target_a,
+        current_target_digest=target_a,
+        require_matching_target=True,
+        collapse_after_runs=1,
+        locale="zh",
+    )
+    assert repeat_same["anti_fatigue"]["collapsed"] is True
+    assert repeat_same["anti_fatigue"]["unchanged_streak"] == 2
+
+    rebound = apply_blocker_digest_anti_fatigue(
+        sample,
+        previous_digest_sha256=sample["digest_sha256"],
+        previous_unchanged_streak=2,
+        previous_target_digest=target_a,
+        current_target_digest=target_b,
+        require_matching_target=True,
+        collapse_after_runs=1,
+        locale="zh",
+    )
+    assert rebound["anti_fatigue"]["collapsed"] is False
+    assert rebound["anti_fatigue"]["unchanged_streak"] == 1
+    assert initial_title in rebound["markdown"]
+
+    disabled = apply_blocker_digest_anti_fatigue(
+        sample,
+        previous_digest_sha256=sample["digest_sha256"],
+        previous_unchanged_streak=5,
+        previous_target_digest=target_a,
+        current_target_digest=target_a,
+        require_matching_target=True,
+        collapse_after_runs=None,
+        locale="zh",
+    )
+    assert disabled["anti_fatigue"]["collapsed"] is False
+    assert disabled["anti_fatigue"]["unchanged_streak"] == 6
+
+    # End-to-end 5-weekday SQLite + isolated channel histories comparison for 1, 3, and None:
+    # Mon (A, blocker 1) -> Tue (A, unchanged) -> Wed (B, rebind) -> Thu (B, +blocker 2) -> Fri (B, unchanged)
+    def _run_five_day_matrix(
+        subdir: str,
+        *,
+        collapse_after_runs: int | None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        work = tmp_path / subdir
+        work.mkdir()
+        goal_id = "demo-blocker-goal"
+        registry_path, runtime_root = _setup_blocker_digest_goal(
+            work,
+            monkeypatch,
+            goal_id=goal_id,
+            blocker_digest_options={
+                "locale": "zh",
+                "collapse_after_runs": collapse_after_runs,
+                "suppress_empty": True,
+            },
+        )
+        binding_path = _write_demo_goal_channel_binding(work, goal_id, chat_id="oc_demo_chat_1")
+        monkeypatch.setattr(
+            "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
+            lambda _rp: binding_path,
+        )
+        common = {
+            "registry_path": registry_path,
+            "runtime_root_arg": str(runtime_root),
+            "goal_id": goal_id,
+            "agent_id": "worker-alpha",
+        }
+        created = add_goal_todo(**common, role="agent", priority="P0", text=initial_title)
+        update_goal_todo(
+            **common,
+            todo_id=created["todo"]["todo_id"],
+            role="agent",
+            status="blocked",
+            reason="Waiting on external release sign-off",
+        )
+
+        reg_path_local = registry_path
+        runtime_root_local = runtime_root
+
+        class _FakeStore:
+            def load_session(self, sid: str) -> dict[str, Any] | None:
+                if sid == _SESSION_ID:
+                    return {
+                        "session_id": _SESSION_ID,
+                        "goal_id": goal_id,
+                        "managed_agent_id": "worker-alpha",
+                    }
+                return None
+
+        class _FakeController:
+            store = _FakeStore()
+            registry_path = reg_path_local
+            coordination_runtime_root = runtime_root_local
+
+            def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("blocker-digest must never submit an LLM turn")
+
+        monkeypatch.setattr(
+            "loopx.capabilities.native_chat.managed_blocker_digest.admit_idle_request",
+            lambda _service, _sid, _aid: {
+                "actor": {"goal_id": goal_id, "agent_id": "worker-alpha"}
+            },
+        )
+
+        cli_double, cli_state = _make_lark_cli_double(fail_first_mget=False)
+        runner = ManagedSessionBlockerDigest(
+            _FakeController(),  # type: ignore[arg-type]
+            deliver_fn=lambda **kwargs: deliver_blocker_digest_to_goal_channel(
+                **kwargs,
+                execute=True,
+                runner=cli_double,
+            ),
+        )
+
+        weekdays = [
+            datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc),  # Day 1 (Mon): A, initial
+            datetime(2026, 12, 15, 1, 35, tzinfo=timezone.utc),  # Day 2 (Tue): A, repeat
+            datetime(2026, 12, 16, 1, 35, tzinfo=timezone.utc),  # Day 3 (Wed): B, rebind
+            datetime(2026, 12, 17, 1, 35, tzinfo=timezone.utc),  # Day 4 (Thu): B, +new blocker
+            datetime(2026, 12, 18, 1, 35, tzinfo=timezone.utc),  # Day 5 (Fri): B, repeat
+        ]
+        receipts: list[dict[str, Any]] = []
+        for idx, day in enumerate(weekdays):
+            if idx == 2:
+                _write_demo_goal_channel_binding(work, goal_id, chat_id="oc_demo_chat_2")
+            elif idx == 3:
+                second = add_goal_todo(**common, role="agent", priority="P1", text=added_title)
+                update_goal_todo(
+                    **common,
+                    todo_id=second["todo"]["todo_id"],
+                    role="agent",
+                    status="blocked",
+                    reason="Waiting on newly escalated staging check",
+                )
+            receipt, mutated = runner.deliver_due(_SESSION_ID, now=day)
+            assert mutated is True
+            assert receipt["llm_turn_created"] is False
+            receipts.append(receipt)
+        return receipts, cli_state
+
+    # Threshold 1: Days 1, 3, 4 expand with full titles; Days 2 and 5 fold on first repeat.
+    r1, s1 = _run_five_day_matrix("threshold_1", collapse_after_runs=1)
+    assert [r["outcome"] for r in r1] == [
+        "delivered",
+        "collapsed_unchanged",
+        "delivered",
+        "delivered",
+        "collapsed_unchanged",
+    ]
+    assert [r["unchanged_streak"] for r in r1] == [1, 2, 1, 1, 2]
+    assert s1["send_calls_by_chat"] == {"oc_demo_chat_1": 2, "oc_demo_chat_2": 3}
+    t1_a = list(s1["sent_cards_by_chat"]["oc_demo_chat_1"].values())
+    t1_b = list(s1["sent_cards_by_chat"]["oc_demo_chat_2"].values())
+    assert initial_title in json.dumps(t1_a[0], ensure_ascii=False)
+    assert "无变化折叠" not in json.dumps(t1_a[0], ensure_ascii=False)
+    assert "无变化折叠" in json.dumps(t1_a[1], ensure_ascii=False)
+    assert initial_title in json.dumps(t1_b[0], ensure_ascii=False)
+    assert "无变化折叠" not in json.dumps(t1_b[0], ensure_ascii=False)
+    assert initial_title in json.dumps(t1_b[1], ensure_ascii=False)
+    assert added_title in json.dumps(t1_b[1], ensure_ascii=False)
+    assert "无变化折叠" not in json.dumps(t1_b[1], ensure_ascii=False)
+    assert "无变化折叠" in json.dumps(t1_b[2], ensure_ascii=False)
+
+    # Threshold 3 & disabled (None): same 5-day sequence never reaches streak 3, so all 5 stay full.
+    for label, threshold in (("threshold_3", 3), ("threshold_none", None)):
+        receipts, state = _run_five_day_matrix(label, collapse_after_runs=threshold)
+        assert [r["outcome"] for r in receipts] == ["delivered"] * 5
+        assert [r["unchanged_streak"] for r in receipts] == [1, 2, 1, 1, 2]
+        cards_b = list(state["sent_cards_by_chat"]["oc_demo_chat_2"].values())
+        assert initial_title in json.dumps(cards_b[0], ensure_ascii=False)
+        assert added_title in json.dumps(cards_b[1], ensure_ascii=False)
+        assert added_title in json.dumps(cards_b[2], ensure_ascii=False)
+        assert all("无变化折叠" not in json.dumps(c, ensure_ascii=False) for c in cards_b)
