@@ -1212,6 +1212,10 @@ def _backfill_pr_comments_if_needed(
 def _is_transient_github_graphql_gateway_error(completed: Any) -> bool:
     if getattr(completed, "returncode", 0) == 0:
         return False
+    # The CLI can fail to decode a large GraphQL page before emitting JSON.
+    # Discard the page and retry the same cursor within the existing size budget.
+    if not getattr(completed, "stdout", "") and str(getattr(completed, "stderr", "")).strip() == "invalid UTF-8 string":
+        return True
     diagnostic = (
         f"{getattr(completed, 'stderr', '') or ''}\n"
         f"{getattr(completed, 'stdout', '') or ''}"
@@ -1279,7 +1283,7 @@ def observe_github_repository_prs(
                     check=False,
                     timeout=20,
                 )
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, UnicodeDecodeError):
                 if size_index + 1 < len(_GITHUB_OPEN_PRS_PAGE_SIZES):
                     size_index += 1
                     continue

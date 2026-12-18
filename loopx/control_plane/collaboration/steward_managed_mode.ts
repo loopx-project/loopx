@@ -1418,6 +1418,32 @@ function normalizeRepositorySlug(value: unknown, label: string): string {
   return slug;
 }
 
+function positiveStalledHours(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new EffectRuntimeRequestError(`pr_filter.${field} must be a positive finite number`);
+  }
+  return value;
+}
+
+function normalizeVerdictHours(filter: JsonObject): Record<string, number> {
+  const field = "min_stalled_hours_by_verdict";
+  const hours = requireJsonObject(filter[field], `pr_filter.${field}`);
+  const keys = Object.keys(hours).sort();
+  if (!keys.length || keys.some(key => !PR_SIGNAL_VERDICTS.has(key))) {
+    throw new EffectRuntimeRequestError(`pr_filter.${field} needs at least one supported verdict and no other keys`);
+  }
+  if (filter.effective_verdicts !== undefined || filter.min_stalled_hours !== undefined) {
+    throw new EffectRuntimeRequestError(`pr_filter.${field} replaces effective_verdicts and min_stalled_hours`);
+  }
+  return Object.fromEntries(keys.map(key => [key, positiveStalledHours(hours[key], `${field}.${key}`)]));
+}
+
+function monitoredVerdicts(filter: JsonObject | null): Set<string> | null {
+  const hours = jsonObject(filter?.min_stalled_hours_by_verdict);
+  if (hours) return new Set(Object.keys(hours));
+  return Array.isArray(filter?.effective_verdicts) ? new Set(filter.effective_verdicts.map(String)) : null;
+}
+
 export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject | null {
   if (value === undefined || value === null) return null;
   const scope = requireJsonObject(value, "steward monitor signal scope");
@@ -1456,6 +1482,7 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
       "author_mode",
       "authors",
       "min_stalled_hours",
+      "min_stalled_hours_by_verdict",
     ]);
     for (const key of Object.keys(rawFilter)) {
       if (!allowedFilterKeys.has(key)) {
@@ -1503,15 +1530,10 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
       nextFilter.author_mode = rawFilter.author_mode;
       nextFilter.authors = [...new Set(authors)].sort();
     }
-    if (rawFilter.min_stalled_hours !== undefined) {
-      if (
-        typeof rawFilter.min_stalled_hours !== "number"
-        || !Number.isFinite(rawFilter.min_stalled_hours)
-        || rawFilter.min_stalled_hours <= 0
-      ) {
-        throw new EffectRuntimeRequestError("pr_filter.min_stalled_hours must be a positive finite number");
-      }
-      nextFilter.min_stalled_hours = rawFilter.min_stalled_hours;
+    if (rawFilter.min_stalled_hours_by_verdict !== undefined) {
+      nextFilter.min_stalled_hours_by_verdict = normalizeVerdictHours(rawFilter);
+    } else if (rawFilter.min_stalled_hours !== undefined) {
+      nextFilter.min_stalled_hours = positiveStalledHours(rawFilter.min_stalled_hours, "min_stalled_hours");
     }
     normalizedFilter = nextFilter;
   }
@@ -1861,16 +1883,19 @@ function filterScopedRepositoryItems(
   filter: JsonObject | null,
   observedAtValue: unknown,
 ): { items: JsonObject[]; observationIncomplete: boolean } {
-  const thresholdMicros = typeof filter?.min_stalled_hours === "number"
+  const hours = jsonObject(filter?.min_stalled_hours_by_verdict);
+  const byVerdict = hours && new Map(Object.entries(hours).map(
+    ([verdict, value]) => [verdict, stalledAgeThresholdMicros(Number(value))],
+  ));
+  const commonThreshold = typeof filter?.min_stalled_hours === "number"
     ? stalledAgeThresholdMicros(filter.min_stalled_hours) : null;
-  const observedAtMicros = thresholdMicros !== null && typeof observedAtValue === "string"
+  const usesAge = byVerdict !== null || commonThreshold !== null;
+  const observedAtMicros = usesAge && typeof observedAtValue === "string"
     ? parseTodoTimestampMicros(observedAtValue.trim()) : null;
-  if (thresholdMicros !== null && observedAtMicros === null) {
+  if (usesAge && observedAtMicros === null) {
     throw new EffectRuntimeRequestError("scoped monitor min_stalled_hours requires a valid observed_at timestamp");
   }
-  const effectiveVerdicts = Array.isArray(filter?.effective_verdicts)
-    ? new Set(filter.effective_verdicts.map(String))
-    : null;
+  const effectiveVerdicts = monitoredVerdicts(filter);
   const requiredApprovers = Array.isArray(filter?.required_approver_declarations)
     ? filter.required_approver_declarations.map(String)
     : null;
@@ -1906,15 +1931,17 @@ function filterScopedRepositoryItems(
     ) {
       continue;
     }
-    if (effectiveVerdicts !== null) {
-      const verdict = activeExactRequestChanges
-        ? "REQUEST_CHANGES"
-        : String(reviewSummary?.effective_verdict ?? "NONE");
-      if (!effectiveVerdicts.has(verdict)) continue;
+    const verdict = activeExactRequestChanges ? "REQUEST_CHANGES" : reviewSummary?.effective_verdict;
+    // A missing review observation cannot prove an unreviewed head.
+    if (byVerdict && (typeof verdict !== "string" || !PR_SIGNAL_VERDICTS.has(verdict))) {
+      return { items: [], observationIncomplete: true };
     }
+    const selected = String(verdict ?? "NONE");
+    if (effectiveVerdicts && !effectiveVerdicts.has(selected)) continue;
     if (requiredApprovers !== null && !hasMatchingApprovedReviewerDeclaration(item, requiredApprovers)) {
       continue;
     }
+    const thresholdMicros = byVerdict?.get(selected) ?? commonThreshold;
     if (thresholdMicros !== null && observedAtMicros !== null) {
       const authorReplied = item.author_replied_after_request_changes === true
         || reviewSummary?.author_replied_after_request_changes === true;
@@ -1924,11 +1951,8 @@ function filterScopedRepositoryItems(
         ? item.stalled_since
         : (typeof reviewSummary?.stalled_since === "string" ? reviewSummary.stalled_since : null);
       if (
-        hasExplicitStalledSince
-        && rawStalledSince === null
-        && effectiveVerdicts !== null
-        && effectiveVerdicts.size === 1
-        && effectiveVerdicts.has("REQUEST_CHANGES")
+        selected === "REQUEST_CHANGES" && rawStalledSince === null
+        && (byVerdict !== null || (hasExplicitStalledSince && effectiveVerdicts?.size === 1))
       ) {
         continue;
       }
@@ -1939,10 +1963,13 @@ function filterScopedRepositoryItems(
       if (commentsCoverageIncomplete) {
         return { items: [], observationIncomplete: true };
       }
-      const basisIso = rawStalledSince ?? (typeof item.updatedAt === "string" ? item.updatedAt : null);
+      const updatedAt = typeof item.updatedAt === "string" ? item.updatedAt : null;
+      const basisIso = byVerdict && selected !== "REQUEST_CHANGES" ? updatedAt : rawStalledSince ?? updatedAt;
       const basisMicros = basisIso === null ? null : parseTodoTimestampMicros(basisIso.trim());
+      if (byVerdict && basisMicros === null) return { items: [], observationIncomplete: true };
       const stalledAgeMicros = basisMicros === null ? null : observedAtMicros - basisMicros;
-      const authorReplyBypass = authorReplied && authorMode === "exclude";
+      const authorReplyBypass = authorReplied && authorMode === "exclude"
+        && (byVerdict === null || selected === "REQUEST_CHANGES");
       const thresholdMet = stalledAgeMicros !== null && stalledAgeMicros >= thresholdMicros;
       if (!authorReplyBypass && !thresholdMet) {
         continue;
@@ -2081,10 +2108,8 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
   if (delegationEval?.observationIncomplete) {
     return incompleteObservation;
   }
-  const rawMinStalledHours = prFilter?.min_stalled_hours;
-  const usesStalledAgeFilter = typeof rawMinStalledHours === "number"
-    && Number.isFinite(rawMinStalledHours)
-    && rawMinStalledHours > 0;
+  const usesStalledAgeFilter = prFilter?.min_stalled_hours !== undefined
+    || prFilter?.min_stalled_hours_by_verdict !== undefined;
   const scopedResult = signalScope !== null && rawRepoItems !== null
     ? filterScopedRepositoryItems(
       rawRepoItems,
@@ -2127,9 +2152,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
       .map(([key, item]) => [key, canonical(item)]));
     return value;
   }
-  const effectiveVerdicts = Array.isArray(prFilter?.effective_verdicts)
-    ? new Set(prFilter.effective_verdicts.map(String))
-    : null;
+  const effectiveVerdicts = monitoredVerdicts(prFilter);
   const approvalSourceBuckets = scopedRepoItems !== null && effectiveVerdicts?.has("APPROVE")
     ? buildApprovalSourceBuckets(scopedRepoItems, multiRepo)
     : null;
