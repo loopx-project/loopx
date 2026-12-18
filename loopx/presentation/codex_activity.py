@@ -303,3 +303,326 @@ class CodexActivitySteps:
                 if len(paths) > 1:
                     step["detail"] = _limit("\n".join(paths), DETAIL_LIMIT)
         return step
+
+
+_OAR_COMMAND_TOOLS = frozenset({
+    "bash", "command", "exec", "exec_command", "execute_command",
+    "run_command", "run_terminal_cmd", "shell", "terminal",
+})
+_OAR_READ_TOOLS = frozenset({"cat", "read", "read_file", "view", "view_file"})
+_OAR_LIST_TOOLS = frozenset({"find", "find_by_name", "glob", "list_dir", "list_directory", "ls"})
+_OAR_GREP_TOOLS = frozenset({"grep", "grep_search", "rg", "ripgrep", "search_code"})
+_OAR_WEB_SEARCH_TOOLS = frozenset({"search_web", "web_search", "websearch"})
+_OAR_EDIT_TOOLS = frozenset({
+    "apply_patch", "create_file", "delete_file", "edit", "edit_file",
+    "multi_edit", "notebook_edit", "replace", "str_replace_editor",
+    "write", "write_file",
+})
+_OAR_OMITTED_INPUT_KEYS = frozenset({
+    "content", "contents", "data", "data_url", "diff", "edits",
+    "new_str", "new_string", "old_str", "old_string", "patch",
+    "replacement", "script", "target",
+})
+
+
+def _oar_first_text(mapping: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _oar_classify_tool(server: str | None, name: str) -> str:
+    if server:
+        return "mcpToolCall"
+    lower = name.strip().lower()
+    if lower in _OAR_EDIT_TOOLS:
+        return "fileChange"
+    if lower in _OAR_WEB_SEARCH_TOOLS:
+        return "webSearch"
+    if lower in (_OAR_COMMAND_TOOLS | _OAR_READ_TOOLS | _OAR_LIST_TOOLS | _OAR_GREP_TOOLS):
+        return "commandExecution"
+    return "dynamicToolCall"
+
+
+def _oar_safe_tool_detail(raw_input: Any) -> str:
+    if not isinstance(raw_input, dict):
+        return ""
+    parts: list[str] = []
+    for key, value in raw_input.items():
+        key_str = str(key or "").strip()
+        if not key_str or key_str.lower() in _OAR_OMITTED_INPUT_KEYS:
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            compact = " ".join(str(value).split())
+            if compact:
+                parts.append(f"{key_str}: {_limit(compact, 240)}")
+        if len(parts) >= 6:
+            break
+    return "\n".join(parts)
+
+
+class OarActivitySteps:
+    """Project normalized OAR stream events onto redacted ``agent.phase`` steps.
+
+    Reuses ``CodexActivitySteps`` path/secret redaction and pins each tool
+    call's ``kind`` across ``tool_call_started`` -> ``tool_call_input`` ->
+    ``tool_call_ended`` so live and replay folds update steps in place without
+    exposing raw reasoning or tool outputs.
+    """
+
+    def __init__(
+        self,
+        *,
+        protected_paths: Iterable[Path | str] = (),
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._steps = CodexActivitySteps(protected_paths=protected_paths, clock=clock)
+        self._clock = clock
+        self._calls: dict[str, dict[str, Any]] = {}
+        self._call_seq = 0
+        self._active_reasoning_id: str | None = None
+        self._reasoning_seq = 0
+        self._reasoning_emitted_at = float("-inf")
+
+    def _close_reasoning(self) -> dict[str, Any] | None:
+        if self._active_reasoning_id is None:
+            return None
+        rid = self._active_reasoning_id
+        self._active_reasoning_id = None
+        return self._steps.completed({"id": rid, "type": "reasoning"})
+
+    def _build_item(
+        self,
+        state: dict[str, Any],
+        *,
+        status: str = "inProgress",
+        exit_code: int | None = None,
+        file_changes: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        call_id = state["id"]
+        item_type = state["item_type"]
+        server = state.get("server")
+        name = state.get("name") or "tool"
+        lower = name.lower()
+        raw_input = state.get("input")
+        input_map = raw_input if isinstance(raw_input, dict) else {}
+
+        if item_type == "fileChange":
+            paths: list[str] = []
+            for row in file_changes or []:
+                path = row.get("path")
+                if isinstance(path, str) and path.strip():
+                    paths.append(path.strip())
+            if not paths:
+                single = _oar_first_text(
+                    input_map, "Path", "path", "file_path", "filePath", "target_file", "filename",
+                )
+                if single:
+                    paths.append(single)
+            return {
+                "id": call_id,
+                "type": "fileChange",
+                "status": status,
+                "changes": [{"path": path} for path in (paths or [name])],
+            }
+
+        if item_type == "webSearch":
+            query = _oar_first_text(input_map, "query", "Query", "q", "search_query", "pattern")
+            return {
+                "id": call_id,
+                "type": "webSearch",
+                "status": status,
+                "query": query or name,
+            }
+
+        if item_type == "commandExecution":
+            item: dict[str, Any] = {"id": call_id, "type": "commandExecution", "status": status}
+            if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+                item["exitCode"] = exit_code
+            if lower in _OAR_READ_TOOLS:
+                target = _oar_first_text(
+                    input_map, "Path", "path", "file_path", "filePath", "target_file",
+                )
+                item["command"] = f"{name} {target}".strip()
+                if target:
+                    item["commandActions"] = [{"type": "read", "name": target}]
+                return item
+            if lower in _OAR_LIST_TOOLS:
+                target = _oar_first_text(
+                    input_map, "DirectoryPath", "SearchDirectory", "Path", "path", "pattern",
+                )
+                item["command"] = f"{name} {target}".strip()
+                item["commandActions"] = [{"type": "listFiles", "path": target or "."}]
+                return item
+            if lower in _OAR_GREP_TOOLS:
+                query = _oar_first_text(input_map, "Query", "query", "pattern", "regex")
+                scope = _oar_first_text(input_map, "SearchPath", "path", "Path")
+                cmd = " ".join(part for part in (name, query, scope) if part)
+                item["command"] = cmd or name
+                if query:
+                    item["commandActions"] = [{"type": "search", "query": query}]
+                return item
+            command = _oar_first_text(
+                input_map, "CommandLine", "command", "cmd", "toolSummary", "description",
+            )
+            item["command"] = command or name
+            return item
+
+        return {
+            "id": call_id,
+            "type": item_type,
+            "status": status,
+            **({"server": server} if server else {}),
+            "tool": name,
+        }
+
+    def _attach_tool_detail(self, step: dict[str, Any] | None, state: dict[str, Any]) -> dict[str, Any] | None:
+        if step is None:
+            return None
+        if step.get("kind") == "tool" and not step.get("detail"):
+            summary = _oar_safe_tool_detail(state.get("input"))
+            if summary:
+                cleaned = self._steps._detail(summary)
+                if cleaned:
+                    step = {**step, "detail": cleaned}
+        return step
+
+    def consume(self, event: Any) -> list[tuple[str, dict[str, Any]]]:
+        """Consume one OAR stream event and return ``(phase_kind, step)`` pairs."""
+        if not isinstance(event, dict):
+            return []
+        kind = str(event.get("kind") or "")
+        emitted: list[tuple[str, dict[str, Any]]] = []
+
+        if kind == "reasoning":
+            now = self._clock()
+            if self._active_reasoning_id is None:
+                self._reasoning_seq += 1
+                rid = _step_id(event.get("messageId") or f"oar-reasoning-{self._reasoning_seq}")
+                self._active_reasoning_id = rid
+                self._reasoning_emitted_at = now
+                step = self._steps.started({"id": rid, "type": "reasoning"})
+                if step is not None:
+                    emitted.append(("reasoning", step))
+            elif now - self._reasoning_emitted_at >= REASONING_UPDATE_INTERVAL_SEC:
+                self._reasoning_emitted_at = now
+                rid = self._active_reasoning_id
+                started = self._steps._started.get(rid, now)
+                emitted.append((
+                    "reasoning",
+                    {
+                        "id": rid,
+                        "kind": "reasoning",
+                        "state": "running",
+                        "title": "",
+                        "duration_ms": max(0, int((now - started) * 1000)),
+                    },
+                ))
+            return emitted
+
+        if kind == "tool_call_started":
+            closed = self._close_reasoning()
+            if closed is not None:
+                emitted.append(("reasoning", closed))
+            self._call_seq += 1
+            raw_call_id = event.get("callId") or f"oar-call-{self._call_seq}"
+            call_id = _step_id(raw_call_id)
+            server = str(event["server"]).strip() if isinstance(event.get("server"), str) and str(event["server"]).strip() else None
+            tool_name = _oar_first_text(event, "toolName", "tool") or "tool"
+            state: dict[str, Any] = {
+                "id": call_id,
+                "server": server,
+                "name": tool_name,
+                "item_type": _oar_classify_tool(server, tool_name),
+                "input": event.get("input"),
+            }
+            self._calls[call_id] = state
+            step = self._attach_tool_detail(self._steps.started(self._build_item(state)), state)
+            if step is not None:
+                emitted.append(("tool", step))
+            return emitted
+
+        if kind == "tool_call_input":
+            raw_call_id = event.get("callId")
+            if raw_call_id is None:
+                return []
+            call_id = _step_id(raw_call_id)
+            state = self._calls.get(call_id)
+            if state is None:
+                return []
+            new_input = event.get("input")
+            if isinstance(new_input, dict) and isinstance(state.get("input"), dict):
+                state["input"] = {**state["input"], **new_input}
+            elif new_input is not None:
+                state["input"] = new_input
+            step = self._attach_tool_detail(self._steps.started(self._build_item(state)), state)
+            if step is not None:
+                emitted.append(("tool", step))
+            return emitted
+
+        if kind == "tool_call_ended":
+            closed = self._close_reasoning()
+            if closed is not None:
+                emitted.append(("reasoning", closed))
+            raw_call_id = event.get("callId")
+            if raw_call_id is None:
+                return emitted
+            call_id = _step_id(raw_call_id)
+            state = self._calls.pop(call_id, None)
+            if state is None:
+                tool_name = _oar_first_text(event, "toolName", "tool") or "tool"
+                state = {
+                    "id": call_id,
+                    "server": None,
+                    "name": tool_name,
+                    "item_type": _oar_classify_tool(None, tool_name),
+                    "input": None,
+                }
+            raw_exit = event.get("exitCode")
+            exit_code = raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+            failed = event.get("result") == "failed" or (exit_code is not None and exit_code != 0)
+            raw_changes = event.get("fileChanges")
+            file_changes = (
+                [row for row in raw_changes if isinstance(row, dict)]
+                if isinstance(raw_changes, list)
+                else None
+            )
+            item = self._build_item(
+                state,
+                status="failed" if failed else "completed",
+                exit_code=exit_code,
+                file_changes=file_changes,
+            )
+            step = self._attach_tool_detail(self._steps.completed(item), state)
+            if step is not None:
+                emitted.append(("tool", step))
+            return emitted
+
+        if kind == "text_delta":
+            closed = self._close_reasoning()
+            if closed is not None:
+                emitted.append(("reasoning", closed))
+            return emitted
+
+        return []
+
+    def finish_turn(self, *, completed: bool) -> list[tuple[str, dict[str, Any]]]:
+        """Close open reasoning; settle unended tool calls only on confirmed Turn completion."""
+        emitted: list[tuple[str, dict[str, Any]]] = []
+        closed = self._close_reasoning()
+        if closed is not None:
+            emitted.append(("reasoning", closed))
+        if not completed:
+            self._calls.clear()
+            return emitted
+        for call_id in list(self._calls):
+            state = self._calls.pop(call_id)
+            step = self._attach_tool_detail(
+                self._steps.completed(self._build_item(state, status="completed")),
+                state,
+            )
+            if step is not None:
+                emitted.append(("tool", step))
+        return emitted

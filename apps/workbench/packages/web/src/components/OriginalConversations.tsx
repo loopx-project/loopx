@@ -1173,6 +1173,12 @@ function AgentConversations({
             ? prev : { ...prev, messages: [...prev.messages, input] });
           attachTurn(turn);
         }}
+        onTurnQueued={(turnId, input) => {
+          setRefreshError(false);
+          setControlError(null);
+          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turnId || item.id === input.id)
+            ? prev : { ...prev, messages: [...prev.messages, input] });
+        }}
         onSteered={(turnId, update) => {
           setLiveTurn(prev => prev?.turnId === turnId ? {
             ...prev, steered: [...prev.steered.filter(item => item.id !== update.id), update],
