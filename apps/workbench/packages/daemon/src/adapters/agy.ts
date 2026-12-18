@@ -466,6 +466,12 @@ export class AgyAdapter extends AcpAdapter {
     return { rows, complete: true };
   }
 
+  async loadSubagentHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
+    const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), agentSessionId, true);
+    if (!found) return [];
+    return readAgyHistory(found.transcriptPath, found.brainDir, { includeSystemTurns: true });
+  }
+
   override async loadHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
     const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), agentSessionId, true);
     if (found) return readAgyHistory(found.transcriptPath, found.brainDir);
