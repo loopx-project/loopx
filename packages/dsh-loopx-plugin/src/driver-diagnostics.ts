@@ -7,6 +7,7 @@ export const DIAGNOSTIC_LOG_MAX_BYTES = 5 * 1024 * 1024
 export const NOT_READY_LOG_INTERVAL_MS = 60_000
 export const DIAGNOSTIC_QUEUE_MAX_ENTRIES = 256
 export const DIAGNOSTIC_QUEUE_MAX_BYTES = 512 * 1024
+const CRITICAL_PAUSE_OVERFLOW_BYTES = 64 * 1024
 
 export interface DriverDiagnosticsIo {
   readonly stat: (path: string) => Promise<{ readonly size: number } | undefined>
@@ -28,6 +29,8 @@ export interface DriverDiagnosticsOptions {
 interface QueuedDiagnostic {
   readonly line: string
   readonly bytes: number
+  readonly critical: boolean
+  readonly droppedIncluded: number
 }
 
 const defaultDiagnosticsIo: DriverDiagnosticsIo = Object.freeze({
@@ -113,8 +116,9 @@ export class DriverDiagnosticsWriter {
         kind,
         ...details,
       }
-      if (this.droppedCount > 0) {
-        payload.dropped = this.droppedCount
+      const droppedIncluded = this.droppedCount
+      if (droppedIncluded > 0) {
+        payload.dropped = droppedIncluded
       }
       const line = `${JSON.stringify(payload)}\n`
       const bytes = Buffer.byteLength(line)
@@ -127,7 +131,8 @@ export class DriverDiagnosticsWriter {
       if (signature !== undefined && sessionId !== null) {
         this.lastNotReady.set(sessionId, { signature, time })
       }
-      this.queue.push({ line, bytes })
+      const critical = kind === 'resume_pause_write_failed' || kind === 'resume_pause_cleared'
+      this.queue.push({ line, bytes, critical, droppedIncluded })
       this.queuedBytes += bytes
       this.ensureDrain()
     } catch {
@@ -164,20 +169,33 @@ export class DriverDiagnosticsWriter {
   }
 
   private async drain(): Promise<void> {
+    let rotationBlockedInBatch = false
     while (this.queue.length > 0) {
       const next = this.queue.shift()!
       this.queuedBytes = Math.max(0, this.queuedBytes - next.bytes)
       try {
+        let rotationBlocked = false
         const info = await this.io.stat(this.filePath)
         if (info === undefined) {
           await this.io.mkdir(this.logsDir, { recursive: true })
         } else if (info.size + next.bytes > this.maxBytes) {
           if (this.io === defaultDiagnosticsIo) {
-            if (preserveUnresolvedPauseRecordsBeforeRotation(this.logsDir, this.filePath)) {
+            if (!rotationBlockedInBatch
+              && preserveUnresolvedPauseRecordsBeforeRotation(this.logsDir, this.filePath)) {
               await this.io.rename(this.filePath, `${this.filePath}.1`)
+            } else {
+              rotationBlocked = true
+              rotationBlockedInBatch = true
             }
           } else {
             await this.io.rename(this.filePath, `${this.filePath}.1`)
+          }
+        }
+        if (rotationBlocked) {
+          const overflowLimit = this.maxBytes + CRITICAL_PAUSE_OVERFLOW_BYTES
+          if (!next.critical || (info !== undefined && info.size + next.bytes > overflowLimit)) {
+            this.droppedCount += 1 + next.droppedIncluded
+            continue
           }
         }
         await this.io.appendFile(this.filePath, next.line, { mode: 0o600 })

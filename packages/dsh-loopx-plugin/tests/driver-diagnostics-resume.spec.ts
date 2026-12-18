@@ -31,6 +31,7 @@ import type {
   HostSessionQuery,
 } from '../src/driver.ts'
 import {
+  DIAGNOSTIC_LOG_MAX_BYTES,
   DriverDiagnosticsWriter,
   resolveDshHome,
 } from '../src/driver-diagnostics.ts'
@@ -40,6 +41,7 @@ import {
   errorPauseFile,
   errorPauseLogDirFile,
   errorPausePendingClearFile,
+  preserveUnresolvedPauseRecordsBeforeRotation,
   writePersistedErrorPause,
 } from '../src/driver-error-pause.ts'
 
@@ -1855,5 +1857,213 @@ describe('DSH driver diagnostics and restart resume (#9299)', () => {
     driver.onInboxInserted(fixture.agent, resumeMsg)
     expect(JSON.parse(await readFile(errorPauseFile(home, fixture.session)!, 'utf8')).paused).toBe(false)
     await driver.dispose()
+  })
+
+  it('preserves archive pause record on transient EIO during 5 MiB rotation, bounds writes, and retries cleanly on recovery', async () => {
+    const home = await makeTempHome('dsh-archive-eio-rotation-')
+    const sessionId = 'sess-archive-eio-rotation'
+    const fixture = makeTestAgent(sessionId, {
+      events: [makeSkillInvocationEvent(1), makeTurnEndEvent(2, 'completed')],
+    })
+    const logsDir = join(home, 'logs')
+    const activeLog = join(logsDir, 'dsh-loopx-driver.jsonl')
+    const archiveLog = `${activeLog}.1`
+    const promotedPausePath = errorPauseLogDirFile(home, fixture.session)!
+    await mkdir(logsDir, { recursive: true })
+
+    // Verify absent and empty archives still allow rotation cleanly.
+    expect(preserveUnresolvedPauseRecordsBeforeRotation(logsDir, activeLog)).toBe(true)
+    await writeFile(archiveLog, '', 'utf8')
+    expect(preserveUnresolvedPauseRecordsBeforeRotation(logsDir, activeLog)).toBe(true)
+
+    // Seed .1 with the sole fallback error-pause record (throughSeq=2), all dedicated pause files absent,
+    // and fill the active log to >= 5 MiB so the next driver_start triggers rotation.
+    const archivePauseLine = `${JSON.stringify({
+      time: new Date().toISOString(),
+      sessionId,
+      kind: 'resume_pause_write_failed',
+      throughSeq: 2,
+      updatedAt: 1_700_000_000_000,
+    })}\n`
+    await writeFile(archiveLog, archivePauseLine, 'utf8')
+    const padLine = `${JSON.stringify({ time: new Date().toISOString(), sessionId: 'other-session', kind: 'observe', pad: 'p'.repeat(4096) })}\n`
+    const padCount = Math.ceil(DIAGNOSTIC_LOG_MAX_BYTES / Buffer.byteLength(padLine))
+    await writeFile(activeLog, padLine.repeat(padCount), 'utf8')
+    const initialActiveSize = (await stat(activeLog)).size
+    expect(initialActiveSize).toBeGreaterThanOrEqual(DIAGNOSTIC_LOG_MAX_BYTES)
+
+    // Inject a single transient EIO on the first readFileSync of .1 during rotation.
+    const origReadFileSync = fs.readFileSync
+    let injectedEioCount = 0
+    let driver: LoopXContinuationDriver
+    try {
+      fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+        if (injectedEioCount === 0 && String(args[0]) === archiveLog) {
+          injectedEioCount += 1
+          throw Object.assign(new Error('injected transient EIO reading archive .1'), { code: 'EIO' })
+        }
+        return (origReadFileSync as (...a: unknown[]) => unknown)(...args)
+      }) as typeof fs.readFileSync
+      syncBuiltinESMExports()
+
+      driver = new LoopXContinuationDriver({
+        isLiveAgent: () => false,
+        errorPauseHome: home,
+        diagnosticHome: home,
+        runner: makeRunner({ shouldRun: true }),
+        retryDelaysMs: [0, 0],
+      })
+      await driver.flushDiagnostics()
+    } finally {
+      fs.readFileSync = origReadFileSync
+      syncBuiltinESMExports()
+    }
+
+    expect(injectedEioCount).toBe(1)
+    // Immediately after the transient EIO (before any retry):
+    // .1 MUST NOT have been overwritten, and active log MUST NOT have grown past 5 MiB.
+    expect(await readFile(archiveLog, 'utf8')).toBe(archivePauseLine)
+    expect((await stat(activeLog)).size).toBe(initialActiveSize)
+    await expect(stat(promotedPausePath)).rejects.toMatchObject({ code: 'ENOENT' })
+
+    // Next diagnostic write (`driver_dispose`) retries rotation now that .1 is readable,
+    // promotes the pause record into non-rolling storage, rotates the 5 MiB log, and reports dropped=1.
+    await driver.dispose()
+    expect((await stat(promotedPausePath)).isFile()).toBe(true)
+    const promoted = JSON.parse(await readFile(promotedPausePath, 'utf8'))
+    expect(promoted).toMatchObject({ sessionId, throughSeq: 2, paused: true })
+    expect((await stat(activeLog)).size).toBeLessThan(DIAGNOSTIC_LOG_MAX_BYTES)
+    const postRetryRecords = await readDiagnosticRecords(home)
+    expect(postRetryRecords).toHaveLength(1)
+    expect(postRetryRecords[0]).toMatchObject({ kind: 'driver_dispose', dropped: 1 })
+
+    const runChildColdResume = async (targetHome: string): Promise<string[]> => {
+      const script = `
+        import { LoopXContinuationDriver } from ${JSON.stringify(DRIVER_MODULE_URL)};
+        const home = ${JSON.stringify(targetHome)};
+        const sessionId = ${JSON.stringify(sessionId)};
+        const session = {
+          id: sessionId,
+          header: { version: 0, id: sessionId, createdAt: 1, cwd: '/fixture/project', seedLength: 0 },
+          snapshotEvents: () => [
+            { type: 'user/message', seq: 1, time: 1, data: { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Loaded loopx.' }], source: { kind: 'skill-invocation', name: 'loopx', form: 'instructions' } } },
+            { type: 'turn/end', seq: 2, time: 2, data: { turn: 0, reason: { kind: 'completed' } } },
+          ],
+          surface: { nodes: [] },
+        };
+        const resolved = [];
+        const runner = async (_file, args) => {
+          if (args.at(-1) === '--version') return { exitCode: 0, stdout: 'loopx 2.4.0\\n', stderr: '' };
+          if (args.includes('resolve-agent-thread')) {
+            return { exitCode: 0, stdout: JSON.stringify({ schema_version: 'loopx_thread_agent_binding_resolution_v0', ok: true, status: 'bound', host_surface: 'deepseek-harness-native', thread_id: sessionId, goal_id: 'g1', agent_id: 'a1', matches: [{ goal_id: 'g1', agent_id: 'a1' }] }), stderr: '' };
+          }
+          if (args.includes('goal-lifecycle')) {
+            return { exitCode: 0, stdout: JSON.stringify({ schema_version: 'loopx_goal_activation_transition_v1', goal_id: 'g1', ok: true, dry_run: true, execute: false, written: false, partial_write: false, before_state: 'active', after_state: 'stopped', changed: true, readback: { schema_version: 'loopx_goal_activation_readback_v1', status: 'not_executed', verified: false } }), stderr: '' };
+          }
+          throw new Error('unexpected args: ' + args.join(' '));
+        };
+        const driver = new LoopXContinuationDriver({ isLiveAgent: () => false, errorPauseHome: home, diagnosticHome: home, runner, retryDelaysMs: [0, 0] });
+        await driver.resumePersistedSessions(
+          {
+            async listSessions() { return [{ header: session.header, persisted: true }]; },
+            async inspectSession(_id, inspect) { return inspect(session); },
+          },
+          {
+            async resolveAgent(id) { resolved.push(String(id)); return { agent: { id, session } }; },
+          },
+          () => false,
+          new AbortController().signal,
+        );
+        await driver.dispose();
+        process.stdout.write(JSON.stringify(resolved));
+      `
+      const { stdout } = await execFileAsync(process.execPath, [
+        '--no-warnings',
+        '--experimental-transform-types',
+        '--input-type=module',
+        '-e',
+        script,
+      ])
+      return JSON.parse(stdout) as string[]
+    }
+
+    // Separate OS process cold resume MUST keep the session paused (0 resolveAgent calls).
+    expect(await runChildColdResume(home)).toEqual([])
+
+    // Also verify the immediate-crash path: if the previous process crashes right after the
+    // transient EIO (before any retry writes promotedPausePath), a separate OS process STILL
+    // preserves the pause from .1 and loads 0 times, while its own rotation promotes the pause.
+    const crashHome = await makeTempHome('dsh-archive-eio-crash-')
+    const crashLogsDir = join(crashHome, 'logs')
+    const crashActive = join(crashLogsDir, 'dsh-loopx-driver.jsonl')
+    const crashArchive = `${crashActive}.1`
+    await mkdir(crashLogsDir, { recursive: true })
+    await writeFile(crashArchive, archivePauseLine, 'utf8')
+    await writeFile(crashActive, padLine.repeat(padCount), 'utf8')
+    let crashEioCount = 0
+    try {
+      fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+        if (crashEioCount === 0 && String(args[0]) === crashArchive) {
+          crashEioCount += 1
+          throw Object.assign(new Error('injected EIO before crash'), { code: 'EIO' })
+        }
+        return (origReadFileSync as (...a: unknown[]) => unknown)(...args)
+      }) as typeof fs.readFileSync
+      syncBuiltinESMExports()
+      const crashWriter = new DriverDiagnosticsWriter({ home: crashHome })
+      crashWriter.log('driver_start')
+      await crashWriter.flush()
+    } finally {
+      fs.readFileSync = origReadFileSync
+      syncBuiltinESMExports()
+    }
+    expect(crashEioCount).toBe(1)
+    expect(await readFile(crashArchive, 'utf8')).toBe(archivePauseLine)
+    await expect(stat(errorPauseLogDirFile(crashHome, fixture.session)!)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await runChildColdResume(crashHome)).toEqual([])
+    expect((await stat(errorPauseLogDirFile(crashHome, fixture.session)!)).isFile()).toBe(true)
+
+    // Also verify a standalone DriverDiagnosticsWriter reports cumulative dropped entries across retries.
+    const retryHome = await makeTempHome('dsh-archive-eio-retry-dropped-')
+    const retryLogsDir = join(retryHome, 'logs')
+    const retryActive = join(retryLogsDir, 'dsh-loopx-driver.jsonl')
+    const retryArchive = `${retryActive}.1`
+    await mkdir(retryLogsDir, { recursive: true })
+    await writeFile(retryArchive, archivePauseLine, 'utf8')
+    await writeFile(retryActive, padLine.repeat(2), 'utf8')
+    const retryInitialSize = (await stat(retryActive)).size
+    const writer = new DriverDiagnosticsWriter({ home: retryHome, maxBytes: retryInitialSize - 10 })
+    let retryEioCount = 0
+    try {
+      fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+        if (retryEioCount === 0 && String(args[0]) === retryArchive) {
+          retryEioCount += 1
+          throw Object.assign(new Error('injected EIO for retry test'), { code: 'EIO' })
+        }
+        return (origReadFileSync as (...a: unknown[]) => unknown)(...args)
+      }) as typeof fs.readFileSync
+      syncBuiltinESMExports()
+      writer.log('observe', 'other-session', { step: 1 })
+      writer.log('observe', 'other-session', { step: 2 })
+      await writer.flush()
+    } finally {
+      fs.readFileSync = origReadFileSync
+      syncBuiltinESMExports()
+    }
+    expect(retryEioCount).toBe(1)
+    expect(await readFile(retryArchive, 'utf8')).toBe(archivePauseLine)
+    expect((await stat(retryActive)).size).toBe(retryInitialSize)
+
+    // After transient EIO clears, the next log retries rotation, promotes the pause record,
+    // rotates the file, and records the dropped count.
+    writer.log('observe', 'other-session', { step: 3 })
+    await writer.flush()
+    const freshRecords = (await readFile(retryActive, 'utf8'))
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+    expect(freshRecords).toHaveLength(1)
+    expect(freshRecords[0]).toMatchObject({ kind: 'observe', step: 3, dropped: 2 })
+    expect((await stat(errorPauseLogDirFile(retryHome, fixture.session)!)).isFile()).toBe(true)
   })
 })

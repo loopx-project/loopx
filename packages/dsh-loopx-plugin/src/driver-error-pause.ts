@@ -25,6 +25,12 @@ type PauseFileRead =
   | { readonly kind: 'valid'; readonly record: PersistedPauseRecord }
   | { readonly kind: 'corrupt' }
 
+type DiagnosticScanResult =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'empty' }
+  | { readonly kind: 'ok'; readonly matched: number }
+  | { readonly kind: 'error' }
+
 export interface WriteErrorPauseResult {
   readonly ok: boolean
   readonly durable: boolean
@@ -165,12 +171,18 @@ function scanDiagnosticFilePauseEntries(
   filePath: string,
   perSession: Map<string, PersistedPauseRecord>,
   onlySessionId?: string,
-): void {
+): DiagnosticScanResult {
+  let exists = false
   try {
     const info = statSync(filePath, { throwIfNoEntry: false })
-    if (info === undefined || !info.isFile() || info.size === 0) return
+    if (info === undefined) return { kind: 'absent' }
+    if (!info.isFile()) return { kind: 'error' }
+    exists = true
+    if (info.size === 0) return { kind: 'empty' }
     const text = readFileSync(filePath, 'utf8')
-    if (!text.includes(PAUSE_RECORD_MARKER)) return
+    if (text.length === 0) return { kind: 'empty' }
+    if (!text.includes(PAUSE_RECORD_MARKER)) return { kind: 'ok', matched: 0 }
+    let matched = 0
     for (const line of text.split('\n')) {
       if (!line.includes(PAUSE_RECORD_MARKER)) continue
       let parsed: unknown
@@ -201,19 +213,29 @@ function scanDiagnosticFilePauseEntries(
         // Log entries are ordered chronologically; a later verified clear overrides an earlier failure.
         perSession.set(sessionId, candidate)
       }
+      matched += 1
     }
-  } catch {
-    // Unreadable diagnostics are handled separately; never throw out of pause inspection.
+    return { kind: 'ok', matched }
+  } catch (error: unknown) {
+    if (!exists && (error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { kind: 'absent' }
+    }
+    return { kind: 'error' }
   }
 }
 
-function readDiagnosticFallbackPause(home: string, sessionId: string): PersistedPauseRecord | undefined {
+function readDiagnosticFallbackPause(
+  home: string,
+  sessionId: string,
+): { readonly kind: 'corrupt' } | { readonly kind: 'ok'; readonly record: PersistedPauseRecord | undefined } {
   const logFile = join(home, 'logs', 'dsh-loopx-driver.jsonl')
   const perSession = new Map<string, PersistedPauseRecord>()
   // Scan archived .1 first, then active log in full (never truncated by a rolling tail window).
-  scanDiagnosticFilePauseEntries(`${logFile}.1`, perSession, sessionId)
-  scanDiagnosticFilePauseEntries(logFile, perSession, sessionId)
-  return perSession.get(sessionId)
+  const archiveScan = scanDiagnosticFilePauseEntries(`${logFile}.1`, perSession, sessionId)
+  if (archiveScan.kind === 'error') return { kind: 'corrupt' }
+  const activeScan = scanDiagnosticFilePauseEntries(logFile, perSession, sessionId)
+  if (activeScan.kind === 'error') return { kind: 'corrupt' }
+  return { kind: 'ok', record: perSession.get(sessionId) }
 }
 
 /**
@@ -221,8 +243,8 @@ function readDiagnosticFallbackPause(home: string, sessionId: string): Persisted
  * `.1` diagnostic archive into dedicated non-rolling pause files inside `logsDir` so diagnostic
  * rotation can never evict an unrecovered error pause.
  *
- * Returns `false` if an unresolved pause record could not be durably preserved (signaling the
- * caller not to destructively overwrite `.1`).
+ * Returns `false` if `.1` or active diagnostics cannot be reliably inspected or if an unresolved
+ * pause record cannot be durably preserved (signaling the caller not to destructively overwrite `.1`).
  */
 export function preserveUnresolvedPauseRecordsBeforeRotation(
   logsDir: string,
@@ -230,9 +252,13 @@ export function preserveUnresolvedPauseRecordsBeforeRotation(
 ): boolean {
   const archivePath = `${logFilePath}.1`
   const perSession = new Map<string, PersistedPauseRecord>()
-  scanDiagnosticFilePauseEntries(archivePath, perSession)
-  if (perSession.size === 0) return true
-  scanDiagnosticFilePauseEntries(logFilePath, perSession)
+  const archiveScan = scanDiagnosticFilePauseEntries(archivePath, perSession)
+  if (archiveScan.kind === 'error') return false
+  if (archiveScan.kind === 'absent' || archiveScan.kind === 'empty' || perSession.size === 0) {
+    return true
+  }
+  const activeScan = scanDiagnosticFilePauseEntries(logFilePath, perSession)
+  if (activeScan.kind === 'error') return false
   for (const [sessionId, record] of perSession.entries()) {
     if (!record.paused) continue
     const target = errorPauseLogDirFileById(logsDir, sessionId)
@@ -304,7 +330,9 @@ function readPersistedErrorPauseState(
     if (read.kind === 'valid') persisted = mergePersistedPause(persisted, read.record)
   }
 
-  persisted = mergePersistedPause(persisted, readDiagnosticFallbackPause(home, session.id))
+  const diagnosticFallback = readDiagnosticFallbackPause(home, session.id)
+  if (diagnosticFallback.kind === 'corrupt') return { kind: 'corrupt' }
+  persisted = mergePersistedPause(persisted, diagnosticFallback.record)
 
   const latched = unverifiedPauseLatch.get(latchKey(home, session.id))
   if (latched !== undefined) {
