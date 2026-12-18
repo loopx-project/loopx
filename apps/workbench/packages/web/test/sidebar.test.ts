@@ -678,3 +678,42 @@ test('buildCoreGoalLabels keeps unique titles clean, sanitizes noisy Goal titles
     tooltip: 'Shared Title Tail · west',
   });
 });
+
+test('buildCoreGoalLabels uses distinct middle ID segments and a stable unique fallback for duplicate titles', () => {
+  const release = [
+    { goalId: 'release-2026-q3-workbench', title: 'Release review', registeredAgents: ['codex'] },
+    { goalId: 'release-2026-q4-workbench', title: 'Release review', registeredAgents: ['codex'] },
+  ];
+  const payments = [
+    { goalId: 'goal-payments-q1-planning', title: 'Duplicate Same Agent', registeredAgents: ['codex'] },
+    { goalId: 'goal-payments-q2-planning', title: 'Duplicate Same Agent', registeredAgents: ['codex'] },
+  ];
+  const releaseLabels = buildCoreGoalLabels(release);
+  const paymentsLabels = buildCoreGoalLabels(payments);
+  assert.deepEqual(releaseLabels.get(release[0].goalId), {
+    title: 'Release review', suffix: 'q3', tooltip: 'Release review · q3',
+  });
+  assert.deepEqual(releaseLabels.get(release[1].goalId), {
+    title: 'Release review', suffix: 'q4', tooltip: 'Release review · q4',
+  });
+  assert.deepEqual(paymentsLabels.get(payments[0].goalId), {
+    title: 'Duplicate Same Agent', suffix: 'q1', tooltip: 'Duplicate Same Agent · q1',
+  });
+  assert.deepEqual(paymentsLabels.get(payments[1].goalId), {
+    title: 'Duplicate Same Agent', suffix: 'q2', tooltip: 'Duplicate Same Agent · q2',
+  });
+
+  const inseparable = [
+    { goalId: 'goal-payments-q1_planning', title: 'Inseparable IDs', registeredAgents: ['codex'] },
+    { goalId: 'goal-payments-q1-planning', title: 'Inseparable IDs', registeredAgents: ['codex'] },
+  ];
+  const labels = buildCoreGoalLabels(inseparable);
+  const reversed = buildCoreGoalLabels([...inseparable].reverse());
+  const suffixes = inseparable.map(goal => labels.get(goal.goalId)!.suffix);
+  assert.equal(new Set(suffixes).size, inseparable.length, 'fallback suffixes stay unique');
+  assert.deepEqual(suffixes, ['#2', '#1'], 'ordinal follows the full-ID lexical order, not input order');
+  for (const goal of inseparable) {
+    assert.equal(reversed.get(goal.goalId)!.suffix, labels.get(goal.goalId)!.suffix, 'input order does not change labels');
+    assert.equal(labels.get(goal.goalId)!.tooltip, `Inseparable IDs · ${labels.get(goal.goalId)!.suffix}`);
+  }
+});

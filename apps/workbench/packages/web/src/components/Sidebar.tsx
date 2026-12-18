@@ -1670,6 +1670,7 @@ export function Sidebar({
                       className="thread-item sidebar-core-goal"
                       data-core-goal={goal.goalId}
                       aria-current={selected ? 'page' : undefined}
+                      aria-label={display.tooltip}
                       title={display.tooltip}
                       onClick={() => directory?.open(goal.goalId)}
                     >

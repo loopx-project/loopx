@@ -1147,15 +1147,16 @@ test('Sidebar places Core Goals below local Loop rows, folds by default when loc
     { goalId: 'goal-11112222-aaaa-4444-8888-000000000001', title: 'Unique Release Readiness Check', activationState: 'active', registeredAgents: ['codex'] },
     { goalId: 'goal-33334444-bbbb-4444-8888-000000000002', title: 'Duplicate By Agent', activationState: 'active', registeredAgents: ['release-reviewer'] },
     { goalId: 'goal-55556666-cccc-4444-8888-000000000003', title: 'Duplicate By Agent', activationState: 'active', registeredAgents: ['qa-auditor'] },
-    { goalId: 'goal-a1b2c3d4-dddd-4444-8888-000000000004', title: 'Duplicate Same Agent', activationState: 'active', registeredAgents: ['codex'] },
-    { goalId: 'goal-e5f6a7b8-eeee-4444-8888-000000000005', title: 'Duplicate Same Agent', activationState: 'active', registeredAgents: ['codex'] },
+    { goalId: 'goal-payments-q1-planning', title: 'Duplicate Same Agent', activationState: 'active', registeredAgents: ['codex'] },
+    { goalId: 'goal-payments-q2-planning', title: 'Duplicate Same Agent', activationState: 'active', registeredAgents: ['codex'] },
   ];
+  const openedGoalIds: string[] = [];
   const coreDirectory = {
     goals,
     pending: false,
     failure: null,
     retry() {},
-    open() {},
+    open(goalId: string) { openedGoalIds.push(goalId); },
   };
   const baseProps = {
     threads: [localLoop, chatOnly],
@@ -1209,8 +1210,15 @@ test('Sidebar places Core Goals below local Loop rows, folds by default when loc
     assert.equal(byAgent2.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'qa-auditor');
     const sameAgent1 = renderer.root.findByProps({ 'data-core-goal': goals[3].goalId });
     const sameAgent2 = renderer.root.findByProps({ 'data-core-goal': goals[4].goalId });
-    assert.equal(sameAgent1.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'a1b2c3');
-    assert.equal(sameAgent2.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'e5f6a7');
+    assert.equal(sameAgent1.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'q1');
+    assert.equal(sameAgent2.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'q2');
+    assert.equal(sameAgent1.props.title, 'Duplicate Same Agent · q1');
+    assert.equal(sameAgent2.props.title, 'Duplicate Same Agent · q2');
+    assert.equal(sameAgent1.props['aria-label'], sameAgent1.props.title);
+    assert.equal(sameAgent2.props['aria-label'], sameAgent2.props.title);
+    assert.notEqual(sameAgent1.props.title, sameAgent2.props.title);
+    await act(async () => { sameAgent2.props.onClick(); });
+    assert.deepEqual(openedGoalIds, [goals[4].goalId], 'clicking the second row still opens its full Goal ID');
 
     // Manual collapse back to closed.
     await act(async () => {
@@ -1228,6 +1236,17 @@ test('Sidebar places Core Goals below local Loop rows, folds by default when loc
     assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-core-goals-toggle' }).props['aria-expanded'], true);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': goals[2].goalId }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-core-goal': goals[0].goalId }).length, 0);
+
+    await act(async () => {
+      renderer.root.findByProps({ className: 'sidebar-search' }).props.onChange({ target: { value: 'payments-q1' } });
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': goals[3].goalId }).length, 1);
+    assert.equal(renderer.root.findAllByProps({ 'data-core-goal': goals[4].goalId }).length, 0);
+    const filteredDuplicate = renderer.root.findByProps({ 'data-core-goal': goals[3].goalId });
+    assert.equal(filteredDuplicate.findByProps({ className: 'sidebar-core-goal-suffix' }).children.join(''), 'q1', 'filtering does not recompute uniqueness from the reduced list');
+    assert.equal(filteredDuplicate.props.title, 'Duplicate Same Agent · q1');
+    assert.equal(filteredDuplicate.props['aria-label'], 'Duplicate Same Agent · q1');
+
     await act(async () => {
       renderer.root.findByProps({ 'aria-label': t('sidebar.closeSearch') }).props.onClick();
     });

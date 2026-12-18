@@ -1110,7 +1110,22 @@ function coreGoalShortId(goalId: string, rivals: readonly CoreGoalRowInput[]): s
   for (const len of [6, 8]) {
     if (distinct((s) => s.slice(-len))) return core.slice(-len);
   }
-  return core.slice(0, 8);
+  // Quarterly markers often sit between an identical prefix and suffix. Compare
+  // token columns across the whole title group so q3/q4 survive even when both
+  // the leading and trailing characters are identical.
+  const tokenColumns = rivalCores.map((s) => s.split(/[-_]+/).filter(Boolean));
+  const tokenCount = Math.max(...tokenColumns.map((tokens) => tokens.length));
+  for (let index = 0; index < tokenCount; index++) {
+    const column = tokenColumns.map((tokens) => tokens[index]);
+    if (column.every((token): token is string => Boolean(token && token.length <= 8))
+      && new Set(column).size === column.length) {
+      return core.split(/[-_]+/).filter(Boolean)[index]!;
+    }
+  }
+  // Never return the already-colliding prefix here. A full-ID ordering is stable
+  // under search/input order and keeps the visible row, tooltip and aria-label unique.
+  const orderedIds = rivals.map((rival) => rival.goalId).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  return `#${orderedIds.indexOf(goalId) + 1}`;
 }
 
 /**
