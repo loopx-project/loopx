@@ -626,11 +626,14 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const actor = requireJsonObject(request.actor, "managed actor");
   const instance = String(request.turn_instance_id);
   const operation = instance.slice("managed-session.".length);
+  const oarInputRefusal = request.host === "oar" && basis.oar_prestart_refusal === true
+    && result?.error_code === "input_too_large"
+    && typeof prior?.upstream_turn_id === "string" && prior.upstream_turn_id.length > 0;
   if (session.continue_goal !== true || request.work_kind !== "native_turn"
       || request.creation_request !== undefined || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
-      || prior.delta_count !== 0 || prior.upstream_turn_id != null
+      || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
       || basis.cooled !== true || basis.before_start !== true
       || !matchesReplanAttempt(prior, request, operation, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
@@ -712,12 +715,10 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       && result.resume_turn_key == null && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
       && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
   }
-  if (!codex) return false;
   const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
   const eligibility = jsonObject(receipt?.commit_eligibility);
   const inspection = jsonObject(basis.inspection), recovery = jsonObject(inspection?.recovery_decision);
-  return basis.obligation != null && basis.journal === "zero_write"
-    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+  const zeroWriteHostFailure = basis.journal === "zero_write"
     && effects.host_invoked === true && result.status === "failed" && result.result_kind === "host_failure"
     && result.replayed === false && result.quota_slot_spend_count === 0 && result.agent_selection == null
     && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
@@ -725,12 +726,28 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
     && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
     && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
-    && lineage?.replan_obligation_id === basis.obligation
     && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
     && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
     && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
+  if (oarInputRefusal) {
+    const matchesWork = basis.obligation != null
+      ? lineage?.replan_obligation_id === basis.obligation
+      : (request.registered_watch === undefined && request.advancement_choices === undefined
+        && typeof request.todo_id === "string" && !!request.todo_id
+        && /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/u.test(operation)
+        && lineage?.todo_id === request.todo_id && lineage?.replan_obligation_id == null);
+    return sameRequest && prior.automatic_advancement === true && zeroWriteHostFailure && matchesWork
+      && isDeepStrictEqual(inspection?.recorded_effects, {
+        host_invoked: null, state_written: false, quota_spent: false, scheduler_acknowledged: false,
+      })
+      && isDeepStrictEqual(inspection?.effects, []);
+  }
+  if (!codex) return false;
+  return basis.obligation != null && zeroWriteHostFailure
+    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+    && lineage?.replan_obligation_id === basis.obligation;
 }
 
 function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {

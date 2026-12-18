@@ -180,6 +180,35 @@ def _only_selection_or_preparation(
     )
 
 
+def _oar_prestart_input_refusal(
+    prior: Mapping[str, Any], events: list[Any], result: Mapping[str, Any],
+) -> bool:
+    """Verify OAR rejected an oversized prompt before any runtime turn started."""
+    request = prior.get("loopx_request")
+    upstream = prior.get("upstream_turn_id")
+    if (not isinstance(request, Mapping) or request.get("host") != "oar"
+            or result.get("ok") is not False or result.get("status") != "failed"
+            or result.get("result_kind") != "host_failure" or result.get("error_code") != "input_too_large"
+            or prior.get("delta_count") != 0 or not isinstance(upstream, str) or not upstream):
+        return False
+    return (
+        [event.get("kind") for event in events]
+        == ["turn.queued", "agent.phase", "manager.context", "turn.started",
+            "agent.phase", "native_loopx.result", "turn.completed"]
+        and all(row.get("sequence") == i and row.get("event_id") == str(i)
+                and "step_outcomes" not in row for i, row in enumerate(events, 1))
+        and isinstance(events[1].get("payload"), Mapping)
+        and events[1]["payload"].get("phase") == "manager_context"
+        and isinstance(events[3].get("payload"), Mapping)
+        and events[3]["payload"].get("upstream_turn_id") == upstream
+        and set(events[3]["payload"]) <= {"upstream_turn_id", "sandbox_policy"}
+        and isinstance(events[4].get("payload"), Mapping)
+        and set(events[4]["payload"]) == {"label"}
+        and str(events[4]["payload"].get("label") or "").startswith("正在连接 ")
+        and events[-2].get("payload") == result
+    )
+
+
 def _settled_selection_events(
     store: Any, turn: Mapping[str, Any], failure: Mapping[str, Any], *,
     following: Mapping[str, Any] | None, actor: Mapping[str, Any], choices: Mapping[str, str], root: Path,
@@ -321,13 +350,17 @@ def recovery_probe(
         } and native.get("error_code") in (None, "action_selection_required"))
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
+        oar_input_refused = (
+            not preparing and not interrupted and not selection_only and not refused
+            and _oar_prestart_input_refusal(prior, events, native)
+        )
         # A missing/extra event or any upstream start leaves the original attempt in place.
         if preparing:
             kinds = [e.get("kind") for e in events]
             if (prior.get("response") is not None or kinds != ["turn.queued", "turn.failed"]
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
-        elif (not _only_selection_or_preparation(events, native, interrupted=interrupted)
+        elif (not (oar_input_refused or _only_selection_or_preparation(events, native, interrupted=interrupted))
               or (not selection_only and (interrupted
                   or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")))
               or not _unmodified_turn_start(native)
@@ -349,36 +382,37 @@ def recovery_probe(
                 replan_resume_keys=[], exact_attempt=True)
         inspection = None
         idle_thread = None
-        if key and (launch or (obligation and journal == "zero_write")):
+        if key and (launch or ((obligation or oar_input_refused) and journal == "zero_write")):
             inspection = inspect_loopx_turn_journal(root, goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], turn_key=key, retry_failed=True)
-            session = service.store.load_session(sid) or {}
-            thread, home = session.get("upstream_thread_id"), session.get("codex_home")
-            preceding = None
-            if launch:
-                # A warm adapter may not need preparation on this Turn. In that
-                # case bind its adjacent reply to the last completed native task.
-                anchor = prior
-                if "native_context_preparation" not in prior:
-                    anchor = service.store.previous_reply_turn(sid, before_turn_id=prior["turn_id"]) or {}
-                    preceding = anchor.get("upstream_turn_id")
-                    if anchor.get("status") != "completed" or not isinstance(preceding, str) or not preceding:
+            if launch or obligation:
+                session = service.store.load_session(sid) or {}
+                thread, home = session.get("upstream_thread_id"), session.get("codex_home")
+                preceding = None
+                if launch:
+                    # A warm adapter may not need preparation on this Turn. In that
+                    # case bind its adjacent reply to the last completed native task.
+                    anchor = prior
+                    if "native_context_preparation" not in prior:
+                        anchor = service.store.previous_reply_turn(sid, before_turn_id=prior["turn_id"]) or {}
+                        preceding = anchor.get("upstream_turn_id")
+                        if anchor.get("status") != "completed" or not isinstance(preceding, str) or not preceding:
+                            return False
+                    prepared = anchor.get("native_context_preparation")
+                    if (not isinstance(prepared, Mapping)
+                            or prepared.get("schema_version") != "codex_native_context_preparation_v0"
+                            or prepared.get("planned_method") != "thread/resume"):
                         return False
-                prepared = anchor.get("native_context_preparation")
-                if (not isinstance(prepared, Mapping)
-                        or prepared.get("schema_version") != "codex_native_context_preparation_v0"
-                        or prepared.get("planned_method") != "thread/resume"):
-                    return False
-                launch["source_thread_id"] = prepared.get("source_thread_id")
-            start, end = parse_timestamp(prior.get("created_at")), parse_timestamp(prior.get("completed_at"))
-            try:
-                if (thread and home and start and end and codex_thread_idle_during(
-                        Path(home), thread_id=thread, started_at=start, completed_at=end,
-                        preceding_turn_id=preceding)):
-                    idle_thread = thread
-            except (OSError, ValueError):
-                # Rotation, a partial write or a read timeout leaves dispatch unknown.
-                idle_thread = None
+                    launch["source_thread_id"] = prepared.get("source_thread_id")
+                start, end = parse_timestamp(prior.get("created_at")), parse_timestamp(prior.get("completed_at"))
+                try:
+                    if (thread and home and start and end and codex_thread_idle_during(
+                            Path(home), thread_id=thread, started_at=start, completed_at=end,
+                            preceding_turn_id=preceding)):
+                        idle_thread = thread
+                except (OSError, ValueError):
+                    # Rotation, a partial write or a read timeout leaves dispatch unknown.
+                    idle_thread = None
         # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
         observed = {key: prior.get(key) for key in (
             "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
@@ -407,6 +441,7 @@ def recovery_probe(
             **({"selection_source": source} if source else {}),
             **({"selection_event": projected} if selection_only else {}),
             **({"refused_launch": launch, "observation": native.get("journal_observation")} if launch else {}),
+            **({"oar_prestart_refusal": True} if oar_input_refused else {}),
             "before_start": True, "journal": journal, "inspection": inspection, "obligation": obligation,
             "idle_thread": idle_thread})
         return result.get("retry_allowed") is True

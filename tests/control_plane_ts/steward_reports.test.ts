@@ -1230,4 +1230,54 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
       {inspection: {...inspection, recovery_decision: {...decision, reinvoke_host: false}}}]) {
     assert.equal(check({...retry, ...change}), false);
   }
+
+  const oarInspection = {...inspection,
+    recorded_effects: {host_invoked: null, state_written: false, quota_spent: false, scheduler_acknowledged: false},
+    effects: []};
+  const oarTodoRequest = {...advancing, host: "oar"};
+  const oarTodoReceipt = {...receipt, lineage: {goal_id: "chapter", agent_id: "writer", todo_id: "todo_a"}};
+  const oarTodoFailed = {...failed, error_code: "input_too_large", receipt: oarTodoReceipt};
+  const oarTodoPrior = {...prior, automatic_advancement: true, client_turn_id: "managed." + revision,
+    upstream_turn_id: "oar-prestart-turn", loopx_request: oarTodoRequest, response: {native_loopx: oarTodoFailed}};
+  const checkOarTodo = (basisChange = {}, priorChange = {}, failureChange = {}, requestChange = {}) =>
+    admitManagedSessionTurn({
+      goal, session: receiver, request: {...oarTodoRequest, ...requestChange}, goal_active: true, queued_turn_count: 0,
+      continuation_retry: {
+        cooled: true, before_start: true, journal: "zero_write", oar_prestart_refusal: true,
+        inspection: oarInspection, obligation: null, idle_thread: null,
+        prior: {...oarTodoPrior, ...priorChange, response: {native_loopx: {...oarTodoFailed, ...failureChange}}},
+        ...basisChange,
+      },
+    }).retry_allowed;
+  assert.equal(checkOarTodo(), true);
+  for (const badBasis of [
+    {oar_prestart_refusal: false}, {oar_prestart_refusal: undefined}, {journal: "absent"}, {journal: "unknown"},
+    {cooled: false}, {before_start: false}, {obligation: "due"},
+    {inspection: {...oarInspection, effects: ["effect-1"]}},
+    {inspection: {...oarInspection, recorded_effects: {...oarInspection.recorded_effects, state_written: true}}},
+    {inspection: {...oarInspection, recovery_decision: {...decision, can_continue: false}}},
+  ]) assert.equal(checkOarTodo(badBasis), false);
+  for (const badPrior of [
+    {automatic_advancement: false}, {delta_count: 1}, {upstream_turn_id: null}, {upstream_turn_id: ""},
+    {loopx_request: {...oarTodoRequest, host: "codex-app-server"}},
+    {loopx_request: {...oarTodoRequest, todo_id: "todo_b"}},
+  ]) assert.equal(checkOarTodo({}, badPrior), false);
+  for (const badFailure of [
+    {error_code: "protocol_error"}, {error_code: null}, {replayed: true}, {quota_slot_spend_count: 1},
+    {effects: {...oarTodoFailed.effects, state_written: true}},
+    {receipt: {...oarTodoReceipt, lineage: {goal_id: "chapter", agent_id: "writer", todo_id: "todo_b"}}},
+    {receipt: {...oarTodoReceipt, lineage: {goal_id: "chapter", agent_id: "writer", todo_id: "todo_a", replan_obligation_id: "due"}}},
+  ]) assert.equal(checkOarTodo({}, {}, badFailure), false);
+
+  const oarReplanRequest = {...request, host: "oar"};
+  const oarReplanFailed = {...failed, error_code: "input_too_large"};
+  const oarReplanPrior = {...prior, automatic_advancement: true, upstream_turn_id: "oar-replan-turn",
+    loopx_request: oarReplanRequest, response: {native_loopx: oarReplanFailed}};
+  assert.equal(admitManagedSessionTurn({
+    goal, session: receiver, request: oarReplanRequest, goal_active: true, queued_turn_count: 0,
+    continuation_retry: {
+      cooled: true, before_start: true, journal: "zero_write", oar_prestart_refusal: true,
+      inspection: oarInspection, obligation: "due", idle_thread: null, prior: oarReplanPrior,
+    },
+  }).retry_allowed, true);
 });
