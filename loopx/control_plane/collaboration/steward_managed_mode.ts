@@ -706,9 +706,13 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (refused) {
     if ((changed || !codex) && ((!sameRequest && !moved) || prior.automatic_advancement !== true)) return false;
     const selection = jsonObject(result.agent_selection);
+    const plannedLockTimeoutKey = result.error_code === "lock_acquire_timeout"
+      && typeof result.resume_turn_key === "string"
+      && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key);
     return result.effects_scope === "current_invocation" && effects.host_invoked === false
       && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
-      && result.resume_turn_key == null && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
+      && (result.resume_turn_key == null || plannedLockTimeoutKey)
+      && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
       && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
   }
   if (!codex) return false;
