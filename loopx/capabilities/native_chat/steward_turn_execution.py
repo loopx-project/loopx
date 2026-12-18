@@ -1368,7 +1368,8 @@ def execute_steward_turn(
         scheduled_work = request.get("work_kind") == "scheduled_task"
         if managed_native or report_work or scheduled_work:
             session_row = host.store.load_session(session_id) or {}
-            if report_work or scheduled_work or session_row.get("continue_goal") is True:
+            args.managed_goal_continuation = managed_native and session_row.get("continue_goal") is True
+            if report_work or scheduled_work or args.managed_goal_continuation:
                 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
 
                 # An already-admitted managed Goal Turn, frozen periodic report, or
