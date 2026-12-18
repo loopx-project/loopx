@@ -557,6 +557,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "agent_id", "executor_endpoint_id", "adapter_kind", "manager_quota_block",
                 "answer_review", "parked_native_working", "native_working_checkpoint", "continue_goal",
                 "continuation_reply_route", "continuation_reply_routes",
+                "handoff_acknowledged_thread_id", "handoff_replan_required",
             }
             unknown = set(changes) - allowed
             if unknown:
@@ -639,6 +640,19 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     raise ValueError("only the owner manager may migrate to global identity")
             if "upstream_thread_id" in changes:
                 changes["upstream_thread_id"] = _upstream_id(changes["upstream_thread_id"])
+            if "handoff_acknowledged_thread_id" in changes:
+                ack_thread = changes["handoff_acknowledged_thread_id"]
+                if ack_thread is not None:
+                    ack_thread = _upstream_id(ack_thread)
+                    if not payload.get("managed_agent_id") or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED:
+                        raise ValueError("handoff acknowledgement requires a registered managed Session")
+                changes["handoff_acknowledged_thread_id"] = ack_thread
+            if "handoff_replan_required" in changes and (
+                type(changes["handoff_replan_required"]) is not bool
+                or not payload.get("managed_agent_id")
+                or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED
+            ):
+                raise ValueError("handoff replan flag requires a registered managed Session")
             normalize_session_model_changes(changes)
             for field in (
                 "upstream_mode", "manager_authorization_scope_id",

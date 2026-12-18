@@ -104,6 +104,8 @@ def test_move_preserves_identity_history_and_checkout(steward, tmp_path, monkeyp
     assert final["status"] == "completed", final.get("error")
     assert final["response"]["native_loopx"]["effects"]["host_invoked"]
     selection, prompt = client.prompts
+    assert "Post-handoff continuation:" in selection["input"].splitlines()[0]
+    assert str(store._session_dir(sid) / "messages.jsonl") in selection["input"].splitlines()[0]
     facts = json.loads(selection["input"].split("\n", 1)[1])
     assert facts["incoming_delegations"]["items"][0]["step"] == "assess_request"
     assert incoming["request_id"] in selection["input"]
@@ -112,6 +114,8 @@ def test_move_preserves_identity_history_and_checkout(steward, tmp_path, monkeyp
     content = prompt["input"]
     assert isinstance(content, str)
     assert str(store._session_dir(sid) / "messages.jsonl") in content
+    for pillar in ("(1) Read session context:", "(2) Inherit LoopX state:", "(3) Replan tasks:"):
+        assert pillar in content
     assert "Keep the original result." not in content
     assert "manager-inbox read --attention-only" in content
     assert incoming["request_id"] in _worker_inbox(content)
@@ -324,3 +328,150 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     assert retry is None and retained["turn_id"] == final["turn_id"]
     clear_steward_monitor_check_hints(runtime, sid)
     assert not pump_managed_session_monitors(runtime) and len(client.prompts) == 2 + retry_receiver
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_three_pillar_handoff_replan_retry_and_restart_durability(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.steward_monitor_pump import (
+        clear_steward_monitor_check_hints, pump_managed_session_monitors,
+    )
+    from loopx.capabilities.native_chat.steward_monitor_turns import (
+        ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+        advancement_turn_id,
+        resolve_advancement_turn_id,
+    )
+    from loopx.capabilities.native_chat.steward_commands import native_agent_todos
+    from tests.test_managed_replan_refresh import _decision
+
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
+    session = store.load_session(sid)
+    agent = session["managed_agent_id"]
+    worktree = observed_worktree(store, session)
+    assert worktree is not None
+
+    # Record prior committed native LoopX work on the source Codex executor before handoff.
+    prior_turn, created = service.submit(sid, agent_id=agent, operation_id="prior-codex-progress", todo_id=todo)
+    assert created
+    prior_done = finish(runtime, prior_turn)
+    assert prior_done["response"]["native_loopx"]["status"] == "committed"
+
+    # Hand off codex -> agy-cli and opt into automatic continuation.
+    status, _ = post()
+    assert status == 200
+    handed_off = store.load_session(sid)
+    assert handed_off.get("handoff_acknowledged_thread_id") is None
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
+
+    # An interactive ordinary chat turn gets 3-pillar context on the chat lane
+    # without suppressing the first automatic native_loopx post-handoff wake.
+    client.responses[:] = ["Reviewed chat status."]
+    chat_turn, _ = runtime.submit_turn(
+        session_id=sid, client_turn_id="operator-check",
+        message="Confirm current branch status.", work_dir=worktree, objective="Inspect readiness",
+    )
+    assert finish(runtime, chat_turn)["status"] == "completed"
+    assert "(1) Read session context:" in client.prompts[-1]["input"]
+    client.prompts.clear()
+
+    # First automatic wake after handoff MUST schedule executor_handoff_replan_required.
+    # Make attempt 1 stop in wait (non-committed) to prove non-settled replan attempts
+    # retain 3-pillar previous_context and leave handoff_acknowledged_thread_id unset.
+    client.responses[:] = [json.dumps({
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Reading prior transcript before committing replan.",
+        "next_action": "Settle post-handoff replan.",
+    })]
+    clear_steward_monitor_check_hints(runtime, sid)
+    replan_first, = pump_managed_session_monitors(runtime)
+    assert replan_first["client_turn_id"].startswith("managed.replan.")
+    replan_waited = finish(runtime, replan_first)
+    assert replan_waited["response"]["native_loopx"]["status"] == "stopped"
+    assert replan_waited["response"]["native_loopx"]["result_kind"] == "wait"
+    assert "(3) Replan tasks:" in client.prompts[0]["input"]
+    assert store.load_session(sid).get("handoff_acknowledged_thread_id") is None
+
+    # Attempt 2 (.review.1) MUST still receive 3-pillar previous_context,
+    # settle the replan, and durably record handoff_acknowledged_thread_id across restarts.
+    from loopx.capabilities.native_chat import managed_goal_continuation as mgc
+    actor = service._request(sid, agent, "preview")["actor"]
+    guard = mgc.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    replan_ctx = guard["autonomous_replan_obligation"]["replan_context"]
+    replan_packet = guard["replan_action_packet"]
+    client.responses[:] = [json.dumps(_decision({
+        "review": {"recent_evidence": replan_ctx["evidence"]},
+        "writeback": {"stride_control": replan_packet["stride_control"]},
+    }))]
+    import time
+    real_time_ns = time.time_ns
+    monkeypatch.setattr(mgc, "time", SimpleNamespace(time_ns=lambda: real_time_ns() + 3600 * 10**9))
+    clear_steward_monitor_check_hints(runtime, sid)
+    replan_second, = pump_managed_session_monitors(runtime)
+    replan_committed = finish(runtime, replan_second)
+    assert replan_committed["response"]["native_loopx"]["status"] == "committed", replan_committed["response"]["native_loopx"]
+    assert replan_committed["response"]["native_loopx"]["result_kind"] == "replan_required"
+    assert "(1) Read session context:" in client.prompts[-1]["input"]
+    acknowledged = store.load_session(sid)
+    assert acknowledged["handoff_acknowledged_thread_id"] == handed_off["upstream_thread_id"]
+
+    # Simulate daemon restart: durable handoff_acknowledged_thread_id prevents
+    # duplicate post-handoff replan or duplicate previous_context injection.
+    runtime.adapters.pop(sid).close_session()
+    client.prompts.clear()
+    client.responses[:] = [
+        json.dumps({"todo_id": todo}),
+        json.dumps({"result_kind": "wait", "classification": "observation",
+                    "summary": "Continued cleanly after replan.", "next_action": "Await final check."}),
+    ]
+    clear_steward_monitor_check_hints(runtime, sid)
+    next_turn, = pump_managed_session_monitors(runtime)
+    assert next_turn["client_turn_id"].startswith("managed.advancement.")
+    next_done = finish(runtime, next_turn)
+    assert next_done["response"]["native_loopx"]["status"] == "stopped"
+    assert all("(1) Read session context:" not in p["input"] for p in client.prompts)
+
+    # Also verify cross-executor .precommit-retry.admission-retry unblocking when
+    # both primary and .precommit-retry failed with zero-write host_failure before handoff.
+    todo_row = next(row for row in native_agent_todos(runtime, actor) if row["todo_id"] == todo)
+    base = advancement_turn_id(todo_row)
+    codex_req = {**service._request(sid, agent, base, todo), "host": "codex-app-server"}
+    failed_payload = {
+        "ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+        "status": "failed", "result_kind": "host_failure", "error_code": "usage_limit_exceeded",
+        "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False},
+    }
+    for suffix in ("", ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
+        op = base + suffix
+        req = {**codex_req, "turn_instance_id": "managed-session." + op}
+        accepted = store.accept_managed_turn(
+            sid, client_turn_id="managed." + op, message="Advance.", display_message="推进。",
+            origin="native_loopx", loopx_execution=True, loopx_request=req, automatic_continuation=True,
+        )
+        store.update_turn(
+            sid, accepted.turn["turn_id"], expected_statuses={"queued", "starting", "running"},
+            status="completed", completed_at="2026-01-01T00:00:00Z", response={"native_loopx": failed_payload},
+        )
+        store.update_session(sid, status="ready", active_turn_id=None)
+    assert resolve_advancement_turn_id(store, actor, todo_row, controller=runtime) == (
+        base + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
+    )
+    # Same-executor host_failure on agy-cli does NOT get a second retry beyond .precommit-retry.
+    agy_req = service._request(sid, agent, base, todo)
+    todo_row_same = {**todo_row, "updated_at": "2026-01-02T00:00:00Z"}
+    base_same = advancement_turn_id(todo_row_same)
+    for suffix in ("", ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
+        op = base_same + suffix
+        req = {**agy_req, "turn_instance_id": "managed-session." + op}
+        accepted = store.accept_managed_turn(
+            sid, client_turn_id="managed." + op, message="Advance.", display_message="推进。",
+            origin="native_loopx", loopx_execution=True, loopx_request=req, automatic_continuation=True,
+        )
+        store.update_turn(
+            sid, accepted.turn["turn_id"], expected_statuses={"queued", "starting", "running"},
+            status="completed", completed_at="2026-01-01T00:00:00Z", response={"native_loopx": failed_payload},
+        )
+        store.update_session(sid, status="ready", active_turn_id=None)
+    assert resolve_advancement_turn_id(store, actor, todo_row_same, controller=runtime) is None

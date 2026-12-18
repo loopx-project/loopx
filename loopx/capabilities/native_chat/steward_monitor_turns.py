@@ -554,6 +554,31 @@ def _is_zero_effect_selection_deferred_advancement_turn(
     )
 
 
+def _is_cross_executor_host_failure_advancement_turn(
+    store: StewardSessionStoreProtocol,
+    actor: Mapping[str, object],
+    turn: Mapping[str, object],
+    *,
+    now: float | None = None,
+) -> bool:
+    """Allow one post-handoff admission retry when .precommit-retry hit host_failure on a prior executor."""
+    nl = _zero_write_advancement_response(turn, now=now)
+    if nl is None or nl.get("status") != "failed" or nl.get("result_kind") != "host_failure":
+        return False
+    request = turn.get("loopx_request")
+    sid = actor.get("session_id")
+    if not isinstance(request, Mapping) or not isinstance(sid, str) or not sid:
+        return False
+    from .managed_retry import _retry_across_executors
+    from .steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+
+    session = store.load_session(sid) or {}
+    current_host = MANAGED_SESSION_EXECUTOR_HOSTS.get(str(session.get("agent_id") or ""))
+    if not current_host or current_host == request.get("host"):
+        return False
+    return _retry_across_executors(store, actor, request, {**request, "host": current_host})
+
+
 def _cached_turn_lookup(
     store: StewardSessionStoreProtocol,
     actor: Mapping[str, object],
@@ -609,7 +634,11 @@ def resolve_advancement_attempt_id(
     )
     if retry_existing is None:
         return retry_token
-    if _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now):
+    if _is_zero_effect_selection_deferred_advancement_turn(
+        retry_existing, now=now
+    ) or _is_cross_executor_host_failure_advancement_turn(
+        store, actor, retry_existing, now=now
+    ):
         retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
         found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
         if found is None and reconciled(retry_token, retry_existing):
