@@ -118,7 +118,7 @@ def test_run_once_help_separates_user_inputs_from_recovery_and_validation(capsys
         ),
         ("Permissions and validation", ("--codex-sandbox", "--validation-command-json", "--validation-from-task")),
         ("Recovery and orchestration", ("--resume-turn-key", "--confirmed-operation-id")),
-        ("Host adapter configuration", ("--host-command-json", "--host-recovery-command-json", "--ark-ma-agent-id")),
+        ("Host adapter configuration", ("--host-command-json", "--host-recovery-command-json")),
         ("DeepSeek Harness", ("--dsh-cordis",)),
     ]
     remaining = help_text

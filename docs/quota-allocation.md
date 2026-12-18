@@ -130,15 +130,41 @@ When cadence alone triggers autonomous replanning, check the evidence first.
 An explicit, eligible advancement choice in `quota should-run` or `turn run-once`
 can combine the replan and the work in one Turn. This includes a runnable
 Todo created before binding. Follow the projected workspace and claim checks.
-If the route remains appropriate, validate the work and use one Todo-bound
-semantic closeout with the actual delivery classification, evidence and current
-stride decision. Retry the original effect on interruption. A recommendation,
-a planning-only receipt or an outstanding settlement cannot authorize delivery.
+When `writeback_contract.periodic_review` is offered, choose once in
+`agent_vision.periodic_review`. Copy the context and obligation IDs and set
+`review` to a boolean. With `true`, review now and submit the evidence-linked
+`stride_decision` even if the route stays unchanged. With `false`, omit the
+stride, retain the bound active Todo and give an evidence-linked `continue`
+or `no_change` path. At writeback the bound Todo itself must still be runnable
+for the agent. Another runnable Todo cannot substitute for it. Other triggers
+keep their existing gates.
+Validate and settle the work once. Retry the original effect on interruption.
+A recommendation, planning-only receipt or outstanding settlement grants no delivery authority.
+Chat uses separate validators for read-only governance and Todo delivery.
+It requests a replan before binding the Todo and can resume the selected
+work in the same Chat turn once governance clears.
+
+The receipt's `autonomous_replan_ack.semantic_delta.periodic_review` records the
+observed choice. An older full stride without a choice remains valid with
+unknown intent. The references identify the decision point and do not guarantee
+replay. Compare branches only in isolated copies of a recoverable starting state
+with the same budget, model, inputs and acceptance checks. One production outcome
+cannot establish the benefit of the other branch.
 
 仅因周期到期而触发自主重规划时，先检查证据。通过上述入口明确选中可执行的推进任务后，
 可以在同一轮完成自主重规划和交付，包括绑定前合法新增的任务。仍需通过工作区和认领检查。
-若路线仍然适用，验证成果后，按实际交付类别、证据和本次步幅决策，绑定该任务
-做一次语义结算。中断时按原效果恢复。推荐项、纯规划回执或待结算记录均不授权交付。
+若回写契约提供选择，在 `agent_vision.periodic_review` 复制上下文和义务标识，回答一次。
+选 `review=true` 就在本轮复盘，即使保留路线也须提交有证据的步幅决策。选 `false`
+则省去步幅决策，用证据说明继续或不变。写回时当前执行者仍须能执行所保留的绑定任务，
+其他可执行任务不能替代它。
+其他触发条件的门禁保持不变。验证工作后只结算一次，中断时恢复原效果。
+推荐项、纯规划回执或待结算记录均不授权交付。
+Chat 分别验证只读重规划和任务交付，因此会在绑定任务前请求重规划。重规划通过后，
+Chat 可以在同一次对话轮次中继续执行已选任务。
+
+回执的语义增量记录实际选择。旧版完整步幅记录仍有效，缺失选择时意图未知。
+引用只标识决策点，不保证可以重放。分支对照需从可恢复的同一状态隔离运行，
+保持预算、模型、输入和验收标准一致。一次生产结果无法证明另一分支的收益。
 
 When a replan retains an open Todo, managed sessions continue on its existing
 revision. The eighth Turn has no special meaning. Quota sets the cadence and
@@ -298,11 +324,16 @@ An unchanged basis or an uncertain outcome blocks a new attempt. On the first
 confirmed rejection with changed evidence, the managed host honors a fresh
 `run_now` without adding a minute. Quiet waits and repeated attempts retain
 their backoff. The configured minimum interval and compute window still apply.
+If a later Chat review or retry survives a missing receipt for the same
+obligation, the host holds that chain until it can verify the original
+receipt again.
 
 自主重规划被拒后，Turn Controller 先核对原执行记录和日志，确认没有已提交的效果。
 Quota 比较同一义务下已交付的依据和当前依据。依据未变或执行结果未知时，不能
 重新派发。首次明确被拒且依据变化时，托管宿主按新的 `run_now` 执行，不再额外
 等待一分钟。普通等待与连续尝试仍保留退避，最小执行间隔和算力窗口继续生效。
+同一义务的早期 Chat 回执缺失时，若仍有后续复盘或重试记录，宿主会暂停这条
+重试链，直到能重新核验原回执。
 
 ### Receipt-backed settlement progress
 

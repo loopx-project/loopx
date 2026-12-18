@@ -307,11 +307,13 @@ test("provider-first update preserves typed external-wait rejection codes", asyn
   const head = await store.loadAuthority();
   assert.equal(head.status, "loaded");
   if (head.status !== "loaded") return;
+  assert.ok(Array.isArray(head.head.todos));
+  const existingTodos = head.head.todos as Record<string, unknown>[];
   const records = [
     todo({todo_id: "todo_fallback", task_class: "advancement_task"}),
     todo({todo_id: "todo_monitor", task_class: "continuous_monitor",
       material_change_generation: 2}),
-    ...head.head.todos,
+    ...existingTodos,
   ];
   await store.commitAuthority({
     operation_id: "seed-external-wait-dependencies",

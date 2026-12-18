@@ -275,7 +275,9 @@ def test_oar_codex_chat_short_write_attachment_loop_and_interrupt_edge_cases(
         return n
 
     monkeypatch.setattr(oar_codex_chat.os, "write", _short_write)
-    text_blocks, images = oar_codex_chat._materialize_oar_attachments(
+    from loopx.chat.attachments import materialize_oar_attachments
+
+    text_blocks, images = materialize_oar_attachments(
         [{"name": "shot.png", "mime_type": "image/png", "data_url": data_url}],
         tmp_path,
     )

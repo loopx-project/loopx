@@ -19,6 +19,11 @@ const agentId = "generic-coordinator";
 const turnId = "turn-native-report";
 const todoId = "todo_source_validation";
 
+function asObject(value: unknown): JsonObject {
+  assert.ok(value !== null && typeof value === "object" && !Array.isArray(value));
+  return value as JsonObject;
+}
+
 test("Python receipt selection transports the shared binding without rewriting its effect", () => {
   const event = {run_id: turnId, details: {todo_id: todoId}};
   const originalEffect = `${goalId}:${agentId}:${todoId}:${turnId}`;
@@ -137,10 +142,12 @@ test("exact-Turn original binding is read without selecting or inferring new wor
     const {root, request, identity} = await fixture(replan);
     try {
       const result = await readQuotaSettlement(request);
-      assert.equal(result.identity.result.failure, null);
-      assert.deepEqual(result.identity.result.value, settlementIdentityPayload(identity));
-      assert.equal(result.native_child_admission.settlement_effect_id, identity.effect_id);
-      assert.equal(result.native_child_admission.report_permission, "new_operation");
+      const identityResult = asObject(asObject(result.identity).result);
+      const admission = asObject(result.native_child_admission);
+      assert.equal(identityResult.failure, null);
+      assert.deepEqual(identityResult.value, settlementIdentityPayload(identity));
+      assert.equal(admission.settlement_effect_id, identity.effect_id);
+      assert.equal(admission.report_permission, "new_operation");
       assert.equal(result.replay_phase, "open");
     } finally {
       await rm(root, {recursive: true, force: true});
@@ -156,9 +163,9 @@ test("readback validates a semantic replan obligation before report admission", 
         semantic_replan_obligation_id: "replan-0000000000000001"};
       await writeFile(log, JSON.stringify({...event, details}) + "\n");
       const result = await readQuotaSettlement(request);
-      assert.deepEqual(result.identity.result.value, settlementIdentityPayload(identity));
-      assert.equal(result.native_child_admission.report_permission, "new_operation");
-      assert.equal(result.heartbeat_receipt.details.delivery_allowed, false);
+      assert.deepEqual(asObject(asObject(result.identity).result).value, settlementIdentityPayload(identity));
+      assert.equal(asObject(result.native_child_admission).report_permission, "new_operation");
+      assert.equal(asObject(asObject(result.heartbeat_receipt).details).delivery_allowed, false);
       await writeFile(log, JSON.stringify({...event, details: {...details, semantic_replan_obligation_id: "malformed"}}) + "\n");
       await assert.rejects(readQuotaSettlement(request), /semantic replan guard is malformed/);
     } finally {await rm(root, {recursive: true, force: true});}
@@ -177,7 +184,7 @@ test("exact binding resolution preserves explicit denials and conflicts", async 
       const {root, request} = await fixture();
       try {
         const result = await readQuotaSettlement({...request, ...mutate});
-        assert.notEqual(result.identity.result.failure, null);
+        assert.notEqual(asObject(asObject(result.identity).result).failure, null);
         assert.equal(result.native_child_admission, null);
       } finally {await rm(root, {recursive: true, force: true});}
     });
@@ -192,7 +199,7 @@ test("exact binding resolution preserves explicit denials and conflicts", async 
       try {
         await writeFile(log, JSON.stringify({...event, details}) + "\n");
         const result = await readQuotaSettlement(request);
-        assert.notEqual(result.identity.result.failure, null);
+        assert.notEqual(asObject(asObject(result.identity).result).failure, null);
         assert.equal(result.native_child_admission, null);
       } finally {await rm(root, {recursive: true, force: true});}
     });
@@ -201,11 +208,11 @@ test("exact binding resolution preserves explicit denials and conflicts", async 
   try {
     await appendFile(log, JSON.stringify({...event, event_id: "event-conflict",
       details: {...event.details, todo_id: "todo_other_validation", settlement_effect_id: "other-effect"}}) + "\n");
-    assert.notEqual((await readQuotaSettlement(request)).identity.result.failure, null);
+    assert.notEqual(asObject(asObject((await readQuotaSettlement(request)).identity).result).failure, null);
     await assert.rejects(readQuotaSettlement({...request, resolve_original_binding: "yes"}), /must be a boolean/);
     await assert.rejects(readQuotaSettlement({...request, infer_turn_instance_id: true}), /explicit Turn identity/);
     // Existing callers still require an explicit binding by default.
-    assert.notEqual((await readQuotaSettlement({...request, resolve_original_binding: false})).identity.result.failure, null);
+    assert.notEqual(asObject(asObject((await readQuotaSettlement({...request, resolve_original_binding: false})).identity).result).failure, null);
   } finally {await rm(root, {recursive: true, force: true});}
 });
 
@@ -222,20 +229,20 @@ test("same-binding reentry appends only explicit work qualification and preserve
     const current = {...event.details, semantic_replan_obligation_id: "", quota_spend_source: "visible-goal",
       delivery_workspace_causality: {requirement: "not_required"}, ignored_caller_fact: true};
     const readback = await readQuotaSettlement({...request, heartbeat_reentry_guard: current});
-    assert.equal(readback.native_child_admission.report_permission, "not_admitted");
-    const qualification = readback.heartbeat_reentry_qualification;
+    assert.equal(asObject(readback.native_child_admission).report_permission, "not_admitted");
+    const qualification = asObject(readback.heartbeat_reentry_qualification);
     assert.equal(qualification.append, true);
     assert.deepEqual(qualification.details, {...original.details, ...proof,
       closeout_required: true, settlement_receipt_revision: "work_admission", quota_spend_source: "visible-goal"});
     // A readback cannot commit or grant work by itself.
-    assert.equal((await readQuotaSettlement(request)).native_child_admission.report_permission, "not_admitted");
+    assert.equal(asObject((await readQuotaSettlement(request)).native_child_admission).report_permission, "not_admitted");
     const corrected = {...original, event_id: "event-qualified", status: "normal_run",
       details: qualification.details};
     await appendFile(log, JSON.stringify(corrected) + "\n");
     const cold = await readQuotaSettlement({...request, heartbeat_reentry_guard: current});
-    assert.equal(cold.heartbeat_receipt.event_id, "event-qualified");
-    assert.equal(cold.native_child_admission.report_permission, "new_operation");
-    assert.equal(cold.native_child_admission.settlement_effect_id, identity.effect_id);
+    assert.equal(asObject(cold.heartbeat_receipt).event_id, "event-qualified");
+    assert.equal(asObject(cold.native_child_admission).report_permission, "new_operation");
+    assert.equal(asObject(cold.native_child_admission).settlement_effect_id, identity.effect_id);
     assert.deepEqual(cold.heartbeat_reentry_qualification, {append: false, details: null});
   } finally {await rm(root, {recursive: true, force: true});}
 });
@@ -395,9 +402,9 @@ test("completed lease takeover binds verified retired generation and rejects tam
     await writeFile(log, [original, completionEvent].map(row => JSON.stringify(row)).join("\n") + "\n");
     const readback = await readQuotaSettlement({...request, heartbeat_reentry_guard: guardDetails});
     assert.equal(readback.replay_phase, "settlement_pending");
-    const qualification = readback.heartbeat_reentry_qualification;
+    const qualification = asObject(readback.heartbeat_reentry_qualification);
     assert.equal(qualification.append, true);
-    const details = qualification.details as JsonObject;
+    const details = asObject(qualification.details);
     assert.equal(details.settlement_receipt_revision, "completed_lease_takeover");
     assert.equal(details.takeover_original_event_id, original.event_id);
     assert.equal(details.takeover_original_epoch, 1);
@@ -415,7 +422,7 @@ test("completed lease takeover binds verified retired generation and rejects tam
     validateHeartbeatTakeoverParent(takeoverEvent, original, identity);
     await appendFile(log, JSON.stringify(takeoverEvent) + "\n");
     const replayed = await readQuotaSettlement({...request, heartbeat_reentry_guard: guardDetails});
-    assert.equal(replayed.heartbeat_receipt.event_id, "completed-takeover-event");
+    assert.equal(asObject(replayed.heartbeat_receipt).event_id, "completed-takeover-event");
     assert.deepEqual(replayed.heartbeat_reentry_qualification, {append: false, details: null});
 
     // Cold readback rejects a completed_lease_takeover whose completion event id does not match rollout history.
@@ -429,7 +436,7 @@ test("completed lease takeover binds verified retired generation and rejects tam
       details: {settlement_effect_id: identity.effect_id}};
     await writeFile(log, [original, completionEvent, writebackEvent].map(row => JSON.stringify(row)).join("\n") + "\n");
     const afterWriteback = await readQuotaSettlement({...request, heartbeat_reentry_guard: guardDetails});
-    assert.equal(afterWriteback.heartbeat_reentry_qualification.append, false);
+    assert.equal(asObject(afterWriteback.heartbeat_reentry_qualification).append, false);
 
     // Same-generation retired lease requires no takeover (idempotent no-op).
     const sameGenSource = structuredClone(source);
@@ -509,8 +516,8 @@ test("begun closeout readback cannot promote a previously denied guard", async (
       details: {settlement_effect_id: identity.effect_id}};
     await writeFile(log, [original, writeback].map(row => JSON.stringify(row)).join("\n") + "\n");
     const result = await readQuotaSettlement({...request, heartbeat_reentry_guard: event.details});
-    assert.equal(result.heartbeat_reentry_qualification.append, false);
-    assert.equal(result.heartbeat_receipt.event_id, event.event_id);
-    assert.equal(result.native_child_admission.report_permission, "not_admitted");
+    assert.equal(asObject(result.heartbeat_reentry_qualification).append, false);
+    assert.equal(asObject(result.heartbeat_receipt).event_id, event.event_id);
+    assert.equal(asObject(result.native_child_admission).report_permission, "not_admitted");
   } finally {await rm(root, {recursive: true, force: true});}
 });

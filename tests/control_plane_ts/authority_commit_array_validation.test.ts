@@ -4,6 +4,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
+import type {AuthorityStoreCommitResult} from "../../loopx/control_plane/coordination/authority_store.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 
@@ -41,7 +42,7 @@ for (const Provider of [FileAuthorityStore, SqliteAuthorityStore]) {
       const before = await readFile(store.path);
       const head = await store.loadAuthority();
       for (const items of [empty, middle, trailing, masked]) {
-        const result = await store.commitAuthority(request(seed.provider_revision, "corrected", items));
+        const result: AuthorityStoreCommitResult = await store.commitAuthority(request(seed.provider_revision, "corrected", items));
         assert.equal(result.status, "failed", JSON.stringify(result));
         if (result.status === "failed") assert.equal(result.reason_code, "invalid_commit_request");
         assert.deepEqual(await readFile(store.path), before, "rejected input must not alter authority bytes");

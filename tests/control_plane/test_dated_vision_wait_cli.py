@@ -809,8 +809,11 @@ def test_deferred_todo_without_vision_wakes_original_agent_at_deadline(tmp_path,
         guard = command(*argv[argv.index("quota"):])
         if not observations:
             # The managed runtime and CLI host consume the same scoped due time.
-            managed = command("quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
-                              "--runtime-profile", "ark_managed_agent_goal", "--context-delivery", "off")
+            managed = command(
+                "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
+                "--host-surface", "generic_cli", "--scheduler-owner", "goal_runtime",
+                "--execution-mode", "interactive", "--context-delivery", "off",
+            )
             continuation = managed["scheduler_hint"]["goal_runtime_continuation"]
             assert continuation["disposition"] == "defer"
             local = guard["scheduler_hint"]["cold_path_detail"]["local_scheduler"]

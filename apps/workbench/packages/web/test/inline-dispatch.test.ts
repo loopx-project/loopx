@@ -276,6 +276,49 @@ for (const storageMode of ['sessionStorage', 'memory'] as const) {
   });
 }
 
+test('a quota failure while appending B keeps the newer in-memory operation for B and A retries', async t => {
+  let nativePosts = 0;
+  const { calls, store } = fakeCore(t, { nativePost: () => {
+    nativePosts += 1;
+    if (nativePosts <= 2) throw new Error(`connection lost ${nativePosts}`);
+  } });
+  const textA = 'quota-A';
+  const textB = 'quota-B';
+
+  await assert.rejects(dispatch(textA), /connection lost 1/);
+  const storage = globalThis.sessionStorage;
+  const originalSetItem = storage.setItem;
+  storage.setItem = () => { throw new DOMException('storage full', 'QuotaExceededError'); };
+
+  await assert.rejects(dispatch(textB), /connection lost 2/);
+  const key = [...store.keys()][0]!;
+  assert.deepEqual((JSON.parse(store.get(key)!) as PendingAttemptForTest[]).map(row => row.text), [textA],
+    'the browser store still contains only A while memory has A and B');
+
+  const resultB = await dispatch(textB);
+  assert.equal(resultB.todoId, 'todo-2', 'B retries its original Todo');
+  const applies = calls.filter(call => call.url.endsWith('/api/chat/todo/apply'));
+  assert.equal(applies.length, 2, 'retrying B must not create a third Todo');
+
+  const posts = calls.filter(call => call.url.includes('/native-turn') && call.method === 'POST');
+  const [firstA, firstB, retryB] = posts;
+  assert.equal(firstA?.body?.todo_id, 'todo-1');
+  assert.equal(firstB?.body?.todo_id, 'todo-2');
+  assert.equal(retryB?.body?.todo_id, 'todo-2');
+  assert.equal(retryB?.body?.operation_id, firstB?.body?.operation_id, 'B keeps its second-request operation id');
+  assert.notEqual(retryB?.body?.operation_id, firstA?.body?.operation_id);
+
+  // Once persistence succeeds again, storage becomes authoritative and A still reconciles once.
+  storage.setItem = originalSetItem;
+  const resultA = await dispatch(textA);
+  assert.equal(resultA.todoId, 'todo-1');
+  assert.equal(calls.filter(call => call.url.endsWith('/api/chat/todo/apply')).length, 2);
+  const retryA = calls.filter(call => call.url.includes('/native-turn') && call.method === 'POST').at(-1);
+  assert.equal(retryA?.body?.todo_id, 'todo-1');
+  assert.equal(retryA?.body?.operation_id, firstA?.body?.operation_id);
+  assert.equal(store.size, 0, 'both acknowledged operations are cleared after storage recovers');
+});
+
 test('a SecurityError from the sessionStorage getter falls back to memory before any request', async t => {
   const { calls } = fakeCore(t);
   Object.defineProperty(globalThis, 'sessionStorage', {

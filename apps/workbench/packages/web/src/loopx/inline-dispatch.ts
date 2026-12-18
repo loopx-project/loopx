@@ -120,13 +120,17 @@ function parsePending(raw: string): PendingAttempt[] {
 // A blocked or full sessionStorage must not make an uncertain native-turn response create a second
 // Todo when the user retries in this page. Keep the fallback per Storage object so separate browser
 // contexts do not inherit attempts; reload recovery still depends on sessionStorage.
-interface PendingMemory { failed: boolean; attempts: Map<string, PendingAttempt[]> }
+interface PendingMemory {
+  attempts: Map<string, PendingAttempt[]>;
+  /** Keys whose newest rows could not be persisted and must be read from memory. */
+  dirtyKeys: Set<string>;
+}
 const memoryPending = new WeakMap<object, PendingMemory>();
-const unavailableStorageMemory: PendingMemory = { failed: true, attempts: new Map() };
+const unavailableStorageMemory: PendingMemory = { attempts: new Map(), dirtyKeys: new Set() };
 function memoryForStorage(storage: object): PendingMemory {
   let memory = memoryPending.get(storage);
   if (!memory) {
-    memory = { failed: false, attempts: new Map() };
+    memory = { attempts: new Map(), dirtyKeys: new Set() };
     memoryPending.set(storage, memory);
   }
   return memory;
@@ -146,26 +150,27 @@ function findPending(rows: readonly PendingAttempt[] | undefined, text: string):
 
 function readAllPending(key: string): PendingAttempt[] {
   const memory = currentMemory();
-  try {
-    const raw = sessionStorage.getItem(key);
-    if (raw) return parsePending(raw);
-    if (!memory.failed) return [];
-  } catch {
-    memory.failed = true;
+  // A failed write leaves newer rows in memory even when getItem still returns the older value.
+  // Once a later write for this key succeeds, storage becomes authoritative again.
+  if (!memory.dirtyKeys.has(key)) {
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (raw) {
+        const rows = parsePending(raw);
+        memory.attempts.set(key, rows);
+        return rows;
+      }
+      memory.attempts.delete(key);
+      return [];
+    } catch {
+      // Unreadable storage: use this page's last known rows below.
+    }
   }
   return memory.attempts.get(key) ?? [];
 }
 
 function readPending(key: string, text: string): PendingAttempt | null {
-  const memory = currentMemory();
-  try {
-    const raw = sessionStorage.getItem(key);
-    if (raw) return findPending(parsePending(raw), text);
-    if (!memory.failed) return null;
-  } catch {
-    memory.failed = true;
-  }
-  return findPending(memory.attempts.get(key), text);
+  return findPending(readAllPending(key), text);
 }
 
 function persistPending(key: string, rows: PendingAttempt[]): void {
@@ -176,8 +181,9 @@ function persistPending(key: string, rows: PendingAttempt[]): void {
   try {
     if (bounded.length) sessionStorage.setItem(key, JSON.stringify(bounded));
     else sessionStorage.removeItem(key);
+    memory.dirtyKeys.delete(key);
   } catch {
-    memory.failed = true;
+    memory.dirtyKeys.add(key);
   }
 }
 

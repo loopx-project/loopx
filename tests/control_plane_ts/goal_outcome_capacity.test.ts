@@ -204,8 +204,9 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: rejected 
   const after = await store.loadAuthority();
   assert.equal(after.status, "loaded");
   if (after.status !== "loaded") throw new Error("synthetic authority unavailable");
-  assert.deepEqual(after.head.goal_outcomes.outcomes[0].requirements, state.outcomes[0].requirements);
-  assert.deepEqual(after.head.goal_outcomes.outcomes[0].sources, state.outcomes[0].sources);
+  const afterOutcomes = after.head.goal_outcomes as typeof state;
+  assert.deepEqual(afterOutcomes.outcomes[0].requirements, state.outcomes[0].requirements);
+  assert.deepEqual(afterOutcomes.outcomes[0].sources, state.outcomes[0].sources);
   assert.equal((await refineGoalAcceptanceOutcome(store, request)).status, "replayed");
   assert.deepEqual(await store.loadAuthority(), after);
 });

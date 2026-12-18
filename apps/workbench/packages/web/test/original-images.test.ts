@@ -16,21 +16,27 @@ test('only explicit session support shows the image control and recovers image-o
     { role: 'agent', text: '', attachments: [image] },
   ];
   assert.deepEqual(parseManagerHistory(messages), []);
-  let enabled = false;
+  let flags: { steering_images?: boolean; input_images?: boolean } = {};
   ctx.mock.method(globalThis, 'fetch', async (url: string) => Response.json(url.includes('?') ?
     { ...session, ok: true, schema_version: 'loopx_chat_session_list_v1', sessions: [session] } :
     { ok: true, schema_version: 'loopx_chat_store_v1', messages,
-      session: { ...session, ...(enabled ? { steering_images: true } : {}) } }));
+      session: { ...session, ...flags } }));
   const read = () => readOriginalHistory(target, undefined, new AbortController().signal);
   assert.equal((await read())?.imagesEnabled, false);
-  enabled = true;
+  flags = { input_images: true };
+  const inputOnly = await read();
+  assert.equal(inputOnly?.imagesEnabled, true);
+  assert.equal(inputOnly?.steeringImages, false);
+  assert.deepEqual(inputOnly?.messages[0]?.images, [image]);
+  flags = { steering_images: true };
   const result = await read();
   assert.equal(result?.imagesEnabled, true);
+  assert.equal(result?.steeringImages, true);
   assert.equal(result?.messages.length, 1);
   assert.deepEqual(result?.messages[0]?.images, [image]);
 });
 
-test('image-only steering pins an uncertain retry to the original turn across reloads', async ctx => {
+async function renderImages(ctx: import('node:test').TestContext) {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
   const { OriginalConversationComposer } = await import('../src/components/OriginalConversationComposer.js');
@@ -60,6 +66,84 @@ test('image-only steering pins an uncertain retry to the original turn across re
     Object.defineProperty(globalThis, key, { value, configurable: true });
     ctx.after(() => previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key));
   }
+  return { React, act, create, OriginalConversationComposer, store };
+}
+
+test('mixed paste stays in the draft until the user can send the image on its own turn', async ctx => {
+  const { React, act, create, OriginalConversationComposer, store } = await renderImages(ctx);
+  const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      sent.push({ url, body: JSON.parse(String(init.body)) });
+      return Response.json({ turn_id: 'one', events_url: '/api/chat/sessions/s/turns/one/events' });
+    }
+    return Response.json(url.includes('?')
+      ? { ...session, ok: true, schema_version: 'loopx_chat_session_list_v1', sessions: [session] }
+      : { ok: true, schema_version: 'loopx_chat_store_v1', messages: [], session: { ...session, input_images: true } });
+  });
+  let ui!: ReturnType<typeof create>;
+  const render = async (enabled: boolean, active: boolean) => act(async () => {
+    const element = React.createElement(OriginalConversationComposer, {
+      target, imagesEnabled: enabled, steeringImages: false, onHistory: () => {}, onTurnStarted: () => {},
+      activeTurn: active ? { turnId: 'old', status: 'running', eventsPath: '/events', startedAt: null } : null,
+    });
+    if (ui) ui.update(element);
+    else ui = create(element);
+  });
+  const editor = () => ui.root.findByType('textarea');
+  const paste = (text: string) => act(async () => {
+    const currentTarget = { value: editor().props.value, selectionStart: 0, selectionEnd: 0,
+      setRangeText(part: string) { this.value = part + this.value; } };
+    await editor().props.onPaste({ currentTarget, preventDefault() {}, clipboardData: {
+      files: [new File([new Uint8Array([1, 2, 3])], 'map.png', { type: 'image/png' })], getData: () => text,
+    } });
+  });
+  const send = () => act(async () => { await ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); });
+  await render(false, false);
+  await paste('caption');
+  assert.equal(editor().props.value, 'caption');
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+  assert.equal(ui.root.findAllByType('img').length, 0);
+  await act(async () => editor().props.onChange({ target: { value: 'details' } }));
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  await render(true, true);
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  const slow = new File([new Uint8Array([1, 2, 3])], 'slow.png', { type: 'image/png' });
+  const bytes = slow.arrayBuffer.bind(slow);
+  ctx.mock.method(slow, 'arrayBuffer', async () => { await paused; return bytes(); });
+  let pending!: Promise<void>;
+  await act(async () => {
+    pending = editor().props.onPaste({ preventDefault() {}, clipboardData: { files: [slow] } });
+  });
+  await paste('diagram ');
+  assert.equal(editor().props.value, 'details', 'a deferred paste must not insert half the clipboard');
+  await act(async () => { release(); await pending; });
+  await act(async () => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());
+  await paste('diagram ');
+  assert.equal(editor().props.value, 'diagram details');
+  assert.equal(ui.root.findByType('form').props['data-original-composer-mode'], 'send');
+  assert.equal(ui.root.findAllByProps({ role: 'status' }).length, 1);
+  assert.equal(ui.root.findByType('img').props.src, image.data_url);
+  assert.equal(ui.root.findByProps({ type: 'submit' }).props.disabled, true);
+  await send();
+  assert.equal(sent.length, 0);
+  assert.equal(store.size, 0);
+  await render(true, false);
+  assert.equal(sent.length, 0, 'never auto-send a draft');
+  assert.equal(ui.root.findByProps({ type: 'submit' }).props.disabled, false);
+  await send();
+  assert.equal(sent.length, 1, JSON.stringify(ui.root.findAllByProps({ role: 'alert' }).map(i => i.children)));
+  assert.match(sent[0]!.url, /\/sessions\/s\/turns$/);
+  assert.equal(sent[0]!.body.message, 'diagram details');
+  assert.deepEqual(sent[0]!.body.attachments, [{ ...image, id: sent[0]!.body.client_turn_id + '-0' }]);
+  assert.equal(store.size, 0);
+  assert.equal(ui.root.findAllByType('img').length, 0);
+  await act(async () => ui.unmount());
+});
+
+test('image-only steering pins an uncertain retry to the original turn across reloads', async ctx => {
+  const { React, act, create, OriginalConversationComposer, store } = await renderImages(ctx);
   const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
   ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));

@@ -482,21 +482,6 @@ export function renderTraexVisibleGoalTaskBody(params: TaskBodyRenderParams): st
   });
 }
 
-export function renderArkManagedAgentGoalTaskBody(params: TaskBodyRenderParams): string {
-  return renderGoalTaskBody({
-    goal_id: params.goal_id,
-    active_state: params.active_state,
-    host_preamble: templates.ark_managed_agent_goal_host_preamble,
-    completion_subject: "Goal",
-    pr_review_pre_quota_command: params.pr_review_pre_quota_command ?? "",
-    quota_guard_command: params.quota_guard_command,
-    material_queue_rule: params.material_queue_rule ?? "",
-    permission_rule: params.permission_rule ?? "",
-    agent_scope_instruction: params.agent_scope_instruction ?? "",
-    host_wait_rule: "",
-  });
-}
-
 export function renderThinHeartbeatTaskBody(params: TaskBodyRenderParams): string {
   const policyTail = heartbeatPolicyTail(params);
   const agentScopeInstruction = params.agent_scope_instruction ?? "";
@@ -829,10 +814,6 @@ export function evaluateHeartbeatTaskBody(params: JsonObject): JsonObject {
           work_rule: optionalStrParam(request.work_rule),
           captured_context: request.captured_context === true,
         }),
-      };
-    case "render_ark_managed_agent_goal_task_body":
-      return {
-        result: renderArkManagedAgentGoalTaskBody(decodeTaskBodyRenderParams(request)),
       };
     case "render_thin_heartbeat_task_body":
       return {result: renderThinHeartbeatTaskBody(decodeTaskBodyRenderParams(request))};

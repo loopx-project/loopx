@@ -13,6 +13,9 @@ from ..turn_memory.contract import (
     Binding,
 )
 
+RECALL_TIMEOUT_SECONDS = 5
+CAPTURE_TIMEOUT_SECONDS = 5
+
 
 def _digest(*parts: object) -> str:
     return sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -62,7 +65,9 @@ def dispatch(
     timeout = runtime["timeout_seconds"]
     if not isinstance(timeout, (float, int)):
         raise ValueError("extension timeout missing")
-    runtime["timeout_seconds"] = min(timeout, 2 if recall else 5)
+    runtime["timeout_seconds"] = min(
+        timeout, RECALL_TIMEOUT_SECONDS if recall else CAPTURE_TIMEOUT_SECONDS
+    )
     scope = {"goal_id": binding.goal_id, "agent_id": binding.agent_id, "goal_instance_id": binding.goal_instance_id}
     request = {
         "schema_version": TURN_MEMORY_PROVIDER_PROTOCOL,

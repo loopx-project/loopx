@@ -20,7 +20,7 @@ def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeyp
     for endpoint, adapter, host in [
         ("codex", "codex_app_server", "codex-app-server"),
         ("pi", "oar_runtime", "oar"), ("opencode", "oar_runtime", "oar"),
-        ("agy-cli", "oar_runtime", "oar"), ("ark-managed-agent", "ark_managed_agent", "ark-managed-agent"),
+        ("agy-cli", "oar_runtime", "oar"),
     ]:
         session = {"agent_id": endpoint, "executor_endpoint_id": endpoint, "adapter_kind": adapter}
         facts = continuation._bound_continuation_decision(Mock(), actor=actor, session=session,
@@ -495,7 +495,7 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
         def load_session(self, _sid):
             return {"continue_goal": True}
 
-        def turn_for_client(self, _sid, client_id):
+        def turn_for_client(self, _sid, client_id, *, observe_client=None):
             return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
 
     class _Service:
