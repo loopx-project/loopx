@@ -10,6 +10,7 @@ observation composition, and O(1) multi-goal batch projection are owned by
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Any
 
 from ...public_safe_text import ARTIFACT_LIFECYCLE_CATEGORIES, classify_private_text
@@ -60,6 +61,12 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
+
+
+def _wire_str(value: Any) -> str | None:
+    if isinstance(value, Enum):
+        return value.value if isinstance(value.value, str) else None
+    return value if isinstance(value, str) else None
 
 
 def _sanitize_gap_rows(raw_gaps: list[Any]) -> list[dict[str, Any]]:
@@ -123,12 +130,12 @@ def _prepare_goal_artifact_lifecycle_facts(
     raw_status = goal_record.get("status")
     facts: dict[str, Any] = {
         "goal_id": _compact_text(goal_id, limit=120) or "unknown",
-        "goal_status": raw_status if isinstance(raw_status, str) else None,
+        "goal_status": _wire_str(raw_status),
         "agent_open_count": raw_open if isinstance(raw_open, int) and not isinstance(raw_open, bool) else None,
         "agent_id": _compact_text(agent_id, limit=120),
         "milestone_runs": [
             {
-                "delivery_outcome": str(record.get("delivery_outcome")) if isinstance(record.get("delivery_outcome"), str) else None,
+                "delivery_outcome": _wire_str(record.get("delivery_outcome")),
                 "evidence_ref": _compact_text(record.get("evidence_ref") or record.get("run_id") or record.get("generated_at"), limit=120),
                 "recommended_action": _compact_text(record.get("recommended_action"), limit=160),
             }
