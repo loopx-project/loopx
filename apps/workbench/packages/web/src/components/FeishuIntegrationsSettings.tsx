@@ -63,7 +63,15 @@ export function FeishuIntegrationsSettings({
           aria-label={t('feishuIntegrations.group.bridge')}
         >
           <div className="settings-group-head">
-            <h3 className="settings-group-title">{t('feishuIntegrations.group.bridge')}</h3>
+            <div className="settings-group-heading">
+              <div className="settings-group-title-row">
+                <h3 className="settings-group-title">{t('feishuIntegrations.group.bridge')}</h3>
+                <span className="settings-group-badge is-recommended" data-testid="feishu-group-badge-bridge">
+                  {t('feishuIntegrations.badge.bridge')}
+                </span>
+              </div>
+              <p className="settings-group-desc">{t('feishuIntegrations.hint.bridge')}</p>
+            </div>
           </div>
           <LoopxLarkBridgeSettings key={`${hostId}:${token}`} hostId={hostId} token={token} failed={failed} onManageNotify={() => onNavigate('notifications/steward')} />
         </section>
@@ -73,7 +81,15 @@ export function FeishuIntegrationsSettings({
           data-settings-group="bot"
         >
           <div className="settings-group-head">
-            <h3 className="settings-group-title">{t('feishuIntegrations.group.bot')}</h3>
+            <div className="settings-group-heading">
+              <div className="settings-group-title-row">
+                <h3 className="settings-group-title">{t('feishuIntegrations.group.bot')}</h3>
+                <span className="settings-group-badge" data-testid="feishu-group-badge-bot">
+                  {t('feishuIntegrations.badge.bot')}
+                </span>
+              </div>
+              <p className="settings-group-desc">{t('feishuIntegrations.hint.bot')}</p>
+            </div>
           </div>
           <FeishuSettingsDialog api={api} agents={agents} />
         </div>
@@ -84,7 +100,15 @@ export function FeishuIntegrationsSettings({
           aria-label={t('feishuIntegrations.group.signals')}
         >
           <div className="settings-group-head">
-            <h3 className="settings-group-title">{t('feishuIntegrations.group.signals')}</h3>
+            <div className="settings-group-heading">
+              <div className="settings-group-title-row">
+                <h3 className="settings-group-title">{t('feishuIntegrations.group.signals')}</h3>
+                <span className="settings-group-badge" data-testid="feishu-group-badge-signals">
+                  {t('feishuIntegrations.badge.signals')}
+                </span>
+              </div>
+              <p className="settings-group-desc">{t('feishuIntegrations.hint.signals')}</p>
+            </div>
           </div>
           <div className="personal-setting-line feishu-signals-row" data-testid="feishu-signals-entry">
             <span>{t('feishuIntegrations.signals.title')}</span>

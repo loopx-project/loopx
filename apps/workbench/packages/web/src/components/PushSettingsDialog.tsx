@@ -6,6 +6,7 @@ import {
   buildPushSettingsSavePayload,
   detectNotificationPreset,
   isValidClockTime,
+  isValidLarkProfileDraft,
   normalizeQuietHours,
   NOTIFICATION_PRESET_IDS,
   quietHoursIsValid,
@@ -142,6 +143,8 @@ export function PushSettingsPanel({
 
   const quietHours = normalizeQuietHours(value?.quietHours);
   const quietHoursValid = quietHoursIsValid(quietHours);
+  const profileValid = isValidLarkProfileDraft(value?.profile);
+  const formValid = quietHoursValid && profileValid;
   const activePreset = value ? detectNotificationPreset(value) : null;
   const last = status?.records[0];
 
@@ -190,7 +193,7 @@ export function PushSettingsPanel({
   };
 
   const save = async () => {
-    if (!value || busy || !quietHoursValid) return;
+    if (!value || busy || !formValid) return;
     setBusy(true);
     setError('');
     setSavedNotice(false);
@@ -206,7 +209,7 @@ export function PushSettingsPanel({
   };
 
   const sendTest = () => {
-    if (!value || busy || !quietHoursValid) return;
+    if (!value || busy || !formValid) return;
     setBusy(true);
     setError('');
     setTested(false);
@@ -247,7 +250,7 @@ export function PushSettingsPanel({
       <button
         type="button"
         className="primary"
-        disabled={!value || busy || !quietHoursValid}
+        disabled={!value || busy || !formValid}
         onClick={() => void save()}
       >
         {t(busy ? 'general.saving' : 'personal.save')}
@@ -332,6 +335,26 @@ export function PushSettingsPanel({
                       onChange={(e) => setValue({ ...value, baseUrl: e.target.value })}
                     />
                   </label>
+                  <label className="personal-setting-line">
+                    <span>
+                      {t('push.profile')}
+                      <small>{t('push.profileHint')}</small>
+                    </span>
+                    <input
+                      data-testid="push-profile-input"
+                      placeholder={t('lark.profilePlaceholder')}
+                      value={value.profile ?? ''}
+                      spellCheck={false}
+                      aria-invalid={!profileValid}
+                      disabled={busy}
+                      onChange={(e) => setValue({ ...value, profile: e.target.value })}
+                    />
+                  </label>
+                  {!profileValid && (
+                    <p className="personal-warning" role="alert" data-testid="push-profile-invalid">
+                      {t('lark.profileInvalid')}
+                    </p>
+                  )}
                 </>
               )}
             </div>
@@ -461,7 +484,7 @@ export function PushSettingsPanel({
               <IconChevron size={12} open={expanded} />
             </button>
             <div className="settings-actions-inline">
-              <button type="button" className="ghost" disabled={busy || !quietHoursValid} onClick={sendTest}>
+              <button type="button" className="ghost" disabled={busy || !formValid} onClick={sendTest}>
                 {t('push.test')}
               </button>
               {embedded && saveControls}

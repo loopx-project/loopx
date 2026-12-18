@@ -1,5 +1,22 @@
-import type { FeishuRealtime, FeishuStatus } from './api';
+import type { FeishuRealtime, FeishuStatus, LarkBotEventConflict, LarkBotEventOwner } from './api';
 import { t } from './i18n';
+
+export function larkBotOwnerLabel(owner: LarkBotEventOwner): string {
+  switch (owner) {
+    case 'core-lark-bridge':
+      return t('feishuIntegrations.owner.core-lark-bridge');
+    case 'workbench-feishu-chat':
+      return t('feishuIntegrations.owner.workbench-feishu-chat');
+    case 'workbench-lark-channel':
+      return t('feishuIntegrations.owner.workbench-lark-channel');
+  }
+}
+
+/** Actionable recovery message when a sibling LoopX component already holds the shared app's `--as bot` event bus. */
+export function feishuBotConflictText(conflict?: LarkBotEventConflict | null): string | null {
+  if (!conflict) return null;
+  return t('feishu.botConflictNotice', larkBotOwnerLabel(conflict.conflictingOwner));
+}
 
 const WARN_REALTIME: readonly FeishuRealtime[] = ['console-off', 'busy-elsewhere', 'unavailable', 'error'];
 
