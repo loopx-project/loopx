@@ -3,7 +3,7 @@ import type { Thread } from '../api';
 import { localeTag, t } from '../i18n';
 import { applyAgentHandoff, LoopxError, previewAgentHandoff, type AgentHandoff, type AgentHandoffPreview, type HandoffCadence } from '../loopx/launch';
 import { Dialog } from './Dialog';
-import { HandoffChoice, HandoffPermission, HandoffPicker, type HandoffSelection } from './HandoffPicker';
+import { HandoffChoice, HandoffModel, HandoffPermission, HandoffPicker, type HandoffSelection } from './HandoffPicker';
 
 function failure(err: unknown) {
   switch (err instanceof LoopxError ? err.code : '') {
@@ -19,6 +19,7 @@ function failure(err: unknown) {
     case 'handoff_binding': case 'handoff_incomplete': return t('loopx.handoff.binding');
     case 'handoff_cadence': return t('loopx.handoff.cadenceError');
     case 'handoff_prepare': return t('loopx.handoff.preparationError');
+    case 'handoff_launch_guard': return t('loopx.handoff.launchGuard');
     case 'handoff_activation': return t('loopx.handoff.activationError');
     case 'handoff_continuation': return t('loopx.handoff.continuation');
     case 'handoff_host_wake': return t('loopx.handoff.hostWakeBlocked');
@@ -103,17 +104,26 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
     }
   };
   const locked = running || Boolean(preview?.handoff) || Boolean(error);
-  return <Dialog className="agent-handoff" danger={external} title={t('loopx.handoff.title')}
-    confirmLabel={error ? t('common.retry') : running ? t('loopx.handoff.progress') : t(external ? 'loopx.switch.confirm' : preview?.handoff ? 'loopx.handoff.resume' : 'loopx.handoff.confirm')}
+  const readerSettings = preview && <>
+    {(subscription || !!preview.subscriptionSlots?.length) && <HandoffChoice label={t('loopx.handoff.subscription')}
+      items={[{ id: '', label: t('loopx.handoff.accountDefault') },
+        ...(preview.subscriptionSlots ?? []).map(id => ({ id, label: id }))]}
+      value={subscription} locked={locked} onChange={setSubscription} />}
+    <HandoffModel models={preview.models} model={model} effort={effort} locked={locked}
+      onChange={(id, level) => { setModel(id); setEffort(level ?? ''); }} />
+  </>;
+  return <Dialog className="agent-handoff" danger={destination?.confirmUnrestricted} title={t('loopx.handoff.title')}
+    confirmLabel={error ? t('common.retry') : running ? t('loopx.handoff.progress') : t(destination?.confirmUnrestricted ? 'loopx.switch.confirm' : preview?.handoff ? 'loopx.handoff.resume' : 'loopx.handoff.confirm')}
     confirmDisabled={!error && (!preview || running || !options.includes(effort) || (external && !destination))}
     hideCancel={running} onCancel={onClose} onConfirm={() => void submit()}>
-    <p className="dialog-message">{thread.title}</p>
     <div className="agent-handoff-content" aria-busy={!preview && !error}>
       {preview ? <>
-        <div className="agent-handoff-row"><span>{t('loopx.handoff.identity')}</span><strong>{preview.agentId}</strong></div>
-        {preview.updatedAt && <div className="agent-handoff-row"><span>{t('loopx.handoff.updated')}</span>
-          <time dateTime={preview.updatedAt}>{new Date(preview.updatedAt).toLocaleString(localeTag(), { dateStyle: 'medium', timeStyle: 'short' })}</time></div>}
-        {stopping && <div className="agent-handoff-row"><span>{t('loopx.handoff.stopping')}</span><strong>{stopping}</strong></div>}
+        <div className="handoff-origin">
+          <strong>{thread.title}</strong>
+          <span>{t('loopx.handoff.identity')} · {preview.agentId}</span>
+          {preview.updatedAt && <time dateTime={preview.updatedAt}>{t('loopx.handoff.updated')}{' '}
+            {new Date(preview.updatedAt).toLocaleString(localeTag(), { dateStyle: 'short', timeStyle: 'short' })}</time>}
+        </div>
         {preview.handoff?.destination ? <>
           <div className="agent-handoff-row"><span>{t('loopx.switch.target')}</span>
             <strong>{[destination?.executor, destination?.model, destination?.effort].filter(Boolean).join(' · ')}</strong></div>
@@ -122,26 +132,21 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
         </> : !preview.handoff && !!preview.destinations?.length && <HandoffPicker token={token}
           reader={reader} goalId={preview.goalId} destinations={preview.destinations} locked={locked}
           selection={selection} change={setSelection} />}
-        {external && <p className="agent-handoff-note">{t('loopx.switch.reader')}</p>}
-        {(subscription || !!preview.subscriptionSlots?.length) && <HandoffChoice label={t('loopx.handoff.subscription')}
-          items={[{ id: '', label: t('loopx.handoff.accountDefault') },
-            ...(preview.subscriptionSlots ?? []).map(id => ({ id, label: id }))]}
-          value={subscription} locked={locked} onChange={setSubscription} />}
-        <HandoffChoice label={t('statusPanel.model')} items={preview.models} value={model} locked={locked}
-          onChange={id => {
-            const levels = preview.models.find(item => item.id === id)!.efforts;
-            setModel(id);
-            if (!levels.includes(effort)) setEffort(levels[0]);
-          }} />
-        <HandoffChoice label={t('teams.effort')} items={options.map(id => ({ id, label: id }))} value={effort} locked={locked} onChange={setEffort} />
+        {external ? <details className="handoff-reader">
+          <summary>{t('loopx.switch.verify')}<span>{[reader, subscription].filter(Boolean).join(' · ')}</span></summary>
+          <p className="agent-handoff-note">{t('loopx.switch.reader')}</p>
+          {readerSettings}
+        </details> : readerSettings}
+        {stopping && <div className="agent-handoff-row"><span>{t('loopx.handoff.stopping')}</span><strong>{stopping}</strong></div>}
         <div className="agent-handoff-row">
-          <span>{t('loopx.handoff.managedContinue')}</span>
+          <span>{t('loopx.handoff.managedContinue')}
+            {autoContinue && preview.cadence && <small className="agent-handoff-cadence">{cadenceLabel(preview.cadence)}</small>}
+          </span>
           <button type="button" role="switch" aria-label={t('loopx.handoff.managedContinue')} aria-checked={autoContinue}
             className="ghost" disabled={locked} onClick={() => setAutoContinue(v => !v)}>
             <span aria-hidden="true" className={autoContinue ? 'switch on' : 'switch'}><span className="switch-knob" /></span>
           </button>
         </div>
-        {autoContinue && preview.cadence && <div className="agent-handoff-cadence">{cadenceLabel(preview.cadence)}</div>}
       </> : !error && <p role="status">{t('loopx.handoff.checking')}</p>}
     </div>
     {running && <button type="button" className="ghost" onClick={onClose}>{t('loopx.handoff.background')}</button>}

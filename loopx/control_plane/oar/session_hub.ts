@@ -843,6 +843,8 @@ function serializePromptRun(
       ...base,
       code: run.code,
       reason: run.reason,
+      ...(run.result.kind === "rejected" && run.result.failure === "input_too_large"
+        ? {failure: run.result.failure} : {}),
       loopx_failure: null,
     };
   }
