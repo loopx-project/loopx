@@ -334,7 +334,16 @@ def read_previous_blocker_digest_receipt(
             delivery is not None
             and (exclude_window_id is None or window_id != exclude_window_id)
         ):
-            return dict(delivery)
+            receipt = dict(delivery)
+            intent = current.get("blocker_digest_intent")
+            if isinstance(intent, Mapping):
+                target_digest = intent.get("target_digest")
+                if (
+                    isinstance(target_digest, str)
+                    and ENVELOPED_SHA256_PATTERN.fullmatch(target_digest)
+                ):
+                    receipt["target_digest"] = target_digest
+            return receipt
         predecessor = current.get("supersedes")
         if not isinstance(predecessor, str) or predecessor in visited:
             break

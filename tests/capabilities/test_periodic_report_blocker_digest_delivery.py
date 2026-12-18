@@ -191,6 +191,42 @@ def test_anti_fatigue_folds_at_three_consecutive_unchanged_runs_and_auto_expands
     assert day4["anti_fatigue"]["collapsed"] is False
     assert "Approve production deploy gate" in day4["markdown"]
 
+    target_a = "sha256:" + "1" * 64
+    target_b = "sha256:" + "2" * 64
+    same_target = apply_blocker_digest_anti_fatigue(
+        base,
+        previous_digest_sha256=day2["digest_sha256"],
+        previous_unchanged_streak=2,
+        previous_target_digest=target_a,
+        current_target_digest=target_a,
+        require_matching_target=True,
+    )
+    assert same_target["anti_fatigue"]["unchanged_streak"] == 3
+    assert same_target["anti_fatigue"]["collapsed"] is True
+
+    rebound_target = apply_blocker_digest_anti_fatigue(
+        base,
+        previous_digest_sha256=day2["digest_sha256"],
+        previous_unchanged_streak=2,
+        previous_target_digest=target_a,
+        current_target_digest=target_b,
+        require_matching_target=True,
+    )
+    assert rebound_target["anti_fatigue"]["unchanged_streak"] == 1
+    assert rebound_target["anti_fatigue"]["collapsed"] is False
+    assert "Await external PR approval" in rebound_target["markdown"]
+
+    unconfirmed_prev = apply_blocker_digest_anti_fatigue(
+        base,
+        previous_digest_sha256=day2["digest_sha256"],
+        previous_unchanged_streak=2,
+        previous_target_digest=None,
+        current_target_digest=target_a,
+        require_matching_target=True,
+    )
+    assert unconfirmed_prev["anti_fatigue"]["unchanged_streak"] == 1
+    assert unconfirmed_prev["anti_fatigue"]["collapsed"] is False
+
 
 def test_optional_owner_grouping_next_action_and_fallback_routing_without_mentions(
     tmp_path: Path,
@@ -382,6 +418,7 @@ def test_managed_session_blocker_digest_zero_llm_multi_day_folding_and_empty_sup
     )
 
     delivered_calls: list[dict[str, Any]] = []
+    verified_target_digest = "sha256:" + "a" * 64
 
     def _fake_deliver(
         *,
@@ -391,18 +428,24 @@ def test_managed_session_blocker_digest_zero_llm_multi_day_folding_and_empty_sup
         window_id: str,
         digest: Any,
         history_start_at: str | None = None,
+        finalize_digest: Any = None,
+        before_send: Any = None,
     ) -> dict[str, Any]:
+        active = finalize_digest(verified_target_digest) if finalize_digest is not None else digest
+        if before_send is not None:
+            before_send(verified_target_digest)
         call_index = len(delivered_calls) + 1
         delivered_calls.append(
             {
                 "window_id": window_id,
-                "digest": dict(digest),
+                "digest": dict(active),
                 "history_start_at": history_start_at,
             }
         )
         return {
             "status": "sent",
             "message_id": f"om_digest_{call_index}",
+            "target_digest": verified_target_digest,
             "readback_verified": True,
             "goal_channel_verified": True,
             "sender_identity_verified": True,
@@ -1008,12 +1051,14 @@ def test_retry_fails_closed_on_project_bot_drift_and_legacy_intent_without_targe
     assert still_pending is not None
     assert still_pending.get("blocker_digest_delivery") is None
 
-    # A legacy SETTLED journal whose historical intent lacks target_digest remains readable
-    # and allows the next day's window to admit and deliver cleanly.
+    # A legacy SETTLED journal whose historical intent lacks target_digest remains readable,
+    # allows the next day's window to admit and deliver cleanly, and conservatively resets the
+    # unchanged streak to 1 (full card) because the previous recipient cannot be confirmed.
+    raw_journal["blocker_digest_intent"]["unchanged_streak"] = 2
     raw_journal["blocker_digest_delivery"] = {
         "digest_sha256": raw_journal["blocker_digest_intent"]["digest_sha256"],
         "outcome": "delivered",
-        "unchanged_streak": 1,
+        "unchanged_streak": 2,
         "message_id": "om_blocker_digest_1",
         "completed_at": "2026-12-14T01:46:00Z",
     }
@@ -1024,10 +1069,18 @@ def test_retry_fails_closed_on_project_bot_drift_and_legacy_intent_without_targe
     )
     assert next_mutated is True
     assert next_receipt["outcome"] == "delivered"
-    assert next_receipt["unchanged_streak"] == 2
+    assert next_receipt["unchanged_streak"] == 1
     next_journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
     assert next_journal is not None
     assert str(next_journal["blocker_digest_intent"]["target_digest"]).startswith("sha256:")
+    # The subsequent window on the same verified target increments cleanly to streak 2.
+    day3_receipt, day3_mutated = runner.deliver_due(
+        _SESSION_ID,
+        now=datetime(2026, 12, 16, 1, 35, tzinfo=timezone.utc),
+    )
+    assert day3_mutated is True
+    assert day3_receipt["outcome"] == "delivered"
+    assert day3_receipt["unchanged_streak"] == 2
 
 
 def test_retry_reconciles_first_card_when_all_blockers_cleared_before_retry(
@@ -1504,3 +1557,161 @@ def test_configuration_guard_blocks_stranding_edit_on_pending_blocker_digest_int
     assert mutated2 is True
     assert receipt2["outcome"] == "delivered"
     assert cli_state["send_calls"] == 2
+
+
+def test_anti_fatigue_folding_resets_when_goal_channel_or_bot_rebinds_across_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocker_title = "Await cross-channel release approval"
+
+    def _run_sequence(
+        subdir: str,
+        *,
+        rebind_before_day3: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        work = tmp_path / subdir
+        work.mkdir()
+        goal_id = "demo-blocker-goal"
+        registry_path, runtime_root = _setup_blocker_digest_goal(
+            work,
+            monkeypatch,
+            goal_id=goal_id,
+            blocker_digest_options={"locale": "zh", "collapse_after_runs": 3, "suppress_empty": True},
+        )
+        binding_path = _write_demo_goal_channel_binding(work, goal_id, chat_id="oc_demo_chat_1")
+        monkeypatch.setattr(
+            "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
+            lambda _rp: binding_path,
+        )
+        common = {
+            "registry_path": registry_path,
+            "runtime_root_arg": str(runtime_root),
+            "goal_id": goal_id,
+            "agent_id": "worker-alpha",
+        }
+        created = add_goal_todo(**common, role="agent", priority="P0", text=blocker_title)
+        update_goal_todo(
+            **common,
+            todo_id=created["todo"]["todo_id"],
+            role="agent",
+            status="blocked",
+            reason="Waiting on external release sign-off",
+        )
+
+        reg_path_local = registry_path
+        runtime_root_local = runtime_root
+
+        class _FakeStore:
+            def load_session(self, sid: str) -> dict[str, Any] | None:
+                if sid == _SESSION_ID:
+                    return {
+                        "session_id": _SESSION_ID,
+                        "goal_id": goal_id,
+                        "managed_agent_id": "worker-alpha",
+                    }
+                return None
+
+        class _FakeController:
+            store = _FakeStore()
+            registry_path = reg_path_local
+            coordination_runtime_root = runtime_root_local
+
+            def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("blocker-digest must never submit an LLM turn")
+
+        monkeypatch.setattr(
+            "loopx.capabilities.native_chat.managed_blocker_digest.admit_idle_request",
+            lambda _service, _sid, _aid: {
+                "actor": {"goal_id": goal_id, "agent_id": "worker-alpha"}
+            },
+        )
+
+        cli_double, cli_state = _make_lark_cli_double(
+            fail_first_mget=False,
+            bot_profiles={
+                "demo_project_bot": ("cli_a1b2c3d4e5f60718", "Demo Project Bot"),
+                "demo_project_bot_2": ("cli_b2c3d4e5f6071809", "Demo Project Bot Two"),
+            },
+        )
+        runner = ManagedSessionBlockerDigest(
+            _FakeController(),  # type: ignore[arg-type]
+            deliver_fn=lambda **kwargs: deliver_blocker_digest_to_goal_channel(
+                **kwargs,
+                execute=True,
+                runner=cli_double,
+            ),
+        )
+
+        weekdays = [
+            datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc),  # Mon
+            datetime(2026, 12, 15, 1, 35, tzinfo=timezone.utc),  # Tue
+            datetime(2026, 12, 16, 1, 35, tzinfo=timezone.utc),  # Wed
+            datetime(2026, 12, 17, 1, 35, tzinfo=timezone.utc),  # Thu
+            datetime(2026, 12, 18, 1, 35, tzinfo=timezone.utc),  # Fri
+        ]
+        receipts: list[dict[str, Any]] = []
+        for idx, day in enumerate(weekdays):
+            if idx == 2 and rebind_before_day3 == "channel_b":
+                _write_demo_goal_channel_binding(work, goal_id, chat_id="oc_demo_chat_2")
+            elif idx == 2 and rebind_before_day3 == "bot_2":
+                _write_demo_goal_channel_binding(
+                    work,
+                    goal_id,
+                    chat_id="oc_demo_chat_1",
+                    sender_profile="demo_project_bot_2",
+                    bot_app_id="cli_b2c3d4e5f6071809",
+                    bot_display_name="Demo Project Bot Two",
+                )
+            receipt, mutated = runner.deliver_due(_SESSION_ID, now=day)
+            assert mutated is True
+            assert receipt["llm_turn_created"] is False
+            receipts.append(receipt)
+        return receipts, cli_state
+
+    # 1. Rebind A -> A -> B -> B -> B: B's first two cards are full (streak 1, 2) with titles;
+    #    B folds only on its 3rd consecutive unchanged delivery (Fri).
+    rebound_receipts, rebound_state = _run_sequence("rebind_channel", rebind_before_day3="channel_b")
+    assert [r["outcome"] for r in rebound_receipts] == [
+        "delivered",
+        "delivered",
+        "delivered",
+        "delivered",
+        "collapsed_unchanged",
+    ]
+    assert [r["unchanged_streak"] for r in rebound_receipts] == [1, 2, 1, 2, 3]
+    assert rebound_state["send_calls_by_chat"] == {"oc_demo_chat_1": 2, "oc_demo_chat_2": 3}
+    chat_b_cards = list(rebound_state["sent_cards_by_chat"]["oc_demo_chat_2"].values())
+    assert len(chat_b_cards) == 3
+    assert blocker_title in json.dumps(chat_b_cards[0], ensure_ascii=False)
+    assert "无变化折叠" not in json.dumps(chat_b_cards[0], ensure_ascii=False)
+    assert blocker_title in json.dumps(chat_b_cards[1], ensure_ascii=False)
+    assert "无变化折叠" in json.dumps(chat_b_cards[2], ensure_ascii=False)
+
+    # 2. Same channel A -> A -> A -> A -> A still folds on the 3rd consecutive unchanged delivery.
+    steady_receipts, steady_state = _run_sequence("steady_channel", rebind_before_day3=None)
+    assert [r["outcome"] for r in steady_receipts[:4]] == [
+        "delivered",
+        "delivered",
+        "collapsed_unchanged",
+        "collapsed_unchanged",
+    ]
+    assert [r["unchanged_streak"] for r in steady_receipts[:4]] == [1, 2, 3, 4]
+    assert steady_state["send_calls_by_chat"] == {"oc_demo_chat_1": 5}
+    chat_a_cards = list(steady_state["sent_cards_by_chat"]["oc_demo_chat_1"].values())
+    assert blocker_title in json.dumps(chat_a_cards[0], ensure_ascii=False)
+    assert "无变化折叠" in json.dumps(chat_a_cards[2], ensure_ascii=False)
+
+    # 3. Same channel A with changed project-Bot identity also resets to full card & streak 1.
+    bot_rebound_receipts, bot_rebound_state = _run_sequence("rebind_bot", rebind_before_day3="bot_2")
+    assert [r["outcome"] for r in bot_rebound_receipts] == [
+        "delivered",
+        "delivered",
+        "delivered",
+        "delivered",
+        "collapsed_unchanged",
+    ]
+    assert [r["unchanged_streak"] for r in bot_rebound_receipts] == [1, 2, 1, 2, 3]
+    bot_cards = list(bot_rebound_state["sent_cards_by_chat"]["oc_demo_chat_1"].values())
+    assert blocker_title in json.dumps(bot_cards[2], ensure_ascii=False)
+    assert "无变化折叠" not in json.dumps(bot_cards[2], ensure_ascii=False)

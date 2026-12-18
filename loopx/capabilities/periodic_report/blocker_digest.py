@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from ...control_plane.digest_envelope import sha256_envelope
+from ...control_plane.digest_envelope import ENVELOPED_SHA256_PATTERN, sha256_envelope
 from ...control_plane.scheduler.monitor_todo import (
     monitor_todo_is_due,
     monitor_todo_task_class,
@@ -498,14 +498,18 @@ def apply_blocker_digest_anti_fatigue(
     *,
     previous_digest_sha256: str | None = None,
     previous_unchanged_streak: int = 0,
+    previous_target_digest: str | None = None,
+    current_target_digest: str | None = None,
+    require_matching_target: bool = False,
     collapse_after_runs: int | None = DEFAULT_COLLAPSE_AFTER_RUNS,
     locale: str | None = None,
 ) -> dict[str, Any]:
     """Fold consecutive unchanged blocker digests after ``collapse_after_runs`` runs.
 
     Never emits auto-mentions and never overrides empty-state suppression.
-    When the digest fingerprint changes, the unchanged streak resets to 1 and
-    full rendering resumes immediately.
+    When the digest fingerprint or verified delivery target changes (or target
+    continuity cannot be confirmed), the unchanged streak resets to 1 and full
+    rendering resumes immediately.
     """
 
     threshold = _normalize_collapse_after_runs(collapse_after_runs)
@@ -528,7 +532,26 @@ def apply_blocker_digest_anti_fatigue(
         }
         return result
 
-    if previous_digest_sha256 and previous_digest_sha256 == digest_sha256:
+    target_check_enabled = (
+        require_matching_target
+        or previous_target_digest is not None
+        or current_target_digest is not None
+    )
+    target_matches = True
+    if target_check_enabled:
+        target_matches = (
+            isinstance(previous_target_digest, str)
+            and isinstance(current_target_digest, str)
+            and bool(ENVELOPED_SHA256_PATTERN.fullmatch(previous_target_digest))
+            and bool(ENVELOPED_SHA256_PATTERN.fullmatch(current_target_digest))
+            and previous_target_digest == current_target_digest
+        )
+
+    if (
+        previous_digest_sha256
+        and previous_digest_sha256 == digest_sha256
+        and target_matches
+    ):
         unchanged_streak = max(1, previous_unchanged_streak) + 1
     else:
         unchanged_streak = 1

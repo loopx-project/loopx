@@ -53,6 +53,7 @@ class BlockerDigestDeliverer(Protocol):
         digest: Mapping[str, object],
         history_start_at: str | None = None,
         expected_target_digest: str | None = None,
+        finalize_digest: Callable[[str], Mapping[str, object]] | None = None,
         before_send: Callable[[str | None], None] | None = None,
     ) -> Mapping[str, object]: ...
 
@@ -152,6 +153,33 @@ class ManagedSessionBlockerDigest:
             goal_id=goal_id,
             expected_window_id=window_id,
         )
+        deliverer = self._deliver_fn or _default_goal_channel_deliverer()
+        accepts_before_send = False
+        accepts_expected_target_digest = False
+        accepts_finalize_digest = False
+        try:
+            params = inspect.signature(deliverer).parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            accepts_before_send = "before_send" in params or has_var_kw
+            accepts_expected_target_digest = (
+                "expected_target_digest" in params or has_var_kw
+            )
+            accepts_finalize_digest = "finalize_digest" in params or has_var_kw
+        except (TypeError, ValueError):
+            accepts_before_send = True
+            accepts_expected_target_digest = True
+            accepts_finalize_digest = True
+
+        expected_target_digest: str | None = None
+        finalized_state: dict[str, object] = {
+            "candidate_intent": None,
+            "target_digest": None,
+        }
+        finalize_callback: Callable[[str], Mapping[str, object]] | None = None
+        digest: dict[str, object]
+
         if frozen_intent is None:
             raw_options = subscription.get("blocker_digest")
             options = dict(raw_options) if isinstance(raw_options, Mapping) else {}
@@ -188,6 +216,15 @@ class ManagedSessionBlockerDigest:
                 if isinstance(previous, Mapping)
                 else 0
             )
+            raw_previous_target = (
+                previous.get("target_digest") if isinstance(previous, Mapping) else None
+            )
+            previous_target_digest = (
+                raw_previous_target
+                if isinstance(raw_previous_target, str)
+                and ENVELOPED_SHA256_PATTERN.fullmatch(raw_previous_target)
+                else None
+            )
 
             raw_digest = build_goal_blocker_digest(
                 registry_path=registry_path,
@@ -201,27 +238,9 @@ class ManagedSessionBlockerDigest:
                 default_fallback_owner=default_fallback_owner,
                 owner_routing=owner_routing,
             )
-            digest = apply_blocker_digest_anti_fatigue(
-                raw_digest,
-                previous_digest_sha256=previous_digest,
-                previous_unchanged_streak=previous_streak,
-                collapse_after_runs=collapse_after,
-                locale=locale,
-            )
-            anti_fatigue = digest.get("anti_fatigue")
-            streak = (
-                int(anti_fatigue.get("unchanged_streak") or 0)
-                if isinstance(anti_fatigue, Mapping)
-                else 0
-            )
-            collapsed = (
-                isinstance(anti_fatigue, Mapping) and anti_fatigue.get("collapsed") is True
-            )
-            digest_sha256 = str(digest["digest_sha256"])
-
-            if digest.get("should_deliver") is not True:
+            if raw_digest.get("should_deliver") is not True:
                 receipt = {
-                    "digest_sha256": digest_sha256,
+                    "digest_sha256": str(raw_digest["digest_sha256"]),
                     "outcome": "suppressed_empty",
                     "unchanged_streak": 0,
                     "message_id": None,
@@ -242,20 +261,54 @@ class ManagedSessionBlockerDigest:
                     **receipt,
                 }, True
 
-            candidate_intent: dict[str, object] = {
-                "digest_sha256": digest_sha256,
-                "markdown": str(digest["markdown"]),
-                "locale": str(digest.get("locale") or locale),
-                "collapsed": bool(collapsed),
-                "unchanged_streak": int(streak),
-                "generated_at": str(digest.get("generated_at") or completed_at),
-                "created_at": completed_at,
-            }
-        else:
-            candidate_intent = dict(frozen_intent)
+            def _finalize_for_target(current_target_digest: str | None) -> dict[str, object]:
+                finalized = apply_blocker_digest_anti_fatigue(
+                    raw_digest,
+                    previous_digest_sha256=previous_digest,
+                    previous_unchanged_streak=previous_streak,
+                    previous_target_digest=previous_target_digest,
+                    current_target_digest=current_target_digest,
+                    require_matching_target=True,
+                    collapse_after_runs=collapse_after,
+                    locale=locale,
+                )
+                anti_fatigue = finalized.get("anti_fatigue")
+                streak_val = (
+                    int(anti_fatigue.get("unchanged_streak") or 0)
+                    if isinstance(anti_fatigue, Mapping)
+                    else 0
+                )
+                collapsed_val = (
+                    isinstance(anti_fatigue, Mapping)
+                    and anti_fatigue.get("collapsed") is True
+                )
+                candidate: dict[str, object] = {
+                    "digest_sha256": str(finalized["digest_sha256"]),
+                    "markdown": str(finalized["markdown"]),
+                    "locale": str(finalized.get("locale") or locale),
+                    "collapsed": bool(collapsed_val),
+                    "unchanged_streak": int(streak_val),
+                    "generated_at": str(finalized.get("generated_at") or completed_at),
+                    "created_at": completed_at,
+                }
+                if (
+                    isinstance(current_target_digest, str)
+                    and ENVELOPED_SHA256_PATTERN.fullmatch(current_target_digest)
+                ):
+                    candidate["target_digest"] = current_target_digest
+                    finalized_state["target_digest"] = current_target_digest
+                else:
+                    finalized_state["target_digest"] = None
+                finalized_state["candidate_intent"] = candidate
+                return finalized
 
-        expected_target_digest: str | None = None
-        if frozen_intent is not None:
+            if accepts_finalize_digest:
+                digest = dict(raw_digest)
+                finalize_callback = _finalize_for_target
+            else:
+                # Target identity cannot be confirmed before rendering; start at full card / streak 1.
+                digest = _finalize_for_target(None)
+        else:
             raw_target_digest = frozen_intent.get("target_digest")
             if (
                 not isinstance(raw_target_digest, str)
@@ -266,39 +319,23 @@ class ManagedSessionBlockerDigest:
                     "retaining pending cadence window"
                 )
             expected_target_digest = raw_target_digest
-
-        streak = int(candidate_intent["unchanged_streak"])
-        collapsed = bool(candidate_intent["collapsed"])
-        digest_sha256 = str(candidate_intent["digest_sha256"])
-        digest = {
-            "should_deliver": True,
-            "goal_id": goal_id,
-            "generated_at": str(candidate_intent["generated_at"]),
-            "locale": str(candidate_intent["locale"]),
-            "digest_sha256": digest_sha256,
-            "markdown": str(candidate_intent["markdown"]),
-            "anti_fatigue": {
-                "collapsed": collapsed,
-                "unchanged_streak": streak,
-            },
-        }
+            candidate_frozen = dict(frozen_intent)
+            finalized_state["candidate_intent"] = candidate_frozen
+            finalized_state["target_digest"] = expected_target_digest
+            digest = {
+                "should_deliver": True,
+                "goal_id": goal_id,
+                "generated_at": str(candidate_frozen["generated_at"]),
+                "locale": str(candidate_frozen["locale"]),
+                "digest_sha256": str(candidate_frozen["digest_sha256"]),
+                "markdown": str(candidate_frozen["markdown"]),
+                "anti_fatigue": {
+                    "collapsed": bool(candidate_frozen["collapsed"]),
+                    "unchanged_streak": int(candidate_frozen["unchanged_streak"]),
+                },
+            }
 
         expected_revision = str(window["subscription_revision"])
-        deliverer = self._deliver_fn or _default_goal_channel_deliverer()
-        accepts_before_send = False
-        accepts_expected_target_digest = False
-        try:
-            params = inspect.signature(deliverer).parameters
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
-            accepts_before_send = "before_send" in params or has_var_kw
-            accepts_expected_target_digest = (
-                "expected_target_digest" in params or has_var_kw
-            )
-        except (TypeError, ValueError):
-            accepts_before_send = True
-            accepts_expected_target_digest = True
 
         def _verify_before_send(target_digest: str | None = None) -> None:
             latest = self.subscription(session_id)
@@ -332,7 +369,12 @@ class ManagedSessionBlockerDigest:
                 raise RuntimeError(
                     "blocker digest cadence window is no longer pending before send"
                 )
-            intent_to_record = dict(candidate_intent)
+            current_candidate = finalized_state.get("candidate_intent")
+            if not isinstance(current_candidate, Mapping):
+                raise RuntimeError(
+                    "blocker digest payload was not finalized for verified target before send"
+                )
+            intent_to_record = dict(current_candidate)
             if expected_target_digest is not None:
                 if target_digest != expected_target_digest:
                     raise RuntimeError(
@@ -347,7 +389,14 @@ class ManagedSessionBlockerDigest:
                     raise RuntimeError(
                         "blocker digest verified target identity digest is required before send"
                     )
+                finalized_target = finalized_state.get("target_digest")
+                if finalized_target is not None and target_digest != finalized_target:
+                    raise RuntimeError(
+                        "blocker digest verified target identity changed after anti-fatigue finalization"
+                    )
                 intent_to_record["target_digest"] = target_digest
+                finalized_state["target_digest"] = target_digest
+                finalized_state["candidate_intent"] = intent_to_record
             record_cadence_blocker_digest_intent(
                 runtime_root=runtime_root,
                 goal_id=goal_id,
@@ -370,27 +419,35 @@ class ManagedSessionBlockerDigest:
                     "blocker digest deliverer cannot verify frozen target identity digest before retry"
                 )
             deliver_kwargs["expected_target_digest"] = expected_target_digest
+        if finalize_callback is not None:
+            deliver_kwargs["finalize_digest"] = finalize_callback
         if accepts_before_send:
             deliver_kwargs["before_send"] = _verify_before_send
         else:
             _verify_before_send()
         delivery_result = deliverer(**deliver_kwargs)  # type: ignore[arg-type]
+        current_candidate = finalized_state.get("candidate_intent")
+        pinned_target_digest = expected_target_digest or finalized_state.get("target_digest")
         message_id = str(delivery_result.get("message_id") or "").strip()
         if (
-            delivery_result.get("status") != "sent"
+            not isinstance(current_candidate, Mapping)
+            or delivery_result.get("status") != "sent"
             or delivery_result.get("readback_verified") is not True
             or delivery_result.get("goal_channel_verified") is not True
             or delivery_result.get("sender_identity_verified") is not True
             or not message_id
             or (
-                expected_target_digest is not None
-                and delivery_result.get("target_digest") != expected_target_digest
+                pinned_target_digest is not None
+                and delivery_result.get("target_digest") != pinned_target_digest
             )
         ):
             raise RuntimeError(
                 "blocker digest delivery failed verification; retaining pending cadence window"
             )
 
+        streak = int(current_candidate["unchanged_streak"])
+        collapsed = bool(current_candidate["collapsed"])
+        digest_sha256 = str(current_candidate["digest_sha256"])
         outcome = "collapsed_unchanged" if collapsed else "delivered"
         receipt = {
             "digest_sha256": digest_sha256,

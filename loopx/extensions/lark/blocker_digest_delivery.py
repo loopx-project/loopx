@@ -23,6 +23,7 @@ from .goal_channel_contracts import (
     default_goal_channel_binding_path,
     read_goal_channel_binding,
 )
+from .goal_channel_delivery_contract import goal_channel_delivery_route
 from .goal_channel_message_delivery import GoalChannelMessageDeliverySession
 from .goal_channel_targets import (
     default_goal_channel_target_path,
@@ -119,6 +120,7 @@ def deliver_blocker_digest_to_goal_channel(
     digest: Mapping[str, object],
     history_start_at: str | None = None,
     expected_target_digest: str | None = None,
+    finalize_digest: Callable[[str], Mapping[str, object]] | None = None,
     before_send: Callable[..., None] | None = None,
     execute: bool = True,
     runner: CommandRunner = default_subprocess_runner,
@@ -134,11 +136,11 @@ def deliver_blocker_digest_to_goal_channel(
             "sender_identity_verified": False,
             "external_writes_performed": 0,
         }
-    content = str(digest.get("markdown") or "").strip()
-    if not content:
+    initial_content = str(digest.get("markdown") or "").strip()
+    if finalize_digest is None and not initial_content:
         raise ValueError("blocker digest markdown content is required")
-    digest_sha256 = str(digest.get("digest_sha256") or "").strip()
-    if not ENVELOPED_SHA256_PATTERN.fullmatch(digest_sha256):
+    initial_digest_sha256 = str(digest.get("digest_sha256") or "").strip()
+    if not ENVELOPED_SHA256_PATTERN.fullmatch(initial_digest_sha256):
         raise ValueError("blocker digest digest_sha256 must be a valid sha256 envelope")
     if expected_target_digest is not None and (
         not isinstance(expected_target_digest, str)
@@ -148,26 +150,6 @@ def deliver_blocker_digest_to_goal_channel(
             "blocker digest expected_target_digest must be a valid sha256 envelope"
         )
 
-    locale = str(digest.get("locale") or "en").strip().lower()
-    anti_fatigue = digest.get("anti_fatigue")
-    collapsed = (
-        isinstance(anti_fatigue, Mapping) and anti_fatigue.get("collapsed") is True
-    )
-    if locale == "zh":
-        raw_title = (
-            f"周期卡点汇总（无变化折叠）· {goal_id}"
-            if collapsed
-            else f"周期卡点汇总 · {goal_id}"
-        )
-        footer = _DIGEST_FOOTER_ZH
-    else:
-        raw_title = (
-            f"Scheduled Blocker Digest (Folded) · {goal_id}"
-            if collapsed
-            else f"Scheduled Blocker Digest · {goal_id}"
-        )
-        footer = _DIGEST_FOOTER_EN
-    title = redact_public_text(raw_title, limit=72)
     resolved_history_start = str(
         history_start_at or digest.get("generated_at") or ""
     ).strip()
@@ -180,6 +162,7 @@ def deliver_blocker_digest_to_goal_channel(
         goal_id=goal_id,
     )
     verified_target_digest: dict[str, str | None] = {"value": None}
+    preverified_route: dict[str, Any] = {}
 
     def _session_before_send() -> None:
         target_digest = verified_target_digest["value"]
@@ -220,6 +203,8 @@ def deliver_blocker_digest_to_goal_channel(
     )
 
     def _verify_goal_channel(route: Mapping[str, Any]) -> bool:
+        if preverified_route and dict(route) == preverified_route:
+            return True
         if session.verify(route) is not True:
             return False
         target_digest = blocker_digest_target_identity_digest(route)
@@ -232,6 +217,61 @@ def deliver_blocker_digest_to_goal_channel(
             )
         verified_target_digest["value"] = target_digest
         return True
+
+    active_digest: Mapping[str, object] = digest
+    if finalize_digest is not None:
+        route = goal_channel_delivery_route(goal_id, session.resolve)
+        if _verify_goal_channel(route) is not True:
+            raise RuntimeError(
+                "blocker digest Goal Channel delivery could not verify project-Bot send and readback"
+            )
+        preverified_route.update(route)
+        verified_digest = verified_target_digest["value"]
+        if (
+            not isinstance(verified_digest, str)
+            or not ENVELOPED_SHA256_PATTERN.fullmatch(verified_digest)
+        ):
+            raise RuntimeError(
+                "blocker digest Goal Channel target identity was not verified before send"
+            )
+        active_digest = finalize_digest(verified_digest)
+        if active_digest.get("should_deliver") is not True:
+            return {
+                "status": "skipped",
+                "message_id": None,
+                "readback_verified": False,
+                "goal_channel_verified": False,
+                "sender_identity_verified": False,
+                "external_writes_performed": 0,
+            }
+
+    content = str(active_digest.get("markdown") or "").strip()
+    if not content:
+        raise ValueError("blocker digest markdown content is required")
+    digest_sha256 = str(active_digest.get("digest_sha256") or "").strip()
+    if not ENVELOPED_SHA256_PATTERN.fullmatch(digest_sha256):
+        raise ValueError("blocker digest digest_sha256 must be a valid sha256 envelope")
+
+    locale = str(active_digest.get("locale") or "en").strip().lower()
+    anti_fatigue = active_digest.get("anti_fatigue")
+    collapsed = (
+        isinstance(anti_fatigue, Mapping) and anti_fatigue.get("collapsed") is True
+    )
+    if locale == "zh":
+        raw_title = (
+            f"周期卡点汇总（无变化折叠）· {goal_id}"
+            if collapsed
+            else f"周期卡点汇总 · {goal_id}"
+        )
+        footer = _DIGEST_FOOTER_ZH
+    else:
+        raw_title = (
+            f"Scheduled Blocker Digest (Folded) · {goal_id}"
+            if collapsed
+            else f"Scheduled Blocker Digest · {goal_id}"
+        )
+        footer = _DIGEST_FOOTER_EN
+    title = redact_public_text(raw_title, limit=72)
 
     registry = PeriodicReportAdapterRegistry()
     registry.register_sink(
