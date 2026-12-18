@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { sessionEnvironment } from '../src/adapters/types.js';
+import { sessionCoreCli } from '../src/adapters/loopx/core.js';
 
 // `loopx` first on a hosted session's PATH is the daemon's own `bin/loopx`.
 const shim = fileURLToPath(new URL('../bin/loopx', import.meta.url));
@@ -42,6 +44,50 @@ test('with a configured Core, `loopx` runs that Core against the Workbench regis
   assert.equal(bareGlobal.status, 0);
   assert.equal(bareGlobal.stdout,
     `core cwd=${join(root, 'rt')}\ncore argv=--runtime-root . --registry registry.global.json status\n`);
+});
+
+test('session environment pins the daemon Core before a session starts in another directory', options, () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-session-cwd-'));
+  const daemonRoot = join(root, 'daemon');
+  const sessionRoot = join(root, 'session');
+  const daemonCore = join(daemonRoot, 'core');
+  const sessionCore = join(sessionRoot, 'core');
+  mkdirSync(daemonCore, { recursive: true });
+  mkdirSync(sessionCore, { recursive: true });
+  const daemonRegistry = join(daemonCore, 'registry.global.json');
+  const sessionRegistry = join(sessionCore, 'registry.global.json');
+  writeFileSync(daemonRegistry, JSON.stringify({ core: 'daemon', goals: [] }));
+  writeFileSync(sessionRegistry, JSON.stringify({ core: 'session', goals: [] }));
+  const recorder = join(daemonCore, 'record-registry.mjs');
+  const recordPath = join(root, 'registry-read.jsonl');
+  writeFileSync(recorder, `import { appendFileSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
+const args = process.argv.slice(2);
+const at = args.indexOf('--registry');
+appendFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
+  cwd: process.cwd(), registry: realpathSync(args[at + 1]),
+}) + '\\n');
+`);
+  const command = [process.execPath, recorder].join(' ');
+  const env = sessionEnvironment({
+    PATH: process.env.PATH ?? '', LOOPX_WORKBENCH_LOOPX_CMD: command,
+    LOOPX_WORKBENCH_LOOPX_CWD: 'core', LOOPX_WORKBENCH_LOOPX_REGISTRY: 'registry.global.json',
+  }, undefined, daemonRoot);
+  assert.equal(env.LOOPX_WORKBENCH_LOOPX_CWD, realpathSync(daemonCore));
+  assert.equal(env.LOOPX_WORKBENCH_LOOPX_REGISTRY, realpathSync(daemonRegistry));
+  const cli = { command: [process.execPath, recorder], cwd: 'core', registry: 'registry.global.json' };
+  assert.equal(sessionCoreCli(cli, env, daemonRoot), true);
+  assert.equal(sessionCoreCli(cli, {
+    LOOPX_WORKBENCH_LOOPX_CMD: command, LOOPX_WORKBENCH_LOOPX_REGISTRY: 'registry.global.json',
+  }), false, 'a relative registry without a proven CWD stays hidden');
+  assert.equal(sessionCoreCli(cli, { ...env, LOOPX_WORKBENCH_LOOPX_REGISTRY: sessionRegistry }), false);
+
+  const run = spawnSync(shim, ['status'], { cwd: sessionRoot, env, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const record = JSON.parse(readFileSync(recordPath, 'utf8').trim()) as { cwd: string; registry: string };
+  assert.equal(record.cwd, realpathSync(daemonCore));
+  assert.equal(record.registry, realpathSync(daemonRegistry));
+  assert.notEqual(record.registry, realpathSync(sessionRegistry));
 });
 
 test('without a Core, the next `loopx` on PATH answers and this file is not selected again', options, () => {

@@ -422,7 +422,7 @@ test('a Goal conversation that does its own work is recorded in Core when its co
     process.env.LOOPX_WORKBENCH_LOOPX_REGISTRY = otherRegistry;
     const switched = await service.context('launched');
     assert.match(switched, /`loopx todo claim --goal-id g-a/);
-    assert.equal(service.bindings.get('launched')?.coreRegistry, otherRegistry);
+    assert.equal(service.bindings.get('launched')?.coreRegistry, realpathSync(otherRegistry));
     assert.deepEqual(JSON.parse(readFileSync(otherRegistry, 'utf8')).goals[0].coordination.thread_agent_bindings,
       [{ host_surface: 'workbench', thread_id: 'launched', agent_id: 'claude-code' }]);
 
