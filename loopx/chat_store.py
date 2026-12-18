@@ -1848,24 +1848,24 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             return self._event_flush_locks.setdefault(key, threading.Lock())
 
     def public_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from .capabilities.managed_operator_config import managed_operator_public_session_summary
         from .capabilities.native_chat.managed_subscription import binding
         session_mode = str(payload.get("session_mode") or CHAT_SESSION_MODE_MANAGED)
+        session_dir = self._session_dir(payload["session_id"])
+        managed_ops = managed_operator_public_session_summary(session_dir, payload)
         # A receiver can append a result without changing the execution state.
         # Observe the transcript independently of updated_at, without reading it
         # or exposing filesystem identity. This is a read hint, never authority.
-        revision = self._event_revision(
-            self._session_dir(payload["session_id"]) / "messages.jsonl"
-        )
+        revision = self._event_revision(session_dir / "messages.jsonl")
         return {
             key: payload.get(key)
             for key in (
                 "session_id", "goal_id", "agent_id", "adapter_kind", "status",
-                "agent_model_id",
-                "agent_reasoning_effort", "agent_service_tier",
+                "agent_model_id", "agent_reasoning_effort", "agent_service_tier",
                 "requested_agent_model_id", "requested_agent_reasoning_effort",
                 "active_turn_id", "last_error_code", "created_at", "updated_at", "last_activity_at",
             )
-        } | {
+        } | ({} if managed_ops is None else {"managed_operators": managed_ops}) | {
             **({"subscription_slot": binding(payload["managed_subscription"])["slot"]}
                if "managed_subscription" in payload else {}),
             **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id"),

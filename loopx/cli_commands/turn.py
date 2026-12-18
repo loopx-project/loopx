@@ -801,6 +801,8 @@ def _handle_turn_command_scoped(
                         "finalize_auto_epoch_reset": auto_epoch_reset_candidate,
                     },
                     research_mode_config=turn_execution_config.get("research_mode") or {},
+                    turn_memory_enabled=getattr(args, "managed_turn_memory_enabled", None),
+                    managed_operator_context=getattr(args, "managed_operator_turn_context", None),
                 )
                 cs_readback = (
                     payload.get("context_strategy_state")
@@ -835,6 +837,8 @@ def _handle_turn_command_scoped(
                                 "finalize_auto_epoch_reset": False,
                             },
                             research_mode_config=turn_execution_config.get("research_mode") or {},
+                            turn_memory_enabled=getattr(args, "managed_turn_memory_enabled", None),
+                            managed_operator_context=getattr(args, "managed_operator_turn_context", None),
                         )
             capability_action = payload.get("capability_action")
             if isinstance(capability_action, dict):

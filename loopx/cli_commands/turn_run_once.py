@@ -957,6 +957,7 @@ def execute_turn_run_once(
                 research_mode_config=(
                     effective_research_mode if isinstance(effective_research_mode, Mapping) else {}
                 ),
+                turn_memory_enabled=getattr(args, "managed_turn_memory_enabled", None),
             ) if args.execute else None),
             admit_start=wiring.admit_managed_start if args.execute else None,
             confirm_start=wiring.confirm_managed_start if args.execute else None,

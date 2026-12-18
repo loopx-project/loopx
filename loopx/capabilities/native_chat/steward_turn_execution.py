@@ -1493,8 +1493,43 @@ def execute_steward_turn(
                 local_reader=local_reader,
             )
 
+        adopted_managed_ops: dict[str, object] | None = None
+
         def run_primary_turn() -> None:
+            nonlocal adopted_managed_ops
             result.clear()
+            if managed_turn is not None:
+                from ..managed_operator_config import adopt_session_managed_operators_for_turn
+
+                perm_mode = (
+                    "read_only"
+                    if admitted.get("creation_read_only") is True or admitted.get("observation_only") is True
+                    else "unrestricted_explicit"
+                    if isinstance(adapter, OarChatAdapter) and adapter.permission_mode == "unrestricted_explicit"
+                    else "remote_managed_sandbox"
+                    if _is_remote_only_ma_adapter(adapter)
+                    else "workspace_write"
+                )
+                adopted_managed_ops = adopt_session_managed_operators_for_turn(
+                    store=host.store,
+                    registry_path=registry_path,
+                    runtime_root=Path(runtime_root),
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    turn_instance_id=str(request["turn_instance_id"]),
+                    workspace_path=Path(str(admitted["workspace_path"])),
+                    permission_mode=perm_mode,
+                    local_reader=local_reader and not _is_remote_only_ma_adapter(adapter),
+                    retry_or_repair=bool(request.get("resume_turn_key")),
+                    adapter=adapter,
+                )
+                if adopted_managed_ops is not None:
+                    args.fold_mode = adopted_managed_ops["fold_mode"]
+                    args.semantic_unit_fold_json = adopted_managed_ops["semantic_unit_fold_json"]
+                    args.research_mode = adopted_managed_ops["research_mode"]
+                    args.research_mode_json = adopted_managed_ops["research_mode_json"]
+                    args.managed_turn_memory_enabled = adopted_managed_ops["turn_memory_enabled"]
+                    args.managed_operator_turn_context = adopted_managed_ops
             handle_turn_command(
                 args,
                 registry_path=registry_path,
@@ -1510,6 +1545,9 @@ def execute_steward_turn(
                 native_task_validator=task_validator,
                 native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
             )
+            if adopted_managed_ops is not None:
+                result["managed_operators"] = adopted_managed_ops["effective"]
+                result["launch_fingerprint"] = adopted_managed_ops["launch_fingerprint"]
 
         run_primary_turn()
         if (
@@ -1598,6 +1636,17 @@ def execute_steward_turn(
             (result.get("resume_turn_key"), result.get("result_kind")), ("", False))
         if read_only:
             result["task_read_only"] = True
+    if managed_turn is not None:
+        from ..managed_operator_config import record_session_managed_turn_outcome
+
+        record_session_managed_turn_outcome(
+            store=host.store,
+            registry_path=registry_path,
+            session_id=session_id,
+            turn_id=turn_id,
+            turn_instance_id=str(request["turn_instance_id"]),
+            result=result,
+        )
     apply_receiver_actions(result)
     _append_native_result_with_readback(host, session_id=session_id, turn_id=turn_id, result=result)
     return finalize_steward_execution_response(

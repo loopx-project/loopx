@@ -42,6 +42,8 @@ def attach_turn_context(
     runtime_root: Path | None = None,
     context_strategy_config: Mapping[str, Any] | None = None,
     research_mode_config: Mapping[str, Any] | None = None,
+    turn_memory_enabled: bool | None = None,
+    managed_operator_context: Mapping[str, Any] | None = None,
 ) -> None:
     resolved_strategy = (
         dict(context_strategy_config)
@@ -79,7 +81,7 @@ def attach_turn_context(
     registrations: list[TurnContextHookRegistration] = [memory]
     if anti_entropy.readback_slots:
         registrations.append(anti_entropy)
-    if runtime_root is not None:
+    if runtime_root is not None and turn_memory_enabled is not False:
         from .turn_memory.hooks import turn_memory_context_registration
 
         tm_hook = turn_memory_context_registration(
@@ -92,6 +94,12 @@ def attach_turn_context(
         )
         if tm_hook is not None:
             registrations.append(tm_hook)
+    if isinstance(managed_operator_context, Mapping):
+        from .managed_operator_config import managed_operator_turn_context_registration
+
+        managed_hook = managed_operator_turn_context_registration(managed_operator_context)
+        if managed_hook is not None:
+            registrations.append(managed_hook)
     resolved_runtime_root: Path | None = None
     if resolved_strategy.get("mode") == "auto" or (
         isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True
@@ -142,6 +150,7 @@ def configured_post_settlement(
     project: Path | None = None,
     context_strategy_config: Mapping[str, Any] | None = None,
     research_mode_config: Mapping[str, Any] | None = None,
+    turn_memory_enabled: bool | None = None,
 ) -> PostSettlement | None:
     resolved_strategy = (
         dict(context_strategy_config)
@@ -171,7 +180,7 @@ def configured_post_settlement(
     )
     if memory_reg is not None:
         registrations.append(memory_reg)
-    if runtime_root is not None:
+    if runtime_root is not None and turn_memory_enabled is not False:
         from .turn_memory.hooks import turn_memory_settlement_registration
 
         tm_reg = turn_memory_settlement_registration(
