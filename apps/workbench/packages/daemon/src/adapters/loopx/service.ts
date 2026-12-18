@@ -1478,6 +1478,8 @@ export class LoopxService implements LoopxHooks {
     agent: string;
     permission?: LoopxPermission;
     cwd: string;
+    /** Set by callers that fall back to an existing task name before calling us. */
+    hasExplicitTitle?: boolean;
     acceptLanguage?: unknown;
     onProposalReady?: (pending: PendingGoalCreatePromotion) => void;
   }): Promise<{ goalId: string; goalTitle: string; proposalId: string; workspace: string; permission: LoopxPermission }> {
@@ -1499,7 +1501,9 @@ export class LoopxService implements LoopxHooks {
     const objective = asText(input.objective, 'objective', 32000);
     if (!boundedVisibleText(objective, 1)) throw new HttpError(400, 'objective must be bounded visible text');
     const explicitTitle = boundedVisibleText(input.title ?? '', 200);
-    const customTitle = Boolean(explicitTitle);
+    // Steward substitutes its existing task name for a blank requested title. Its separate flag
+    // preserves the user's intent; direct callers retain the legacy infer-from-title behavior.
+    const customTitle = input.hasExplicitTitle ?? Boolean(explicitTitle);
     const title = explicitTitle || defaultGoalTitle(objective);
     const locale = goalLocale(input.acceptLanguage);
     const completion = (input.completion ?? '').trim();

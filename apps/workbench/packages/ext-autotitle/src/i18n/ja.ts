@@ -2,6 +2,8 @@ import type { zh } from './zh';
 
 export const ja: typeof zh = {
   lead: '新しいスレッドの最初のターン後に、選んだエージェントが下のルールで短いタイトルを付けます。自分で付けたスレッド名はそのままです。Goal の共有名を変えるには、下の別途同意が必要です。',
+  saveFailed: '設定を保存できませんでした。変更は適用されていません。',
+  saveRecovered: '設定を復元して保存しました。',
   agent: 'タイトルを付けるエージェント',
   autoAgent: '自動',
   autoHint: 'スレッド自身のエージェントの最も安いモデルで付けます。Codex は Luna、Antigravity は Gemini 3.8 Flash Low、Claude は Haiku です。価格の分かるモデルがないエージェントでは付けません',

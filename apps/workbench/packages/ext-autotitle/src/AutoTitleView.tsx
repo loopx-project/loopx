@@ -14,6 +14,9 @@ export function AutoTitleView({ host }: ExtensionViewProps) {
   const [models, setModels] = useState<{ id: string; label: string }[]>([]);
   const [rules, setRules] = useState('');
   const [saving, setSaving] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [saveError, setSaveError] = useState(false);
+  const [pendingSave, setPendingSave] = useState<Partial<AutoTitleSettings> | null>(null);
+  const [saveRecovered, setSaveRecovered] = useState(false);
   const [threads, setThreads] = useState(() => host.threads.snapshot());
   const [tryOn, setTryOn] = useState<string | null>(null);
   const [trial, setTrial] = useState<{ state: 'idle' | 'running' } | { state: 'done'; title: string } | { state: 'error'; message: string }>({ state: 'idle' });
@@ -49,13 +52,29 @@ export function AutoTitleView({ host }: ExtensionViewProps) {
 
   const { settings, status, pass } = data;
   const save = async (patch: Partial<AutoTitleSettings>) => {
-    const next = await api.save(patch);
-    setData(d => (d ? { ...d, settings: next } : d));
-    return next;
+    setSaveError(false);
+    setSaveRecovered(false);
+    try {
+      const next = await api.save(patch);
+      setData(d => (d ? { ...d, settings: next } : d));
+      setPendingSave(null);
+      return next;
+    } catch {
+      // Keep the last intended patch for an explicit retry; switches stay at the saved value.
+      setPendingSave(patch);
+      setSaveError(true);
+      return null;
+    }
+  };
+  const retrySave = async () => {
+    if (!pendingSave) return;
+    const next = await save(pendingSave);
+    if (next) setSaveRecovered(true);
   };
   const saveRules = async () => {
     setSaving('saving');
-    try { await save({ rules }); setSaving('saved'); } catch { setSaving('idle'); }
+    const next = await save({ rules });
+    setSaving(next ? 'saved' : 'idle');
   };
   const agents = host.agents().filter(a => a.available);
   const picked = agents.find(a => a.id === settings.agent);
@@ -89,6 +108,11 @@ export function AutoTitleView({ host }: ExtensionViewProps) {
     <div className="autotitle-page">
       {/* The bar above already names the page. */}
       <p className="autotitle-lead">{t(locale, 'lead')}</p>
+      {saveError && <p className="autotitle-error" role="alert" data-testid="autotitle-save-error">
+        {t(locale, 'saveFailed')}
+        <button type="button" className="autotitle-link" onClick={() => void retrySave()}>{t(locale, 'retry')}</button>
+      </p>}
+      {saveRecovered && <p className="autotitle-note" role="status" data-testid="autotitle-save-recovered">{t(locale, 'saveRecovered')}</p>}
 
       <section className="autotitle-section">
         <h2>{t(locale, 'agent')}</h2>

@@ -1,5 +1,7 @@
 export const zh = {
   lead: '新对话第一轮结束后，让你选的 agent 按下面的规则起一个简短标题。你自己改过的对话标题不会被动；Goal 的共享标题改名需要在下方单独开启。',
+  saveFailed: '设置保存失败，尚未生效。',
+  saveRecovered: '设置已恢复并保存。',
   agent: '取名的 agent',
   autoAgent: '自动',
   autoHint: '用对话自己的 agent 里最便宜的模型取名，比如 Codex 用 Luna、Antigravity 用 Gemini 3.8 Flash Low、Claude 用 Haiku；agent 的模型都没有已知价格时不取名',
