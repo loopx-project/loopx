@@ -22,6 +22,7 @@ from ...control_plane.scheduler.monitor_todo import (
 )
 from ...control_plane.todos.user_gate import is_user_gate_todo_item
 from ...presentation.public_safety import redact_public_text
+from ...public_safe_text import REPORT_CREDENTIAL_PATTERN
 from .todo_source import read_report_todo_source
 
 
@@ -45,9 +46,6 @@ _PRIVATE_IPV4_RE = re.compile(
     r"|192\.168\.\d{1,3}\.\d{1,3}"
     r"|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})"
     r"(?::\d{1,5})?\b"
-)
-_SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b(bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;]+)"
 )
 
 
@@ -102,7 +100,7 @@ def _scrub_text(raw: object, *, limit: int) -> str:
     if not text:
         return ""
     text = _PRIVATE_IPV4_RE.sub("<private-host-redacted>", text)
-    text = _SECRET_ASSIGNMENT_RE.sub("<secret-redacted>", text)
+    text = REPORT_CREDENTIAL_PATTERN.sub("<secret-redacted>", text)
     return redact_public_text(text, limit=limit)
 
 
