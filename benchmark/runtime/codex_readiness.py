@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from loopx.control_plane.turn_driver.codex_stdio import (
+from loopx.extensions.codex_stdio import (
     NativeGoalProtocolError,
     native_checkpoint_reader,
 )

@@ -151,10 +151,10 @@ def test_manager_discovery_projection_ships_with_its_skill(checkout, tmp_path):
         assert packaged[name] == (ROOT / name).read_bytes()
 
 
-def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
+def test_root_wheel_ships_control_plane_policies_and_restores_via_cli(
     checkout, tmp_path
 ):
-    """Root wheel package-data must ship handoff_fragments_policy.ts for installed CLI restore."""
+    """Exercise the TypeScript owners through an isolated root wheel installation."""
     from loopx.control_plane.handoff.handoff_fragments import (
         render_handoff_transport,
         split_handoff_text,
@@ -187,9 +187,16 @@ def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
 
     wheel_dir = tmp_path / "handoff-wheel"
     packaged = wheel(checkout, wheel_dir)
-    policy_rel = "loopx/control_plane/handoff/handoff_fragments_policy.ts"
-    assert policy_rel in packaged, f"root wheel missing packaged TS owner: {policy_rel}"
-    assert packaged[policy_rel] == (ROOT / policy_rel).read_bytes()
+    for policy_rel in (
+        "loopx/control_plane/domain_pack/external_event_ledger.ts",
+        "loopx/control_plane/domain_pack/manifest.ts",
+        "loopx/control_plane/handoff/handoff_fragments_policy.ts",
+        "loopx/control_plane/status/agent_lane_projection_policy.ts",
+        "loopx/control_plane/verify_tree/frontier.ts",
+        "loopx/control_plane/verify_tree/release.ts",
+    ):
+        assert policy_rel in packaged, f"root wheel missing packaged TS owner: {policy_rel}"
+        assert packaged[policy_rel] == (ROOT / policy_rel).read_bytes()
 
     destination = tmp_path / "installed-handoff"
     venv.EnvBuilder(with_pip=True).create(destination)
@@ -203,11 +210,29 @@ def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
     env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "NODE_PATH"}}
     isolated = subprocess.run(
         [str(python), "-I", "-c",
-         "from pathlib import Path; import sys, loopx; "
-         "assert Path(loopx.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())"],
+         """
+from pathlib import Path
+import sys
+import loopx
+from loopx.control_plane.domain_pack_manifest import validate_domain_pack_manifest
+from loopx.control_plane.effect_runtime import effect_runtime_result
+
+assert Path(loopx.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+invalid = validate_domain_pack_manifest({})
+assert not invalid["ok"] and any(v["code"] == "invalid_schema_version" for v in invalid["violations"])
+assert effect_runtime_result("verify_tree.release", {"operation": "requirements"})["pack_ids"]
+assert effect_runtime_result("verify_tree.release", {"operation": "verify"}) == {"valid": False}
+"""],
         cwd=tmp_path, env=env, text=True, capture_output=True, timeout=30, check=False,
     )
     assert isolated.returncode == 0, isolated.stdout + isolated.stderr
+
+    for resource in (
+        "loopx/canary/module_metric_baseline.json",
+        "loopx/capabilities/reward_memory/OUTBOUND.md",
+        "loopx/capabilities/reward_memory/OUTBOUND.zh-CN.md",
+    ):
+        assert packaged[resource] == (ROOT / resource).read_bytes()
 
     plain_text = "# Plain Handoff\n\nVerify installed wheel restores plain markdown.\n"
     oversized_text = "\n".join([

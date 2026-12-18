@@ -755,6 +755,7 @@ def build_quota_should_run(
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
+    requires_separate_replan: bool = False,
     retained_action_selection_todo_id: str | None = None,
     receipt_bound_monitor_phase: ReceiptBoundMonitorPhase | None = None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None = None,
@@ -914,6 +915,7 @@ def build_quota_should_run(
             details = (receipt_event or {}).get("details") or {}
             prepared.periodic_replan_work = {
                 "requested": prepared.requested_action_todo_id,
+                "requires_separate_replan": requires_separate_replan,
                 "bound": receipt_bound_todo_id,
                 "phase": receipt_bound_replay_phase,
                 "receipt_action": (receipt_event or {}).get("status"),

@@ -319,7 +319,8 @@ def test_large_refusal_diagnostics_remain_reachable_by_selected_read(tmp_path):
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
-def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, provider):
+def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, provider, monkeypatch):
+    from loopx.control_plane.quota import heartbeat_recommendation as guidance
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.quota.turn_envelope import quota_action_signature_document
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
@@ -340,7 +341,17 @@ def test_real_cli_fallback_reference_keeps_capture_and_turn_effects(tmp_path, pr
             '--todo-id', TODO_ID, '--turn-instance-id', TURN_ID, '--codex-app',
             '--available-capability', 'shell', '--available-capability', 'filesystem_read']
     capture = tmp_path / 'original-decision'
-    code, ordinary = _run_cli(registry, runtime, *args, '--decision-output-dir', str(capture))
+    invoke = guidance.effect_runtime_result
+    calls = []
+
+    def record(method, params):
+        calls.append(method)
+        return invoke(method, params)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(guidance, "effect_runtime_result", record)
+        code, ordinary = _run_cli(registry, runtime, *args, '--decision-output-dir', str(capture))
+    assert calls == ["quota.heartbeat_guidance.build"]
     assert code == 0, ordinary
     saved = capture / 'decision.json'
     original_bytes = saved.read_bytes()

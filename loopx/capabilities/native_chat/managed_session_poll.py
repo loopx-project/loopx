@@ -82,6 +82,55 @@ def reconcile_inbox(
         logging.getLogger(__name__).debug("Managed Inbox delivery deferred (%s)", type(exc).__name__)
 
 
+def reconcile_draining_peer_inbox(
+    controller: Any,
+    session: Mapping[str, object],
+    observations: dict[str, Any],
+) -> None:
+    """Queue fresh @mentions for a non-steerable Session whose active Turn is draining on a retired peer.
+
+    During a rolling worker handoff, the retiring generation stops its background
+    monitor pump while holding ``session_owner`` until its active Turn finishes.
+    Allowing the successor generation to persist queue-only mentions (without
+    claiming execution, recovering turns, or attempting cross-process steering)
+    eliminates the rollout mention blind spot and lets the draining Turn observe
+    queued operator messages on disk at tool boundaries.
+    """
+    if (
+        not session.get("managed_agent_id")
+        or session.get("status") == "closed"
+        or session.get("continue_goal") is not True
+    ):
+        return
+    session_id = str(session.get("session_id") or "")
+    active = session.get("active_turn_id")
+    if not session_id or not isinstance(active, str) or not active:
+        return
+    from ...extensions.managed_delivery import managed_inbox_delivery
+    from .steward_managed_mode import ManagedSessionTurn
+
+    try:
+        enrolled = controller.store.load_session(session_id) or {}
+        if enrolled.get("continue_goal") is not True:
+            return
+        turn = controller.store.load_turn(session_id, active)
+        if (
+            turn is None
+            or turn.get("status") != "running"
+            or scheduled_task_completion_request(turn) is not None
+        ):
+            return
+        managed_inbox_delivery().steer_running_inbox(
+            ManagedSessionTurn(controller),
+            enrolled,
+            turn,
+            observations,
+            queue_only=True,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).debug("Draining peer Inbox queue deferred (%s)", type(exc).__name__)
+
+
 def idle_for_poll(
     controller: Any, session: Mapping[str, object], observations: dict[str, Any],
 ) -> bool:
