@@ -647,7 +647,8 @@ class ChatActionService(
                     "summary": "Select one server-configured workspace before creating this Goal.",
                     "next_action": (
                         "Choose an available workspace or a registered Goal workspace, then review again. "
-                        "To use another directory, restart the Dashboard with `loopx dashboard --scan-path <directory>`, once per project."
+                        "To use another directory, start Workbench with `loopx workbench start --with-core --workdir <directory>` "
+                        "(or `loopx chat --scan-path <directory>`), once per project."
                     ),
                     "candidates": gate_candidates,
                 },

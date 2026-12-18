@@ -7,7 +7,18 @@ const brief = () => ({schema_version: "content_ops_generation_plan_v0", title: "
   prompt: "A single gold artifact travels back to the blue requester. No text.", seconds: 5, resolution: "720p", references: [],
   watermark: true, generate_audio: false, return_last_frame: true,
   quote: {cny_per_million_tokens: 70, checked_at: at, source_url: "https://console.volcengine.com/ark/region:cn-beijing/docs/model-pricing", max_estimated_cny: 8}});
-function event(state: any, action: string, extra = {}) {return transition({state, action, expected_revision: 1, observed_at: at, ...extra}).state;}
+interface GenerationTestState extends Record<string, unknown> {
+  status?: unknown;
+  task_id?: string;
+  plan_digest?: string;
+  publish_authorized?: boolean;
+  observation?: Record<string, unknown>;
+  result?: Record<string, unknown> | null;
+}
+
+function event(state: Record<string, unknown>, action: string, extra: Record<string, unknown> = {}): GenerationTestState {
+  return transition({state, action, expected_revision: 1, observed_at: at, ...extra}).state as GenerationTestState;
+}
 const observation = (status: string) => ({task_id: "cgt-example-001", model: GENERATION_MODEL, status, completion_tokens: 108900, duration_seconds: 5});
 
 test("an immutable, digest-bound draft quotes nominal cost without claiming a bill or a spending grant", () => {
@@ -61,6 +72,7 @@ test("local readiness requires the same task, real decoded duration and hash-bou
   const result = {task_id: state.task_id, plan_digest: state.plan_digest, full_decode: "passed", frames: 120, measured_seconds: 5, width: 1280, height: 720, fps: 24, has_audio: false,
     files: Object.fromEntries(["generated.mp4", "poster.png", "last-frame.jpg"].map(name => [name, {sha256: "b".repeat(64), bytes: 100}]))};
   const ready = event(state, "collect", {result});
+  assert.ok(ready.result);
   assert.equal(ready.result.creative_review, "not_tested");
   assert.equal(ready.result.watermark_visual_check, "not_tested");
   assert.equal(ready.publish_authorized, false);

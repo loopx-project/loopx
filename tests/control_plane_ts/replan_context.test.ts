@@ -127,7 +127,41 @@ test("references resolve only the exact immutable row within the same Goal and A
   }
 });
 
-function pair(time = 1, todo = "todo-a"): [JsonObject, JsonObject] {
+type SourcedRow = JsonObject & {_source_facts: JsonObject; recommended_action?: unknown};
+
+type DecisionFollowthrough = {
+  recorded_progress_count: number;
+  execution_and_goal_gain: string;
+  observations: JsonObject[];
+  previous_decision: JsonObject;
+  omitted_observation_count: number;
+  unsequenced_progress_count: number;
+  source_history_complete: boolean;
+  todo_source_available: boolean;
+  unresolved_planned_work_count: number;
+  ordinary_work: {recorded_count: number; omitted_count: number; evidence: JsonObject[]};
+  planned_work: {
+    todo_id: string;
+    current: JsonObject | null;
+    ordinary_evidence_refs: string[];
+    observation_refs: string[];
+  }[];
+  result_counts: Record<string, number>;
+};
+
+function followthrough(context: JsonObject): DecisionFollowthrough {
+  return context.decision_followthrough as DecisionFollowthrough;
+}
+
+function evidenceRows(context: JsonObject): JsonObject[] {
+  return context.evidence as JsonObject[];
+}
+
+function resolvedEvidence(context: JsonObject): JsonObject {
+  return context.evidence as JsonObject;
+}
+
+function pair(time = 1, todo = "todo-a"): [SourcedRow, SourcedRow] {
   const identity = settlementIdentityPayload({goal_id: "goal-a", agent_id: "agent-a",
     todo_id: todo, turn_instance_id: "turn-" + time});
   const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -141,7 +175,7 @@ function pair(time = 1, todo = "todo-a"): [JsonObject, JsonObject] {
   return [work, accounting];
 }
 
-function reviewed(position = 0): JsonObject {
+function reviewed(position = 0): SourcedRow {
   const [work] = pair(position + 1);
   return {...work, _source_facts: {...work._source_facts, history_position: position,
     agent_vision: {schema_version: "goal_vision_replan_contract_v0", agent_id: "agent-a",
@@ -155,7 +189,7 @@ function reviewed(position = 0): JsonObject {
         satisfying_outcomes: ["fresh_vision_path_outcome"]}}}};
 }
 
-function subsequent(position: number, todo = "todo-a"): JsonObject {
+function subsequent(position: number, todo = "todo-a"): SourcedRow {
   const [work] = pair(position + 1, todo);
   return {...work, progress_observation: {...progress, work_item_id: todo, result_class: "advanced",
     fingerprint: "probe-" + position, hypothesis_id: "hypothesis-local"},
@@ -167,11 +201,11 @@ const strideRequest = {...request, stride_strategy: "evidence_conditioned_v1"};
 test("a scoped Todo decision has the same history reference as its v0 representation", () => {
   const record = reviewed();
   const source = record._source_facts as JsonObject;
-  const original = projectReplanContext({...request, rows: [record]}).decision_followthrough.previous_decision;
+  const original = followthrough(projectReplanContext({...request, rows: [record]})).previous_decision;
   const identity = {...source.settlement_identity as JsonObject,
     schema_version: "quota_settlement_identity_v1", binding_kind: "todo", binding_id: record.todo_id};
   const scoped = {...record, _source_facts: {...source, settlement_identity: identity}};
-  assert.deepEqual(projectReplanContext({...request, rows: [scoped]}).decision_followthrough.previous_decision, original);
+  assert.deepEqual(followthrough(projectReplanContext({...request, rows: [scoped]})).previous_decision, original);
   const conflict = {...scoped, _source_facts: {...source, settlement_identity: {...identity, binding_id: "other-todo"}}};
   assert.equal(projectReplanContext({...request, rows: [conflict]}).decision_followthrough, undefined);
 });
@@ -186,9 +220,9 @@ test("citation replay requires the settlement of the Todo actually attributed", 
   for (const work_item_id of ["todo-a", "replan-other"]) {
     const observed = {...work, progress_observation: {...work.progress_observation as JsonObject, work_item_id},
       _source_facts: {...source, todo_id: null, settlement_identity}};
-    const ref = projectReplanContext({...request, rows: [observed]}).evidence[0].evidence_ref;
+    const ref = evidenceRows(projectReplanContext({...request, rows: [observed]}))[0].evidence_ref;
     const rows = [decision, observed];
-    const follow = projectReplanContext({...strideRequest, rows}).decision_followthrough;
+    const follow = followthrough(projectReplanContext({...strideRequest, rows}));
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: follow.previous_decision.evidence_ref, evidence_refs: [ref]});
     assert.deepEqual(replay.citations, [{evidence_ref: ref, available: true,
@@ -226,14 +260,14 @@ test("unconsumed result survives later reviews and citations alone; recorded wor
     delivery_outcome: "outcome_progress"};
   const legacy: JsonObject = {...actual};
   delete legacy._source_facts;
-  const legacyRef = projectReplanContext({...request, rows: [legacy]}).evidence[0].evidence_ref;
+  const legacyRef = evidenceRows(projectReplanContext({...request, rows: [legacy]}))[0].evidence_ref;
   const facts = actual._source_facts;
   for (const effect_id of ["goal-a:agent-a:todo-b:another-turn", ""]) {
-    const conflict = {...actual, _source_facts: {...facts, settlement_identity: {...facts.settlement_identity, effect_id}}};
+    const conflict = {...actual, _source_facts: {...facts, settlement_identity: {...facts.settlement_identity as JsonObject, effect_id}}};
     const rows = [first, result, next, conflict];
     assert.deepEqual(readUse(rows), proposed, "a conflicting settlement cannot close the earlier result");
     const context = projectReplanContext({...strideRequest, rows});
-    const follow = context.decision_followthrough;
+    const follow = followthrough(context);
     assert.equal(follow.ordinary_work, undefined);
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: follow.previous_decision.evidence_ref, evidence_refs: [legacyRef]});
@@ -262,13 +296,6 @@ test("unconsumed result survives later reviews and citations alone; recorded wor
   assert.equal(readUse([first, result, omitted]).unresolved_count, 1, "another review cannot silently drop an uncited result");
 });
 
-type OrdinaryFollowthrough = {
-  recorded_progress_count: number; execution_and_goal_gain: string; observations: JsonObject[];
-  previous_decision: JsonObject;
-  ordinary_work: {recorded_count: number; omitted_count: number; evidence: JsonObject[]};
-  planned_work: {ordinary_evidence_refs: string[]; observation_refs: string[]}[];
-};
-
 test("ordinary declared-work evidence reaches followthrough without becoming typed progress", () => {
   const decision = reviewed(1);
   (decision._source_facts as JsonObject).planned_todo_ids = ["todo-a"];
@@ -281,12 +308,12 @@ test("ordinary declared-work evidence reaches followthrough without becoming typ
     _source_facts: {...actual._source_facts as JsonObject, history_position: 10,
       quota_spend_commit: {schema_version: "quota_spend_commit_receipt_v0", effect_id: "spent"}}};
   const context = projectReplanContext({...strideRequest, rows: [before, decision, actual, actual, other, accounting]});
-  const follow = context.decision_followthrough as OrdinaryFollowthrough;
+  const follow = followthrough(context);
   assert.equal(follow.recorded_progress_count, 0);
   assert.deepEqual(follow.observations, []);
   assert.equal(follow.execution_and_goal_gain, "unknown");
   assert.equal(follow.previous_decision.evidence_ref,
-    (projectReplanContext({...strideRequest, rows: [decision]}).decision_followthrough as OrdinaryFollowthrough).previous_decision.evidence_ref);
+    followthrough(projectReplanContext({...strideRequest, rows: [decision]})).previous_decision.evidence_ref);
   assert.deepEqual(follow.ordinary_work, {recorded_count: 1, omitted_count: 0,
     evidence: [{evidence_ref: ref, generated_at: actual.generated_at, todo_id: "todo-a"}]});
   assert.deepEqual(follow.planned_work[0].ordinary_evidence_refs, [ref]);
@@ -308,7 +335,7 @@ test("ordinary declared-work evidence reaches followthrough without becoming typ
     assert.throws(() => validateReplanContext({...context,
       decision_followthrough: {...follow, ...patch}}), /ordinary work/);
   }
-  assert.deepEqual(projectReplanContext({...request, rows: [decision, actual]}).decision_followthrough.ordinary_work.evidence, follow.ordinary_work.evidence);
+  assert.deepEqual(followthrough(projectReplanContext({...request, rows: [decision, actual]})).ordinary_work.evidence, follow.ordinary_work.evidence);
 });
 
 test("same-second ordinary work keeps each admitted result readable", () => {
@@ -318,7 +345,7 @@ test("same-second ordinary work keeps each admitted result readable", () => {
   const second = {...first, _source_facts: subsequent(3)._source_facts};
   const rows = [decision, first, first, second];
   const context = projectReplanContext({...strideRequest, rows});
-  const follow = context.decision_followthrough as OrdinaryFollowthrough;
+  const follow = followthrough(context);
   assert.equal(follow.ordinary_work.recorded_count, 2);
   const resultRefs = follow.ordinary_work.evidence.map(item => item.evidence_ref);
   assert.equal(new Set(resultRefs).size, 2);
@@ -361,7 +388,7 @@ test("ordinary followthrough retains corrections and bounded coverage under sour
     {...actual, _source_facts: {...actual._source_facts as JsonObject, goal_ref: {...current, goal_instance_id: "retired"}}},
     {...actual, _source_facts: {...actual._source_facts as JsonObject, history_position: undefined}}];
   const input = {...strideRequest, goal_facts: {goal_ref: current}, rows};
-  const follow = projectReplanContext(input).decision_followthrough as OrdinaryFollowthrough;
+  const follow = followthrough(projectReplanContext(input));
   assert.equal(follow.ordinary_work.recorded_count, 2);
   assert.equal(follow.ordinary_work.evidence[0].generated_at, correction.generated_at,
     "source order, not the corrected record's older clock, decides subsequent evidence");
@@ -373,7 +400,7 @@ test("ordinary followthrough retains corrections and bounded coverage under sour
     const value: JsonObject = {...subsequent(i + 4), progress_observation: null};
     return {...value, _source_facts: {...value._source_facts as JsonObject, goal_ref: current}};
   });
-  const bounded = projectReplanContext({...input, rows: [...rows, ...more]}).decision_followthrough as OrdinaryFollowthrough;
+  const bounded = followthrough(projectReplanContext({...input, rows: [...rows, ...more]}));
   assert.equal(bounded.ordinary_work.evidence.length, 6);
   assert.equal(bounded.ordinary_work.recorded_count, 10);
   assert.equal(bounded.ordinary_work.omitted_count, 4);
@@ -387,21 +414,22 @@ test("cited outcome evidence replays full history beyond display caps and option
     const actual = {...subsequent(2), health_check: "Executed the comparison with a retained negative result.",
       ...(!typed ? {progress_observation: null} : {})};
     const earlier = {...subsequent(0), health_check: "Only the old baseline."};
-    const reference = projectReplanContext({...strideRequest, rows: [actual]}).evidence[0].evidence_ref;
+    const reference = evidenceRows(projectReplanContext({...strideRequest, rows: [actual]}))[0].evidence_ref;
     const rows = [earlier, decision, actual, ...Array.from({length: 32}, (_, i) => subsequent(i + 3))];
     const context = projectReplanContext({...strideRequest, rows});
-    const previous = context.decision_followthrough.previous_decision.evidence_ref;
-    assert.ok(!context.decision_followthrough.observations.some((row: JsonObject) => row.evidence_ref === reference));
+    const follow = followthrough(context);
+    const previous = follow.previous_decision.evidence_ref;
+    assert.ok(!follow.observations.some((row: JsonObject) => row.evidence_ref === reference));
     const review = {previous_review: {reference_decision_ref: previous, adoption: "executed",
       information_gain: "new_evidence", goal_gain: "regressed", evidence_refs: [reference], lesson: "Retain the negative outcome."}};
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: previous, evidence_refs: [reference]});
     assert.deepEqual(replay.citations, [{evidence_ref: reference, available: true, subsequent: true, declared_work: true}]);
     assert.equal(strideReviewMismatch(review, context, replay), null);
-    assert.equal(projectReplanContext({...request, operation: "resolve", rows, evidence_ref: reference}).evidence.health_check,
+    assert.equal(resolvedEvidence(projectReplanContext({...request, operation: "resolve", rows, evidence_ref: reference})).health_check,
       actual.health_check);
 
-    const old = projectReplanContext({...strideRequest, rows: [earlier]}).evidence[0].evidence_ref;
+    const old = evidenceRows(projectReplanContext({...strideRequest, rows: [earlier]}))[0].evidence_ref;
     const oldReplay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: previous, evidence_refs: [old]});
     assert.match(String(strideReviewMismatch({previous_review: {...review.previous_review, evidence_refs: [old]}}, context, oldReplay)), /subsequent/);
@@ -417,8 +445,9 @@ test("legacy descriptive Todo deltas stay readable and unresolved", () => {
   const decision = reviewed();
   decision._source_facts.planned_todo_ids = ["compare two methods", "todo-a"];
   const context = projectReplanContext({...strideRequest, rows: [decision, subsequent(1)]});
-  assert.equal(context.decision_followthrough.unresolved_planned_work_count, 1);
-  assert.deepEqual(context.decision_followthrough.planned_work.map((row: JsonObject) => row.todo_id), ["todo-a"]);
+  const follow = followthrough(context);
+  assert.equal(follow.unresolved_planned_work_count, 1);
+  assert.deepEqual(follow.planned_work.map((row) => row.todo_id), ["todo-a"]);
   assert.equal(validateReplanContext(context), context);
 });
 
@@ -433,7 +462,7 @@ test("busy planned work cannot crowd another declared experiment out of review",
     const rows = [decision, counterexample, ...Array.from({length: 12}, (_, i) => observation(i + 3, "todo-busy"))];
     const input = {...strideRequest, rows};
     const context = projectReplanContext(input);
-    const follow = context.decision_followthrough;
+    const follow = followthrough(context);
     const evidence = typed ? follow.observations : follow.ordinary_work.evidence;
     assert.equal(evidence.length, 6);
     assert.deepEqual(evidence.map((row: JsonObject) => row.todo_id),
@@ -444,7 +473,7 @@ test("busy planned work cannot crowd another declared experiment out of review",
     assert.equal(typed ? follow.omitted_observation_count : follow.ordinary_work.omitted_count, 7);
     assert.equal(typed ? follow.recorded_progress_count : follow.ordinary_work.recorded_count, 13);
     assert.equal(validateReplanContext(context), context);
-    assert.equal(projectReplanContext({...input, operation: "resolve", evidence_ref: ref}).evidence.health_check,
+    assert.equal(resolvedEvidence(projectReplanContext({...input, operation: "resolve", evidence_ref: ref})).health_check,
       counterexample.health_check);
     const previous = follow.previous_decision.evidence_ref;
     const review = {previous_review: {reference_decision_ref: previous, adoption: "executed",
@@ -470,7 +499,7 @@ test("declared work returns canonical state and only its subsequent observations
     todo_items: [{todo_id: "todo-experiment", role: "agent", status: "done", claimed_by: null,
       task_class: "advancement_task", action_kind: "bounded_probe", text: "Private text stays outside this read model."},
     {todo_id: "todo-other", role: "agent", status: "open", claimed_by: "agent-a"}]});
-  const follow = context.decision_followthrough as JsonObject;
+  const follow = followthrough(context);
   assert.equal(follow.todo_source_available, true);
   assert.equal(follow.execution_and_goal_gain, "unknown");
   assert.equal(follow.planned_work.length, 2);
@@ -479,18 +508,19 @@ test("declared work returns canonical state and only its subsequent observations
   assert.deepEqual(work.current, {status: "done", claimed_by: null,
     task_class: "advancement_task", action_kind: "bounded_probe"});
   assert.equal(work.observation_refs.length, 1);
-  assert.equal(follow.observations.find((row: JsonObject) => row.evidence_ref === work.observation_refs[0]).coverage_ref,
+  assert.equal(follow.observations.find((row: JsonObject) => row.evidence_ref === work.observation_refs[0])!.coverage_ref,
     "negative-result");
   assert.equal(follow.planned_work[1].current, null);
   assert.deepEqual(follow.planned_work[1].observation_refs, []);
   const withoutSource = projectReplanContext({...strideRequest, rows: [decision, experiment]});
-  assert.equal(withoutSource.decision_followthrough.todo_source_available, false);
-  assert.equal(withoutSource.decision_followthrough.planned_work[0].current, null);
+  const withoutSourceFollow = followthrough(withoutSource);
+  assert.equal(withoutSourceFollow.todo_source_available, false);
+  assert.equal(withoutSourceFollow.planned_work[0].current, null);
   assert.deepEqual(validateReplanContext(context), context);
   // Live work state changes the review basis, never the historical decision identity.
-  assert.equal(withoutSource.decision_followthrough.previous_decision.evidence_ref,
+  assert.equal(withoutSourceFollow.previous_decision.evidence_ref,
     follow.previous_decision.evidence_ref);
-  assert.equal(projectReplanContext({...request, rows: [decision], todo_items: [{invalid: true}]}).decision_followthrough.planned_work[0].current, null);
+  assert.equal(followthrough(projectReplanContext({...request, rows: [decision], todo_items: [{invalid: true}]})).planned_work[0].current, null);
   for (const patch of [{todo_source_available: false},
     {planned_work: [{...work, observation_refs: ["evidence:invented"]}]},
     {planned_work: [work, work]}, {omitted_planned_work_count: -1}]) {
@@ -500,12 +530,13 @@ test("declared work returns canonical state and only its subsequent observations
   const unrelated = Array.from({length: 12}, (_, i) => ({...subsequent(i + 5, "todo-other"),
     progress_observation: {...progress, work_item_id: "todo-other", fingerprint: "unrelated-" + i}}));
   const crowded = projectReplanContext({...strideRequest, rows: [decision, experiment, ...unrelated]});
-  assert.equal(crowded.decision_followthrough.observations.length, 6);
-  assert.equal(crowded.decision_followthrough.omitted_observation_count, 7);
-  assert.equal(crowded.decision_followthrough.planned_work[0].observation_refs.length, 1);
+  const crowdedFollow = followthrough(crowded);
+  assert.equal(crowdedFollow.observations.length, 6);
+  assert.equal(crowdedFollow.omitted_observation_count, 7);
+  assert.equal(crowdedFollow.planned_work[0].observation_refs.length, 1);
 });
 
-function autonomousReviewed(position = 0, obligation = "replan-first"): JsonObject {
+function autonomousReviewed(position = 0, obligation = "replan-first"): SourcedRow {
   const legacy = reviewed(position);
   const source = legacy._source_facts as JsonObject;
   const ack = source.autonomous_replan_ack as JsonObject;
@@ -513,14 +544,14 @@ function autonomousReviewed(position = 0, obligation = "replan-first"): JsonObje
     turn_instance_id: String(source.turn_instance_id), replan_obligation_id: obligation});
   return {...legacy, todo_id: undefined, _source_facts: {...source, todo_id: null,
     replan_obligation_id: obligation, settlement_identity: identity,
-    autonomous_replan_ack: {...ack, semantic_delta: {...ack.semantic_delta, obligation_id: obligation}}}};
+    autonomous_replan_ack: {...ack, semantic_delta: {...ack.semantic_delta as JsonObject, obligation_id: obligation}}}};
 }
 
 test("autonomous decisions return through their own binding and resolve without a fabricated Todo", () => {
   const latest = autonomousReviewed(2);
   const rows = [reviewed(), latest, subsequent(3)];
   const context = projectReplanContext({...strideRequest, rows});
-  const follow = context.decision_followthrough as JsonObject;
+  const follow = followthrough(context);
   assert.equal(follow.previous_decision.turn_instance_id, "turn-3");
   assert.equal(follow.previous_decision.replan_obligation_id, "replan-first");
   assert.equal(follow.previous_decision.todo_id, null);
@@ -532,7 +563,7 @@ test("autonomous decisions return through their own binding and resolve without 
   assert.throws(() => projectReplanContext({...resolve, rows: [autonomousReviewed(2, "replan-other")]}), /unavailable/);
   const ordinary = projectReplanContext({...request, rows});
   assert.deepEqual(projectReplanContext({...request, rows, stride_strategy: "off"}), ordinary);
-  assert.equal(ordinary.decision_followthrough.previous_decision.evidence_ref, context.decision_followthrough.previous_decision.evidence_ref);
+  assert.equal(followthrough(ordinary).previous_decision.evidence_ref, follow.previous_decision.evidence_ref);
 });
 
 test("a successor closeout carries its own decision and links the executed Todo", () => {
@@ -541,7 +572,7 @@ test("a successor closeout carries its own decision and links the executed Todo"
   const decision = autonomousReviewed(2, obligation);
   const source = decision._source_facts as JsonObject;
   const ack = source.autonomous_replan_ack as JsonObject;
-  const delta = {...ack.semantic_delta, outcomes: ["new_runnable_successor"],
+  const delta = {...ack.semantic_delta as JsonObject, outcomes: ["new_runnable_successor"],
     satisfying_outcomes: ["new_runnable_successor"], successor_todo_id: todo,
     successor_origin_obligation_id: "replan-2222222222222222",
     successor_binding: {action_kind: "validate", target_key: "comparison-result"}};
@@ -551,15 +582,15 @@ test("a successor closeout carries its own decision and links the executed Todo"
   const rows = [prior, subsequent(1, todo), decision, subsequent(3, todo), subsequent(4, "todo_other")];
   const context = projectReplanContext({...strideRequest, rows,
     todo_items: [{todo_id: todo, role: "agent", status: "done"}]});
-  const follow = context.decision_followthrough;
+  const follow = followthrough(context);
   const previous = follow.previous_decision;
   assert.equal(previous.turn_instance_id, "turn-3");
   assert.equal(previous.replan_obligation_id, obligation);
   assert.equal(follow.execution_and_goal_gain, "unknown");
-  assert.equal(follow.planned_work[0].current.status, "done");
+  assert.equal(follow.planned_work[0].current!.status, "done");
   assert.deepEqual(follow.planned_work.map(work => work.todo_id), [todo]);
-  const successorResult = follow.observations.find(row => row.coverage_ref === "probe-3");
-  const unrelatedResult = follow.observations.find(row => row.coverage_ref === "probe-4");
+  const successorResult = follow.observations.find(row => row.coverage_ref === "probe-3")!;
+  const unrelatedResult = follow.observations.find(row => row.coverage_ref === "probe-4")!;
   assert.deepEqual(follow.planned_work[0].observation_refs, [successorResult.evidence_ref]);
   assert.deepEqual(validateReplanContext(context), context);
   const resolve = {...request, operation: "resolve", evidence_ref: previous.evidence_ref, rows};
@@ -567,7 +598,7 @@ test("a successor closeout carries its own decision and links the executed Todo"
   const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
     previous_decision_ref: previous.evidence_ref,
     evidence_refs: [successorResult.evidence_ref, unrelatedResult.evidence_ref]});
-  assert.deepEqual(replay.citations.map(row => row.declared_work), [true, false]);
+  assert.deepEqual((replay.citations as JsonObject[]).map(row => row.declared_work), [true, false]);
 
   const settledAck = source.autonomous_replan_ack as JsonObject;
   const malformed = [
@@ -576,15 +607,15 @@ test("a successor closeout carries its own decision and links the executed Todo"
     ...[{outcomes: []}, {obligation_id: "replan-0000000000000000"}, {successor_todo_id: "unusable"},
       {successor_origin_obligation_id: null}, {successor_binding: {action_kind: "validate"}}]
       .map(patch => ({autonomous_replan_ack: {...settledAck, semantic_delta: {...delta, ...patch}}})),
-    {agent_vision: {...source.agent_vision, path_delta: null}},
-    {agent_vision: {...source.agent_vision, stride_decision: {schema_version: "future"}}},
+    {agent_vision: {...source.agent_vision as JsonObject, path_delta: null}},
+    {agent_vision: {...source.agent_vision as JsonObject, stride_decision: {schema_version: "future"}}},
     {turn_instance_id: "foreign-turn"}, {goal_id: "foreign-goal"}, {agent_id: "foreign-agent"},
   ];
   for (const patch of malformed) {
     const invalid = {...decision, _source_facts: {...source, ...patch}};
     const history = [prior, invalid];
-    assert.equal(projectReplanContext({...strideRequest, rows: history})
-      .decision_followthrough.previous_decision.turn_instance_id, "turn-1");
+    assert.equal(followthrough(projectReplanContext({...strideRequest, rows: history}))
+      .previous_decision.turn_instance_id, "turn-1");
     assert.throws(() => projectReplanContext({...resolve, rows: history}), /unavailable/);
   }
   const otherBinding = {...settledAck, semantic_delta: {...delta, successor_todo_id: "todo_new_binding"}};
@@ -604,8 +635,8 @@ test("autonomous followthrough rejects conflicting identities, bindings and ackn
     {todo_id: "todo-conflict"}, {goal_id: "wrong"}, {agent_id: "wrong"}, {turn_instance_id: "wrong"},
     {replan_obligation_id: null}, {replan_obligation_id: "wrong"},
     {autonomous_replan_ack: {...ack, recorded: false}},
-    {autonomous_replan_ack: {...ack, semantic_delta: {...ack.semantic_delta, obligation_id: "wrong"}}},
-    {autonomous_replan_ack: {...ack, semantic_delta: {...ack.semantic_delta, accepted: false}}},
+    {autonomous_replan_ack: {...ack, semantic_delta: {...ack.semantic_delta as JsonObject, obligation_id: "wrong"}}},
+    {autonomous_replan_ack: {...ack, semantic_delta: {...ack.semantic_delta as JsonObject, accepted: false}}},
     {quota_spend_commit: {schema_version: "quota_spend_commit_receipt_v0", effect_id: identity.effect_id + "#quota_spend"}},
   ];
   for (const patch of corruptions) {
@@ -614,7 +645,7 @@ test("autonomous followthrough rejects conflicting identities, bindings and ackn
   }
   assert.equal(projectReplanContext({...strideRequest, rows: [{...valid, todo_id: "todo-conflict"}]}).decision_followthrough, undefined);
   const corruptPath = autonomousReviewed(2);
-  corruptPath._source_facts.agent_vision.path_delta = {outcome: "replan"};
+  (corruptPath._source_facts.agent_vision as JsonObject).path_delta = {outcome: "replan"};
   assert.equal(projectReplanContext({...strideRequest, rows: [reviewed(), corruptPath]}).decision_followthrough, undefined);
 });
 
@@ -813,7 +844,7 @@ test("blocked and unchanged observations never count as advanced work; caps pres
     progress_observation: {...progress, fingerprint: "mixed-" + i,
       result_class: i === 0 ? "advanced" : i < 11 ? "blocked" : "unchanged"}}));
   const context = projectReplanContext({...request, rows: [reviewed(2), ...observations]});
-  const follow = context.decision_followthrough;
+  const follow = followthrough(context);
   assert.equal(follow.recorded_progress_count, 13);
   assert.deepEqual(follow.result_counts, {advanced: 1, blocked: 10, unchanged: 2,
     exploration_exhausted: 0, no_followup: 0});

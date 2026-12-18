@@ -31,8 +31,7 @@ from .chat.action_normalization import WorkspaceNotGranted
 from .chat.attachments import (
     CHAT_JSON_MAX_BYTES,
     CHAT_TURN_MAX_BODY_BYTES,
-    normalize_local_chat_attachments,
-    supports_steering_images,
+    local_image_capabilities,
     validate_chat_turn_envelope,
 )
 from .chat_actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
@@ -602,23 +601,19 @@ class ChatRequestHandler(
             status=201,
         )
 
+    def _local_image_controller(self) -> ChatRuntimeController | None:
+        return self.server.runtime_controller if is_loopback_host(str(self.server.server_address[0])) else None
+
     def _session_turn(self, session_id: str) -> None:
         self.server.runtime_controller.recover_exited_turn(session_id)
         session = self.server.chat_store.load_session(session_id)
         if session is None or session.get("status") == "closed":
-            self._send_error(
-                "chat session was not found",
-                status=404,
-                session_invalidated=True,
-                turn_replay_safe=True,
-                delivery_state="not_delivered",
-            )
+            self._send_error("chat session was not found", status=404, session_invalidated=True,
+                             turn_replay_safe=True, delivery_state="not_delivered")
             return
         try:
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
-            validate_chat_turn_envelope(body)
-            message, version = local_turn_input(session, body)
-            attachments = normalize_local_chat_attachments(session, body.get("attachments"))
+            message, version, attachments = local_turn_input(session, body, local_controller=self._local_image_controller())
             client_turn_id = _compact_text(body.get("client_turn_id"), limit=160) or uuid.uuid4().hex
         except (ValueError, TypeError, OverflowError) as exc:
             self._send_error(str(exc), turn_replay_safe=True, delivery_state="not_delivered")
@@ -759,10 +754,11 @@ class ChatRequestHandler(
                 rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
             project_provider=lambda rows: self._link_history_images(
                 session_id, session, selection, project_private_reply_history(store, session, rows)))
-        if "session" in payload and supports_steering_images(session) and is_loopback_host(str(self.server.server_address[0])):
-            payload["session"] = {**payload["session"], "steering_images": True}
-        if markers and "session" in payload:
-            payload["session"] = media.summary(payload["session"], markers)
+        if "session" in payload:
+            if caps := local_image_capabilities(session, self._local_image_controller()):
+                payload["session"] = {**payload["session"], **caps}
+            if markers:
+                payload["session"] = media.summary(payload["session"], markers)
         return payload
 
     @effect_runtime_request_scope()
@@ -1980,22 +1976,22 @@ def serve_chat(
         server.background_services.start()
         server.chat_store.start_background_compaction()
 
-    if worker_fd is not None:
-        try:
+    if worker_fd is None:
+        url = f"http://{host}:{port}{DEFAULT_CHAT_PATH}"
+        print(f"Serving LoopX Chat at {url}", flush=True)
+        print(f"Agent boundary: local adapters, project grant {project_workspace_grant}, approval policy never", flush=True)
+        print("Todo writes: preview-locked on loopback", flush=True)
+        if enable_goal_subagent_configuration:
+            print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
+        if open_browser:
+            webbrowser.open(url)
+    try:
+        if worker_fd is not None:
             serve_generation(server, int(worker_fd), start_services)
-        except KeyboardInterrupt:
-            print("Stopping LoopX Chat", flush=True)
-        finally:
-            server.server_close()
-        return
-    url = f"http://{host}:{port}{DEFAULT_CHAT_PATH}"
-    print(f"Serving LoopX Chat at {url}", flush=True)
-    print(f"Agent boundary: local adapters, project grant {project_workspace_grant}, approval policy never", flush=True)
-    print("Todo writes: preview-locked on loopback", flush=True)
-    if enable_goal_subagent_configuration:
-        print("Goal sub-agent configuration: preview-locked opt-in enabled", flush=True)
-    if open_browser:
-        webbrowser.open(url)
-    from .chat.ark_ma_reattach import run_server_with_ark_ma_lifecycle
-
-    run_server_with_ark_ma_lifecycle(server, start_services)
+        else:
+            start_services()
+            server.serve_forever()
+    except KeyboardInterrupt:
+        print("Stopping LoopX Chat", flush=True)
+    finally:
+        server.server_close()

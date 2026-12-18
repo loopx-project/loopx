@@ -50,7 +50,7 @@ def observe_agent_turn_context(dispatch: dict[str, Any], *, registry_path: Path,
                                turn_instance_id: str | None = None) -> dict[str, Any]:
     """Project local context for the original Goal/Agent before work selection."""
     from .decision_context.turn_start_hook import extend_turn_start_dispatch as decision_context
-    from .machine_configuration.verify_tree_packs import extend_turn_start_dispatch as verify_tree
+    from .machine_configuration.verify_tree_config import extend_turn_start_dispatch as verify_tree
     from .semantic_preference.agent_preferences import extend_turn_start_dispatch as preferences
 
     if agent_id and read_inbox:

@@ -69,7 +69,7 @@ from .routed_inbox import resolve_routed_lark_inbox_route
 _DELIVERY_BINDING_SCHEMA_VERSION = "lark_managed_steering_delivery_v0"
 _FAILED_TURN_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
 _SESSION_IMAGE_ATTACHMENT_ADAPTERS = frozenset(
-    {"codex_app_server", "antigravity", "ark_managed_agent"}
+    {"codex_app_server", "antigravity"}
 )
 
 
@@ -86,11 +86,6 @@ def _extract_group_mention_image_attachments(
     adapter_kind = str(session.get("adapter_kind") or "").strip()
     if adapter_kind not in _SESSION_IMAGE_ATTACHMENT_ADAPTERS:
         return item, None
-    if adapter_kind == "ark_managed_agent":
-        from ...chat.ark_ma_chat_adapter import ark_ma_supports_image_attachments
-
-        if not ark_ma_supports_image_attachments(adapter=live_adapter):
-            return item, None
     content = str(item.get("content") or "")
     message_type = str(item.get("message_type") or "").strip().lower()
     if message_type != "image" and not _LARK_IMAGE_PATTERN.search(content):
@@ -648,10 +643,7 @@ def _session_live_steering_unsupported(
         if live_adapter is not None and hasattr(live_adapter, "capabilities")
         else None
     )
-    unsupported = (
-        str(session.get("adapter_kind") or "") == "ark_managed_agent"
-        or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
-    )
+    unsupported = isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False
     return live_adapter, unsupported
 
 

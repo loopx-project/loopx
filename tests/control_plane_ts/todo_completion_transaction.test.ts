@@ -54,6 +54,7 @@ test("open completion commits in one reduction with a stable local identity", ()
   const result = reduceTodoCompletionTransaction(request());
 
   assert.equal(result.decision, "commit");
+  assert.ok(typeof result.completion_identity_key === "string");
   assert.match(
     result.completion_identity_key,
     /^local_completion_[0-9a-f]{32}$/,
@@ -93,13 +94,16 @@ test("committed completion receipt ids separate phases and retain stable scope",
   const anotherTurn = reduceTodoCompletionTransaction({...ordinaryRequest,
     requested_completion_turn_key: "turn-b"});
   const anotherGoal = reduceTodoCompletionTransaction({...ordinaryRequest, goal_id: "goal-b"});
-  for (const result of [ordinary, repeated, closeout, anotherTurn, anotherGoal]) {
+  const [ordinaryCommit, repeatedCommit, closeoutCommit, anotherTurnCommit, anotherGoalCommit] = [
+    ordinary, repeated, closeout, anotherTurn, anotherGoal,
+  ].map(result => {
     assert.equal(result.decision, "commit");
     assert.match(String(result.metadata_updates.completion_receipt_id), /^tcw_[0-9a-f]{64}$/);
-  }
-  assert.equal(ordinary.metadata_updates.completion_receipt_id,
-    repeated.metadata_updates.completion_receipt_id);
-  assert.equal(new Set([ordinary, closeout, anotherTurn, anotherGoal].map(
+    return result;
+  });
+  assert.equal(ordinaryCommit.metadata_updates.completion_receipt_id,
+    repeatedCommit.metadata_updates.completion_receipt_id);
+  assert.equal(new Set([ordinaryCommit, closeoutCommit, anotherTurnCommit, anotherGoalCommit].map(
     result => result.metadata_updates.completion_receipt_id)).size, 4);
 });
 

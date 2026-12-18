@@ -78,6 +78,25 @@ def test_retained_decision_refuses_invalid_original_before_native_input(tmp_path
     assert not host.calls
 
 
+def test_retained_decision_budget_checks_the_open_file(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver import decision_capture
+    from loopx.extensions.turn_decision import read_private_turn_decision
+
+    path = tmp_path / "decision.json"
+    digest = decision_capture.write_decision_capture(path, {"state": "ready"})
+    size = path.stat().st_size
+    assert read_private_turn_decision(path, digest, byte_budget=size) == path.read_bytes()
+    original_open = decision_capture.open_regular_capture
+
+    def replace_before_open(target):
+        target.write_bytes(b" " * (size + 1))
+        return original_open(target)
+
+    monkeypatch.setattr(decision_capture, "open_regular_capture", replace_before_open)
+    with pytest.raises(ValueError, match="retained input budget"):
+        read_private_turn_decision(path, digest, byte_budget=size)
+
+
 class FakeTransport:
     def __init__(
         self,

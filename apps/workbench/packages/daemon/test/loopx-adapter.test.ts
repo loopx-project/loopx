@@ -7,7 +7,7 @@ import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, Loopx
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { boundedVisibleText, coreRegistryIdentity, defaultGoalTitle, goalCreateRequest, goalLocale, sessionCoreCli, workspaceRef } from '../src/adapters/loopx/core.js';
-import { GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
+import { cliFromEnv, cliSourceArgs, GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
   goal_filter: 'g1',
@@ -433,4 +433,40 @@ test('a rename updates every matching binding, announces once and survives late 
   assert.equal(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get('two')?.goalTitle, 'Updated');
   assert.equal((await service.goal('two', true)).binding.goalTitle, 'My goal');
   assert.deepEqual(announced, ['one', 'two', 'one', 'two']);
+});
+
+test('cliFromEnv and readGoalState preserve explicit LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT override', async () => {
+  const cli = cliFromEnv({
+    LOOPX_WORKBENCH_LOOPX_CMD: `${process.execPath}`,
+    LOOPX_WORKBENCH_LOOPX_REGISTRY: '/custom/reg.json',
+    LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT: '/custom/runtime-a',
+  });
+  assert.equal(cli.registry, '/custom/reg.json');
+  assert.equal(cli.runtimeRoot, '/custom/runtime-a');
+  assert.deepEqual(cliSourceArgs(cli), ['--registry', '/custom/reg.json', '--runtime-root', '/custom/runtime-a']);
+  assert.deepEqual(cliSourceArgs({ command: ['loopx'], registry: '-reg.json', runtimeRoot: '-rt' }), [
+    '--registry=-reg.json',
+    '--runtime-root=-rt',
+  ]);
+
+  const legacyCli = cliFromEnv({
+    LOOCHAT_LOOPX_REGISTRY: '/legacy/reg.json',
+    LOOCHAT_LOOPX_RUNTIME_ROOT: '/legacy/runtime',
+  });
+  assert.equal(legacyCli.runtimeRoot, '/legacy/runtime');
+
+  const state = await readGoalState('g1', {
+    registry: '/custom/reg.json',
+    runtimeRoot: '/custom/runtime-a',
+    command: [
+      process.execPath,
+      '-e',
+      `const args = process.argv.slice(1);
+       if (args[0] !== '--registry' || args[1] !== '/custom/reg.json') process.exit(2);
+       if (args[2] !== '--runtime-root' || args[3] !== '/custom/runtime-a') process.exit(3);
+       console.log(JSON.stringify(${JSON.stringify(payload())}));`,
+      '--',
+    ],
+  });
+  assert.equal(state.title, 'My goal');
 });

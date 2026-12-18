@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {createHash} from "node:crypto";
+import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {planConversationBinding, resolveBoundConversation, planBoundConversationRequest,
   stewardCommand, authorizeStewardCreation, resolveConversationAgentTarget,
   listLocalBoundSessions} from "../../loopx/control_plane/collaboration/conversation_binding.ts";
@@ -1119,7 +1120,7 @@ for (const endpoint of ["codex", "antigravity", "kiro-cli"]) {
     const steward = {...row, binding_id: "8".repeat(24), transport_ref: "owner-steward",
       provider_ref: "9".repeat(24), context_kind: "steward", grant: "portfolio_read", goal_ids: [],
       executor_endpoint_id: endpoint, managed_actor: actor};
-    const configured = {...planConversationBinding(request).state, bindings: [row, steward]};
+    const configured = {...(planConversationBinding(request).state as JsonObject), bindings: [row, steward]};
     const source = {source_ref: "e".repeat(24), sender_ref: row.operator_ref, private_human_message: true};
     const notes = resolveBoundConversation({current: configured, binding_id: row.binding_id,
       observation, available_projects: [project], ...source});
@@ -1127,8 +1128,9 @@ for (const endpoint of ["codex", "antigravity", "kiro-cli"]) {
     const selected = resolveBoundConversation({current: configured, binding_id: steward.binding_id,
       observation: {...observation, transport_ref: steward.transport_ref, provider_ref: steward.provider_ref},
       available_projects: [project], ...source});
-    assert.deepEqual(selected.binding.managed_actor, actor);
-    assert.equal(selected.binding.executor_endpoint_id, endpoint);
+    const selectedBinding = selected.binding as JsonObject;
+    assert.deepEqual(selectedBinding.managed_actor, actor);
+    assert.equal(selectedBinding.executor_endpoint_id, endpoint);
     for (const invalid of [{...steward, context_kind: "project", grant: "workspace_read"},
       {...steward, audience: "group", group_refs: ["5".repeat(24)]},
       {...steward, managed_actor: {...actor, agent_id: "another-agent"}}]) {
@@ -1316,10 +1318,10 @@ test("a delivered same-question review permits one independent legacy result rea
 
 test("the App steward is an explicit source preference, never a new grant or peer fallback", () => {
   const steward = {...row, context_kind: "steward", grant: "portfolio_read", goal_ids: []};
-  const configured = planConversationBinding({...request, binding: steward}).state;
+  const configured = planConversationBinding({...request, binding: steward}).state as JsonObject;
   const choose = {current: configured, expected_revision: 1, operation: "select_app_steward",
     binding_id: row.binding_id, observation, available_projects: [project]};
-  const selected = planConversationBinding(choose).state;
+  const selected = planConversationBinding(choose).state as JsonObject;
   assert.equal(selected.app_steward_binding_id, row.binding_id);
   assert.deepEqual(selected.bindings, configured.bindings, "Selection must not revise any grant or managed actor");
   assert.equal(planConversationBinding({...choose, current: selected, expected_revision: 2}).changed, false);
@@ -1331,12 +1333,12 @@ test("the App steward is an explicit source preference, never a new grant or pee
     assert.throws(() => planConversationBinding({...choose, ...denied}));
   }
   const disconnected = planConversationBinding({current: selected, expected_revision: 2,
-    operation: "disconnect", binding_id: row.binding_id}).state;
+    operation: "disconnect", binding_id: row.binding_id}).state as JsonObject;
   assert.equal(disconnected.app_steward_binding_id, row.binding_id, "Revocation retains the unavailable original selection");
   assert.throws(() => listLocalBoundSessions({current: disconnected, binding_id: row.binding_id,
     app_steward_entry: true, observation, available_projects: [project], sessions: []}), /no longer authorized/);
   const cleared = planConversationBinding({current: disconnected, expected_revision: 3,
-    operation: "select_app_steward", binding_id: null}).state;
+    operation: "select_app_steward", binding_id: null}).state as JsonObject;
   assert.equal(cleared.app_steward_binding_id, null);
   assert.deepEqual(cleared.bindings, []);
   // A different steward may still be inspected normally, but cannot claim to
@@ -2128,7 +2130,7 @@ test("a steward quota endpoint change preserves its exact bound audience", () =>
 
 test("a steward session migrated via flexible_primary_available preserves web and bound intake audience", () => {
   const codexBinding = {...row, context_kind: "steward", grant: "portfolio_read", goal_ids: [], executor_endpoint_id: "codex"};
-  const configured = planConversationBinding({...request, binding: codexBinding}).state;
+  const configured = planConversationBinding({...request, binding: codexBinding}).state as JsonObject;
   const source = {source_ref: "e".repeat(24), sender_ref: row.operator_ref, private_human_message: true};
   const packet = {current: configured, binding_id: row.binding_id, observation, available_projects: [project], ...source};
   const context = resolveBoundConversation(packet).context;
@@ -2153,7 +2155,7 @@ test("a steward session migrated via flexible_primary_available preserves web an
 
 test("antigravity and flexible-pool steward sessions recover pre-dispatch resume_failed even when failure notice receipt is unknown", () => {
   const codexBinding = {...row, context_kind: "steward", grant: "portfolio_read", goal_ids: [], executor_endpoint_id: "codex"};
-  const configured = planConversationBinding({...request, binding: codexBinding}).state;
+  const configured = planConversationBinding({...request, binding: codexBinding}).state as JsonObject;
   const source = {source_ref: "e".repeat(24), sender_ref: row.operator_ref, private_human_message: true};
   const context = resolveBoundConversation({current: configured, binding_id: row.binding_id,
     observation, available_projects: [project], ...source}).context;
@@ -2333,7 +2335,7 @@ test("antigravity steward pre-dispatch active-cascade resume_failed after manage
 
 test("reconcile_steward_executor adopts flexible machine primary endpoint for idle owner steward", () => {
   const codexBinding = {...row, context_kind: "steward", grant: "portfolio_read", goal_ids: [], executor_endpoint_id: "codex"};
-  const configured = planConversationBinding({...request, binding: codexBinding}).state;
+  const configured = planConversationBinding({...request, binding: codexBinding}).state as JsonObject;
   const source = {source_ref: "e".repeat(24), sender_ref: row.operator_ref, private_human_message: true};
   const resolved = resolveBoundConversation({
     current: configured, binding_id: row.binding_id, observation, available_projects: [project], ...source,
@@ -2389,7 +2391,7 @@ test("reconcile_steward_executor adopts flexible machine primary endpoint for id
     queue_empty: true,
   });
   assert.equal(reconciled.changed, true);
-  assert.equal(reconciled.state.bindings[0].executor_endpoint_id, "antigravity");
+  assert.equal(((reconciled.state as JsonObject).bindings as JsonObject[])[0].executor_endpoint_id, "antigravity");
 
   assert.throws(() => planConversationBinding({
     current: configured,
@@ -2420,16 +2422,18 @@ test("owner-private project binding allows antigravity workspace_write and per-b
     binding: neonBinding,
   });
   assert.equal(configured.changed, true);
-  assert.equal(configured.state.bindings[0].executor_endpoint_id, "antigravity");
-  assert.equal(configured.state.bindings[0].executor_model, "gemini-4-neon-high");
-  assert.equal(configured.state.bindings[0].executor_reasoning_effort, "high");
-  assert.equal(configured.state.bindings[0].grant, "workspace_write");
+  const configuredState = configured.state as JsonObject;
+  const configuredBinding = (configuredState.bindings as JsonObject[])[0];
+  assert.equal(configuredBinding.executor_endpoint_id, "antigravity");
+  assert.equal(configuredBinding.executor_model, "gemini-4-neon-high");
+  assert.equal(configuredBinding.executor_reasoning_effort, "high");
+  assert.equal(configuredBinding.grant, "workspace_write");
 
   // Exact repeat is idempotent.
   const repeated = planConversationBinding({
     ...request,
-    current: configured.state,
-    expected_revision: configured.state.revision,
+    current: configuredState,
+    expected_revision: configuredState.revision,
     available_projects: [writableProject],
     binding: {...neonBinding, binding_id: "9".repeat(24)},
   });
@@ -2438,16 +2442,16 @@ test("owner-private project binding allows antigravity workspace_write and per-b
   // Changing executor_model requires a new binding_id and updates the state.
   assert.throws(() => planConversationBinding({
     ...request,
-    current: configured.state,
-    expected_revision: configured.state.revision,
+    current: configuredState,
+    expected_revision: configuredState.revision,
     available_projects: [writableProject],
     binding: {...neonBinding, executor_model: "gemini-4-neon-xhigh", executor_reasoning_effort: "xhigh"},
   }), /changed context requires a new binding identity/);
 
   const switched = planConversationBinding({
     ...request,
-    current: configured.state,
-    expected_revision: configured.state.revision,
+    current: configuredState,
+    expected_revision: configuredState.revision,
     available_projects: [writableProject],
     binding: {
       ...neonBinding,
@@ -2457,8 +2461,9 @@ test("owner-private project binding allows antigravity workspace_write and per-b
     },
   });
   assert.equal(switched.changed, true);
-  assert.equal(switched.state.bindings[0].executor_model, "gemini-4-neon-xhigh");
-  assert.equal(switched.state.bindings[0].executor_reasoning_effort, "xhigh");
+  const switchedBinding = ((switched.state as JsonObject).bindings as JsonObject[])[0];
+  assert.equal(switchedBinding.executor_model, "gemini-4-neon-xhigh");
+  assert.equal(switchedBinding.executor_reasoning_effort, "xhigh");
 
   // Group Chat remains strictly Codex-only.
   assert.throws(() => planConversationBinding({

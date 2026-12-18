@@ -88,10 +88,10 @@ def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
         separators=(",", ":"), sort_keys=True)
     assert len(full.encode()) > 185000
 
-    def deliver(host, *, epoch="start", remote=False, capture="initial"):
+    def deliver(host, *, epoch="start", capture="initial"):
         render = managed_session_model_delivery(root=tmp_path / "delivery", host=host,
             native_session="thread", session_id="member", identity={"goal_id": "g", "agent_id": "a"},
-            policy={"type": "readOnly"}, capture_id=f"{host}-{epoch}-{capture}", epoch=epoch, remote_sandbox=remote)
+            policy={"type": "readOnly"}, capture_id=f"{host}-{epoch}-{capture}", epoch=epoch)
         return render(instructions, packet, full)
 
     for host, epoch in (("oar", "start"), ("codex", "start"), ("oar", "reset")):
@@ -119,7 +119,6 @@ def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
         header, delta = warm.split("\n", 1)
         assert f"--select {selector}" in header and "Before work" in header
         assert json.loads(delta)["mode"] == "delta"
-    assert deliver("remote", remote=True) == full
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
     assert deliver("off") == full
 
@@ -142,11 +141,11 @@ def test_managed_opening_recovers_only_the_index_from_the_current_quota_file(tmp
             "context_details": details, "selected_todo": {"todo_id": "one", "text": "Stop before publishing."}}}
     instructions = "Use the selected Todo.\n"
 
-    def deliver(n, *, epoch="start", remote=False):
+    def deliver(n, *, epoch="start"):
         before = copy.deepcopy(packet)
         render = managed_session_model_delivery(root=tmp_path / "delivery", host="codex",
             native_session="thread", session_id="agent", identity={"goal_id": "g", "agent_id": "a"},
-            policy={"type": "readOnly"}, capture_id=f"capture-{n}", epoch=epoch, remote_sandbox=remote)
+            policy={"type": "readOnly"}, capture_id=f"capture-{n}", epoch=epoch)
         full = instructions + "Turn request:\n" + json.dumps(packet, ensure_ascii=False,
             separators=(",", ":"), sort_keys=True)
         shown = render(instructions, packet, full)
@@ -171,6 +170,10 @@ def test_managed_opening_recovers_only_the_index_from_the_current_quota_file(tmp
     _, warm = deliver(2)
     assert json.loads(warm.split("\n", 1)[1])["mode"] == "delta"
     index["pointers"][-1] = "/work/criteria/new/review/evidence"
+    index["pointers"] = [f"/other/changed/{item}/check/evidence" for item in range(2400)]
+    # Replacing most of the pointer list makes a delta more expensive than
+    # the current indexed opening. Both paths must recover the new values.
+    check_opening("changed", "start")
     reset = check_opening(3, "compacted")
     assert first != reset
     for i, unexpected in enumerate([{"future_gate": True}, {"coverage_confirmed": True},
@@ -180,8 +183,6 @@ def test_managed_opening_recovers_only_the_index_from_the_current_quota_file(tmp
         full, shown = deliver(10 + i, epoch=f"unknown-{i}")
         assert full == shown
     details["unread_context_index"] = index
-    full, shown = deliver("remote", remote=True)
-    assert full == shown
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
     full, shown = deliver("off")
     assert full == shown

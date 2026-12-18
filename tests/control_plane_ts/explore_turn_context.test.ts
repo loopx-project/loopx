@@ -6,6 +6,9 @@ import {projectStrideExploreBasis, strideReviewMismatch} from "../../loopx/contr
 import {projectExploreTurnContext} from "../../loopx/control_plane/capabilities/explore_turn_context.ts";
 import * as yardstick from "../../loopx/control_plane/work_items/yardstick_decision.ts";
 
+const asObj = (value: unknown): JsonObject => value as JsonObject;
+const asObjs = (value: unknown): JsonObject[] => value as JsonObject[];
+
 test("initial work measurement feedback preserves linked scopes without choosing an outcome profile", () => {
   const project = (source: JsonObject) => projectExploreTurnContext(source, yardstick);
   const profile = {metric: "quality", unit: "points", higher_is_better: true,
@@ -30,38 +33,41 @@ test("initial work measurement feedback preserves linked scopes without choosing
   const graph = project(request).graph as JsonObject;
   assert.match(String(graph.result_writeback_guidance), /loopx explore finding --result-json FILE/);
   assert.equal(project({...request, graph_enabled: false}).graph, null);
-  const card = graph.work_measurements[0];
+  const card = asObjs(graph.work_measurements)[0];
+  const cardFeedback = asObjs(card.measurement_feedback);
   assert.equal(card.todo_id, todo.todo_id);
-  assert.equal(card.measurement_feedback.length, 3);
+  assert.equal(cardFeedback.length, 3);
   assert.equal(card.omitted_measurement_feedback, 1);
-  const outcome = card.measurement_feedback.find(row => row.node_id === "shared");
-  assert.equal(outcome.best.candidate_ref, "candidate:b");
-  assert.equal(outcome.best.value, 20);
-  assert.equal(outcome.latest.finding_id, "second");
+  const outcome = cardFeedback.find(row => row.node_id === "shared")!;
+  assert.equal(asObj(outcome.best).candidate_ref, "candidate:b");
+  assert.equal(asObj(outcome.best).value, 20);
+  assert.equal(asObj(outcome.latest).finding_id, "second");
   assert.equal(outcome.input_revision, "v1");
-  const unknown = card.measurement_feedback.find(row => row.input_revision === "v2");
-  assert.equal(unknown.latest.measurement.value, null);
+  const unknown = cardFeedback.find(row => row.input_revision === "v2")!;
+  assert.equal(asObj(asObj(unknown.latest).measurement).value, null);
   assert.equal(unknown.best, null);
   assert.equal(unknown.improvement, null);
-  assert.ok(card.measurement_feedback.every(row => row.node_id !== "unlinked"));
+  assert.ok(cardFeedback.every(row => row.node_id !== "unlinked"));
   assert.ok(!Object.hasOwn(card, "authoritative") && !Object.hasOwn(card, "search_comparison"));
   // Joint selection is useful before an optional decision is authored. The
   // ordinary cue must allow continuing a productive route and keep the
   // original uncertainty, authority and record-optional conditions intact.
-  assert.match(card.guidance, /expected accepted-outcome gain/);
-  assert.match(card.guidance, /remaining horizon/);
-  assert.match(card.guidance, /full implementation and validation cost/);
-  assert.match(card.guidance, /including search, confirmation and model\/control overhead/);
-  assert.match(card.guidance, /meaningful evidence or probe boundary/);
-  assert.match(card.guidance, /within accepted constraints/);
-  assert.match(card.guidance, /Keep unknowns as unknown/);
-  assert.match(card.guidance, /continuing a supported route is valid/);
-  assert.match(card.guidance, /Without a material change, continue the authorized slice/);
-  assert.match(card.guidance, /no extra review, measurement or decision payload/);
-  assert.match(card.guidance, /No outcome\/proxy profile has been selected/);
-  assert.match(card.guidance, /decision attachment remains optional/);
+  const guidance = card.guidance as string;
+  assert.match(guidance, /expected accepted-outcome gain/);
+  assert.match(guidance, /remaining horizon/);
+  assert.match(guidance, /full implementation and validation cost/);
+  assert.match(guidance, /including search, confirmation and model\/control overhead/);
+  assert.match(guidance, /meaningful evidence or probe boundary/);
+  assert.match(guidance, /within accepted constraints/);
+  assert.match(guidance, /Keep unknowns as unknown/);
+  assert.match(guidance, /continuing a supported route is valid/);
+  assert.match(guidance, /Without a material change, continue the authorized slice/);
+  assert.match(guidance, /no extra review, measurement or decision payload/);
+  assert.match(guidance, /No outcome\/proxy profile has been selected/);
+  assert.match(guidance, /decision attachment remains optional/);
   assert.ok(!Object.hasOwn(graph, "work_yardsticks"));
-  assert.ok(card.details_command.includes("--todo-id") && card.details_command.includes(todo.todo_id));
+  const detailsCommand = card.details_command as string;
+  assert.ok(detailsCommand.includes("--todo-id") && detailsCommand.includes(todo.todo_id));
   assert.deepEqual(request, original);
   for (const enabled of [false, undefined]) {
     const off = project({...request, yardstick_enabled: enabled}).graph as JsonObject;
@@ -76,14 +82,15 @@ test("initial work measurement feedback preserves linked scopes without choosing
   assert.ok(!Object.hasOwn(scoped, "work_measurements"));
   const shared = project({...request,
     work_todos: [todo, {...todo, todo_id: "todo_shared"}]}).graph as JsonObject;
-  assert.deepEqual(shared.work_measurements.map(row => row.todo_id), ["todo_current", "todo_shared"]);
-  assert.deepEqual(shared.work_measurements[0].measurement_feedback, shared.work_measurements[1].measurement_feedback);
+  const sharedMeasurements = asObjs(shared.work_measurements);
+  assert.deepEqual(sharedMeasurements.map(row => row.todo_id), ["todo_current", "todo_shared"]);
+  assert.deepEqual(sharedMeasurements[0].measurement_feedback, sharedMeasurements[1].measurement_feedback);
   const tied = structuredClone(request);
   tied.projection.findings[1].measurements[0].value = 10;
   const tiedGraph = project(tied).graph as JsonObject;
-  const tie = tiedGraph.work_measurements[0].measurement_feedback.find(row => row.node_id === "shared");
-  assert.equal(tie.best.candidate_ref, "candidate:a");
-  assert.equal(tie.latest.measurement.candidate_ref, "candidate:b");
+  const tie = asObjs(asObjs(tiedGraph.work_measurements)[0].measurement_feedback).find(row => row.node_id === "shared")!;
+  assert.equal(asObj(tie.best).candidate_ref, "candidate:a");
+  assert.equal(asObj(asObj(tie.latest).measurement).candidate_ref, "candidate:b");
   assert.equal(tie.improvement, 0);
   const declared: JsonObject = {...request, result_node: "local", projection: {...request.projection,
     findings: [...request.projection.findings, {finding_id: "declared", node_id: "shared", recorded_order: 8,
@@ -96,7 +103,7 @@ test("initial work measurement feedback preserves linked scopes without choosing
       }}}]}};
   const differentQuestion = project(declared).graph as JsonObject;
   assert.ok(!Object.hasOwn(differentQuestion, "work_measurements"));
-  assert.ok(differentQuestion.measurement_feedback.every(row => row.node_id === "local"));
+  assert.ok(asObjs(differentQuestion.measurement_feedback).every(row => row.node_id === "local"));
 });
 
 test("recent questions use UTC instants, preserve microseconds and retain legacy timestamps", () => {
@@ -111,7 +118,7 @@ test("recent questions use UTC instants, preserve microseconds and retain legacy
       projection: {nodes, findings: [], edges: []}, plan: {}};
     const original = structuredClone(request);
     const result = projectExploreTurnContext(request).graph as JsonObject;
-    assert.deepEqual(result.recent_nodes.map(row => row.node_id), nodes.map(row => row.node_id).reverse());
+    assert.deepEqual(asObjs(result.recent_nodes).map(row => row.node_id), nodes.map(row => row.node_id).reverse());
     assert.deepEqual(request, original);
     assert.equal(projectExploreTurnContext({...request, graph_enabled: false}).graph, null);
   }
@@ -126,17 +133,18 @@ test("next-turn evidence exposes current question state and relation changes inv
       edges: [{from_node: "finite", to_node: "transfer", edge_type: "refutes", summary: "A counterexample."}]},
     plan: {}};
   const first = projectExploreTurnContext(request).graph as JsonObject;
-  assert.equal(first.writeback_results[0].status, "refuted");
-  assert.equal(first.writeback_results[0].question_status, "resolved");
-  assert.equal(first.writeback_results[0].relations[0].to_node, "transfer");
+  const firstWriteback = asObjs(first.writeback_results)[0];
+  assert.equal(firstWriteback.status, "refuted");
+  assert.equal(firstWriteback.question_status, "resolved");
+  assert.equal(asObjs(firstWriteback.relations)[0].to_node, "transfer");
   request.projection.nodes[0].status = "exploring";
   assert.throws(() => projectExploreTurnContext({...request, result_offset: 1,
-    result_revision: first.result_page.revision}), /changed/);
+    result_revision: asObj(first.result_page).revision}), /changed/);
   const reopened = projectExploreTurnContext(request).graph as JsonObject;
-  assert.equal(reopened.writeback_results[0].question_status, "exploring");
+  assert.equal(asObjs(reopened.writeback_results)[0].question_status, "exploring");
   request.projection.edges[0].summary = "A revised applicability condition.";
   assert.throws(() => projectExploreTurnContext({...request, result_offset: 1,
-    result_revision: reopened.result_page.revision}), /changed/);
+    result_revision: asObj(reopened.result_page).revision}), /changed/);
   const off = projectExploreTurnContext({...request, graph_enabled: false});
   assert.equal(off.graph, null);
 });
@@ -163,15 +171,18 @@ for (const includeDigests of [false, true]) {
     };
     const first = projectExploreTurnContext(request);
     const page = projectExploreTurnContext({...request, result_offset: 2,
-      result_revision: (first.graph as JsonObject).result_page.revision});
+      result_revision: asObj(asObj(first.graph).result_page).revision});
     const graph = page.graph as JsonObject;
-    const audit = (page.harness as JsonObject).selected_branches[0].typed_evidence_audit;
-    assert.deepEqual(graph.recent_findings.map((row: JsonObject) => row.finding_id),
+    const audit = asObj(asObjs(asObj(page.harness).selected_branches)[0].typed_evidence_audit);
+    const recentFindings = asObjs(graph.recent_findings);
+    const writebackResults = asObjs(graph.writeback_results);
+    const auditFindings = asObjs(audit.findings);
+    assert.deepEqual(recentFindings.map(row => row.finding_id),
       ["finding-0", "finding-1", "finding-2"]);
-    assert.deepEqual(graph.writeback_results.map((row: JsonObject) => row.finding_id),
+    assert.deepEqual(writebackResults.map(row => row.finding_id),
       ["finding-2", "finding-3"]);
-    assert.equal(audit.findings[0].finding_id, "finding-19");
-    for (const row of [...graph.recent_findings, ...graph.writeback_results, ...audit.findings]) {
+    assert.equal(auditFindings[0].finding_id, "finding-19");
+    for (const row of [...recentFindings, ...writebackResults, ...auditFindings]) {
       const source = findings.find(finding => finding.finding_id === row.finding_id)!;
       if (includeDigests) {
         assert.equal(row.source_sha256,
@@ -183,13 +194,13 @@ for (const includeDigests of [false, true]) {
     // The audit omits this source text; a new read must still bind its revision.
     findings[19].summary += "Additional applicability constraint.";
     const updated = projectExploreTurnContext(request);
-    const updatedFinding = (updated.harness as JsonObject).selected_branches[0].typed_evidence_audit.findings[0];
+    const updatedFinding = asObjs(asObj(asObjs(asObj(updated.harness).selected_branches)[0].typed_evidence_audit).findings)[0];
     if (includeDigests) {
-      assert.notEqual(updatedFinding.source_sha256, audit.findings[0].source_sha256);
+      assert.notEqual(updatedFinding.source_sha256, auditFindings[0].source_sha256);
       assert.equal(updatedFinding.source_sha256,
         createHash("sha256").update(JSON.stringify(findings[19])).digest("hex"));
     } else {
-      assert.deepEqual(updatedFinding, audit.findings[0]);
+      assert.deepEqual(updatedFinding, auditFindings[0]);
     }
   });
 }
@@ -211,15 +222,18 @@ for (const tagged of [false, true]) for (const limit of [3, 4, 20]) {
         typed_evidence_audit: {requested_node_refs: ["question"]}}]}};
     const source = projectExploreTurnContext(request);
     const graph = source.graph as JsonObject, harness = source.harness as JsonObject;
-    assert.ok(harness.comparison_candidates?.length, "measured findings must reach the existing decision cards without an origin tag");
-    const card = harness.comparison_candidates[0];
+    const comparisonCandidates = harness.comparison_candidates as JsonObject[] | undefined;
+    assert.ok(comparisonCandidates?.length, "measured findings must reach the existing decision cards without an origin tag");
+    const card = comparisonCandidates[0];
+    const cardOutcomes = asObjs(card.outcomes);
+    const feedback = asObjs(graph.measurement_feedback)[0];
     // Quantitative feedback still uses all sources, independently of page size.
-    assert.equal(graph.measurement_feedback[0].measured_count, 20);
-    assert.equal(graph.measurement_feedback[0].best.value, 19);
-    assert.equal(graph.measurement_feedback[0].best.candidate_ref, "candidate:scoped-19");
+    assert.equal(feedback.measured_count, 20);
+    assert.equal(asObj(feedback.best).value, 19);
+    assert.equal(asObj(feedback.best).candidate_ref, "candidate:scoped-19");
     // The result page and candidate card must describe the same read scope.
-    assert.equal(graph.writeback_results.length, limit);
-    assert.deepEqual(card.outcomes.map((row: JsonObject) => row.finding_id),
+    assert.equal(asObjs(graph.writeback_results).length, limit);
+    assert.deepEqual(cardOutcomes.map(row => row.finding_id),
       findings.slice(0, limit).map(row => row.finding_id));
     const last = findings[limit - 1];
     const selected = {todo_id: "todo_method", node_id: last.node_id, finding_id: last.finding_id,
@@ -233,15 +247,15 @@ for (const tagged of [false, true]) for (const limit of [3, 4, 20]) {
       {explore_basis: basis}, undefined, ["retain:todo_method"])), /exact scoped result/);
     assert.match(String(strideReviewMismatch(decision, {explore_basis: basis}, undefined, [])), /retained/);
     // Page replay must expose exactly the same choices at ordinary writeback.
-    const page = {revision: graph.result_page.revision, offset: 0, limit};
+    const page = {revision: asObj(graph.result_page).revision, offset: 0, limit};
     const replay = projectExploreTurnContext({...request, review_pages: [page]});
-    assert.deepEqual(replay.review_pages[0].comparison_candidates, harness.comparison_candidates);
+    assert.deepEqual(asObjs(replay.review_pages)[0].comparison_candidates, harness.comparison_candidates);
     const tooMany = {...source, harness: {...harness, comparison_candidates: [
-      {...card, outcomes: Array.from({length: 21}, () => card.outcomes[0])}]}};
+      {...card, outcomes: Array.from({length: 21}, () => cardOutcomes[0])}]}};
     assert.throws(() => projectStrideExploreBasis(tooMany, "research", "worker"), /scoped outcomes/);
     const evidenceOnly = projectExploreTurnContext({...request, harness_gate: {enabled: false}});
     assert.equal(evidenceOnly.harness, null);
-    assert.equal(Object.hasOwn(evidenceOnly.graph, "comparison_candidates"), false);
+    assert.equal(Object.hasOwn(asObj(evidenceOnly.graph), "comparison_candidates"), false);
   });
 }
 
@@ -263,33 +277,34 @@ test("explicit task links outrank an independent planner without hiding scoped c
   const focus = {todo_id: "todo_chosen", focus_todo: {todo_id: "todo_chosen", role: "agent", status: "open",
     claimed_by: "worker", explore_result_node_refs: ["current"]}};
   const chosen = projectExploreTurnContext({...request, ...focus});
-  assert.equal((global.graph as JsonObject).writeback_results[0].finding_id, "other-negative");
-  assert.equal((chosen.graph as JsonObject).writeback_results[0].finding_id, "current-negative");
-  assert.equal((chosen.graph as JsonObject).measurement_feedback[0].node_id, "current");
+  assert.equal(asObjs(asObj(global.graph).writeback_results)[0].finding_id, "other-negative");
+  assert.equal(asObjs(asObj(chosen.graph).writeback_results)[0].finding_id, "current-negative");
+  assert.equal(asObjs(asObj(chosen.graph).measurement_feedback)[0].node_id, "current");
   assert.deepEqual((chosen.harness as JsonObject).selected_branches, (global.harness as JsonObject).selected_branches);
   assert.deepEqual(chosen.boundary, global.boundary, "read focus grants no execution or selection authority");
   const graph = chosen.graph as JsonObject;
-  assert.equal(graph.result_page.total, findings.length);
-  assert.ok(graph.result_page.next_command.includes("--todo-id"));
-  assert.ok(graph.result_page.next_command.includes("todo_chosen"));
+  const resultPage = asObj(graph.result_page);
+  assert.equal(resultPage.total, findings.length);
+  assert.ok((resultPage.next_command as string).includes("--todo-id"));
+  assert.ok((resultPage.next_command as string).includes("todo_chosen"));
   const second = projectExploreTurnContext({...request, ...focus, result_offset: 1,
-    result_revision: graph.result_page.revision});
-  assert.equal((second.graph as JsonObject).writeback_results[0].finding_id, "current-new");
+    result_revision: resultPage.revision});
+  assert.equal(asObjs(asObj(second.graph).writeback_results)[0].finding_id, "current-new");
   const all = projectExploreTurnContext({...request, ...focus, result_limit: 20}).graph as JsonObject;
-  assert.deepEqual(new Set(all.writeback_results.map((row: JsonObject) => row.finding_id)),
+  assert.deepEqual(new Set(asObjs(all.writeback_results).map(row => row.finding_id)),
     new Set(findings.map(row => row.finding_id)), "other findings remain available");
   const source = {...chosen, graph: all};
   const basis = projectStrideExploreBasis(source, "research", "worker")!;
   const decision = {explore_review: {revision: basis.revision,
     disposition: "used", considered_refs: ["current-negative"]}};
   assert.equal(strideReviewMismatch(decision, {explore_basis: basis}), null);
-  const page = {revision: graph.result_page.revision, offset: 1, limit: 1, todo_id: "todo_chosen"};
-  assert.deepEqual(projectExploreTurnContext({...request, ...focus, review_pages: [page]}).review_pages[0].finding_refs,
+  const page = {revision: resultPage.revision, offset: 1, limit: 1, todo_id: "todo_chosen"};
+  assert.deepEqual(asObjs(projectExploreTurnContext({...request, ...focus, review_pages: [page]}).review_pages)[0].finding_refs,
     ["current-new"]);
   assert.deepEqual(projectExploreTurnContext({...request, review_pages: [page]}).review_pages, []);
   assert.throws(() => projectExploreTurnContext({...request, ...focus, focus_todo: {
     ...focus.focus_todo, explore_result_node_refs: ["other"]}, result_offset: 1,
-    result_revision: graph.result_page.revision}), /changed/);
+    result_revision: resultPage.revision}), /changed/);
 });
 
 test("task focus rejects missing, foreign and terminal sources and is inert when Explore is off", () => {
@@ -327,17 +342,17 @@ for (const counterexample of [false, true]) {
           typed_evidence_audit: {requested_node_refs: plannedRefs}}]}};
         const first = projectExploreTurnContext(params);
         const all = projectExploreTurnContext({...params, result_limit: 20});
-        const values = (graph: JsonObject) => graph[field].map((row: JsonObject) =>
+        const values = (graph: JsonObject) => asObjs(graph[field]).map(row =>
           field === "measurement_feedback" ? row.node_id : row.finding_id);
         assert.deepEqual(values(first.graph as JsonObject), expected.slice(0, 1));
         assert.deepEqual(values(all.graph as JsonObject), expected);
         assert.deepEqual((first.harness as JsonObject).selected_branches,
           (projectExploreTurnContext({...params, todo_id: null}).harness as JsonObject).selected_branches);
         if (field === "writeback_results") {
-          const page = {todo_id: request.todo_id, revision: (first.graph as JsonObject).result_page.revision,
+          const page = {todo_id: request.todo_id, revision: asObj(asObj(first.graph).result_page).revision,
             offset: 1, limit: 1};
           const replay = projectExploreTurnContext({...params, review_pages: [page]});
-          assert.deepEqual(replay.review_pages[0].finding_refs, expected.slice(1, 2));
+          assert.deepEqual(asObjs(replay.review_pages)[0].finding_refs, expected.slice(1, 2));
         }
       }
     });

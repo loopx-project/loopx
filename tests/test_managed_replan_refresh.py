@@ -86,6 +86,23 @@ def test_replan_hints_stay_with_the_original_member_and_obligation(monkeypatch):
         facts[field] = "unrelated"
         assert governance_replan_context(host, actor, authority) == {}
         facts[field] = original
+    # Keep member-specific hints even when the exact staged reader carries the history.
+    pointer = "/autonomous_replan_obligation/replan_context"
+    managed = {**actor, "schema_version": "loopx_managed_session_actor_v0"}
+    entry = {"context_read": packet["review"]}
+    detail = {"replan_action_packet": packet, "offloaded_pointers": [pointer]}
+    authority["_model_input"] = {"detail_ref": detail, "task_context": {"autonomous_replan_obligation": entry}}
+    facts.update(evidence=[{"evidence_ref": "one"}], decision_followthrough={"observations": ["one"]})
+    projected = governance_replan_context(host, managed, authority)
+    assert set(projected) == {"review"}
+    assert projected["review"]["recent_evidence"] == facts["evidence"]
+    assert "decision_followthrough" not in projected["review"]
+    assert set(governance_replan_context(host, actor, authority)) == {"review", "writeback"}
+    detail["offloaded_pointers"] = []
+    assert set(governance_replan_context(host, managed, authority)) == {"review", "writeback"}
+    detail["offloaded_pointers"] = [pointer]
+    entry["context_read"] = "other"
+    assert set(governance_replan_context(host, managed, authority)) == {"review", "writeback"}
     packet["writeback"] = packet["review"]
     assert set(governance_replan_context(host, actor, authority)) == {"review"}
     assert governance_replan_context(host, {**actor, "agent_id": " "}, authority) == {}
@@ -300,6 +317,8 @@ def test_automatic_review_refreshes_changed_evidence_once(
             reads = opening["detail_ref"]["replan_action_packet"]
             assert "--replan-stage review" in reads["review"]
             assert "--replan-stage writeback" in reads["writeback"]
+            assert "before reading detail_ref.replan_action_packet.writeback" in text
+            assert "writeback before deciding" not in text
         prompt = text.split("Steward governance replan context (data):\n", 1)[1]
         context, _ = json.JSONDecoder().raw_decode(prompt)
         calls.append(context)

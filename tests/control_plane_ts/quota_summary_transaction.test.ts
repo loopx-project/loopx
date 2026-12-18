@@ -30,6 +30,21 @@ function restored(wire: JsonObject, source: JsonObject): JsonObject {
   return result;
 }
 
+test("bound work uses the full executable lane and cannot borrow a visible sibling", () => {
+  const plan = planning();
+  const rows = Array.from({length: 10}, (_, i) => ({todo_id: `todo_${i}`}));
+  const lanes = plan.lanes as JsonObject;
+  lanes.display_open_items = rows;
+  lanes.executable_items = rows.slice(1);
+  const read = (bound?: string) => restored(composeQuotaSummary(
+    request({}, {bound_work_todo_id: bound}), plan), {});
+  assert.equal(read().runnable_bound_todo_id, undefined);
+  assert.equal(read("todo_0").runnable_bound_todo_id, undefined);
+  const last = read("todo_9");
+  assert.deepEqual(last.executable_backlog_items, rows.slice(1, 9));
+  assert.equal(last.runnable_bound_todo_id, "todo_9");
+});
+
 test("source metadata and selected Vision proofs use references; planning counts remain normalized", () => {
   const source = {total_count: 17, done_count: 2, goal_acceptance_contract: {ratio: 0},
     vision_wait_states: [{agent_id: "agent-b"}, {agent_id: "agent-a", evidence: {revision: 3}}]};
