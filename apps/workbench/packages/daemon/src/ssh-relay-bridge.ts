@@ -31,7 +31,8 @@ export type SshProbeFailure =
   | SshTunnelFailure
   | 'loopx_missing'
   | 'node_too_old'
-  | 'workbench_missing';
+  | 'workbench_missing'
+  | 'unsupported_env_file';
 
 export interface HostSshBridge {
   alias: string;
@@ -349,9 +350,151 @@ const REMOTE_PROBE_SCRIPT = [
   'fi',
 ].join('\n');
 
+// Node snippet executed inside REMOTE_BOOTSTRAP_SCRIPT (keep free of single quotes so sh -c / ssh
+// single-quoting passes it verbatim without interpolation). Resolves state_dir and saved launch.json
+// envFile using the exact precedence of loopx/control_plane/runtime/workbench.ts:prepareLaunch,
+// updates the active env file atomically (0600) only inside allowed LoopX config/state bounds, and
+// fails closed with structured JSON before modifying files or stopping/starting the remote instance.
+const REMOTE_BOOTSTRAP_ENV_JS = [
+  'const fs = require("node:fs");',
+  'const os = require("node:os");',
+  'const path = require("node:path");',
+  'const crypto = require("node:crypto");',
+  'const fail = (code, error) => {',
+  '  process.stdout.write(JSON.stringify({ ok: false, error_code: code, error }) + "\\n");',
+  '  process.exit(2);',
+  '};',
+  'const stdinLines = fs.readFileSync(0, "utf8").split(/\\r?\\n/);',
+  'const hubUrl = stdinLines[0] || "";',
+  'const hubToken = stdinLines[1] || "";',
+  'if (!hubUrl || !hubToken || /[\\r\\n\\0]/.test(hubUrl) || /[\\r\\n\\0]/.test(hubToken)) {',
+  '  fail("ssh_failed", "missing hub credentials on stdin");',
+  '}',
+  'const xdgState = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state");',
+  'const primaryState = path.join(xdgState, "loopx-workbench");',
+  'const legacyState = path.join(xdgState, "loochat-workbench");',
+  'const defaultState = !fs.existsSync(primaryState) && fs.existsSync(legacyState) ? legacyState : primaryState;',
+  'const stateDir = path.resolve(process.env.WORKBENCH_STATE_DIR || defaultState);',
+  'const savedPath = path.join(stateDir, "launch.json");',
+  'let savedEnvFile = "";',
+  'let hasLaunch = false;',
+  'try {',
+  '  fs.lstatSync(savedPath);',
+  '  hasLaunch = true;',
+  '} catch (err) {',
+  '  if (!err || err.code !== "ENOENT") {',
+  '    fail("invalid_launch_config", "Remote launch.json could not be inspected; no files or running services were changed.");',
+  '  }',
+  '}',
+  'if (hasLaunch) {',
+  '  let parsed;',
+  '  try {',
+  '    parsed = JSON.parse(fs.readFileSync(savedPath, "utf8"));',
+  '  } catch {',
+  '    fail("invalid_launch_config", "Remote launch.json is unreadable or malformed; no files or running services were changed.");',
+  '  }',
+  '  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {',
+  '    fail("invalid_launch_config", "Remote launch.json is malformed; no files or running services were changed.");',
+  '  }',
+  '  if (parsed.envFile !== undefined && parsed.envFile !== null && parsed.envFile !== "") {',
+  '    if (typeof parsed.envFile !== "string" || !parsed.envFile.trim() || /[\\r\\n\\0]/.test(parsed.envFile)) {',
+  '      fail("unsupported_env_file", "Remote launch.json specifies an invalid envFile path; no files or running services were changed.");',
+  '    }',
+  '    savedEnvFile = parsed.envFile;',
+  '  }',
+  '}',
+  'const defaultEnvFile = path.resolve(path.join(stateDir, ".env"));',
+  'const targetEnvFile = path.resolve(savedEnvFile || defaultEnvFile);',
+  'let isCustomEnv = targetEnvFile !== defaultEnvFile;',
+  'if (isCustomEnv && fs.existsSync(stateDir)) {',
+  '  try {',
+  '    const stateRealCheck = fs.realpathSync(stateDir);',
+  '    const targetParent = path.dirname(targetEnvFile);',
+  '    if (fs.existsSync(targetParent) && fs.realpathSync(targetParent) === stateRealCheck && path.basename(targetEnvFile) === ".env") {',
+  '      isCustomEnv = false;',
+  '    }',
+  '  } catch {}',
+  '}',
+  'if (!isCustomEnv) {',
+  '  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });',
+  '  try { fs.chmodSync(stateDir, 0o700); } catch {}',
+  '} else if (!fs.existsSync(stateDir)) {',
+  '  fail("unsupported_env_file", "Remote state directory does not exist for saved custom envFile; no files or running services were changed.");',
+  '}',
+  'const stateReal = fs.realpathSync(stateDir);',
+  'const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");',
+  'const allowedRoots = [stateReal];',
+  'for (const candidate of [',
+  '  path.join(xdgConfig, "loopx-workbench"),',
+  '  path.join(xdgConfig, "loopx"),',
+  '  primaryState,',
+  '  legacyState,',
+  ']) {',
+  '  try {',
+  '    if (fs.existsSync(candidate)) allowedRoots.push(fs.realpathSync(candidate));',
+  '  } catch {}',
+  '}',
+  'const within = (p, root) => p === root || p.startsWith(root + path.sep);',
+  'const inBounds = (p) => allowedRoots.some((root) => within(p, root));',
+  'if (isCustomEnv) {',
+  '  let st;',
+  '  try {',
+  '    st = fs.lstatSync(targetEnvFile);',
+  '  } catch {',
+  '    fail("unsupported_env_file", "Saved custom --env-file does not exist on the remote host; no files or running services were changed.");',
+  '  }',
+  '  if (st.isSymbolicLink() || !st.isFile()) {',
+  '    fail("unsupported_env_file", "Saved custom --env-file must be a regular non-symlink file; no files or running services were changed.");',
+  '  }',
+  '  const realTarget = fs.realpathSync(targetEnvFile);',
+  '  const realParent = fs.realpathSync(path.dirname(targetEnvFile));',
+  '  if (!inBounds(realTarget) || !inBounds(realParent)) {',
+  '    fail("unsupported_env_file", "Remote instance uses a custom --env-file outside LoopX config bounds; update that file manually or restart with the default state env file before joining via SSH.");',
+  '  }',
+  '} else if (fs.existsSync(targetEnvFile)) {',
+  '  const st = fs.lstatSync(targetEnvFile);',
+  '  if (st.isSymbolicLink() || !st.isFile()) {',
+  '    fail("unsupported_env_file", "Remote default .env must be a regular non-symlink file; no files or running services were changed.");',
+  '  }',
+  '  if (!within(fs.realpathSync(targetEnvFile), stateReal)) {',
+  '    fail("unsupported_env_file", "Remote default .env resolves outside the state directory; no files or running services were changed.");',
+  '  }',
+  '}',
+  'const stripKey = /^\\s*(?:export\\s+)?(LOOPX_WORKBENCH_HUB_URL|LOOPX_WORKBENCH_HUB_TOKEN|LOOCHAT_HUB_URL|LOOCHAT_HUB_TOKEN|CALLI_HUB_URL|CALLI_HUB_TOKEN)\\s*=/;',
+  'const tokenKey = /^\\s*(?:export\\s+)?(LOOPX_WORKBENCH_TOKEN|LOOCHAT_TOKEN|CALLI_TOKEN)\\s*=\\s*\\S/;',
+  'const kept = [];',
+  'let hasWbToken = false;',
+  'if (fs.existsSync(targetEnvFile)) {',
+  '  const existing = fs.readFileSync(targetEnvFile, "utf8");',
+  '  const lines = existing.split(/\\r?\\n/);',
+  '  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();',
+  '  for (const line of lines) {',
+  '    if (stripKey.test(line)) continue;',
+  '    if (tokenKey.test(line)) hasWbToken = true;',
+  '    kept.push(line);',
+  '  }',
+  '}',
+  'if (!hasWbToken) {',
+  '  kept.push("LOOPX_WORKBENCH_TOKEN=" + crypto.randomBytes(24).toString("hex"));',
+  '}',
+  'kept.push("LOOPX_WORKBENCH_HUB_URL=" + hubUrl);',
+  'kept.push("LOOPX_WORKBENCH_HUB_TOKEN=" + hubToken);',
+  'const tmpFile = path.join(path.dirname(targetEnvFile), ".env.ssh-join." + process.pid + "." + crypto.randomBytes(6).toString("hex") + ".tmp");',
+  'try {',
+  '  fs.writeFileSync(tmpFile, kept.join("\\n") + "\\n", { mode: 0o600, flag: "wx" });',
+  '  fs.chmodSync(tmpFile, 0o600);',
+  '  fs.renameSync(tmpFile, targetEnvFile);',
+  '} catch (err) {',
+  '  try { fs.rmSync(tmpFile, { force: true }); } catch {}',
+  '  fail("ssh_failed", "Failed to write remote env file: " + (err && err.message ? err.message : String(err)));',
+  '}',
+  'process.stdout.write(stateDir + "\\n");',
+].join('\n');
+
 // Secure remote bootstrap script: reads HUB_URL and HUB_TOKEN from stdin (never argv),
-// preserves existing .env settings with mode 0600, ensures LOOPX_WORKBENCH_TOKEN exists,
-// and starts/restarts `loopx workbench start --with-core`.
+// resolves saved launch.json envFile consistently with loopx/control_plane/runtime/workbench.ts,
+// preserves existing settings with mode 0600, rejects unsupported custom paths before changing
+// files or stopping the remote instance, and starts/restarts `loopx workbench start --with-core`.
 const REMOTE_BOOTSTRAP_SCRIPT = [
   'set -eu',
   'umask 077',
@@ -362,37 +505,11 @@ const REMOTE_BOOTSTRAP_SCRIPT = [
   '  done',
   'fi',
   'export PATH',
-  'IFS= read -r HUB_URL',
-  'IFS= read -r HUB_TOKEN',
-  '[ -n "$HUB_URL" ] && [ -n "$HUB_TOKEN" ] || { echo "missing hub credentials on stdin" >&2; exit 2; }',
   'bin="$HOME/.local/bin/loopx"',
   '[ -x "$bin" ] || bin="$(command -v loopx 2>/dev/null || true)"',
   '[ -n "$bin" ] || { echo "loopx not found on remote" >&2; exit 127; }',
-  'state_dir="${WORKBENCH_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/loopx-workbench}"',
-  'mkdir -p "$state_dir"',
-  'chmod 700 "$state_dir" 2>/dev/null || true',
-  'env_file="$state_dir/.env"',
-  'tmp_file="$state_dir/.env.ssh-join.$$"',
-  'has_wb_token=0',
-  'if [ -f "$env_file" ]; then',
-  '  while IFS= read -r line || [ -n "$line" ]; do',
-  '    case "$line" in',
-  '      LOOPX_WORKBENCH_HUB_URL=*|LOOPX_WORKBENCH_HUB_TOKEN=*|LOOCHAT_HUB_URL=*|LOOCHAT_HUB_TOKEN=*|CALLI_HUB_URL=*|CALLI_HUB_TOKEN=*) continue ;;',
-  '      LOOPX_WORKBENCH_TOKEN=*) has_wb_token=1 ;;',
-  '    esac',
-  '    printf "%s\\n" "$line"',
-  '  done < "$env_file" > "$tmp_file"',
-  'else',
-  '  : > "$tmp_file"',
-  'fi',
-  'if [ "$has_wb_token" -eq 0 ]; then',
-  '  wb_tok="$(node -e "console.log(require(\'node:crypto\').randomBytes(24).toString(\'hex\'))" 2>/dev/null || openssl rand -hex 24)"',
-  '  printf "LOOPX_WORKBENCH_TOKEN=%s\\n" "$wb_tok" >> "$tmp_file"',
-  'fi',
-  'printf "LOOPX_WORKBENCH_HUB_URL=%s\\n" "$HUB_URL" >> "$tmp_file"',
-  'printf "LOOPX_WORKBENCH_HUB_TOKEN=%s\\n" "$HUB_TOKEN" >> "$tmp_file"',
-  'chmod 600 "$tmp_file"',
-  'mv "$tmp_file" "$env_file"',
+  'command -v node >/dev/null 2>&1 || { printf "%s\\n" \'{"ok":false,"error_code":"node_too_old","error":"Node.js 24.21.0 or newer is required on remote."}\'; exit 2; }',
+  `state_dir="$(node -e '${REMOTE_BOOTSTRAP_ENV_JS}')" || { status=$?; [ -n "\${state_dir:-}" ] && printf "%s\\n" "$state_dir"; exit "$status"; }`,
   '"$bin" workbench stop --state-dir "$state_dir" >/dev/null 2>&1 || true',
   '"$bin" workbench start --with-core --state-dir "$state_dir" --format json',
 ].join('\n');
@@ -524,7 +641,7 @@ export async function probeRemoteSshHost(
         details,
       };
     }
-    if (wbError.toLowerCase().includes('node.js 24.21.0')) {
+    if (!wbCode && wbError.toLowerCase().includes('node.js 24.21.0')) {
       return {
         alias,
         ok: false,
@@ -534,7 +651,7 @@ export async function probeRemoteSshHost(
         details,
       };
     }
-    if (wbError.toLowerCase().includes('workbench')) {
+    if (!wbCode && wbError.toLowerCase().includes('workbench')) {
       return {
         alias,
         ok: false,
@@ -609,6 +726,10 @@ export async function bootstrapRemoteWorkbenchOverSsh(
     } else if (structuredFailure === 'node_too_old') {
       err.sshCode = 'node_too_old';
       err.remediationCommand = NODE_UPGRADE_COMMAND;
+    } else if (parsedCode === 'unsupported_env_file') {
+      err.sshCode = 'unsupported_env_file';
+    } else if (parsedCode) {
+      err.sshCode = classifySshFailure(result.stderr, result.code);
     } else if (result.code === 127 || lower.includes('loopx not found')) {
       err.sshCode = 'loopx_missing';
       err.remediationCommand = LOOPX_INSTALL_COMMAND;

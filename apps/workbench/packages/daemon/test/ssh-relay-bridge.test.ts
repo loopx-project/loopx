@@ -1,14 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import type { ChildProcess } from 'node:child_process';
+import { spawnSync, type ChildProcess } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { HostRegistry } from '../src/hosts.js';
 import { HttpError } from '../src/errors.js';
 import {
+  bootstrapRemoteWorkbenchOverSsh,
   classifySshFailure,
   isSupportedNode,
   listConfiguredSshHosts,
@@ -737,6 +739,232 @@ test('failed local save after remote bootstrap keeps existing state intact, stop
     ws?.close();
     server.close();
     hosts.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('REMOTE_BOOTSTRAP_SCRIPT updates active envFile (default and saved custom) for prepareLaunch while preserving port, and fails closed on unsupported paths', async () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../..');
+  const { prepareLaunch } = await import(resolve(repoRoot, 'loopx/control_plane/runtime/workbench.ts'));
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-bootstrap-env-'));
+
+  // Minimal self-contained Workbench app stub so prepareLaunch runs without requiring dist/ prebuild.
+  const stubApp = join(root, 'stub-app');
+  mkdirSync(join(stubApp, 'packages/daemon/dist'), { recursive: true });
+  mkdirSync(join(stubApp, 'packages/web/dist'), { recursive: true });
+  mkdirSync(join(stubApp, 'node_modules'), { recursive: true });
+  writeFileSync(join(stubApp, 'packages/daemon/package.json'), '{}\n', 'utf8');
+  writeFileSync(join(stubApp, 'packages/daemon/dist/index.js'), 'export {};\n', 'utf8');
+  writeFileSync(
+    join(stubApp, 'packages/daemon/dist/workbench-lifecycle.js'),
+    'export const configuredOarSessionOwner = () => "core";\n',
+    'utf8',
+  );
+  writeFileSync(join(stubApp, 'packages/daemon/dist/config.js'), 'export const adoptLegacyEnv = () => {};\n', 'utf8');
+  writeFileSync(join(stubApp, 'packages/web/dist/index.html'), '<!doctype html>\n', 'utf8');
+
+  const fakeHome = join(root, 'home');
+  const fakeBinDir = join(fakeHome, '.local/bin');
+  const callsLog = join(root, 'loopx-calls.log');
+  mkdirSync(fakeBinDir, { recursive: true });
+  const fakeLoopx = join(fakeBinDir, 'loopx');
+  writeFileSync(
+    fakeLoopx,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> ${JSON.stringify(callsLog)}`,
+      'printf \'{"ok":true,"state":"running"}\\n\'',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  chmodSync(fakeLoopx, 0o755);
+
+  const runLocalBootstrap = (envOverrides: Record<string, string>) => async (
+    _cmd: string,
+    args: string[],
+    opts?: { input?: string },
+  ): Promise<SshCommandResult> => {
+    const script = args[args.length - 1];
+    const res = spawnSync('/bin/sh', ['-c', script], {
+      input: opts?.input ?? '',
+      encoding: 'utf8',
+      env: {
+        PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        XDG_CONFIG_HOME: join(fakeHome, '.config'),
+        XDG_STATE_HOME: join(fakeHome, '.local/state'),
+        ...envOverrides,
+      },
+    });
+    return {
+      code: res.status ?? 1,
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+    };
+  };
+
+  const readCalls = () => (existsSync(callsLog) ? readFileSync(callsLog, 'utf8').trim().split('\n').filter(Boolean) : []);
+  const clearCalls = () => { if (existsSync(callsLog)) rmSync(callsLog); };
+
+  try {
+    // 1. Default .env: preserves port 11234 and loads new Hub URL & join token in prepareLaunch.
+    const defaultState = join(root, 'state-default');
+    mkdirSync(defaultState, { recursive: true });
+    writeFileSync(
+      join(defaultState, '.env'),
+      'LOOPX_WORKBENCH_TOKEN=existing-wb-tok\nLOOPX_WORKBENCH_PORT=11234\n',
+      { mode: 0o600 },
+    );
+    clearCalls();
+    const defaultRes = await bootstrapRemoteWorkbenchOverSsh(
+      { alias: 'devbox', remotePort: 18796, joinToken: 'devbox.tok-default' },
+      { runCommand: runLocalBootstrap({ WORKBENCH_STATE_DIR: defaultState }) },
+    );
+    assert.equal(defaultRes.ok, true);
+    assert.equal(statSync(join(defaultState, '.env')).mode & 0o777, 0o600);
+    assert.equal(readCalls().length, 2);
+    assert.ok(readCalls()[0].startsWith('workbench stop --state-dir '));
+    assert.ok(readCalls()[1].startsWith('workbench start --with-core --state-dir '));
+    const defaultLaunch = await prepareLaunch(defaultState, {
+      action: 'start',
+      appDir: stubApp,
+      sourceRoot: repoRoot,
+    }, false);
+    assert.equal(defaultLaunch.port, 11234);
+    assert.equal(defaultLaunch.env.LOOPX_WORKBENCH_HUB_URL, 'http://127.0.0.1:18796');
+    assert.equal(defaultLaunch.env.LOOPX_WORKBENCH_HUB_TOKEN, 'devbox.tok-default');
+    assert.equal(defaultLaunch.env.LOOPX_WORKBENCH_TOKEN, 'existing-wb-tok');
+
+    // 2. Saved launch.json custom envFile inside state dir (other.env): updates other.env,
+    // does not write default .env, preserves port 11234, and prepareLaunch loads Hub credentials.
+    const customState = join(root, 'state-custom');
+    mkdirSync(customState, { recursive: true });
+    const otherEnv = join(customState, 'other.env');
+    writeFileSync(otherEnv, 'LOOPX_WORKBENCH_TOKEN=custom-wb-tok\nLOOPX_WORKBENCH_PORT=11234\n', { mode: 0o600 });
+    writeFileSync(
+      join(customState, 'launch.json'),
+      JSON.stringify({ envFile: otherEnv, port: 11234 }) + '\n',
+      { mode: 0o600 },
+    );
+    clearCalls();
+    const customRes = await bootstrapRemoteWorkbenchOverSsh(
+      { alias: 'devbox', remotePort: 18797, joinToken: 'devbox.tok-custom' },
+      { runCommand: runLocalBootstrap({ WORKBENCH_STATE_DIR: customState }) },
+    );
+    assert.equal(customRes.ok, true);
+    assert.equal(existsSync(join(customState, '.env')), false);
+    assert.equal(statSync(otherEnv).mode & 0o777, 0o600);
+    const customLaunch = await prepareLaunch(customState, {
+      action: 'start',
+      appDir: stubApp,
+      sourceRoot: repoRoot,
+    }, false);
+    assert.equal(realpathSync(customLaunch.envFile), realpathSync(otherEnv));
+    assert.equal(customLaunch.port, 11234);
+    assert.equal(customLaunch.env.LOOPX_WORKBENCH_HUB_URL, 'http://127.0.0.1:18797');
+    assert.equal(customLaunch.env.LOOPX_WORKBENCH_HUB_TOKEN, 'devbox.tok-custom');
+    assert.equal(customLaunch.env.LOOPX_WORKBENCH_TOKEN, 'custom-wb-tok');
+
+    // 3. Saved launch.json custom envFile inside XDG_CONFIG_HOME/loopx-workbench: allowed and loaded.
+    const xdgConfigState = join(root, 'state-xdg');
+    const xdgConfigWbDir = join(fakeHome, '.config/loopx-workbench');
+    mkdirSync(xdgConfigState, { recursive: true });
+    mkdirSync(xdgConfigWbDir, { recursive: true });
+    const configEnv = join(xdgConfigWbDir, 'remote.env');
+    writeFileSync(configEnv, 'LOOPX_WORKBENCH_TOKEN=xdg-wb-tok\nLOOPX_WORKBENCH_PORT=11235\n', { mode: 0o600 });
+    writeFileSync(
+      join(xdgConfigState, 'launch.json'),
+      JSON.stringify({ envFile: configEnv, port: 11235 }) + '\n',
+      { mode: 0o600 },
+    );
+    clearCalls();
+    const xdgRes = await bootstrapRemoteWorkbenchOverSsh(
+      { alias: 'devbox', remotePort: 18798, joinToken: 'devbox.tok-xdg' },
+      { runCommand: runLocalBootstrap({ WORKBENCH_STATE_DIR: xdgConfigState }) },
+    );
+    assert.equal(xdgRes.ok, true);
+    const xdgLaunch = await prepareLaunch(xdgConfigState, {
+      action: 'start',
+      appDir: stubApp,
+      sourceRoot: repoRoot,
+    }, false);
+    assert.equal(realpathSync(xdgLaunch.envFile), realpathSync(configEnv));
+    assert.equal(xdgLaunch.port, 11235);
+    assert.equal(xdgLaunch.env.LOOPX_WORKBENCH_HUB_URL, 'http://127.0.0.1:18798');
+    assert.equal(xdgLaunch.env.LOOPX_WORKBENCH_HUB_TOKEN, 'devbox.tok-xdg');
+
+    // 4. Unsupported custom envFile OUTSIDE LoopX config bounds: rejected BEFORE writing any file
+    // and BEFORE calling workbench stop/start, without misclassifying as workbench_missing.
+    const outsideState = join(root, 'state-outside');
+    const outsideDir = join(root, 'outside');
+    mkdirSync(outsideState, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideEnv = join(outsideDir, 'other.env');
+    const outsideOriginal = 'LOOPX_WORKBENCH_PORT=11234\n';
+    writeFileSync(outsideEnv, outsideOriginal, { mode: 0o600 });
+    writeFileSync(
+      join(outsideState, 'launch.json'),
+      JSON.stringify({ envFile: outsideEnv, port: 11234 }) + '\n',
+      { mode: 0o600 },
+    );
+    clearCalls();
+    await assert.rejects(
+      bootstrapRemoteWorkbenchOverSsh(
+        { alias: 'devbox', remotePort: 18799, joinToken: 'devbox.tok-outside' },
+        { runCommand: runLocalBootstrap({ WORKBENCH_STATE_DIR: outsideState }) },
+      ),
+      (err: unknown) => {
+        const bootErr = err as Error & { sshCode?: string; remediationCommand?: string };
+        return bootErr.sshCode === 'unsupported_env_file'
+          && bootErr.remediationCommand === undefined
+          && /custom --env-file outside LoopX config bounds/i.test(bootErr.message);
+      },
+    );
+    assert.deepEqual(readCalls(), []);
+    assert.equal(readFileSync(outsideEnv, 'utf8'), outsideOriginal);
+    assert.equal(existsSync(join(outsideState, '.env')), false);
+
+    // 5. Symlink envFile inside stateDir escaping to outside file: also rejected before mutation/stop.
+    const symlinkState = join(root, 'state-symlink');
+    mkdirSync(symlinkState, { recursive: true });
+    const symlinkEnv = join(symlinkState, 'link.env');
+    symlinkSync(outsideEnv, symlinkEnv);
+    writeFileSync(
+      join(symlinkState, 'launch.json'),
+      JSON.stringify({ envFile: symlinkEnv, port: 11234 }) + '\n',
+      { mode: 0o600 },
+    );
+    clearCalls();
+    await assert.rejects(
+      bootstrapRemoteWorkbenchOverSsh(
+        { alias: 'devbox', remotePort: 18800, joinToken: 'devbox.tok-symlink' },
+        { runCommand: runLocalBootstrap({ WORKBENCH_STATE_DIR: symlinkState }) },
+      ),
+      (err: unknown) => (err as Error & { sshCode?: string }).sshCode === 'unsupported_env_file',
+    );
+    assert.deepEqual(readCalls(), []);
+    assert.equal(readFileSync(outsideEnv, 'utf8'), outsideOriginal);
+
+    // 6. Malformed launch.json: fails closed before modifying files or stopping/starting.
+    const brokenState = join(root, 'state-broken');
+    mkdirSync(brokenState, { recursive: true });
+    writeFileSync(join(brokenState, 'launch.json'), '{not-json', { mode: 0o600 });
+    clearCalls();
+    await assert.rejects(
+      bootstrapRemoteWorkbenchOverSsh(
+        { alias: 'devbox', remotePort: 18801, joinToken: 'devbox.tok-broken' },
+        { runCommand: runLocalBootstrap({ WORKBENCH_STATE_DIR: brokenState }) },
+      ),
+      (err: unknown) => {
+        const bootErr = err as Error & { sshCode?: string; remediationCommand?: string };
+        return bootErr.sshCode === 'ssh_failed'
+          && bootErr.remediationCommand === undefined
+          && /launch\.json/i.test(bootErr.message);
+      },
+    );
+    assert.deepEqual(readCalls(), []);
+    assert.equal(existsSync(join(brokenState, '.env')), false);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
