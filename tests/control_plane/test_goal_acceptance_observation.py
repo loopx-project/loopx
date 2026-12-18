@@ -848,3 +848,85 @@ def test_tree_guidance_observations_preserve_budget_dispositions_and_noise_abba(
         assert "sample-2" in mixed_gap["resolution_hint"]
         assert "b-flat-1, b-flat-2" in mixed_gap["resolution_hint"]
         assert "sample-1" not in mixed_gap["resolution_hint"]
+
+
+def test_attach_goal_projections_use_o1_batch_rpc_across_many_goals(monkeypatch):
+    from loopx.control_plane.goals import acceptance_observation, artifact_lifecycle
+
+    obs_calls: list[tuple[str, str, int]] = []
+    lc_calls: list[tuple[str, str, int]] = []
+    real_obs_rpc = acceptance_observation.effect_runtime_projection_result
+    real_lc_rpc = artifact_lifecycle.effect_runtime_projection_result
+
+    def spy_obs_rpc(method: str, params: dict) -> object:
+        obs_calls.append(
+            (method, str(params.get("operation")), len(params.get("goals", [])))
+        )
+        return real_obs_rpc(method, params)
+
+    def spy_lc_rpc(method: str, params: dict) -> object:
+        lc_calls.append(
+            (method, str(params.get("operation")), len(params.get("goals", [])))
+        )
+        return real_lc_rpc(method, params)
+
+    monkeypatch.setattr(
+        acceptance_observation, "effect_runtime_projection_result", spy_obs_rpc
+    )
+    monkeypatch.setattr(
+        artifact_lifecycle, "effect_runtime_projection_result", spy_lc_rpc
+    )
+
+    for goal_count in (1, 12):
+        obs_calls.clear()
+        lc_calls.clear()
+        goals = [
+            {
+                "id": f"goal-{index}",
+                "status": "active",
+                "latest_runs": [
+                    {
+                        **vision_run(f"agent-{index}"),
+                        "goal_id": f"goal-{index}",
+                        "delivery_outcome": "outcome_progress",
+                    }
+                ],
+            }
+            for index in range(goal_count)
+        ]
+        payload = {
+            "run_history": {"goals": [{"id": g["id"], "latest_runs": []} for g in goals]},
+            "attention_queue": {
+                "items": [
+                    {
+                        "goal_id": g["id"],
+                        "agent_todos": {"open_count": 0},
+                        "user_todos": {"gate_open_items": []},
+                    }
+                    for g in goals
+                ]
+            },
+        }
+        history = {"goals": goals}
+
+        acceptance_observation.attach_goal_acceptance_observations(
+            payload, history=history
+        )
+        assert obs_calls == [
+            ("goal.acceptance_observation.project", "project_batch", goal_count)
+        ]
+        assert lc_calls == []
+
+        obs_calls.clear()
+        artifact_lifecycle.attach_goal_artifact_lifecycle_projections(
+            payload, history=history
+        )
+        # Artifact lifecycle composes acceptance observation in-process inside TS.
+        assert obs_calls == []
+        assert lc_calls == [
+            ("goal.artifact_lifecycle.project", "project_batch", goal_count)
+        ]
+        for index, projected in enumerate(payload["run_history"]["goals"]):
+            assert projected["acceptance_observation"]["goal_id"] == f"goal-{index}"
+            assert projected["artifact_lifecycle"]["goal_id"] == f"goal-{index}"
+            assert projected["artifact_lifecycle"]["lifecycle_phase"] == "qualifying"
