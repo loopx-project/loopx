@@ -254,6 +254,7 @@ class BindingSessionStoreProtocol(Protocol):
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
+        steward_reconciliation: bool = False,
         **changes: object,
     ) -> BindingPayload: ...
 

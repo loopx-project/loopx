@@ -225,12 +225,12 @@ class ChatProjectContexts:
         selected = self.conversation_bindings.resolve(binding_id=binding_id, **source)
         binding = selected["binding"]
         if binding["executor_endpoint_id"] != executor:
+            from ...chat_manager import is_steward_coupled_binding
+
             alloc = manager_executor_allocation if isinstance(manager_executor_allocation, Mapping) else {}
             eligible = alloc.get("eligible_endpoints")
             flexible_primary_ok = (
-                binding.get("context_kind") == "steward"
-                and binding.get("audience", "owner") != "group"
-                and binding.get("executor_endpoint_id") in {"antigravity", "codex"}
+                is_steward_coupled_binding(binding)
                 and executor in {"antigravity", "codex"}
                 and alloc.get("schema_version") == "manager_executor_allocation_v0"
                 and alloc.get("selection_policy") == "flexible"

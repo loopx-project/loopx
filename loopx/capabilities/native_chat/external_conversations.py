@@ -13,7 +13,6 @@ from pathlib import Path
 import json
 import re
 import threading
-import time
 from datetime import datetime as datetime, timezone as timezone
 from typing import Any
 
@@ -341,10 +340,13 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 cache_map[session_id] = (before, rows)
         return rows
 
-    def _codex_quota_route_capacity(self, session: dict[str, Any]) -> dict[str, Any] | None:
+    def _codex_quota_route_capacity(
+        self, session: dict[str, Any], *, allow_antigravity: bool = False,
+    ) -> dict[str, Any] | None:
         from ...chat_manager import manager_session_quota_route
         route = manager_session_quota_route(self.controller, session)
-        return route if route and route["allocation"]["executor_endpoint"] == "codex" else None
+        allowed = {"codex", "antigravity"} if allow_antigravity else {"codex"}
+        return route if route and route["allocation"]["executor_endpoint"] in allowed else None
 
     def _latest_selection_target(self, binding_id: str, source_ref: str) -> dict[str, Any] | None:
         return latest_selection_target_from_discovery(self, binding_id, source_ref, default_pending=ChatExternalConversations.pending, read_json=_read_json)
@@ -595,16 +597,27 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         consumer="steward" if session.get("steward_context") else "worker",
                         read_only_review=bool(plan.get("read_only_review")) and not quota_answer,
                         thread_ids=plan["native_thread_ids"], turn_id=turn["upstream_turn_id"])
+                    from ...chat_manager import is_steward_coupled_project_session
+                    coupled_session = (
+                        bool(session.get("steward_context")) or is_steward_coupled_project_session(session)
+                    )
                     if (proof is not None and proof.get("codex_error_info") == "usageLimitExceeded"
-                            and proof.get("only_original_user_item") is True and session.get("steward_context")):
-                        # The steward may use its API pool while the desktop's
-                        # subscription is exhausted. Reuse that same fresh owner;
-                        route = self._codex_quota_route_capacity(session)
+                            and proof.get("only_original_user_item") is True and coupled_session):
+                        # Steward and coupled owner-private project sessions may
+                        # use the machine flexible pool when Codex quota is exhausted.
+                        route = self._codex_quota_route_capacity(
+                            session,
+                            allow_antigravity=not quota_answer and not bool(row.get("attachments")),
+                        )
                         if route is not None:
                             if quota_answer:
                                 capacity = {"alternate_executor": route}
                             else:
-                                proof.update(quota_available=True, quota_observed_at=route["observed_at"])
+                                proof.update(
+                                    quota_available=True,
+                                    quota_observed_at=route["observed_at"],
+                                    quota_executor=route["allocation"]["executor_endpoint"],
+                                )
             if codex_answer and not quota_answer and proof is not None:
                 route = self._codex_quota_route_capacity(session)
                 if route is not None:
@@ -705,6 +718,8 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                                 "not_before": plan["not_before"]})
                     if plan.get("quota_executor"):
                         recovery["quota_executor"] = plan["quota_executor"]
+                    elif isinstance(proof, Mapping) and proof.get("quota_executor") in {"antigravity", "codex"}:
+                        recovery["quota_executor"] = proof["quota_executor"]
                     if preparation_retry:
                         recovery["preparation_observation"] = plan["preparation_observation"]
                     row["context_recovery"] = recovery
@@ -733,73 +748,10 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
         try:
             if runtime_preparation:
-                # Preparation never starts a model request. Check the same
-                # optional transport owner before reserving a bounded retry.
-                endpoint = session.get("agent_id")
-                model = session.get("requested_agent_model_id") or session.get("agent_model_id")
-                route = None
-                if session.get("steward_context") is not None:
-                    from ...chat_manager import manager_session_quota_route
-                    route = manager_session_quota_route(self.controller, session)
-                    if route:
-                        endpoint = route["allocation"]["executor_endpoint"]
-                        model = route["allocation"]["model"]
-                if endpoint == "antigravity":
-                    from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
-                    from ..steward_executor import allocation as alloc
-                    from .antigravity_adapter import (
-                        discover_antigravity_language_server,
-                        probe_cascade_idle,
-                    )
-                    from .antigravity_discovery import read_discovered_model_configs
-                    from .model_settings import (
-                        antigravity_resume_config,
-                        native_adapter_configuration,
-                        resolve_antigravity_configured_model,
-                    )
+                from ...chat.steward_coupled_reconciliation import check_coupled_runtime_preparation
 
-                    discovered = discover_antigravity_language_server(
-                        deadline=time.monotonic() + 3.0,
-                        include_model_config=True,
-                    )
-                    if discovered is None:
-                        return False
-                    allocation = (
-                        route["allocation"] if route else manager_session_model_allocation(self.controller, session)
-                        if session.get("steward_context") is not None
-                        else None
-                    )
-                    executor_model = (
-                        alloc.manager_executor_model(allocation)
-                        if allocation is not None and allocation.get("executor_endpoint") == "antigravity"
-                        else alloc.restored_executor_model(session)
-                    )
-                    goal_id = MANAGER_AGENT_GOAL_ID if session.get("steward_context") is not None else session.get("goal_id")
-                    _profile, _obj, model_config = native_adapter_configuration(
-                        self.controller,
-                        agent_id="antigravity",
-                        goal_id=goal_id,
-                        objective="",
-                        manager_runtime=None,
-                        executor_model=executor_model,
-                        agent_config=None if route else antigravity_resume_config(session),
-                        execution_mode=str(session.get("channel_id") or "").startswith("task."),
-                    )
-                    resolve_antigravity_configured_model(
-                        model_config,
-                        read_discovered_model_configs(discovered),
-                    )
-                    cascade_id = str(session.get("upstream_thread_id") or "").strip()
-                    if session.get("agent_id") == "antigravity" and cascade_id and not probe_cascade_idle(
-                        str(discovered["url"]), str(discovered["csrf_token"]), cascade_id, timeout=2.5,
-                    ):
-                        return False
-                else:
-                    from .codex_auth import native_api_transport
-                    native_api_transport(self.controller.coordination_runtime_root,
-                        checked_session_home(self.controller.codex_home, session),
-                        consumer="worker" if session.get("project_context") is not None else "steward",
-                        model=model)
+                if not check_coupled_runtime_preparation(self.controller, session):
+                    return False
             if session.get("project_context") is not None:
                 # Resolve the existing project grant again; a project assistant
                 # has no manager portfolio scope to borrow.
@@ -1477,21 +1429,16 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 if candidate.get("session_id") == target["session_id"]),
                 controller.store.load_session(target["session_id"]))
         else:
-            current = controller.store.latest_session(goal_id=None,
-            agent_id=selected["binding"]["executor_endpoint_id"], channel_id=selected["channel_id"])
-            if selected["binding"]["context_kind"] == "steward":
-                # A quota fallback keeps the original channel, source and Core
-                # Session. Agent filtering must not create another consumer or
-                # fork the conversation when its actual endpoint changed.
-                candidates = [item for item in controller.store.list_sessions(channel_id=selected["channel_id"])
-                              if item.get("status") in RESUMABLE_SESSION_STATES]
-                if candidates:
-                    latest = max(candidates, key=lambda item: str(item.get("created_at") or ""))
-                    steward_candidate = controller.store.load_session(latest["session_id"])
-                    allocation = (steward_candidate or {}).get("manager_executor_allocation")
-                    if isinstance(allocation, dict) and allocation.get("selection_policy") == "flexible":
-                        self.bindings.session_context(steward_candidate["steward_context"], session=steward_candidate)
-                        current = steward_candidate
+            from ...chat.steward_coupled_reconciliation import resolve_coupled_external_source_session
+
+            current = controller.store.latest_session(
+                goal_id=None,
+                agent_id=selected["binding"]["executor_endpoint_id"],
+                channel_id=selected["channel_id"],
+            )
+            current, steward_candidate = resolve_coupled_external_source_session(
+                self, selected, current, RESUMABLE_SESSION_STATES
+            )
         return current, steward_candidate, authority
 
     def capture_native_mention(self, binding: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
@@ -1500,9 +1447,12 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         Do not wait behind an in-flight source admission. Current routing and
         grants are checked again before the frozen target can receive anything.
         """
+        from ...chat_manager import is_steward_coupled_binding
+
         target = None if binding.get("context_kind") == "steward" else self._latest_selection_target(binding["binding_id"], source["source_ref"])
         current = self.controller.store.load_session(target["session_id"]) if target else None
         if not target:
+            coupled_binding = is_steward_coupled_binding(binding)
             candidates = []
             for _, session in self.controller.store.iter_session_metadata():
                 saved = session.get("steward_context") or session.get("project_context") or {}
@@ -1512,7 +1462,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         and (saved.get("topic_ref") or None) == (source.get("topic_ref") or None)
                         and session.get("status") in RESUMABLE_SESSION_STATES
                         and (session.get("agent_id") == binding["executor_endpoint_id"]
-                            or binding["context_kind"] == "steward" and allocation.get("selection_policy") == "flexible")):
+                            or coupled_binding and allocation.get("selection_policy") == "flexible")):
                     candidates.append(session)
             current = max(candidates, key=lambda item: str(item.get("created_at") or ""), default=None)
         return {"session_id": (current or {}).get("session_id"),
@@ -1620,10 +1570,12 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         if authority:
             row["agent_audience"] = authority["audience"]
         if command in {"status", "help"} and not target:
+            from ...chat_manager import is_steward_coupled_binding
+
             # Observation must retain failed/closed originals. Admission still
             # uses the resumable selector and never resumes from this snapshot.
             candidates = (controller.store.list_sessions(channel_id=selected["channel_id"])
-                if binding["context_kind"] == "steward" else controller.store.session_candidates(goal_id=None,
+                if is_steward_coupled_binding(binding) else controller.store.session_candidates(goal_id=None,
                     agent_id=binding["executor_endpoint_id"], channel_id=selected["channel_id"]))
             snapshot = max(candidates, key=lambda candidate: str(candidate.get("updated_at") or ""), default=None)
             current = controller.store.load_session(snapshot["session_id"]) if snapshot else None
@@ -1648,8 +1600,10 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             if held_for_binding and current.get("status") == "closed":
                 raise ValueError("the original steward Session is unavailable for admission")
             steward_candidate = current
+        from ...chat_manager import is_steward_coupled_binding
+
         observations: dict[str, object] = {}
-        if (row["command"] is None and steward_candidate and binding["context_kind"] == "steward"
+        if (row["command"] is None and steward_candidate and is_steward_coupled_binding(binding)
                 and steward_candidate.get("executor_endpoint_id") != binding["executor_endpoint_id"]):
             observations.update(steward_adoption_session=steward_candidate, context=selected["context"])
         if (row["command"] == "stop" and current and not current.get("active_turn_id")
@@ -1748,9 +1702,15 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 open_agent_id, fresh_allocation = resolve_fresh_steward_flexible_allocation(
                     controller, binding, row["source"],
                 )
-                binding_model = binding.get("executor_model") if binding["context_kind"] == "project" else None
+                binding_model = (
+                    binding.get("executor_model")
+                    if binding["context_kind"] == "project" and fresh_allocation is None
+                    else None
+                )
                 binding_effort = (
-                    binding.get("executor_reasoning_effort") if binding["context_kind"] == "project" else None
+                    binding.get("executor_reasoning_effort")
+                    if binding["context_kind"] == "project" and fresh_allocation is None
+                    else None
                 )
                 current, _ = controller.open_session(goal_id=None,
                     agent_id=open_agent_id, work_dir=Path("."), objective="",

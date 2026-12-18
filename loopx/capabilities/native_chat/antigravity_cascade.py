@@ -55,6 +55,13 @@ ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT = (
     "conversation state without repeating already-completed actions, and finish with "
     "any required response envelope."
 )
+ANTIGRAVITY_QUOTA_FALLBACK_CONTINUE_PROMPT = (
+    "[LoopX internal model-quota fallback continuation] "
+    "The previous model reached its quota limit before producing a visible response. "
+    "Continue answering the user's request from the current workspace and conversation "
+    "state using the fallback model without repeating already-completed actions, and "
+    "finish with any required response envelope."
+)
 _SETTLED_STEP_STATUSES = {
     "CORTEX_STEP_STATUS_DONE",
     "CORTEX_STEP_STATUS_ERROR",
@@ -107,7 +114,10 @@ def _max_cascade_steps(env: Mapping[str, str] | None = None) -> int:
 def _is_transient_continue_input(step: JsonMap) -> bool:
     return (
         step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
-        and _native_user_input_text(step) == ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT
+        and _native_user_input_text(step) in {
+            ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
+            ANTIGRAVITY_QUOTA_FALLBACK_CONTINUE_PROMPT,
+        }
     )
 
 

@@ -32,8 +32,8 @@ def reconcile_steward_executors_flow(
     read_fn: Callable[[], BindingStateDict],
     reconcile_one_fn: Callable[[BindingPayload, BindingPayloadView], None],
 ) -> None:
-    """Publish a previously adopted machine executor across eligible steward bindings."""
-    from ...chat_manager import steward_machine_defaults
+    """Publish a previously adopted machine executor across eligible steward-coupled bindings."""
+    from ...chat_manager import is_steward_coupled_binding, steward_machine_defaults
 
     if controller is None:
         return
@@ -57,14 +57,20 @@ def reconcile_steward_executors_flow(
         )
         return
     for row in rows:
-        if (
-            not isinstance(row, dict)
-            or row.get("context_kind") != "steward"
-            or row.get("audience", "owner") != "owner"
-            or row.get("enabled") is not True
-            or row.get("executor_endpoint_id") not in {"antigravity", "codex"}
-            or row.get("executor_endpoint_id") == defaults["executor_endpoint"]
-        ):
+        if not isinstance(row, dict) or not is_steward_coupled_binding(row):
+            continue
+        endpoint_matches = row.get("executor_endpoint_id") == defaults["executor_endpoint"]
+        project_model_matches = (
+            row.get("context_kind") != "project"
+            or (
+                (not defaults.get("executor_model") or row.get("executor_model") == defaults.get("executor_model"))
+                and (
+                    not defaults.get("executor_reasoning_effort")
+                    or row.get("executor_reasoning_effort") == defaults.get("executor_reasoning_effort")
+                )
+            )
+        )
+        if endpoint_matches and project_model_matches:
             continue
         try:
             reconcile_one_fn(row, defaults)
@@ -102,7 +108,12 @@ def reconcile_steward_executor_flow(
     store = controller.store
     binding_id = str(row["binding_id"])
     endpoint = str(defaults["executor_endpoint"])
-    channel_prefix = f"manager.external.native.{binding_id}."
+    steward = row.get("context_kind") == "steward"
+    channel_prefix = (
+        f"manager.external.native.{binding_id}."
+        if steward
+        else f"project.external.{binding_id}."
+    )
     all_open = [
         session
         for session in store.list_sessions()
@@ -111,28 +122,38 @@ def reconcile_steward_executor_flow(
     ]
     candidates: list[BindingPayload] = []
     for candidate in all_open:
-        steward_context = candidate.get("steward_context")
-        if not (isinstance(steward_context, Mapping) and steward_context.get("topic_ref")):
-            candidates.append(candidate)
+        channel = str(candidate.get("channel_id") or "")
+        if ".topic." in channel:
+            continue
+        loaded = store.load_session(str(candidate["session_id"]))
+        saved_ctx = (loaded or {}).get("steward_context" if steward else "project_context")
+        if isinstance(saved_ctx, Mapping) and saved_ctx.get("topic_ref"):
+            continue
+        candidates.append(candidate)
     if (
         len(candidates) != 1
         or candidates[0].get("agent_id") != endpoint
         or candidates[0].get("status") != "ready"
         or any(
-            open_session.get("status") != "ready"
+            (
+                open_session.get("status") != "ready"
+                and ".topic." not in str(open_session.get("channel_id") or "")
+            )
             or open_session.get("active_turn_id") is not None
+            or open_session.get("status") in {"busy", "resuming"}
             for open_session in all_open
         )
     ):
         return  # Defaults alone do not retarget an existing session.
     observation = observe_fn(str(row["transport_ref"]))
     candidate_session_id = str(candidates[0]["session_id"])
+    context_key = "steward_context" if steward else "project_context"
     with lock_fn(bindings_path, operation="reconcile_steward_executor"):
         current = read_fn()
         if row not in current["bindings"] or steward_machine_defaults(controller) != defaults:
             return
         session = store.load_session(candidate_session_id)
-        saved = session.get("steward_context") if session is not None else None
+        saved = session.get(context_key) if session is not None else None
         stored = session.get("manager_executor_allocation") if session is not None else None
         if (
             not session
@@ -187,7 +208,7 @@ def reconcile_steward_executor_flow(
                 "binding_id": binding_id,
                 "observation": observation,
                 "available_projects": projects.available(),
-                "available_goal_ids": goal_scope_ids_fn(row),
+                "available_goal_ids": goal_scope_ids_fn(row) if steward else [],
                 "machine_defaults": dict(defaults),
                 "session": expected,
                 "queue_empty": True,

@@ -318,7 +318,7 @@ class PrivateWebProjectionMixin:
                 failed_turns.add(turn_id)
                 phase_events = (
                     store.events_after(session_id, turn_id, None)
-                    if turn.get("error_code") in {"host_gate", "response_timeout", "resume_failed"} else []
+                    if turn.get("error_code") in {"host_gate", "response_timeout", "resume_failed", "antigravity_step_error"} else []
                 )
                 failure = ("服务在处理此请求时重启，本轮未完成。详情可在 App 的原会话查看。"
                            if turn.get("error_code") == "server_restarted"

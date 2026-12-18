@@ -484,20 +484,21 @@ def resolve_fresh_steward_flexible_allocation(
     binding: Mapping[str, object],
     source: Mapping[str, object],
 ) -> tuple[str, dict[str, object] | None]:
-    """Select the flexible primary endpoint before opening a brand-new owner Steward Session."""
-    fallback = str(binding["executor_endpoint_id"])
-    if (
-        binding.get("context_kind") != "steward"
-        or binding.get("audience", "owner") == "group"
-        or source.get("private_human_message") is not True
-        or fallback not in {"antigravity", "codex"}
-    ):
-        return fallback, None
+    """Select the flexible primary endpoint before opening a brand-new owner Steward or coupled project Session."""
     from ...chat_manager import (
+        is_steward_coupled_binding,
         manager_executor_allocation,
         operator_credential_resolution,
         steward_machine_defaults,
     )
+
+    fallback = str(binding["executor_endpoint_id"])
+    if (
+        not is_steward_coupled_binding(binding)
+        or source.get("private_human_message") is not True
+        or fallback not in {"antigravity", "codex"}
+    ):
+        return fallback, None
 
     defaults = steward_machine_defaults(controller)
     primary = str((defaults or {}).get("executor_endpoint") or "")

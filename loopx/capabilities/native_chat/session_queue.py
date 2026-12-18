@@ -571,6 +571,15 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                     if worker is threading.current_thread():
                         controller.session_queue_workers.discard(session_id)
                         controller.session_queue_threads.pop(session_id, None)
+                from ...chat_manager import is_manager_channel, is_steward_coupled_project_session
+
+                if is_manager_channel(refreshed.get("channel_id")) or is_steward_coupled_project_session(refreshed):
+                    reconcile = getattr(controller, "reconcile_steward_coupled_executors", None)
+                    if callable(reconcile):
+                        try:
+                            reconcile()
+                        except Exception:  # noqa: BLE001 - idle binding reconciliation must never fail a completed Turn.
+                            pass
                 return
             turn_id = str(turn["turn_id"])
             try:

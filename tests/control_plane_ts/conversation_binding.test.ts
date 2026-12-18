@@ -2503,3 +2503,186 @@ test("owner-private project binding allows antigravity workspace_write and per-b
     binding: {...neonBinding, executor_model: "bad model/with spaces"},
   }), /executor model is invalid/);
 });
+
+test("reconcile_steward_executor bidirectionally switches coupled owner-private project bindings while excluding group and read-only bindings", () => {
+  const writableProject = {...project, grant: "workspace_write"};
+  const codexProjectBinding = {
+    ...row,
+    context_kind: "project",
+    grant: "workspace_write",
+    executor_endpoint_id: "codex",
+    executor_model: "gpt-6.3-astra",
+    executor_reasoning_effort: "high",
+  };
+  const configured = planConversationBinding({
+    ...request,
+    available_projects: [writableProject],
+    binding: codexProjectBinding,
+  }).state as {revision: number; bindings: JsonObject[]};
+  const source = {source_ref: "e".repeat(24), sender_ref: row.operator_ref, private_human_message: true};
+  const resolved = resolveBoundConversation({
+    current: configured,
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [writableProject],
+    ...source,
+  });
+
+  const revAg = `sha256:${"b".repeat(64)}`;
+  const agDefaults = {
+    schema_version: "steward_executor_effective_defaults_v0",
+    status: "ready",
+    source: "machine_configuration",
+    configuration_revision: revAg,
+    executor_endpoint: "antigravity",
+    executor_model: "gemini-4-carbon-high",
+    executor_reasoning_effort: "high",
+    selection_policy: "flexible",
+    eligible_endpoints: ["antigravity", "codex"],
+  };
+  const agAllocation = {
+    schema_version: "manager_executor_allocation_v0",
+    selection_policy: "flexible",
+    allocation_reason: "flexible_primary_available",
+    executor_endpoint: "antigravity",
+    executor_endpoint_source: "flexible_pool",
+    configured_endpoint: "antigravity",
+    eligible_endpoints: ["antigravity", "codex"],
+    configuration_revision: revAg,
+    available: true,
+    model: "gemini-4-carbon-high",
+    reasoning_effort: "high",
+    configured_model: "gemini-4-carbon-high",
+    configured_reasoning_effort: "high",
+  };
+  const agSession = {
+    session_id: "coupled-project-session",
+    goal_id: null,
+    agent_id: "antigravity",
+    executor_endpoint_id: "antigravity",
+    agent_model_id: "gemini-4-carbon-high",
+    agent_reasoning_effort: "high",
+    session_mode: "managed_runtime",
+    status: "ready",
+    active_turn_id: null,
+    channel_id: resolved.channel_id,
+    project_context: resolved.context,
+    manager_executor_allocation: agAllocation,
+    upstream_context_history: [{thread_id: "codex-thread-1", agent_id: "codex", agent_model_id: "gpt-6.3-astra"}],
+  };
+
+  // Before binding publication finishes, flexible Session already satisfies resolveBoundConversation.
+  const preReconcileResolved = resolveBoundConversation({
+    current: configured,
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [writableProject],
+    ...source,
+    session_context: resolved.context,
+    session: agSession,
+  });
+  assert.equal(preReconcileResolved.channel_id, resolved.channel_id);
+
+  const toAntigravity = planConversationBinding({
+    current: configured,
+    expected_revision: configured.revision,
+    operation: "reconcile_steward_executor",
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [writableProject],
+    available_goal_ids: [],
+    machine_defaults: agDefaults,
+    session: agSession,
+    queue_empty: true,
+  });
+  assert.equal(toAntigravity.changed, true);
+  const toAntigravityState = toAntigravity.state as {revision: number; bindings: JsonObject[]};
+  assert.equal(toAntigravityState.bindings[0].binding_id, row.binding_id);
+  assert.equal(toAntigravityState.bindings[0].executor_endpoint_id, "antigravity");
+  assert.equal(toAntigravityState.bindings[0].executor_model, "gemini-4-carbon-high");
+  assert.equal(toAntigravityState.bindings[0].executor_reasoning_effort, "high");
+
+  // Switch back antigravity -> codex without replacing binding_id.
+  const revCodex = `sha256:${"c".repeat(64)}`;
+  const codexDefaults = {
+    schema_version: "steward_executor_effective_defaults_v0",
+    status: "ready",
+    source: "machine_configuration",
+    configuration_revision: revCodex,
+    executor_endpoint: "codex",
+    executor_model: "gpt-6.3-astra",
+    executor_reasoning_effort: "high",
+    selection_policy: "flexible",
+    eligible_endpoints: ["codex", "antigravity"],
+  };
+  const codexAllocation = {
+    schema_version: "manager_executor_allocation_v0",
+    selection_policy: "flexible",
+    allocation_reason: "flexible_primary_available",
+    executor_endpoint: "codex",
+    executor_endpoint_source: "flexible_pool",
+    configured_endpoint: "codex",
+    eligible_endpoints: ["codex", "antigravity"],
+    configuration_revision: revCodex,
+    available: true,
+    model: "gpt-6.3-astra",
+    reasoning_effort: "high",
+    configured_model: "gpt-6.3-astra",
+    configured_reasoning_effort: "high",
+  };
+  const codexSession = {
+    ...agSession,
+    agent_id: "codex",
+    executor_endpoint_id: "codex",
+    agent_model_id: "gpt-6.3-astra",
+    agent_reasoning_effort: "high",
+    manager_executor_allocation: codexAllocation,
+    upstream_context_history: [
+      ...agSession.upstream_context_history,
+      {thread_id: "ag-cascade-1", agent_id: "antigravity", agent_model_id: "gemini-4-carbon-high"},
+    ],
+  };
+  const backToCodex = planConversationBinding({
+    current: toAntigravityState,
+    expected_revision: toAntigravityState.revision,
+    operation: "reconcile_steward_executor",
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [writableProject],
+    available_goal_ids: [],
+    machine_defaults: codexDefaults,
+    session: codexSession,
+    queue_empty: true,
+  });
+  assert.equal(backToCodex.changed, true);
+  const backToCodexState = backToCodex.state as {revision: number; bindings: JsonObject[]};
+  assert.equal(backToCodexState.bindings[0].binding_id, row.binding_id);
+  assert.equal(backToCodexState.bindings[0].executor_endpoint_id, "codex");
+  assert.equal(backToCodexState.bindings[0].executor_model, "gpt-6.3-astra");
+
+  // Read-only project bindings are never coupled to Steward executor switches.
+  const readOnlyConfigured = planConversationBinding({
+    ...request,
+    available_projects: [project],
+    binding: {...row, grant: "workspace_read", executor_endpoint_id: "codex"},
+  }).state as {revision: number; bindings: JsonObject[]};
+  const readOnlyResolved = resolveBoundConversation({
+    current: readOnlyConfigured,
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [project],
+    ...source,
+  });
+  assert.throws(() => planConversationBinding({
+    current: readOnlyConfigured,
+    expected_revision: readOnlyConfigured.revision,
+    operation: "reconcile_steward_executor",
+    binding_id: row.binding_id,
+    observation,
+    available_projects: [project],
+    available_goal_ids: [],
+    machine_defaults: agDefaults,
+    session: {...agSession, channel_id: readOnlyResolved.channel_id, project_context: readOnlyResolved.context},
+    queue_empty: true,
+  }), /reconciliation requires the idle original steward/);
+});

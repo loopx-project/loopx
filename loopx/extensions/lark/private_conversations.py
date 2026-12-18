@@ -1470,7 +1470,7 @@ class LarkPrivateConversations(
         if turn["status"] == "failed":
             events = (
                 store.events_after(sid, tid, None)
-                if turn.get("error_code") in {"host_gate", "response_timeout", "resume_failed"} else []
+                if turn.get("error_code") in {"host_gate", "response_timeout", "resume_failed", "antigravity_step_error"} else []
             )
             has_attachments = bool(
                 turn.get("attachments") or native.get("attachments") or record.get("attachments")

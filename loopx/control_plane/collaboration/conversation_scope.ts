@@ -225,6 +225,12 @@ export function resolveConversationScope(input: Record<string, unknown>): Conver
   return {kind: "unavailable", goal_ids: [], private_conversation: false};
 }
 
+/** Owner-private Steward and writable project assistant bindings share the machine Steward executor. */
+export function isStewardCoupledBinding(row: Record<string, unknown>): boolean {
+  return row.audience !== "group"
+    && (row.context_kind === "steward" || (row.context_kind === "project" && row.grant === "workspace_write"));
+}
+
 /** One executor match for bound input and native work; provider/source admission remains separate. */
 export function boundConversationExecutorMatches(row: Record<string, unknown>, session: Record<string, unknown>): boolean {
   if (session.agent_id === row.executor_endpoint_id && session.executor_endpoint_id === row.executor_endpoint_id) return true;
@@ -243,7 +249,7 @@ export function boundConversationExecutorMatches(row: Record<string, unknown>, s
       && typeof (value as Record<string, unknown>).thread_id === "string");
   const directFlexiblePrimary =
     flexiblePrimary && allocation?.available === true && allocation?.executor_endpoint_source === "flexible_pool";
-  return row.context_kind === "steward" && row.audience !== "group"
+  return isStewardCoupledBinding(row)
     && session.agent_id === fallback && session.executor_endpoint_id === fallback
     && allocation?.schema_version === "manager_executor_allocation_v0"
     && allocation.selection_policy === "flexible"

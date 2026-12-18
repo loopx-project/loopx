@@ -29,7 +29,12 @@ def resolve_external_admission_source(
     if source_preflight is not None:
         observation_args["include_observation"] = True
     if session is not None:
-        observation_args.update(session=session, session_context=session["steward_context"])
+        session_context = (
+            session["steward_context"]
+            if session.get("steward_context") is not None
+            else session["project_context"]
+        )
+        observation_args.update(session=session, session_context=session_context)
     resolve_fn = cast(Callable[..., dict[str, object]], bindings.resolve)
     selected = resolve_fn(binding_id=binding_id, **observation_args)
     if source_preflight is not None and source_preflight(deepcopy(selected)) is not None:
@@ -50,13 +55,18 @@ def ensure_external_admission_scope(
     """Revalidate delivery scope and handle atomic steward executor adoption when needed."""
     source = as_mapping(request["source"])
     previous = as_mapping(selected["binding"])
+    steward = previous["context_kind"] == "steward"
+    coupled_project = (
+        previous["context_kind"] == "project"
+        and previous.get("grant") == "workspace_write"
+    )
     if (
         request["command"] is not None
         or request.get("agent_target") is not None
         or source.get("private_human_message") is not True
-        or previous["context_kind"] != "steward"
+        or not (steward or coupled_project)
         or previous.get("audience", "owner") != "owner"
-        or previous.get("goal_scope") not in {"all_registered", "selected"}
+        or (steward and previous.get("goal_scope") not in {"all_registered", "selected"})
         or bindings.controller is None
     ):
         bindings.ensure_delivery_scope(selected)
@@ -80,18 +90,33 @@ def ensure_external_admission_scope(
         if current == previous:
             bindings._ensure_delivery_scope(selected)  # This caller retains the binding fence.
             return selected
+        if current is None:
+            raise ValueError("conversation binding is no longer authorized")
+        allowed_reconcile_diff = (
+            {**previous, "executor_endpoint_id": current.get("executor_endpoint_id")}
+            if steward
+            else {
+                **previous,
+                "executor_endpoint_id": current.get("executor_endpoint_id"),
+                **({"executor_model": current["executor_model"]} if "executor_model" in current else {}),
+                **(
+                    {"executor_reasoning_effort": current["executor_reasoning_effort"]}
+                    if "executor_reasoning_effort" in current
+                    else {}
+                ),
+            }
+        )
         if (
-            current is None
-            or {previous.get("executor_endpoint_id"), current.get("executor_endpoint_id")}
+            {previous.get("executor_endpoint_id"), current.get("executor_endpoint_id")}
             != {"antigravity", "codex"}
-            or current != {**previous, "executor_endpoint_id": current["executor_endpoint_id"]}
+            or current != allowed_reconcile_diff
         ):
             raise ValueError("conversation binding is no longer authorized")
         endpoint = str(current["executor_endpoint_id"])
         raw_channel = selected["channel_id"]
         channel_id = raw_channel if isinstance(raw_channel, str) else None
         candidates = controller.store.resumable_session_candidates(
-            goal_id="loopx-manager",
+            goal_id="loopx-manager" if steward else None,
             agent_id=endpoint,
             channel_id=channel_id,
         )
@@ -99,9 +124,10 @@ def ensure_external_admission_scope(
             raise ValueError("the original steward Session is unavailable for admission")
         original = candidates[0]
         session_id = original["session_id"]
+        context_key = "steward_context" if steward else "project_context"
         if (
             original.get("executor_endpoint_id") != endpoint
-            or not isinstance(original.get("steward_context"), dict)
+            or not isinstance(original.get(context_key), dict)
             or request.get("session_id") not in (None, session_id)
         ):
             raise ValueError("the original steward Session changed during admission")

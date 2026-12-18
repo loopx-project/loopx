@@ -470,6 +470,7 @@ class ChatSessionLifecycleMixin:
         turn_event_buffers: dict[tuple[str, str], _TurnEventBuffer]
         session_open_locks: dict[tuple[str, str, str], threading.Lock]
         lock: threading.RLock
+        closed: threading.Event
         loopx_mode: Any
 
         def manager_runtime_profile(self, channel_id: str = "manager", *, steward_context: dict[str, Any] | None = None) -> dict[str, Any]: ...
@@ -978,6 +979,17 @@ class ChatSessionLifecycleMixin:
                     manager_context_version=MANAGER_CONTEXT_VERSION,
                     **manager_fields,
                 )
+            elif manager_executor_allocation is not None:
+                from ..chat_manager import is_steward_coupled_project_session
+
+                if is_steward_coupled_project_session(persisted):
+                    coupled_fields: dict[str, Any] = dict(
+                        alloc.manager_executor_session_fields(manager_executor_allocation)
+                    )
+                    persisted = self.store.update_session(
+                        persisted["session_id"],
+                        **coupled_fields,
+                    )
             elif conversation_scope(persisted)["kind"] == "owner_goal":
                 persisted = self.store.update_session(
                     persisted["session_id"], coordination_context_version=PROJECT_CONTEXT_VERSION,
@@ -1056,11 +1068,15 @@ class ChatSessionLifecycleMixin:
                 or active.get("status") == "queued" and active_id == accepted_turn_id
             )
         )
+        from ..chat_manager import is_steward_coupled_project_session
+
+        steward_coupled_project = is_steward_coupled_project_session(session)
+        steward_coupled = manager_runtime is not None or steward_coupled_project
         reusable: ChatRuntimeAdapter | None = None
         # An owner-edited model takes effect between Turns. Keep a running Turn
         # and its binding intact; accepted queued work has not started upstream.
         model_allocation = None
-        if manager_runtime is not None and (
+        if steward_coupled and (
             not session.get("active_turn_id")
             or (
                 session.get("active_turn_id") == accepted_turn_id
@@ -1081,8 +1097,12 @@ class ChatSessionLifecycleMixin:
             from ..capabilities.native_chat.external_conversations import ChatExternalConversations
             recovery = ChatExternalConversations.for_controller(self).queued_recovery_context(session, active, accepted_turn_id)
         quota_route = None
+        quota_executor = recovery.get("quota_executor")
         metadata_fallback = recovery.get("metadata_review") is True and recovery.get("metadata_executor") == "codex"
-        quota_fallback = bool(recovery.get("quota_attempt") and recovery.get("quota_executor") == "codex")
+        quota_fallback = bool(
+            recovery.get("quota_attempt")
+            and (quota_executor in {"codex", "antigravity"} or (quota_executor is None and steward_coupled))
+        )
         answer_fallback = recovery.get("answer_review") is True and recovery.get("answer_executor") == "codex"
         # The external owner has already verified that this exact input never
         # reached the provider. Do not pin its bounded retry to the failed host.
@@ -1090,11 +1110,11 @@ class ChatSessionLifecycleMixin:
         preparation_retry = (
             type(preparation_attempt) is int and 1 <= preparation_attempt <= 3
             and (recovery.get("preparation_observation") or {}).get("kind") == "core_runtime_preparation_failure"
-            and session.get("steward_context") is not None
+            and (session.get("steward_context") is not None or steward_coupled_project)
         )
         route_recovery = metadata_fallback or quota_fallback or answer_fallback or preparation_retry
         if (
-            manager_runtime is not None
+            steward_coupled
             and active
             and active_id == accepted_turn_id
             and active.get("status") == "queued"
@@ -1108,12 +1128,23 @@ class ChatSessionLifecycleMixin:
             history_on_current_codex = recovery.get("history_review") is True and session.get("agent_id") == "codex"
             if history_on_current_codex:
                 quota_route = None  # This answer cannot change executor or account policy.
+            requires_codex_recovery = (
+                metadata_fallback
+                or answer_fallback
+                or bool(recovery.get("quota_attempt") and quota_executor == "codex")
+            )
             if (
-                (metadata_fallback or quota_fallback or answer_fallback)
+                requires_codex_recovery
                 and not history_on_current_codex
                 and (not quota_route or quota_route["allocation"]["executor_endpoint"] != "codex")
             ):
                 raise CodexChatAgentError("The reserved recovery no longer has verified Codex capacity.",
+                                          error_code="manager_authorization_unavailable", gate=None)
+            if (
+                bool(recovery.get("quota_attempt") and quota_executor == "antigravity")
+                and (not quota_route or quota_route["allocation"]["executor_endpoint"] != "antigravity")
+            ):
+                raise CodexChatAgentError("The reserved recovery no longer has verified Antigravity capacity.",
                                           error_code="manager_authorization_unavailable", gate=None)
             if quota_route and quota_route["allocation"]["executor_endpoint"] == session.get("agent_id"):
                 quota_route = None
@@ -1162,22 +1193,38 @@ class ChatSessionLifecycleMixin:
             # Codex resolves trusted project defaults on resume. Older private
             # project Sessions recorded an observed model without a model choice.
             bound_project_defaults = (session.get("project_context") or {}).get("audience") == "bound_owner"
-            steward_defaults = manager_runtime is not None and executor_model is not None
-            requested_model = session.get(
-                "requested_agent_model_id",
-                None if bound_project_defaults or steward_defaults else last_model,
+            steward_defaults = steward_coupled and executor_model is not None
+            requested_model = (
+                None
+                if steward_coupled_project and (model_allocation is not None or session.get("manager_executor_allocation"))
+                else session.get(
+                    "requested_agent_model_id",
+                    None if bound_project_defaults or steward_defaults else last_model,
+                )
             )
         if selected_agent == "antigravity":
             from ..capabilities.native_chat.model_settings import antigravity_resume_config
 
-            agent_config = None if quota_route else antigravity_resume_config(session)
+            agent_config = (
+                None
+                if quota_route or (steward_coupled_project and model_allocation is not None)
+                else antigravity_resume_config(session)
+            )
         else:
-            agent_config = executor_model if quota_route else {
-                **(session.get("codex_chat_configuration") or {}),
-                **({"model": requested_model} if requested_model else {}),
-                **({"reasoning_effort": session["requested_agent_reasoning_effort"]}
-                   if session.get("requested_agent_reasoning_effort") else {}),
-            }
+            agent_config = (
+                executor_model
+                if quota_route or (steward_coupled_project and model_allocation is not None)
+                else {
+                    **(session.get("codex_chat_configuration") or {}),
+                    **({"model": requested_model} if requested_model else {}),
+                    **(
+                        {"reasoning_effort": session["requested_agent_reasoning_effort"]}
+                        if session.get("requested_agent_reasoning_effort")
+                        and not (steward_coupled_project and session.get("manager_executor_allocation"))
+                        else {}
+                    ),
+                }
+            )
         native_account_epoch = None
         subscription = None
         if "managed_subscription" in session:
@@ -1285,7 +1332,7 @@ class ChatSessionLifecycleMixin:
                             payload={"error_code": "server_restarted", "message": failed["error"]})
         native_recovery = None
         history_restore = NativeHistoryRestoration(
-            self, session, accepted_turn_id, commit, check_route_configuration, manager_runtime is not None)
+            self, session, accepted_turn_id, commit, check_route_configuration, steward_coupled)
         try:
             same_working_route = (
                 manager_runtime is not None and session.get("steward_context") is not None
@@ -1317,14 +1364,27 @@ class ChatSessionLifecycleMixin:
                     working_provider=working_provider, cold_working=cold_working,
                     answer_review=answer_fallback, read_only_review=bool(recovery.get("read_only_review")))
             working_continuation = history_restore.working_continuation
+            coupled_project_reallocated = bool(
+                steward_coupled_project and (quota_route is not None or model_allocation is not None)
+            )
             native_resume = (
-                None if working_continuation or legacy_provider_context or legacy_manager_context or legacy_project_context
+                None
+                if quota_route is not None
+                or coupled_project_reallocated
+                or working_continuation
+                or legacy_provider_context
+                or legacy_manager_context
+                or legacy_project_context
                 else str(session["upstream_thread_id"]))
             # Isolated answer review receives verified results at dispatch;
             # importing unrelated conversation history needlessly compacts it.
             native_history = (
                 None if answer_fallback or working_continuation else history
-                if legacy_provider_context or legacy_manager_context or legacy_project_context
+                if quota_route is not None
+                or coupled_project_reallocated
+                or legacy_provider_context
+                or legacy_manager_context
+                or legacy_project_context
                 or selected_agent == "antigravity"
                 or session.get("agent_id") in {"anthropic-api", "openai-api", MANAGED_TURN_HOST} else None)
             if quota_route and native_history:
@@ -1339,6 +1399,8 @@ class ChatSessionLifecycleMixin:
                                   "Consult the original conversation for missing constraints or choices "
                                   "before acting on an ambiguous reference.")
                 native_history = recent
+                if steward_coupled_project:
+                    objective = self._append_transcript_reader_objective(session_id, objective)
             if (selected_agent == "codex" and accepted_turn_id is not None
                     and not (self.store.load_turn(session_id, accepted_turn_id) or {}).get("native_context_preparation")):
                 # Save the actual routing inputs before native IO. This is an
@@ -1466,24 +1528,88 @@ class ChatSessionLifecycleMixin:
                                 if quota_route else {})}]
                         changes["upstream_thread_id"] = adapter.upstream_thread_id
                     if quota_route:
+                        assert model_allocation is not None
                         # Publish the actual executor and its model together;
                         # old native identity remains append-only evidence.
+                        resolved_settings = {
+                            "agent_reasoning_effort": model_allocation["reasoning_effort"],
+                            **observed_settings,
+                        }
+                        if not resolved_settings.get("agent_reasoning_effort"):
+                            resolved_settings["agent_reasoning_effort"] = model_allocation["reasoning_effort"]
                         changes.update(
                             agent_id=selected_agent, executor_endpoint_id=selected_agent,
                             adapter_kind="codex_app_server" if selected_agent == "codex" else "antigravity_ls",
                             upstream_mode="chat" if selected_agent == "codex" else "default",
-                            agent_model_id=_current_model_id(adapter), **observed_settings,
+                            agent_model_id=_current_model_id(adapter) or model_allocation["model"],
+                            **resolved_settings,
                             manager_quota_block=quota_route["blocked_primary"], metadata_review=metadata_fallback,
                             answer_review_admission=answer_fallback, quota_recovery=quota_fallback,
                             preparation_recovery_attempt=preparation_attempt if preparation_retry else None,
                             expected_upstream_thread_id=session["upstream_thread_id"])
                         if selected_agent == "codex":
                             changes["codex_home"] = str(selected_codex_home)
+                        changes["last_error_code"] = None
                     if session["channel_id"] == "manager":
                         changes["goal_id"] = MANAGER_AGENT_GOAL_ID
                     # An idle Close may have won while native preparation was
                     # finishing. It must not acquire the replacement identity.
                     self.store.update_session(session_id, expected_statuses={session["status"], "resuming"}, **changes)
+                elif steward_coupled_project and (quota_route is not None or model_allocation is not None):
+                    project_changes: dict[str, Any] = {
+                        **alloc.manager_executor_session_fields(model_allocation),
+                        "requested_agent_model_id": None,
+                        "requested_agent_reasoning_effort": None,
+                    }
+                    if adapter.upstream_thread_id != session.get("upstream_thread_id"):
+                        project_changes["upstream_context_history"] = [
+                            *(session.get("upstream_context_history") or []),
+                            {
+                                "thread_id": session["upstream_thread_id"],
+                                "manager_context_version": session.get("manager_context_version"),
+                                **(
+                                    {
+                                        "agent_id": session["agent_id"],
+                                        "agent_model_id": session.get("agent_model_id"),
+                                    }
+                                    if quota_route
+                                    else {}
+                                ),
+                            },
+                        ]
+                        project_changes["upstream_thread_id"] = adapter.upstream_thread_id
+                    if quota_route:
+                        assert model_allocation is not None
+                        resolved_project_settings = {
+                            "agent_reasoning_effort": model_allocation["reasoning_effort"],
+                            **observed_settings,
+                        }
+                        if not resolved_project_settings.get("agent_reasoning_effort"):
+                            resolved_project_settings["agent_reasoning_effort"] = model_allocation["reasoning_effort"]
+                        project_changes.update(
+                            agent_id=selected_agent,
+                            executor_endpoint_id=selected_agent,
+                            adapter_kind="codex_app_server" if selected_agent == "codex" else "antigravity_ls",
+                            upstream_mode="chat" if selected_agent == "codex" else "default",
+                            agent_model_id=_current_model_id(adapter) or model_allocation["model"],
+                            **resolved_project_settings,
+                            manager_quota_block=quota_route["blocked_primary"],
+                            quota_recovery=quota_fallback,
+                            preparation_recovery_attempt=preparation_attempt if preparation_retry else None,
+                            expected_upstream_thread_id=session["upstream_thread_id"],
+                            last_error_code=None,
+                        )
+                        if selected_agent == "codex":
+                            project_changes["codex_home"] = str(
+                                codex_context.home_for_project(selected_codex_home, session.get("project_context"))
+                            )
+                    elif _supports_live_model_id(adapter):
+                        project_changes.update(agent_model_id=_current_model_id(adapter), **observed_settings)
+                    self.store.update_session(
+                        session_id,
+                        expected_statuses={session["status"], "resuming"},
+                        **project_changes,
+                    )
                 elif conversation_scope(session)["kind"] == "owner_goal" and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE:
                     self.store.update_session(session_id, coordination_context_version=PROJECT_CONTEXT_VERSION)
                 self.store.restore_managed_session_if_idle(
@@ -1592,3 +1718,32 @@ class ChatSessionLifecycleMixin:
             except Exception:
                 self._drop_owned_adapter(session_id, adapter)
                 raise
+
+    def _append_transcript_reader_objective(self, session_id: str, objective: str) -> str:
+        from .steward_coupled_reconciliation import append_transcript_reader_objective
+
+        return append_transcript_reader_objective(self.store, session_id, objective)
+
+    def _idle_steward_coupled_allocation(
+        self,
+        session: Mapping[str, Any],
+        defaults: Mapping[str, Any],
+    ) -> tuple[Mapping[str, Any] | None, Any]:
+        from .steward_coupled_reconciliation import idle_steward_coupled_allocation
+
+        return idle_steward_coupled_allocation(self, session, defaults)
+
+    def reconcile_steward_coupled_session(
+        self,
+        session_id: str,
+        *,
+        defaults: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        from .steward_coupled_reconciliation import reconcile_steward_coupled_session
+
+        return reconcile_steward_coupled_session(self, session_id, defaults=defaults)
+
+    def reconcile_steward_coupled_executors(self) -> None:
+        from .steward_coupled_reconciliation import reconcile_steward_coupled_executors
+
+        reconcile_steward_coupled_executors(self)
