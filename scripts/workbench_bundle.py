@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,9 @@ from loopx.cli_commands.workbench_build import RECEIPT, digest, output_digest, o
 # The browser runs bundled assets. Only the daemon and its shipped extensions load npm
 # packages at run time; npm resolves their complete production dependency graph.
 RUNTIME_WORKSPACES = ["packages/daemon", "packages/ext-*", "packages/extension-api"]
+# The daemon loads individual OAR runtimes. Its Pi adapter runs a user-installed
+# CLI, and it has no Bottega adapter. Keep platform binaries for other adapters.
+UNUSED_OAR_OPTIONALS = ("@botiverse/bottega", "@earendil-works/pi-ai", "@earendil-works/pi-coding-agent")
 REQUIRED = ("node_modules", "packages/daemon/dist/index.js", "packages/daemon/dist/daemon-main.js",
             "packages/daemon/dist/workbench-lifecycle.js", "packages/web/dist/index.html")
 
@@ -99,6 +104,28 @@ def reuse(app: Path, previous: Path, inputs: dict) -> bool:
     return True
 
 
+@contextmanager
+def release_dependencies(app: Path) -> Iterator[None]:
+    # npm gives shrinkwrap precedence. Drop only these optional edges and let
+    # npm retain anything reachable through another workspace or dependency.
+    lock = json.loads((app / "package-lock.json").read_bytes())
+    oar = lock.get("packages", {}).get("node_modules/@botiverse/oar", {})
+    optional = oar.get("optionalDependencies", {})
+    if not any(name in optional for name in UNUSED_OAR_OPTIONALS):
+        yield
+        return
+    for name in UNUSED_OAR_OPTIONALS:
+        optional.pop(name, None)
+    temporary = app / "npm-shrinkwrap.json"
+    stream = temporary.open("x", encoding="utf-8")
+    try:
+        with stream:
+            json.dump(lock, stream)
+        yield
+    finally:
+        temporary.unlink()
+
+
 def prune_build_dependencies(app: Path) -> None:
     # Use npm's workspace resolver on the already installed tree, including native modules.
     # This is private staging. Keep the source manifest for future builds and diagnostics.
@@ -128,6 +155,7 @@ def prepare(app: Path, previous: Path | None) -> None:
     inputs = {
         "source": digest(app, [app], source=True, parallel_files=platform.system() == "Darwin"),
         "runtime_workspaces": RUNTIME_WORKSPACES,
+        "unused_oar_optionals": list(UNUSED_OAR_OPTIONALS),
         "node": subprocess.check_output(
             ["node", "-p", "JSON.stringify([process.version,process.platform,process.arch])"], text=True,
         ).strip(),
@@ -138,10 +166,11 @@ def prepare(app: Path, previous: Path | None) -> None:
     if previous and reuse(app, previous, inputs):
         print("Workbench runtime reused and verified")
         return
-    subprocess.run(["npm", "ci", "--include=dev", "--prefer-offline", "--no-audit", "--no-fund"], cwd=app, check=True)
-    subprocess.run(["npm", "run", "build"], cwd=app, check=True,
-                   env={**os.environ, "LOOPX_WORKBENCH_RELEASE_BUILD": "1"})
-    prune_build_dependencies(app)
+    with release_dependencies(app):
+        subprocess.run(["npm", "ci", "--include=dev", "--prefer-offline", "--no-audit", "--no-fund"], cwd=app, check=True)
+        subprocess.run(["npm", "run", "build"], cwd=app, check=True,
+                       env={**os.environ, "LOOPX_WORKBENCH_RELEASE_BUILD": "1"})
+        prune_build_dependencies(app)
     if not all((app / name).exists() for name in REQUIRED):
         raise ValueError("Incomplete Workbench runtime after build")
     receipt = {
