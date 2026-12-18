@@ -53,11 +53,23 @@ export function GoalVerification({ data, detail, tree, onOpenAcceptance }: Progr
   return <>
     {tree && <AcceptanceTreeAdaptiveCard tree={tree} editorial onOpenAcceptance={onOpenAcceptance} />}
     {data.mountedVerifyTree && <UnifiedVerifyTreeExplorer mounted={data.mountedVerifyTree} />}
-    {data.deliveryChecks && <DeliveryChecks data={data} detail={detail} onOpenAcceptance={onOpenAcceptance} />}
+    {data.deliveryChecks && <DeliveryChecks data={data} detail={detail} hasAcceptanceTree={Boolean(tree)}
+      onOpenAcceptance={onOpenAcceptance} />}
   </>;
 }
 
-export function DeliveryChecks({ data, detail, onOpenAcceptance }: ProgressProps & { onOpenAcceptance?: () => void }) {
+function PackStatusDetails({ status }: { status: 'absent' | 'unavailable' }) {
+  return <details className="acceptance-tree-tech delivery-pack-status" data-testid="delivery-pack-status"
+    data-pack-status={status}>
+    <summary>{t('loopx.accept.tree.technicalDetails')}</summary>
+    <p>{t(status === 'absent' ? 'loopx.delivery.absent' : 'loopx.delivery.unavailable')}</p>
+  </details>;
+}
+
+export function DeliveryChecks({ data, detail, hasAcceptanceTree = Boolean(data.acceptanceTree), onOpenAcceptance }: ProgressProps & {
+  hasAcceptanceTree?: boolean;
+  onOpenAcceptance?: () => void;
+}) {
   const actions = useContext(GoalItemActions);
   const tasks = data.executionTasks;
   const guards = data.verifySummary?.guards ?? [];
@@ -73,9 +85,13 @@ export function DeliveryChecks({ data, detail, onOpenAcceptance }: ProgressProps
   ] as const;
   const hasTasks = (tasks?.total ?? 0) > 0 || (tasks?.items.length ?? 0) > 0;
   if (!rows.length && !hasTasks && !guards.length) {
-    if (data.mountedVerifyTree || !data.verifySummary?.packStatus) return null;
+    const packStatus = data.verifySummary?.packStatus;
+    if (data.mountedVerifyTree || !packStatus || packStatus === 'attached') return null;
+    // An absent verification pack says nothing about whether a native acceptance tree exists.
+    // Keep that package fact separate from the "no criteria" and "acceptance read failed" guides.
+    if (hasAcceptanceTree) return <PackStatusDetails status={packStatus} />;
     return <AcceptanceEmptyGuide
-      unavailable={data.verifySummary.packStatus === 'unavailable'}
+      unavailable={packStatus === 'unavailable'}
       goalTitle={data.goal.title}
       onOpenAcceptance={onOpenAcceptance}
     />;
@@ -128,10 +144,9 @@ export function DeliveryChecks({ data, detail, onOpenAcceptance }: ProgressProps
         })}</ul>
       </div>;
     })}
-    {!data.mountedVerifyTree && data.verifySummary?.packStatus && <details className="acceptance-tree-tech delivery-pack-status">
-      <summary>{t('loopx.accept.tree.technicalDetails')}</summary>
-      <p>{t(data.verifySummary.packStatus === 'absent' ? 'loopx.delivery.absent' : 'loopx.delivery.unavailable')}</p>
-    </details>}
+    {!data.mountedVerifyTree && (data.verifySummary?.packStatus === 'absent'
+      || data.verifySummary?.packStatus === 'unavailable') &&
+      <PackStatusDetails status={data.verifySummary.packStatus} />}
   </section>;
 }
 
