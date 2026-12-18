@@ -176,3 +176,36 @@ def loopx_ingress(host: IngressStoreHostProtocol, session_id: str) -> list[dict[
         (row for row in rows if row.get("mode") in {"loopx_queue", "loopx_inbox"}),
         key=lambda row: (chronology_key(row.get("created_at")), as_str(row.get("client_ingress_id"))),
     )
+
+
+def has_delivered_live_steer(
+    host: IngressStoreHostProtocol,
+    session_id: str,
+    turn_id: str,
+) -> bool:
+    """Return True when the canonical ingress ledger records a confirmed mid-turn steer for ``turn_id``."""
+    if not session_id or not turn_id:
+        return False
+    ingress_dir = host._session_dir(session_id) / "ingress"
+    if not ingress_dir.is_dir():
+        return False
+    for path in ingress_dir.glob("*.json"):
+        try:
+            row = read_chat_json(path)
+        except (OSError, ValueError):
+            continue
+        if row.get("mode") != "live_steering" or row.get("status") != "delivered":
+            continue
+        if row.get("active_turn_id") != turn_id:
+            continue
+        native_steering = row.get("native_steering")
+        if isinstance(native_steering, dict):
+            landed = native_steering.get("landed")
+            delivery_mode = native_steering.get("delivery_mode")
+            if (
+                (landed is not None and landed != "steered")
+                or (delivery_mode is not None and delivery_mode != "mid_turn_steer")
+            ):
+                continue
+        return True
+    return False
