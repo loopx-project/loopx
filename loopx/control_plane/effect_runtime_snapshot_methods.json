@@ -33,6 +33,7 @@
   "state.recovery.archive.verify",
   "state.recovery.manifest.verify",
   "runtime.checkpoint_artifacts",
+  "runtime.reward_rendering.project",
   "explore.yardstick_fidelity.evaluate",
   "explore.counterfactual_continuation.evaluate",
   "explore.evolutionary_population.evaluate",
