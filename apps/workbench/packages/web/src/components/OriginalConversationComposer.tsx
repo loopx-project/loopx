@@ -259,6 +259,7 @@ export function OriginalConversationComposer({
           const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
           if (!files.length) return;
           event.preventDefault();
+          if (imagesEnabled && preparing) return setPasteBlocked(true);
           if (retry && !canPick) return;
           const text = event.clipboardData.getData?.('text/plain');
           if (text && !retry) {

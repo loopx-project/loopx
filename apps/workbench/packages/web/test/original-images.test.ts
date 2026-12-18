@@ -107,6 +107,19 @@ test('mixed paste stays in the draft until the user can send the image on its ow
   await act(async () => editor().props.onChange({ target: { value: 'details' } }));
   assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
   await render(true, true);
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  const slow = new File([new Uint8Array([1, 2, 3])], 'slow.png', { type: 'image/png' });
+  const bytes = slow.arrayBuffer.bind(slow);
+  ctx.mock.method(slow, 'arrayBuffer', async () => { await paused; return bytes(); });
+  let pending!: Promise<void>;
+  await act(async () => {
+    pending = editor().props.onPaste({ preventDefault() {}, clipboardData: { files: [slow] } });
+  });
+  await paste('diagram ');
+  assert.equal(editor().props.value, 'details', 'a deferred paste must not insert half the clipboard');
+  await act(async () => { release(); await pending; });
+  await act(async () => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());
   await paste('diagram ');
   assert.equal(editor().props.value, 'diagram details');
   assert.equal(ui.root.findByType('form').props['data-original-composer-mode'], 'send');
