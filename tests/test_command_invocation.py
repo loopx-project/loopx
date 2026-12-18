@@ -109,6 +109,33 @@ def test_pin_cli_path_preserves_parent_segments_after_directory_symlinks(
     assert not os.path.samefile(argv[argv.index("--runtime-root") + 1], decoy_rt)
 
 
+def test_pin_cli_path_anchors_leading_and_trailing_space_filenames_across_cwds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    for name in (" notes.txt", "notes.txt ", "  spaced.md  "):
+        (dir_a / name).write_text(f"file:{name}\n", encoding="utf-8")
+        (dir_b / name).mkdir()
+
+    monkeypatch.chdir(dir_a)
+    pinned = {name: pin_cli_path(name) for name in (" notes.txt", "notes.txt ", "  spaced.md  ")}
+    assert pin_cli_path("") == ""
+    assert pin_cli_path("bad\x00name") == "bad\x00name"
+
+    monkeypatch.chdir(dir_b)
+    for name, anchored in pinned.items():
+        target = Path(anchored)
+        assert target.is_absolute()
+        assert target.is_file()
+        assert not target.is_dir()
+        assert os.path.samefile(target, dir_a / name)
+        assert not os.path.samefile(target, dir_b / name)
+
+
 def test_recovery_route_preserves_the_verb_and_quoted_arguments() -> None:
     import shlex
 

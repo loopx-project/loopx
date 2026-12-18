@@ -1874,3 +1874,306 @@ def test_chat_start_failure_markdown_names_the_next_action(
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema_version"] == "loopx_chat_start_v0"
     assert payload["error"] == "Codex app-server is unavailable"
+
+
+def test_dashboard_migration_command_preserves_runtime_root_override_into_managed_core_chat(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import shlex
+    import socket
+    import tempfile
+    from types import SimpleNamespace
+    from loopx.cli import build_parser
+    from loopx.cli_commands import workbench as wb_cmd
+    from loopx.cli_commands.support_control_chat import chat_server_options
+    from loopx.cli_runtime import parse_cli_args, resolve_cli_registry
+    from loopx.control_plane.runtime.node_probe import node_typescript_flags, probe_node
+    from loopx.paths import effective_runtime_root
+
+    probe = probe_node()
+    if not (probe.ready and probe.executable):
+        pytest.skip("Node.js 24.21.0+ is required to exercise workbench.ts managed Core spawn")
+
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    monkeypatch.setattr(support_control, "_standalone_core", lambda: False)
+    monkeypatch.setattr(support_control, "_workbench_bundle_installed", lambda: True)
+
+    dir_a = tmp_path / "dir-a"
+    project_dir = dir_a / "project"
+    project_dir.mkdir(parents=True)
+    runtime_a = tmp_path / "runtime-a"
+    runtime_b = tmp_path / "runtime-b"
+    runtime_a.mkdir()
+    runtime_b.mkdir()
+    registry = tmp_path / "reg.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "common_runtime_root": str(runtime_b),
+                "goals": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(dir_a)
+    assert (
+        main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_a),
+                "dashboard",
+                "--scan-path",
+                "./project",
+                "--format",
+                "json",
+            ]
+        )
+        == 1
+    )
+    deprecation = json.loads(capsys.readouterr().out)
+    assert deprecation["workbench_workdir_compatible"] is True
+
+    other_cwd = tmp_path / "empty-cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    captured_requests: list[dict[str, object]] = []
+
+    real_run = subprocess.run
+
+    def capture_wb_request(cmd, **kwargs):
+        if "input" not in kwargs:
+            return real_run(cmd, **kwargs)
+        captured_requests.append(json.loads(kwargs["input"]))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "state": "running"}))
+
+    monkeypatch.setattr(wb_cmd.subprocess, "run", capture_wb_request)
+    rec_tokens = shlex.split(str(deprecation["recommended_command"]))
+    assert rec_tokens[0] == "loopx"
+    assert main(rec_tokens[1:]) == 0
+    monkeypatch.setattr(wb_cmd.subprocess, "run", real_run)
+    capsys.readouterr()
+    assert len(captured_requests) == 1
+    wb_request = dict(captured_requests[0])
+    assert wb_request["registry"] == str(registry.resolve())
+    assert wb_request["runtimeRoot"] == str(runtime_a.resolve())
+
+    stub_app = tmp_path / "stub-wb-app"
+    (stub_app / "packages" / "daemon" / "dist").mkdir(parents=True)
+    (stub_app / "packages" / "web" / "dist").mkdir(parents=True)
+    (stub_app / "node_modules").mkdir(parents=True)
+    (stub_app / "packages" / "daemon" / "package.json").write_text(
+        '{"name": "stub-workbench-daemon", "type": "module"}\n',
+        encoding="utf-8",
+    )
+    (stub_app / "packages" / "daemon" / "dist" / "index.js").write_text("export {};\n", encoding="utf-8")
+    (stub_app / "packages" / "daemon" / "dist" / "workbench-lifecycle.js").write_text(
+        "export const configuredOarSessionOwner = () => 'core';\n",
+        encoding="utf-8",
+    )
+    (stub_app / "packages" / "daemon" / "dist" / "config.js").write_text(
+        "export const adoptLegacyEnv = () => {};\n",
+        encoding="utf-8",
+    )
+    (stub_app / "packages" / "web" / "dist" / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+
+    captured_spawn = tmp_path / "captured-core-spawn.json"
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text(
+        f"#!{probe.executable}\n"
+        "const { writeFileSync } = require('node:fs');\n"
+        f"writeFileSync({json.dumps(str(captured_spawn))}, JSON.stringify({{\n"
+        "  argv: process.argv.slice(2),\n"
+        "  loopx_registry: process.env.LOOPX_REGISTRY ?? null,\n"
+        "}));\n"
+        "process.exit(1);\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o700)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_core_port = sock.getsockname()[1]
+
+    repo_root = Path(__file__).resolve().parents[1]
+    workbench_entry = repo_root / "loopx" / "control_plane" / "runtime" / "workbench.ts"
+    short_tmp_root = "/tmp" if Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(dir=short_tmp_root, prefix="lxwb-") as short_state:
+        wb_request.update(
+            {
+                "stateDir": short_state,
+                "appDir": str(stub_app),
+                "pythonExecutable": str(fake_python),
+                "corePort": unused_core_port,
+            }
+        )
+        proc = subprocess.run(
+            [
+                probe.executable,
+                "--no-warnings",
+                "--experimental-strip-types",
+                *node_typescript_flags(),
+                str(workbench_entry),
+            ],
+            input=json.dumps(wb_request),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    assert proc.returncode == 1
+    assert captured_spawn.is_file(), proc.stdout + proc.stderr
+    spawn_data = json.loads(captured_spawn.read_text(encoding="utf-8"))
+    spawn_argv = list(spawn_data["argv"])
+    assert spawn_argv[:2] == ["-m", "loopx.entrypoint"]
+    cli_argv = spawn_argv[2:]
+
+    if spawn_data["loopx_registry"] is not None:
+        monkeypatch.setenv("LOOPX_REGISTRY", str(spawn_data["loopx_registry"]))
+    else:
+        monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    parsed_args = parse_cli_args(build_parser(), cli_argv)
+    resolved_reg, _ = resolve_cli_registry(parsed_args, cli_argv)
+    chat_opts = chat_server_options(parsed_args, registry_path=resolved_reg)
+    assert Path(chat_opts["registry_path"]).resolve() == registry.resolve()
+    assert chat_opts["runtime_root_override"] == str(runtime_a.resolve())
+    assert (
+        effective_runtime_root(chat_opts["registry_path"], chat_opts["runtime_root_override"]).resolve()
+        == runtime_a.resolve()
+    )
+    assert effective_runtime_root(chat_opts["registry_path"], None).resolve() == runtime_b.resolve()
+    assert [p.resolve() for p in chat_opts["scan_roots"]] == [project_dir.resolve()]
+
+
+@pytest.mark.parametrize("spaced_name", [" notes.txt", "notes.txt "])
+@pytest.mark.parametrize("scan_flag", ["--scan-path", "--scan-root"])
+def test_dashboard_whitespace_filenames_stay_pinned_to_original_file_across_cwds(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    spaced_name: str,
+    scan_flag: str,
+) -> None:
+    import shlex
+
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    monkeypatch.setattr(support_control, "_standalone_core", lambda: False)
+    monkeypatch.setattr(support_control, "_workbench_bundle_installed", lambda: True)
+
+    chat_calls: list[dict[str, object]] = []
+    dash_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(support_control, "serve_chat", lambda **kwargs: chat_calls.append(kwargs))
+    monkeypatch.setattr(
+        support_control,
+        "launch_dashboard",
+        lambda **kwargs: dash_calls.append(kwargs) or 23,
+        raising=False,
+    )
+
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    clean_file_a = dir_a / spaced_name
+    clean_file_a.write_text("public single-file note in dir A\n", encoding="utf-8")
+
+    colliding_dir_b = dir_b / spaced_name
+    colliding_dir_b.mkdir()
+    (colliding_dir_b / "secret.txt").write_text("ghp_" + ("A" * 36) + "\n", encoding="utf-8")
+
+    registry = tmp_path / "reg.json"
+    registry.write_text('{"schema_version": "0.1", "goals": []}\n', encoding="utf-8")
+    runtime_root = tmp_path / "rt"
+    runtime_root.mkdir()
+
+    # Positive control: scanning the colliding directory in dir_b fails `loopx check`.
+    assert (
+        main(
+            [
+                "--format",
+                "json",
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_root),
+                "check",
+                "--scan-path",
+                str(colliding_dir_b),
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    monkeypatch.chdir(dir_a)
+    assert (
+        main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_root),
+                "dashboard",
+                scan_flag,
+                spaced_name,
+                "--no-open",
+                "--format",
+                "json",
+            ]
+        )
+        == 1
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["workbench_workdir_compatible"] is False
+    assert "file_check_command" in payload
+
+    # Switch to dir_b (where `spaced_name` is a secret-containing directory!) and execute all 3 commands.
+    monkeypatch.chdir(dir_b)
+
+    assert main(shlex.split(str(payload["recommended_command"]))[1:]) == 0
+    assert chat_calls[-1]["scan_roots"] == [clean_file_a]
+    assert clean_file_a.is_file()
+    assert colliding_dir_b not in chat_calls[-1]["scan_roots"]
+
+    assert main(["--format", "json", *shlex.split(str(payload["file_check_command"]))[1:]]) == 0
+    check_payload = json.loads(capsys.readouterr().out)
+    assert check_payload["ok"] is True
+
+    assert main(shlex.split(str(payload["legacy_fallback_command"]))[1:]) == 23
+    assert dash_calls[-1]["scan_roots"] == [clean_file_a]
+
+    # Leading/trailing-space directories also stay rejected for Workbench `--workdir` while anchored to dir_a.
+    spaced_dir_name = " proj" if spaced_name.startswith(" ") else "proj "
+    spaced_dir_a = dir_a / spaced_dir_name
+    spaced_dir_a.mkdir()
+    (dir_b / spaced_dir_name).mkdir()
+    monkeypatch.chdir(dir_a)
+    assert (
+        main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_root),
+                "dashboard",
+                scan_flag,
+                spaced_dir_name,
+                "--no-open",
+                "--format",
+                "json",
+            ]
+        )
+        == 1
+    )
+    dir_payload = json.loads(capsys.readouterr().out)
+    assert dir_payload["workbench_workdir_compatible"] is False
+    monkeypatch.chdir(dir_b)
+    assert main(shlex.split(str(dir_payload["recommended_command"]))[1:]) == 0
+    assert chat_calls[-1]["scan_roots"] == [spaced_dir_a]

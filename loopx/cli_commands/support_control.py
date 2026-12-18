@@ -277,7 +277,7 @@ def _dashboard_scan_root_was_supplied(args: argparse.Namespace) -> bool:
     raw_scan_root = getattr(args, "scan_root", None)
     return bool(
         isinstance(raw_scan_root, str)
-        and raw_scan_root.strip()
+        and raw_scan_root
         and raw_scan_root != default_public_scan_root()
     )
 
@@ -315,12 +315,12 @@ def _resolve_dashboard_inputs(
     raw_scan_paths = [
         str(item)
         for item in (getattr(args, "scan_path", []) or [])
-        if str(item).strip()
+        if str(item)
     ]
     raw_scan_root = getattr(args, "scan_root", None)
     if raw_scan_paths:
         explicit_scan_pairs = [(item, pin_cli_path(item)) for item in raw_scan_paths]
-    elif _dashboard_scan_root_was_supplied(args) and raw_scan_root and str(raw_scan_root).strip():
+    elif _dashboard_scan_root_was_supplied(args) and raw_scan_root and str(raw_scan_root):
         raw_root_text = str(raw_scan_root)
         explicit_scan_pairs = [(raw_root_text, pin_cli_path(raw_root_text))]
     else:
@@ -348,9 +348,9 @@ def _inspect_dashboard_migration(
     registry_was_supplied: bool = False,
 ) -> dict[str, object]:
     from urllib.parse import quote
-    from ..python_install_owner import split_cli_compatibility_ready
+    from .workbench import workbench_cli_is_available
 
-    workbench_cli_available = not (_standalone_core() and not split_cli_compatibility_ready())
+    workbench_cli_available = workbench_cli_is_available(standalone_core=_standalone_core())
     workbench_installed = workbench_cli_available and _workbench_bundle_installed()
     (
         effective_registry_path,
@@ -510,9 +510,11 @@ def handle_support_control_command(
         return handle_lark_bridge_command(args, print_payload=print_payload, output_format=output_format)
 
     if args.command == "workbench":
+        import os
         from .workbench import handle_workbench_command
+        registry_configured = registry_was_supplied or bool(os.environ.get("LOOPX_REGISTRY", "").strip())
         return handle_workbench_command(args, print_payload=print_payload, output_format=output_format,
-                                        explicit_registry=registry_path if registry_was_supplied else None)
+                                        explicit_registry=registry_path if registry_configured else None)
 
     if args.command == "dsh-launch":
         return handle_dsh_launch_command(args)

@@ -108,9 +108,9 @@ def cli_option_args(flag: str, value: object) -> list[str]:
 
 
 def pin_cli_path(raw_path: str | Path) -> str:
-    """Anchor an explicit CLI path to the invoking cwd without folding `..` before symlinks."""
+    """Anchor an explicit CLI path to the invoking cwd without stripping spaces or folding `..` before symlinks."""
     text = str(raw_path)
-    if text.strip() != text:
+    if not text or any(ord(c) < 32 for c in text):
         return text
     return str(Path(text).expanduser().absolute())
 

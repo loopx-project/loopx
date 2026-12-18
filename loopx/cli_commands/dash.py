@@ -222,13 +222,15 @@ def _handle_serve(
         )
         return 1
     if not bool(getattr(args, "legacy", False)):
+        from .workbench import workbench_cli_is_available
+
+        workbench_cli_available = workbench_cli_is_available()
         global_prefix = explicit_global_cli_argv(
             args,
             registry_path=registry_path,
             registry_was_supplied=registry_was_supplied,
             runtime_root_override=runtime_root_arg,
         )
-        recommended_command = shlex.join([*global_prefix, "workbench", "start", "--with-core"])
         export_parts = [*global_prefix, "dash", "generate"]
         legacy_parts = [*global_prefix, "dash", "serve", "--legacy"]
         if focus_goal_id:
@@ -244,6 +246,11 @@ def _handle_serve(
             legacy_parts.append("--verbose")
         static_export_command = shlex.join(export_parts)
         legacy_fallback_command = shlex.join(legacy_parts)
+        recommended_command = (
+            shlex.join([*global_prefix, "workbench", "start", "--with-core"])
+            if workbench_cli_available
+            else static_export_command
+        )
         focus_goal_hash = (
             f"#/goals/{quote(focus_goal_id, safe='')}/overview"
             if focus_goal_id
@@ -254,6 +261,7 @@ def _handle_serve(
             "mode": "serve",
             "deprecated": True,
             "started": False,
+            "workbench_cli_available": workbench_cli_available,
             "focus_goal_id": focus_goal_id,
             "registry": str(registry_path),
             "error_code": "dash_serve_deprecated",
@@ -263,13 +271,20 @@ def _handle_serve(
         }
         if focus_goal_hash is not None:
             payload["focus_goal_hash"] = focus_goal_hash
-        payload["error"] = (
-            "`loopx dash` live polling panel is deprecated and does not start by default. "
-            f"Use `{recommended_command}` for live fleet and single-Goal progress"
-            + (f" (`{focus_goal_hash}`)" if focus_goal_hash else "")
-            + f", `{static_export_command}` for a one-shot offline snapshot, "
-            f"or `{legacy_fallback_command}` as an explicit temporary fallback."
-        )
+        if workbench_cli_available:
+            payload["error"] = (
+                "`loopx dash` live polling panel is deprecated and does not start by default. "
+                f"Use `{recommended_command}` for live fleet and single-Goal progress"
+                + (f" (`{focus_goal_hash}`)" if focus_goal_hash else "")
+                + f", `{static_export_command}` for a one-shot offline snapshot, "
+                f"or `{legacy_fallback_command}` as an explicit temporary fallback."
+            )
+        else:
+            payload["error"] = (
+                "`loopx dash` live polling panel is deprecated and standalone loopx-core does not bundle "
+                f"`loopx workbench`. Use `{static_export_command}` for a one-shot offline snapshot, "
+                f"or `{legacy_fallback_command}` as an explicit temporary fallback."
+            )
         print_payload(
             payload,
             output_format(args),

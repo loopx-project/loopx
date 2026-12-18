@@ -680,3 +680,196 @@ def test_serve_dash_rejects_blank_goal_id_before_binding_socket(
             port=0,
             goal_id="   ",
         )
+
+
+def test_dash_serve_recommended_command_preserves_runtime_root_into_managed_core_and_standalone_fallback(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+):
+    import os
+    import shlex
+    import socket
+    import subprocess
+    import tempfile
+    from types import SimpleNamespace
+    from loopx.cli import build_parser
+    from loopx.cli_commands import workbench as wb_cmd
+    from loopx.cli_commands.support_control_chat import chat_server_options
+    from loopx.cli_runtime import parse_cli_args, resolve_cli_registry
+    from loopx.control_plane.runtime.node_probe import node_typescript_flags, probe_node
+    from loopx.paths import effective_runtime_root
+
+    monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    runtime_a = tmp_path / "runtime-a"
+    runtime_b = tmp_path / "runtime-b"
+    runtime_a.mkdir()
+    runtime_b.mkdir()
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": "0.1",
+                "common_runtime_root": str(runtime_b),
+                "goals": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    empty_cwd = tmp_path / "empty-cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+
+    # 1. Standalone loopx-core without `loopx workbench` falls back to static_export_command.
+    monkeypatch.setattr(wb_cmd, "workbench_cli_is_available", lambda **_kw: False)
+    assert (
+        entrypoint_main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_a),
+                "--format",
+                "json",
+                "dash",
+                "serve",
+                "--goal-id",
+                "sample-a",
+            ]
+        )
+        == 1
+    )
+    standalone_payload = json.loads(capsys.readouterr().out)
+    assert standalone_payload["workbench_cli_available"] is False
+    assert standalone_payload["recommended_command"] == standalone_payload["static_export_command"]
+
+    # 2. Full install propagates explicit `--runtime-root A` (overriding registry `common_runtime_root: B`)
+    #    all the way through `recommended_command` -> `workbench.ts` -> spawned Core `chat` consumer.
+    monkeypatch.setattr(wb_cmd, "workbench_cli_is_available", lambda **_kw: True)
+    assert (
+        entrypoint_main(
+            [
+                "--registry",
+                str(registry),
+                "--runtime-root",
+                str(runtime_a),
+                "--format",
+                "json",
+                "dash",
+                "serve",
+                "--goal-id",
+                "sample-a",
+            ]
+        )
+        == 1
+    )
+    deprecation = json.loads(capsys.readouterr().out)
+    assert deprecation["workbench_cli_available"] is True
+
+    probe = probe_node()
+    if not (probe.ready and probe.executable):
+        pytest.skip("Node.js 24.21.0+ is required to exercise workbench.ts managed Core spawn")
+
+    captured_requests: list[dict[str, object]] = []
+
+    real_run = subprocess.run
+
+    def capture_wb_request(cmd, **kwargs):
+        if "input" not in kwargs:
+            return real_run(cmd, **kwargs)
+        captured_requests.append(json.loads(kwargs["input"]))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "state": "running"}))
+
+    monkeypatch.setattr(wb_cmd.subprocess, "run", capture_wb_request)
+    rec_tokens = shlex.split(deprecation["recommended_command"])
+    assert rec_tokens[0] == "loopx"
+    assert entrypoint_main(rec_tokens[1:]) == 0
+    monkeypatch.setattr(wb_cmd.subprocess, "run", real_run)
+    capsys.readouterr()
+    assert len(captured_requests) == 1
+    wb_request = dict(captured_requests[0])
+    assert wb_request["registry"] == str(registry.resolve())
+    assert wb_request["runtimeRoot"] == str(runtime_a.resolve())
+
+    stub_app = tmp_path / "stub-wb-dash"
+    (stub_app / "packages" / "daemon" / "dist").mkdir(parents=True)
+    (stub_app / "packages" / "web" / "dist").mkdir(parents=True)
+    (stub_app / "node_modules").mkdir(parents=True)
+    (stub_app / "packages" / "daemon" / "package.json").write_text(
+        '{"name": "stub-workbench-daemon", "type": "module"}\n',
+        encoding="utf-8",
+    )
+    (stub_app / "packages" / "daemon" / "dist" / "index.js").write_text("export {};\n", encoding="utf-8")
+    (stub_app / "packages" / "daemon" / "dist" / "workbench-lifecycle.js").write_text(
+        "export const configuredOarSessionOwner = () => 'core';\n",
+        encoding="utf-8",
+    )
+    (stub_app / "packages" / "daemon" / "dist" / "config.js").write_text(
+        "export const adoptLegacyEnv = () => {};\n",
+        encoding="utf-8",
+    )
+    (stub_app / "packages" / "web" / "dist" / "index.html").write_text("<!doctype html>\n", encoding="utf-8")
+
+    captured_spawn = tmp_path / "dash-core-spawn.json"
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text(
+        f"#!{probe.executable}\n"
+        "const { writeFileSync } = require('node:fs');\n"
+        f"writeFileSync({json.dumps(str(captured_spawn))}, JSON.stringify({{\n"
+        "  argv: process.argv.slice(2),\n"
+        "  loopx_registry: process.env.LOOPX_REGISTRY ?? null,\n"
+        "}));\n"
+        "process.exit(1);\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o700)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_core_port = sock.getsockname()[1]
+
+    repo_root = Path(__file__).resolve().parents[2]
+    workbench_entry = repo_root / "loopx" / "control_plane" / "runtime" / "workbench.ts"
+    short_tmp_root = "/tmp" if Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(dir=short_tmp_root, prefix="lxwb-") as short_state:
+        wb_request.update(
+            {
+                "stateDir": short_state,
+                "appDir": str(stub_app),
+                "pythonExecutable": str(fake_python),
+                "corePort": unused_core_port,
+            }
+        )
+        proc = subprocess.run(
+            [
+                probe.executable,
+                "--no-warnings",
+                "--experimental-strip-types",
+                *node_typescript_flags(),
+                str(workbench_entry),
+            ],
+            input=json.dumps(wb_request),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    assert proc.returncode == 1
+    assert captured_spawn.is_file(), proc.stdout + proc.stderr
+    spawn_data = json.loads(captured_spawn.read_text(encoding="utf-8"))
+    cli_argv = list(spawn_data["argv"])[2:]
+
+    if spawn_data["loopx_registry"] is not None:
+        monkeypatch.setenv("LOOPX_REGISTRY", str(spawn_data["loopx_registry"]))
+    else:
+        monkeypatch.delenv("LOOPX_REGISTRY", raising=False)
+    parsed_args = parse_cli_args(build_parser(), cli_argv)
+    resolved_reg, _ = resolve_cli_registry(parsed_args, cli_argv)
+    chat_opts = chat_server_options(parsed_args, registry_path=resolved_reg)
+    assert Path(chat_opts["registry_path"]).resolve() == registry.resolve()
+    assert chat_opts["runtime_root_override"] == str(runtime_a.resolve())
+    assert os.path.samefile(
+        effective_runtime_root(chat_opts["registry_path"], chat_opts["runtime_root_override"]),
+        runtime_a,
+    )
