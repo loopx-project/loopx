@@ -42,6 +42,15 @@ def _render_spend_ceiling(result: dict[str, Any]) -> str:
         if decision.get("headroom_before") is not None:
             lines.append(f"Headroom before: {decision['headroom_before']}")
     lines.append(f"Enforcement: {result['enforcement']}")
+    unqualified = result.get("unqualified_launchers") or []
+    if unqualified:
+        lines.append("Unqualified launchers:")
+        for record in unqualified:
+            breach = record.get("breach") or {}
+            lines.append(
+                f"  {record['profile_id']} ({record['unit']}): "
+                f"{breach.get('actual')} > {breach.get('bound')}"
+            )
     return "\n".join(lines)
 
 
@@ -140,6 +149,19 @@ def register_spend_ceiling_command(subparsers: Any, add_format: Any) -> None:
     )
     p.add_argument("--launch-bound-source", help="Who enforces the bound.")
     p.add_argument("--launch-bound-readback-id", help="Readback proving the bound was applied.")
+    p.add_argument(
+        "--requalify-launcher",
+        action="store_true",
+        help="Record owner evidence that a disqualified launcher applies its bound again.",
+    )
+    p.add_argument(
+        "--launcher-profile",
+        help="Opaque launcher profile id from unqualified_launchers.",
+    )
+    p.add_argument(
+        "--requalification-evidence",
+        help="Owner-provided evidence that the launcher now enforces its bound.",
+    )
 
 
 def _validate_finite_float(flag: str, value: float | None) -> None:
@@ -185,12 +207,16 @@ def _resolve_spend_ceiling_target(
 
 
 def _select_spend_ceiling_operation(args: argparse.Namespace) -> str:
+    requalifying = args.requalify_launcher
     configuring = (
-        args.amount is not None
-        or args.remove
-        or args.unit is not None
-        or args.mode is not None
-        or args.window is not None
+        not requalifying
+        and (
+            args.amount is not None
+            or args.remove
+            or args.unit is not None
+            or args.mode is not None
+            or args.window is not None
+        )
     )
     has_config_only_flags = (
         args.execute
@@ -216,11 +242,28 @@ def _select_spend_ceiling_operation(args: argparse.Namespace) -> str:
         )
     )
     operations = [
-        name for name in ("preview", "admit", "settle", "release") if getattr(args, name)
+        name
+        for name in ("preview", "admit", "settle", "release", "requalify_launcher")
+        if getattr(args, name)
     ]
     if len(operations) > 1:
-        raise ValueError("choose one of --preview, --admit, --settle or --release")
+        raise ValueError(
+            "choose one of --preview, --admit, --settle, --release "
+            "or --requalify-launcher"
+        )
     operation_flag = operations[0] if operations else None
+    if operation_flag == "requalify_launcher":
+        if args.agent_id is not None:
+            raise ValueError("--requalify-launcher is a Goal-scoped owner operation")
+        if args.launcher_profile is None:
+            raise ValueError("--requalify-launcher requires --launcher-profile")
+        if args.unit is None:
+            raise ValueError("--requalify-launcher requires --unit")
+        if args.owner_reference is None:
+            raise ValueError("--requalify-launcher requires --owner-reference")
+        if args.requalification_evidence is None:
+            raise ValueError("--requalify-launcher requires --requalification-evidence")
+        return "requalify_launcher"
     if operation_flag in {"settle", "release"}:
         if configuring or has_config_only_flags:
             raise ValueError("--settle and --release do not configure policy")
@@ -373,6 +416,17 @@ def handle_spend_ceiling_command(
                 }
             if operation == "admit":
                 payload["request_id"] = args.request_id
+        elif operation == "requalify_launcher":
+            payload.update(
+                {
+                    "launcher_profile": {
+                        "id": args.launcher_profile,
+                        "unit": args.unit,
+                    },
+                    "owner_reference": args.owner_reference,
+                    "requalification_evidence": args.requalification_evidence,
+                }
+            )
         elif operation in {"settle", "release"}:
             payload.update(
                 {

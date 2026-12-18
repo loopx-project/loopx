@@ -176,8 +176,12 @@ usage 读模型位置不变。准入是"一个纯函数加一次持久写"，因
 
 硬模式还要求已有花费的证据完整。未知或部分覆盖的测量不等于零，
 `admit_with_warning` 也不能把它变成零。结算时实际用量超过记录的 `launch_bound`，会记下
-`spend_reservation_breach`，按实际金额重算余量，并把该宿主 profile 在该单位上的硬模式
-资格标记为未通过，直到重新验收。启动后无法核对的上界不算可执行上界，准入时即拒绝。
+`spend_reservation_breach`，按实际金额重算余量，并使施加该上界的启动器 profile 在该
+单位上的硬模式资格失效，直到 owner 记录重新验收。profile 是解析后启动路径的不透明摘要，
+记录保留受影响可执行体的身份而不落本地路径；它记下超界预留 id、run id、上界、实际用量
+和时间戳，并在状态锁内、签发待用许可前再次核对，因此超界前已准入的待用许可随后也无法
+启动 Host。不带 launcher profile 的硬上界在该单位存在尚未重新验收的超界记录时同样拒绝，
+旧客户端不能借此绕过失格。启动后无法核对的上界不算可执行上界，准入时即拒绝。
 
 ### Provider 与扩展契约
 
@@ -193,6 +197,8 @@ M1 的声明是随启动器发行的 `loopx_host_bound_capability_v0` JSON 文�
 `spend_launch_bound_readback` 字段。LoopX 从即将启动的启动器推导该路径，永不接受操作员
 给出的路径。声明缺失、不可读、形状错误、绑定到另一命令或超出单位上限时，硬模式在准入前
 拒绝，零预留且 Host 不启动；只接受现有请求协议的普通适配器因此不能冒充硬模式。
+被准入的上界携带不透明的 `launcher_profile: {id, unit}`，结算与下一次准入据此归到同一
+可执行体。
 
 ## 6. 备选方案
 
@@ -237,7 +243,7 @@ M1 的声明是随启动器发行的 `loopx_host_bound_capability_v0` JSON 文�
 | UNREADABLE | 未知测量失败关闭 | 窗口内存在损坏的 `run_usage_v0` 行 | `deny`，原因 `spend_measurement_unreadable`；除决策记录外不写状态 | 不覆盖 provider 侧丢失 |
 | HARD-WARNING | 硬模式忽略告警放行 | 硬模式 scope 配置 `admit_with_warning`，历史不可读且启动上界有效 | `deny`，原因为 `spend_measurement_unreadable`；token 历史仅部分覆盖时为 `spend_measurement_incomplete` | 使用合成 usage 行 |
 | HARD-BOUND | 硬模式要求可执行上界 | 先：硬模式 scope 下启动方只给出操作员估算；再：同一 scope 下普通适配器未携带能力声明；最后：带声明的启动器施加每 Turn 上界但不回显 readback id | 只有估算时 `deny`，原因 `spend_launch_bound_unavailable`，Host 不启动；没有声明的普通适配器在准入前拒绝，零预留且 Host 不启动；声明绑定到另一命令、另一单位或更小上限时同样拒绝；已施加的上界只有在确切 Host 请求携带它、且 Host 结果回显时才被准入；回显不符、Host 崩溃、结果截断或没有结果时，即使用量行已经落盘，预留也保持 `reserved`；同一估算在软模式只作提示 | 在 File 与 SQLite 上使用带声明的合成启动器与 Host |
-| BREACH | 超界可被发现 | 以 60 token 上界准入，结算 75 token 用量 | 记录 `spend_reservation_breach`；按 75 重算余量；宿主 profile 的硬 token 资格失效 | 合成 usage 行 |
+| BREACH | 超界可被发现 | 以 60 token 上界准入，结算 75 token 用量；再用同一启动器准入一个新 Turn | 记录 `spend_reservation_breach`；按 75 重算余量；启动器 profile 的硬 token 资格失效，直到 owner 重新验收；新 Turn 以 `spend_launch_launcher_unqualified` 拒绝；待用许可在超界后无法派发 | 合成 usage 行与带声明的启动器，覆盖 File 与 SQLite |
 | IN-FLIGHT | 在途预留跨越窗口滚动 | 100 中预留 60，滚动窗口后再请求一次启动 | 第二次启动被拒绝；预留仍占用余量 | 时钟可信 |
 | ROLLBACK | 回滚保留在途余量 | 100 中预留 60，窗口滚动后停用并再次启用，再请求 60 | 第二次启动仍被拒绝，直到终态证据释放第一笔预留 | 信任时钟与策略 revision |
 | LATE-SETTLE | 迟到结算不重复计数 | 滚动后结算在途启动 | 按 run 时间戳只记一次；预转变为 `settled` | — |
@@ -255,11 +261,13 @@ M1 的声明是随启动器发行的 `loopx_host_bound_capability_v0` JSON 文�
 - 类型化原因码：`spend_ceiling_exceeded`、`spend_measurement_unreadable`、
   `spend_price_unknown`、`spend_launch_bound_unit_mismatch`、
   `spend_launch_bound_unavailable`、`spend_launch_already_issued`、
-  `spend_launch_policy_changed`、`spend_reservation_terminal`、
-  `spend_reservation_breach`、`spend_ceiling_conflict`。
-- 运维动作：配置、预览、读取，以及附带无法再花费声明的预留释放。任何动作都不得按时间
-  自动释放预留。
+  `spend_launch_policy_changed`、`spend_launch_launcher_unqualified`、
+  `spend_reservation_terminal`、`spend_reservation_breach`、`spend_ceiling_conflict`。
+- 运维动作：配置、预览、读取、附带无法再花费声明的预留释放，以及 owner 以引用和证据
+  重新验收启动器后的重新验收动作。任何动作都不得按时间自动释放预留。
 - 拒绝幂等并出现在现有决策投影中，使下一次唤醒不会盲目撞同一堵墙。
+- 实测超界使启动器失去硬模式资格；读取投影的 `unqualified_launchers` 列出 profile、
+  单位与超界记录，直到 owner 重新验收。
 
 ## 11. 规范交付计划
 

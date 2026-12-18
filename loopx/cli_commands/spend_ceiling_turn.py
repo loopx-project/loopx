@@ -128,6 +128,13 @@ def host_launch_bound_from_args(
         "amount": int(amount),
         "source": HOST_LAUNCH_BOUND_SOURCE,
         "readback_id": f"host-spend-bound:{turn_instance_id}",
+        # The quota owner disqualifies this launcher after a measured breach
+        # until an owner records requalification evidence. Profile identity is
+        # opaque: the resolved launcher is hashed, never stored as a path.
+        "launcher_profile": {
+            "id": capability["launcher_profile"],
+            "unit": "tokens",
+        },
     }
 
 

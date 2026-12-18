@@ -14,6 +14,7 @@ from ..control_plane.turn_driver.command_validation import normalize_host_argv
 
 
 HOST_BOUND_CAPABILITY_SCHEMA = "loopx_host_bound_capability_v0"
+HOST_LAUNCHER_PROFILE_SCHEMA = "loopx_launcher_profile_v0"
 HOST_BOUND_DECLARATION_SUFFIX = ".loopx-host-bound.json"
 HOST_BOUND_READBACK_FIELD = "spend_launch_bound_readback"
 HOST_BOUND_UNITS = {"tokens", "usd"}
@@ -33,6 +34,21 @@ def argv_digest(argv: Sequence[str]) -> str:
     return hashlib.sha256(
         json.dumps(list(argv), ensure_ascii=True).encode("utf-8")
     ).hexdigest()
+
+
+def launcher_profile_id(launcher: Path) -> str:
+    """Return a stable, opaque identity for the launcher that applies a bound.
+
+    The profile is the resolved launcher a Host bridge spawns. It deliberately
+    excludes argv: the same launcher applies the same declared per-launch bound
+    to every Turn, while the prompt and Turn id differ. Hashing keeps a local
+    filesystem path out of the quota store record.
+    """
+    payload = json.dumps(
+        {"schema_version": HOST_LAUNCHER_PROFILE_SCHEMA, "launcher": str(launcher)},
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return "launcher:" + hashlib.sha256(payload).hexdigest()
 
 
 def _host_search_path(project_root: Path) -> str:
@@ -196,4 +212,4 @@ def host_bound_capability(argv: Sequence[str], *, project_root: Path) -> dict[st
         raise HostBoundCapabilityUnavailable(
             "selected Host capability declaration does not cover this exact command"
         )
-    return declaration
+    return {**declaration, "launcher_profile": launcher_profile_id(launcher)}

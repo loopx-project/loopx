@@ -1278,3 +1278,204 @@ test("legacy holds without dispatch tracking remain consumed", () => withRoot(as
   assert.equal(permit.reason_code, "spend_launch_already_issued");
   assert.equal((permit.reservation as Record<string, unknown>).launch_dispatch, "issued");
 }));
+
+const LAUNCHER_PROFILE = {id: "launcher:" + "a".repeat(64), unit: "tokens" as const};
+const OTHER_LAUNCHER_PROFILE = {id: "launcher:" + "b".repeat(64), unit: "tokens" as const};
+
+async function configureHardBound(root: string, amount = 100): Promise<void> {
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount,
+    owner_reference: "owner", expected_revision: 0,
+  });
+}
+
+function bounded(amount: number,
+  profile: {id: string; unit: "tokens"} = LAUNCHER_PROFILE) {
+  return {
+    unit: "tokens" as const, amount, source: "host",
+    readback_id: `host-spend-bound:${amount}`, advisory: false,
+    launcher_profile: profile,
+  };
+}
+
+function settledView(runId: string, tokens: number, total: number) {
+  return {
+    observations: {"": {unit: "tokens", observed: total, coverage: "complete"}},
+    visible_run_usage: {[runId]: {tokens, windows: {"24h": true}}},
+  };
+}
+
+test("a measured launcher breach blocks the next hard-mode permit until requalified",
+  () => withRoot(async root => {
+    await configureHardBound(root);
+    const admitted = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-a",
+      observations: {"": {unit: "tokens", observed: 0, coverage: "complete"}},
+      launch_bound: bounded(10),
+    });
+    assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+    assert.deepEqual((admitted.reservation as Record<string, unknown>).launch_profile,
+      LAUNCHER_PROFILE);
+    const permit = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-a",
+    });
+    assert.equal(permit.launch_allowed, true);
+    const breach = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-a",
+      run_id: "run-a", actual_amount: 12, terminal_evidence: "host usage row",
+      ...settledView("run-a", 12, 12),
+    });
+    assert.equal(breach.reason_code, "spend_reservation_breach");
+    const read = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "read",
+    });
+    const unqualified = read.unqualified_launchers as Record<string, unknown>[];
+    assert.equal(unqualified.length, 1);
+    assert.equal(unqualified[0].profile_id, LAUNCHER_PROFILE.id);
+    assert.equal((unqualified[0].breach as Record<string, unknown>).actual, 12);
+    // A new Turn with the same launcher and declaration is refused before any
+    // reservation is written, even though its own history rows are complete.
+    const denied = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-b",
+      observations: {"": {unit: "tokens", observed: 12, coverage: "complete"}},
+      launch_bound: bounded(10),
+    });
+    assert.equal((denied.decision as Record<string, unknown>).decision, "deny");
+    assert.equal((denied.decision as Record<string, unknown>).reason_code,
+      "spend_launch_launcher_unqualified");
+    // The settled run's usage is visible in this view, so its hold released:
+    // the remaining headroom (88 tokens against a 10-token bound) is enough.
+    // Only the launcher disqualification refuses the new Turn.
+    assert.deepEqual((denied.outstanding_reserved as Record<string, unknown>[])
+      .map(r => r.request_id), []);
+    const other = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-other",
+      observations: {"": {unit: "tokens", observed: 12, coverage: "complete"}},
+      launch_bound: bounded(10, OTHER_LAUNCHER_PROFILE),
+    });
+    assert.equal((other.decision as Record<string, unknown>).decision, "admit");
+    const requalified = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "requalify_launcher",
+      launcher_profile: LAUNCHER_PROFILE,
+      owner_reference: "owner revalidation",
+      requalification_evidence: "host smoke run applied and echoed the 10-token bound",
+    });
+    assert.equal((requalified.requalified as Record<string, unknown>).requalification
+      != null, true);
+    const after = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "read",
+    });
+    assert.deepEqual(after.unqualified_launchers, []);
+    const readmitted = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-b",
+      observations: {"": {unit: "tokens", observed: 12, coverage: "complete"}},
+      launch_bound: bounded(10),
+    });
+    assert.equal((readmitted.decision as Record<string, unknown>).decision, "admit");
+  }));
+
+test("a breach refuses a permit already pending for the same launcher profile",
+  () => withRoot(async root => {
+    await configureHardBound(root);
+    await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-pending",
+      observations: {"": {unit: "tokens", observed: 0, coverage: "complete"}},
+      launch_bound: bounded(10),
+    });
+    await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-breached",
+      observations: {"": {unit: "tokens", observed: 0, coverage: "complete"}},
+      launch_bound: bounded(10),
+    });
+    const permit = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-breached",
+    });
+    assert.equal(permit.launch_allowed, true);
+    await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-breached",
+      run_id: "run-b", actual_amount: 12, terminal_evidence: "host usage row",
+      ...settledView("run-b", 12, 12),
+    });
+    const refused = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-pending",
+    });
+    assert.equal(refused.launch_allowed, false);
+    assert.equal(refused.reason_code, "spend_launch_launcher_unqualified");
+    const read = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "read",
+    });
+    const pending = (read.outstanding_reserved as Record<string, unknown>[])
+      .find(r => r.request_id === "req-pending");
+    assert.equal(pending?.launch_dispatch, "pending");
+    assert.equal((pending?.launch_profile as Record<string, unknown> | undefined)?.id,
+      LAUNCHER_PROFILE.id);
+    await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "requalify_launcher",
+      launcher_profile: LAUNCHER_PROFILE,
+      owner_reference: "owner revalidation",
+      requalification_evidence: "host smoke run applied and echoed the 10-token bound",
+    });
+    const issued = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-pending",
+    });
+    assert.equal(issued.launch_allowed, true);
+  }));
+
+test("a launcher that settles inside its bound stays eligible", () => withRoot(async root => {
+  await configureHardBound(root);
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-a",
+    observations: {"": {unit: "tokens", observed: 0, coverage: "complete"}},
+    launch_bound: bounded(12),
+  });
+  await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-a",
+  });
+  const settled = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-a",
+    run_id: "run-a", actual_amount: 12, terminal_evidence: "host usage row",
+    ...settledView("run-a", 12, 12),
+  });
+  assert.equal(settled.reason_code, undefined);
+  assert.equal((settled.reservation as Record<string, unknown>).state, "settled");
+  const read = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "read",
+  });
+  assert.deepEqual(read.unqualified_launchers, []);
+  const admitted = await manageSpendCeiling({
+    runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-b",
+    observations: {"": {unit: "tokens", observed: 12, coverage: "complete"}},
+    launch_bound: bounded(12),
+  });
+    assert.equal((admitted.decision as Record<string, unknown>).decision, "admit");
+    assert.equal((await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-b",
+    })).launch_allowed, true);
+  }));
+
+test("an executable bound without a launcher profile cannot bypass a disqualification",
+  () => withRoot(async root => {
+    await configureHardBound(root);
+    await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-a",
+      observations: {"": {unit: "tokens", observed: 0, coverage: "complete"}},
+      launch_bound: bounded(10),
+    });
+    await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "begin_launch", request_id: "req-a",
+    });
+    await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-a",
+      run_id: "run-a", actual_amount: 12, terminal_evidence: "host usage row",
+      ...settledView("run-a", 12, 12),
+    });
+    const unprofiled = await manageSpendCeiling({
+      runtime_root: root, goal_id: goal, operation: "admit", request_id: "req-unprofiled",
+      observations: {"": {unit: "tokens", observed: 12, coverage: "complete"}},
+      launch_bound: {unit: "tokens", amount: 10, source: "manual", readback_id: "manual-1"},
+    });
+    assert.equal((unprofiled.decision as Record<string, unknown>).decision, "deny");
+    assert.equal((unprofiled.decision as Record<string, unknown>).reason_code,
+      "spend_launch_launcher_unqualified");
+  }));

@@ -36,6 +36,7 @@ export type SpendReason =
   | "spend_launch_bound_unavailable"
   | "spend_launch_bound_replay_mismatch"
   | "spend_launch_already_issued"
+  | "spend_launch_launcher_unqualified"
   | "spend_launch_policy_changed"
   | "spend_reservation_terminal"
   | "unconfigured";
@@ -76,6 +77,10 @@ type Reservation = {
   /** The executable binding the first admission reserved this request
    * against. A replay must repeat it, not restate a larger launch budget. */
   launch_binding: SpendLaunchBound | null;
+  /** Opaque identity of the launcher executable and unit this hold would
+   * launch. A measured breach disqualifies that profile from later hard-mode
+   * permits in the unit until the owner records requalification evidence. */
+  launch_profile: LauncherProfile | null;
   /** Whether this hold's one launch permit has been handed out. Only a
    * `pending` hold may dispatch; once issued, another process cannot reuse
    * the same reservation for a second Host start even if the readback was
@@ -96,6 +101,10 @@ type Store = {
    * read before that release cannot be paired with the newer store: it may
    * still exclude the run's usage while the hold no longer covers it. */
   settlement_revision: number;
+  /** Launcher profiles that measured above their declared per-launch bound.
+   * While a profile is listed here for a unit, that unit refuses new hard-mode
+   * admission and refuses pending permits for it. Older stores have none. */
+  launcher_qualifications: LauncherQualification[];
 };
 
 function fail(message: string): never {
@@ -141,6 +150,95 @@ function unknownSpend(value: unknown): UnknownSpend {
   return requireStringLiteral(value, ["deny", "admit_with_warning"] as const, "unknown_spend");
 }
 
+function launcherProfile(value: unknown, name: string): LauncherProfile {
+  const p = requireJsonObject(value, name);
+  return {id: text(p.id, `${name} id`), unit: unit(p.unit)};
+}
+
+function qualification(value: unknown): LauncherQualification {
+  const p = requireJsonObject(value, "launcher qualification");
+  const profileId = text(p.profile_id, "launcher qualification profile_id");
+  const u = unit(p.unit);
+  const b = requireJsonObject(p.breach, "launcher qualification breach");
+  const breach = {
+    reservation_id: text(b.reservation_id, "launcher breach reservation_id"),
+    run_id: b.run_id == null ? null : text(b.run_id, "launcher breach run_id"),
+    bound: nonNegativeSpend(b.bound, u, "launcher breach bound"),
+    actual: nonNegativeSpend(b.actual, u, "launcher breach actual"),
+    recorded_at: text(b.recorded_at, "launcher breach recorded_at"),
+  };
+  if (breach.actual <= breach.bound) {
+    fail("launcher qualification requires actual spend above the bound");
+  }
+  let requalification: LauncherQualification["requalification"] = null;
+  if (p.requalification != null) {
+    const r = requireJsonObject(p.requalification, "launcher requalification");
+    requalification = {
+      owner_reference: text(r.owner_reference, "launcher requalification owner_reference"),
+      evidence: text(r.evidence, "launcher requalification evidence"),
+      requalified_at: text(r.requalified_at, "launcher requalification requalified_at"),
+    };
+  }
+  return {profile_id: profileId, unit: u, breach, requalification};
+}
+
+function qualificationView(q: LauncherQualification): JsonObject {
+  return {profile_id: q.profile_id, unit: q.unit, breach: q.breach,
+    requalification: q.requalification};
+}
+
+/** True while the unit has any profile waiting for requalification. A bound
+ * without a profile cannot prove it comes from another launcher, so it is
+ * refused too; a managed Turn always carries the profile it will spawn. */
+function launcherBlocked(store: Store, unitValue: SpendUnit,
+  profile: LauncherProfile | null): boolean {
+  const records = store.launcher_qualifications.filter(q =>
+    q.unit === unitValue && q.requalification === null);
+  if (profile === null) return records.length > 0;
+  return records.some(q => q.profile_id === profile.id);
+}
+
+/** Admission gate: a hard-mode permit in a unit whose launcher profile is
+ * disqualified is refused before any reservation is written. */
+function launcherGate(store: Store, rules: Rule[], bound: SpendLaunchBound | null,
+  decision: SpendDecision): SpendDecision {
+  if (decision.decision !== "admit" || bound === null || bound.advisory) {
+    return decision;
+  }
+  const hardRules = rules.filter(r => r.mode === "hard" && r.unit === bound.unit);
+  if (hardRules.length === 0) return decision;
+  if (!launcherBlocked(store, bound.unit, bound.launcher_profile ?? null)) {
+    return decision;
+  }
+  const rule = hardRules[0];
+  return {...decision, decision: "deny",
+    reason_code: "spend_launch_launcher_unqualified",
+    mode: rule.mode, unit: rule.unit, window: rule.window,
+    ceiling: rule.amount, launch_bound: null, warning: null};
+}
+
+function recordLauncherBreach(store: Store, r: Reservation): void {
+  const profile = r.launch_profile;
+  if (profile === null) return;
+  const record: LauncherQualification = {
+    profile_id: profile.id,
+    unit: r.unit,
+    breach: {
+      reservation_id: r.request_id,
+      run_id: r.run_id,
+      bound: r.amount,
+      actual: r.actual ?? r.amount,
+      recorded_at: new Date().toISOString(),
+    },
+    requalification: null,
+  };
+  store.launcher_qualifications = [
+    ...store.launcher_qualifications.filter(q =>
+      q.profile_id !== profile.id || q.unit !== r.unit),
+    record,
+  ];
+}
+
 export function spendCeilingStorePath(runtimeRoot: string, goalId: string): string {
   return schedulerStatePath(runtimeRoot, {
     goalId,
@@ -160,6 +258,7 @@ const SPEND_REASONS = [
   "spend_launch_bound_unavailable",
   "spend_launch_bound_replay_mismatch",
   "spend_launch_already_issued",
+  "spend_launch_launcher_unqualified",
   "spend_launch_policy_changed",
   "spend_reservation_terminal",
   "unconfigured",
@@ -426,6 +525,11 @@ function decode(value: unknown, goal: string): Store {
     const amount = nonNegativeSpend(r.amount, u, "reservation amount");
     const state = requireStringLiteral(r.state,
       ["reserved", "settled", "released", "breached"] as const, "reservation state");
+    const launchProfile = r.launch_profile == null ? null
+      : launcherProfile(r.launch_profile, "reservation launch_profile");
+    if (launchProfile && launchProfile.unit !== u) {
+      fail("reservation launch_profile unit does not match the reservation");
+    }
     return {
       request_id: requestId,
       goal_id: goal,
@@ -450,6 +554,7 @@ function decode(value: unknown, goal: string): Store {
       // below; a current record also proves the readback it was admitted with.
       launch_binding: r.launch_binding == null
         ? null : launchBound(r.launch_binding),
+      launch_profile: launchProfile,
       // A reservation written before dispatch tracking may already have sent
       // its one launch, so history decodes as consumed.
       launch_dispatch: r.launch_dispatch === undefined ? "issued"
@@ -461,8 +566,19 @@ function decode(value: unknown, goal: string): Store {
         ? null : ruleBindings(r.launch_policy),
     };
   });
+  if (p.launcher_qualifications !== undefined && !Array.isArray(p.launcher_qualifications)) {
+    fail("spend ceiling launcher qualifications must be an array");
+  }
+  const launcherQualifications = ((p.launcher_qualifications ?? []) as unknown[])
+    .map(raw => qualification(raw));
+  const seenLaunchers = new Set<string>();
+  for (const q of launcherQualifications) {
+    const k = `${q.profile_id}\u0000${q.unit}`;
+    if (seenLaunchers.has(k)) fail("duplicate launcher qualification profile/unit");
+    seenLaunchers.add(k);
+  }
   return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations,
-    settlement_revision: settlementRevision};
+    settlement_revision: settlementRevision, launcher_qualifications: launcherQualifications};
 }
 
 async function load(path: string, goal: string): Promise<Store> {
@@ -471,7 +587,7 @@ async function load(path: string, goal: string): Promise<Store> {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision: 0, rules: [],
-      reservations: [], settlement_revision: 0};
+      reservations: [], settlement_revision: 0, launcher_qualifications: []};
   }
 }
 
@@ -526,6 +642,30 @@ export type SpendObservation = {
  * and unit, each Agent rule reads its own. Keyed by ``agent_id ?? ""``. */
 export type SpendObservations = Record<string, SpendObservation | null>;
 
+/** Opaque identity of the executable configuration that applies a bound. The
+ * profile is stable across Turns: the prompt and Turn id differ, the launcher
+ * does not. */
+export type LauncherProfile = {id: string; unit: SpendUnit};
+
+/** One launcher profile's current qualification for a unit. A breach replaces
+ * the record so at most one current status exists per (profile, unit). */
+export type LauncherQualification = {
+  profile_id: string;
+  unit: SpendUnit;
+  breach: {
+    reservation_id: string;
+    run_id: string | null;
+    bound: number;
+    actual: number;
+    recorded_at: string;
+  };
+  requalification: {
+    owner_reference: string;
+    evidence: string;
+    requalified_at: string;
+  } | null;
+};
+
 export type SpendLaunchBound = {
   unit: SpendUnit;
   amount: number;
@@ -533,6 +673,8 @@ export type SpendLaunchBound = {
   readback_id: string;
   /** An operator-declared estimate, not an applied executable bound. */
   advisory: boolean;
+  /** Only an executable bound carries the launcher that applies it. */
+  launcher_profile?: LauncherProfile | null;
 };
 
 export type SpendDecision = {
@@ -629,6 +771,7 @@ const REASON_PRECEDENCE: SpendReason[] = [
   "spend_launch_bound_unavailable",
   "spend_launch_bound_replay_mismatch",
   "spend_launch_already_issued",
+  "spend_launch_launcher_unqualified",
   "spend_launch_policy_changed",
   "spend_reservation_terminal",
   "spend_ceiling_exceeded",
@@ -730,12 +873,21 @@ function launchBound(value: unknown): SpendLaunchBound | null {
   } else {
     readbackId = text(p.readback_id, "launch bound readback_id");
   }
+  let profile: LauncherProfile | null = null;
+  if (p.launcher_profile != null) {
+    if (advisory) fail("an advisory launch bound cannot name a launcher profile");
+    profile = launcherProfile(p.launcher_profile, "launch bound launcher_profile");
+    if (profile.unit !== u) {
+      fail("launch bound launcher profile unit does not match the bound");
+    }
+  }
   return {
     unit: u,
     amount,
     source: text(p.source, "launch bound source"),
     readback_id: readbackId,
     advisory,
+    launcher_profile: profile,
   };
 }
 
@@ -751,7 +903,7 @@ function reservationView(r: Reservation): JsonObject {
     state: r.state, bounded: r.bounded, actual: r.actual,
     run_id: r.run_id, usage_visible: r.usage_visible,
     terminal_evidence: r.terminal_evidence, created_at: r.created_at,
-    launch_dispatch: r.launch_dispatch,
+    launch_dispatch: r.launch_dispatch, launch_profile: r.launch_profile,
   };
 }
 
@@ -797,6 +949,13 @@ function replayLaunchMismatch(replay: Reservation,
   // A reservation written before the field still checks the amount above.
   if (stored && (requested.unit !== stored.unit || requested.amount !== stored.amount
     || requested.readback_id !== stored.readback_id)) return true;
+  if (stored) {
+    const requestedProfile = requested.launcher_profile ?? null;
+    const storedProfile = stored.launcher_profile ?? null;
+    if ((requestedProfile === null) !== (storedProfile === null)) return true;
+    if (requestedProfile && storedProfile
+      && requestedProfile.id !== storedProfile.id) return true;
+  }
   return false;
 }
 
@@ -841,6 +1000,9 @@ function projection(store: Store, s: {goal_id: string; agent_id: string | null})
       .filter(r => consumesHeadroom(r)
         && (r.agent_id === null || s.agent_id === null || r.agent_id === s.agent_id))
       .map(reservationView),
+    unqualified_launchers: store.launcher_qualifications
+      .filter(q => q.requalification === null)
+      .map(qualificationView),
   };
 }
 
@@ -848,7 +1010,7 @@ function projection(store: Store, s: {goal_id: string; agent_id: string | null})
 export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
   const operation = requireStringLiteral(p.operation,
     ["read", "configure", "preview", "admit", "settle", "release",
-      "begin_launch"] as const, "operation");
+      "begin_launch", "requalify_launcher"] as const, "operation");
   const goal = text(p.goal_id, "goal_id");
   const root = requireNonEmptyString(p.runtime_root, "runtime_root");
   const s = scope(p, goal);
@@ -856,6 +1018,26 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
   const act = async (): Promise<JsonObject> => {
     const store = await load(path, goal);
     if (operation === "read") return projection(store, s);
+    if (operation === "requalify_launcher") {
+      if (s.agent_id !== null) {
+        fail("requalification is a Goal-scoped owner operation; omit agent_id");
+      }
+      const profile = launcherProfile(p.launcher_profile, "launcher_profile");
+      const ownerReference = text(p.owner_reference, "owner_reference");
+      const evidence = text(p.requalification_evidence, "requalification_evidence");
+      const record = store.launcher_qualifications.find(q =>
+        q.profile_id === profile.id && q.unit === profile.unit);
+      if (!record || record.requalification !== null) {
+        fail("no launcher disqualification is waiting for this profile and unit");
+      }
+      record.requalification = {
+        owner_reference: ownerReference,
+        evidence,
+        requalified_at: new Date().toISOString(),
+      };
+      await atomicWriteJson(path, store);
+      return {...projection(store, s), requalified: qualificationView(record)};
+    }
     let requestId: string | null = null;
     if (operation === "admit") {
       requestId = text(p.request_id, "request_id");
@@ -900,11 +1082,11 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       const observed = observations(p.observations, rules);
       confirmSettlements(store, visibleRunUsage(p.visible_run_usage), observed, store.rules);
       const bound = launchBound(p.launch_bound);
-      const decision = evaluateSpendDecision({
+      const decision = launcherGate(store, rules, bound, evaluateSpendDecision({
         goalId: goal, agentId: s.agent_id, rules,
         observations: observed, launchBound: bound,
         reservations: store.reservations,
-      });
+      }));
       if (operation === "preview") return {...projection(store, s), decision};
       if (rules.length === 0) return {...projection(store, s), decision};
       if (decision.decision !== "admit") return {...projection(store, s), decision};
@@ -920,6 +1102,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         run_id: null, usage_visible: false,
         decision,
         launch_binding: bounded && bound ? {...bound, advisory: false} : null,
+        launch_profile: bounded && bound ? (bound.launcher_profile ?? null) : null,
         launch_dispatch: "pending",
         launch_policy: snapshotRuleBindings(rules),
       };
@@ -957,6 +1140,14 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         // become hard with no executable bound. The caller must re-admit.
         return {...projection(store, s), launch_allowed: false,
           reason_code: "spend_launch_policy_changed",
+          reservation: reservationView(reservation)};
+      }
+      const currentHardRules = applicableSpendRules(store.rules, reservation.agent_id)
+        .filter(r => r.mode === "hard" && r.unit === reservation.unit);
+      if (reservation.bounded && currentHardRules.length > 0
+        && launcherBlocked(store, reservation.unit, reservation.launch_profile)) {
+        return {...projection(store, s), launch_allowed: false,
+          reason_code: "spend_launch_launcher_unqualified",
           reservation: reservationView(reservation)};
       }
       reservation.launch_dispatch = "issued";
@@ -1002,6 +1193,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         if (reservation.usage_visible && !wasVisible) store.settlement_revision++;
         confirmSettlements(store, usage, settleObservations, store.rules);
         if (reservation.state === "breached") {
+          recordLauncherBreach(store, reservation);
           await atomicWriteJson(path, store);
           return {...projection(store, s), reservation: reservationView(reservation),
             reason_code: "spend_reservation_breach"};
@@ -1061,7 +1253,8 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     || operation === "admit" || operation === "settle" || operation === "release"
     // A launch permit is handed out under the same store lock as the hold it
     // consumes; two racers must never both observe the same `pending` record.
-    || operation === "begin_launch";
+    || operation === "begin_launch"
+    || operation === "requalify_launcher";
   return mutating ? withFileMutationLock(path, act) : act();
 }
 

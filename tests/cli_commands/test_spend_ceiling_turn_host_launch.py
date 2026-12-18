@@ -1066,3 +1066,216 @@ def test_unchanged_soft_admission_issues_one_launch_across_retries(
     assert len(held) == 1
     assert held[0]["state"] == "reserved"
     assert held[0]["launch_dispatch"] == "issued"
+
+
+def _merge_host_usage_into_writeback(runtime: Path, turn_id: str) -> None:
+    """Match the production index shape for a completed Turn.
+
+    A production writeback record carries the host's usage block, so one run
+    keeps one index row (``history.append_run_index_record`` merges it). The
+    synthetic Host publishes its usage as a separate row, which the coverage
+    reader cannot attribute to the writeback row. Merge the same block into the
+    writeback row so the next admission is graded on a complete measurement.
+    """
+    index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    rows = [
+        json.loads(line)
+        for line in index.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    usage = next(
+        row["usage"] for row in rows
+        if row.get("run_id") == turn_id and row.get("usage") is not None
+    )
+    for row in rows:
+        if row.get("turn_instance_id") == turn_id and row.get("usage") is None:
+            row["usage"] = usage
+            break
+    index.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8",
+    )
+
+
+def _spend_read(runtime: Path) -> dict:
+    return effect_runtime_result(
+        "quota.spend_ceiling.manage",
+        {"runtime_root": str(runtime), "goal_id": GOAL_ID, "operation": "read"},
+        retry_safe=True,
+    )
+
+
+def _requalify_launcher(runtime: Path, profile_id: str) -> dict:
+    return effect_runtime_result(
+        "quota.spend_ceiling.manage",
+        {
+            "runtime_root": str(runtime),
+            "goal_id": GOAL_ID,
+            "operation": "requalify_launcher",
+            "launcher_profile": {"id": profile_id, "unit": "tokens"},
+            "owner_reference": "fixture owner revalidation",
+            "requalification_evidence": (
+                "fixture host smoke applied and echoed its declared bound"
+            ),
+        },
+        retry_safe=False,
+    )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_a_measured_breach_disqualifies_the_launcher_until_requalified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A 10-token launch that spends 12 loses its next hard permit.
+
+    The second Turn uses a new id, the same launcher file and the same
+    declaration as the first. Its history rows are complete and the ceiling
+    still has 88 tokens of headroom, so only the launcher disqualification can
+    stop it. The Host must not start until the owner records evidence.
+    """
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard", amount=100)
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project, capture=capture,
+        record_usage=True, extra=["--host-hard-token-budget", "10"],
+    )
+    assert code == 0, payload
+    settlement = payload["spend_ceiling_settlement"]
+    assert settlement["reason_code"] == "spend_reservation_breach", settlement
+    assert settlement["reservation"]["actual"] == 12
+    assert _host_invocations(capture) == 1
+    _merge_host_usage_into_writeback(runtime, TURN_ID)
+    readback = _spend_read(runtime)
+    unqualified = readback["unqualified_launchers"]
+    assert len(unqualified) == 1, readback
+    profile_id = unqualified[0]["profile_id"]
+    assert unqualified[0]["breach"]["actual"] == 12
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project, capture=capture,
+        record_usage=True, turn_id="spend-launch-fixture-2",
+        extra=["--host-hard-token-budget", "10"],
+    )
+    assert code == 1, payload
+    assert payload["status"] == "spend_ceiling_denied", payload
+    assert payload["spend_ceiling"]["reason_code"] == "spend_launch_launcher_unqualified"
+    assert payload["effects"] == {
+        "host_invoked": False,
+        "state_written": False,
+        "quota_spent": False,
+        "scheduler_acknowledged": False,
+    }
+    assert _host_invocations(capture) == 1
+    assert [
+        r["request_id"] for r in _reservations(runtime)
+    ] == [f"turn-spend:{TURN_ID}"]
+
+    requalified = _requalify_launcher(runtime, profile_id)
+    assert requalified["requalified"]["requalification"] is not None
+    assert _spend_read(runtime)["unqualified_launchers"] == []
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project, capture=capture,
+        record_usage=True, turn_id="spend-launch-fixture-3",
+        extra=["--host-hard-token-budget", "10"],
+    )
+    assert code == 0, payload
+    assert payload["status"] == "committed", payload
+    assert _host_invocations(capture) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_a_launcher_settling_inside_its_bound_needs_no_requalification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """The 12-token per-launch declaration is a control, not a breach."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard", amount=100)
+    capture = project / "host-request.json"
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project, capture=capture,
+        record_usage=True, extra=["--host-hard-token-budget", "12"],
+    )
+    assert code == 0, payload
+    settlement = payload["spend_ceiling_settlement"]
+    assert settlement["reservation"]["state"] == "settled", settlement
+    assert "reason_code" not in settlement or settlement["reason_code"] is None
+    assert _spend_read(runtime)["unqualified_launchers"] == []
+    assert _host_invocations(capture) == 1
+    _merge_host_usage_into_writeback(runtime, TURN_ID)
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project, capture=capture,
+        record_usage=True, turn_id="spend-launch-fixture-2",
+        extra=["--host-hard-token-budget", "12"],
+    )
+    assert code == 0, payload
+    assert payload["status"] == "committed", payload
+    assert _host_invocations(capture) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_a_pending_permit_is_refused_after_its_launcher_breaches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """A permit admitted before the breach cannot dispatch after it."""
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    _configure_rule(runtime, mode="hard", amount=100)
+    capture = project / "host-request.json"
+    host_argv = _install_launcher(project, echo_readback=True, record_usage=True)
+
+    pending_turn = "spend-launch-pending"
+    bound = host_launch_bound_from_args(
+        SimpleNamespace(
+            host="generic-cli",
+            host_hard_token_budget=10,
+            spend_host_token_budget=None,
+            spend_host_cost_budget=None,
+        ),
+        pending_turn,
+        host_argv=host_argv,
+        project_root=project,
+    )
+    admitted = admit_turn_spend(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=pending_turn, launch_bound=bound,
+    )
+    assert admitted["admitted"] is True, admitted
+
+    code, payload = _run_once(
+        registry=registry, runtime=runtime, project=project, capture=capture,
+        host_argv=host_argv, record_usage=True,
+        extra=["--host-hard-token-budget", "10"],
+    )
+    assert code == 0, payload
+    assert payload["spend_ceiling_settlement"]["reason_code"] == "spend_reservation_breach"
+
+    from loopx.cli_commands.spend_ceiling_turn import begin_turn_spend_launch
+
+    refused = begin_turn_spend_launch(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=pending_turn,
+    )
+    assert refused["allowed"] is False, refused
+    assert refused["reason_code"] == "spend_launch_launcher_unqualified"
+    residency = next(
+        r for r in _reservations(runtime)
+        if r["request_id"] == f"turn-spend:{pending_turn}"
+    )
+    assert residency["launch_dispatch"] == "pending"
+    assert _host_invocations(capture) == 1
+
+    _requalify_launcher(runtime, residency["launch_profile"]["id"])
+    issued = begin_turn_spend_launch(
+        runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+        turn_instance_id=pending_turn,
+    )
+    assert issued["allowed"] is True, issued

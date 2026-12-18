@@ -20,6 +20,7 @@ from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.cli_commands.host_bound_capability import (
     HostBoundCapabilityUnavailable,
     argv_digest,
+    launcher_profile_id,
     resolve_host_launcher,
 )
 
@@ -140,6 +141,10 @@ def test_host_launch_bound_is_derived_from_the_turn_not_the_operator(
         "amount": 100,
         "source": "host-adapter:generic-cli",
         "readback_id": "host-spend-bound:turn-fixture",
+        "launcher_profile": {
+            "id": launcher_profile_id(script.resolve()),
+            "unit": "tokens",
+        },
     }
 
     Args.host = "codex-cli"
