@@ -1177,9 +1177,9 @@ This advances R3's local entrypoint without closing R2/G1 or new Lark qualificat
 - **Exit:** 2–3 workers, one dependency, one failure and one direction correction; Agents select and revise delegation without manual phase input or result forwarding. Inspect through packaged frontend and independent CLI readback. An authorized Lark entry reads the corresponding audience-visible feedback. Untested Lark remains explicitly unqualified.
 - **Rollback:** stop new admission, drain accepted work and retain bindings/receipts; attached fallback cannot be used to simulate availability.
 
-**Optional mixed-team Turn slice (Ark adapter archived).** The historical Ark
-adapter (retired from `main` and preserved on branch `archive/ark-managed-agent-20261218`)
-used the existing generic-cli Turn boundary alongside DSH. The
+**Optional mixed-team Turn slice (Ark adapter retired).** The historical Ark
+adapter (retired from `main`) used the existing generic-cli Turn boundary
+alongside DSH. The
 [shared local delegation interface](../../reference/local-delegation.md) now
 composes semantic peer requests/adoption/return, explicit operator execution
 bindings and the merged TS acceptance owner. It replaces demo-owned delegation;
@@ -1198,9 +1198,8 @@ requester synthesis or Lark parity. No binding grant or provider is activated.
 Historically, the [synthetic research example](../../../examples/managed-research-team/README.md)
 combined a local lead, two DSH members, and two Ark members (one cloud reviewer
 adopted local analysis while another Ark member delegated to DSH before returning
-to local synthesis; on `main` after archiving Ark Managed Agent to
-`archive/ark-managed-agent-20261218`, the example now routes those cloud slots
-via local `codex` workers under `--team-size LUNA DSH`). Five stable
+to local synthesis; after retiring Ark Managed Agent from `main`, the example
+now routes those cloud slots via local `codex` workers under `--team-size LUNA DSH`). Five stable
 preauthorized tasks bind exact criteria once. Turn validation and ordinary Todo
 completion independently execute current pinned checks; accepted returns read
 canonical completion and exact artifacts. All business questions/order remain

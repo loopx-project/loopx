@@ -70,7 +70,7 @@ def _load_baseline_module(
             "`--conversation-id`; if already bound on macOS without a loaded "
             "`com.loopx.agy-watchdog.*` LaunchAgent, rerun that `bind-agent-thread` command immediately; do not create",
         )
-        # Ark Managed Agent was retired from main and archived on archive/ark-managed-agent-20261218.
+        # Ark Managed Agent was retired from main.
         .replace(
             ", kiro-cli, deepseek-harness, or ark-managed-agent).",
             ", kiro-cli, or deepseek-harness).",

@@ -833,8 +833,8 @@ P2 增加 GQ16 的认证跨主机恢复。先做 packaged App 与独立 CLI 回�
 - **退出：** 2–3 worker、一个依赖、一个故障、一个方向补充；Agent 自主选择和修订委派，无人工 phase 输入或结果转发。经 packaged frontend 查看，同一状态能从 CLI 读回；Lark 的授权入口能读到对应受众可见反馈。无 Lark 实测则该入口标为未验收。
 - **回滚：** 停止新增 admission，drain 已接受工作并保留绑定/receipt；不能借 attached fallback 保持“在线”。
 
-**可选混合团队 Turn 切片（Ark 适配器已归档）。** 历史上的 Ark 适配器（已从 `main`
-清理并归档至 `archive/ark-managed-agent-20261218` 分支）曾与 DSH 复用既有 Turn 边界。[通用本地委派接口](../../reference/local-delegation.md)
+**可选混合团队 Turn 切片（Ark 适配器已退役）。** 历史上的 Ark 适配器（已从 `main`
+移除）曾与 DSH 复用既有 Turn 边界。[通用本地委派接口](../../reference/local-delegation.md)
 组合已有 peer 请求、采用、返回、显式执行绑定及已合并 TS 验收 owner，替换示例专用
 委派逻辑。主协调员与普通成员使用同一授权合同；未启用执行配置的 stdio 服务保持
 原有五个非执行工具。文件形式的 provider 配置缩短启动参数，不改变默认执行器。
@@ -847,9 +847,9 @@ Goal active，再仅恢复原 Turn 的结算，不声明 terminal no-follow-up�
 
 [合成投研示例](../../../examples/managed-research-team/README.md)在历史上曾由本地主 Agent
 组织两个 DSH 和两个 Ark 成员（云端核验员采用本地分析，另一 Ark 成员继续委派
-DSH 后向本地主 Agent 返回；将 Ark Managed Agent 归档至
-`archive/ark-managed-agent-20261218` 分支后，`main` 上的示例现以 `--team-size LUNA DSH`
-通过本地 `codex` worker 运行云端槽位）。五个稳定预授权任务一次绑定精确验收；Turn
+DSH 后向本地主 Agent 返回；将 Ark Managed Agent 从 `main` 移除后，
+`main` 上的示例现以 `--team-size LUNA DSH` 通过本地 `codex` worker
+运行云端槽位）。五个稳定预授权任务一次绑定精确验收；Turn
 验证与普通 Todo 完成入口分别执行当前 pinned 检查，accepted 返回读 canonical 完成状态
 及精确产物。问题与委派顺序由模型决定，总体 Goal 保持 active。
 

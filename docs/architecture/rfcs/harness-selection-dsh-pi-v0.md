@@ -72,10 +72,9 @@ dated 2026-09-15 and is written to land with the managed stack:
 | L1 event source and session-owning runtime candidate | DSH | opt-in, not promoted; the bounded Turn host role is the default row above | the C0, C1, overhead, retention and Mode B rows in this document being run and reviewed |
 | Optional visible host loop | Pi | not a managed runtime | declare a per-binding session mode with readback, prove single-executor behavior under restart, "conversation is not a receipt", non-authoritative host-local state, and one real-host restart row |
 
-### Optional Ark governed Turn profile (archived)
+### Optional Ark governed Turn profile (retired)
 
-`loopx-ark-turn` (retired from `main` and preserved on branch
-`archive/ark-managed-agent-20261218`) was a separately
+`loopx-ark-turn` (retired from `main`) was a separately
 installed provider selected explicitly through `--host generic-cli` with fresh
 iteration context. It shares DSH's signed request/candidate conversion; LoopX
 still owns admission, independent validation, work writeback and quota. A
@@ -238,9 +237,8 @@ separates provider, session ownership and continuation owner. Extend the same
 managed work contract to a qualified cloud host; do not encode local = Turn and
 cloud = native Goal. Keep the current managed-host and steward defaults above.
 
-LoopX's historical Ark Managed Agent host contract (retired from `main` and
-preserved on branch `archive/ark-managed-agent-20261218`) specified one-shot
-Goal activation, native continuation and no outer
+LoopX's historical Ark Managed Agent host contract (retired from `main`)
+specified one-shot Goal activation, native continuation and no outer
 Turn driver. A cloud governed-Turn adapter is a **separate, unqualified opt-in
 candidate**, not a reinterpretation of that profile. DSH's
 [bounded Turn adapter](../../../loopx/hosts/dsh/README.md) and
