@@ -2598,6 +2598,8 @@ export class ThreadManager {
       /** Short purpose tag for a forked sub-conversation. */
       forkTag?: string | null;
     },
+    /** For internal schedule archives only: the quiet turn must still own the conversation. */
+    archiveIfQuietTurnId?: string,
   ): Promise<ThreadView> {
     const thread = this.getThread(id);
     const rememberChoice = updates.rememberModelChoice === true &&
@@ -2663,6 +2665,7 @@ export class ThreadManager {
       patch.sectionId = updates.sectionId;
     }
     if (updates.archived !== undefined) {
+      if (updates.archived && archiveIfQuietTurnId && !this.canArchiveQuietTurn(this.getThread(id), archiveIfQuietTurnId)) return this.threadView(id);
       if (updates.archived && this.running.has(id)) {
         throw new HttpError(409, 'stop the running turn before archiving this thread');
       }
@@ -2735,6 +2738,8 @@ export class ThreadManager {
     if (patch.speed !== undefined) {
       await this.applyLive(thread, 'speed', s => s.setSpeed?.(patch.speed as string | null) ?? Promise.resolve(false));
     }
+    // Closing a session can yield. Recheck conditional archives immediately before the write.
+    if (updates.archived && archiveIfQuietTurnId && !this.canArchiveQuietTurn(this.getThread(id), archiveIfQuietTurnId)) return this.threadView(id);
     this.store.updateThread(id, patch as any);
     if (rememberChoice) {
       const chosen = this.getThread(id);
@@ -2744,6 +2749,15 @@ export class ThreadManager {
     if (patch.title !== undefined && patch.title !== thread.title) this.store.setTitleBy(id, 'user');
     this.emitThreadEvent(id, null, 'thread.updated', {});
     return this.threadView(id);
+  }
+
+  private canArchiveQuietTurn(thread: ThreadRecord, turnId: string): boolean {
+    const { id } = thread;
+    // The thread may look idle while a queued or newly submitted message is being admitted.
+    return thread.status === 'idle' && !thread.unread && !thread.archivedAt
+      && !this.running.has(id) && !this.startingTurns.has(id) && !this.sessionStarts.has(id)
+      && !this.queues.get(id)?.length && !this.dispatchingQueues.has(id)
+      && this.store.latestStartedTurn(id)?.turnId === turnId && !this.store.hasBoundSchedule(id);
   }
 
   /**

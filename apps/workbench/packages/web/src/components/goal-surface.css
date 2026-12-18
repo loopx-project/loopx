@@ -354,7 +354,7 @@
 
 /* Checklist */
 .gs-check { display: flex; align-items: flex-start; gap: 10px; }
-.gs-check + .gs-check, .gs-overview .acceptance-tree-gates li + li { border-top: 1px solid var(--gs-line); }
+.gs-check + .gs-check { border-top: 1px solid var(--gs-line); }
 .gs-check input { flex: none; width: 16px; height: 16px; margin: 14px 0 0; accent-color: var(--accent); }
 .gs-check input:disabled { cursor: default; }
 .gs-check-text { flex: 1; min-width: 0; color: var(--gs-ink); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -700,18 +700,14 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 }
 .gs-chart-card h3:empty { display: none; }
 .gs-overview .gs-tasks { padding-block-end: 4px; }
-.gs-overview .goal-accept-chip { background: var(--goal-wash); color: var(--goal-dim); }
-.gs-overview .goal-accept-chip.is-accepted { color: var(--goal-green); }
-.gs-overview .goal-accept-chip.is-failed { color: var(--gs-serious-ink); }
-.gs-overview .goal-accept-chip.is-stale, .gs-overview .goal-accept-chip.is-partial { color: var(--goal-amber); }
 .gs-overview .acceptance-tree-bar .gs-title { margin-inline-end: auto; }
 .gs-overview .acceptance-tree-escalations:empty { display: none; }
-.gs-overview .acceptance-tree-gates { gap: 0; }
-.gs-overview .acceptance-tree-gates li { padding: 0; }
-.gs-overview .acceptance-tree-metric { grid-template-columns: minmax(0, 1fr) 90px; align-items: center; }
-.gs-overview .acceptance-tree-metric p { grid-column: 1 / -1; }
-.gs-overview .acceptance-tree-curve .curve-ratchet { stroke: var(--goal-violet); stroke-width: 5; }
-.gs-overview .acceptance-tree-curve .curve-point.is-promoted { fill: var(--goal-violet); r: 7px; }
+.gs-overview .acceptance-tree-gates { gap: 2px; }
+.gs-overview .acceptance-tree-metric { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+.gs-overview .acceptance-tree-metric > * { grid-column: 1; }
+.gs-overview .acceptance-tree-curve { max-height: 96px; }
+.gs-overview .acceptance-tree-curve .curve-ratchet { stroke: var(--goal-violet); stroke-width: 3; }
+.gs-overview .acceptance-tree-curve .curve-point.is-promoted { fill: var(--goal-violet); r: 5px; }
 .gs-core {
   color: var(--goal-body); background: var(--goal-wash); padding-inline: 16px;
   border-radius: var(--goal-radius); font-size: 13px;

@@ -610,3 +610,410 @@ def test_goal_configuration_service_rechecks_revision_before_write(
 
     assert len(calls) == 1
     assert registry_path.read_text(encoding="utf-8") == initial_registry
+
+
+def _make_blocker_digest_goal_config_handler_class(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    shared_root: Path,
+    controller: Any,
+):
+    class _BlockerDigestConfigHandler(_MutationHandler):
+        _goal_configuration_reader = GoalConfigurationRequestMixin._goal_configuration_reader
+        _goal_configuration_writer = GoalConfigurationRequestMixin._goal_configuration_writer
+
+        def __init__(self, body: dict[str, Any] | None = None, *, path: str = CHAT_GOAL_CONFIGURATION_PREVIEW_PATH) -> None:
+            super().__init__(body or {})
+            self.path = path
+            self.server = SimpleNamespace(
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                runtime_root_override=str(shared_root),
+                runtime_controller=controller,
+            )
+
+        def _goal_configuration_machine_namespaces(self):
+            return []
+
+    return _BlockerDigestConfigHandler
+
+
+def test_blocker_digest_goal_configuration_preview_apply_and_readback_preserves_options(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Goal settings forward blocker_digest options through preview/apply/readback and reject invalid inputs."""
+    import threading
+
+    from loopx.chat.store import ChatSessionStore
+    from tests.capabilities.test_periodic_report_blocker_digest_delivery import (
+        _SESSION_ID,
+        _setup_blocker_digest_goal,
+    )
+
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
+    shared_root = tmp_path / "shared"
+
+    store = ChatSessionStore(runtime_root)
+    store.create_session(
+        goal_id=goal_id,
+        goal_instance_id=f"{goal_id}-instance",
+        managed_agent_id="worker-alpha",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.worker-alpha",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thread-config-1",
+        session_id=_SESSION_ID,
+    )
+    registry_doc = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry_doc["goals"].append(
+        {
+            "id": "other-goal",
+            "status": "active",
+            "goal_instance_id": "other-goal-instance",
+            "domain": "engineering",
+            "adapter": {"kind": "generic"},
+            "repo": str(tmp_path),
+            "state_file": "ACTIVE_GOAL_STATE.md",
+            "coordination": {"registered_agents": ["worker-beta"]},
+        }
+    )
+    registry_path.write_text(json.dumps(registry_doc, indent=2), encoding="utf-8")
+    other_session_id = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
+    store.create_session(
+        goal_id="other-goal",
+        goal_instance_id="other-goal-instance",
+        managed_agent_id="worker-beta",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.worker-beta",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thread-other-1",
+        session_id=other_session_id,
+    )
+
+    class _Controller:
+        def __init__(self) -> None:
+            self.store = store
+            self.registry_path = registry_path
+            self.coordination_runtime_root = runtime_root
+            self.closed = threading.Event()
+            self.lock = threading.Lock()
+            self.project_contexts = SimpleNamespace(conversation_bindings=None)
+
+    controller = _Controller()
+    RealHandler = _make_blocker_digest_goal_config_handler_class(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        shared_root=shared_root,
+        controller=controller,
+    )
+
+    base_config = dict(json.loads(registry_path.read_text(encoding="utf-8"))["goals"][0]["control_plane"]["periodic_report"])
+
+    # 1. Default subscription (without explicit blocker_digest options) previews cleanly.
+    default_preview = RealHandler(
+        {"goal_id": goal_id, "capability_id": "periodic_report", "configuration": base_config}
+    )
+    default_preview._goal_configuration_update(execute=False)
+    assert default_preview.responses[0]["status_code"] == 201, default_preview.responses[0]
+
+    # 2. Explicit valid blocker_digest options pass preview -> apply -> GET readback with exact preservation.
+    explicit_options = {
+        "collapse_after_runs": 1,
+        "locale": "zh",
+        "group_by_owner": True,
+        "default_fallback_owner": "ops-lead",
+        "owner_routing": {"repo-a": "alice"},
+    }
+    explicit_config = {**base_config, "blocker_digest": explicit_options}
+    body = {"goal_id": goal_id, "capability_id": "periodic_report", "configuration": explicit_config}
+    before_bytes = registry_path.read_bytes()
+
+    preview = RealHandler(body)
+    preview._goal_configuration_update(execute=False)
+    plan = preview.responses[0]
+    assert plan["status_code"] == 201, plan
+    assert registry_path.read_bytes() == before_bytes
+    assert plan["goal_configuration"]["blocker_digest"] == explicit_options
+
+    applied = RealHandler(
+        {**body, "expected_plan_revision": plan["plan_revision"]},
+        path=CHAT_GOAL_CONFIGURATION_APPLY_PATH,
+    )
+    applied._goal_configuration_update(execute=True)
+    receipt = applied.responses[0]
+    assert receipt["status_code"] == 200, receipt
+    assert receipt["readback_verified"] is True
+    assert receipt["goal_configuration"]["blocker_digest"] == explicit_options
+
+    inspect = RealHandler(path=f"{CHAT_GOAL_CONFIGURATION_PATH}?goal_id={goal_id}")
+    inspect._goal_configuration_inspect()
+    inspected = inspect.responses[0]
+    assert inspected["status_code"] == 200, inspected
+    periodic_entry = next(
+        item
+        for item in inspected["capability_catalog"]["capabilities"]
+        if item["capability_id"] == "periodic_report"
+    )
+    assert periodic_entry["current"]["blocker_digest"] == explicit_options
+    stored_periodic = json.loads(registry_path.read_text(encoding="utf-8"))["goals"][0]["control_plane"]["periodic_report"]
+    assert stored_periodic["blocker_digest"] == explicit_options
+
+    # 3. Explicitly disabling folding via collapse_after_runs=None also survives preview -> apply -> readback.
+    null_threshold_body = {
+        "goal_id": goal_id,
+        "capability_id": "periodic_report",
+        "configuration": {**base_config, "blocker_digest": {"collapse_after_runs": None}},
+    }
+    null_preview = RealHandler(null_threshold_body)
+    null_preview._goal_configuration_update(execute=False)
+    assert null_preview.responses[0]["status_code"] == 201, null_preview.responses[0]
+    null_apply = RealHandler(
+        {**null_threshold_body, "expected_plan_revision": null_preview.responses[0]["plan_revision"]},
+        path=CHAT_GOAL_CONFIGURATION_APPLY_PATH,
+    )
+    null_apply._goal_configuration_update(execute=True)
+    assert null_apply.responses[0]["status_code"] == 200, null_apply.responses[0]
+    assert null_apply.responses[0]["goal_configuration"]["blocker_digest"] == {"collapse_after_runs": None}
+
+    # 4. Domain and API rejections remain enforced.
+    rejected_cases = [
+        (
+            {**base_config, "blocker_digest": {"collapse_after_runs": 0}},
+            "positive integer or null",
+        ),
+        (
+            {**base_config, "blocker_digest": {"unexpected_flag": True}},
+            "unknown blocker_digest option(s): unexpected_flag",
+        ),
+        (
+            {**base_config, "unexpected_top_field": True},
+            "unknown periodic_report configuration field(s): unexpected_top_field",
+        ),
+        (
+            {**base_config, "profile_preset": "weekly-progress", "blocker_digest": {"collapse_after_runs": 1}},
+            "blocker_digest options require the explicit blocker-digest profile",
+        ),
+        (
+            {**base_config, "route_ref": f"managed-session:{other_session_id}", "blocker_digest": {"collapse_after_runs": 1}},
+            "select the original managed Agent Session in this Goal",
+        ),
+    ]
+    for bad_config, expected_error in rejected_cases:
+        bad_preview = RealHandler(
+            {"goal_id": goal_id, "capability_id": "periodic_report", "configuration": bad_config}
+        )
+        bad_preview._goal_configuration_update(execute=False)
+        resp = bad_preview.responses[0]
+        assert resp["status_code"] == 400, (bad_config, resp)
+        assert resp["error_code"] == "invalid_goal_configuration", resp
+        assert expected_error in resp["error"], resp
+
+
+def test_blocker_digest_goal_configuration_api_pending_reconciliation_pause_restore_and_rejections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a pending blocker_digest_intent and options set, preview/apply allow pure pause+restore and reject edits/rebinds."""
+    from datetime import datetime, timezone
+    import threading
+
+    from loopx.capabilities.native_chat.managed_blocker_digest import ManagedSessionBlockerDigest
+    from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
+    from loopx.chat.store import ChatSessionStore
+    from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
+    from loopx.extensions.lark.blocker_digest_delivery import deliver_blocker_digest_to_goal_channel
+    from tests.capabilities.test_periodic_report_blocker_digest_delivery import (
+        _SESSION_ID,
+        _make_lark_cli_double,
+        _setup_blocker_digest_goal,
+        _write_demo_goal_channel_binding,
+    )
+
+    goal_id = "demo-blocker-goal"
+    registry_path, runtime_root = _setup_blocker_digest_goal(
+        tmp_path,
+        monkeypatch,
+        goal_id=goal_id,
+        blocker_digest_options={"collapse_after_runs": 1},
+    )
+    shared_root = tmp_path / "shared"
+    binding_path = _write_demo_goal_channel_binding(tmp_path, goal_id, chat_id="oc_demo_chat_api_guard")
+    monkeypatch.setattr(
+        "loopx.extensions.lark.blocker_digest_delivery.default_goal_channel_binding_path",
+        lambda _rp: binding_path,
+    )
+
+    common = {
+        "registry_path": registry_path,
+        "runtime_root_arg": str(runtime_root),
+        "goal_id": goal_id,
+        "agent_id": "worker-alpha",
+    }
+    created = add_goal_todo(**common, role="agent", priority="P0", text="Pending reconciliation blocker")
+    update_goal_todo(
+        **common,
+        todo_id=created["todo"]["todo_id"],
+        role="agent",
+        status="blocked",
+        reason="Waiting on readback verification",
+    )
+
+    store = ChatSessionStore(runtime_root)
+    store.create_session(
+        goal_id=goal_id,
+        goal_instance_id=f"{goal_id}-instance",
+        managed_agent_id="worker-alpha",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.worker-alpha",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thread-api-guard-1",
+        session_id=_SESSION_ID,
+    )
+    second_session_id = "11223344556677889900aabbccddeeff"
+    store.create_session(
+        goal_id=goal_id,
+        goal_instance_id=f"{goal_id}-instance",
+        managed_agent_id="worker-alpha",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.worker-alpha",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="thread-api-guard-2",
+        session_id=second_session_id,
+    )
+
+    class _Controller:
+        def __init__(self) -> None:
+            self.store = store
+            self.registry_path = registry_path
+            self.coordination_runtime_root = runtime_root
+            self.closed = threading.Event()
+            self.lock = threading.Lock()
+            self.project_contexts = SimpleNamespace(conversation_bindings=None)
+
+        def recover_exited_turn(self, session_id: str, turn_id: str | None = None) -> None:
+            return None
+
+        def submit_turn(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("blocker-digest must never submit an LLM turn")
+
+    controller = _Controller()
+    cli_double, cli_state = _make_lark_cli_double(fail_first_mget=True)
+    runner = ManagedSessionBlockerDigest(
+        controller,  # type: ignore[arg-type]
+        deliver_fn=lambda **kwargs: deliver_blocker_digest_to_goal_channel(
+            **kwargs,
+            execute=True,
+            runner=cli_double,
+        ),
+    )
+
+    day1 = datetime(2026, 12, 14, 1, 35, tzinfo=timezone.utc)
+    with pytest.raises(RuntimeError, match="could not verify project-Bot send and readback"):
+        runner.deliver_due(_SESSION_ID, now=day1)
+
+    assert cli_state["send_calls"] == 1
+    journal = read_cadence_journal(runtime_root=runtime_root, goal_id=goal_id)
+    assert journal is not None
+    assert journal.get("blocker_digest_intent") is not None
+    assert journal.get("blocker_digest_delivery") is None
+
+    RealHandler = _make_blocker_digest_goal_config_handler_class(
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        shared_root=shared_root,
+        controller=controller,
+    )
+    original_config = dict(json.loads(registry_path.read_text(encoding="utf-8"))["goals"][0]["control_plane"]["periodic_report"])
+    assert original_config["blocker_digest"] == {"collapse_after_runs": 1}
+
+    # 1. Pure pause keeping blocker_digest={"collapse_after_runs": 1} succeeds through preview -> apply -> readback.
+    pause_body = {
+        "goal_id": goal_id,
+        "capability_id": "periodic_report",
+        "configuration": {**original_config, "enabled": False},
+    }
+    pause_preview = RealHandler(pause_body)
+    pause_preview._goal_configuration_update(execute=False)
+    pause_plan = pause_preview.responses[0]
+    assert pause_plan["status_code"] == 201, pause_plan
+    assert pause_plan["goal_configuration"]["enabled"] is False
+    assert pause_plan["goal_configuration"]["blocker_digest"] == {"collapse_after_runs": 1}
+
+    pause_apply = RealHandler(
+        {**pause_body, "expected_plan_revision": pause_plan["plan_revision"]},
+        path=CHAT_GOAL_CONFIGURATION_APPLY_PATH,
+    )
+    pause_apply._goal_configuration_update(execute=True)
+    pause_receipt = pause_apply.responses[0]
+    assert pause_receipt["status_code"] == 200, pause_receipt
+    assert pause_receipt["readback_verified"] is True
+    assert pause_receipt["goal_configuration"]["enabled"] is False
+    assert pause_receipt["goal_configuration"]["blocker_digest"] == {"collapse_after_runs": 1}
+
+    # 2. Mutating options, changing delivery target, or clearing while pending are rejected with 400.
+    pending_rejected = [
+        {**original_config, "blocker_digest": {"collapse_after_runs": 2}},
+        {**original_config, "enabled": False, "blocker_digest": {"collapse_after_runs": 2}},
+        {**original_config, "route_ref": f"managed-session:{second_session_id}"},
+        None,
+    ]
+    for bad_config in pending_rejected:
+        bad_preview = RealHandler(
+            {"goal_id": goal_id, "capability_id": "periodic_report", "configuration": bad_config}
+        )
+        bad_preview._goal_configuration_update(execute=False)
+        resp = bad_preview.responses[0]
+        assert resp["status_code"] == 400, (bad_config, resp)
+        assert resp["error_code"] == "invalid_goal_configuration", resp
+        assert "reconcil" in resp["error"], resp
+
+    # 3. Restoring original config (enabled=True with blocker_digest={"collapse_after_runs": 1}) succeeds.
+    restore_body = {
+        "goal_id": goal_id,
+        "capability_id": "periodic_report",
+        "configuration": original_config,
+    }
+    restore_preview = RealHandler(restore_body)
+    restore_preview._goal_configuration_update(execute=False)
+    restore_plan = restore_preview.responses[0]
+    assert restore_plan["status_code"] == 201, restore_plan
+
+    restore_apply = RealHandler(
+        {**restore_body, "expected_plan_revision": restore_plan["plan_revision"]},
+        path=CHAT_GOAL_CONFIGURATION_APPLY_PATH,
+    )
+    restore_apply._goal_configuration_update(execute=True)
+    restore_receipt = restore_apply.responses[0]
+    assert restore_receipt["status_code"] == 200, restore_receipt
+    assert restore_receipt["readback_verified"] is True
+    assert restore_receipt["goal_configuration"]["enabled"] is True
+    assert restore_receipt["goal_configuration"]["blocker_digest"] == {"collapse_after_runs": 1}
+
+    # 4. Pending delivery reconciles cleanly with zero duplicate send, after which edits succeed.
+    receipt, mutated = runner.deliver_due(_SESSION_ID, now=day1)
+    assert mutated is True
+    assert receipt["outcome"] == "delivered"
+    assert cli_state["send_calls"] == 1
+
+    post_edit_body = {
+        "goal_id": goal_id,
+        "capability_id": "periodic_report",
+        "configuration": {**original_config, "blocker_digest": {"collapse_after_runs": 2}},
+    }
+    post_preview = RealHandler(post_edit_body)
+    post_preview._goal_configuration_update(execute=False)
+    assert post_preview.responses[0]["status_code"] == 201, post_preview.responses[0]
+    post_apply = RealHandler(
+        {**post_edit_body, "expected_plan_revision": post_preview.responses[0]["plan_revision"]},
+        path=CHAT_GOAL_CONFIGURATION_APPLY_PATH,
+    )
+    post_apply._goal_configuration_update(execute=True)
+    assert post_apply.responses[0]["status_code"] == 200, post_apply.responses[0]
+    assert post_apply.responses[0]["goal_configuration"]["blocker_digest"] == {"collapse_after_runs": 2}
