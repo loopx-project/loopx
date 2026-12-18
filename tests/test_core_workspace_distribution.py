@@ -93,7 +93,19 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat_action_store.py" in core_zip.namelist()
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
         assert {
+            "loopx/capabilities/native_chat/codex_task_fold.py",
+            "loopx/capabilities/native_chat/managed_goal_continuation.py",
             "loopx/capabilities/native_chat/managed_inbox_read.py",
+            "loopx/capabilities/native_chat/managed_session_poll.py",
+            "loopx/capabilities/native_chat/managed_worktree.py",
+            "loopx/capabilities/native_chat/model_settings_api.py",
+            "loopx/capabilities/native_chat/queue_api.py",
+            "loopx/capabilities/native_chat/report_failure_proof.py",
+            "loopx/capabilities/native_chat/session_queue.py",
+            "loopx/capabilities/native_chat/steward_monitor_pump.py",
+            "loopx/capabilities/native_chat/transports.py",
+            "loopx/capabilities/native_chat/turn_feedback.py",
+            "loopx/capabilities/native_chat/turn_release.py",
             "loopx/capabilities/native_chat/steward_turn.py",
             "loopx/capabilities/native_chat/steward_turn_common.py",
             "loopx/capabilities/native_chat/steward_turn_context.py",
@@ -112,6 +124,11 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
             "loopx/presentation/request_control_api.py",
             "loopx/extensions/lark/steward_reports.py",
         } <= set(workspace_zip.namelist())
+        assert {
+            "loopx/capabilities/native_chat/machine_defaults.py",
+            "loopx/capabilities/native_chat/github_pr_evidence.py",
+            "loopx/capabilities/native_chat/queued_admission.py",
+        } <= set(core_zip.namelist())
         assert "loopx/cli.py" not in workspace_zip.namelist()
         assert "loopx/control_plane/turn_driver/executor.py" in core_zip.namelist()
         assert "loopx/control_plane/collaboration/inbox_turn_start.py" in core_zip.namelist()
@@ -414,6 +431,21 @@ assert "loopx.chat" not in sys.modules
 assert "loopx.chat_server" not in sys.modules
 assert "loopx.chat_store" not in sys.modules
 assert "loopx.dashboard_launcher" not in sys.modules
+# A stale Core file must not mask an incomplete Workspace RECORD.
+from loopx.cli_runtime import inspect_workspace_distribution
+record = next(entry.locate() for entry in owner.files if entry.name == "RECORD")
+module = "loopx.capabilities.native_chat.managed_goal_continuation"
+prefix = (module.replace(".", "/") + ".py,").encode()
+original = record.read_bytes()
+try:
+    record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
+                                if not line.startswith(prefix)))
+    partial = inspect_workspace_distribution(builtin_cli_present=False)
+    assert not partial["ready"] and module in partial["unowned_modules"]
+finally:
+    record.write_bytes(original)
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+assert module not in sys.modules
 analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),

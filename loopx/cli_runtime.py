@@ -1456,6 +1456,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
     """Inspect whether the optional Workspace wheel is installed and matches Core."""
     from .python_install_owner import (
         WORKSPACE_DISTRIBUTION,
+        WORKSPACE_NATIVE_CHAT_MODULES,
         inspect_builtin_capability_distribution,
     )
 
@@ -1470,11 +1471,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
             "loopx.dashboard_launcher",
             "loopx.cli_commands.support_control_chat",
             "loopx.cli_commands.support_control_chat_endpoint",
-            "loopx.capabilities.native_chat.session_calendar_tasks",
-            "loopx.capabilities.native_chat.steward_managed_mode",
-            "loopx.capabilities.native_chat.steward_monitor",
-            "loopx.capabilities.native_chat.steward_reports",
-            "loopx.capabilities.native_chat.steward_turn",
+            *WORKSPACE_NATIVE_CHAT_MODULES,
             "loopx.extensions.lark.steward_reports",
             "loopx.presentation.codex_attached_api",
             "loopx.presentation.configuration_api",
