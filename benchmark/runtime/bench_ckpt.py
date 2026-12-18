@@ -100,6 +100,23 @@ def _validate_non_summary_workspace(workspace: Path) -> dict[str, Any]:
     }
 
 
+def _extract_event_seq_and_turn_id(event: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Extract monotonic sequence index and optional turn_id from LoopX or native Codex JSONL."""
+    ev_seq = event.get("seq")
+    if type(ev_seq) is not int or ev_seq < 0:
+        ev_ordinal = event.get("ordinal")
+        ev_seq = ev_ordinal if type(ev_ordinal) is int and ev_ordinal >= 0 else None
+    ev_turn = event.get("turn_id")
+    if not isinstance(ev_turn, str) or not ev_turn:
+        payload = event.get("payload")
+        if isinstance(payload, dict):
+            cand = payload.get("turn_id") or payload.get("root_turn_id")
+            ev_turn = cand if isinstance(cand, str) and cand else None
+        else:
+            ev_turn = None
+    return ev_seq, ev_turn
+
+
 def extract_visible_history_prefix(
     rollout_path: Path,
     *,
@@ -108,8 +125,10 @@ def extract_visible_history_prefix(
 ) -> tuple[list[dict[str, Any]], str]:
     """Read a native rollout JSONL and slice exact visible prefix up to (turn_id, seq).
 
-    Rejects missing/empty/summary-only files that lack real event lines reaching
-    the requested (turn_id, seq) boundary.
+    Supports both normalized LoopX event logs (top-level ``seq`` + ``turn_id``)
+    and native Codex rollout JSONL (top-level ``ordinal`` + ``payload.turn_id``).
+    Rejects missing/empty/summary-only files that lack real event sequence numbers
+    or do not reach the requested ``(turn_id, seq)`` boundary.
     """
     rollout_path = _physical(rollout_path, must_exist=True)
     if not rollout_path.is_file():
@@ -121,6 +140,7 @@ def extract_visible_history_prefix(
 
     prefix_events: list[dict[str, Any]] = []
     boundary_found = False
+    has_native_codex_schema = False
     raw_lines = rollout_path.read_text(encoding="utf-8").splitlines()
     for line_no, raw_line in enumerate(raw_lines, start=1):
         stripped = raw_line.strip()
@@ -132,11 +152,16 @@ def extract_visible_history_prefix(
             raise ValueError(f"Malformed JSONL at rollout line {line_no}") from exc
         if not isinstance(event, dict):
             raise ValueError(f"Rollout line {line_no} must be a JSON object")
-        ev_seq = event.get("seq")
-        ev_turn = event.get("turn_id")
-        if type(ev_seq) is not int or ev_seq < 0 or not isinstance(ev_turn, str) or not ev_turn:
+        if "ordinal" in event and "seq" not in event:
+            has_native_codex_schema = True
+        ev_seq, ev_turn = _extract_event_seq_and_turn_id(event)
+        if ev_seq is None:
             raise ValueError(
-                f"summary_only_archive_rejected: rollout line {line_no} lacks required integer seq and string turn_id"
+                f"summary_only_archive_rejected: rollout line {line_no} lacks required integer seq/ordinal"
+            )
+        if not has_native_codex_schema and ev_turn is None:
+            raise ValueError(
+                f"summary_only_archive_rejected: rollout line {line_no} lacks required string turn_id"
             )
         if ev_seq > seq:
             break

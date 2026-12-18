@@ -622,3 +622,28 @@ def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
     qual = json.loads(qual_proc.stdout)
     assert qual["passed"] is True
     assert qual["double_restore_score_match"] is True
+
+
+def test_native_codex_ordinal_rollout_prefix_extraction(tmp_path: Path) -> None:
+    """Native Codex rollouts use top-level ordinal + payload.turn_id on turn boundary events."""
+    rollout = (tmp_path / "codex-native-rollout.jsonl").resolve()
+    events = [
+        {"timestamp": "2026-11-08T07:03:39Z", "ordinal": 0, "type": "session_meta", "payload": {"session_id": "s1"}},
+        {"timestamp": "2026-11-08T07:04:00Z", "ordinal": 1, "type": "response_item", "payload": {"role": "assistant"}},
+        {
+            "timestamp": "2026-11-08T13:15:30Z",
+            "ordinal": 2,
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "turn-real-001", "root_turn_id": "turn-real-001"},
+        },
+        {"timestamp": "2026-11-08T13:16:00Z", "ordinal": 3, "type": "response_item", "payload": {"role": "user"}},
+    ]
+    rollout.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+    prefix, sha = extract_visible_history_prefix(rollout, turn_id="turn-real-001", seq=2)
+    assert len(prefix) == 3
+    assert prefix[-1]["ordinal"] == 2
+    assert len(sha) == 64
+
+    with pytest.raises(ValueError, match="summary_only_archive_rejected"):
+        extract_visible_history_prefix(rollout, turn_id="turn-missing", seq=2)
