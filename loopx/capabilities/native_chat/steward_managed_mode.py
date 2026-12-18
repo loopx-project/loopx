@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from ...extensions.managed_delivery import authorized_continuation_reply_routes, is_continuation_reply_route
+from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...chat_store import _atomic_write_json, public_chat_turn
@@ -671,13 +671,22 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
+        from ...extensions.lark.joined_chat_speak_policy import JOINED_CHAT_WILDCARD_ROUTE
+
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
+        route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+
+        def _valid_route(candidate: object) -> bool:
+            return isinstance(candidate, str) and (
+                candidate == JOINED_CHAT_WILDCARD_ROUTE
+                or bool(re.fullmatch(route_pattern, candidate))
+            )
 
         normalized_routes: list[str] = []
         seen: set[str] = set()
         if reply_route is not None:
-            if not is_continuation_reply_route(reply_route) or not continue_goal:
+            if not _valid_route(reply_route) or not continue_goal:
                 raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
             seen.add(reply_route)
             normalized_routes.append(reply_route)
@@ -685,7 +694,7 @@ class ManagedSessionTurn:
             if not isinstance(reply_routes, (list, tuple)):
                 raise ValueError("reply_routes must be a list of configured route keys")
             for item in reply_routes:
-                if not is_continuation_reply_route(item) or not continue_goal:
+                if not _valid_route(item) or not continue_goal:
                     raise ValueError("reply_routes requires an enabled continuation and exact configured route keys")
                 if item not in seen:
                     seen.add(item)
