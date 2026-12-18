@@ -392,6 +392,36 @@ def test_observe_github_repository_prs_rejects_incomplete_coverage(coverage) -> 
     }
 
 
+@pytest.mark.parametrize("invalid_bytes", [False, True])
+def test_pr_page_encoding_failure_retries_only_that_cursor_and_never_uses_partial_results(invalid_bytes) -> None:
+    attempts = []
+
+    def runner(cmd, **_kwargs):
+        query = next(arg for arg in cmd if arg.startswith("query="))
+        cursor = next((arg for arg in cmd if arg.startswith("cursor=")), None)
+        size = int(re.search(r"first:\s*(\d+),", query).group(1))
+        attempts.append((size, cursor))
+        if cursor and size == 50:
+            if invalid_bytes:
+                raise UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="invalid UTF-8 string\n")
+        page = _graphql_page([_graphql_node(_sample_pr(number=22 if cursor else 11))],
+                             has_next_page=not cursor, end_cursor=None if cursor else "next")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(page), stderr="")
+
+    observed = observe_github_repository_prs("org/repo", runner=runner)
+    assert observed["status"] == "ok"
+    assert [item["number"] for item in observed["items"]] == [11, 22]
+    assert attempts == [(50, None), (50, "cursor=next"), (25, "cursor=next")]
+
+    def broken(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="invalid UTF-8 string\n")
+
+    assert observe_github_repository_prs("org/repo", runner=broken) == {
+        "status": "unavailable", "repository": "org/repo",
+    }
+
+
 def test_observe_github_repository_prs_steps_down_page_size_on_transient_gateway_errors() -> None:
     attempts: list[tuple[int, str | None]] = []
 
@@ -1823,6 +1853,19 @@ def test_steward_monitor_gates_backfill_and_preserves_non_age_hashes(
     assert obs_age["observation_incomplete"] is False
     assert obs_age["scoped_repository_items"][0]["stalled_bucket"] == "awaiting_maintainer_reply"
     assert "--next-agent-todo" in succ_age
+
+    mixed_scope = {
+        **no_age_scope,
+        "pr_filter": {
+            "author_mode": "exclude", "authors": ["maintainer"], "exclude_drafts": True,
+            "min_stalled_hours_by_verdict": {"REQUEST_CHANGES": 24, "NONE": 48},
+        },
+    }
+    mixed = _create_monitor("steward-mixed-age-backfill", mixed_scope)
+    obs_mixed, succ_mixed, cmds_mixed = _collect_with_gh(mixed, _age_backfill_runner)
+    assert len(cmds_mixed) == 2 and any("before=c20" in cmd for cmd in cmds_mixed)
+    assert obs_mixed["scoped_repository_items"] == obs_age["scoped_repository_items"]
+    assert "--next-agent-todo" in succ_mixed
 
     # And backfill failure on age-filtered monitor fails closed (RuntimeError -> no hash overwrite).
     age_todo_with_hash = {**age_todo, "result_hash": obs_age["result_hash"]}
