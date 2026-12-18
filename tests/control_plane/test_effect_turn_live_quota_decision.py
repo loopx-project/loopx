@@ -647,6 +647,7 @@ def test_settled_turn_defers_prior_turn_recovery_to_a_fresh_turn(
         live_decision,
         "read_heartbeat_settlement",
         lambda *_args, **_kwargs: SimpleNamespace(
+            heartbeat_receipt=None,
             identity=SettlementResult.pure(SettlementIdentity(
                 GOAL_ID, "codex-fixture", "todo_ordinary_work", "managed-settled-turn",
             )),
