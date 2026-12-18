@@ -233,42 +233,174 @@ def _run_independent_scorer(
     }
 
 
+_SYSTEM_EXE_DIRS = (Path("/bin"), Path("/usr/bin"), Path("/usr/local/bin"))
+
+
+def _is_allowed_system_executable(path: Path) -> bool:
+    if not path.is_absolute():
+        return False
+    return any(path.is_relative_to(root) for root in _SYSTEM_EXE_DIRS)
+
+
+def _relocate_path_value(
+    raw_value: str,
+    *,
+    workspace_resolved: Path,
+    external_resolved: Path,
+    allow_system_exe: bool,
+    full_token: str,
+) -> str:
+    if not raw_value:
+        return raw_value
+    if raw_value == sys.executable:
+        return "{PYTHON}"
+    if raw_value.startswith(("~/", "file://")) or any(
+        marker in raw_value for marker in ("=/", ",/")
+    ) or ("://" not in raw_value and f"{os.pathsep}/" in raw_value):
+        raise ValueError(
+            f"unrelocatable_scorer_arg: scorer argument {full_token!r} uses an unsupported non-relocatable path form"
+        )
+    candidate = Path(raw_value)
+    if candidate.is_absolute():
+        if candidate.exists() and candidate.resolve() == Path(sys.executable).resolve():
+            return "{PYTHON}"
+        resolved = candidate.resolve()
+        try:
+            rel = resolved.relative_to(workspace_resolved)
+            return "{WORKSPACE}" if rel == Path(".") else "{WORKSPACE}/" + rel.as_posix()
+        except ValueError:
+            pass
+        try:
+            rel = resolved.relative_to(external_resolved)
+            return "{EXTERNAL_STATE}" if rel == Path(".") else "{EXTERNAL_STATE}/" + rel.as_posix()
+        except ValueError:
+            pass
+        if allow_system_exe and _is_allowed_system_executable(candidate) and candidate.is_file() and os.access(candidate, os.X_OK):
+            return raw_value
+        raise ValueError(
+            f"unrelocatable_scorer_arg: scorer argument {full_token!r} references external path outside workspace and external_state"
+        )
+    if ".." in candidate.parts:
+        resolved = (workspace_resolved / candidate).resolve()
+        try:
+            rel = resolved.relative_to(workspace_resolved)
+            return "{WORKSPACE}" if rel == Path(".") else "{WORKSPACE}/" + rel.as_posix()
+        except ValueError:
+            pass
+        try:
+            rel = resolved.relative_to(external_resolved)
+            return "{EXTERNAL_STATE}" if rel == Path(".") else "{EXTERNAL_STATE}/" + rel.as_posix()
+        except ValueError:
+            pass
+        raise ValueError(
+            f"unrelocatable_scorer_arg: relative scorer argument {full_token!r} escapes workspace and external_state"
+        )
+    return raw_value
+
+
 def _relative_scorer_argv(scorer_argv: list[str], *, workspace: Path, external_state: Path) -> list[str]:
-    """Normalize scorer argv so restored clones run against their own materialized trees."""
+    """Normalize scorer argv so restored clones run against their own materialized trees.
+
+    Rewrites both standalone path arguments and ``key=value`` option arguments
+    targeting ``workspace`` or ``external_state``, and fails closed before
+    packing if any argument points to an un-relocatable external path.
+    """
+    if not isinstance(scorer_argv, list) or not scorer_argv or any(not isinstance(a, str) or not a for a in scorer_argv):
+        raise ValueError("scorer_argv must be a non-empty argv list of strings")
+    workspace_resolved = workspace.resolve()
+    external_resolved = external_state.resolve()
     rewritten: list[str] = []
-    for token in scorer_argv:
-        if token == sys.executable:
-            rewritten.append("{PYTHON}")
+    for idx, token in enumerate(scorer_argv):
+        if "=" in token and not token.startswith(("/", "=")):
+            prefix, value = token.split("=", 1)
+            relocated = _relocate_path_value(
+                value,
+                workspace_resolved=workspace_resolved,
+                external_resolved=external_resolved,
+                allow_system_exe=False,
+                full_token=token,
+            )
+            rewritten.append(f"{prefix}={relocated}")
             continue
-        p = Path(token)
-        if p.is_absolute():
-            try:
-                rel = p.resolve().relative_to(workspace.resolve())
-                rewritten.append("{WORKSPACE}/" + rel.as_posix())
-                continue
-            except ValueError:
-                pass
-            try:
-                rel = p.resolve().relative_to(external_state.resolve())
-                rewritten.append("{EXTERNAL_STATE}/" + rel.as_posix())
-                continue
-            except ValueError:
-                pass
-        rewritten.append(token)
+        rewritten.append(
+            _relocate_path_value(
+                token,
+                workspace_resolved=workspace_resolved,
+                external_resolved=external_resolved,
+                allow_system_exe=(idx == 0),
+                full_token=token,
+            )
+        )
     return rewritten
 
 
+def _expand_template_value(
+    value: str,
+    *,
+    workspace: Path,
+    external_state: Path,
+    allow_system_exe: bool,
+    full_token: str,
+) -> str:
+    if value == "{PYTHON}":
+        return sys.executable
+    if value == "{WORKSPACE}":
+        return str(workspace)
+    if value.startswith("{WORKSPACE}/"):
+        rel = Path(value[len("{WORKSPACE}/"):])
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"unrelocatable_scorer_arg: invalid workspace template {full_token!r}")
+        return str(workspace / rel)
+    if value == "{EXTERNAL_STATE}":
+        return str(external_state)
+    if value.startswith("{EXTERNAL_STATE}/"):
+        rel = Path(value[len("{EXTERNAL_STATE}/"):])
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"unrelocatable_scorer_arg: invalid external_state template {full_token!r}")
+        return str(external_state / rel)
+    if value.startswith(("~/", "file://")) or any(
+        marker in value for marker in ("=/", ",/")
+    ) or ("://" not in value and f"{os.pathsep}/" in value):
+        raise ValueError(f"unrelocatable_scorer_arg: non-relocatable template token {full_token!r}")
+    candidate = Path(value)
+    if candidate.is_absolute():
+        if allow_system_exe and _is_allowed_system_executable(candidate):
+            return value
+        raise ValueError(
+            f"unrelocatable_scorer_arg: scorer template {full_token!r} retains an external absolute path"
+        )
+    if ".." in candidate.parts:
+        raise ValueError(
+            f"unrelocatable_scorer_arg: scorer template {full_token!r} contains parent directory traversal"
+        )
+    return value
+
+
 def _materialize_scorer_argv(template_argv: list[str], *, workspace: Path, external_state: Path) -> list[str]:
+    if not isinstance(template_argv, list) or not template_argv or any(not isinstance(a, str) or not a for a in template_argv):
+        raise ValueError("scorer_template_argv must be a non-empty list of strings")
     resolved: list[str] = []
-    for token in template_argv:
-        if token == "{PYTHON}":
-            resolved.append(sys.executable)
-        elif token.startswith("{WORKSPACE}/"):
-            resolved.append(str(workspace / token[len("{WORKSPACE}/"):]))
-        elif token.startswith("{EXTERNAL_STATE}/"):
-            resolved.append(str(external_state / token[len("{EXTERNAL_STATE}/"):]))
-        else:
-            resolved.append(token)
+    for idx, token in enumerate(template_argv):
+        if "=" in token and not token.startswith(("/", "=", "{")):
+            prefix, value = token.split("=", 1)
+            expanded = _expand_template_value(
+                value,
+                workspace=workspace,
+                external_state=external_state,
+                allow_system_exe=False,
+                full_token=token,
+            )
+            resolved.append(f"{prefix}={expanded}")
+            continue
+        resolved.append(
+            _expand_template_value(
+                token,
+                workspace=workspace,
+                external_state=external_state,
+                allow_system_exe=(idx == 0),
+                full_token=token,
+            )
+        )
     return resolved
 
 
@@ -305,14 +437,14 @@ def pack_bench_ckpt(
     prefix_events, visible_history_sha256 = extract_visible_history_prefix(
         rollout_path, turn_id=turn_id, seq=seq
     )
+    scorer_template = _relative_scorer_argv(
+        scorer_argv, workspace=workspace, external_state=external_state
+    )
     score_receipt = _run_independent_scorer(
         scorer_argv,
         workspace=workspace,
         external_state=external_state,
         timeout_seconds=scorer_timeout_seconds,
-    )
-    scorer_template = _relative_scorer_argv(
-        scorer_argv, workspace=workspace, external_state=external_state
     )
     normalized_dead_ends = sorted(
         {str(fp).strip() for fp in (dead_end_fingerprints or []) if str(fp).strip()}
@@ -466,6 +598,11 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
     score_receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
     if score_receipt != metadata.get("score_receipt"):
         raise ValueError("Materialized score-receipt.json differs from point_metadata.score_receipt")
+    _materialize_scorer_argv(
+        list(score_receipt.get("scorer_template_argv", [])),
+        workspace=root / "components" / "workspace",
+        external_state=root / "components" / "external_state",
+    )
 
     return {
         "ok": True,

@@ -8,7 +8,7 @@ and summarizes post-checkpoint trajectories with strict attribution boundaries.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -493,8 +493,66 @@ def deterministic_smoke_arm_driver(
         "uncached_input_tokens": uncached_in,
         "output_tokens": out_tokens,
         "billing_usd": "unknown",
+        "driver_kind": "deterministic_smoke",
+        "driver_name": "deterministic_smoke_arm_driver",
         "anomalies": [],
     }
+
+
+setattr(deterministic_smoke_arm_driver, "_bench_driver_kind", "deterministic_smoke")
+
+
+def _resolve_arm_driver(
+    arm_driver: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None,
+) -> tuple[Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]], str, str]:
+    """Resolve effective arm driver together with its provenance kind and name."""
+    if arm_driver is None:
+        return (
+            deterministic_smoke_arm_driver,
+            "deterministic_smoke",
+            "deterministic_smoke_arm_driver",
+        )
+    if not callable(arm_driver):
+        raise ValueError("arm_driver must be callable when provided")
+
+    # Unwrap functools.partial / decorator chains so wrapped smoke drivers cannot masquerade as real runs.
+    seen: set[int] = set()
+    cursor: Any = arm_driver
+    is_smoke = False
+    resolved_name = ""
+    while cursor is not None and id(cursor) not in seen:
+        seen.add(id(cursor))
+        if not resolved_name:
+            name = getattr(cursor, "__name__", None)
+            if isinstance(name, str) and name:
+                resolved_name = name
+        if (
+            cursor is deterministic_smoke_arm_driver
+            or getattr(cursor, "_bench_driver_kind", None) == "deterministic_smoke"
+            or getattr(cursor, "evidence_tier", None) == "deterministic_smoke"
+        ):
+            is_smoke = True
+        next_cursor = getattr(cursor, "__wrapped__", None) or getattr(cursor, "func", None)
+        cursor = next_cursor
+
+    driver_kind = (
+        "deterministic_smoke"
+        if is_smoke
+        else str(getattr(arm_driver, "_bench_driver_kind", "custom_external_driver"))
+    )
+    driver_name = resolved_name or type(arm_driver).__name__
+    return arm_driver, driver_kind, driver_name
+
+
+def _validate_driver_evidence_tier(*, evidence_tier: str, driver_kind: str, driver_name: str) -> None:
+    if evidence_tier not in EVIDENCE_TIERS:
+        raise ValueError(f"evidence_tier must be one of {EVIDENCE_TIERS}")
+    if driver_kind == "deterministic_smoke" and evidence_tier != "deterministic_smoke":
+        raise ValueError(
+            f"evidence_tier_driver_mismatch: simulated driver '{driver_name}' "
+            f"(driver_kind={driver_kind}) cannot emit evidence_tier={evidence_tier!r}; "
+            "only 'deterministic_smoke' is permitted"
+        )
 
 
 def summarize_ablation_results(
@@ -503,11 +561,41 @@ def summarize_ablation_results(
     checkpoint_info: dict[str, Any],
     slot_results: list[dict[str, Any]],
     evidence_tier: str = "deterministic_smoke",
+    driver_kind: str | None = None,
+    driver_name: str | None = None,
     cache_read_discount: float = 0.1,
 ) -> dict[str, Any]:
     """Aggregate per-arm and ABBA-paired post-checkpoint metrics and overhead checks."""
     if evidence_tier not in EVIDENCE_TIERS:
         raise ValueError(f"evidence_tier must be one of {EVIDENCE_TIERS}")
+    slot_driver_kinds = {
+        str(r["driver_kind"]) for r in slot_results if isinstance(r.get("driver_kind"), str) and r["driver_kind"]
+    }
+    slot_driver_names = {
+        str(r["driver_name"]) for r in slot_results if isinstance(r.get("driver_name"), str) and r["driver_name"]
+    }
+    effective_driver_kind = driver_kind or (
+        next(iter(slot_driver_kinds)) if len(slot_driver_kinds) == 1 else (
+            "deterministic_smoke" if "deterministic_smoke" in slot_driver_kinds else "unknown"
+        )
+    )
+    effective_driver_name = driver_name or (
+        next(iter(slot_driver_names)) if len(slot_driver_names) == 1 else (
+            "deterministic_smoke_arm_driver"
+            if "deterministic_smoke_arm_driver" in slot_driver_names
+            else "unknown"
+        )
+    )
+    if (
+        effective_driver_kind == "deterministic_smoke"
+        or "deterministic_smoke" in slot_driver_kinds
+        or "deterministic_smoke_arm_driver" in slot_driver_names
+    ):
+        _validate_driver_evidence_tier(
+            evidence_tier=evidence_tier,
+            driver_kind="deterministic_smoke",
+            driver_name=effective_driver_name,
+        )
     base_score = float(checkpoint_info["score"])
     dead_ends = set(checkpoint_info.get("dead_end_fingerprints", []))
 
@@ -615,6 +703,8 @@ def summarize_ablation_results(
     return {
         "schema_version": CKPT_ABLATION_SUMMARY_SCHEMA,
         "evidence_tier": evidence_tier,
+        "driver_kind": effective_driver_kind,
+        "driver_name": effective_driver_name,
         "checkpoint_sha256": plan["checkpoint_sha256"],
         "plan_sha256": plan["plan_sha256"],
         "task_id": checkpoint_info["task_id"],
@@ -633,6 +723,7 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
         f"# Checkpoint ABBA Ablation Summary (`{summary['task_id']}` / `{summary['stage']}`)",
         "",
         f"- **Evidence Tier**: `{summary['evidence_tier']}`",
+        f"- **Driver**: `{summary.get('driver_name', 'unknown')}` (`{summary.get('driver_kind', 'unknown')}`)",
         f"- **Checkpoint SHA-256**: `{summary['checkpoint_sha256']}`",
         f"- **Checkpoint Score**: `{summary['checkpoint_score']}`",
         f"- **All Arms Control-Plane < 5%**: `{summary['all_arms_control_plane_under_5pct']}`",
@@ -671,6 +762,12 @@ def run_ckpt_ablation(
     evidence_tier: str = "deterministic_smoke",
 ) -> dict[str, Any]:
     """Verify checkpoint, enforce compute boundary, derive ABBA clones, run, and summarize."""
+    driver, driver_kind, driver_name = _resolve_arm_driver(arm_driver)
+    _validate_driver_evidence_tier(
+        evidence_tier=evidence_tier,
+        driver_kind=driver_kind,
+        driver_name=driver_name,
+    )
     compute_check = enforce_local_subscription_only(
         dict(os.environ if env is None else env),
         local_subscription_only=local_subscription_only,
@@ -690,7 +787,6 @@ def run_ckpt_ablation(
         json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
 
-    driver = arm_driver or deterministic_smoke_arm_driver
     slot_results: list[dict[str, Any]] = []
     for slot in plan["slots"]:
         clone_dir = output_dir / f"slot-{slot['slot_index']:02d}-{slot['arm_id']}-{slot['abba_position']}"
@@ -711,6 +807,8 @@ def run_ckpt_ablation(
             "restore_mode": slot["restore_mode"],
             "clone_id": clone_info["clone_id"],
             "restored_score_verified": clone_info["score_exact_match"],
+            "driver_kind": driver_kind,
+            "driver_name": driver_name,
             **run_result,
         })
 
@@ -719,6 +817,8 @@ def run_ckpt_ablation(
         checkpoint_info=verified,
         slot_results=slot_results,
         evidence_tier=evidence_tier,
+        driver_kind=driver_kind,
+        driver_name=driver_name,
     )
     summary["compute_boundary_check"] = compute_check
     (output_dir / "ablation-summary.json").write_text(

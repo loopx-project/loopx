@@ -1,8 +1,10 @@
 """Unit, negative-case, and deterministic smoke tests for bench_ckpt and ckpt_ablation."""
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -29,8 +31,10 @@ from benchmark.runtime.ckpt_ablation import (
     ArmSwitchContract,
     FaultStopPolicy,
     build_abba_schedule,
+    deterministic_smoke_arm_driver,
     enforce_local_subscription_only,
     run_ckpt_ablation,
+    summarize_ablation_results,
 )
 from benchmark.tests.qualify_checkpoint_joint import qualify_local_bundle
 
@@ -296,6 +300,8 @@ def test_abba_ablation_smoke_switches_compute_guard_and_fault_policy(tmp_path: P
     )
     assert summary["schema_version"] == CKPT_ABLATION_SUMMARY_SCHEMA
     assert summary["evidence_tier"] == "deterministic_smoke"
+    assert summary["driver_kind"] == "deterministic_smoke"
+    assert summary["driver_name"] == "deterministic_smoke_arm_driver"
     assert summary["all_arms_control_plane_under_5pct"] is True
     assert set(summary["arms"]) == {
         "arm0_baseline",
@@ -307,7 +313,252 @@ def test_abba_ablation_smoke_switches_compute_guard_and_fault_policy(tmp_path: P
     assert summary["arms"]["arm2_session_retrieval"]["dead_end_repeat_rate"] == 0.0
     assert summary["arms"]["arm0_baseline"]["dead_end_repeat_rate"] > 0.0
     assert (ablation_out / "ablation-summary.json").is_file()
-    assert (ablation_out / "ablation-summary.md").is_file()
+    md_text = (ablation_out / "ablation-summary.md").read_text(encoding="utf-8")
+    assert "`deterministic_smoke_arm_driver` (`deterministic_smoke`)" in md_text
+
+
+def test_scorer_argv_relocation_source_removed_and_unrelocatable_rejection(tmp_path: Path) -> None:
+    """Cover standalone args, key=value args, source-dir deletion before restore, and pre-pack rejection."""
+    src_root = (tmp_path / "src-reloc").resolve()
+    fx = _build_fixture_run(src_root)
+    scorer_path = fx["external_state"] / "score_args.py"
+    scorer_path.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "cfg_path = None\n"
+        "state_path = None\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    tok = args[i]\n"
+        "    if tok == '--config':\n"
+        "        cfg_path = Path(args[i + 1])\n"
+        "        i += 2\n"
+        "    elif tok.startswith('--config='):\n"
+        "        cfg_path = Path(tok.split('=', 1)[1])\n"
+        "        i += 1\n"
+        "    elif tok == '--state':\n"
+        "        state_path = Path(args[i + 1])\n"
+        "        i += 2\n"
+        "    elif tok.startswith('--state='):\n"
+        "        state_path = Path(tok.split('=', 1)[1])\n"
+        "        i += 1\n"
+        "    else:\n"
+        "        i += 1\n"
+        "bias = json.loads(cfg_path.read_text())['base']\n"
+        "state = json.loads(state_path.read_text())\n"
+        "score = round(float(bias) + float(state['bonus']) + 10.0, 4)\n"
+        "print(json.dumps({'score': score, 'passed': True, 'metrics': {'cfg': str(cfg_path.resolve()), 'state': str(state_path.resolve())}}))\n",
+        encoding="utf-8",
+    )
+    cfg_file = fx["external_state"] / "fixture.json"
+    state_file = fx["workspace"] / "candidate_state.json"
+
+    # 1. Pack both standalone (--config <path>) and joined (--config=<path>) forms.
+    ckpt_split = (tmp_path / "ckpt-split-args").resolve()
+    packed_split = pack_bench_ckpt(
+        destination=ckpt_split,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=[sys.executable, str(scorer_path), "--config", str(cfg_file), "--state", str(state_file)],
+    )
+    ckpt_joined = (tmp_path / "ckpt-joined-args").resolve()
+    packed_joined = pack_bench_ckpt(
+        destination=ckpt_joined,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=[sys.executable, str(scorer_path), f"--config={cfg_file}", f"--state={state_file}"],
+    )
+
+    # 2. Pre-pack fail-closed rejection for un-relocatable external paths (before destination is created).
+    outside_cfg = (tmp_path / "outside-fixture.json").resolve()
+    outside_cfg.write_text(json.dumps({"base": 5.0}) + "\n", encoding="utf-8")
+    bad_argvs = [
+        [sys.executable, str(scorer_path), "--config", str(outside_cfg), "--state", str(state_file)],
+        [sys.executable, str(scorer_path), f"--config={outside_cfg}", f"--state={state_file}"],
+        [sys.executable, str(scorer_path), "--config=../../outside-fixture.json", f"--state={state_file}"],
+        [sys.executable, str(scorer_path), "--config=~/outside-fixture.json", f"--state={state_file}"],
+        [sys.executable, str(scorer_path), f"--config=file://{outside_cfg}", f"--state={state_file}"],
+    ]
+    for idx, bad_argv in enumerate(bad_argvs):
+        bad_dst = (tmp_path / f"ckpt-bad-{idx}").resolve()
+        with pytest.raises(ValueError, match="unrelocatable_scorer_arg"):
+            pack_bench_ckpt(
+                destination=bad_dst,
+                task_id="grid_turing_robot",
+                stage="mid_plateau",
+                workspace=fx["workspace"],
+                external_state=fx["external_state"],
+                rollout_path=fx["rollout"],
+                turn_id="turn-003",
+                seq=3,
+                loopx_state=fx["loopx_state"],
+                scorer_argv=bad_argv,
+            )
+        assert not bad_dst.exists()
+
+    # 3. Remove the entire original source directory BEFORE verifying and restoring so
+    #    no clone can silently read files from the source tree.
+    shutil.rmtree(src_root)
+    assert not src_root.exists()
+
+    for label, ckpt_dir, packed in (
+        ("split", ckpt_split, packed_split),
+        ("joined", ckpt_joined, packed_joined),
+    ):
+        verified = verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+        assert verified["ok"] is True
+        template = verified["manifest"]["point_metadata"]["score_receipt"]["scorer_template_argv"]
+        assert all(str(src_root) not in tok for tok in template)
+
+        qual = qualify_local_bundle(
+            ckpt_dir,
+            packed["checkpoint_sha256"],
+            (tmp_path / f"qual-{label}").resolve(),
+        )
+        assert qual["passed"] is True
+        assert qual["double_restore_score_match"] is True
+        assert qual["captured_score"] == qual["restore_a_score"] == qual["restore_b_score"] == 50.0
+
+        # Prove scorer reads from the restored clone's own materialized paths, not any external/shared dir.
+        from benchmark.runtime.bench_ckpt import _materialize_scorer_argv, _run_independent_scorer
+
+        clone_dir = (tmp_path / f"isolated-probe-{label}").resolve()
+        restored = restore_bench_ckpt(
+            checkpoint_root=ckpt_dir,
+            expected_sha256=packed["checkpoint_sha256"],
+            destination=clone_dir,
+            mode="managed_runtime",
+        )
+        mat_argv = _materialize_scorer_argv(
+            template,
+            workspace=Path(restored["workspace"]),
+            external_state=Path(restored["external_state"]),
+        )
+        direct = _run_independent_scorer(
+            mat_argv,
+            workspace=Path(restored["workspace"]),
+            external_state=Path(restored["external_state"]),
+        )
+        assert direct["metrics"]["cfg"] == str((Path(restored["external_state"]) / "fixture.json").resolve())
+        assert direct["metrics"]["state"] == str((Path(restored["workspace"]) / "candidate_state.json").resolve())
+
+
+def test_simulated_driver_cannot_emit_real_subscription_evidence_tier(tmp_path: Path) -> None:
+    """Default, explicit, and wrapped smoke drivers must never emit long_horizon_real_subscription."""
+    fx = _build_fixture_run(tmp_path / "src-tier")
+    ckpt_dir = (tmp_path / "ckpt-tier").resolve()
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        dead_end_fingerprints=fx["dead_ends"],
+    )
+
+    two_arms = ("arm0_baseline", "arm1_auto_fold")
+    for label, driver in (
+        ("default", None),
+        ("explicit", deterministic_smoke_arm_driver),
+        ("partial", functools.partial(deterministic_smoke_arm_driver, turns=2)),
+    ):
+        out_dir = (tmp_path / f"ablation-reject-{label}").resolve()
+        with pytest.raises(ValueError, match="evidence_tier_driver_mismatch"):
+            run_ckpt_ablation(
+                checkpoint_root=ckpt_dir,
+                expected_sha256=packed["checkpoint_sha256"],
+                output_dir=out_dir,
+                arm_ids=two_arms,
+                blocks=1,
+                local_subscription_only=True,
+                env={"PATH": "/usr/bin:/bin"},
+                arm_driver=driver,
+                evidence_tier="long_horizon_real_subscription",
+            )
+        assert not (out_dir / "ablation-summary.json").exists()
+        assert not (out_dir / "ablation-summary.md").exists()
+
+    # Direct summarize_ablation_results call must also refuse mislabeling smoke slot results.
+    valid_smoke_dir = (tmp_path / "ablation-valid-smoke").resolve()
+    smoke_summary = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        output_dir=valid_smoke_dir,
+        arm_ids=two_arms,
+        blocks=1,
+        local_subscription_only=True,
+        env={"PATH": "/usr/bin:/bin"},
+        evidence_tier="deterministic_smoke",
+    )
+    verified = verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+    plan = build_abba_schedule(checkpoint_sha256=packed["checkpoint_sha256"], arm_ids=two_arms, blocks=1)
+    with pytest.raises(ValueError, match="evidence_tier_driver_mismatch"):
+        summarize_ablation_results(
+            plan=plan,
+            checkpoint_info=verified,
+            slot_results=smoke_summary["slots"],
+            evidence_tier="long_horizon_real_subscription",
+        )
+
+    # Positive control: an explicit non-smoke driver may emit long_horizon_real_subscription and is named in reports.
+    def custom_local_subscription_driver(slot: dict, clone_info: dict, checkpoint_info: dict) -> dict:
+        return {
+            "status": "completed",
+            "stop_reason": "completed_budget",
+            "effective_turns": 1,
+            "trajectory": [],
+            "attempted_fingerprints": [f"real-{slot['arm_id']}-{slot['slot_index']}"],
+            "final_score": float(clone_info["restored_score"]) + 1.0,
+            "peak_score": float(clone_info["restored_score"]) + 1.0,
+            "control_plane_seconds": 0.01,
+            "total_wall_seconds": 10.0,
+            "peak_context_tokens": 50000,
+            "cold_prefill_tokens": 0,
+            "cached_input_tokens": 40000,
+            "uncached_input_tokens": 10000,
+            "output_tokens": 2000,
+            "billing_usd": "unknown",
+            "driver_kind": "local_subscription_driver",
+            "driver_name": "custom_local_subscription_driver",
+            "anomalies": [],
+        }
+
+    setattr(custom_local_subscription_driver, "_bench_driver_kind", "local_subscription_driver")
+    real_out = (tmp_path / "ablation-custom-real").resolve()
+    real_summary = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        output_dir=real_out,
+        arm_ids=two_arms,
+        blocks=1,
+        local_subscription_only=True,
+        env={"PATH": "/usr/bin:/bin"},
+        arm_driver=custom_local_subscription_driver,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert real_summary["evidence_tier"] == "long_horizon_real_subscription"
+    assert real_summary["driver_kind"] == "local_subscription_driver"
+    assert real_summary["driver_name"] == "custom_local_subscription_driver"
+    real_md = (real_out / "ablation-summary.md").read_text(encoding="utf-8")
+    assert "`custom_local_subscription_driver` (`local_subscription_driver`)" in real_md
 
 
 def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
