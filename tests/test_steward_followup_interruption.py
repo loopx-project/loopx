@@ -107,6 +107,25 @@ def _refusal(watch):
     return payload
 
 
+@pytest.mark.parametrize("change", [
+    {"status": "done"}, {"claimed_by": "other"}, {"unblocks_todo_id": "other"},
+    {"target_key": "steward-monitor-followup:other"}, {"task_class": "continuous_monitor"},
+    {"todo_id": "replacement"}, {"note": "rearm-followup:faster"},
+])
+def test_recheck_current_owner_and_attempt_under_the_lease(watch, change):
+    _refusal(watch)
+    reads = iter([[watch.todo], [{**watch.todo, **change}]])
+    released = []
+    assert not rearm_exhausted_followup_if_needed(
+        watch.controller, actor=watch.actor, monitor_todo={"todo_id": "todo_watch"},
+        poll_turn_instance_id="slow", read_todos=lambda _: next(reads),
+        acquire_lease=lambda *_: {"lease": {"version": 3}},
+        release_lease=lambda _a, todo, lease: released.append((todo["todo_id"], lease["version"])),
+        run_command=lambda *_: pytest.fail("stale attempt must not be re-armed"),
+    )
+    assert released == [("todo_followup", 3)]
+
+
 def test_prelaunch_refusal_does_not_need_another_material_change(watch):
     _refusal(watch)
     assert watch.poll()
