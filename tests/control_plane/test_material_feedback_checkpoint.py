@@ -199,6 +199,12 @@ def test_feedback_checkpoint_reaches_next_actual_experiment(
     assert writer["context_id"] == reviewed["context_id"]
     review_plan = writer["writeback"]["settlement_plan"]
     assert review_plan["identity"] == review["heartbeat_receipt"]["settlement_identity"]
+    if handoff_mode == "hard_lease":
+        proof = review["execution_preparation"]["lease_proof"]
+        for command in (writer["writeback"]["next_cli_actions"][0], review_plan["ordered_steps"][1]["command_template"]):
+            args = shlex.split(command)
+            assert args.count(f"--task-lease-idempotency-key={proof['idempotency_key']}") == 1
+            assert args[args.index("--task-lease-expected-version") + 1] == str(proof["expected_version"])
     assert fixture._spend_run_count(runtime) == 1  # Reading does not settle.
     control = writer.get("stride_control")
     packet = {"schema_version": "goal_vision_replan_contract_v0", "state": "active", "vision_patch": patch,
