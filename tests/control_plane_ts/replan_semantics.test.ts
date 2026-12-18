@@ -1021,7 +1021,7 @@ test("a later durable exact ACK settles only its original receipt-bound Turn", (
     assert.deepEqual(packet.semantic_delta, delta);
     assert.equal((packet.writeback_contract as JsonObject).preferred_input, "exact_historical_ack");
   };
-  const rejected = (current: typeof request) => {
+  const rejected = (current: Record<string, unknown>) => {
     assert.equal(projectReplanSemantics({operation: "turn_transition", ...current}).semantic_delta, null);
     assert.throws(() => projectReplanSemantics({operation: "receipt_bound_obligation", ...current,
       current_obligation: null, replay_phase: "open"}), /identity conflicts/);
