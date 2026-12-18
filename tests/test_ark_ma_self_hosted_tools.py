@@ -112,6 +112,39 @@ def test_self_hosted_read_only_bash_prefix_allowlist_and_grep_fallback_pruning(
     assert "NEEDLE_HUGE" not in out
 
 
+def test_self_hosted_read_only_allows_only_verified_loopx_context_read(tmp_path: Path) -> None:
+    """Read-only self-hosted bash permits LoopX's own read-only quota context-read and fails closed otherwise."""
+    import shlex
+    from loopx.command_invocation import current_loopx_cli_argv
+
+    cli = current_loopx_cli_argv()
+    for prefixes in ((), ("git status",)):
+        ro_exec = build_workspace_self_hosted_tool_executor(
+            work_dir=tmp_path,
+            read_only=True,
+            read_only_bash_prefixes=prefixes,
+        )
+        allowed_cmd = shlex.join([*cli, "--format", "json", "quota", "context-read", "--help"])
+        out, err = ro_exec({"name": "bash", "input": {"command": allowed_cmd}})
+        assert err is False, out
+        assert "context-read" in out
+
+        for forbidden in (
+            shlex.join([*cli, "todo", "add", "--goal-id", "g", "--text", "x", "--execute"]),
+            shlex.join([*cli, "quota", "spend-slot", "--goal-id", "g"]),
+            shlex.join([*cli, "quota", "context-read", "--execute"]),
+            shlex.join([*cli, "quota", "context-read", "--list=not-a-pointer"]),
+            shlex.join([*cli, "--format", "evil", "quota", "context-read", "--help"]),
+            "/tmp/untrusted-loopx --format json quota context-read --help",
+            f"{allowed_cmd}; echo pwned",
+            f"{allowed_cmd} && echo pwned",
+            f"{allowed_cmd} | cat",
+            f"{allowed_cmd} $(whoami)",
+        ):
+            bad_out, bad_err = ro_exec({"name": "bash", "input": {"command": forbidden}})
+            assert bad_err is True, f"expected fail-closed for {forbidden!r}, got {bad_out!r}"
+
+
 def test_ark_ma_http_client_self_hosted_requires_action_continuation_and_permission_gate(tmp_path: Path) -> None:
     posted_batches: list[dict[str, Any]] = []
     posted_headers: list[dict[str, str]] = []

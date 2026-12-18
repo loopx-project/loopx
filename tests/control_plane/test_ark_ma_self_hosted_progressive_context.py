@@ -103,7 +103,7 @@ def _render_ma_prompt(
             "self_hosted_tools": adapter.self_hosted_tools,
         }
     )
-    remote_only_ma = _is_remote_only_ma_adapter(adapter, execution_policy=policy)
+    remote_only_ma = _is_remote_only_ma_adapter(adapter)
     authority = extract_turn_authority(
         native_request,
         allow_local_capture_reader=not remote_only_ma,
@@ -241,10 +241,13 @@ def test_self_hosted_ark_ma_enables_progressive_and_delta_context_with_remote_on
     assert len(local_rebased.encode("utf-8")) < len(remote_cold.encode("utf-8"))
 
     # Read-only self-hosted MA policy disables general bash -> must keep verified inline context
-    # rather than handing the model an unexecutable context-read command.
+    # Read-only self-hosted MA (both read_only_advisory policy and machine-configured
+    # read_only_tools=True bindings) shares the unified progressive/delta context-read path
+    # and executes strictly validated read-only `quota context-read` without opening general bash.
     from loopx.control_plane.turn_driver.ark_ma_self_hosted_tools import (
         build_workspace_self_hosted_tool_executor,
     )
+    from loopx.command_invocation import current_loopx_cli_argv
 
     read_only_policy = {
         "type": "remote_managed_sandbox",
@@ -253,8 +256,7 @@ def test_self_hosted_ark_ma_enables_progressive_and_delta_context_with_remote_on
         "workspacePath": str(project),
         "admittedWriteScope": "read_only_advisory",
     }
-    assert _is_remote_only_ma_adapter(self_hosted_adapter, execution_policy=read_only_policy) is True
-    assert _is_remote_only_ma_adapter(self_hosted_adapter, read_only_turn=True) is True
+    assert _is_remote_only_ma_adapter(self_hosted_adapter) is False
     read_only_prompt = _render_ma_prompt(
         adapter=self_hosted_adapter,
         native_request=req1,
@@ -264,10 +266,58 @@ def test_self_hosted_ark_ma_enables_progressive_and_delta_context_with_remote_on
         agent_id=fixture.AGENT_ID,
         execution_policy=read_only_policy,
     )
-    assert ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION in read_only_prompt
-    assert len(read_only_prompt.encode("utf-8")) == len(remote_cold.encode("utf-8"))
+    assert ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION not in read_only_prompt
+    assert "context-read" in read_only_prompt
+    assert len(read_only_prompt.encode("utf-8")) < len(remote_cold.encode("utf-8"))
 
-    ro_executor = build_workspace_self_hosted_tool_executor(work_dir=project, read_only=True)
-    bash_output, is_error = ro_executor({"name": "bash", "input": {"command": "loopx quota context-read --help"}})
-    assert is_error is True
-    assert "disabled" in bash_output.lower() or "read-only" in bash_output.lower() or "read_only" in bash_output.lower()
+    ro_binding_adapter = ArkMaChatAdapter(
+        work_dir=project,
+        ark_agent_id="agent-self-hosted-ro-binding",
+        client=object(),
+        session_id="sesn-self-hosted-ro-binding",
+        self_hosted_tools=True,
+        default_read_only_tools=True,
+        default_read_only_bash_prefixes=("git status",),
+    )
+    writable_policy = {
+        "type": "workspaceWrite",
+        "sandboxEnforced": True,
+        "readOnlyEnforced": False,
+        "workspacePath": str(project),
+        "admittedWriteScope": "workspace_write",
+    }
+    assert _is_remote_only_ma_adapter(ro_binding_adapter) is False
+    ro_binding_prompt = _render_ma_prompt(
+        adapter=ro_binding_adapter,
+        native_request=req1,
+        runtime=runtime,
+        session_id="chat-local-ro-binding",
+        goal_id=fixture.GOAL_ID,
+        agent_id=fixture.AGENT_ID,
+        execution_policy=writable_policy,
+    )
+    assert ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION not in ro_binding_prompt
+    assert "context-read" in ro_binding_prompt
+    assert len(ro_binding_prompt.encode("utf-8")) < len(remote_cold.encode("utf-8"))
+
+    # Both empty-prefix and prefix-allowlisted read-only executors execute the emitted
+    # `quota context-read` command while still failing closed on mutating/other commands.
+    import shlex
+
+    help_cmd = shlex.join([*current_loopx_cli_argv(), "--format", "json", "quota", "context-read", "--help"])
+    ro_empty = build_workspace_self_hosted_tool_executor(work_dir=project, read_only=True)
+    out_empty, err_empty = ro_empty({"name": "bash", "input": {"command": help_cmd}})
+    assert err_empty is False and "context-read" in out_empty
+    out_blocked, err_blocked = ro_empty({"name": "bash", "input": {"command": "echo nope"}})
+    assert err_blocked is True and "disabled" in out_blocked.lower()
+
+    ro_prefix_executor = build_workspace_self_hosted_tool_executor(
+        work_dir=project,
+        read_only=True,
+        read_only_bash_prefixes=("git status",),
+    )
+    out_pref, err_pref = ro_prefix_executor({"name": "bash", "input": {"command": help_cmd}})
+    assert err_pref is False and "context-read" in out_pref
+    mut_cmd = shlex.join([*current_loopx_cli_argv(), "todo", "add", "--goal-id", "demo", "--text", "x", "--execute"])
+    mut_out, mut_err = ro_prefix_executor({"name": "bash", "input": {"command": mut_cmd}})
+    assert mut_err is True and "allowlist" in mut_out.lower()

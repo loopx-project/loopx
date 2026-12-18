@@ -57,6 +57,27 @@ _FORBIDDEN_READ_ONLY_SHELL_SUBSTRINGS = (
     ">",
     "<",
 )
+_CONTEXT_READ_GLOBAL_VALUE_FLAGS = frozenset({"--format", "--registry", "--runtime-root"})
+_CONTEXT_READ_VALUE_FLAGS = frozenset(
+    {
+        "--format",
+        "--capture-file",
+        "--reference-file",
+        "--capture-sha256",
+        "--selection-sha256",
+        "--goal-id",
+        "--agent-id",
+        "--codex-context-dir",
+        "--codex-context-root",
+        "--select",
+        "--list-depth",
+        "--offset",
+        "--page-bytes",
+        "--max-page-output-bytes",
+    }
+)
+_CONTEXT_READ_BOOL_FLAGS = frozenset({"--initial-read", "--list", "--help", "-h"})
+_CONTEXT_READ_ALLOWED_FORMATS = frozenset({"json", "markdown"})
 
 
 def self_hosted_tools_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -92,12 +113,109 @@ def _resolve_workspace_path(
     return resolved
 
 
+def _matches_trusted_loopx_route(route: list[str]) -> bool:
+    from ...command_invocation import current_loopx_cli_argv, same_context_reader_route
+
+    if not route:
+        return False
+    candidate = list(route)
+    if candidate == ["loopx"]:
+        resolved = shutil.which("loopx")
+        if not resolved:
+            return False
+        candidate = [resolved]
+    elif not os.path.isabs(candidate[0]):
+        return False
+    trusted_routes: list[list[str]] = [
+        current_loopx_cli_argv(preserve_override=True),
+        current_loopx_cli_argv(preserve_override=False),
+    ]
+    launcher = Path(__file__).resolve().parents[3] / "scripts" / "loopx"
+    if launcher.is_file():
+        trusted_routes.append([str(launcher)])
+    for trusted in trusted_routes:
+        try:
+            if same_context_reader_route(trusted, candidate):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_allowed_loopx_context_read_argv(argv: Sequence[str]) -> bool:
+    """Allow only LoopX's own read-only ``quota context-read`` CLI invocation."""
+    tokens = list(argv)
+    if len(tokens) < 3:
+        return False
+    if len(tokens) >= 4 and tokens[1:4] == ["-I", "-m", "loopx.entrypoint"]:
+        route, idx = tokens[:4], 4
+    elif len(tokens) >= 3 and tokens[1:3] == ["-m", "loopx.entrypoint"]:
+        route, idx = tokens[:3], 3
+    elif len(tokens) >= 3 and tokens[1] == "--cli-bin" and tokens[2] == tokens[0]:
+        route, idx = tokens[:3], 3
+    else:
+        route, idx = tokens[:1], 1
+    if not _matches_trusted_loopx_route(route):
+        return False
+
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        tok = tokens[idx]
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag not in _CONTEXT_READ_GLOBAL_VALUE_FLAGS or not val:
+                return False
+            if flag == "--format" and val not in _CONTEXT_READ_ALLOWED_FORMATS:
+                return False
+            idx += 1
+            continue
+        if tok not in _CONTEXT_READ_GLOBAL_VALUE_FLAGS or idx + 1 >= len(tokens):
+            return False
+        val = tokens[idx + 1]
+        if not val or (tok == "--format" and val not in _CONTEXT_READ_ALLOWED_FORMATS):
+            return False
+        idx += 2
+
+    if tokens[idx : idx + 2] != ["quota", "context-read"]:
+        return False
+    idx += 2
+
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _CONTEXT_READ_BOOL_FLAGS:
+            if tok == "--list" and idx + 1 < len(tokens) and tokens[idx + 1].startswith("/"):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if tok.startswith("--list="):
+            ptr = tok.removeprefix("--list=")
+            if not ptr.startswith("/"):
+                return False
+            idx += 1
+            continue
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag not in _CONTEXT_READ_VALUE_FLAGS or not val:
+                return False
+            if flag == "--format" and val not in _CONTEXT_READ_ALLOWED_FORMATS:
+                return False
+            idx += 1
+            continue
+        if tok in _CONTEXT_READ_VALUE_FLAGS:
+            if idx + 1 >= len(tokens) or not tokens[idx + 1]:
+                return False
+            if tok == "--format" and tokens[idx + 1] not in _CONTEXT_READ_ALLOWED_FORMATS:
+                return False
+            idx += 2
+            continue
+        return False
+    return True
+
+
 def _parse_read_only_bash_argv(
     command: str,
     prefixes: Sequence[str],
 ) -> tuple[list[str] | None, str | None]:
-    if not prefixes:
-        return None, "bash is disabled in read-only mode"
     for forbidden in _FORBIDDEN_READ_ONLY_SHELL_SUBSTRINGS:
         if forbidden in command:
             return None, "bash command rejected in read-only mode: shell operators and redirection are not allowed"
@@ -109,6 +227,10 @@ def _parse_read_only_bash_argv(
         return None, "command is required"
     if any(token == "&" or token.endswith("&") for token in argv):
         return None, "bash command rejected in read-only mode: background operators are not allowed"
+    if _is_allowed_loopx_context_read_argv(argv):
+        return argv, None
+    if not prefixes:
+        return None, "bash is disabled in read-only mode"
     for raw_prefix in prefixes:
         prefix_text = str(raw_prefix or "").strip()
         if not prefix_text:
@@ -133,8 +255,6 @@ def _run_bash(
     command = str(tool_input.get("command") or "").strip()
     read_only_argv: list[str] | None = None
     if read_only:
-        if not read_only_bash_prefixes:
-            return "bash is disabled in read-only mode", True
         if not command:
             return "command is required", True
         read_only_argv, rejection = _parse_read_only_bash_argv(command, read_only_bash_prefixes)
