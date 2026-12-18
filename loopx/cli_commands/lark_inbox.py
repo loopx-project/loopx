@@ -299,6 +299,19 @@ def build_lark_turn_start_inbox_hook(
                 status = "partial" if status == "unavailable" else "observed"
                 observation_count = int(urgency["pending_count"])
                 agent_read_required = True
+        elif status in {"observed", "partial"} and observation_count > 0:
+            try:
+                _resolve_lark_activation("drain", runtime_root_arg=runtime_arg)
+                urgency = _host_export("project_routed_lark_event_inbox_urgency")(
+                    project=project,
+                    config_path=config_path,
+                )
+            except (OSError, ValueError):
+                urgency = None
+            if isinstance(urgency, dict) and urgency.get("enabled") is True:
+                joined_pending = int(urgency.get("joined_pending_count") or 0)
+                if joined_pending > 0:
+                    observation_count += joined_pending
         return {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,
             "hook_id": "lark.turn_start_inbox_sync",

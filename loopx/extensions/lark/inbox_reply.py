@@ -56,6 +56,7 @@ PublisherAttemptRecorder = Callable[[Mapping[str, str | None], Mapping[str, str]
 SourceAuthorityVerifier = Callable[[str, str, str], tuple[str | None, bool]]
 BOT_IDENTITY_VERIFY_ATTEMPTS = 3
 REPLY_RECEIPT_LEDGER_SCHEMA_VERSION = "lark_event_inbox_reply_receipt_ledger_v0"
+REPLY_RECEIPT_PURPOSE_FINAL_ANSWER = "final_answer"
 _PROVIDER_RECEIPT_PATTERN = re.compile(r"^sha256:[0-9a-f]{16,64}$")
 
 
@@ -92,6 +93,7 @@ def record_verified_reply_receipt(
     event_id: str,
     provider_receipt: str,
     reply_message_id: str | None,
+    receipt_purpose: str = REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
 ) -> bool:
     """Persist an event-bound, content-free receipt for a verified inbox reply."""
     message = str(message_id or "").strip()
@@ -103,17 +105,31 @@ def record_verified_reply_receipt(
     if not isinstance(inbox, Path) or not inbox.is_dir():
         return False
     event_ref = external_event_ref(event_id)
+    normalized_purpose = (
+        str(receipt_purpose).strip()
+        if isinstance(receipt_purpose, str) and str(receipt_purpose).strip()
+        else ""
+    )
     entry: dict[str, Any] = {
         "event_ref": event_ref,
         "provider_receipt": str(provider_receipt),
         "status": "sent_verified",
         **({"message_ref": str(reply_message_id)} if isinstance(reply_message_id, str) and reply_message_id else {}),
+        **({"receipt_purpose": normalized_purpose} if normalized_purpose else {}),
     }
     with exclusive_file_lock(inbox / ".state" / "settlement", operation="record_verified_reply_receipt"):
         ledger_path, ledger = _reply_receipt_ledger(inbox)
         receipts = dict(ledger["receipts"])
         existing = receipts.get(message)
-        if isinstance(existing, dict) and existing.get("event_ref") == event_ref and existing.get("status") == "sent_verified":
+        if (
+            isinstance(existing, dict)
+            and existing.get("event_ref") == event_ref
+            and existing.get("status") == "sent_verified"
+            and (
+                not normalized_purpose
+                or existing.get("receipt_purpose") == normalized_purpose
+            )
+        ):
             return False
         receipts[message] = entry
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,6 +213,11 @@ def read_verified_reply_receipt(
                 **(
                     {"message_ref": str(receipt["message_ref"])}
                     if isinstance(receipt.get("message_ref"), str) and receipt["message_ref"]
+                    else {}
+                ),
+                **(
+                    {"receipt_purpose": str(receipt["receipt_purpose"])}
+                    if isinstance(receipt.get("receipt_purpose"), str) and receipt["receipt_purpose"]
                     else {}
                 ),
             },

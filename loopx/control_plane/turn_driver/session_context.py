@@ -218,6 +218,9 @@ def managed_session_model_delivery(
                     " Before work, recover any missing required outcomes with recovery.command "
                     f"({selectors}). Follow next_command through EOF. Stop dependent work if unavailable.\n"
                 )
+            # Compare a delta against the same pinned opening as a cold start.
+            # A changed pointer list can dwarf that opening on its own.
+            if not remote_sandbox:
                 full = _managed_opening(prepared, instructions, packet, full)
             warm = warm_header + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
             return warm if len(warm.encode()) < len(full.encode()) else full

@@ -2029,3 +2029,57 @@ test("observeStewardSignalMonitor classifies independent_review approvals, block
     independent_review: [10295],
   });
 });
+
+test("a single PR watch admits each verdict on its own clock without broadening the author scope", () => {
+  const observation = (at: string, previous?: unknown, override: Record<string, unknown> = {}, extra = {}) => {
+    const pr = (number: number, verdict: string, fields = {}) => ({
+      number, author: {login: "member"}, updatedAt: "2026-01-01T00:00:00Z", isDraft: false,
+      review_summary: {effective_verdict: verdict, exact_head_reviews: []},
+      stalled_since: verdict === "REQUEST_CHANGES" ? "2026-01-01T01:00:00Z" : null, ...fields,
+    });
+    return observeStewardSignalMonitor({
+      signal_scope: {schema_version: "steward_signal_monitor_scope_v0", include_portfolio: false, include_inbox: false,
+        pr_filter: {author_mode: "include", authors: ["member"], exclude_drafts: true,
+          min_stalled_hours_by_verdict: {REQUEST_CHANGES: 2, NONE: 24}, ...override}},
+      repository_snapshot: {status: "ok", items: [
+        pr(1, "REQUEST_CHANGES"), pr(2, "NONE", extra), pr(3, "APPROVE"),
+        pr(4, "NONE", {author: {login: "elsewhere"}}), pr(5, "NONE", {isDraft: true}),
+        pr(6, "REQUEST_CHANGES", {stalled_since: null}),
+        pr(7, "REQUEST_CHANGES", {stalled_since: undefined}),
+      ]},
+      observed_at: at, previous_hash: previous,
+    });
+  };
+  const early = observation("2026-01-01T02:59:59.999999Z");
+  assert.deepEqual(early.scoped_repository_items, []);
+  const requested = observation("2026-01-01T03:00:00Z", early.result_hash);
+  assert.deepEqual(requested.scoped_repository_items.map((row: {number: number}) => row.number), [1]);
+  assert.equal(requested.material_change, true);
+  assert.equal(observation("2026-01-01T23:59:59Z", requested.result_hash).material_change, false);
+  const unattended = observation("2026-01-02T00:00:00Z", requested.result_hash);
+  assert.deepEqual(unattended.scoped_repository_items.map((row: {number: number}) => row.number), [1, 2]);
+  assert.equal(unattended.material_change, true);
+  assert.equal(observation("2026-01-02T00:03:00Z", unattended.result_hash, {
+    min_stalled_hours_by_verdict: {NONE: 24, REQUEST_CHANGES: 2},
+  }).material_change, false);
+  for (const missing of [null, {}, {effective_verdict: "UNAVAILABLE"}]) {
+    const incomplete = observation("2026-01-02T00:00:00Z", requested.result_hash, {}, {review_summary: missing});
+    assert.equal(incomplete.observation_incomplete, true);
+    assert.equal(incomplete.material_change, false);
+    assert.equal(incomplete.result_hash, requested.result_hash);
+  }
+  const missingClock = observation("2026-01-02T00:00:00Z", requested.result_hash, {}, {updatedAt: null});
+  assert.equal(missingClock.observation_incomplete, true);
+  assert.equal(missingClock.result_hash, requested.result_hash);
+  const active = observation("2026-01-02T00:00:00Z", requested.result_hash, {}, {
+    updatedAt: "2026-01-01T23:00:00Z", stalled_since: "2025-12-01T00:00:00Z",
+  });
+  assert.equal(active.material_change, false);
+  for (const invalid of [{}, {UNKNOWN: 1}, {NONE: 0}, {NONE: "1"}, {APPROVE: Infinity}]) {
+    assert.throws(() => observation("2026-01-02T00:00:00Z", undefined, {min_stalled_hours_by_verdict: invalid}),
+      /min_stalled_hours_by_verdict/);
+  }
+  for (const conflict of [{effective_verdicts: ["APPROVE"]}, {min_stalled_hours: 4}]) {
+    assert.throws(() => observation("2026-01-02T00:00:00Z", undefined, conflict), /min_stalled_hours_by_verdict/);
+  }
+});

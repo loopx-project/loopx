@@ -384,6 +384,20 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
     assert sender_calls["count"] == 2
 
 
+@pytest.fixture
+def _load_projector_consumers() -> None:
+    # These lazy imports bind commands and the projector by name. If first
+    # imported under monkeypatch, they keep the fakes after the test ends.
+    from importlib import import_module
+
+    import_module("loopx.capabilities.native_chat.managed_retry")
+    import_module("loopx.capabilities.native_chat.managed_route")
+    import_module("loopx.capabilities.native_chat.steward_reports")
+    import_module("loopx.capabilities.native_chat.managed_goal_continuation")
+    import_module("loopx.cli_commands.turn_decision")
+
+
+@pytest.mark.usefixtures("_load_projector_consumers")
 @pytest.mark.parametrize("work_kind", ["report", "scheduled_task"])
 def test_report_and_scheduled_turns_install_non_preempting_inbox_projector(
     tmp_path: Path, monkeypatch, work_kind: str
@@ -554,6 +568,7 @@ def test_report_candidate_normalization_and_prompt_rules_reject_surface_only_set
     assert preserved["delivery_outcome"] == "primary_goal_outcome"
 
 
+@pytest.mark.usefixtures("_load_projector_consumers")
 def test_correlated_report_replan_probe_governance_reuses_restricted_inbox_projector(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

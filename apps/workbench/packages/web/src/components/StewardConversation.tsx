@@ -29,7 +29,7 @@ import {
   hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
-  streamManagerEvents, switchManagerAgent,
+  managerAdapterBlock, streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot,
@@ -1161,6 +1161,15 @@ export function StewardConversation({
               {willRestrict ? t('loopx.stewardSwitchAgentRestricted', alt.displayName) : t('loopx.stewardSwitchAgent', alt.displayName)}
             </button>
           );
+        })}
+        {(capabilities?.adapters ?? []).filter(alt => !alternatives.some(other => other.agentId === alt.agentId)).map(alt => {
+          const block = managerAdapterBlock(alt);
+          if (!block) return null;
+          const hint = block.kind === 'managedGoalOnly' ? t('loopx.stewardAgentManagedGoalOnly', alt.displayName)
+            : block.kind === 'notInstalled' ? t('loopx.stewardAgentNotInstalled', alt.displayName, block.executable)
+            : block.kind === 'needEnv' ? t('loopx.stewardAgentNeedEnv', alt.displayName, block.variable)
+            : t('loopx.stewardAgentUnavailable', alt.displayName);
+          return <span key={alt.agentId} className="steward-agent-state">{hint}</span>;
         })}
       </div>
     </div>;

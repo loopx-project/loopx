@@ -1007,9 +1007,15 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     const goal = jsonObject(review.core_goal);
     const source = object(object(decision.autonomous_replan_obligation).replan_context);
     const originalGoal = jsonObject(source.core_goal);
-    if (goal && originalGoal) {
-      thin.autonomous_replan_obligation = {...obligation, replan_context: {...review,
-        core_goal: replanIndex(goal, "acceptance_contract", originalGoal)}};
+    const opening = goal && originalGoal ? {...review,
+      core_goal: replanIndex.index(goal, "acceptance_contract", originalGoal)} : review;
+    // Measure the indexed view, not the full captured outcomes. Small reviews
+    // stay inline; large ones use the same mandatory review as native Quota.
+    if (replanIndex.staged && jsonByteLength(opening) > 32_000) {
+      recordOffload("/autonomous_replan_obligation/replan_context", source);
+      thin.autonomous_replan_obligation = replanIndex.staged;
+    } else if (opening !== review) {
+      thin.autonomous_replan_obligation = {...obligation, replan_context: opening};
     }
   }
   const interaction = jsonObject(thin.interaction_contract);
@@ -1048,7 +1054,7 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
         const content = jsonObject(row?.content), original = jsonObject(sources[i]?.content);
         if (row?.source !== "goal_acceptance" || sources[i]?.source !== row.source || !content || !original ||
             (content.status != null && content.status !== "loaded")) return row;
-        return {...row, content: replanIndex(content, "goal_acceptance_contract", original)};
+        return {...row, content: replanIndex.index(content, "goal_acceptance_contract", original)};
       });
     }
     if (Object.hasOwn(compactWork, "user_todos") && jsonByteLength(compactWork.user_todos) > THIN_INLINE_SECTION_CAP_BYTES) {

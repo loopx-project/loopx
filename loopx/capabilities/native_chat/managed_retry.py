@@ -70,7 +70,7 @@ def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
 
 def retry_candidate(
     store: Any, actor: Mapping[str, Any], operation: str, prior: Mapping[str, Any],
-    recover: Recover | None,
+    recover: Recover | None, *, observe_client: Callable[[str], None] | None = None,
 ) -> tuple[str | None, Mapping[str, Any]]:
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
@@ -88,11 +88,12 @@ def retry_candidate(
     suffixes = [ADVANCEMENT_ADMISSION_RETRY_SUFFIX]
     if not preparing:
         suffixes.insert(0, ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+    options = {"observe_client": observe_client} if observe_client is not None else {}
     attempts = [(operation, prior)]
     for suffix in suffixes:
         operation, previous = attempts[-1]
         retry = operation + suffix
-        existing = store.turn_for_client(actor["session_id"], "managed." + retry)
+        existing = store.turn_for_client(actor["session_id"], "managed." + retry, **options)
         if existing is None:
             if recover and MANAGED_OPERATION_ID_RE.fullmatch(retry) and all(recover(key, turn) for key, turn in attempts):
                 return retry, previous
@@ -747,12 +748,35 @@ def next_replan_attempt(
         candidate = None
         for _ in range(16):
             operation = f"{base}.review.{attempt}" if attempt else base
-            prior = service.store.turn_for_client(actor["session_id"], "managed." + operation)
+            # A miss already visits every Chat header. Retain only evidence
+            # of a later slot or retry, never a grant to skip an attempt.
+            later = False
+            retries: set[str] = set()
+            ordinal = str(attempt)
+
+            def observe(client: str) -> None:
+                nonlocal later
+                position = _attempt_position(client, base, ".review.")
+                if position is None or not MANAGED_OPERATION_ID_RE.fullmatch(client.removeprefix("managed.")):
+                    return
+                digits, suffix = position
+                if (len(digits), digits) > (len(ordinal), ordinal):
+                    later = True
+                elif digits == ordinal and suffix:
+                    retries.add(operation + suffix)
+
+            prior = service.store.turn_for_client(actor["session_id"], "managed." + operation, observe_client=observe)
             if prior is None:
+                if later or retries:
+                    return None, None
                 candidate = operation
                 break
-            candidate, previous = retry_candidate(service.store, actor, operation, prior, recover)
+            candidate, previous = retry_candidate(
+                service.store, actor, operation, prior, recover, observe_client=observe,
+            )
             if candidate:
+                if later or any(not candidate.startswith(key + ".") for key in retries):
+                    return None, None
                 break
             completed = parse_timestamp(previous.get("completed_at"))
             execution = _owned_execution(actor, previous, operation, None)
@@ -859,19 +883,28 @@ def _resumable_wait(actor: Mapping[str, Any], todo_id: str, waited: Mapping[str,
     return True
 
 
-def advancement_operation(client: object, base: str) -> str | None:
-    """Parse only canonical persisted progress and retry identities for this revision."""
+def _attempt_position(client: object, base: str, marker: str) -> tuple[str, str] | None:
+    """Parse canonical Chat slots without converting persisted ordinals to loop bounds."""
     if not isinstance(client, str) or not client.startswith("managed." + base):
         return None
     suffix = client[len("managed." + base):]
     if suffix in ADVANCEMENT_ATTEMPT_SUFFIXES:
-        return base
-    if suffix.startswith(ADVANCEMENT_PROGRESS_STEP_PREFIX):
-        step, dot, retry = suffix[len(ADVANCEMENT_PROGRESS_STEP_PREFIX):].partition(".")
+        return "0", suffix
+    if suffix.startswith(marker):
+        step, dot, retry = suffix[len(marker):].partition(".")
         if (step.isascii() and step.isdecimal() and not step.startswith("0")
                 and dot + retry in ADVANCEMENT_ATTEMPT_SUFFIXES):
-            return base + ADVANCEMENT_PROGRESS_STEP_PREFIX + step
+            return step, dot + retry
     return None
+
+
+def advancement_operation(client: object, base: str) -> str | None:
+    """Parse only canonical persisted progress and retry identities for this revision."""
+    position = _attempt_position(client, base, ADVANCEMENT_PROGRESS_STEP_PREFIX)
+    if position is None:
+        return None
+    step, _ = position
+    return base if step == "0" else base + ADVANCEMENT_PROGRESS_STEP_PREFIX + step
 
 
 def held_choice_ids(
