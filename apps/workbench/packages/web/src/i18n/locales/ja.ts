@@ -3031,7 +3031,7 @@ export const ja: Messages = {
   'overview.diffWindow': (shown: number, older: number) => `最新 ${shown} 件の変更を表示、それ以前の ${older} 件は非表示`,
 
   // LoopX: goals, steward, goal work page
-  'loopx.goalsGroup': 'Goals',
+  'loopx.goalsGroup': '管理対象目標',
   'loopx.goalsPage.title': '目標',
   'loopx.goalsPage.newGoal': '新しい目標',
   'loopx.goalsPage.backToGoals': '目標へ戻る',
@@ -3818,6 +3818,7 @@ export const ja: Messages = {
   'loopx.original.viewHistory': '履歴を見る',
   'loopx.original.techDetails': '技術詳細',
   'loopx.original.memberUnavailable': '選択したメンバーはこの目標にいません。',
+  'loopx.original.openInMain': '社員の会話をメイン画面で見る',
   'loopx.original.noAgents': '登録済みのエージェントはありません',
   'loopx.original.empty': '外部セッションはありません',
   'loopx.original.noMessages': 'テキストメッセージはありません',

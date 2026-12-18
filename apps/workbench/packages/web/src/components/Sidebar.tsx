@@ -9,13 +9,14 @@ import { dispatchLabel } from './GoalDispatchedAgentsStrip';
 import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
 import type { LoopxGoal } from '../loopx/status';
+import { goalDisplayTitle } from '../loopx/goal-summary';
 import { countSidebarNeedsYou } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildCoreGoalLabels, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
@@ -284,6 +285,9 @@ export function Sidebar({
   // Finished work folds away closed on arrival — it is storage, not news — the count still saying
   // how much is in there, and the choice sticking per device. Like T3's Settled shelf.
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
+  // Managed Core Goals follow smart defaults (collapsed when local Loop threads exist, expanded
+  // otherwise or on search/selection); an explicit click overrides until another Core Goal opens.
+  const [coreGoalsOpenPref, setCoreGoalsOpenPref] = useState<boolean | null>(null);
   const [storedKind, setStoredKind] = useState<SidebarTabKind | null>(() => {
     try {
       return savedKindFilter(localStorage.getItem(`${storagePrefix}.kindFilter`));
@@ -354,6 +358,7 @@ export function Sidebar({
   }, [draftNav?.seq, draftNav?.kind]);
   useEffect(() => {
     if (coreDirectory?.active || coreDirectory?.selectedGoalId) chooseKindFilter('main');
+    if (coreDirectory?.selectedGoalId) setCoreGoalsOpenPref(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coreDirectory?.active, coreDirectory?.selectedGoalId]);
   useEffect(() => {
@@ -918,12 +923,26 @@ export function Sidebar({
     ? (directory.needsCount ?? countSidebarNeedsYou(directory.goals, needsYouGoals))
     : 0;
   const goalsEntryActive = Boolean(directory?.active || directory?.selectedGoalId);
-  const searchedCoreGoals = query && directory
-    ? directory.goals.filter(goal =>
-      [goal.title, goal.goalId, ...(goal.registeredAgents ?? [])].some(value => value.toLowerCase().includes(query.toLowerCase())))
-    : [];
+  const allCoreGoals = directory?.goals.filter(goal =>
+    goal.activationState === 'active' && goal.registeredAgents?.length,
+  ) ?? [];
+  const coreGoals = query
+    ? allCoreGoals.filter(goal =>
+        [goal.title, goalDisplayTitle(goal.title), goal.goalId, ...(goal.registeredAgents ?? [])].some(value =>
+          value.toLowerCase().includes(query.toLowerCase()),
+        ),
+      )
+    : allCoreGoals;
+  const coreGoalLabels = coreGoals.length > 0 ? buildCoreGoalLabels(allCoreGoals) : null;
+  const hasLocalLoopRows = everyRow.some(isLoopxRow);
+  const selectedCoreGoal = Boolean(
+    directory?.selectedGoalId && coreGoals.some(goal => goal.goalId === directory.selectedGoalId),
+  );
+  const coreGoalsOpen =
+    Boolean(query) ||
+    (coreGoalsOpenPref !== null ? coreGoalsOpenPref : (!hasLocalLoopRows || selectedCoreGoal));
   const hasCoreGoals = Boolean(directory && directory.goals.length > 0);
-  const empty = searchedCoreGoals.length || (showGoalsEntry && (hasCoreGoals || directory?.failure || directory?.pending)) ? null : (
+  const empty = coreGoals.length || (showGoalsEntry && (hasCoreGoals || directory?.failure || directory?.pending)) || directory?.failure || directory?.pending ? null : (
     <p className="group-empty top" role={loading ? 'status' : undefined}>
       {loading
         ? t('sidebar.loading')
@@ -1589,40 +1608,64 @@ export function Sidebar({
             )}
           </div>
         )}
-        {searchedCoreGoals.length > 0 && directory && (
-          <nav aria-label={t('loopx.goalsPage.title')} className="thread-groups">
-            <div className="group-label">{t('loopx.goalsPage.title')}</div>
-            {searchedCoreGoals.map(goal => (
-              <div
-                key={goal.goalId}
-                className={`thread-row${directory.selectedGoalId === goal.goalId ? ' active' : ''}`}
-              >
+        {!down && groups}
+        {coreGoals.length > 0 && (
+          <nav aria-label={t('loopx.goalsGroup')} className="thread-groups sidebar-core-goals" data-testid="sidebar-core-goals">
+            <section className="thread-group">
+              <div className="group-head-row">
                 <button
                   type="button"
-                  className="thread-item sidebar-core-goal-row"
-                  data-core-goal={goal.goalId}
-                  aria-current={directory.selectedGoalId === goal.goalId ? 'page' : undefined}
-                  title={goal.title || goal.goalId}
-                  onClick={() => directory.open(goal.goalId)}
+                  className="group-head"
+                  data-testid="sidebar-core-goals-toggle"
+                  aria-expanded={coreGoalsOpen}
+                  onClick={() => setCoreGoalsOpenPref(!coreGoalsOpen)}
                 >
-                  <span className="thread-text">
-                    <span className="thread-head">
-                      <span className="thread-row-loop is-idle" aria-hidden="true"><LooMark size={10} /></span>
-                      <span className="thread-title">{goal.title || goal.goalId}</span>
-                    </span>
+                  <span className="group-name">{t('loopx.goalsGroup')}</span>
+                  <span className="group-count">{coreGoals.length}</span>
+                  <span className="group-chevron" aria-hidden="true">
+                    <IconChevron size={11} open={coreGoalsOpen} />
                   </span>
                 </button>
               </div>
-            ))}
+              {coreGoalsOpen && coreGoals.map(goal => {
+                const selected = directory?.selectedGoalId === goal.goalId;
+                const fallbackTitle = goalDisplayTitle(goal.title) || goal.goalId;
+                const display = coreGoalLabels?.get(goal.goalId) ?? {
+                  title: fallbackTitle,
+                  suffix: null,
+                  tooltip: fallbackTitle,
+                };
+                return (
+                  <div
+                    key={goal.goalId}
+                    className={`thread-row sidebar-core-goal-row${selected ? ' active' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="thread-item sidebar-core-goal"
+                      data-core-goal={goal.goalId}
+                      aria-current={selected ? 'page' : undefined}
+                      title={display.tooltip}
+                      onClick={() => directory?.open(goal.goalId)}
+                    >
+                      <span className="thread-text">
+                        <span className="thread-head">
+                          <span className="thread-row-loop is-core" aria-hidden="true"><LooMark size={10} /></span>
+                          <span className="thread-title">{display.title}</span>
+                          {display.suffix && <span className="sidebar-core-goal-suffix">{display.suffix}</span>}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                );
+              })}
+            </section>
           </nav>
         )}
-        {showGoalsEntry && directory?.failure && goalsEntryTotal === 0 && (
-          <p className="group-empty external-error" role="alert">
-            {directory.failure}{' '}
-            <button type="button" className="ghost" onClick={directory.retry}>{t('common.retry')}</button>
-          </p>
-        )}
-        {!down && groups}
+        {directory?.pending && <p className={`group-empty${hasLocalLoopRows ? '' : ' top'}`} role="status">{t('sidebar.loading')}</p>}
+        {directory?.failure && <p className="group-empty external-error" role="alert">{directory.failure}{' '}
+          <button type="button" className="ghost" onClick={directory.retry}>{t('common.retry')}</button>
+        </p>}
         {/* Reading the machine's sessions, or importing one, went wrong: said here, where the rows
             are, with a way to try again. Cleared by the next attempt. */}
         {!down && !mergedModel && externalError && (

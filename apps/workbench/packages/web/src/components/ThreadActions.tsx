@@ -7,7 +7,7 @@ import { Dialog, DialogSurface } from './Dialog';
 import { HandoffComposer, type HandoffChoice, type HandoffTarget } from './HandoffComposer';
 import { Menu, type MenuEntry } from './Menu';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
-import { IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
+import { IconAgents, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
 import { formatList, t } from '../i18n';
 import { goalOf } from '../loopx/launch';
 import { boardStage, snoozed, threadAttention, type BoardStage } from '../sidebar';
@@ -53,6 +53,10 @@ interface Deps {
   board?: boolean;
   /** Typed predicate identifying Goal main conversations, which hide fork/handoff actions. */
   isGoalMainThread?: (thread: Thread) => boolean;
+  /** Resolves an active Core Goal id when this thread can open the main-screen managed employee conversations view. */
+  managedGoalIdOf?: (thread: Thread) => string | null;
+  /** Opens the main-screen managed employee conversations view for a Goal (`openGoal(goalId, 'conversations')`). */
+  onOpenManagedConversations?: (goalId: string) => void;
 }
 
 type MenuState = { x: number; y: number; where: 'list' | 'page' } & ({ thread: Thread } | { section: Section });
@@ -101,7 +105,7 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, isGoalMainThread } = deps;
+  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, isGoalMainThread, managedGoalIdOf, onOpenManagedConversations } = deps;
   const isGoalMain = (thread: Thread): boolean =>
     isGoalMainThread ? isGoalMainThread(thread) : isGoalMainConversationThread(thread);
   const machineId = useReferenceMachine(api?.demo ? null : api);
@@ -343,6 +347,7 @@ export function useThreadActions(deps: Deps) {
 
   const listItems = (thread: Thread): MenuEntry[] => {
     const goalMain = isGoalMain(thread);
+    const managedGoalId = !thread.archivedAt && onOpenManagedConversations ? (managedGoalIdOf?.(thread) ?? null) : null;
     const filed = sections.some((s) => s.id === thread.sectionId);
     const linkedTodoIds = new Set(todos.filter((todo) => todo.threads.some((it) => it.id === thread.id)).map((todo) => todo.id));
     const planChoices = todos.filter((todo) => !todo.parentId).slice(0, 30);
@@ -358,6 +363,9 @@ export function useThreadActions(deps: Deps) {
       onSelect: () => void (id === 'done' ? patch(thread, { done: stage !== 'done' }) : stage !== id && patch(thread, { stage: id })),
     });
     return [
+      ...(managedGoalId && onOpenManagedConversations
+        ? [{ id: 'goal-conversations', label: t('loopx.original.openInMain'), icon: IconAgents, onSelect: () => onOpenManagedConversations(managedGoalId) }]
+        : []),
       ...managedItems(thread),
       ...(!thread.archivedAt ? [
         ...(!goalMain ? [
@@ -444,7 +452,11 @@ export function useThreadActions(deps: Deps) {
     const goalMain = isGoalMain(thread);
     const handoff = goalOf(thread)?.handoff;
     const receiver = handoff?.phase === 'completed' ? handoff.sessionId : undefined;
+    const managedGoalId = !thread.archivedAt && onOpenManagedConversations ? (managedGoalIdOf?.(thread) ?? null) : null;
     return [
+    ...(managedGoalId && onOpenManagedConversations
+      ? [{ id: 'goal-conversations', label: t('loopx.original.openInMain'), icon: IconAgents, onSelect: () => onOpenManagedConversations(managedGoalId) }]
+      : []),
     { id: 'files', label: t('files.files'), icon: IconFiles, onSelect: () => onOpenFiles(thread) },
     ...(onOpenGit && !api?.demo ? [{ id: 'git', label: t('git.label'), icon: IconWorktree, onSelect: onOpenGit }] : []),
     { id: 'terminal', label: t('actions.terminal'), icon: IconTerminal, onSelect: onOpenTerminal },

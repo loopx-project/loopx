@@ -2694,11 +2694,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     openThread({ ...thread, loopx: { ...thread.loopx, handoff: result } });
     loopxRead.reload();
   };
+  const managedGoalIdOf = (thread: Thread): string | null => {
+    if (!token || !api || api.demo || showcase || hostId) return null;
+    const info = thread.loopxInfo;
+    const gid = (info && !info.missing ? info.goalId : null) ?? goalOf(thread)?.goalId ?? null;
+    if (!gid) return null;
+    const goal = loopxStatus?.goals.find((item) => item.goalId === gid);
+    if (!goal || goal.activationState !== 'active' || !goal.registeredAgents?.length) return null;
+    return gid;
+  };
   const threadActions = useThreadActions({
     api,
     autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
     board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
     isGoalMainThread: (thread) => !api?.demo && isGoalMainThreadRef.current(thread),
+    managedGoalIdOf,
+    onOpenManagedConversations: (goalId) => openGoalRef.current(goalId, 'conversations'),
     agents,
     sections,
     todos,
@@ -5661,8 +5672,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   }
                 : undefined
             }
-            onOpenManagedSession={
-              panelGoal?.registeredAgents?.length && token && !api.demo && !hostId
+            onOpenManagedConversations={
+              token && !api.demo && !showcase && !hostId && !panelMissing && panelGoal?.activationState === 'active' && panelGoal.registeredAgents?.length
                 ? () => {
                     setGoalPanel(null);
                     setOverviewDetail(null);

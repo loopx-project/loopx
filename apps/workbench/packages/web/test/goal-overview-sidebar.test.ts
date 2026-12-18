@@ -172,7 +172,8 @@ test('GoalDetailPanel renders desktop DockPanel and mobile slide-over dialog wit
   let closed = 0;
   let renderer: ReactTestRenderer | undefined;
   try {
-    // 1. Desktop docked mode uses DockPanel (.files-panel.dock-panel.goal-dock-panel).
+    // 1. Desktop docked mode uses DockPanel (.files-panel.dock-panel.goal-dock-panel) and exposes direct employee conversations shortcut when provided.
+    let managedOpened = 0;
     await act(async () => {
       renderer = create(createElement(GoalDetailPanel, {
         token: undefined,
@@ -184,6 +185,7 @@ test('GoalDetailPanel renders desktop DockPanel and mobile slide-over dialog wit
         docked: true,
         onClose() { closed += 1; },
         onBrowseFiles() {},
+        onOpenManagedConversations() { managedOpened += 1; },
         onChanged() {},
       }));
     });
@@ -193,6 +195,10 @@ test('GoalDetailPanel renders desktop DockPanel and mobile slide-over dialog wit
     assert.match(dockedAside.props.className, /\bgoal-dock-panel\b/);
     assert.equal(renderer!.root.findAllByType(GoalDetails).length, 1);
     assert.equal(renderer!.root.findByProps({ className: 'goal-sidebar-objective' }).children.join(''), g.objective);
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'goal-sidebar-open-conversations' }).props.onClick();
+    });
+    assert.equal(managedOpened, 1);
     await act(async () => {
       renderer!.root.findByProps({ 'data-testid': 'goal-sidebar-close' }).props.onClick();
     });

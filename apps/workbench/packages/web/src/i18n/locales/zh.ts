@@ -3033,7 +3033,7 @@ export const zh = {
   'overview.diffWindow': (shown: number, older: number) => `显示最近 ${shown} 次修改，另有 ${older} 次更早的未显示`,
 
   // LoopX: goals, steward, goal work page
-  'loopx.goalsGroup': 'Goals',
+  'loopx.goalsGroup': '托管目标',
   'loopx.goalsPage.title': '目标',
   'loopx.goalsPage.newGoal': '新建目标',
   'loopx.goalsPage.backToGoals': '返回目标',
@@ -3820,6 +3820,7 @@ export const zh = {
   'loopx.original.viewHistory': '查看记录',
   'loopx.original.techDetails': '技术详情',
   'loopx.original.memberUnavailable': '所选成员已不在此目标中。',
+  'loopx.original.openInMain': '在主屏查看员工对话',
   'loopx.original.noAgents': '未找到已注册的 Agent',
   'loopx.original.empty': '暂无外部会话',
   'loopx.original.noMessages': '暂无文本消息',
