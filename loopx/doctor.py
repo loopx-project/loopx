@@ -46,7 +46,6 @@ from .skill_install_readback import (
     PACKAGED_HOST_SKILL_IDS,
     REQUIRED_HOST_SKILL_IDS,
     inspect_skill_install_readback,
-    skill_install_doctor_checks,
 )
 
 
@@ -735,7 +734,6 @@ def collect_doctor(
         and agent_type_uses_host_managed_skills(canonical_agent_type)
     )
     installed_skills_required = not host_managed_skill_delivery
-    host_skill_install_readback = None
     loopx_path = resolve_command_path("loopx")
     invocation_path, module_owns_route = doctor_invocation_path()
     loopx_canary_path = resolve_command_path("loopx-canary")
@@ -932,8 +930,6 @@ def collect_doctor(
             )
             else "repair_recommended"
         )
-    elif host_skill_install_readback:
-        skill_delivery_status = str(host_skill_install_readback["status"])
     else:
         skill_delivery_status = "external_readback_required"
     skill_delivery = {
@@ -957,11 +953,6 @@ def collect_doctor(
         **(
             {"repair_command": zcode_skill_repair_command}
             if zcode_skill_repair_command else {}
-        ),
-        **(
-            {"filesystem_readback": host_skill_install_readback}
-            if host_skill_install_readback
-            else {}
         ),
     }
     default_global_registry = global_registry_path(selected_runtime_root)
@@ -1146,7 +1137,6 @@ def collect_doctor(
                 else ",".join(globally_visible_project_skills)
             ),
         },
-        *skill_install_doctor_checks(host_skill_install_readback),
         {
             "id": "local_state_route_unambiguous",
             "required": True,
