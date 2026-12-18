@@ -287,6 +287,43 @@ def governance_replan_context(
     return payload
 
 
+def resolve_steward_validation_context(
+    host: StewardTurnHostProtocol,
+    *,
+    session_id: str,
+    turn_id: str,
+    adapter: object,
+    context: Mapping[str, object],
+) -> dict[str, object]:
+    """Preserve authoritative context_delegation.targets when prompt delta elided it."""
+    delegation = as_mapping(context.get("context_delegation"))
+    if isinstance(delegation.get("targets"), list):
+        return as_dict(context)
+    if "unchanged_since_snapshot" not in delegation and "read_reference" not in delegation:
+        return as_dict(context)
+    pending = getattr(adapter, "_pending_context_delta_state", None)
+    full_offloaded = as_mapping(getattr(pending, "full_offloaded_context", None))
+    full_delegation = as_mapping(full_offloaded.get("context_delegation"))
+    if isinstance(full_delegation.get("targets"), list) and (
+        not delegation.get("source_id") or full_delegation.get("source_id") == delegation.get("source_id")
+    ):
+        return {**as_dict(context), "context_delegation": as_dict(full_delegation)}
+    controller = getattr(host, "controller", None)
+    registry_path = getattr(controller, "registry_path", None)
+    runtime_root = getattr(controller, "coordination_runtime_root", None)
+    if isinstance(registry_path, Path) and isinstance(runtime_root, Path):
+        from ..manager_context import authority
+
+        session = as_dict(host.store.load_session(session_id) or {})
+        turn = as_dict(host.store.load_turn(session_id, turn_id) or {})
+        live_grant = authority(runtime_root, registry_path, session, turn)
+        if isinstance(live_grant.get("targets"), list) and (
+            not delegation.get("source_id") or live_grant.get("source_id") == delegation.get("source_id")
+        ):
+            return {**as_dict(context), "context_delegation": live_grant}
+    return as_dict(context)
+
+
 def normalize_steward_actions(
     candidate: Mapping[str, object],
     context: Mapping[str, object],
