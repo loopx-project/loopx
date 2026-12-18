@@ -9,6 +9,8 @@ and route-decision precedence live in
 
 from __future__ import annotations
 
+import math
+from enum import Enum
 from typing import Any, cast
 
 from ...state_projection import actions_are_projection_aligned
@@ -41,15 +43,40 @@ def _compact_text(value: Any, *, limit: int = 260) -> str:
 
 
 def _wire_scalar(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return (
+            value.value
+            if isinstance(value.value, (bool, int, float, str))
+            else str(value.value)
+        )
     if value is None or isinstance(value, (bool, int, float, str)):
-        return value
+        return (
+            str(value)
+            if isinstance(value, float) and not math.isfinite(value)
+            else value
+        )
     return str(value)
+
+
+def _wire_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _wire_json(entry) for key, entry in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_wire_json(entry) for entry in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_wire_json(entry) for entry in value]
+        return sorted(items, key=lambda item: (type(item).__name__, str(item)))
+    return _wire_scalar(value)
 
 
 def _wire_summary(summary: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(summary, dict):
         return None
-    return {key: summary[key] for key in _SUMMARY_WIRE_KEYS if key in summary}
+    return {
+        key: _wire_json(summary[key])
+        for key in _SUMMARY_WIRE_KEYS
+        if key in summary
+    }
 
 
 def build_goal_route_hint(
@@ -79,13 +106,17 @@ def build_goal_route_hint(
             "agent_identity": {"agent_id": _wire_scalar(agent_identity.get("agent_id"))},
             "agent_todo_summary": _wire_summary(agent_todo_summary),
             "agent_lane_next_action": (
-                agent_lane_next_action if isinstance(agent_lane_next_action, dict) else None
+                _wire_json(agent_lane_next_action)
+                if isinstance(agent_lane_next_action, dict)
+                else None
             ),
             "agent_scope_frontier": (
-                agent_scope_frontier if isinstance(agent_scope_frontier, dict) else None
+                _wire_json(agent_scope_frontier)
+                if isinstance(agent_scope_frontier, dict)
+                else None
             ),
             "agent_lane_frontier_hint": (
-                agent_lane_frontier_hint
+                _wire_json(agent_lane_frontier_hint)
                 if isinstance(agent_lane_frontier_hint, dict)
                 else None
             ),
