@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -583,13 +584,10 @@ test('Codex subagent HTTP endpoints accept hub and read-link tokens and exclude 
     assert.equal(foreignRes.status, 404);
     assert.doesNotMatch(JSON.stringify(foreignRes.json()), /FOREIGN_CHILD_SECRET/);
 
-    // Also verify fake-codex-collab app-server fallback when no on-disk child rollout exists.
+    // Missing on-disk child rollout returns structured transcript_not_found without spawning app-server.
     rmSync(childRollout, { force: true });
-    const liveAdapter = new CodexAppServerAdapter([process.execPath, join(here, 'fixtures/fake-codex-collab.mjs')], { CODEX_HOME: f.configDir });
-    const fallbackTurns = await liveAdapter.loadSubagentHistory(childId, f.workdir);
-    assert.equal(fallbackTurns.length, 1);
-    assert.equal(fallbackTurns[0]?.text, 'Inspect exact PR head and verify test coverage');
-    assert.ok(fallbackTurns[0]?.events.some(ev => ev.type === 'message.delta' && ev.data.text === 'Verified exact head diff and unit test coverage cleanly.'));
+    const missingHistory = await adapter.readSubagentHistory(childId, f.workdir);
+    assert.deepEqual(missingHistory, { events: [], truncated: false, unavailable: 'transcript_not_found' });
   } finally {
     if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
     await manager.shutdown();
@@ -670,6 +668,47 @@ test('readCodexSubagentHistory parses rollout JSONL into StoredEvent[] and enfor
 
     const notOwned = await get(`/api/threads/${threadId}/subagents/${childId2}/history`);
     assert.equal(notOwned.status, 404);
+
+    // EACCES unreadable child rollout (while parent rollout remains readable):
+    // HTTP returns 200 with unavailable='transcript_unreadable', isolated Node subprocess does not crash,
+    // and restoring read permission lets subsequent retries succeed on the same session.
+    if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+      const childRolloutPath = rolloutFile(f.configDir, childId);
+      chmodSync(childRolloutPath, 0o000);
+      try {
+        const unreadableRes = await get(`/api/threads/${threadId}/subagents/${childId}/history`);
+        assert.equal(unreadableRes.status, 200);
+        assert.deepEqual(unreadableRes.json().events, []);
+        assert.equal(unreadableRes.json().unavailable, 'transcript_unreadable');
+
+        const adapterUrl = new URL('../src/adapters/codex-subagents.ts', import.meta.url).href;
+        const sub = spawnSync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            '--input-type=module',
+            '-e',
+            `import { readCodexSubagentHistory } from ${JSON.stringify(adapterUrl)};` +
+              `const res = await readCodexSubagentHistory(${JSON.stringify(f.configDir)}, ${JSON.stringify(childId)});` +
+              `process.stdout.write(JSON.stringify(res));`,
+          ],
+          { cwd: join(here, '..'), encoding: 'utf8' },
+        );
+        assert.equal(sub.status, 0, `isolated subprocess exited ${sub.status}: ${sub.stderr}`);
+        assert.deepEqual(JSON.parse(sub.stdout), {
+          events: [],
+          truncated: false,
+          unavailable: 'transcript_unreadable',
+        });
+      } finally {
+        chmodSync(childRolloutPath, 0o600);
+      }
+      const recovered = await get(`/api/threads/${threadId}/subagents/${childId}/history`);
+      assert.equal(recovered.status, 200);
+      assert.equal(recovered.json().unavailable, undefined);
+      assert.equal(recovered.json().events.length, 6);
+    }
   } finally {
     if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
     await manager.shutdown();

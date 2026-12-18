@@ -493,7 +493,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       ? null
       : goalOverviewRequest(window.location.hash));
   const [goalOrigin, setGoalOrigin] = useState<{ goalId: string; threadId: string } | null>(null);
-  const [selectedSubagent, setSelectedSubagent] = useState<SelectedSubagentViewState | null>(null);
   const [goalsFilter, setGoalsFilter] = useState<GoalsPageFilter>('all');
   const [goalsQuery, setGoalsQuery] = useState('');
   const goalFocusSeq = useRef(0);
@@ -1125,7 +1124,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           const since = Date.parse(thread.runningSince ?? '');
           return dispatches.filter(ev => !Number.isFinite(since) || Date.parse(ev.ts) >= since);
         }
-        const activeSelectedHost = (thread.id === selectedId || thread.id === selectedSubagent?.parentThreadId) && !thread.archivedAt && !thread.doneAt &&
+        const activeSelectedHost = thread.id === selectedId && !thread.archivedAt && !thread.doneAt &&
           isAsyncSubagentHost(thread.agent) &&
           !observedSubagents?.observedThreadIds?.includes(thread.id);
         if (!activeSelectedHost) return [];
@@ -1135,7 +1134,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       if (relevant.length) grouped.set(id, relevant);
     }
     return grouped;
-  }, [api, threadsByGoal, events, selectedId, selectedSubagent?.parentThreadId, observedSubagents]);
+  }, [api, threadsByGoal, events, selectedId, observedSubagents]);
   const hostSubagentsByGoal = useMemo(() => new Map(Array.from(threadsByGoal, ([id, localThreads]) => {
     const memberIds = new Set(localThreads.map(thread => thread.id));
     const scopedObserved = observedSubagents ? {
@@ -1233,18 +1232,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const onMcp = view === 'mcp' && !selectedId;
   const onExtensions = view === 'extensions' && !selectedId;
   const onExt = view === 'ext' && !selectedId;
-  const onSubagent = Boolean(selectedSubagent && view === 'thread' && !selectedId && !readerGoalId);
-  useEffect(() => {
-    if (selectedSubagent && (selectedId !== null || readerGoalId !== null || view !== 'thread')) {
-      setSelectedSubagent(null);
-    }
-  }, [selectedSubagent, selectedId, readerGoalId, view]);
   /** The extension view on screen; null while the list of extensions is still being read. */
   const extOpen = onExt && extensions && extTarget ? resolveExtensionRoute(extTarget, extensions) : null;
   const extName = extOpen ? extensions?.find((e) => e.manifest.id === extOpen.extensionId)?.manifest.name[locale()] ?? extOpen.extensionId : '';
   /** The name of the page the main area shows instead of a thread, for the top bar; null on a thread. */
-  const viewTitle = onSubagent && selectedSubagent ? selectedSubagent.displayName
-    : inGoalSteward && readerGoal ? [(readerGoal.title && goalDisplayTitle(readerGoal.title)) || readerGoal.goalId, t('loopx.goalSteward.title')].join(' / ')
+  const viewTitle = inGoalSteward && readerGoal ? [(readerGoal.title && goalDisplayTitle(readerGoal.title)) || readerGoal.goalId, t('loopx.goalSteward.title')].join(' / ')
     : readerGoalId ? (readerGoal?.title && goalDisplayTitle(readerGoal.title)) || (loopxStatus ? readerGoalId : t('loopx.goalsPage.title')) : onGoals ? t('loopx.goalsPage.title') : onSettings ? t('sidebar.settings') : onSteward ? t('loopx.steward') : onObservability ? t('obs.title') : onMachines ? t('hosts.machines') : onAgents ? t('agents.title') : onTeams ? t('teams.title') : onSchedules
       ? t('sidebar.schedules')
       : onActivity
@@ -2294,20 +2286,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setGoalPanel(null); setPreview(null); setDiffFile(null); setPicture(null); setTermOpen(false); setExternalPeek(null); setSubagentPeek(null); setEntityDetail(null);
     setReferenceId(resolvedId);
   };
-  const openSubagentPeek = useCallback((entry: DispatchedAgentEntry) => {
-    if (entry.target.kind !== 'host_subagent') return;
-    const focus = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setDrawer(false);
-    setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setGoalPanel(null); setPreview(null); setDiffFile(null); setPicture(null); setTermOpen(false); setReferenceId(null); setExternalPeek(null); setEntityDetail(null);
-    setSubagentPeek({
-      threadId: entry.target.threadId,
-      conversationId: entry.target.conversationId,
-      displayName: entry.displayName,
-      role: entry.role,
-      state: entry.state,
-      returnFocus: focus,
-    });
-  }, []);
   const openEntityDetail = useCallback((target: EntityTarget, fromBoard = false) => {
     const focus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     entityOrigin.current ??= { focus, top: scrollerRef.current?.scrollTop ?? 0 };
@@ -2449,7 +2427,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     setDiffFile(value => !onPage && value?.threadId === selectedId ? value : null);
     setPicture(value => !onPage && value?.threadId === selectedId ? value : null);
   }, [selectedId, onPage]);
-  useLayoutEffect(() => { setPreview(null); setDiffFile(null); setPicture(null); setGoalPanel(null); setSelectedSubagent(null); }, [api]);
+  useLayoutEffect(() => { setPreview(null); setDiffFile(null); setPicture(null); setGoalPanel(null); setSubagentPeek(null); }, [api]);
   const dockOpen = !compact && Boolean(activeOverviewDetail || activeGoalPanel || preview || diffFile || picture || termOpen);
   const sideKeys = Boolean(referenceId) || Boolean(externalPeek) || Boolean(subagentPeek) || Boolean(agentsOpen && coordination) || Boolean(files) || traceOpen || gitOpen;
   const wasSide = useRef(false);
@@ -2623,7 +2601,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         : [thread, ...prev],
     );
     setDraftMain(false);
-    setSelectedSubagent(null);
+    setSubagentPeek(null);
     setSelectedId(thread.id);
     setView('thread');
     setDrawer(false);
@@ -2965,54 +2943,33 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const pick = (id: string) => navigate(() => {
     if (id === selectedId && managed) returnToReceiver();
     setDraftMain(false);
-    setSelectedSubagent(null);
     setGoalOrigin(null);
     setGoalRequest(null);
     setView('thread'); setSelectedId(id); setDrawer(false);
   });
 
-  const openSubagent = (entry: DispatchedAgentEntry) => {
+  const openSubagentPeek = (entry: DispatchedAgentEntry) => {
     if (entry.target.kind === 'thread') {
       pick(entry.target.threadId);
       return;
     }
-    if (entry.target.kind !== 'subagent') return;
-    const { target } = entry;
-    const origin = readerGoalId === entry.goalId
-      ? { kind: 'goal' as const, goalId: entry.goalId, section: goalRequest?.section ?? 'overview' }
-      : { kind: 'thread' as const, threadId: target.parentThreadId };
-    navigate(() => {
-      setBackStripDismissed(false);
-      clearOverviewPanels();
-      setDraftMain(false);
-      setGoalOrigin(null);
-      setGoalRequest(null);
-      setSelectedId(null);
-      setSelectedSubagent({
-        entryId: entry.id,
-        goalId: entry.goalId,
-        parentThreadId: target.parentThreadId,
-        callId: target.callId,
-        conversationId: entry.conversationId ?? target.conversationId,
-        displayName: entry.displayName,
-        role: entry.role,
-        state: entry.state,
-        origin,
-      });
-      setView('thread');
-      setDrawer(false);
-    });
-  };
-
-  const closeSubagentView = () => {
-    if (!selectedSubagent) return;
-    const { origin, parentThreadId } = selectedSubagent;
-    setSelectedSubagent(null);
-    if (origin.kind === 'goal') {
-      openGoalDetailReader(origin.goalId, origin.section ?? 'overview');
+    if (entry.target.kind !== 'host_subagent') return;
+    if (!entry.target.conversationId) {
+      pick(entry.target.threadId);
       return;
     }
-    pick(parentThreadId);
+    const focus = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setDrawer(false);
+    setFiles(null); setTraceOpen(false); setGitOpen(false); setAgentsOpen(false); setOverviewDetail(null); setGoalPanel(null); setPreview(null); setDiffFile(null); setPicture(null); setTermOpen(false); setReferenceId(null); setExternalPeek(null); setEntityDetail(null);
+    setSubagentPeek({
+      entryId: entry.id,
+      threadId: entry.target.threadId,
+      conversationId: entry.target.conversationId,
+      displayName: entry.displayName,
+      role: entry.role,
+      state: entry.state,
+      returnFocus: focus,
+    });
   };
 
   const openSettings = (rawPath = '') => {
@@ -3056,7 +3013,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       else closeSettings();
       return true;
     }
-    if (onSubagent) { closeSubagentView(); return true; }
     if (readerGoalId || (selectedId && goalOrigin?.threadId === selectedId)) { returnFromGoal(); return true; }
     if (onSchedules && schedulePath) { openSchedules(''); return true; }
     if (onMachines) {
@@ -3201,8 +3157,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     }
   };
   const leaveGoals = () => navigate(() => {
-    if (view !== 'goals' && !readerGoalId && !selectedSubagent) return;
-    setSelectedSubagent(null);
+    if (view !== 'goals' && !readerGoalId) return;
     setGoalOrigin(null);
     setGoalRequest(null);
     setGoalDetailFocus(null);
@@ -3383,7 +3338,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     void modelPreferences.refresh();
     if (showcase) { showcase.onInstall(); return; }
     setDraftMain(false);
-    setSelectedSubagent(null);
+    setSubagentPeek(null);
     setGoalOrigin(null);
     setGoalRequest(null);
     const suffix = opts.install ? `new:agent-install:${opts.install.agent}` : opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`;
@@ -3463,7 +3418,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     setDraftScratch(false);
     setDraftWorktree(false);
     setDraftCollaboration(false);
-    setSelectedSubagent(null);
+    setSubagentPeek(null);
     setDraftSectionId(null);
     setGoalOrigin(null);
     setGoalRequest(null);
@@ -4459,8 +4414,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           threads={listedThreads}
           coreDirectory={goalReaderAvailable && !merging ? {
             delegationsByGoal, hostSubagentsByGoal,
-            selectedSubagentId: onSubagent ? selectedSubagent?.entryId ?? null : null,
-            openSubagent,
+            selectedSubagentId: subagentPeek?.entryId ?? null,
             openSteward: readOnlySession ? undefined : id => openGoalDetailReader(id, 'steward'),
             openSubagent: openSubagentPeek,
             active: onGoals || Boolean(readerGoalId),
@@ -4579,10 +4533,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             <button className="icon-btn menu-btn" aria-label={t('mainConv.backToMain')} onClick={() => pick(dispatchedParent.id)}>
               <IconBack size={22} />
             </button>
-          ) : compact && onSubagent ? (
-            <button className="icon-btn menu-btn" aria-label={t('mainConv.backToMain')} onClick={closeSubagentView}>
-              <IconBack size={22} />
-            </button>
           ) : readerGoalId || fromGoalsThread ? (
             <button type="button" className="ghost goal-reader-back" aria-label={goalReturn.label} onClick={goalReturn.onBack}>
               <IconBack size={18} /><span>{goalReturn.label}</span>
@@ -4685,20 +4635,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   {t(inGoalSteward ? 'loopx.tabOverview' : 'loopx.goalSteward.title')}
                 </button>
               )}
-            </div>
-          )}
-          {onSubagent && selectedSubagent && goalReaderAvailable && (
-            <div className="topbar-actions">
-              <button
-                type="button"
-                className="ghost goals-action-btn topbar-goal-detail-btn"
-                data-testid="thread-open-goal-detail"
-                title={t('loopx.goalsPage.openDetail')}
-                onClick={() => openGoalDetailReader(selectedSubagent.goalId, 'overview', { cadenceThreadId: selectedSubagent.parentThreadId })}
-              >
-                <IconInfo size={14} />
-                <span>{t('loopx.goalsPage.openDetail')}</span>
-              </button>
             </div>
           )}
           {(selected || onSteward) && (() => {
@@ -5130,18 +5066,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           <div key="activity" className="scroller">
             <ActivityPage api={api} agents={agents} onOpenThread={pick} onError={handleError} />
           </div>
-        ) : onSubagent && selectedSubagent ? (
-          <SubagentConversationView
-            key={`subagent:${selectedSubagent.parentThreadId}:${selectedSubagent.callId}`}
-            api={api}
-            selection={selectedSubagent}
-            parentThread={threads.find((t) => t.id === selectedSubagent.parentThreadId) ?? null}
-            goalTitle={loopxStatus?.goals.find((g) => g.goalId === selectedSubagent.goalId)?.title ?? null}
-            liveEntry={hostSubagentsByGoal.get(selectedSubagent.goalId)?.find((row) => row.id === selectedSubagent.entryId) ?? null}
-            onBack={closeSubagentView}
-            onOpenFile={openFileLink}
-            onPreview={openHtmlPreview}
-          />
         ) : (
         <div key="thread" className="scroller" ref={scrollerRef} data-note-target={composerDraftKey} data-note-thread={selectedId ?? undefined} onScroll={onScroll} {...gestureProps}>
           {ownerView && nativeSession && selected && selected.status !== 'running' && !showNative && <div className="attached-records">

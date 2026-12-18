@@ -11,6 +11,7 @@ import { ThreadView } from './ThreadView';
 import { IconChevron, IconClose, IconRefresh } from './icons';
 
 export interface SubagentPeekTarget {
+  entryId?: string;
   threadId: string;
   conversationId: string;
   displayName: string;
@@ -124,7 +125,7 @@ export function SubagentPeek({
       setStatus(normalizeStatus(response.subagent?.status) ?? normalizeStatus(target.state));
       if (response.subagent?.role) setResolvedRole(response.subagent.role);
       setLoaded(true);
-      setError('');
+      setError(response.unavailable === 'transcript_unreadable' ? t('subagentPeek.unreadable') : '');
     } catch (cause) {
       if (controller.signal.aborted || requestSeqRef.current !== seq) return;
       setError(cause instanceof Error ? cause.message : String(cause));

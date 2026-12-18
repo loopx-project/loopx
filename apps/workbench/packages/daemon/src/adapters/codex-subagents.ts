@@ -878,6 +878,7 @@ export async function readCodexSubagentHistory(
 
   const source = createReadStream(rolloutPath, { highWaterMark: 64 * 1024 });
   const bounded = source.pipe(boundedLineTransform());
+  source.on('error', error => bounded.destroy(error));
   const lines = createInterface({ input: bounded, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
@@ -938,11 +939,14 @@ export async function readCodexSubagentHistory(
           if (!currentTurnId) startTurn('', ts);
           const parsedArgs = parseJsonValue(payload.arguments ?? payload.args);
           let input: Record<string, unknown> | string | undefined;
+          let cmdTitle = '';
           if (typeof parsedArgs === 'string') {
             input = clampCodexText(parsedArgs, MAX_CODEX_TOOL_ARG_CHARS);
           } else {
             const obj = object(parsedArgs);
             if (obj) {
+              const rawCmd = typeof obj.cmd === 'string' ? obj.cmd : typeof obj.command === 'string' ? obj.command : '';
+              if (rawCmd.trim()) cmdTitle = rawCmd.trim().split('\n')[0]!.slice(0, 120);
               try {
                 const serialized = JSON.stringify(obj);
                 input = serialized.length <= MAX_CODEX_TOOL_ARG_CHARS
@@ -953,10 +957,11 @@ export async function readCodexSubagentHistory(
               }
             }
           }
+          const kind = codexToolKind(name);
           push('tool.start', {
             id: callId,
-            title: name,
-            kind: codexToolKind(name),
+            title: kind === 'execute' && cmdTitle ? cmdTitle : name,
+            kind,
             status: 'in_progress',
             tool: name,
             ...(input !== undefined ? { input } : {}),

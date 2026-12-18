@@ -185,6 +185,7 @@ async function parseTranscript(path: string): Promise<ObservedHostSubagent[]> {
   const pendingTools: PendingTool[] = [];
   const source = createReadStream(path, { highWaterMark: 64 * 1024 });
   const bounded = source.pipe(boundedLineTransform());
+  source.on('error', error => bounded.destroy(error));
   const lines = createInterface({ input: bounded, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
@@ -433,14 +434,26 @@ function clampToolInput(args: Record<string, unknown>): Record<string, unknown> 
 }
 
 function extractAgySystemMessageText(raw: string): string {
-  const messages = /\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)\s+priority=([^\s]+)\s+content=([\s\S]*?)(?=\s*\[Message\]\s+timestamp=|$)/g;
+  if (!raw || !raw.trim()) return '';
+  const blocks = [...raw.matchAll(/<SYSTEM_MESSAGE>\r?\n?([\s\S]*?)\r?\n?<\/SYSTEM_MESSAGE>/g)].map(m => m[1]!.trim());
+  const candidates = blocks.length > 0 ? blocks : [raw.trim()];
   const bodies: string[] = [];
-  for (const match of raw.matchAll(messages)) {
-    const body = match[4]?.trim();
-    if (body) bodies.push(body);
+  for (const block of candidates) {
+    if (!block || /^\[board\]\s+the latest message is\b/i.test(block)) continue;
+    const messages = [...block.matchAll(/\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)\s+priority=([^\s]+)\s+content=([\s\S]*?)(?=\s*\[Message\]\s+timestamp=|$)/g)];
+    if (messages.length > 0) {
+      for (const match of messages) {
+        const sender = match[2]?.trim() ?? '';
+        const body = match[4]?.trim() ?? '';
+        if (!body) continue;
+        if (sender === 'system' && /^\[(?:swarm|board)\]/i.test(body)) continue;
+        bodies.push(body);
+      }
+    } else {
+      bodies.push(block);
+    }
   }
-  if (bodies.length > 0) return bodies.join('\n\n');
-  return raw.trim();
+  return bodies.join('\n\n').trim();
 }
 
 interface PendingHistoryTool {
@@ -520,6 +533,7 @@ export async function readAgySubagentHistory(
 
   const source = createReadStream(found.transcriptPath, { highWaterMark: 64 * 1024 });
   const bounded = source.pipe(boundedLineTransform());
+  source.on('error', error => bounded.destroy(error));
   const lines = createInterface({ input: bounded, crlfDelay: Infinity });
   try {
     for await (const line of lines) {

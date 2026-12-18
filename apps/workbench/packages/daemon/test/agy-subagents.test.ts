@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Server } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { AgyAdapter } from '../src/adapters/agy.js';
@@ -524,6 +526,48 @@ test('subagent history HTTP endpoint enforces ownership, rejects traversal, and 
     }
     for (const badId of ['..', '.', '../escape', '..\\escape', 'a..b-1234', 'bad\0id-1234']) {
       await assert.rejects(() => manager.threadSubagentHistory(threadId, badId), { status: 400 });
+    }
+
+    // EACCES unreadable child transcript (while parent transcript remains readable):
+    // HTTP returns 200 with unavailable='transcript_unreadable', isolated Node subprocess does not crash,
+    // and restoring read permission lets subsequent retries succeed on the same session.
+    if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+      const childTranscriptPath = join(f.storeDir, 'brain', childId, '.system_generated', 'logs', 'transcript.jsonl');
+      chmodSync(childTranscriptPath, 0o000);
+      try {
+        const unreadableRes = await get(`/api/threads/${threadId}/subagents/${childId}/history`, token);
+        assert.equal(unreadableRes.status, 200);
+        assert.deepEqual(unreadableRes.json().events, []);
+        assert.equal(unreadableRes.json().unavailable, 'transcript_unreadable');
+
+        const adapterUrl = new URL('../src/adapters/agy-subagents.ts', import.meta.url).href;
+        const here = dirname(fileURLToPath(import.meta.url));
+        const sub = spawnSync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            '--input-type=module',
+            '-e',
+            `import { readAgySubagentHistory } from ${JSON.stringify(adapterUrl)};` +
+              `const res = await readAgySubagentHistory([${JSON.stringify(f.storeDir)}], ${JSON.stringify(childId)});` +
+              `process.stdout.write(JSON.stringify(res));`,
+          ],
+          { cwd: join(here, '..'), encoding: 'utf8' },
+        );
+        assert.equal(sub.status, 0, `isolated subprocess exited ${sub.status}: ${sub.stderr}`);
+        assert.deepEqual(JSON.parse(sub.stdout), {
+          events: [],
+          truncated: false,
+          unavailable: 'transcript_unreadable',
+        });
+      } finally {
+        chmodSync(childTranscriptPath, 0o600);
+      }
+      const recovered = await get(`/api/threads/${threadId}/subagents/${childId}/history`, token);
+      assert.equal(recovered.status, 200);
+      assert.equal(recovered.json().unavailable, undefined);
+      assert.equal(recovered.json().events.length, 2);
     }
   } finally {
     if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));

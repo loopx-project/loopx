@@ -567,8 +567,6 @@ export interface AgentAdapter {
   getSession?(agentSessionId: string): Promise<AgentSessionSummary | null>;
   /** The past turns of a conversation. Reading must not change the conversation. With capabilities.history. */
   loadHistory?(agentSessionId: string, cwd: string): Promise<HistoryTurn[]>;
-  /** Read a native host subagent's turns without starting, importing, or mutating its session. */
-  loadSubagentHistory?(agentSessionId: string, cwd: string): Promise<HistoryTurn[]>;
   /** Read a native host's subagent lifecycle without starting or changing its session. */
   observeSubagents?(agentSessionId: string, cwd: string): Promise<SubagentObservation>;
   /** Read a bounded, read-only transcript of an observed host subagent without mutating or starting anything. */

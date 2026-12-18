@@ -10,28 +10,12 @@ import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '.
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
 import type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
-
-export interface ThreadSubagentHistory {
-  threadId: string;
-  parentTitle: string;
-  agent: string;
-  cwd: string;
-  subagent: {
-    callId: string;
-    conversationId: string | null;
-    role: string | null;
-    typeName: string | null;
-    status: ObservedHostSubagentStatus;
-    startedAt: string | null;
-    updatedAt: string | null;
-  };
-  events: import('./timeline').StoredEvent[];
-}
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
 export interface SubagentHistoryResponse {
   threadId: string;
+  parentTitle?: string;
   conversationId: string;
   subagent: ObservedHostSubagent;
   events: StoredEvent[];

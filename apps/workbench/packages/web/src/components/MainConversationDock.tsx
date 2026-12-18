@@ -309,7 +309,10 @@ export function MainConversationDock({
   const openDispatchedEntry = (entry: (typeof dockDispatched.entries)[number]) => {
     const { target } = entry;
     if (target.kind === 'thread') return () => onOpenThread(target.threadId);
-    if (target.kind === 'host_subagent') return onOpenSubagent ? () => onOpenSubagent(entry) : undefined;
+    if (target.kind === 'host_subagent') {
+      if (target.conversationId) return onOpenSubagent ? () => onOpenSubagent(entry) : () => handleOpenCardThread(target.threadId);
+      return () => handleOpenCardThread(target.threadId);
+    }
     if (target.kind === 'steward') return openSteward ? () => openSteward(target.goalId) : undefined;
     if (target.kind === 'overview') return onOpenOverview ?? (onOpenGoal ? () => onOpenGoal(target.goalId) : undefined);
     return undefined;
