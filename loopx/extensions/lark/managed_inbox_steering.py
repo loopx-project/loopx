@@ -301,6 +301,20 @@ def _load_delivery_binding(path: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(payload, dict) or payload.get("schema_version") != _DELIVERY_BINDING_SCHEMA_VERSION:
         return None
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        return None
+    for row in entries:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("route"), str)
+            or not row["route"].strip()
+            or not isinstance(row.get("message_id"), str)
+            or not row["message_id"].strip()
+            or not isinstance(row.get("status"), str)
+            or not row["status"].strip()
+        ):
+            return None
     return payload
 
 

@@ -193,6 +193,8 @@ def test_timed_out_idle_mention_without_reply_retries_exactly_once_then_stops(
     "status_interrupted",
     "live_steer_receipt",
     "corrupt_binding",
+    "corrupt_binding_entries_dict",
+    "corrupt_binding_malformed_entry",
 ])
 def test_timed_out_idle_mention_retry_fails_closed_when_safety_guards_disallow(
     tmp_path: Path,
@@ -289,9 +291,26 @@ def test_timed_out_idle_mention_retry_fails_closed_when_safety_guards_disallow(
         )
     elif reason == "corrupt_binding":
         bpath = steering_mod._delivery_binding_path(runtime, actor["session_id"], turn1["turn_id"])
-        bpath.write_text("{not-valid-json", encoding="utf-8")
+        corrupt_raw = "{not-valid-json"
+        bpath.write_text(corrupt_raw, encoding="utf-8")
+    elif reason == "corrupt_binding_entries_dict":
+        bpath = steering_mod._delivery_binding_path(runtime, actor["session_id"], turn1["turn_id"])
+        existing = json.loads(bpath.read_text(encoding="utf-8"))
+        entry = dict(existing["entries"][0])
+        entry["status"] = "delivered"
+        existing["entries"] = {mid: entry}
+        corrupt_raw = json.dumps(existing, indent=2)
+        bpath.write_text(corrupt_raw, encoding="utf-8")
+    elif reason == "corrupt_binding_malformed_entry":
+        bpath = steering_mod._delivery_binding_path(runtime, actor["session_id"], turn1["turn_id"])
+        existing = json.loads(bpath.read_text(encoding="utf-8"))
+        existing["entries"] = [{"route": "group_a", "status": "delivered"}]
+        corrupt_raw = json.dumps(existing, indent=2)
+        bpath.write_text(corrupt_raw, encoding="utf-8")
 
     assert steering_mod.deliver_idle_mention(service, actor, "group_a", runner=runner) is None
     assert len(enqueued) == 1
+    if reason.startswith("corrupt_binding"):
+        assert bpath.read_text(encoding="utf-8") == corrupt_raw
     if reason == "final_answer_receipt":
         assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id=mid) is True
