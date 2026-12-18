@@ -181,6 +181,10 @@ class OarChatAdapter:
         adapter._ensure_oar_session()
         return adapter
 
+    @property
+    def accepts_images(self) -> bool:
+        return self._accepts_images
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "adapter_kind": "oar_runtime",
@@ -420,7 +424,7 @@ class OarChatAdapter:
     ) -> dict[str, Any]:
         emit: EventSink = event_sink if event_sink is not None else (lambda _kind, _payload: None)
         client, session_key = self._ensure_oar_session()
-        if images and not self._accepts_images:
+        if images and not self.accepts_images:
             raise ValueError("This runtime did not advertise image input. No message was sent.")
         started_payload: dict[str, Any] = {"upstream_turn_id": turn.id}
         if sandbox_disclosure is not None:

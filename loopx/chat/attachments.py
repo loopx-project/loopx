@@ -11,7 +11,10 @@ import re
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..chat_runtime import ChatRuntimeController
 
 
 CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}
@@ -73,10 +76,27 @@ def managed_image_runtime(session: Mapping[str, object]) -> str | None:
     return OAR_CHAT_RUNTIME_BY_AGENT_ID[agent]["runtime_id"]
 
 
-def local_image_capabilities(session: Mapping[str, object]) -> dict[str, bool]:
+def local_image_capabilities(
+    session: Mapping[str, object], controller: ChatRuntimeController | None,
+) -> dict[str, bool]:
+    """Use the same live capability for history and admission without waking a parked host."""
+    from .oar_chat_adapter import OarChatAdapter
+
+    if controller is None:
+        return {}
     if supports_steering_images(session):
         return {"steering_images": True, "input_images": True}
-    return {"input_images": True} if managed_image_runtime(session) else {}
+    runtime = managed_image_runtime(session)
+    if not runtime:
+        return {}
+    with controller.lock:
+        adapter = controller.adapters.get(str(session.get("session_id")))
+    # A cold session can resume on demand. Dispatch rechecks the new handshake.
+    if adapter is not None and not (
+        isinstance(adapter, OarChatAdapter) and adapter.runtime_id == runtime and adapter.accepts_images
+    ):
+        return {}
+    return {"input_images": True}
 
 
 def steering_image_digest(url: str) -> str:
@@ -247,12 +267,12 @@ def normalize_reply_documents(value: Any, *, message: str, protected_paths: Iter
 
 
 def normalize_local_chat_attachments(
-    session: dict[str, Any], value: Any, *, loopback: bool = False,
+    session: dict[str, Any], value: Any, *, local_controller: ChatRuntimeController | None = None,
 ) -> list[dict[str, Any]]:
     from .endpoint_catalog import OAR_CHAT_ADAPTER_KIND
 
     if value and session.get("adapter_kind") == OAR_CHAT_ADAPTER_KIND:
-        if not loopback or not managed_image_runtime(session):
+        if not local_image_capabilities(session, local_controller).get("input_images"):
             raise ValueError("Images require a local managed conversation with image input support")
         return normalize_chat_image_attachments(value)
     attachments = normalize_chat_attachments(value)

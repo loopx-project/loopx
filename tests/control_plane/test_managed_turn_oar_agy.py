@@ -920,17 +920,20 @@ def test_managed_images_require_a_local_member_and_a_capable_live_session(tmp_pa
 
     session = dict(session_mode="managed_runtime", managed_agent_id="reader", agent_id="agy-cli",
                    adapter_kind="oar_runtime", executor_endpoint_id="agy-cli")
+    from types import SimpleNamespace
+    controller = SimpleNamespace(lock=threading.RLock(), adapters={})
+    assert local_image_capabilities(session, controller) == {"input_images": True}
     images = [{"name": "map.png", "data_url": "data:image/png;base64,AQID"}]
     for change in ({"managed_agent_id": ""}, {"executor_endpoint_id": "pi"}, {"steward_context": {}},
                    {"project_context": {"audience": "group"}}, {"session_mode": "attached"}):
         other = {**session, **change}
-        assert not local_image_capabilities(other)
+        assert not local_image_capabilities(other, controller)
         with pytest.raises(ValueError):
-            normalize_local_chat_attachments(other, images, loopback=True)
+            normalize_local_chat_attachments(other, images, local_controller=controller)
     with pytest.raises(ValueError):
-        normalize_local_chat_attachments(session, images, loopback=False)
+        normalize_local_chat_attachments(session, images, local_controller=None)
     with pytest.raises(ValueError):
-        normalize_local_chat_attachments(session, [{"data_url": "data:text/plain;base64,AQID"}], loopback=True)
+        normalize_local_chat_attachments(session, [{"data_url": "data:text/plain;base64,AQID"}], local_controller=controller)
 
     client = _FakeOarClient()
     adapter = OarChatAdapter("antigravity", "Example", tmp_path, "", oar_client=client,
@@ -1033,7 +1036,7 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         worker.start()
 
-        def request(body=None):
+        def request(body=None, *, expected=None):
             with closing(HTTPConnection(*server.server_address, timeout=15)) as connection:
                 route = f"/api/chat/sessions/{session['session_id']}"
                 if body is None:
@@ -1041,13 +1044,29 @@ def test_managed_session_turn_executes_and_commits_on_oar(
                 else:
                     connection.request("POST", route + "/turns", json.dumps(body), {"Content-Type": "application/json"})
                 response = connection.getresponse()
-                assert response.status == (200 if body is None else 202), response.read()
+                assert response.status == (expected or (200 if body is None else 202)), response.read()
                 return json.loads(response.read())
 
         try:
             advertised = request()["session"]
             assert advertised["input_images"] is True and not advertised.get("steering_images")
             image = {"name": "map.png", "data_url": "data:image/png;base64,aW1hZ2UgZml4dHVyZQ=="}
+            # A parked session may be resumed against a host with different capabilities.
+            with monkeypatch.context() as ctx:
+                limited = _FakeOarClient()
+                opened = limited.open_session
+                ctx.setattr(limited, "open_session", lambda p: {**opened(p), "capabilities": {"images": False}})
+                adapter = OarChatAdapter(runtime_id, "Example", workspace, "", oar_client=limited,
+                                         permission_mode="unrestricted_explicit")
+                adapter._ensure_oar_session()
+                ctx.setitem(runtime.adapters, session["session_id"], adapter)
+                try:
+                    assert not request()["session"].get("input_images")
+                    rejected = request({"message": "Unsent", "attachments": [image]}, expected=400)
+                    assert rejected["delivery_state"] == "not_delivered" and rejected["turn_replay_safe"]
+                    assert not limited.prompts and not any(row.get("attachments") for row in request()["messages"])
+                finally:
+                    adapter.close_session()
             initial_turn = request({"message": "Confirm workspace readiness.",
                                     "client_turn_id": "initial-agy-question", "attachments": [image]})
             assert finish(runtime, initial_turn)["status"] == "completed"

@@ -4,10 +4,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Set as AbstractSet
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Protocol, TypeAlias, TypeGuard, cast
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
 from .attachments import normalize_local_chat_attachments, validate_chat_turn_envelope
+
+if TYPE_CHECKING:
+    from ..chat_runtime import ChatRuntimeController
 
 LockFileFn: TypeAlias = Callable[..., AbstractContextManager[Path]]
 
@@ -35,7 +38,7 @@ class ChatTurnPreconditionFailed(ValueError):
 
 
 def local_turn_input(
-    session: dict[str, object], body: dict[str, object], *, loopback: bool,
+    session: dict[str, object], body: dict[str, object], *, local_controller: ChatRuntimeController | None,
 ) -> tuple[str, str | None, list[dict[str, object]]]:
     """Validate the complete local submission before admission or durable queueing."""
     validate_chat_turn_envelope(body)
@@ -53,7 +56,7 @@ def local_turn_input(
     message = str(body.get("message") or "").strip()
     if not message:
         raise ValueError("message is required")
-    attachments = normalize_local_chat_attachments(session, body.get("attachments"), loopback=loopback)
+    attachments = normalize_local_chat_attachments(session, body.get("attachments"), local_controller=local_controller)
     return message, version if isinstance(version, str) else None, attachments
 
 
