@@ -432,14 +432,24 @@ def _is_runnable_advancement_row(
     )
 
 
-def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
+def should_wake_managed_continuation(turn: Mapping[str, Any], *, store: Any = None) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
     result = _completed_native_execution(turn)
-    if (not result or result.get("status") != "committed" or result.get("replayed")
-            or result.get("result_kind") not in ("validated_progress", "replan_required")):
+    if not result or result.get("replayed"):
         return False
-    # Operation names alone cannot establish automatic submission.
-    return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
+    if result.get("status") == "committed" and result.get("result_kind") in ("validated_progress", "replan_required"):
+        # Operation names alone cannot establish automatic submission.
+        return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
+    steer_checker = getattr(store, "has_delivered_live_steer", None) if store is not None else None
+    if (
+        result.get("status") == "stopped"
+        and result.get("result_kind") == "wait"
+        and turn.get("_automatic_continuation") is True
+        and callable(steer_checker)
+        and steer_checker(str(turn.get("session_id") or ""), str(turn.get("turn_id") or "")) is True
+    ):
+        return True
+    return False
 
 
 def _bound_continuation_decision(
