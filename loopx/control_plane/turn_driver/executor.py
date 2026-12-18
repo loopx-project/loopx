@@ -70,6 +70,7 @@ from .host_candidate import (
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
     TurnHostReplayRequest,
     _assemble_loopx_turn_host_request,
+    _bounded_public_evidence,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
     validate_turn_preview_request,
@@ -280,51 +281,6 @@ def _prepare_host_dispatch(
     if isinstance(runner, JournaledRoleHostRunner) and runner.prepare is not None:
         runner.prepare(request)
     return capture, request, None
-
-
-def _bounded_public_evidence(
-    result: Mapping[str, Any],
-    field: str,
-    *,
-    required: bool,
-    errors: list[str],
-) -> list[str] | None:
-    max_items, max_item_chars, max_total_chars = HOST_RESULT_EVIDENCE_LIMITS[field]
-    raw = result.get(field)
-    if raw is None:
-        if required:
-            errors.append(
-                f"{field} is required for a material host result carrying "
-                "execution_profile"
-            )
-        return None
-    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
-        errors.append(f"{field} must be an array of strings")
-        return None
-    evidence = [item.strip() for item in raw]
-    if not evidence or any(not item for item in evidence):
-        errors.append(f"{field} must contain 1-{max_items} non-empty strings")
-        return None
-    if len(evidence) > max_items:
-        errors.append(f"{field} must contain at most {max_items} items")
-        return None
-    if any(len(item) > max_item_chars for item in evidence):
-        errors.append(
-            f"{field} items must contain at most {max_item_chars} characters"
-        )
-        return None
-    if sum(len(item) for item in evidence) > max_total_chars:
-        errors.append(
-            f"{field} must contain at most {max_total_chars} characters total"
-        )
-        return None
-    for index, item in enumerate(evidence):
-        try:
-            validate_public_safe_text(f"host_result.{field}[{index}]", item)
-        except ValueError as exc:
-            errors.append(str(exc))
-            return None
-    return evidence
 
 
 def _normalize_host_path_delta(
