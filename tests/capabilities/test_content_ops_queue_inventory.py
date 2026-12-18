@@ -1203,3 +1203,116 @@ def test_interrupted_item_or_sidecar_write_cleans_up_partial_files_and_allows_re
         assert json.loads(out_item.read_text(encoding="utf-8"))["schema_version"] == "content_ops_item_v0"
         assert "preserved_private_fields" in json.loads(out_side.read_text(encoding="utf-8"))
         assert sentinel.read_text(encoding="utf-8") == '{"keep": true}\n'
+
+
+def test_inline_draft_markdown_never_leaks_into_canonical_content_ref(
+    tmp_path: Path,
+) -> None:
+    inline_body = "# Spring launch\n\nSample newsletter body for next Monday"
+    single_line_prose = "Spring launch teaser. Sample confidential body.md"
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+
+    in_file = in_dir / "in.json"
+    in_file.write_text(
+        json.dumps(
+            {
+                "item_id": "spring",
+                "channel": "blog",
+                "created_at": "2026-12-14T01:35:00Z",
+                "draft_markdown": inline_body,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_item = out_dir / "item.json"
+    out_private = out_dir / "private.json"
+
+    norm_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "item-normalize",
+            "--input-json",
+            str(in_file),
+            "--output-item-json",
+            str(out_item),
+            "--sidecar-json",
+            str(out_private),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert norm_proc.returncode == 0, (norm_proc.stdout, norm_proc.stderr)
+    stdout_packet = json.loads(norm_proc.stdout)
+    saved_item = json.loads(out_item.read_text(encoding="utf-8"))
+    saved_private = json.loads(out_private.read_text(encoding="utf-8"))
+
+    assert stdout_packet["item"]["content_ref"] == "legacy-intake:spring"
+    assert saved_item["content_ref"] == "legacy-intake:spring"
+    assert "Sample" not in norm_proc.stdout
+    assert "newsletter" not in norm_proc.stdout
+    assert "Sample" not in out_item.read_text(encoding="utf-8")
+    assert saved_private["preserved_private_fields"]["draft_markdown"] == inline_body
+
+    inv_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "content-ops",
+            "queue-inventory",
+            "--items-dir",
+            str(in_dir),
+            "--allow-legacy-compat",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert inv_proc.returncode == 0, (inv_proc.stdout, inv_proc.stderr)
+    assert "Sample" not in inv_proc.stdout
+    assert "newsletter" not in inv_proc.stdout
+
+    # Single-line prose masquerading with a trailing '.md' and path compatibility contrast:
+    single_line_res = normalize_legacy_content_ops_item(
+        {
+            "item_id": "spring",
+            "channel": "blog",
+            "created_at": "2026-12-14T01:35:00Z",
+            "draft_markdown": single_line_prose,
+        }
+    )
+    assert single_line_res["item"]["content_ref"] == "legacy-intake:spring"
+    assert "confidential" not in json.dumps(single_line_res["item"])
+
+    path_compat_res = normalize_legacy_content_ops_item(
+        {
+            "item_id": "spring",
+            "channel": "blog",
+            "created_at": "2026-12-14T01:35:00Z",
+            "draft_path": "drafts/spring.md",
+            "draft_markdown": inline_body,
+        }
+    )
+    assert path_compat_res["item"]["content_ref"] == "spring"
+
+    md_path_compat_res = normalize_legacy_content_ops_item(
+        {
+            "item_id": "spring",
+            "channel": "blog",
+            "created_at": "2026-12-14T01:35:00Z",
+            "draft_markdown": "notes/spring_note.md",
+        }
+    )
+    assert md_path_compat_res["item"]["content_ref"] == "spring_note"

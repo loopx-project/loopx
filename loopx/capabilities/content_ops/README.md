@@ -357,8 +357,11 @@ states) through the canonical lifecycle validator without reopening them as
 values on fresh intake records to an explicit initial intake allowlist
 (rejecting unknown, non-ASCII, camelCase, or post-intake statuses and
 unverified delivery evidence fail-closed), rejects colliding normalized
-references and local filesystem paths fail-closed, keeps raw draft prose and
-local paths out of canonical `content_ops_item_v0` state, retains unpromoted or
-transformed raw fields in the optional `0600` sidecar, unlinks any newly
-created partial output files on write interruption while refusing to overwrite
-pre-existing files, and never grants publication or external write authority.
+references and local filesystem paths fail-closed, derives fallback
+`content_ref` stems only from verified document path values (falling back to
+`legacy-intake:<item_id>` whenever `draft_markdown` /
+`archived_source_markdown` carries inline prose so draft bodies stay strictly
+confined to the optional `0600` sidecar), retains unpromoted or transformed raw
+fields in the optional `0600` sidecar, unlinks any newly created partial output
+files on write interruption while refusing to overwrite pre-existing files, and
+never grants publication or external write authority.
