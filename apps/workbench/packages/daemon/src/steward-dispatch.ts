@@ -376,22 +376,20 @@ export function buildTaskScopeFilter(input: {
 }
 
 /**
- * Query live current-handoff child task IDs and thread IDs for the given Main/Goal scope.
+ * Query live current-handoff child task rows (`id`, `thread_id`) for the given Main/Goal scope.
  * Shared across `StewardDispatch` and `ContextReferences.gatedRetrievalHints`.
  */
-export function queryScopedStewardChildren(
+export function scopedChildTaskRows(
   db: Store['db'],
   scope: { goalId?: string | null; parentThreadId?: string | null; goalInstanceId?: string | null },
-): { taskIds: Set<string>; threadIds: Set<string> } {
+): Array<{ id: string; thread_id: string | null }> {
   const { where, args } = buildTaskScopeFilter(scope);
-  const taskIds = new Set<string>();
-  const threadIds = new Set<string>();
-  if (!where.length) return { taskIds, threadIds };
+  if (!where.length) return [];
   const hasStewardTasks = Boolean(
     db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='steward_tasks'").get(),
   );
-  if (!hasStewardTasks) return { taskIds, threadIds };
-  const rows = db
+  if (!hasStewardTasks) return [];
+  return db
     .prepare(`
       SELECT id, thread_id FROM steward_tasks AS task
       WHERE ${where.join(' AND ')} AND (thread_id IS NULL OR id = (
@@ -399,7 +397,18 @@ export function queryScopedStewardChildren(
       ))
     `)
     .all(...args) as Array<{ id: string; thread_id: string | null }>;
-  for (const row of rows) {
+}
+
+/**
+ * Query live current-handoff child task IDs and thread IDs for the given Main/Goal scope.
+ */
+export function queryScopedStewardChildren(
+  db: Store['db'],
+  scope: { goalId?: string | null; parentThreadId?: string | null; goalInstanceId?: string | null },
+): { taskIds: Set<string>; threadIds: Set<string> } {
+  const taskIds = new Set<string>();
+  const threadIds = new Set<string>();
+  for (const row of scopedChildTaskRows(db, scope)) {
     taskIds.add(row.id);
     if (row.thread_id) threadIds.add(row.thread_id);
   }
