@@ -214,12 +214,16 @@ function CreateTodoPanel({
         setExistingNotice(result);
         return;
       }
-      setText('');
-      setPriority('');
-      setClaimedBy('');
-      setPrereqId('');
+      const editedWhileSubmitting = draftRevision.current !== submittedRevision;
+      if (!editedWhileSubmitting) {
+        setText('');
+        setPriority('');
+        setClaimedBy('');
+        setPrereqId('');
+      }
       setExistingNotice(null);
-      onCreated();
+      // Keep the composer open when the user drafted B while A was in flight.
+      onCreated(editedWhileSubmitting);
     } catch (cause) {
       const kind = classifyTodoDispatchError(cause);
       if (willStart && (kind === 'quota' || kind === 'lease')) setError(t('loopx.tasks.create.quotaOrLease'));

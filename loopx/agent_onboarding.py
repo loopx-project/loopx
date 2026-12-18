@@ -19,7 +19,6 @@ from .host_loop_activation import (
     scheduler_command_binding_for_agent_type,
 )
 from .history import load_registry
-from .install_contract import NO_CLONE_INSTALL_URL
 from .hosts.kiro_cli import (
     KIRO_CLI_GOAL_CLEAR_COMMAND,
     KIRO_CLI_GOAL_COMPLETION_TOOL,
@@ -35,19 +34,17 @@ from .project_prompt import (
     render_codex_cli_install_preflight,
     render_optional_cli_arg,
     render_quota_guard_command,
-    shell_arg,
     shell_arg_for_host,
 )
 from .registry import registry_goals
 from .skill_install_readback import (
-    ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+    REQUIRED_HOST_SKILL_IDS,
     configured_host_skills_dir,
     inspect_skill_install_readback,
 )
 
 SCHEMA_VERSION = "loopx_agent_onboarding_v0"
 HOST_SKILL_DELIVERY_SCHEMA_VERSION = "loopx_host_skill_delivery_v0"
-REQUIRED_HOST_SKILL_IDS = ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS
 CHANGE_QUALITY_SKILL_ID = "loopx-change-quality"
 
 
@@ -181,7 +178,6 @@ def _skill_delivery_contract(
         *REQUIRED_HOST_SKILL_IDS,
         *active_project_skills,
     ]
-    ark_managed_agent = agent_type == "ark-managed-agent"
     dsh_native = agent_type == "deepseek-harness-native"
     filesystem_readback = (
         inspect_skill_install_readback(
@@ -189,16 +185,14 @@ def _skill_delivery_contract(
             required_skill_ids=REQUIRED_HOST_SKILL_IDS,
             source_root=Path(__file__).resolve().parents[1],
         )
-        if ark_managed_agent or dsh_native
+        if dsh_native
         else None
     )
     return {
         "schema_version": HOST_SKILL_DELIVERY_SCHEMA_VERSION,
         "mode": "host_managed",
         "owner": (
-            "loopx_install_script"
-            if ark_managed_agent
-            else "dsh_loopx_plugin"
+            "dsh_loopx_plugin"
             if dsh_native
             else "custom_agent_host"
         ),
@@ -213,44 +207,21 @@ def _skill_delivery_contract(
         "required_skill_ids": required_skill_ids,
         "active_project_skill_ids": active_project_skills,
         "delivery_options": [
-            *(["fixed_install_script"] if ark_managed_agent else []),
             *(["dsh_loopx_init_command"] if dsh_native else []),
             "host_skill_manifest",
             "prompt_injection",
         ],
         **(
             {
-                "preferred_delivery": "fixed_install_script",
+                "preferred_delivery": "dsh_loopx_init_command",
                 "onboarding_role": "read_only_verifier",
                 "onboarding_required_for_install": False,
-                "install_script": "scripts/install-local.sh",
-                "no_clone_install_command": (
-                    f"curl -fsSL {NO_CLONE_INSTALL_URL}"
-                    " | env "
-                    f"LOOPX_SKILLS_DIR={shell_arg(f'{project}/.agents/skills')} "
-                    "LOOPX_ENTRY_HOST_SURFACE=ark-managed-agent "
-                    "LOOPX_INSTALL_SLASH_COMMANDS=0 bash"
-                ),
-                "skills_dir_env": "LOOPX_SKILLS_DIR",
-                "entry_host_surface_env": "LOOPX_ENTRY_HOST_SURFACE",
-                "entry_host_surface": "ark-managed-agent",
-                "target_layout": f"{project}/.agents/skills",
-                "fixed_installer_skill_ids": REQUIRED_HOST_SKILL_IDS,
-                "filesystem_readback": filesystem_readback,
+                "install_command": "/loopx-init",
+                "entry_host_surface": "deepseek-harness-native",
+                "target_layout": "~/.agents/skills",
             }
-            if ark_managed_agent
-            else (
-                {
-                    "preferred_delivery": "dsh_loopx_init_command",
-                    "onboarding_role": "read_only_verifier",
-                    "onboarding_required_for_install": False,
-                    "install_command": "/loopx-init",
-                    "entry_host_surface": "deepseek-harness-native",
-                    "target_layout": "~/.agents/skills",
-                }
-                if dsh_native
-                else {}
-            )
+            if dsh_native
+            else {}
         ),
         "source_repository": "https://github.com/loopx-project/loopx",
         "source_directories": [
@@ -309,7 +280,6 @@ def _bootstrap_pack_command(
         "kiro-cli": "kiro-cli",
         "deepseek-harness": "deepseek-harness",
         "deepseek-harness-native": "deepseek-harness-native",
-        "ark-managed-agent": "ark-managed-agent",
         "manual": "shell",
         "other-agent": "other-agent",
     }
@@ -420,11 +390,6 @@ def _start_instruction(agent_type: str) -> str:
             "skill with the task text. The plugin driver continues the exact live "
             "DSH session only after `quota should-run` admits another step."
         )
-    if agent_type == "ark-managed-agent":
-        return (
-            "Use `$loopx <task>` as the ordinary task entry; after its todo "
-            "writeback, submit the generated Goal task body exactly once."
-        )
     if agent_type == "manual":
         return "Use the CLI packet and wire an external scheduler, or run quota/status/todo commands manually."
     return (
@@ -432,42 +397,6 @@ def _start_instruction(agent_type: str) -> str:
         "loaded-skill readback; then use the host's explicit LoopX command facade "
         "and wire its scheduler through this packet."
     )
-
-
-def _ark_managed_agent_binding_readback(
-    *,
-    runtime_root: Path,
-    managed_agent_id: str | None,
-) -> dict[str, Any]:
-    """Public-safe onboarding readback for per-agent Ark Managed Agent machine bindings."""
-    from .chat.ark_ma_chat_adapter import ark_ma_chat_readiness
-    from .control_plane.turn_driver.ark_ma_machine_config import (
-        ARK_MANAGED_AGENT_NAMESPACE,
-        resolve_ark_ma_agent_binding,
-    )
-
-    binding = resolve_ark_ma_agent_binding(
-        runtime_root,
-        managed_agent_id=managed_agent_id,
-    )
-    readiness = ark_ma_chat_readiness(
-        runtime_root=runtime_root,
-        managed_agent_id=managed_agent_id,
-    )
-    return {
-        "schema_version": "loopx_ark_ma_onboarding_binding_v0",
-        "machine_config_namespace": ARK_MANAGED_AGENT_NAMESPACE,
-        "managed_agent_id": managed_agent_id,
-        "configured": bool(binding.ark_agent_id),
-        "binding_source": binding.source,
-        "has_environment_override": bool(binding.environment_id),
-        "vault_count": len(binding.vault_ids),
-        "read_only_tools": binding.read_only_tools,
-        "read_only_bash_prefix_count": len(binding.read_only_bash_prefixes),
-        "use_model_auth": binding.use_model_auth,
-        "transport_available": bool(readiness.get("available")),
-        "transport": readiness.get("transport"),
-    }
 
 
 def build_agent_onboarding_packet(
@@ -628,16 +557,6 @@ def build_agent_onboarding_packet(
         "project_connection": inspection,
         "host_loop_activation": host_loop_activation,
         "skill_delivery": skill_delivery,
-        **(
-            {
-                "ark_managed_agent_binding": _ark_managed_agent_binding_readback(
-                    runtime_root=runtime_root,
-                    managed_agent_id=str(selected_agent_id) if selected_agent_id else agent_id,
-                )
-            }
-            if canonical_agent_type == "ark-managed-agent"
-            else {}
-        ),
         "recommended_start": (
             "Register a fresh agent id by default, or select an existing lane only "
             "after explicit takeover intent; then rerun onboarding with --agent-id."

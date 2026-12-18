@@ -14,6 +14,25 @@ import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
 
 const goal = "navigation-goal", agent = "author", todo = "todo_selected";
 
+interface RequirementRow {
+  status?: string;
+  agent_review?: JsonObject;
+}
+interface OutcomeRow {
+  owner_agent_id?: string;
+  todo_ids?: string[];
+  requirements: RequirementRow[];
+}
+interface OutcomeRequirementsView {
+  current_lifetime?: boolean;
+  outcomes: OutcomeRow[];
+}
+interface OutcomeContextView {
+  coverage_complete: boolean;
+  suggested_outcome_ids: string[];
+  acceptance_digest: string;
+}
+
 function fixture(extra: JsonObject = {}, sharedSource = false) {
   let head = authorityProjectionFixture(goal, [
     {todo_id: todo, role: "agent", status: "open", done: false, text: "Selected task tail: preserve cancellation.",
@@ -60,20 +79,22 @@ for (const [name, extra, shared] of [
 
 for (const status of ["failed", "stale"]) test(`${status} peer evidence draws attention across ownership`, () => {
   const result = navigation(fixture(), acceptance => {
-    acceptance.outcome_requirements.outcomes[1].requirements[0].status = status;
+    const outcomeRequirements = acceptance.outcome_requirements as OutcomeRequirementsView;
+    outcomeRequirements.outcomes[1].requirements[0].status = status;
   });
   assert.deepEqual(result.suggested_outcome_ids, [agent, "peer"]);
 });
 
 test("ownership alone does not make every past outcome relevant", () => {
   const head = fixture();
-  head.goal_outcomes.outcomes[1].owner_agent_id = agent;
+  (head.goal_outcomes as OutcomeRequirementsView).outcomes[1].owner_agent_id = agent;
   assert.deepEqual(navigation(head).suggested_outcome_ids, [agent]);
 });
 
 test("shared review evidence joins tasks even with independent original sources", () => {
   const result = navigation(fixture(), acceptance => {
-    for (const row of acceptance.outcome_requirements.outcomes)
+    const outcomeRequirements = acceptance.outcome_requirements as OutcomeRequirementsView;
+    for (const row of outcomeRequirements.outcomes)
       row.requirements[0].agent_review = {evidence_refs: ["evidence:shared"]};
   });
   assert.deepEqual(result.suggested_outcome_ids, [agent, "peer"]);
@@ -83,12 +104,13 @@ for (const kind of ["missing_relation", "unbound_work", "goal_wide", "lifetime"]
   test(`${kind} exposes incomplete coverage without deleting or mandating bodies`, () => {
     const head = fixture(kind === "missing_relation" ? {successor_todo_ids: ["todo_missing"]} : {});
     const result = navigation(head, acceptance => {
-      if (kind === "unbound_work") acceptance.outcome_requirements.outcomes[0].todo_ids = [];
+      const outcomeRequirements = acceptance.outcome_requirements as OutcomeRequirementsView;
+      if (kind === "unbound_work") outcomeRequirements.outcomes[0].todo_ids = [];
       if (kind === "goal_wide") { acceptance.criteria = [{id: "global"}]; acceptance.scope = {kind: "all_advancement"}; }
-      if (kind === "lifetime") acceptance.outcome_requirements.current_lifetime = false;
+      if (kind === "lifetime") outcomeRequirements.current_lifetime = false;
     });
     assert.equal(result.coverage_complete, false);
-    assert.ok(result.limitations.length);
+    assert.ok(Array.isArray(result.limitations) && result.limitations.length);
     assert.deepEqual(result.suggested_outcome_ids, [agent, "peer"]);
     assert.match(String(result.instruction), /not an automatic full-file read/);
   });
@@ -103,9 +125,10 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: inspect d
   store.loadAuthority = async () => {reads++; return load();};
   const scoped = await inspectGoalAcceptance(store, goal, todo, undefined, false, undefined, [agent, "peer"], agent);
   assert.equal(reads, 1);
-  assert.equal(scoped.outcome_context.coverage_complete, true);
-  assert.deepEqual(scoped.outcome_context.suggested_outcome_ids, [agent]);
-  assert.equal(scoped.outcome_context.acceptance_digest, canonicalAuthoritySha256(scoped.goal_acceptance_contract));
+  const outcomeContext = scoped.outcome_context as OutcomeContextView;
+  assert.equal(outcomeContext.coverage_complete, true);
+  assert.deepEqual(outcomeContext.suggested_outcome_ids, [agent]);
+  assert.equal(outcomeContext.acceptance_digest, canonicalAuthoritySha256(scoped.goal_acceptance_contract));
   const off = await inspectGoalAcceptance(store, goal, todo, undefined, false, undefined, [agent, "peer"]);
   assert.equal(off.outcome_context, undefined);
   assert.deepEqual(off.goal_acceptance_contract, scoped.goal_acceptance_contract);

@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { settlementIdentity, type JsonObject } from "../../loopx/control_plane/effect_program.ts";
-import { decodeExternalDelivery, EXTERNAL_DELIVERY_EVENT, refreshExternalDelivery } from "../../loopx/control_plane/quota/refresh_external_delivery.ts";
+import { decodeExternalDelivery, EXTERNAL_DELIVERY_EVENT, refreshExternalDelivery, type ExternalDeliveryRequest } from "../../loopx/control_plane/quota/refresh_external_delivery.ts";
 
 const identity = settlementIdentity({ goal_id: "resume-fixture", agent_id: "builder",
   turn_instance_id: "turn-a", todo_id: "todo_resume", replan_obligation_id: null });
-const normal = { suppress: false, resume_key: null };
-const suppress = { suppress: true, resume_key: null };
-const plan = (events: JsonObject[], request = normal, stage = true) =>
+const normal: ExternalDeliveryRequest = { suppress: false, resume_key: null };
+const suppress: ExternalDeliveryRequest = { suppress: true, resume_key: null };
+const plan = (events: JsonObject[], request: ExternalDeliveryRequest = normal, stage = true) =>
   refreshExternalDelivery(request, identity, events, stage);
 function event(result: JsonObject, id: string): JsonObject {
   assert.ok(result.transition);

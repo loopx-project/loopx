@@ -107,7 +107,7 @@ test("qualified claim preparation binds only its exact Todo while delivery stays
 
 test("compatibility annotations neither grant nor veto canonical current-work admission", () => {
   for (const legacy of [undefined, {}, {must_attempt_work: false}, {must_attempt_work: true}]) {
-    const packet = {...source(), selected_todo: {todo_id: "todo_target"}};
+    const packet: JsonObject = {...source(), selected_todo: {todo_id: "todo_target"}};
     if (legacy === undefined) delete packet.execution_obligation;
     else packet.execution_obligation = legacy;
     assert.equal(currentActionSelectionAdmission(packet, "todo_target", agent).admitted, true);

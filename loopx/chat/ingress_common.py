@@ -4,9 +4,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Set as AbstractSet
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Protocol, TypeAlias, TypeGuard, cast
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
+from .attachments import normalize_local_chat_attachments, validate_chat_turn_envelope
+
+if TYPE_CHECKING:
+    from ..chat_runtime import ChatRuntimeController
 
 LockFileFn: TypeAlias = Callable[..., AbstractContextManager[Path]]
 
@@ -33,8 +37,11 @@ class ChatTurnPreconditionFailed(ValueError):
     """A different revision won admission before this message was sent."""
 
 
-def local_turn_input(session: Mapping[str, object], body: Mapping[str, object]) -> tuple[str, str | None]:
-    """Validate local turn routing and bind a direct submission to its optional revision."""
+def local_turn_input(
+    session: dict[str, object], body: dict[str, object], *, local_controller: ChatRuntimeController | None,
+) -> tuple[str, str | None, list[dict[str, object]]]:
+    """Validate the complete local submission before admission or durable queueing."""
+    validate_chat_turn_envelope(body)
     if set(body) - {"message", "client_turn_id", "attachments", "delivery", "if_session_updated_at"}:
         raise ValueError("unknown turn field")
     if body.get("delivery") not in (None, "queue"):
@@ -49,7 +56,8 @@ def local_turn_input(session: Mapping[str, object], body: Mapping[str, object]) 
     message = str(body.get("message") or "").strip()
     if not message:
         raise ValueError("message is required")
-    return message, version if isinstance(version, str) else None
+    attachments = normalize_local_chat_attachments(session, body.get("attachments"), local_controller=local_controller)
+    return message, version if isinstance(version, str) else None, attachments
 
 
 def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:

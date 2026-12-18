@@ -688,7 +688,7 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
   if (!monitorAction || !matches(selected)
       || !text(source.todo_id) || !text(source.target_key) || source.target_key !== selected.target_key
       || !text(source.next_due_at) || !text(source.cadence) || source.todo_id !== origin.todo_id
-      || (facts.host !== "codex-app-server" && facts.host !== "ark-managed-agent")
+      || facts.host !== "codex-app-server"
       || object(result.host).kind !== facts.host
       || object(result.scheduler).completed === true
       || !originalScheduledExecution(result, actor, !failed) || result.mode !== "run_once"

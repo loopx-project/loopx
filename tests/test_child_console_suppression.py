@@ -40,7 +40,7 @@ from loopx.control_plane.state_recovery_io import _audit_owners as audit_owners
 from loopx.control_plane.status import goal_source as goal_source_module
 from loopx.control_plane.todos import completion_validation as completion_module
 from loopx.control_plane.turn_driver import codex_execution_preparation as preparation_module
-from loopx.control_plane.turn_driver import codex_stdio as codex_stdio_module
+from loopx.extensions import codex_stdio as codex_stdio_module
 from loopx.control_plane.turn_driver import command_validation as command_validation_module
 from loopx.control_plane.turn_driver import host_process_transport as host_transport_module
 import loopx.extensions.process_runtime as process_runtime_module

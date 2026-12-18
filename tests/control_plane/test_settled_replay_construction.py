@@ -16,7 +16,7 @@ from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_run
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 
 
-@pytest.mark.parametrize("profile", ["codex_app_heartbeat", "trae_app", "ark_managed_agent_goal"])
+@pytest.mark.parametrize("profile", ["codex_app_heartbeat", "trae_app", "generic_cli"])
 @pytest.mark.parametrize("observed_rrule", [None, "FREQ=MINUTELY;INTERVAL=3", "FREQ=MINUTELY;INTERVAL=60"])
 def test_settled_replay_preserves_schedule_without_new_host_effects(profile, observed_rrule):
     status = quota_status_payload(
@@ -41,8 +41,19 @@ def test_settled_replay_preserves_schedule_without_new_host_effects(profile, obs
                 "fallback_hint", "stateful_backoff"}.intersection(host)
     assert payload["interaction_contract"]["agent_channel"]["must_attempt"] is False
     assert payload["interaction_contract"]["cli_channel"]["spend_after_validation"] is False
-    if profile == "ark_managed_agent_goal":
-        assert hint["goal_runtime_continuation"]["disposition"] == "continue_now"
+    if profile == "generic_cli":
+        goal_runtime_payload = build_quota_should_run(
+            status,
+            goal_id="settled-fixture",
+            receipt_bound_replay_phase=ReceiptBoundReplayPhase.SETTLED,
+            scheduler_execution_context={
+                "host_surface": "generic_cli",
+                "scheduler_owner": "goal_runtime",
+                "execution_mode": "interactive",
+            },
+            codex_app_current_rrule=observed_rrule,
+        )
+        assert goal_runtime_payload["scheduler_hint"]["goal_runtime_continuation"]["disposition"] == "continue_now"
 
 
 @pytest.mark.parametrize("mode", ["heartbeat_settled_skip", "terminal_no_followup",

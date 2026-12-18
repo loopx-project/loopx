@@ -1,4 +1,5 @@
-import { conversationIdOf, projectSubagentTool, sanitizeSubagentLabel, type ProjectedSubagentTool } from '../../../daemon/src/subagent-tool';
+import { conversationIdOf, isAsyncSubagentHost, projectSubagentTool, sanitizeSubagentLabel, type ProjectedSubagentTool } from '../../../daemon/src/subagent-tool';
+export { isAsyncSubagentHost };
 import type { ObservedHostSubagent, StewardTaskRecord, Thread } from '../api';
 import type { AgentMarkInfo } from '../thread-cache';
 import type { StoredEvent } from '../timeline';
@@ -11,8 +12,15 @@ import type { LoopxGoal } from './status';
 export type DispatchedAgentSource = 'core_turn' | 'core_delegation' | 'core_subagent' | 'core_worker_observation' | 'core_task' | 'host_subagent';
 export type DispatchedAgentState = 'running' | 'dispatched' | 'delivered' | 'read' | 'adopted' | 'returning' | 'returned'
   | 'deferred' | 'rejected' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'unknown';
-export type DispatchedAgentTarget = { kind: 'thread'; threadId: string } | { kind: 'steward'; goalId: string }
-  | { kind: 'overview'; goalId: string }
+export interface HostSubagentTarget {
+  kind: 'subagent';
+  goalId: string;
+  parentThreadId: string;
+  callId: string;
+  conversationId: string | null;
+}
+export type DispatchedAgentTarget = { kind: 'thread'; threadId: string } | HostSubagentTarget
+  | { kind: 'steward'; goalId: string } | { kind: 'overview'; goalId: string }
   | { kind: 'task'; goalId: string; todoId: string; sessionId: string | null }
   | { kind: 'none' };
 
@@ -65,10 +73,6 @@ export interface GoalDispatchedActivitySummary {
 export interface ObservedThreadSubagents {
   byThread?: Readonly<Record<string, readonly ObservedHostSubagent[]>>;
   observedThreadIds?: readonly string[];
-}
-
-export function isAsyncSubagentHost(agent: string): boolean {
-  return agent === 'agy' || agent.startsWith('agy:') || agent === 'codex' || agent.startsWith('codex:');
 }
 
 function safe(value: unknown, limit = 160) {
@@ -203,10 +207,15 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
     const typeName = sanitizeSubagentLabel(call.typeName, 40);
     const conversationId = conversationIdOf(call) ?? null;
     const thread = conversationId && localThreads.find(th => threadMatches(th, goalId) && th.agentSessionId === conversationId);
+    const parentThread = localThreads.find(th => th.id === threadId && threadMatches(th, goalId));
     return { id, goalId, agentId: call.callId, displayName: role || typeName || 'Subagent',
       role, conversationId, hostSurface: null, source: 'host_subagent', ...activity(state),
       summary: null, updatedAt: call.updatedAt ?? call.startedAt ?? null, requestId: null,
-      target: thread ? { kind: 'thread', threadId: thread.id } : { kind: 'none' } };
+      target: thread
+        ? { kind: 'thread', threadId: thread.id }
+        : parentThread
+          ? { kind: 'subagent', goalId, parentThreadId: parentThread.id, callId: call.callId, conversationId }
+          : { kind: 'none' } };
   };
   const entries: DispatchedAgentEntry[] = [];
   for (const [id, { threadId, turn, call }] of calls) {
@@ -380,7 +389,7 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
       const coreEntry = matchedId ? coreSubagentsByRunId.get(matchedId) : undefined;
       if (coreEntry) {
         coreEntry.conversationId = host.conversationId ?? host.agentId;
-        if (host.target.kind === 'thread') coreEntry.target = host.target;
+        if (host.target.kind === 'thread' || host.target.kind === 'subagent') coreEntry.target = host.target;
       } else entries.push(host);
     }
   } else {

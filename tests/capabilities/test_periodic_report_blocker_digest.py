@@ -139,7 +139,10 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
         todo_id=blocked_created["todo"]["todo_id"],
         role="agent",
         status="blocked",
-        reason="Staging OAuth token expired",
+        reason=(
+            "Staging OAuth token expired; Bearer demo1234; "
+            'api-key="demo value_tail"; password=x; retry later'
+        ),
     )
 
     add_goal_todo(
@@ -265,6 +268,12 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
     assert "pr_merged:#42" in md_out
     assert "/Users/alice" not in md_out
     assert "<at " not in md_out
+    for output in (serialized, json.dumps(cli_json), md_out):
+        assert "Staging OAuth token expired" in output
+        assert "demo1234" not in output
+        assert "value_tail" not in output
+        assert "password=x" not in output
+        assert "retry later" in output
 
 
 def test_blocker_digest_suppresses_empty_goal_even_with_passive_reviews(

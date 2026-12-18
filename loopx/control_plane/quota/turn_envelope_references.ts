@@ -1320,11 +1320,25 @@ function projectReplanView(
   return retain(review, packet, ["planning_guidance"]);
 }
 
-/** Review carries decision_value_review and writeback carries the authoring
- * fields. Keep planning guidance, followthrough and Explore data inline. */
+// Both the Quota entry and managed Turn keep the admission, triggers and
+// stops. The bound review owns the planning facts, including acceptance.
+function stagedObligation(obligation: JsonObject, review: unknown): JsonObject {
+  const {replan_context: _context, ...entry} = obligation;
+  return {...entry, context_read: review};
+}
+
+function needsInlineReplan(source: JsonObject): boolean {
+  const question = scopedReplanMetaGoalMeasurements(source);
+  return Boolean(scopedReplanYardstickComparison(source) || question?.hasCue || question?.hasResult);
+}
+
+/** Bind both stages before moving any data out of a host request. */
 export function stagedHostReplanIndex(
   decision: JsonObject, view: JsonObject, request: JsonObject, precision?: ReplanReadPrecision,
-): ((parent: JsonObject, field: string, source: JsonObject) => JsonObject) | null {
+): {
+  index: (parent: JsonObject, field: string, source: JsonObject) => JsonObject;
+  staged?: JsonObject;
+} | null {
   if (decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return null;
   const header = object(request.complete_host_request);
   const reader = capturedHostReader(header, request.model_context_reader_argv);
@@ -1353,8 +1367,10 @@ export function stagedHostReplanIndex(
   const sources = object(object(object(view.interaction_contract).agent_channel).work_context).sources;
   if (bound(object(context.core_goal), "acceptance_contract") ||
       (Array.isArray(sources) && sources.some(row => row?.source === "goal_acceptance"
-        && bound(object(row.content), "goal_acceptance_contract")))) return parent => parent;
-  return replanGoalContext(decision, reads, undefined, precision).indexInlineAcceptance;
+        && bound(object(row.content), "goal_acceptance_contract")))) return {index: parent => parent};
+  const index = replanGoalContext(decision, reads, undefined, precision).indexInlineAcceptance;
+  if (needsInlineReplan(decision) || Object.hasOwn(obligation, "context_read")) return {index};
+  return {index, staged: stagedObligation(obligation, reads.review)};
 }
 
 export function replanActionPacket(payload: JsonObject, reads = replanReadCommands(payload)): JsonObject | null {
@@ -1431,8 +1447,7 @@ export function requiredReads(interaction: JsonObject, payload: JsonObject): Jso
 export function replanCliView(payload: JsonObject, identity: ReplanValueIdentity = canonicalHash,
     reads = replanReadCommands(payload), precision?: ReplanReadPrecision): JsonObject {
   if (!reads) return payload;
-  const obligation = {...object(payload.autonomous_replan_obligation)};
-  delete obligation.replan_context;
+  const obligation = stagedObligation(object(payload.autonomous_replan_obligation), reads.review);
   const interaction = object(payload.interaction_contract), agent = object(interaction.agent_channel);
   const cli = object(interaction.cli_channel);
   // Defer only authoring/settlement format, not admission or stop facts.
@@ -1494,7 +1509,7 @@ export function replanCliView(payload: JsonObject, identity: ReplanValueIdentity
     ...(indexedSummary !== summary ? {agent_todo_summary: indexedSummary} : {}),
     interaction_contract: {...interaction, cli_channel: deferredReplanWriteback(cli), agent_channel: {...agent,
       work_context: workContextView}},
-    autonomous_replan_obligation: {...obligation, context_read: reads.review},
+    autonomous_replan_obligation: obligation,
     replan_action_packet: replanActionPacket(payload, reads)};
 }
 
@@ -1511,8 +1526,7 @@ export function nativeReplanPresentation(request: JsonObject): JsonObject | unde
           Object.hasOwn(source, "contract_binding"))) return undefined;
   }
   // Preserve a bound reversal in the opening, before candidate choice.
-  const question = scopedReplanMetaGoalMeasurements(source);
-  if (scopedReplanYardstickComparison(source) || question?.hasCue || question?.hasResult) return undefined;
+  if (needsInlineReplan(source)) return undefined;
   const packet = object(source.replan_action_packet);
   const review = object(object(source.autonomous_replan_obligation).replan_context);
   // Existing staged files are presentation inputs. Do not derive a new source

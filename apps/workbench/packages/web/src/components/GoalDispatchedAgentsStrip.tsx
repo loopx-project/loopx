@@ -20,6 +20,7 @@ export interface GoalDispatchProps {
   threadEvents?: readonly StoredEvent[];
   hostSubagents?: readonly DispatchedAgentEntry[];
   onOpenThread?: (threadId: string) => void;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   onOpenSteward?: () => void;
   onOpenConversation?: () => void;
   onOpenExternalRuns?: () => void;
@@ -44,10 +45,12 @@ export function dispatchLabel(state: DispatchedAgentState) {
   }
 }
 
-function destination({ target }: DispatchedAgentEntry, props: GoalDispatchProps) {
-  const { onOpenThread } = props;
+function destination(entry: DispatchedAgentEntry, props: GoalDispatchProps) {
+  const { target } = entry;
+  const { onOpenThread, onOpenSubagent } = props;
   switch (target.kind) {
     case 'thread': return onOpenThread && (() => onOpenThread(target.threadId));
+    case 'subagent': return onOpenSubagent && (() => onOpenSubagent(entry));
     case 'steward': return props.onOpenSteward;
     case 'overview': return props.onOpenExternalRuns ?? props.onOpenConversation;
     case 'task': return props.onOpenTaskSession && target.sessionId ? () => props.onOpenTaskSession!({
@@ -96,9 +99,9 @@ export function DispatchedAgentList(props: StripProps & { dock?: boolean; entrie
           {!task && <span className="wb-dispatch-source" data-testid="wb-dispatch-source-badge">{t(host ? 'loopx.dispatch.host' : 'loopx.dispatch.core')}</span>}
           {note && <span className="wb-dispatch-note">{note}</span>}
           <span className={`wb-dispatch-state${entry.state === 'failed' ? ' is-error' : ''}${entry.stale ? ' is-stale' : ''}`}>{entry.stale ? t('loopx.dispatch.staleShort') : dispatchLabel(entry.state)}</span>
-          {open && <IconArrowRight size={15} />}
+          {open && task && <IconArrowRight size={15} />}
         </>;
-        const className = `wb-dispatch-row${task ? ' wb-dispatch-task-row' : ''}${entry.state === 'completed' || entry.state === 'failed' ? ' is-settled' : ''}`;
+        const className = `wb-dispatch-row${task ? ' wb-dispatch-task-row' : ''}${open && !task ? ' is-clickable' : ''}${entry.state === 'completed' || entry.state === 'failed' ? ' is-settled' : ''}`;
         const attributes = {
           className,
           'data-dispatch-source': entry.source,
@@ -109,10 +112,10 @@ export function DispatchedAgentList(props: StripProps & { dock?: boolean; entrie
         return <div key={entry.id} role="listitem">
           {open && task
             ? <button type="button" {...attributes} onClick={() => openTask(entry, props)} aria-label={t('loopx.dispatch.openTask', goalDisplayTitle(entry.taskTitle ?? entry.displayName))}>{content}</button>
-            : <div {...attributes}>
+            : <div {...attributes} onClick={open && !task ? open : undefined}>
                 {content}
                 {open && !task && <button type="button" className="icon-btn" aria-label={t('loopx.dispatch.open', entry.displayName)}
-                  onClick={open}><IconArrowRight size={15} /></button>}
+                  onClick={event => { event?.stopPropagation(); open(); }}><IconArrowRight size={15} /></button>}
               </div>}
         </div>;
       })}

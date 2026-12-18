@@ -218,7 +218,7 @@ for (const kind of decisionReviewTriggers) test(`${kind} records stride even whe
   const obligation = {obligation_id: proposal.reference_obligation_id,
     triggers: [{kind}],
     replan_context: {stride_strategy: "evidence_conditioned_v1", context_id: contextId}};
-  const authored = buildVisionCheckpoint(request).agent_vision;
+  const authored = buildVisionCheckpoint(request).agent_vision as Record<string, unknown>;
   const withoutDecision = {...authored, stride_decision: undefined};
   for (const outcome of ["new_surface", "new_runnable_successor", "new_concrete_blocker"]) {
     const observation_delta = {delta_kinds: [outcome], evidence_novel: true};
@@ -243,7 +243,11 @@ for (const kind of decisionReviewTriggers) test(`${kind} records stride even whe
       reference_context_id: "replan-context-" + "b".repeat(24)}}});
   assert.equal(foreignContext.accepted, false);
   assert.equal(foreignContext.reason_code, "stride_review_basis_mismatch");
-  const recovery = foreignContext.context_recovery as Record<string, any>;
+  const recovery = foreignContext.context_recovery as {
+    replan_context: Record<string, unknown>;
+    stride_control: Record<string, unknown>;
+    received_context_id: unknown;
+  };
   assert.deepEqual(recovery.replan_context, obligation.replan_context);
   assert.equal(recovery.stride_control.reference_context_id, contextId);
   assert.equal(recovery.received_context_id, "replan-context-" + "b".repeat(24));
@@ -262,7 +266,7 @@ for (const kind of decisionReviewTriggers) test(`${kind} can record a terminal d
   const terminalPacket = {...packet,
     state: "no_followup", path_delta: {...packet.path_delta, outcome: "stop"}};
   const terminal = buildVisionCheckpoint({...request,
-    agent_vision_packet: terminalPacket}).agent_vision;
+    agent_vision_packet: terminalPacket}).agent_vision as Record<string, unknown>;
   const obligation = {obligation_id: proposal.reference_obligation_id,
     triggers: [{kind}],
     replan_context: {stride_strategy: "evidence_conditioned_v1", context_id: contextId}};
@@ -350,7 +354,7 @@ test("Explore evidence and previous adoption are bound without inferring gain or
     revision: "c".repeat(64)}}, context)), /revision/);
   assert.match(String(strideReviewMismatch({...decision, explore_review: {...reviewed.explore_review,
     considered_refs: ["finding-foreign"]}}, context)), /foreign/);
-  assert.equal(basis.result_page.remaining, 4); // Omitted evidence is not an empty graph.
+  assert.equal((basis.result_page as Record<string, unknown>).remaining, 4); // Omitted evidence is not an empty graph.
   const measuredBasis = projectStrideExploreBasis({ok: true, goal_id: "goal-a", agent_id: "agent-a",
     graph_enabled: true, harness_enabled: true,
     graph: {writeback_results: [{finding_id: "finding-negative", node_id: "question-route", status: "refuted"}],
@@ -367,11 +371,13 @@ test("Explore evidence and previous adoption are bound without inferring gain or
       result_page: {remaining: 4, revision: "b".repeat(64)}},
     harness: {selected_branches: [{todo_id: "todo-route", selection_status: "selected", actionable_open: true}]}}, "goal-a", "agent-a")!;
   assert.equal(measuredBasis.revision, basis.revision);
-  assert.equal((measuredBasis.measurement_feedback as Record<string, unknown>[])[0].improvement, 10);
-  assert.deepEqual(measuredBasis.measurement_feedback[0].latest, {candidate_ref: "candidate:b", value: 20});
-  assert.deepEqual(measuredBasis.measurement_feedback[0].best, {candidate_ref: "candidate:b", value: 20});
-  assert.equal(measuredBasis.measurement_feedback_page.remaining, 1);
-  assert.equal(measuredBasis.measurement_feedback_page.next_command.at(-1), "b".repeat(64));
+  const feedback = measuredBasis.measurement_feedback as Record<string, unknown>[];
+  const feedbackPage = measuredBasis.measurement_feedback_page as {remaining: unknown; next_command: string[]};
+  assert.equal(feedback[0].improvement, 10);
+  assert.deepEqual(feedback[0].latest, {candidate_ref: "candidate:b", value: 20});
+  assert.deepEqual(feedback[0].best, {candidate_ref: "candidate:b", value: 20});
+  assert.equal(feedbackPage.remaining, 1);
+  assert.equal(feedbackPage.next_command.at(-1), "b".repeat(64));
   assert.equal(measuredBasis.omitted_measurement_feedback, 1);
   assert.equal((measuredBasis.work_yardsticks as Record<string, unknown>[])[0].proxy_order_reversed, true);
   assert.equal(measuredBasis.omitted_work_yardsticks, 2);
@@ -407,8 +413,8 @@ test("recorded fixed-vector decisions remain readable but cannot be newly author
   const {action, axes, ...legacy} = proposal;
   const {minimum_evidence, ...oldProbe} = legacy.next_probe;
   const recorded = {...legacy, schema_version: "stride_decision_v1", next_probe: oldProbe};
-  assert.equal(normalizeRecordedStrideDecision(recorded)?.axes.work_slice, "shrink");
-  assert.equal(normalizeStrideDecision(recorded)[0]?.axes.work_slice, "shrink");
+  assert.equal((normalizeRecordedStrideDecision(recorded)?.axes as Record<string, unknown> | undefined)?.work_slice, "shrink");
+  assert.equal((normalizeStrideDecision(recorded)[0]?.axes as Record<string, unknown> | undefined)?.work_slice, "shrink");
   const oldVision = {...packet, stride_decision: recorded};
   assert.equal(projectReplanSemantics({operation: "qualify", obligation: {obligation_id: proposal.reference_obligation_id,
     triggers: [{kind: "vision_acceptance_gap"}], replan_context: {stride_strategy: "evidence_conditioned_v1"}}, agent_vision: oldVision}).accepted, false);

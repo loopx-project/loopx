@@ -184,6 +184,70 @@ test('a delayed dispatch receipt preserves text, priority and dependency drafted
   }
 });
 
+test('a delayed plain create keeps draft B and the form open instead of closing over it', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  let applyCalls = 0;
+  const applyBodies: any[] = [];
+  let releaseApply!: (response: Response) => void;
+  const delayedApply = new Promise<Response>(resolve => { releaseApply = resolve; });
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    if (url.includes('/api/loopx/status.json')) return Response.json(status());
+    if (url.includes('/api/chat/sessions?')) return Response.json({ ok: true, sessions: [] });
+    if (url.includes('/api/chat/todo/dry-run')) {
+      return Response.json({ ok: true, dry_run: true, preview_id: 'p-plain' });
+    }
+    if (url.includes('/api/chat/todo/apply')) {
+      applyCalls++;
+      applyBodies.push(body);
+      return delayedApply;
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  const flush = async () => { for (let i = 0; i < 6; i++) await tick(); };
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalTasks, {
+        token: 'tok', goalId: 'g', onOpenTaskSession: () => {},
+      }));
+      await tick();
+    });
+    await act(async () => {
+      renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.create.open')))[0]!.props.onClick();
+    });
+    const textarea = () => renderer!.root.findByType('textarea');
+    await act(async () => { textarea().props.onChange({ target: { value: 'Create A without starting' } }); });
+    const submit = renderer!.root.findAll(n => n.type === 'button' && n.children.includes(t('loopx.tasks.create.confirm')))[0]!;
+    await act(async () => { submit.props.onClick(); await tick(); await tick(); });
+    assert.equal(applyCalls, 1);
+
+    await act(async () => { textarea().props.onChange({ target: { value: 'Next task B draft' } }); });
+    const selects = () => renderer!.root.findAllByType('select');
+    await act(async () => { selects()[1]!.props.onChange({ target: { value: 'P2' } }); });
+    await act(async () => { selects()[2]!.props.onChange({ target: { value: 'a-1' } }); });
+
+    await act(async () => {
+      releaseApply(Response.json({
+        ok: true, applied: true, added: true,
+        todo: { todo_id: 'a-plain', text: 'Create A without starting', status: 'open', role: 'agent' },
+      }));
+      await flush();
+    });
+
+    assert.equal(applyBodies[0].text, 'Create A without starting');
+    assert.ok(renderer!.root.findByProps({ 'data-testid': 'goal-task-create' }), 'the composer must stay open for B');
+    assert.equal(textarea().props.value, 'Next task B draft');
+    assert.equal(selects()[1]!.props.value, 'P2');
+    assert.equal(selects()[2]!.props.value, 'a-1');
+    assert.equal(applyCalls, 1, 'B was not submitted automatically');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
+
 test('unstarted label appears only after a successful empty session index', async () => {
   const saved = globalThis.fetch;
   const scenarios = [
