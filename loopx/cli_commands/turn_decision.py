@@ -154,7 +154,9 @@ class TurnChoiceRequired(ValueError):
 
     code = "action_selection_required"
 
-    def __init__(self, decision: Mapping[str, Any], turn_instance_id: str | None) -> None:
+    def __init__(
+        self, decision: Mapping[str, Any], turn_instance_id: str | None, *, automatic: bool = False,
+    ) -> None:
         self.decision = decision
         self.payload: dict[str, Any] = {"selection_required": True}
         if turn_instance_id:
@@ -164,8 +166,13 @@ class TurnChoiceRequired(ValueError):
             if (portfolio.get("schema_version") != "quota_action_portfolio_v2"
                     or not action_portfolio_requires_explicit_selection(decision)):
                 raise ValueError("Turn selection requires a current explicit-choice portfolio")
-            self.payload["action_portfolio"] = dict(portfolio)
+            # The global portfolio can include attempts this session has
+            # retained. Only a fresh automatic offer can narrow it again.
+            if not automatic:
+                self.payload["action_portfolio"] = dict(portfolio)
         super().__init__(
+            "No task was bound. The managed session must recheck available tasks before retrying."
+            if automatic else
             "Choose any currently eligible Todo. Retry with --todo-id and keep the same Turn identity."
         )
 
@@ -283,6 +290,7 @@ def _build_turn_decision(
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
             requested_action_todo_id=requested_action_todo_id,
+            requires_separate_replan=getattr(args, "requires_separate_replan", False),
             retained_action_selection_todo_id=retained_action_selection_todo_id,
             receipt_bound_todo_id=receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,

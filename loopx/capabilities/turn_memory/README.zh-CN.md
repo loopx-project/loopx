@@ -87,8 +87,11 @@ loopx --runtime-root "$ROOT" machine-config inspect --format json
 
 ## 权限和验证
 
-扩展沿用 `turn_memory_provider_v1` 进程外 JSON 协议。召回最多 2 秒、5 条、4 KiB，
-只向模型提供带来源摘要的历史观察。归档最多 5 秒。OpenViking 一次追加一对消息，每三个
+扩展沿用 `turn_memory_provider_v1` 进程外 JSON 协议。召回的宿主进程上限为清单
+`timeout_seconds` 与 5 秒的较小值（需要 2 秒等更紧上限的部署可直接在扩展清单中下调
+`timeout_seconds`），最多返回 5 条、4 KiB，只向模型提供带来源摘要的历史观察；归档的
+宿主进程上限同样为清单与 5 秒的较小值。OpenViking 参考扩展在进程内单独使用 4.2 秒召回
+网络预算（归档 4.5 秒），该内部预算仅属于 OpenViking。OpenViking 一次追加一对消息，每三个
 自主回合归档并保留最近两条。交互回合或明确观察到压缩时全部归档。服务端收到写入、
 完成提炼和建立可检索索引是三个不同的结果。丢失响应时保留不确定状态，禁止盲目重发。
 

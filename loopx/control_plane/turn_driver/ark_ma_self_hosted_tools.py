@@ -8,13 +8,15 @@ Opt-in via ``LOOPX_ARK_MA_SELF_HOSTED_TOOLS=1`` (default off).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import glob as glob_mod
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
+import time
 from typing import Any
 
 DEFAULT_ARK_MA_SELF_HOSTED_TOOLS_ENV = "LOOPX_ARK_MA_SELF_HOSTED_TOOLS"
@@ -23,6 +25,38 @@ _DEFAULT_BASH_TIMEOUT_SECONDS = 120.0
 _MAX_BASH_TIMEOUT_SECONDS = 300.0
 _MAX_GLOB_RESULTS = 200
 _MAX_GREP_MATCHES = 200
+_GREP_FALLBACK_MAX_FILE_BYTES = 2 * 1024 * 1024
+_GREP_FALLBACK_TIMEOUT_SECONDS = 25.0
+_GREP_FALLBACK_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+    }
+)
+_FORBIDDEN_READ_ONLY_SHELL_SUBSTRINGS = (
+    "\n",
+    "\r",
+    "\x00",
+    ";",
+    "&&",
+    "||",
+    "|",
+    "`",
+    "$(",
+    "${",
+    ">",
+    "<",
+)
 
 
 def self_hosted_tools_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -58,16 +92,54 @@ def _resolve_workspace_path(
     return resolved
 
 
+def _parse_read_only_bash_argv(
+    command: str,
+    prefixes: Sequence[str],
+) -> tuple[list[str] | None, str | None]:
+    if not prefixes:
+        return None, "bash is disabled in read-only mode"
+    for forbidden in _FORBIDDEN_READ_ONLY_SHELL_SUBSTRINGS:
+        if forbidden in command:
+            return None, "bash command rejected in read-only mode: shell operators and redirection are not allowed"
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        return None, f"bash command rejected in read-only mode: invalid command syntax ({exc})"
+    if not argv:
+        return None, "command is required"
+    if any(token == "&" or token.endswith("&") for token in argv):
+        return None, "bash command rejected in read-only mode: background operators are not allowed"
+    for raw_prefix in prefixes:
+        prefix_text = str(raw_prefix or "").strip()
+        if not prefix_text:
+            continue
+        try:
+            prefix_argv = shlex.split(prefix_text)
+        except ValueError:
+            continue
+        if prefix_argv and len(argv) >= len(prefix_argv) and argv[: len(prefix_argv)] == prefix_argv:
+            return argv, None
+    return None, "bash command is not permitted by read-only prefix allowlist"
+
+
 def _run_bash(
     work_dir: Path,
     tool_input: Mapping[str, Any],
     *,
     read_only: bool,
     timeout_seconds: float | None,
+    read_only_bash_prefixes: Sequence[str] = (),
 ) -> tuple[str, bool]:
-    if read_only:
-        return "bash is disabled in read-only mode", True
     command = str(tool_input.get("command") or "").strip()
+    read_only_argv: list[str] | None = None
+    if read_only:
+        if not read_only_bash_prefixes:
+            return "bash is disabled in read-only mode", True
+        if not command:
+            return "command is required", True
+        read_only_argv, rejection = _parse_read_only_bash_argv(command, read_only_bash_prefixes)
+        if rejection is not None or read_only_argv is None:
+            return rejection or "bash is disabled in read-only mode", True
     if not command:
         return "command is required", True
     raw_timeout = tool_input.get("timeout") or tool_input.get("timeout_seconds")
@@ -77,10 +149,14 @@ def _run_bash(
         cmd_timeout = min(_MAX_BASH_TIMEOUT_SECONDS, max(1.0, parsed))
     if timeout_seconds is not None and timeout_seconds > 0:
         cmd_timeout = min(cmd_timeout, max(1.0, timeout_seconds))
-    shell_bin = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
+    if read_only_argv is not None:
+        exec_argv: list[str] = read_only_argv
+    else:
+        shell_bin = "/bin/bash" if Path("/bin/bash").exists() else "/bin/sh"
+        exec_argv = [shell_bin, "-lc", command]
     try:
         proc = subprocess.run(
-            [shell_bin, "-lc", command],
+            exec_argv,
             cwd=str(work_dir),
             capture_output=True,
             text=True,
@@ -88,6 +164,7 @@ def _run_bash(
             errors="replace",
             timeout=cmd_timeout,
             check=False,
+            shell=False,
         )
     except subprocess.TimeoutExpired as exc:
         stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
@@ -229,11 +306,32 @@ def _run_grep(work_dir: Path, tool_input: Mapping[str, Any]) -> tuple[str, bool]
     except re.error as exc:
         return f"invalid regex pattern: {exc}", True
     results: list[str] = []
-    files = [base] if base.is_file() else [p for p in base.rglob("*") if p.is_file()]
-    for fpath in files:
+    deadline = time.monotonic() + _GREP_FALLBACK_TIMEOUT_SECONDS
+    timed_out = False
+    candidate_files: list[Path]
+    if base.is_file():
+        candidate_files = [base]
+    else:
+        candidate_files = []
+        for current_root, dirnames, filenames in os.walk(base):
+            dirnames[:] = [name for name in sorted(dirnames) if name not in _GREP_FALLBACK_SKIP_DIRS]
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
+            root_path = Path(current_root)
+            for filename in sorted(filenames):
+                candidate_files.append(root_path / filename)
+    for fpath in candidate_files:
         if len(results) >= _MAX_GREP_MATCHES:
             break
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
         try:
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            if fpath.stat().st_size > _GREP_FALLBACK_MAX_FILE_BYTES:
+                continue
             text = fpath.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
@@ -242,23 +340,35 @@ def _run_grep(work_dir: Path, tool_input: Mapping[str, Any]) -> tuple[str, bool]
                 results.append(f"{fpath}:{lineno}:{line}")
                 if len(results) >= _MAX_GREP_MATCHES:
                     break
-    return _truncate_output("\n".join(results)), False
+    output = "\n".join(results)
+    if timed_out:
+        suffix = f"... [grep fallback timed out after {_GREP_FALLBACK_TIMEOUT_SECONDS:.0f}s]"
+        output = f"{output}\n{suffix}" if output else suffix
+    return _truncate_output(output), False
 
 
 def build_workspace_self_hosted_tool_executor(
     *,
     work_dir: Path,
     read_only: bool = False,
+    read_only_bash_prefixes: Sequence[str] = (),
 ) -> Callable[[Mapping[str, Any], float | None], tuple[str, bool]]:
     """Build a workspace-bounded local executor for RFC-0049 self-hosted builtin tools."""
     root = work_dir.resolve()
+    normalized_prefixes = tuple(str(item).strip() for item in read_only_bash_prefixes if str(item).strip())
 
     def execute(tool_use_event: Mapping[str, Any], remaining_seconds: float | None = None) -> tuple[str, bool]:
         name = str(tool_use_event.get("name") or "").strip().lower()
         raw_input = tool_use_event.get("input")
         tool_input: Mapping[str, Any] = raw_input if isinstance(raw_input, Mapping) else {}
         if name == "bash":
-            return _run_bash(root, tool_input, read_only=read_only, timeout_seconds=remaining_seconds)
+            return _run_bash(
+                root,
+                tool_input,
+                read_only=read_only,
+                timeout_seconds=remaining_seconds,
+                read_only_bash_prefixes=normalized_prefixes,
+            )
         if name == "read":
             return _run_read(root, tool_input)
         if name == "write":

@@ -65,6 +65,53 @@ def test_self_hosted_tools_flag_defaults_off_and_executes_six_builtins(tmp_path:
     assert not err and "gamma" in out
 
 
+def test_self_hosted_read_only_bash_prefix_allowlist_and_grep_fallback_pruning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ro_exec = build_workspace_self_hosted_tool_executor(
+        work_dir=tmp_path,
+        read_only=True,
+        read_only_bash_prefixes=("python3 -c",),
+    )
+
+    out, err = ro_exec({"name": "bash", "input": {"command": 'python3 -c "print(12345)"'}})
+    assert not err and "12345" in out
+
+    out, err = ro_exec({"name": "bash", "input": {"command": "echo not_allowed"}})
+    assert err and "read-only prefix allowlist" in out
+
+    for chained in (
+        'python3 -c "print(1)" && echo pwned',
+        'python3 -c "print(1)"; echo pwned',
+        'python3 -c "print(1)" | cat',
+        'python3 -c "print(1)" > out.txt',
+        'python3 -c "$(echo 1)"',
+        'python3 -c "print(1)" &',
+    ):
+        out, err = ro_exec({"name": "bash", "input": {"command": chained}})
+        assert err and "read-only mode" in out, f"expected fail-closed for {chained!r}, got {out!r}"
+
+    out, err = ro_exec({"name": "write", "input": {"file_path": "blocked.txt", "content": "x"}})
+    assert err and "read-only" in out
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "packed.txt").write_text("NEEDLE_HIDDEN\n", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "pkg.txt").write_text("NEEDLE_HIDDEN\n", encoding="utf-8")
+    (tmp_path / "huge.txt").write_bytes(b"NEEDLE_HUGE\n" + (b"x" * (2 * 1024 * 1024 + 64)))
+    (tmp_path / "visible.txt").write_text("NEEDLE_OK\n", encoding="utf-8")
+
+    import loopx.control_plane.turn_driver.ark_ma_self_hosted_tools as tools_mod
+
+    monkeypatch.setattr(tools_mod.shutil, "which", lambda _name: None)
+    out, err = ro_exec({"name": "grep", "input": {"pattern": "NEEDLE"}})
+    assert not err
+    assert "NEEDLE_OK" in out
+    assert "NEEDLE_HIDDEN" not in out
+    assert "NEEDLE_HUGE" not in out
+
+
 def test_ark_ma_http_client_self_hosted_requires_action_continuation_and_permission_gate(tmp_path: Path) -> None:
     posted_batches: list[dict[str, Any]] = []
     posted_headers: list[dict[str, str]] = []
@@ -213,9 +260,33 @@ def test_ark_ma_http_client_self_hosted_requires_action_continuation_and_permiss
         server.server_close()
 
 
-def test_ark_ma_http_client_clears_stale_requires_action_and_respects_timeout_env(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "prior_stamp",
+    [
+        None,
+        "2026-12-10T07:59:59Z",
+        "2026-12-10T08:00:00Z",
+        "2026-12-10T08:00:00.000Z",
+    ],
+)
+def test_ark_ma_http_client_clears_stale_requires_action_and_respects_timeout_env(
+    tmp_path: Path, prior_stamp: str | None
+) -> None:
     posted_types: list[str] = []
     events: list[dict[str, Any]] = [
+        {
+            "id": "prior",
+            "type": "user.message",
+            "content": [{"type": "text", "text": "prior"}],
+            **({"created_at": prior_stamp} if prior_stamp is not None else {}),
+        },
+        {
+            "id": "call-old-orphaned",
+            "type": "agent.tool_use",
+            "name": "read",
+            "input": {"path": "file.txt"},
+            **({"created_at": prior_stamp} if prior_stamp is not None else {}),
+        },
         {
             "id": "sevt-stale-ra",
             "type": "session.status_idle",
