@@ -144,6 +144,8 @@ def inspect_cli_compatibility_distribution(
 
     version = state["core_version"]
     names = ("loopx-core", *CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+    from .capabilities.benchmark_catalog.catalog_entry import benchmark_toolkit_installed
+
     unavailable = []
     for name in names:
         try:
@@ -151,7 +153,9 @@ def inspect_cli_compatibility_distribution(
             if name == "loopx-core":
                 if dependency.version == version:
                     continue
-            elif _companion_metadata_matches(dependency, name, version):
+            elif _companion_metadata_matches(dependency, name, version) and (
+                name != BENCHMARK_TOOLKIT_DISTRIBUTION or benchmark_toolkit_installed(builtin_cli_present=False)
+            ):
                 continue
         except (PackageNotFoundError, KeyError, OSError, ValueError):
             pass
@@ -329,6 +333,7 @@ def inspect_builtin_capability_distribution(
     *,
     builtin_cli_present: bool | None = None,
     resources: tuple[str, ...] = (),
+    verify_content: bool = False,
 ) -> dict[str, Any]:
     """Inspect companion capability installation, version, and file ownership."""
     if builtin_cli_present is None:
@@ -435,6 +440,10 @@ def inspect_builtin_capability_distribution(
         reasons.append("missing_files")
     if unowned_modules or unowned_resources:
         reasons.append("unowned_files")
+    if verify_content and not reasons:
+        sources = tuple(module.replace(".", "/") + ".py" for module in modules)
+        if not _recorded_sources_match(implementation, package_parent, sources + resources):
+            reasons.append("invalid_companion_metadata")
     return {
         "distribution": distribution_name,
         "installed": True,
@@ -571,6 +580,34 @@ def _companion_metadata_matches(installed: Distribution, name: str, version: str
         return False
 
 
+def _recorded_sources_match(installed: Distribution, root: Path, sources: tuple[str, ...]) -> bool:
+    """Check selected wheel sources against RECORD without importing their parent."""
+    expected = {root / source for source in sources}
+    seen: set[Path] = set()
+    try:
+        for item in installed.files or ():
+            path = distribution_record_path(item)
+            if path not in expected:
+                continue
+            if path in seen or path.is_symlink() or not path.is_file() or path.stat().st_size != item.size:
+                return False
+            if item.hash is None or item.hash.mode != "sha256":
+                return False
+            if _record_digest(path.read_bytes(), item.hash.mode) != item.hash.value:
+                return False
+            seen.add(path)
+    except (OSError, TypeError, ValueError, csv.Error):
+        return False
+    return seen == expected
+
+
+def _record_digest(content: bytes, algorithm: str) -> str | None:
+    digest = hashlib.new(algorithm, content)
+    if not digest.digest_size:
+        return None
+    return base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii")
+
+
 def _recorded_metadata_matches(installed: Distribution) -> bool:
     # A truncated METADATA can still contain every required header. Check
     # available wheel RECORD evidence before trusting an absent dependency.
@@ -591,10 +628,7 @@ def _recorded_metadata_matches(installed: Distribution) -> bool:
                 return False
             if checksum:
                 algorithm, expected = checksum.split("=", 1)
-                digest = hashlib.new(algorithm, content)
-                if not digest.digest_size:
-                    return False
-                if base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii") != expected:
+                if _record_digest(content, algorithm) != expected:
                     return False
     return True
 
