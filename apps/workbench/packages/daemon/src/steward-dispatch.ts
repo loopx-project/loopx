@@ -38,6 +38,15 @@ import {
   type MainWakeSignal,
   type SupervisionWakePolicy,
 } from './steward-main-wake.js';
+import {
+  parseStewardContextDeliveryConfig,
+  type PendingStewardDeltaCommit,
+  type StewardContextCaptureStore,
+  type StewardContextDeliveryConfig,
+  type StewardDeltaDeliveryTracker,
+  type StewardSessionIdentity,
+} from './steward-context-delivery.js';
+import type { StewardReplanBridge } from './steward-replan-bridge.js';
 
 export const STEWARD_OWNER_STEPS = ['money', 'outward', 'irreversible'] as const;
 export type StewardOwnerStep = (typeof STEWARD_OWNER_STEPS)[number];
@@ -288,6 +297,10 @@ export interface StewardDispatchDeps {
   manager: ThreadManager;
   adapters?: Map<string, AgentAdapter>;
   loopx?: LoopxService;
+  captures?: StewardContextCaptureStore | null;
+  deltaTracker?: StewardDeltaDeliveryTracker | null;
+  deliveryConfig?: Partial<StewardContextDeliveryConfig>;
+  replanBridge?: StewardReplanBridge | null;
   /** Opt-in flag for automatic child-task -> Main Conversation wake turns (defaults to `false`). */
   wakeEnabled?: boolean;
   /** Debounce/batching window (ms) for waking Main Conversations on child task results; 0 for deterministic tests. */
@@ -567,20 +580,26 @@ export class StewardDispatchService {
   /** Tracks in-flight startup/background promotion reconciliations per task. */
   private readonly promotionReconciliations = new Map<string, Promise<PendingGoalCreateReconcileResult | null>>();
   private readonly skipMemoryTasks = new Set<string>();
+  private readonly trackedWorkerDeltaTurns = new Set<string>();
   /** In-flight idempotent sessionHandoff requests keyed by `<parentThreadId>::<clientRequestId>`. */
   private readonly inflightClientRequests = new Map<string, { fingerprint: string; promise: Promise<StewardSessionHandoffResult> }>();
   private projectMemoryProvider: ((projectRoot: string) => string | null) | null = null;
   private supervisionWakePolicy: SupervisionWakePolicy | null = null;
+  private replanBridge: StewardReplanBridge | null = null;
   readonly mainWake: MainConversationWakeRelay;
   private readonly unsubscribe: () => void;
   private disposed = false;
 
   constructor(private readonly deps: StewardDispatchDeps) {
     this.initSchema();
+    this.replanBridge = deps.replanBridge ?? null;
     this.mainWake = new MainConversationWakeRelay({
       store: deps.store,
       manager: deps.manager,
       loopx: deps.loopx,
+      captures: deps.captures ?? null,
+      deltaTracker: deps.deltaTracker ?? null,
+      deliveryConfig: deps.deliveryConfig,
       getTask: (taskId) => this.getTask(taskId),
       latestTaskForThread: (threadId) => this.latestTaskForThread(threadId),
       hasDeferral: (id, turnId) => Boolean(deps.store.db.prepare(
@@ -609,6 +628,96 @@ export class StewardDispatchService {
 
   setProjectMemoryProvider(provider: ((projectRoot: string) => string | null) | null): void {
     this.projectMemoryProvider = provider;
+  }
+
+  setReplanBridge(bridge: StewardReplanBridge | null): void {
+    this.replanBridge = bridge;
+  }
+
+  private resolveWorkerSessionIdentity(threadId: string, task?: StewardTaskRecord | null): StewardSessionIdentity | null {
+    const rec = this.deps.store.getThread(threadId);
+    if (!rec) return null;
+    const binding = this.deps.loopx?.binding(threadId) ?? null;
+    return {
+      threadId,
+      agentSessionId: rec.agentSessionId ?? null,
+      goalId: binding?.goalId ?? task?.promotedGoalId ?? task?.returnRoute?.goalId ?? null,
+      goalInstanceId: binding?.goalInstanceId ?? task?.returnRoute?.goalInstanceId ?? null,
+      permissionScope: rec.permissionMode ?? task?.permissionMode ?? null,
+    };
+  }
+
+  private prepareDispatchProjectMemory(input: {
+    task: StewardTaskRecord;
+    thread: ThreadView;
+    isContinuation: boolean;
+    rawMemory: string | null;
+  }): {
+    inlineMemory: string | null;
+    pendingDeltaCommit: PendingStewardDeltaCommit | null;
+  } {
+    if (!input.rawMemory) return { inlineMemory: null, pendingDeltaCommit: null };
+    const cfg = parseStewardContextDeliveryConfig(process.env, this.deps.deliveryConfig);
+    const captures = cfg.captureEnabled ? (this.deps.captures ?? null) : null;
+    const deltaTracker = cfg.captureEnabled && cfg.deltaEnabled ? (this.deps.deltaTracker ?? null) : null;
+
+    if (!captures) {
+      return {
+        inlineMemory: input.isContinuation ? null : input.rawMemory,
+        pendingDeltaCommit: null,
+      };
+    }
+
+    const identity: StewardSessionIdentity = this.resolveWorkerSessionIdentity(input.thread.id, input.task) ?? {
+      threadId: input.thread.id,
+      agentSessionId: null,
+      goalId: input.task.promotedGoalId ?? input.task.returnRoute?.goalId ?? null,
+      goalInstanceId: input.task.returnRoute?.goalInstanceId ?? null,
+      permissionScope: input.task.permissionMode ?? null,
+    };
+    const needsOffload = input.rawMemory.length > cfg.maxInlineSegmentChars;
+    let pendingDeltaCommit: PendingStewardDeltaCommit | null = null;
+    let memoryUnchanged = false;
+    let captureReceipt = null;
+
+    if (needsOffload || deltaTracker) {
+      captureReceipt = captures.captureSegments({
+        scope: {
+          sourceKind: 'steward_dispatch',
+          sourceId: input.task.id,
+          goalId: identity.goalId,
+          goalInstanceId: identity.goalInstanceId,
+          parentThreadId: input.task.returnRoute?.parentThreadId ?? input.task.returnRoute?.originId ?? null,
+        },
+        segments: {
+          projectMemory: input.rawMemory,
+          doneWhen: input.task.doneWhen,
+        },
+      });
+    }
+
+    if (deltaTracker && captureReceipt) {
+      const prepared = deltaTracker.prepareTurnDelta({
+        channel: 'worker_dispatch',
+        identity,
+        captureId: captureReceipt.captureId,
+        sections: { projectMemory: input.rawMemory },
+        deltaEnabled: cfg.deltaEnabled,
+      });
+      pendingDeltaCommit = prepared.pendingCommit;
+      memoryUnchanged = prepared.primed && prepared.unchangedSectionKeys.has('projectMemory');
+    }
+
+    // On primed continuation turns, elide unchanged projectMemory completely; inject only when changed!
+    if (input.isContinuation && (memoryUnchanged || !deltaTracker)) {
+      return { inlineMemory: null, pendingDeltaCommit };
+    }
+    if (needsOffload && captureReceipt) {
+      const ref = captureReceipt.buildReadReference('/projectMemory', input.rawMemory);
+      const preview = `${input.rawMemory.slice(0, cfg.maxInlineSegmentChars).trimEnd()}…\n[projectMemory offloaded: status=${ref.status} captureId=${ref.captureId} sha256=${ref.sha256} pointer=${ref.pointer} bytes=${ref.byteLength}]`;
+      return { inlineMemory: preview, pendingDeltaCommit };
+    }
+    return { inlineMemory: input.rawMemory, pendingDeltaCommit };
   }
 
   /** Wire automatic supervision deferral/recheck policy for Main Conversation child-task wakes. */
@@ -670,6 +779,7 @@ export class StewardDispatchService {
     task.settledAt = now;
     task.updatedAt = now;
     this.updateTask(task);
+    this.replanBridge?.resolveForTask(taskId);
     this.mainWake.schedule(
       task,
       {
@@ -2177,12 +2287,18 @@ export class StewardDispatchService {
             effort: task.effort,
           });
 
-      const projectMemoryContext =
-        !targetThreadId && !this.skipMemoryTasks.has(task.id) && this.projectMemoryProvider
+      const rawProjectMemory =
+        !this.skipMemoryTasks.has(task.id) && this.projectMemoryProvider
           ? this.projectMemoryProvider(thread.worktree?.of ?? task.sourceCwd)
           : null;
+      const { inlineMemory: projectMemoryContext, pendingDeltaCommit } = this.prepareDispatchProjectMemory({
+        task,
+        thread,
+        isContinuation: Boolean(targetThreadId),
+        rawMemory: rawProjectMemory,
+      });
       const promptText = targetThreadId
-        ? task.objective
+        ? (projectMemoryContext ? `${task.objective}\n\n${projectMemoryContext}` : task.objective)
         : buildWorkerPrompt({
             title: task.title,
             objective: task.objective,
@@ -2214,6 +2330,7 @@ export class StewardDispatchService {
       // workspace to any existing consent before its first event becomes visible.
       this.supervisionWakePolicy?.onTaskDispatched(task);
 
+      let boundDeltaTurnId: string | null = null;
       const admission = this.sessionAdmission(task, thread.id, promptText);
       const started = await this.deps.manager.startTurn(thread.id, {
         text: promptText,
@@ -2230,9 +2347,19 @@ export class StewardDispatchService {
                AND supervision_fenced = 0 AND promoted_goal_id IS NULL`,
           ).run(id, at, at, task.id, thread.id);
           if (!bound.changes) throw new HttpError(409, 'user_intervened');
+          if (pendingDeltaCommit && this.deps.deltaTracker) {
+            boundDeltaTurnId = id;
+            this.trackedWorkerDeltaTurns.add(id);
+            const liveThread = this.deps.store.getThread(thread.id);
+            this.deps.deltaTracker.bindPendingTurn(id, pendingDeltaCommit, liveThread?.agentSessionId ?? null);
+          }
           admission?.(id);
         },
         onDiscard: (error) => {
+          if (boundDeltaTurnId && this.deps.deltaTracker) {
+            this.trackedWorkerDeltaTurns.delete(boundDeltaTurnId);
+            this.deps.deltaTracker.abortPendingTurn(boundDeltaTurnId);
+          }
           const pending = this.getTask(task.id);
           if (!pending || pending.status !== 'running' || pending.startedAt || pending.lastTurnId) return;
           if (error) {
@@ -3209,6 +3336,20 @@ export class StewardDispatchService {
       return;
     }
     if (ev.type !== 'turn.done' && ev.type !== 'turn.error') return;
+    if (ev.turnId && this.trackedWorkerDeltaTurns.has(ev.turnId) && this.deps.deltaTracker) {
+      this.trackedWorkerDeltaTurns.delete(ev.turnId);
+      const stop = typeof ev.data?.stopReason === 'string' ? ev.data.stopReason : '';
+      if (ev.type === 'turn.error' || stop === 'error' || stop === 'cancelled') {
+        this.deps.deltaTracker.abortPendingTurn(ev.turnId);
+      } else {
+        const liveIdentity = this.resolveWorkerSessionIdentity(ev.threadId, this.latestTaskForThread(ev.threadId));
+        if (liveIdentity) {
+          this.deps.deltaTracker.commitCompletedTurn(ev.turnId, liveIdentity);
+        } else {
+          this.deps.deltaTracker.abortPendingTurn(ev.turnId);
+        }
+      }
+    }
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND status = 'running' AND ${STARTED_TASK}`)
       .all(ev.threadId) as unknown as StewardTaskRow[];
@@ -3301,9 +3442,21 @@ export class StewardDispatchService {
         const haltedSiblings = updated.planId
           ? this.tripPlanStopLoss(updated.planId, updated.id, updated.errorMessage ?? 'task_failed')
           : [];
+        const replanTrigger = haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error';
+        if (this.replanBridge) {
+          void this.replanBridge
+            .escalate({
+              task: updated,
+              triggerKind: replanTrigger,
+              turnId,
+              summary: updated.errorMessage ?? '子任务执行失败，需重规划策略或依赖',
+              haltedSiblingTaskIds: haltedSiblings,
+            })
+            .catch(() => undefined);
+        }
         this.mainWake.schedule(updated, {
           reason: 'failed', turnId, replanNeeded: true,
-          replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error',
+          replanTrigger,
           ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
         });
       }

@@ -56,7 +56,10 @@ loopx-context ask --text-file FILE|- [--timeout SECONDS]
   Prints {threadId, reply}; reply is null when the assistant has not answered in time. Same credentials as team.
 loopx-context main-tasks
 loopx-context main-surface
-  Read the current loop's local task receipts and status. To delegate, open the Goal steward.
+loopx-context main-replans
+  Read the current loop's local task receipts, status, and S4 replan escalations. To delegate, open the Goal steward.
+loopx-context steward-capture CAPTURE_ID [--sha256 HEX] [--select POINTER] [--offset N] [--page-bytes N]
+  Read a lossless multi-segment Steward context capture with SHA-256 verification and JSON Pointer selection.
 loopx-context session locate|timeline|search|read-slice [TARGET] [--scope workers|peers|handover] [--request-id ID] [--todo-id ID] [--session-ref REF] [--binding-ref REF] [--session-generation ID] [--query TEXT] [--file PATH] [--tool NAME] [--exit-code N] [--event-kind KIND] [--event-ref REF] [--limit N] [--offset N] [--max-chars N] [--execute]
   Scoped to the current LoopX Goal main conversation's dispatched workers (LOOPX_WORKBENCH_MAIN_SOCKET / LOOPX_WORKBENCH_MAIN_TOKEN) or a thread's read-only handover/reference chain (LOOPX_WORKBENCH_TOOLS_SOCKET or LOOPX_WORKBENCH_HANDOVER_SOCKET); no chat collaboration required. Default is preview; pass --execute to run read-only retrieval.
   Read receipts report partial coverage when the Workbench thread has no verified work-attempt binding.
@@ -94,11 +97,11 @@ try {
     process.exit(process.exitCode ?? 0);
   }
   function rpc(method, params) {
-    const socket = process.env.LOOPX_WORKBENCH_MAIN_SOCKET;
-    const token = process.env.LOOPX_WORKBENCH_MAIN_TOKEN;
-    const retrieval = method === 'steward_session_retrieve';
+    const socket = process.env.LOOPX_WORKBENCH_MAIN_SOCKET || process.env.LOOPX_WORKBENCH_STEWARD_SOCKET;
+    const token = process.env.LOOPX_WORKBENCH_MAIN_TOKEN || process.env.LOOPX_WORKBENCH_STEWARD_TOKEN;
+    const retrieval = method === 'steward_session_retrieve' || method === 'steward_context_read';
     if (!socket || !token) {
-      if (retrieval && params.scope === 'peers') throw new Error('Peer retrieval requires a LoopX Goal conversation.');
+      if (method === 'steward_session_retrieve' && params.scope === 'peers') throw new Error('Peer retrieval requires a LoopX Goal conversation.');
       throw new Error(`Run "loopx-context ${args[0]}" inside a LoopX Goal main conversation (LOOPX_WORKBENCH_MAIN_SOCKET and LOOPX_WORKBENCH_MAIN_TOKEN are provided automatically; no chat collaboration toggle is required).`);
     }
     return new Promise((resolvePromise, rejectPromise) => {
@@ -134,9 +137,32 @@ try {
       req.end(payload);
     });
   }
-  if (args[0] === 'main-tasks' || args[0] === 'main-surface') {
+  if (args[0] === 'main-tasks' || args[0] === 'main-surface' || args[0] === 'main-replans') {
     if (args.length !== 1) throw new Error('This command takes no arguments.');
-    await rpc(args[0] === 'main-tasks' ? 'steward_task_list' : 'steward_surface', {});
+    const methodMap = {
+      'main-tasks': 'steward_task_list',
+      'main-surface': 'steward_surface',
+      'main-replans': 'steward_replan_list',
+    };
+    await rpc(methodMap[args[0]], {});
+    process.exit(process.exitCode ?? 0);
+  }
+  if (args[0] === 'steward-capture') {
+    const rest = args.slice(1);
+    const captureId = rest.shift();
+    if (!captureId || captureId.startsWith('--')) throw new Error('Give CAPTURE_ID for steward-capture.');
+    const params = { captureId, select: [] };
+    while (rest.length) {
+      const flag = rest.shift(), value = rest.shift();
+      if (value === undefined) throw new Error(`Missing value: ${flag}`);
+      if (flag === '--sha256') params.sha256 = value;
+      else if (flag === '--select') params.select.push(value);
+      else if (flag === '--offset' && Number.isFinite(Number(value))) params.offset = Number(value);
+      else if (flag === '--page-bytes' && Number.isFinite(Number(value))) params.pageBytes = Number(value);
+      else throw new Error(`Invalid argument: ${flag}`);
+    }
+    if (!params.select.length) delete params.select;
+    await rpc('steward_context_read', params);
     process.exit(process.exitCode ?? 0);
   }
   if (args[0] === 'team' || args[0] === 'ask') {

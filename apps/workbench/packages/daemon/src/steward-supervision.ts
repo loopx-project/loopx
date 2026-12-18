@@ -7,8 +7,21 @@ import { promisify } from 'node:util';
 import { HttpError } from './errors.js';
 import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
-import type { MainWakeSignal } from './steward-main-wake.js';
+import {
+  isStewardBackgroundThreadTitle,
+  STEWARD_BACKGROUND_PRUNED_TOOLS,
+  type StewardBackgroundAnchorManager,
+  type StewardBackgroundAnchorRecord,
+  type StewardContextCaptureStore,
+} from './steward-context-delivery.js';
+import type { MainWakeReplanTrigger, MainWakeSignal } from './steward-main-wake.js';
 import type { StewardDispatchService, StewardTaskRecord } from './steward-dispatch.js';
+import {
+  DEFAULT_DEPENDENCY_STALL_THRESHOLD_MS,
+  DEFAULT_GOAL_REPLAN_REJECTION_THRESHOLD,
+  type StewardReplanBridge,
+  type StewardReplanEscalationRecord,
+} from './steward-replan-bridge.js';
 import type { GeneralSettings, ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 
@@ -58,6 +71,8 @@ export interface WorkerCloseout {
   waiting: string | null;
   unblock: 'user' | 'agent' | 'other' | null;
   next: string | null;
+  /** Optional typed counterevidence falsifying a Goal/task assumption or yardstick (S4 replan_needed). */
+  counterevidence?: string | null;
   verification: 'agent_reported';
 }
 
@@ -205,6 +220,12 @@ export interface StewardSupervisionTickResult {
   reviewsRun: number;
   reworksSent: number;
   escalations: number;
+  unchangedShortCircuit?: boolean;
+  threadsInspected?: number;
+  modelCalls?: number;
+  replanEscalations?: number;
+  dependencyStallsDetected?: number;
+  yardstickContradictionsDetected?: number;
 }
 
 export const STEWARD_SUPERVISION_ACTIONS = [
@@ -272,6 +293,9 @@ export interface IndependentReviewRequest {
   closeout: WorkerCloseout | null;
   gitEvidence: string | null;
   round: number;
+  anchorPrompt?: string | null;
+  anchorId?: string | null;
+  captureId?: string | null;
 }
 
 export interface IndependentReviewResponse {
@@ -280,6 +304,8 @@ export interface IndependentReviewResponse {
   findings?: StewardReviewFinding[];
   rawReviewText?: string;
   reviewerThreadId?: string | null;
+  yardstickContradicted?: boolean;
+  uncachedInputTokens?: number | null;
 }
 
 export interface StewardSupervisionOptions {
@@ -287,6 +313,9 @@ export interface StewardSupervisionOptions {
   manager: ThreadManager;
   dispatch: StewardDispatchService;
   dataDir: string;
+  captures?: StewardContextCaptureStore | null;
+  anchors?: StewardBackgroundAnchorManager | null;
+  replanBridge?: StewardReplanBridge | null;
   intervalMs?: number;
   /**
    * Optional static override for automatic supervision:
@@ -299,6 +328,12 @@ export interface StewardSupervisionOptions {
   startTimer?: boolean;
   autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
+  /** Consecutive review rejections on a Goal-bound task before escalating S4 `replan_needed` (normative S4 D5 default: 2). */
+  goalReplanRejectionThreshold?: number;
+  /** Elapsed wait threshold (ms) before a dependency-blocked or workspace-queued task triggers S4 `dependency_stalled` (default: 40m). */
+  dependencyStallThresholdMs?: number;
+  /** Run independentReviewer calls under Turn-1 epoch anchor reset when `anchors` is wired (default: true). */
+  anchorResetReviews?: boolean;
   now?: () => number;
   independentReviewer?: (req: IndependentReviewRequest) => Promise<IndependentReviewResponse | null>;
 }
@@ -353,9 +388,10 @@ export function parseWorkerCloseout(text: string): WorkerCloseout | null {
   for (let i = xmlMatches.length - 1; i >= 0; i--) {
     const attrs = xmlMatches[i]![1] ?? '';
     const body = xmlMatches[i]![2] ?? '';
-    const statusMatch = /\bstatus\s*=\s*["'](done|not_done|blocked)["']/i.exec(attrs);
+    const statusMatch = /\bstatus\s*=\s*["'](done|not_done|blocked|contradicted)["']/i.exec(attrs);
     if (!statusMatch) continue;
-    const status = statusMatch[1]!.toLowerCase() as WorkerCloseout['status'];
+    const rawStatus = statusMatch[1]!.toLowerCase();
+    const status: WorkerCloseout['status'] = rawStatus === 'contradicted' ? 'blocked' : (rawStatus as WorkerCloseout['status']);
     const mergedMatch = /\bmerged\s*=\s*["']([^"']+)["']/i.exec(attrs);
     const deployedMatch = /\bdeployed\s*=\s*["']([^"']+)["']/i.exec(attrs);
 
@@ -363,6 +399,7 @@ export function parseWorkerCloseout(text: string): WorkerCloseout | null {
       status,
       merged: normalizeTriFlag(mergedMatch?.[1]),
       deployed: normalizeTriFlag(deployedMatch?.[1]),
+      ...(rawStatus === 'contradicted' ? { counterevidence: 'worker_reported_contradicted_assumption' } : {}),
     });
     if (parsed) return parsed;
   }
@@ -382,7 +419,7 @@ export function parseWorkerCloseout(text: string): WorkerCloseout | null {
 
 function parseCloseoutBodyLines(
   body: string,
-  initial: Partial<Pick<WorkerCloseout, 'status' | 'merged' | 'deployed'>>,
+  initial: Partial<Pick<WorkerCloseout, 'status' | 'merged' | 'deployed' | 'counterevidence'>>,
 ): WorkerCloseout | null {
   let status: WorkerCloseout['status'] | null = initial.status ?? null;
   let merged: 'yes' | 'no' | null = initial.merged ?? null;
@@ -394,6 +431,7 @@ function parseCloseoutBodyLines(
   let waiting: string | null = null;
   let unblock: 'user' | 'agent' | 'other' | null = null;
   let next: string | null = null;
+  let counterevidence: string | null = initial.counterevidence ?? null;
 
   for (const rawLine of body.split(/\r?\n/)) {
     const line = rawLine.replace(/^\s*[-*]\s*/, '').trim();
@@ -408,6 +446,10 @@ function parseCloseoutBodyLines(
       case 'status': {
         const norm = val.toLowerCase();
         if (norm === 'done' || norm === 'not_done' || norm === 'blocked') status = norm;
+        else if (norm === 'contradicted') {
+          status = 'blocked';
+          counterevidence ??= 'worker_reported_contradicted_assumption';
+        }
         break;
       }
       case 'merged':
@@ -442,6 +484,12 @@ function parseCloseoutBodyLines(
       case 'next':
         if (!val.includes('\n') && val.length <= 180) next = val;
         break;
+      case 'counterevidence':
+      case 'yardstick_contradicted':
+        if (!/^(none|n\/a|false|no|无|没有|-)$/i.test(val)) {
+          counterevidence = clip(val, 300);
+        }
+        break;
       default:
         break;
     }
@@ -459,6 +507,7 @@ function parseCloseoutBodyLines(
     waiting,
     unblock,
     next,
+    ...(counterevidence ? { counterevidence } : {}),
     verification: 'agent_reported',
   };
 }
@@ -1022,10 +1071,20 @@ export class StewardSupervisionService {
   private readonly startTimer: boolean;
   private readonly autoReviewOnIdle: boolean;
   private readonly noProgressThreshold: number;
+  private readonly goalReplanRejectionThreshold: number;
+  private readonly dependencyStallThresholdMs: number;
+  private readonly anchorResetReviews: boolean;
   private readonly now: () => number;
   private ticking = false;
   private reconcileGrants = false;
   private lastEnabled: boolean | null = null;
+  /** Last completed unchanged portfolio revision witness for O(1) zero-model-call 30s ticks. */
+  private lastCompletedTickRevision: string | null = null;
+  /** Per-thread settled-turn revision cache so unchanged idle threads skip `listTurnEvents` & model calls. */
+  private readonly settledThreadRevisionCache = new Map<string, string>();
+  private tickModelCalls = 0;
+  private tickReplanEscalations = 0;
+  private tickYardstickContradictions = 0;
   // Dispatch restores explicitly deferred child transitions. Retry deadlines remain in SQLite.
   private readonly pendingRecovery = new Map<string, string>();
   // Coalesce only concurrent evidence requests. An explicit owner verdict must remain independent.
@@ -1046,6 +1105,15 @@ export class StewardSupervisionService {
     this.startTimer = opts.startTimer !== false;
     this.autoReviewOnIdle = opts.autoReviewOnIdle !== false;
     this.noProgressThreshold = Math.max(2, Math.trunc(opts.noProgressThreshold ?? DEFAULT_NO_PROGRESS_THRESHOLD));
+    this.goalReplanRejectionThreshold = Math.max(
+      1,
+      Math.trunc(opts.goalReplanRejectionThreshold ?? DEFAULT_GOAL_REPLAN_REJECTION_THRESHOLD),
+    );
+    this.dependencyStallThresholdMs = Math.max(
+      1_000,
+      Math.trunc(opts.dependencyStallThresholdMs ?? DEFAULT_DEPENDENCY_STALL_THRESHOLD_MS),
+    );
+    this.anchorResetReviews = opts.anchorResetReviews !== false;
     this.now = opts.now ?? Date.now;
     this.initSchema();
     this.syncTimer();
@@ -1221,7 +1289,326 @@ export class StewardSupervisionService {
     if (routerId && thread.id === routerId) return true;
     if (this.opts.store.isRouterThread(thread.id) || this.opts.store.isReviewThread(thread.id)) return true;
     if (this.opts.store.summaryThreadIds().has(thread.id)) return true;
+    if (isStewardBackgroundThreadTitle(thread.title)) return true;
+    if (this.opts.anchors?.isAnchorInternalThread(thread)) return true;
     return false;
+  }
+
+  private isYardstickContradictionCriterion(criterion: string | null | undefined): boolean {
+    if (!criterion) return false;
+    return /^(?:yardstick|metric|assumption)[_.-]?(?:contradicted|counterevidence|falsified)$/i.test(criterion.trim());
+  }
+
+  private isGoalBoundForReplan(task: StewardTaskRecord): boolean {
+    if (this.opts.replanBridge) {
+      return this.opts.replanBridge.isGoalBoundTask(task);
+    }
+    return Boolean(task.promotedGoalId || task.returnRoute?.goalId);
+  }
+
+  private async bridgeReplanEscalation(input: {
+    task: StewardTaskRecord;
+    triggerKind: MainWakeReplanTrigger;
+    turnId?: string | null;
+    rejectionCount?: number;
+    stalledDurationMs?: number | null;
+    summary: string;
+    findings?: readonly StewardReviewFinding[];
+    counterevidence?: string | null;
+    haltedSiblingTaskIds?: readonly string[];
+    captureId?: string | null;
+    boundaryToken?: string | null;
+  }): Promise<StewardReplanEscalationRecord | null> {
+    if (!this.opts.replanBridge) return null;
+    try {
+      const { record, deduplicated } = await this.opts.replanBridge.escalate(input);
+      if (!deduplicated) {
+        this.tickReplanEscalations += 1;
+      }
+      return record;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Compute a fast deterministic portfolio revision witness over in-memory + SQLite index metadata
+   * so unchanged 30-second supervision ticks short-circuit in O(1) with strictly 0 model calls (§10).
+   */
+  private computePortfolioRevisionWitness(threads: readonly ThreadView[], checkedAt: string, nowMs: number): string | null {
+    if (this.reconcileGrants || this.pendingRecovery.size > 0 || this.runningReviews.size > 0 || this.sendingRework.size > 0) {
+      return null;
+    }
+    const db = this.opts.store.db;
+    const dueRetry = db
+      .prepare(`SELECT 1 FROM steward_supervision_state WHERE next_retry_at IS NOT NULL AND next_retry_at <= ? LIMIT 1`)
+      .get(checkedAt);
+    if (dueRetry) return null;
+
+    // Check if any queued_workspace or blocked task has crossed dependencyStallThresholdMs without an existing escalation.
+    const cutoffIso = new Date(nowMs - this.dependencyStallThresholdMs).toISOString();
+    const hasEscalationsTable = Boolean(
+      db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steward_replan_escalations'`).get(),
+    );
+    const dueQueuedStall = hasEscalationsTable
+      ? db
+          .prepare(
+            `SELECT t.id FROM steward_tasks t
+             WHERE t.status = 'queued_workspace'
+               AND t.supervision_fenced = 0
+               AND t.promoted_goal_id IS NULL
+               AND COALESCE(t.updated_at, t.created_at) <= ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM steward_replan_escalations e
+                 WHERE e.task_id = t.id AND e.trigger_kind = 'dependency_stalled' AND e.resolved_at IS NULL
+               )
+             LIMIT 1`,
+          )
+          .get(cutoffIso)
+      : db
+          .prepare(
+            `SELECT id FROM steward_tasks
+             WHERE status = 'queued_workspace' AND COALESCE(updated_at, created_at) <= ? LIMIT 1`,
+          )
+          .get(cutoffIso);
+    if (dueQueuedStall) return null;
+
+    if (hasEscalationsTable) {
+      const deferredReplan = db
+        .prepare(
+          `SELECT 1 FROM steward_replan_escalations
+           WHERE core_bridge_status = 'deferred_offline' AND goal_id IS NOT NULL AND resolved_at IS NULL LIMIT 1`,
+        )
+        .get();
+      if (deferredReplan && this.opts.replanBridge?.isEnabled()) return null;
+    }
+
+    const evRow = db.prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq, COUNT(*) AS cnt FROM events`).get() as {
+      max_seq: number;
+      cnt: number;
+    };
+    const supRows = db
+      .prepare(
+        `SELECT thread_id, last_turn_id, retry_count, next_retry_at, alert_kind, alert_detail,
+                alert_dismissed_turn_id, question_turn_id, question_dismissed_turn_id, closeout_turn_id, updated_at
+         FROM steward_supervision_state ORDER BY thread_id ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    // Check if any idle closeout='blocked' task crossed dependencyStallThresholdMs.
+    for (const s of supRows) {
+      if (typeof s.closeout_turn_id === 'string' && typeof s.updated_at === 'string' && s.updated_at <= cutoffIso) {
+        const full = this.getState(String(s.thread_id));
+        if (full?.closeout_json && full.closeout_json.includes('"blocked"')) {
+          const linked = this.opts.dispatch.latestTaskForThread(String(s.thread_id));
+          const linkedSup = linked ? this.getTaskSup(linked.id) : null;
+          const alreadyTerminalReview =
+            linkedSup?.review_status === 'accepted' ||
+            linkedSup?.review_status === 'escalated' ||
+            linkedSup?.review_status === 'dismissed_by_owner';
+          if (linked && linked.status === 'idle' && !alreadyTerminalReview) {
+            const alreadyEsc =
+              hasEscalationsTable &&
+              Boolean(
+                db
+                  .prepare(
+                    `SELECT 1 FROM steward_replan_escalations
+                     WHERE task_id = ? AND trigger_kind = 'dependency_stalled' AND resolved_at IS NULL LIMIT 1`,
+                  )
+                  .get(linked.id),
+              );
+            if (!alreadyEsc) return null;
+          }
+        }
+      }
+    }
+
+    const taskSupRows = db
+      .prepare(
+        `SELECT task_id, rework_count, review_status, last_reviewed_turn_id, updated_at
+         FROM steward_task_supervision ORDER BY task_id ASC`,
+      )
+      .all();
+    const grantRows = db
+      .prepare(
+        `SELECT task_id, thread_id, allowed_actions_json, scope_revision, revoked_at, updated_at
+         FROM steward_supervision_grants ORDER BY task_id ASC`,
+      )
+      .all();
+    const policyRows = db
+      .prepare(
+        `SELECT scope_key, auto_grant, paused_reason, standing_armed_at, updated_at
+         FROM steward_loop_supervision_policy ORDER BY scope_key ASC`,
+      )
+      .all();
+    const taskRows = db
+      .prepare(
+        `SELECT id, status, thread_id, last_turn_id, supervision_fenced, promoted_goal_id, updated_at
+         FROM steward_tasks WHERE status NOT IN ('completed', 'cancelled') ORDER BY id ASC`,
+      )
+      .all();
+    const approvals = this.opts.manager
+      .listPendingApprovals()
+      .map((a) => `${a.threadId}:${a.approvalId}`)
+      .sort();
+    const inputs = this.opts.manager.inputs
+      .listPending()
+      .map((i) => `${i.threadId}:${i.inputId}`)
+      .sort();
+
+    return createHash('sha256')
+      .update(
+        JSON.stringify({
+          ev: [evRow.max_seq, evRow.cnt],
+          autoReview: this.autoReviewOnIdle,
+          threads: threads.map((t) => [t.id, t.status, t.waiting, t.updatedAt, t.doneAt ?? null, t.archivedAt ?? null]),
+          supRows,
+          taskSupRows,
+          grantRows,
+          policyRows,
+          taskRows,
+          approvals,
+          inputs,
+        }),
+      )
+      .digest('hex');
+  }
+
+  /** Detect queued_workspace or dependency-blocked tasks stalled beyond `dependencyStallThresholdMs` (0 model calls). */
+  private collectDueDependencyStalls(nowMs: number): Array<{
+    task: StewardTaskRecord;
+    stallReason: string;
+    waitedMs: number;
+    boundaryToken: string;
+  }> {
+    const db = this.opts.store.db;
+    const candidates = db
+      .prepare(
+        `SELECT id FROM steward_tasks
+         WHERE status IN ('queued_workspace', 'idle')
+           AND supervision_fenced = 0
+           AND promoted_goal_id IS NULL`,
+      )
+      .all() as Array<{ id: string }>;
+
+    const due: Array<{
+      task: StewardTaskRecord;
+      stallReason: string;
+      waitedMs: number;
+      boundaryToken: string;
+    }> = [];
+
+    for (const { id } of candidates) {
+      const task = this.opts.dispatch.getTask(id);
+      if (!task || task.supervisionFenced || task.promotedGoalId !== null) continue;
+
+      let stallReason: string | null = null;
+      let stalledSinceMs = Number.NaN;
+      let boundaryToken = '';
+
+      if (task.status === 'queued_workspace') {
+        stalledSinceMs = Date.parse(task.updatedAt || task.createdAt);
+        const occupantId = task.workspaceResolved?.queuedBehindTaskId ?? null;
+        const waitedMs = Number.isFinite(stalledSinceMs) ? nowMs - stalledSinceMs : 0;
+        if (waitedMs >= this.dependencyStallThresholdMs) {
+          stallReason = occupantId
+            ? `任务排队等待前置目录占用任务 ${occupantId} 已超过 ${Math.round(waitedMs / 60_000)} 分钟，触发依赖停滞重规划`
+            : `任务在工作区队列停滞已超过 ${Math.round(waitedMs / 60_000)} 分钟，触发依赖停滞重规划`;
+          boundaryToken = `queued_workspace:${task.createdAt}`;
+        }
+      } else if (task.status === 'idle' && task.threadId && task.lastTurnId) {
+        const taskSup = this.getTaskSup(task.id);
+        if (
+          taskSup?.review_status === 'accepted' ||
+          taskSup?.review_status === 'escalated' ||
+          taskSup?.review_status === 'dismissed_by_owner'
+        ) {
+          continue;
+        }
+        const state = this.getState(task.threadId);
+        if (state?.closeout_turn_id === task.lastTurnId && state.closeout_json) {
+          try {
+            const closeout = JSON.parse(state.closeout_json) as WorkerCloseout;
+            if (closeout.status === 'blocked' && closeout.unblock !== 'user') {
+              stalledSinceMs = Date.parse(task.settledAt ?? task.updatedAt ?? task.createdAt);
+              const waitedMs = Number.isFinite(stalledSinceMs) ? nowMs - stalledSinceMs : 0;
+              if (waitedMs >= this.dependencyStallThresholdMs) {
+                const waitingTarget = closeout.waiting ?? closeout.missing ?? '前置依赖';
+                stallReason = `任务阻塞等待依赖（${waitingTarget}）已超过 ${Math.round(waitedMs / 60_000)} 分钟，触发依赖停滞重规划`;
+                boundaryToken = `blocked_dependency:${task.lastTurnId}`;
+              }
+            }
+          } catch {
+            // Ignore malformed historical closeout JSON.
+          }
+        }
+      }
+
+      if (!stallReason || !Number.isFinite(stalledSinceMs)) continue;
+      due.push({
+        task,
+        stallReason,
+        waitedMs: Math.max(this.dependencyStallThresholdMs, nowMs - stalledSinceMs),
+        boundaryToken,
+      });
+    }
+
+    return due;
+  }
+
+  private async escalateDueDependencyStalls(
+    due: ReadonlyArray<{
+      task: StewardTaskRecord;
+      stallReason: string;
+      waitedMs: number;
+      boundaryToken: string;
+    }>,
+    result: StewardSupervisionTickResult,
+  ): Promise<void> {
+    const db = this.opts.store.db;
+    for (const { task, stallReason, waitedMs, boundaryToken } of due) {
+      let coreProposalId: string | null = null;
+      let newlyEscalated = false;
+      if (this.opts.replanBridge) {
+        const esc = await this.opts.replanBridge.escalate({
+          task,
+          triggerKind: 'dependency_stalled',
+          turnId: task.lastTurnId,
+          stalledDurationMs: waitedMs,
+          summary: stallReason,
+          boundaryToken,
+        });
+        coreProposalId = esc.record.coreProposalId;
+        newlyEscalated = !esc.deduplicated;
+        if (newlyEscalated) {
+          this.tickReplanEscalations += 1;
+        }
+      } else {
+        const prior = db
+          .prepare(
+            `SELECT 1 FROM steward_supervision_events WHERE kind = 'dependency_stalled' AND task_id = ? LIMIT 1`,
+          )
+          .get(task.id);
+        newlyEscalated = !prior;
+      }
+
+      if (!newlyEscalated) continue;
+      result.dependencyStallsDetected = (result.dependencyStallsDetected ?? 0) + 1;
+      result.escalations += 1;
+      this.logEvent('dependency_stalled', stallReason, {
+        taskId: task.id,
+        threadId: task.threadId,
+        turnId: task.lastTurnId,
+      });
+      this.notifyParent(task.id, {
+        reason: 'needs_user_escalated',
+        turnId: task.lastTurnId,
+        detail: stallReason,
+        replanNeeded: true,
+        replanTrigger: 'dependency_stalled',
+        ...(coreProposalId ? { coreProposalId } : {}),
+      });
+    }
   }
 
   private getState(threadId: string): SupervisionStateRow | null {
@@ -1922,18 +2309,37 @@ export class StewardSupervisionService {
       reviewsRun: 0,
       reworksSent: 0,
       escalations: 0,
+      unchangedShortCircuit: false,
+      threadsInspected: 0,
+      modelCalls: 0,
+      replanEscalations: 0,
+      dependencyStallsDetected: 0,
+      yardstickContradictionsDetected: 0,
     };
     if (this.disposed || this.ticking || !this.isEnabled()) return result;
     this.ticking = true;
+    this.tickModelCalls = 0;
+    this.tickReplanEscalations = 0;
+    this.tickYardstickContradictions = 0;
     const batch = new Map(this.pendingRecovery);
     try {
       const threads = this.opts.manager
         .listThreads({ archived: false })
         .filter((t) => !this.isInternalThread(t) && !this.isGoalManagedThread(t));
-      const threadMap = new Map(threads.map((t) => [t.id, t]));
+      const preRevision = this.computePortfolioRevisionWitness(threads, checkedAt, nowMs);
+      if (preRevision !== null && preRevision === this.lastCompletedTickRevision) {
+        result.unchangedShortCircuit = true;
+        return result;
+      }
+      let anyStateMutated = false;
 
-      // 0. Reconcile server-persisted standing loop supervision intents before firing retries/scans.
+      const threadMap = new Map(threads.map((t) => [t.id, t]));
+      // 0. Reconcile server-persisted standing loop supervision intents & any offline Core replan proposals.
       this.reconcileStandingLoopSupervision();
+      if (this.opts.replanBridge?.hasDeferredCoreProposals()) {
+        const reconciledCount = await this.opts.replanBridge.reconcileDeferredCoreProposals().catch(() => 0);
+        if (reconciledCount > 0) anyStateMutated = true;
+      }
 
       // Track agents currently fenced by an active auth_expired or usage_limit alert so sibling
       // threads on the same agent never fire or re-schedule retries while auth/quota is broken.
@@ -1987,6 +2393,7 @@ export class StewardSupervisionService {
           row.next_retry_at = null;
           row.updated_at = checkedAt;
           this.upsertState(row);
+          anyStateMutated = true;
           continue;
         }
         const authorizedTask = admitted.task;
@@ -2001,6 +2408,7 @@ export class StewardSupervisionService {
           row.next_retry_at = null;
           row.updated_at = checkedAt;
           this.upsertState(row);
+          anyStateMutated = true;
           continue;
         }
         // Final commit-time admission check right before dispatching the retry Turn.
@@ -2008,6 +2416,7 @@ export class StewardSupervisionService {
           row.next_retry_at = null;
           row.updated_at = checkedAt;
           this.upsertState(row);
+          anyStateMutated = true;
           continue;
         }
         try {
@@ -2085,10 +2494,11 @@ export class StewardSupervisionService {
           state.alert_detail = null;
           state.updated_at = checkedAt;
           this.upsertState(state);
+          anyStateMutated = true;
         }
 
         // 2b. Check running turns for `no_progress` tool loops.
-        if (thread.status === 'running') {
+        if (thread.status === 'running' && !turnInfo.ended) {
           if (loop && state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== 'no_progress') {
             state.last_turn_id = latestTurnId;
             state.alert_kind = 'no_progress';
@@ -2097,14 +2507,22 @@ export class StewardSupervisionService {
             state.alert_detail = loopDetail;
             state.updated_at = checkedAt;
             this.upsertState(state);
+            anyStateMutated = true;
             result.noProgressDetected += 1;
             this.logEvent('no_progress_detected', loop.summary, { threadId: thread.id, turnId: latestTurnId });
             const runningTask = this.opts.dispatch.latestTaskForThread(thread.id);
             if (runningTask && runningTask.status === 'running') {
+              const esc = await this.bridgeReplanEscalation({
+                task: runningTask,
+                triggerKind: 'no_progress_loop',
+                turnId: latestTurnId,
+                summary: loop.summary,
+              });
               this.opts.dispatch.notifyMainWake(runningTask.id, {
                 reason: 'needs_user_no_progress',
                 turnId: latestTurnId,
                 detail: loop.summary,
+                ...(esc?.coreProposalId ? { coreProposalId: esc.coreProposalId } : {}),
               });
             }
           }
@@ -2113,10 +2531,14 @@ export class StewardSupervisionService {
             state.alert_detail = loopDetail;
             state.updated_at = checkedAt;
             this.upsertState(state);
+            anyStateMutated = true;
           }
           continue;
         }
         if (!turnInfo.ended) continue;
+        // A settled turn event can precede ThreadManager's thread.status teardown by one microtask.
+        // Hold non-error idle settlement until thread.status leaves 'running' while allowing error retry scheduling immediately.
+        if (thread.status === 'running' && !turnInfo.errorMessage) continue;
 
         // 2c. Stopped turn with error: auto-retry and error takeover apply ONLY when both
         // global supervision is enabled and the bound Steward task holds an active retry grant.
@@ -2172,12 +2594,22 @@ export class StewardSupervisionService {
               const haltedSiblings = admitted.task.planId
                 ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
                 : [];
+              const replanTrigger =
+                haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'transient_retries_exhausted';
+              const esc = await this.bridgeReplanEscalation({
+                task: admitted.task,
+                triggerKind: replanTrigger,
+                turnId: latestTurnId,
+                summary: state.alert_summary,
+                haltedSiblingTaskIds: haltedSiblings,
+              });
               this.notifyParent(admitted.task.id, {
                 reason: 'failed',
                 turnId: latestTurnId,
                 detail: state.alert_summary,
                 replanNeeded: true,
-                replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'transient_retries_exhausted',
+                replanTrigger,
+                ...(esc?.coreProposalId ? { coreProposalId: esc.coreProposalId } : {}),
                 ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
               });
             }
@@ -2236,6 +2668,17 @@ export class StewardSupervisionService {
                 alertKind === 'permanent_error' && admitted.task.planId
                   ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
                   : [];
+              const permTrigger = haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error';
+              const esc =
+                alertKind === 'permanent_error'
+                  ? await this.bridgeReplanEscalation({
+                      task: admitted.task,
+                      triggerKind: permTrigger,
+                      turnId: latestTurnId,
+                      summary: state.alert_summary,
+                      haltedSiblingTaskIds: haltedSiblings,
+                    })
+                  : null;
               this.notifyParent(admitted.task.id, {
                 reason: 'failed',
                 turnId: latestTurnId,
@@ -2243,7 +2686,8 @@ export class StewardSupervisionService {
                 replanNeeded: alertKind === 'permanent_error',
                 ...(alertKind === 'permanent_error'
                   ? {
-                      replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error',
+                      replanTrigger: permTrigger,
+                      ...(esc?.coreProposalId ? { coreProposalId: esc.coreProposalId } : {}),
                       ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
                     }
                   : {}),
@@ -2314,6 +2758,7 @@ export class StewardSupervisionService {
         if (dirty) {
           state.updated_at = checkedAt;
           this.upsertState(state);
+          anyStateMutated = true;
         }
 
         if (detectedQuestion) {
@@ -2361,6 +2806,30 @@ export class StewardSupervisionService {
         }
       }
 
+      // 3. Detect dependency-stalled queued_workspace or blocked tasks (0 model calls; zero await when none are due).
+      const dueStalls = this.collectDueDependencyStalls(nowMs);
+      if (dueStalls.length > 0) {
+        await this.escalateDueDependencyStalls(dueStalls, result);
+      }
+
+      result.threadsInspected = threads.length;
+      result.modelCalls = this.tickModelCalls;
+      result.replanEscalations = this.tickReplanEscalations;
+      result.yardstickContradictionsDetected = this.tickYardstickContradictions;
+
+      const tickWasQuiescent =
+        !anyStateMutated &&
+        result.retriesTriggered === 0 &&
+        result.retriesScheduled === 0 &&
+        result.noProgressDetected === 0 &&
+        result.questionsDetected === 0 &&
+        result.closeoutsParsed === 0 &&
+        result.reviewsRun === 0 &&
+        result.reworksSent === 0 &&
+        result.escalations === 0 &&
+        (result.dependencyStallsDetected ?? 0) === 0;
+      this.lastCompletedTickRevision = tickWasQuiescent ? preRevision : null;
+
       return result;
     } finally {
       this.ticking = false;
@@ -2371,6 +2840,8 @@ export class StewardSupervisionService {
         const task = this.opts.dispatch.getTask(taskId);
         const state = task?.threadId && task.status === 'failed' ? this.getState(task.threadId) : null;
         if (state?.last_turn_id === turnId && state.next_retry_at) continue;
+        const liveThread = task?.threadId ? this.opts.store.getThread(task.threadId) : null;
+        if (liveThread?.status === 'running') continue;
         this.releaseRecovery(taskId, turnId);
       }
     }
@@ -2439,12 +2910,97 @@ export class StewardSupervisionService {
     replyText: string, closeout: WorkerCloseout | null, gitEvidence: string | null,
   ) {
     const threadId = task.threadId;
-    const review = threadId && await this.opts.independentReviewer?.({
-      task, threadId, turnId: latestTurnId, replyText, closeout, gitEvidence, round,
-    });
-    if (!review) return { ...this.ruleReviewTask(replyText, closeout), reviewerThreadId: null };
+    let review: IndependentReviewResponse | null = null;
+    let anchorCaptureId: string | null = null;
+
+    if (threadId && this.opts.independentReviewer) {
+      this.tickModelCalls += 1;
+      if (this.anchorResetReviews && this.opts.anchors) {
+        const systemAnchorPrompt = [
+          'You are LoopX Steward Background Independent Reviewer (`steward.background`).',
+          'Evaluate ONLY the current round worker evidence against `doneWhen` in strict read-only mode.',
+          `Allowed supervisor tools: ${STEWARD_BACKGROUND_PRUNED_TOOLS.join(', ')}. Never invoke broad mutation or shell tools.`,
+        ].join('\n');
+        const scopeKey = `steward.background.review.${task.promotedGoalId ?? task.returnRoute?.goalId ?? 'local'}`;
+        const anchored = await this.opts.anchors.runAnchoredRound({
+          scopeKey,
+          agentId: task.agent,
+          modelId: task.model,
+          systemAnchorPrompt,
+          allowedTools: STEWARD_BACKGROUND_PRUNED_TOOLS,
+          batchState: {
+            taskId: task.id,
+            title: task.title,
+            round,
+            doneWhen: task.doneWhen,
+            closeout,
+            replyText,
+            gitEvidence,
+          },
+          captureScope: {
+            sourceKind: 'steward_review',
+            sourceId: `${task.id}:r${round}`,
+            goalId: task.promotedGoalId ?? task.returnRoute?.goalId ?? null,
+            goalInstanceId: task.returnRoute?.goalInstanceId ?? null,
+            parentThreadId: task.returnRoute?.parentThreadId ?? task.returnRoute?.originId ?? null,
+          },
+          execute: async (roundPrompt, meta) => {
+            const r = await this.opts.independentReviewer!({
+              task,
+              threadId,
+              turnId: latestTurnId,
+              replyText,
+              closeout,
+              gitEvidence,
+              round,
+              anchorPrompt: roundPrompt,
+              anchorId: meta.anchorId,
+              captureId: meta.captureId,
+            });
+            return {
+              result: r,
+              uncachedInputTokens: r?.uncachedInputTokens ?? null,
+              anchorThreadId: r?.reviewerThreadId ?? undefined,
+            };
+          },
+        });
+        review = anchored.result;
+        anchorCaptureId = anchored.captureId;
+      } else {
+        review = await this.opts.independentReviewer({
+          task,
+          threadId,
+          turnId: latestTurnId,
+          replyText,
+          closeout,
+          gitEvidence,
+          round,
+        });
+      }
+    }
+
+    if (!review) {
+      return {
+        ...this.ruleReviewTask(replyText, closeout),
+        reviewerThreadId: null,
+        yardstickContradicted: Boolean(closeout?.counterevidence),
+        captureId: anchorCaptureId,
+      };
+    }
 
     const findings = [...(review.findings ?? [])];
+    if (
+      (review.yardstickContradicted || closeout?.counterevidence) &&
+      !findings.some((f) => f.severity === 'blocking' && this.isYardstickContradictionCriterion(f.criterion))
+    ) {
+      findings.push({
+        severity: 'blocking',
+        criterion: 'yardstick_contradicted',
+        detail: closeout?.counterevidence
+          ? `标尺/假设反证：${closeout.counterevidence}`
+          : review.summary.trim() || '独立评审确认当前方案与目标标尺/假设存在反证',
+      });
+    }
     const tag = review.rawReviewText ? parseReviewFindingsTag(review.rawReviewText) : null;
     if (tag && tag.blocking > 0 && !findings.some(f => f.severity === 'blocking')) {
       findings.push({
@@ -2453,10 +3009,23 @@ export class StewardSupervisionService {
         detail: `独立 Reviewer 报告 ${tag.blocking} 项阻塞问题（共 ${tag.count} 项）`,
       });
     }
+    const yardstickContradicted =
+      review.yardstickContradicted === true ||
+      Boolean(closeout?.counterevidence) ||
+      findings.some((f) => f.severity === 'blocking' && this.isYardstickContradictionCriterion(f.criterion));
     const verdict: IndependentReviewResponse['verdict'] =
-      review.verdict === 'rework' || (tag !== null && tag.blocking > 0) ? 'rework' : 'accepted';
+      review.verdict === 'rework' || yardstickContradicted || (tag !== null && tag.blocking > 0)
+        ? 'rework'
+        : 'accepted';
     const summary = review.summary.trim() || (verdict === 'accepted' ? '独立评审通过' : '独立评审打回');
-    return { verdict, findings, summary, reviewerThreadId: review.reviewerThreadId ?? null };
+    return {
+      verdict,
+      findings,
+      summary,
+      reviewerThreadId: review.reviewerThreadId ?? null,
+      yardstickContradicted,
+      captureId: anchorCaptureId,
+    };
   }
 
   private async runTaskReview(
@@ -2485,13 +3054,22 @@ export class StewardSupervisionService {
     const closeout = replyText ? parseWorkerCloseout(replyText) : null;
     // Batch owner acceptance has no independent git verifier: retain closeout as agent_reported.
     const gitEvidence = opts.ownerBatch ? null : await this.collectReadonlyGitEvidence(task.resolvedCwd);
+    const explicitFindings = [...(opts.findings ?? [])];
+    const explicitYardstick =
+      Boolean(closeout?.counterevidence) ||
+      explicitFindings.some((f) => f.severity === 'blocking' && this.isYardstickContradictionCriterion(f.criterion));
     const evidence = opts.verdict ? {
       verdict: opts.verdict,
-      findings: [...(opts.findings ?? [])],
+      findings: explicitFindings,
       summary: opts.summary?.trim() || (opts.verdict === 'accepted' ? '验收通过' : '评审发现未满足项，需返工'),
       reviewerThreadId: null,
+      yardstickContradicted: explicitYardstick,
+      captureId: null as string | null,
     } : await this.assessWorkerReport(task, latestTurnId, round, replyText, closeout, gitEvidence);
     const { findings, reviewerThreadId } = evidence;
+    const yardstickContradicted =
+      evidence.yardstickContradicted ||
+      findings.some((f) => f.severity === 'blocking' && this.isYardstickContradictionCriterion(f.criterion));
     let verdict: StewardTaskReviewRecord['verdict'] = evidence.verdict;
     let summary = evidence.summary;
     const blockingFindings = findings.filter((f) => f.severity === 'blocking');
@@ -2594,12 +3172,30 @@ export class StewardSupervisionService {
     let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
       if (task.readonly) throw new HttpError(409, 'readonly_task');
-      if (opts.forceEscalate || round > MAX_REVIEW_REWORK_ROUNDS || !threadId) {
+      const goalBound = this.isGoalBoundForReplan(task);
+      const maxReworksBeforeEscalate = goalBound
+        ? Math.max(0, this.goalReplanRejectionThreshold - 1)
+        : MAX_REVIEW_REWORK_ROUNDS;
+      if (yardstickContradicted || opts.forceEscalate || round > maxReworksBeforeEscalate || !threadId) {
         verdict = 'escalated';
         sup.review_status = 'escalated';
         sup.escalated_at = nowIso;
         sup.last_reviewed_turn_id = latestTurnId;
-        sup.last_summary = summary || `已自动打回 ${sup.rework_count} 轮仍未满足验收标准，请老板拍板`;
+        const replanTrigger: MainWakeReplanTrigger = yardstickContradicted
+          ? 'yardstick_contradicted'
+          : goalBound
+            ? 'consecutive_rejections'
+            : 'review_rework_exhausted';
+        if (yardstickContradicted) {
+          this.tickYardstickContradictions += 1;
+        }
+        sup.last_summary =
+          summary ||
+          (yardstickContradicted
+            ? '检测到目标标尺/假设反证，已停止原样重试并升级重规划'
+            : goalBound
+              ? `连续 ${round} 次验收未通过，停止盲目重试并触发 Vision/Replan`
+              : `已自动打回 ${sup.rework_count} 轮仍未满足验收标准，请老板拍板`);
         sup.last_findings_json = JSON.stringify(findings);
         sup.updated_at = nowIso;
         this.upsertTaskSup(sup);
@@ -2608,11 +3204,30 @@ export class StewardSupervisionService {
           threadId,
           turnId: latestTurnId,
         });
+        const haltedSiblings =
+          yardstickContradicted && task.planId
+            ? this.opts.dispatch.tripPlanStopLoss(task.planId, task.id, sup.last_summary)
+            : [];
+        const esc = await this.bridgeReplanEscalation({
+          task,
+          triggerKind: replanTrigger,
+          turnId: latestTurnId,
+          rejectionCount: round,
+          summary: sup.last_summary,
+          findings,
+          counterevidence: closeout?.counterevidence ?? null,
+          haltedSiblingTaskIds: haltedSiblings,
+          captureId: evidence.captureId ?? null,
+        });
         this.notifyParent(task.id, {
           reason: 'needs_user_escalated',
           turnId: latestTurnId,
           reviewSummary: sup.last_summary,
           findings,
+          replanNeeded: true,
+          replanTrigger,
+          ...(esc?.coreProposalId ? { coreProposalId: esc.coreProposalId } : {}),
+          ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
         });
       } else {
         const reworkPrompt = this.buildReworkMessage(task, round, findings, summary);
@@ -2832,6 +3447,13 @@ export class StewardSupervisionService {
       });
     }
     if (closeout) {
+      if (closeout.counterevidence) {
+        findings.push({
+          severity: 'blocking',
+          criterion: 'yardstick_contradicted',
+          detail: `标尺/假设反证：${closeout.counterevidence}`,
+        });
+      }
       if (closeout.status !== 'done') {
         findings.push({
           severity: 'blocking',

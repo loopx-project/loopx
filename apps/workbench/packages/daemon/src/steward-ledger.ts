@@ -10,6 +10,16 @@ import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import { GramExclusionIndex, sha256Text } from './gram-exclusion-index.js';
 import { StewardBudgetGuard } from './steward-budget-guard.js';
+import {
+  StewardBackgroundAnchorManager,
+  StewardContextCaptureStore,
+  StewardDeltaDeliveryTracker,
+  type StewardContextDeliveryConfig,
+} from './steward-context-delivery.js';
+import {
+  StewardReplanBridge,
+  type StewardReplanBridgeDeps,
+} from './steward-replan-bridge.js';
 import type { ExternalSession, LocalSessions } from './local-sessions.js';
 import type { Store } from './store.js';
 import { StewardEscalationService } from './steward-escalation.js';
@@ -224,7 +234,23 @@ export interface StewardLedgerDeps {
   wakeStartedAtMs?: number;
   maxWakeStaleAgeMs?: number;
   feishuBridge?: StewardReplyRecoveryDeps['feishuBridge'];
-  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
+  contextDelivery?: Partial<StewardContextDeliveryConfig>;
+  replanBridge?: Partial<Pick<StewardReplanBridgeDeps, 'enabled' | 'now' | 'previewCoreAction'>>;
+  supervision?: Partial<
+    Pick<
+      StewardSupervisionOptions,
+      | 'intervalMs'
+      | 'enabled'
+      | 'startTimer'
+      | 'autoReviewOnIdle'
+      | 'noProgressThreshold'
+      | 'goalReplanRejectionThreshold'
+      | 'dependencyStallThresholdMs'
+      | 'anchorResetReviews'
+      | 'now'
+      | 'independentReviewer'
+    >
+  >;
 }
 
 export interface StewardLedgerReadOptions {
@@ -434,6 +460,10 @@ interface SearchableThreadDoc {
 export class StewardLedgerService {
   readonly gramIndex: GramExclusionIndex;
   readonly budget: StewardBudgetGuard;
+  readonly captures: StewardContextCaptureStore;
+  readonly deltaTracker: StewardDeltaDeliveryTracker;
+  readonly anchors: StewardBackgroundAnchorManager;
+  readonly replanBridge: StewardReplanBridge;
   readonly dispatch: StewardDispatchService;
   readonly escalations: StewardEscalationService;
   readonly supervision: StewardSupervisionService;
@@ -463,11 +493,31 @@ export class StewardLedgerService {
     this.defaultCoreUrl = deps.coreUrl !== undefined ? deps.coreUrl : (deps.loopx?.coreEndpoint ?? null);
     this.gramIndex = new GramExclusionIndex(deps.dataDir);
     this.budget = new StewardBudgetGuard(deps.store);
+    this.captures = new StewardContextCaptureStore(deps.dataDir, {
+      defaultPageBytes: deps.contextDelivery?.defaultPageBytes,
+    });
+    this.deltaTracker = new StewardDeltaDeliveryTracker();
+    this.anchors = new StewardBackgroundAnchorManager({
+      store: deps.store,
+      manager: deps.manager,
+      captures: this.captures,
+      now: deps.supervision?.now,
+    });
+    this.replanBridge = new StewardReplanBridge({
+      store: deps.store,
+      loopx: deps.loopx,
+      coreUrl: this.defaultCoreUrl,
+      ...deps.replanBridge,
+    });
     this.dispatch = new StewardDispatchService({
       store: deps.store,
       manager: deps.manager,
       adapters: deps.adapters,
       loopx: deps.loopx,
+      captures: this.captures,
+      deltaTracker: this.deltaTracker,
+      deliveryConfig: deps.contextDelivery,
+      replanBridge: this.replanBridge,
       wakeEnabled: deps.wakeEnabled,
       wakeDebounceMs: deps.wakeDebounceMs,
       wakeNow: deps.wakeNow,
@@ -479,6 +529,9 @@ export class StewardLedgerService {
       manager: deps.manager,
       dispatch: this.dispatch,
       dataDir: deps.dataDir,
+      captures: this.captures,
+      anchors: this.anchors,
+      replanBridge: this.replanBridge,
       ...deps.supervision,
     });
     this.dispatch.setProjectMemoryProvider((projectRoot) => this.supervision.memory.formatPromptContext(projectRoot));
@@ -1810,7 +1863,13 @@ export class StewardLedgerService {
  * Enforces caller-credential ACL (`403 unauthorized_caller_role` to workers).
  */
 export function stewardServer(service: StewardLedgerService): Server {
-  const MAIN_ALLOWED_METHODS = new Set(['steward_task_list', 'steward_surface', 'steward_session_retrieve']);
+  const MAIN_ALLOWED_METHODS = new Set([
+    'steward_task_list',
+    'steward_surface',
+    'steward_session_retrieve',
+    'steward_context_read',
+    'steward_replan_list',
+  ]);
   return createServer(async (req, res) => {
     try {
       const caller = service.verifyCaller(req.headers.authorization);
@@ -2169,6 +2228,65 @@ export function stewardServer(service: StewardLedgerService): Server {
           if (!service.budget.hasThread(threadId)) throw new HttpError(404, `thread not found: ${threadId}`);
           result = service.budget.inspectThread(threadId);
         }
+      } else if (method === 'steward_context_read') {
+        const captureId = String(params.captureId ?? params.capture_id ?? '').trim();
+        if (!captureId) throw new HttpError(400, 'capture_id_required');
+        const expectedSha256 =
+          typeof (params.sha256 ?? params.captureSha256 ?? params.capture_sha256) === 'string'
+            ? String(params.sha256 ?? params.captureSha256 ?? params.capture_sha256)
+            : null;
+        const rawSelect = params.select;
+        const select = Array.isArray(rawSelect)
+          ? rawSelect.filter((s): s is string => typeof s === 'string')
+          : typeof rawSelect === 'string' && rawSelect.trim()
+            ? [rawSelect.trim()]
+            : null;
+        result = service.captures.readCapture({
+          captureId,
+          expectedSha256,
+          select,
+          offset: typeof params.offset === 'number' ? params.offset : undefined,
+          pageBytes:
+            typeof (params.pageBytes ?? params.page_bytes) === 'number'
+              ? Number(params.pageBytes ?? params.page_bytes)
+              : undefined,
+          callerScope:
+            caller.role === 'main_conversation'
+              ? {
+                  role: 'main_conversation',
+                  threadId: caller.threadId,
+                  goalId: mainBinding!.goalId,
+                  goalInstanceId: mainBinding!.goalInstanceId ?? null,
+                }
+              : { role: 'supervisor' },
+        });
+      } else if (method === 'steward_replan_list') {
+        result = {
+          escalations: service.replanBridge.listEscalations({
+            goalId:
+              caller.role === 'main_conversation'
+                ? mainBinding!.goalId
+                : typeof (params.goalId ?? params.goal_id) === 'string'
+                  ? String(params.goalId ?? params.goal_id)
+                  : null,
+            parentThreadId:
+              caller.role === 'main_conversation'
+                ? caller.threadId
+                : typeof (params.parentThreadId ?? params.parent_thread_id) === 'string'
+                  ? String(params.parentThreadId ?? params.parent_thread_id)
+                  : null,
+            taskId:
+              typeof (params.taskId ?? params.task_id) === 'string' ? String(params.taskId ?? params.task_id) : null,
+            unresolvedOnly: (params.unresolvedOnly ?? params.unresolved_only) === true,
+            limit: typeof params.limit === 'number' ? params.limit : undefined,
+          }),
+        };
+      } else if (method === 'steward_anchor_list') {
+        result = { anchors: service.anchors.listAnchors() };
+      } else if (method === 'steward_anchor_reset') {
+        const scopeKey = String(params.scopeKey ?? params.scope_key ?? '').trim();
+        if (!scopeKey) throw new HttpError(400, 'scope_key_required');
+        result = { scopeKey, reset: service.anchors.resetAnchor(scopeKey) };
       } else {
         throw new HttpError(400, `unsupported_steward_method:${method}`);
       }
