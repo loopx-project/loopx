@@ -973,3 +973,65 @@ def test_attach_goal_projections_use_o1_batch_rpc_across_many_goals(monkeypatch)
             assert projected["acceptance_observation"]["goal_id"] == f"goal-{index}"
             assert projected["artifact_lifecycle"]["goal_id"] == f"goal-{index}"
             assert projected["artifact_lifecycle"]["lifecycle_phase"] == "qualifying"
+
+
+def test_lifecycle_projection_delivery_outcome_enum_and_string_parity():
+    from loopx.control_plane.goals.artifact_lifecycle import (
+        attach_goal_artifact_lifecycle_projections,
+        build_goal_artifact_lifecycle_projection,
+    )
+    from loopx.control_plane.work_items.delivery_outcome import DeliveryOutcome
+
+    expected_phase = {
+        DeliveryOutcome.SURFACE_ONLY: "starting",
+        DeliveryOutcome.OUTCOME_GAP: "qualifying",
+        DeliveryOutcome.OUTCOME_PROGRESS: "closing",
+        DeliveryOutcome.PRIMARY_GOAL_OUTCOME: "closing",
+    }
+
+    for member in DeliveryOutcome:
+        single_enum = build_goal_artifact_lifecycle_projection(
+            goal_id="demo",
+            goal={"status": "active"},
+            user_todo_summary={"gate_open_items": []},
+            agent_todo_summary={"open_count": 0},
+            run_history={"latest_runs": [{"run_id": "run-1", "delivery_outcome": member}]},
+        )
+        single_str = build_goal_artifact_lifecycle_projection(
+            goal_id="demo",
+            goal={"status": "active"},
+            user_todo_summary={"gate_open_items": []},
+            agent_todo_summary={"open_count": 0},
+            run_history={"latest_runs": [{"run_id": "run-1", "delivery_outcome": member.value}]},
+        )
+        assert single_enum == single_str
+        assert single_enum["lifecycle_phase"] == expected_phase[member]
+
+    # Batch parity across every DeliveryOutcome member vs its string value.
+    enum_payload = {
+        "run_history": {"goals": [{"id": f"g-{m.value}", "latest_runs": []} for m in DeliveryOutcome]},
+        "attention_queue": {
+            "items": [
+                {"goal_id": f"g-{m.value}", "agent_todos": {"open_count": 0}, "user_todos": {"gate_open_items": []}}
+                for m in DeliveryOutcome
+            ]
+        },
+    }
+    str_payload = copy.deepcopy(enum_payload)
+    enum_history = {
+        "goals": [
+            {"id": f"g-{m.value}", "status": "active", "latest_runs": [{"run_id": "run-1", "delivery_outcome": m}]}
+            for m in DeliveryOutcome
+        ]
+    }
+    str_history = {
+        "goals": [
+            {"id": f"g-{m.value}", "status": "active", "latest_runs": [{"run_id": "run-1", "delivery_outcome": m.value}]}
+            for m in DeliveryOutcome
+        ]
+    }
+    attach_goal_artifact_lifecycle_projections(enum_payload, history=enum_history)
+    attach_goal_artifact_lifecycle_projections(str_payload, history=str_history)
+    assert enum_payload == str_payload
+    for member, projected in zip(DeliveryOutcome, enum_payload["run_history"]["goals"], strict=True):
+        assert projected["artifact_lifecycle"]["lifecycle_phase"] == expected_phase[member]
