@@ -294,6 +294,27 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
   const cwdMismatch = Object.assign(new Error("cwd"), { name: "ResumeCwdError" });
   assert.equal(normalizeOarError(cwdMismatch).code, "oar_resume_cwd_mismatch");
 
+  const realOtherCwd = Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "other_cwd",
+  });
+  assert.equal(normalizeOarError(realOtherCwd).code, "oar_resume_cwd_mismatch");
+
+  const unlistedCwd = Object.assign(new Error("unlisted"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "not_listed",
+  });
+  assert.equal(normalizeOarError(unlistedCwd).code, "oar_resume_cwd_unlisted");
+
+  const unverifiedCwd = Object.assign(new Error("unverified"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "listing_unavailable",
+  });
+  assert.equal(normalizeOarError(unverifiedCwd).code, "oar_resume_cwd_unverified");
+
   const unsupported = Object.assign(new Error("nope"), { name: "UnsupportedOptionError", option: "fork" });
   assert.equal(normalizeOarError(unsupported).code, "oar_unsupported_session_option");
 

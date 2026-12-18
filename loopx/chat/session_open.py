@@ -243,25 +243,60 @@ class ManagedSessionConflict(ValueError):
     """The observed empty member directory is no longer current."""
 
 
-def _is_oar_worktree_directory_mismatch(
-    exc: BaseException, *, session: Mapping[str, Any], work_dir: Path,
-) -> bool:
-    """Return true when a directory-bound OAR thread from the canonical workspace is resumed in its managed worktree."""
-    registered = session.get("managed_workspace_path")
-    if not session.get("managed_worktree") or not isinstance(registered, str) or not registered:
+def _has_unprompted_oar_thread(store: ChatSessionStore, session: Mapping[str, Any]) -> bool:
+    """Return true when the current OAR thread has never executed a model turn."""
+    session_id = session.get("session_id")
+    current_thread = session.get("upstream_thread_id")
+    if not isinstance(session_id, str) or not session_id or not isinstance(current_thread, str) or not current_thread:
         return False
+    if session.get("handoff_acknowledged_thread_id") == current_thread:
+        return False
+    history = session.get("upstream_context_history") or []
+    last_cutover = history[-1] if isinstance(history, list) and history and isinstance(history[-1], Mapping) else None
+    cutover_at = last_cutover.get("handoff_at") if isinstance(last_cutover, Mapping) else None
+    turns_dir = store._session_dir(session_id) / "turns"
     try:
-        canonical = Path(registered).resolve()
-        target = work_dir.resolve()
+        turn_files = list(turns_dir.glob("*.json")) if turns_dir.is_dir() else []
     except OSError:
         return False
-    if canonical == target:
+    for turn_file in turn_files:
+        turn = store.load_turn(session_id, turn_file.stem)
+        if not isinstance(turn, Mapping):
+            continue
+        created_at = turn.get("created_at")
+        if isinstance(cutover_at, str) and cutover_at and isinstance(created_at, str) and created_at < cutover_at:
+            continue
+        if int(turn.get("delta_count") or 0) > 0:
+            return False
+        if turn.get("origin") != "native_loopx" and turn.get("status") == "completed":
+            return False
+        response = turn.get("response")
+        native_loopx = response.get("native_loopx") if isinstance(response, Mapping) else None
+        if isinstance(native_loopx, Mapping) and native_loopx.get("status") == "committed":
+            return False
+    return True
+
+
+def _should_rotate_oar_resume_thread(
+    exc: BaseException, *, store: ChatSessionStore, session: Mapping[str, Any], work_dir: Path,
+) -> bool:
+    """Return true when typed OAR resume refusal requires rotating to a fresh directory-bound thread."""
+    from ..hosts.oar_client import OarHostError
+
+    cause = exc.__cause__
+    if not isinstance(cause, OarHostError):
         return False
-    detail = f"{exc} {exc.__cause__ or ''}"
-    return (
-        f"lives in {canonical} and this runtime resumes it only there" in detail
-        and str(target) in detail
-    )
+    if cause.code == "oar_resume_cwd_mismatch":
+        registered = session.get("managed_workspace_path")
+        if not session.get("managed_worktree") or not isinstance(registered, str) or not registered:
+            return False
+        try:
+            return Path(registered).resolve() != work_dir.resolve()
+        except OSError:
+            return False
+    if cause.code == "oar_resume_cwd_unlisted":
+        return _has_unprompted_oar_thread(store, session)
+    return False
 
 
 def _unreadable_receiver(_path: Path, error: Exception) -> None:
@@ -1411,7 +1446,9 @@ class ChatSessionLifecycleMixin:
                 if not (
                     resume_unrestricted_oar
                     and native_resume is not None
-                    and _is_oar_worktree_directory_mismatch(exc, session=session, work_dir=work_dir)
+                    and _should_rotate_oar_resume_thread(
+                        exc, store=self.store, session=session, work_dir=work_dir,
+                    )
                 ):
                     raise
                 adapter = self._start_adapter(**start_kwargs, resume_thread_id=None)

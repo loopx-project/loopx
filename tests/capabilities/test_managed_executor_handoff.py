@@ -498,11 +498,18 @@ def test_oar_managed_worktree_bind_and_resume_rotate_directory_bound_thread(stew
         cwd = str(Path(params["cwd"]).resolve())
         resumed_id = params.get("resume")
         if resumed_id:
+            if resumed_id not in thread_dirs:
+                raise OarHostError(
+                    "oar_resume_cwd_unlisted",
+                    f"cannot confirm the saved directory of session {resumed_id}; this runtime resumes in its saved directory, so open a new session instead",
+                    failure_kind="session_missing",
+                )
             bound_dir = thread_dirs.get(resumed_id)
             if bound_dir and bound_dir != cwd:
                 raise OarHostError(
-                    "invalid_request",
-                    f"session {resumed_id} lives in {bound_dir} and this runtime resumes it only there; the resume names {cwd}",
+                    "oar_resume_cwd_mismatch",
+                    f"session {resumed_id} lives in {bound_dir} and this runtime resumes it only there",
+                    failure_kind="session_missing",
                 )
             opened = orig_open(params, timeout=timeout)
             opened["native_session_id"] = resumed_id
@@ -571,3 +578,31 @@ def test_oar_managed_worktree_bind_and_resume_rotate_directory_bound_thread(stew
     assert healed_row["handoff_acknowledged_thread_id"] == "agy-thread-3"
     assert healed_row["last_error_code"] is None
     assert healed_row["upstream_context_history"][-1]["thread_id"] == initial_thread
+
+    # Unprompted OAR thread omitted from native session/list rotates cleanly without losing replan obligation.
+    runtime.adapters.pop(oar_sid).close_session()
+    thread_dirs.pop("agy-thread-3", None)
+    store.update_session(
+        oar_sid,
+        handoff_acknowledged_thread_id=None,
+        handoff_replan_required=True,
+        last_error_code="resume_failed",
+    )
+    unlisted_healed = runtime._ensure_adapter(
+        store.load_session(oar_sid), work_dir=worktree, objective="Review queue",
+    )
+    unlisted_row = store.load_session(oar_sid)
+    assert unlisted_row["upstream_thread_id"] == unlisted_healed.upstream_thread_id == "agy-thread-4"
+    assert unlisted_row["handoff_replan_required"] is True
+    assert unlisted_row["handoff_acknowledged_thread_id"] is None
+    assert unlisted_row["last_error_code"] is None
+
+    # Negative case: a thread that already committed a replan must fail closed if unlisted.
+    runtime.adapters.pop(oar_sid).close_session()
+    thread_dirs.pop("agy-thread-4", None)
+    store.update_session(oar_sid, handoff_acknowledged_thread_id="agy-thread-4", handoff_replan_required=False)
+    from loopx.chat_agent import CodexChatAgentError
+
+    with pytest.raises(CodexChatAgentError) as exc_info:
+        runtime._ensure_adapter(store.load_session(oar_sid), work_dir=worktree, objective="Review queue")
+    assert exc_info.value.error_code == "resume_failed"
