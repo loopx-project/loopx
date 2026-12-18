@@ -45,12 +45,14 @@ def _github_repo_slug(task_repository: object) -> str | None:
 
 
 def _signal_scope_uses_stalled_age(signal_scope: Mapping[str, object] | None) -> bool:
-    """Return True when signal_scope filters PRs by positive min_stalled_hours."""
+    """Request complete comment evidence for either normalized age filter."""
     if not isinstance(signal_scope, Mapping):
         return False
     pr_filter = signal_scope.get("pr_filter")
     if not isinstance(pr_filter, Mapping):
         return False
+    if isinstance(pr_filter.get("min_stalled_hours_by_verdict"), Mapping):
+        return True
     min_stalled_hours = pr_filter.get("min_stalled_hours")
     return (
         isinstance(min_stalled_hours, (int, float))
