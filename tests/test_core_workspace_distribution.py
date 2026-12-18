@@ -104,6 +104,12 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
             "loopx/capabilities/native_chat/steward_reports.py",
             "loopx/capabilities/native_chat/session_calendar_tasks.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
+            "loopx/presentation/codex_attached_api.py",
+            "loopx/presentation/configuration_api.py",
+            "loopx/presentation/explore_results_api.py",
+            "loopx/presentation/goal_amendment_api.py",
+            "loopx/presentation/goal_direction_api.py",
+            "loopx/presentation/request_control_api.py",
             "loopx/extensions/lark/steward_reports.py",
         } <= set(workspace_zip.namelist())
         assert "loopx/cli.py" not in workspace_zip.namelist()
@@ -390,6 +396,20 @@ assert u.find_spec("loopx.cli") is None
 with contextlib.redirect_stdout(io.StringIO()):
     assert main(["--help"]) == 0
     assert main(["commands", "--format", "json"]) == 0
+from loopx.cli_runtime import inspect_workspace_distribution
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+# A stale Core file cannot stand in for an adapter omitted by Workspace.
+record = next(path.locate() for path in owner.files if path.name == "RECORD")
+original = record.read_bytes()
+try:
+    record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
+                                if not line.startswith(b"loopx/presentation/configuration_api.py,")))
+    partial = inspect_workspace_distribution(builtin_cli_present=False)
+    assert not partial["ready"] and "loopx.presentation.configuration_api" in partial["unowned_modules"]
+finally:
+    record.write_bytes(original)
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+assert "loopx.presentation.configuration_api" not in sys.modules
 assert "loopx.chat" not in sys.modules
 assert "loopx.chat_server" not in sys.modules
 assert "loopx.chat_store" not in sys.modules
