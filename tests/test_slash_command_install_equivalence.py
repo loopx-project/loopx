@@ -70,6 +70,11 @@ def _load_baseline_module(
             "`--conversation-id`; if already bound on macOS without a loaded "
             "`com.loopx.agy-watchdog.*` LaunchAgent, rerun that `bind-agent-thread` command immediately; do not create",
         )
+        # Ark Managed Agent was retired from main and archived on archive/ark-managed-agent-20261218.
+        .replace(
+            ", kiro-cli, deepseek-harness, or ark-managed-agent).",
+            ", kiro-cli, or deepseek-harness).",
+        )
         if source_override is None
         else source
     )
@@ -208,7 +213,6 @@ def test_host_command_and_entry_skill_rendering_equivalence(tmp_path: Path) -> N
         entry_results: list[object] = []
         for host in (
             None,
-            "ark-managed-agent",
             "deepseek-harness-native",
         ):
             skills_dir = root / f"skills_{host or 'default'}"

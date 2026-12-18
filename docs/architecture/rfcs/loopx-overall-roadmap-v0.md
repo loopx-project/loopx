@@ -1177,8 +1177,9 @@ This advances R3's local entrypoint without closing R2/G1 or new Lark qualificat
 - **Exit:** 2–3 workers, one dependency, one failure and one direction correction; Agents select and revise delegation without manual phase input or result forwarding. Inspect through packaged frontend and independent CLI readback. An authorized Lark entry reads the corresponding audience-visible feedback. Untested Lark remains explicitly unqualified.
 - **Rollback:** stop new admission, drain accepted work and retain bindings/receipts; attached fallback cannot be used to simulate availability.
 
-**Optional mixed-team Turn slice.** The [Ark adapter](../../../packages/loopx-ark-turn/README.md)
-uses the existing generic-cli Turn boundary alongside DSH. The
+**Optional mixed-team Turn slice (Ark adapter archived).** The historical Ark
+adapter (retired from `main` and preserved on branch `archive/ark-managed-agent-20261218`)
+used the existing generic-cli Turn boundary alongside DSH. The
 [shared local delegation interface](../../reference/local-delegation.md) now
 composes semantic peer requests/adoption/return, explicit operator execution
 bindings and the merged TS acceptance owner. It replaces demo-owned delegation;
