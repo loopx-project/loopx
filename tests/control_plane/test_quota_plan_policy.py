@@ -350,6 +350,28 @@ def test_health_blocker_preserves_unreadable_ledger_diagnostics() -> None:
     assert item["quota"]["unreadable_event_reasons"] == ["artifact_missing"]
 
 
+@pytest.mark.parametrize("contract_first", [True, False])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_contract_alert_is_separate_from_same_named_goal(contract_first: bool, blocked: bool) -> None:
+    goal_id = "loopx-contract"
+    alert = {"goal_id": goal_id, "source": "contract", "severity": "high", "status": "contract_check_failed"}
+    work = {"goal_id": goal_id, "source": "run_history", "waiting_on": "codex",
+            "severity": "action", "status": "connected_without_run",
+            "quota": {"compute": 1.0, "state": "eligible", "reason": "eligible"}}
+    payload = _status_payload(goal=_goal(goal_id), attention=work)
+    payload["ok"] = False
+    items = payload["attention_queue"]["items"]
+    items.insert(0 if contract_first else 1, alert)
+    if blocked:
+        items.append({"goal_id": goal_id, "source": "global_registry",
+                      "severity": "high", "status": "registry_conflict"})
+    plan = build_quota_plan(payload, mode="plan")
+    assert plan["ok"] is False
+    assert alert in plan["health_items"]
+    [item] = plan["groups"]["blocked_health" if blocked else "eligible"]
+    assert item["status"] == ("registry_conflict" if blocked else "connected_without_run")
+
+
 def test_high_severity_health_item_is_not_overwritten_by_later_history_item() -> None:
     goal_id = "dual-attention-goal"
     payload = {
