@@ -1,6 +1,13 @@
 import { maskSecrets as maskFeishuSecrets } from './mask-secrets.js';
 import { mergeQuestionCompanions } from './adapters/questions.js';
 import type { PermissionOption, UserQuestion } from './adapters/types.js';
+// Adaptive Card 2.0 layout primitives from vendored agent-lark-ui@0.7.0
+// (https://github.com/JustinIanAI/agent-lark-ui). See vendor/agent-lark-ui/package.json.
+import {
+  renderTableElements,
+  resolveButtonLayoutMode,
+  type TableColumnSpec,
+} from './vendor/agent-lark-ui/index.mjs';
 
 /** Hard byte budget under Feishu's ~30 KB interactive card limit. */
 export const FEISHU_CARD_MAX_BYTES = 28 * 1024;
@@ -339,6 +346,10 @@ function mdElement(content: string): Record<string, unknown> {
   return { tag: 'markdown', content: maskFeishuEmails(content) };
 }
 
+function hrElement(): Record<string, unknown> {
+  return { tag: 'hr' };
+}
+
 function noteElement(content: string): Record<string, unknown> {
   return { tag: 'markdown', content: `<font color='grey'>${maskFeishuEmails(content)}</font>` };
 }
@@ -347,12 +358,14 @@ function callbackButton(
   label: string,
   value: Record<string, string>,
   type: 'primary_filled' | 'default' | 'danger' = 'default',
+  width?: 'default' | 'fill',
 ): Record<string, unknown> {
   return {
     tag: 'button',
     text: { tag: 'plain_text', content: clipRunes(oneLine(maskFeishuEmails(label)), 40) },
     type,
     size: 'small',
+    ...(width ? { width } : {}),
     behaviors: [{ type: 'callback', value }],
   };
 }
@@ -372,10 +385,234 @@ function buttonRow(buttons: Array<Record<string, unknown>>): Record<string, unkn
   if (buttons.length === 1) return buttons[0];
   return {
     tag: 'column_set',
+    flex_mode: 'flow',
+    horizontal_align: 'left',
+    horizontal_spacing: '8px',
+    columns: buttons.map(btn => ({ tag: 'column', width: 'auto', vertical_align: 'center', elements: [btn] })),
+  };
+}
+
+function metricColumnSet(items: ReadonlyArray<{ label: string; value: string }>): Record<string, unknown> {
+  const flexMode = items.length === 2 ? 'bisect' : items.length === 3 ? 'trisect' : 'none';
+  return {
+    tag: 'column_set',
+    flex_mode: flexMode,
+    horizontal_spacing: '8px',
+    columns: items.map(item => ({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      vertical_align: 'top',
+      elements: [mdElement(`<font color='grey'>${item.label}</font>\n**${item.value}**`)],
+    })),
+  };
+}
+
+function rowSplitColumnSet(leftMarkdown: string, rightElement: Record<string, unknown>): Record<string, unknown> {
+  return {
+    tag: 'column_set',
     flex_mode: 'none',
     horizontal_spacing: '8px',
-    columns: buttons.map(btn => ({ tag: 'column', width: 'auto', elements: [btn] })),
+    horizontal_align: 'left',
+    columns: [
+      {
+        tag: 'column',
+        width: 'weighted',
+        weight: 4,
+        vertical_align: 'center',
+        elements: [mdElement(leftMarkdown)],
+      },
+      {
+        tag: 'column',
+        width: 'auto',
+        vertical_align: 'center',
+        elements: [rightElement],
+      },
+    ],
   };
+}
+
+interface AdaptiveActionOption {
+  label: string;
+  description?: string;
+  value: Record<string, string>;
+  type: 'primary_filled' | 'default' | 'danger';
+  rowSplitButtonLabel?: string;
+}
+
+const ROW_SPLIT_INDEX_LABELS = ['①', '②', '③', '④', '⑤', '⑥'] as const;
+
+/**
+ * Renders action buttons using agent-lark-ui's 3-tier Desktop + Mobile adaptive layout
+ * (`horizontal` | `vertical` | `row_split`) while emitting LoopX's native callback values directly.
+ */
+function adaptiveActionButtons(options: readonly AdaptiveActionOption[]): Array<Record<string, unknown>> {
+  if (options.length === 0) return [];
+  const mode = resolveButtonLayoutMode(
+    options.map(opt => ({ label: opt.label, description: opt.description })),
+  );
+  if (mode === 'horizontal') {
+    const row = buttonRow(options.map(opt => callbackButton(opt.label, opt.value, opt.type, 'default')));
+    return row ? [row] : [];
+  }
+  if (mode === 'vertical') {
+    return options.map(opt => callbackButton(opt.label, opt.value, opt.type, 'fill'));
+  }
+  // Pattern A1 row_split: multi-line left description + compact right button, separated by native hr.
+  const elements: Array<Record<string, unknown>> = [];
+  options.forEach((opt, idx) => {
+    const num = ROW_SPLIT_INDEX_LABELS[idx] ?? String(idx + 1);
+    const safeLabel = clipRunes(oneLine(maskFeishuEmails(opt.label)), 80);
+    const safeDesc = opt.description ? clipRunes(oneLine(maskFeishuEmails(opt.description)), 160) : '';
+    const leftMd = safeDesc
+      ? `**${num} ${safeLabel}**\n<font color='grey'>${safeDesc}</font>`
+      : `**${num}** ${safeLabel}`;
+    const btnLabel = opt.rowSplitButtonLabel ?? `选 ${num}`;
+    elements.push(hrElement());
+    elements.push(rowSplitColumnSet(leftMd, callbackButton(btnLabel, opt.value, opt.type, 'default')));
+  });
+  return elements;
+}
+
+const TABLE_CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+const HR_LINE_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+
+function parseGfmPipeRow(line: string): string[] | null {
+  if (!line.includes('|')) return null;
+  let trimmed = line.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells.length >= 2 ? cells : null;
+}
+
+function parseGfmDelimiterRow(line: string, expectedCols: number): Array<'left' | 'center' | 'right'> | null {
+  const cells = parseGfmPipeRow(line);
+  if (!cells || cells.length !== expectedCols) return null;
+  const aligns: Array<'left' | 'center' | 'right'> = [];
+  for (const cell of cells) {
+    if (!/^:?-{3,}:?$/.test(cell)) return null;
+    const left = cell.startsWith(':');
+    const right = cell.endsWith(':');
+    aligns.push(left && right ? 'center' : right ? 'right' : 'left');
+  }
+  return aligns;
+}
+
+function sanitizeTableCell(text: string): string {
+  return maskFeishuEmails(text).replace(TABLE_CONTROL_CHAR_RE, '').trim();
+}
+
+/**
+ * Minimal-adaptation Markdown → native Card 2.0 converter.
+ * Leaves ordinary Markdown (and everything inside fenced code blocks) intact as Card 2.0 `markdown`,
+ * converting only GFM tables via `renderTableElements` (native `table` / `kv_cards` / `wide_fallback`)
+ * and top-level horizontal rules into native `hr` elements.
+ */
+export function renderMarkdownElements(markdown: string): Array<Record<string, unknown>> {
+  const normalized = markdown.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  const elements: Array<Record<string, unknown>> = [];
+  let mdBuffer: string[] = [];
+  let openFence: FenceState | null = null;
+
+  const flushMd = () => {
+    const text = mdBuffer.join('\n').trim();
+    mdBuffer = [];
+    if (text) elements.push(mdElement(text));
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const prevFence = openFence;
+    openFence = nextFenceState(line, openFence);
+    if (prevFence || openFence) {
+      mdBuffer.push(line);
+      continue;
+    }
+
+    // Top-level horizontal rule -> native Card 2.0 hr (avoid leading/duplicate hr).
+    if (HR_LINE_RE.test(line)) {
+      flushMd();
+      if (elements.length > 0 && elements[elements.length - 1].tag !== 'hr') {
+        elements.push(hrElement());
+      }
+      continue;
+    }
+
+    // GFM Markdown table -> native Card 2.0 adaptive table elements.
+    if (i + 2 < lines.length) {
+      const headerCells = parseGfmPipeRow(line);
+      const aligns = headerCells ? parseGfmDelimiterRow(lines[i + 1], headerCells.length) : null;
+      if (headerCells && aligns && headerCells.some(cell => cell.trim() !== '')) {
+        const bodyRows: string[][] = [];
+        let j = i + 2;
+        while (j < lines.length) {
+          const rowLine = lines[j];
+          if (!rowLine.trim() || nextFenceState(rowLine, null)) break;
+          const parsedRow = parseGfmPipeRow(rowLine);
+          if (!parsedRow) break;
+          bodyRows.push(parsedRow);
+          j += 1;
+        }
+        if (bodyRows.length > 0) {
+          const columns: TableColumnSpec[] = headerCells.map((cell, colIdx) => ({
+            name: `c${colIdx}`,
+            display_name: clipRunes(oneLine(sanitizeTableCell(cell)) || `列${colIdx + 1}`, 60),
+            data_type: 'text',
+            horizontal_align: aligns[colIdx],
+          }));
+          const rows = bodyRows.map(row => {
+            const record: Record<string, string> = {};
+            columns.forEach((col, colIdx) => {
+              record[col.name] = sanitizeTableCell(row[colIdx] ?? '');
+            });
+            return record;
+          });
+          try {
+            const tableElements = renderTableElements({
+              columns,
+              rows,
+              page_size: Math.min(10, Math.max(1, rows.length)),
+              row_height: 'low',
+            });
+            flushMd();
+            elements.push(...tableElements);
+            i = j - 1;
+            continue;
+          } catch {
+            // Fall back to plain markdown when a table violates Card 2.0 constraints.
+          }
+        }
+      }
+    }
+
+    mdBuffer.push(line);
+  }
+
+  flushMd();
+  // Drop trailing hr if nothing follows it.
+  while (elements.length > 0 && elements[elements.length - 1].tag === 'hr') {
+    elements.pop();
+  }
+  return elements.length > 0 ? elements : [mdElement(markdown)];
 }
 
 function collapsiblePanel(title: string, elements: Array<Record<string, unknown>>, expanded = false): Record<string, unknown> {
@@ -498,20 +735,22 @@ export function buildAnswerCard(input: AnswerCardInput): RenderedFeishuCard {
   const fallback = boundedFallback(rawAnswer, url ?? undefined);
   const summary = `${title}：${clipRunes(oneLine(rawAnswer), 60)}`;
 
-  const renderCandidate = (maxFoldChars: number | null, includeFold: boolean): FeishuCardPayload => {
+  const renderCandidate = (maxFoldChars: number | null, includeFold: boolean, parseNativeBlocks: boolean): FeishuCardPayload => {
+    const toElements = (text: string): Array<Record<string, unknown>> =>
+      parseNativeBlocks ? renderMarkdownElements(text) : [mdElement(text)];
     const elements: Array<Record<string, unknown>> = [];
     const totalRunes = [...rawAnswer].length;
     if (includeFold && totalRunes <= LEAD_ANSWER_THRESHOLD && maxFoldChars === null) {
-      elements.push(mdElement(rawAnswer));
+      elements.push(...toElements(rawAnswer));
     } else {
       const leadBudget = maxFoldChars === null ? LEAD_ANSWER_MAX_CHARS : Math.min(LEAD_ANSWER_MAX_CHARS, Math.max(400, Math.floor(maxFoldChars / 2)));
       const { head, tail } = splitMarkdownSafe(rawAnswer, leadBudget);
       const visibleLead = head || clipMarkdownSafe(rawAnswer, leadBudget, '…');
-      elements.push(mdElement(visibleLead));
+      elements.push(...toElements(visibleLead));
       if (includeFold && tail) {
         const panelText = maxFoldChars === null ? tail : clipMarkdownSafe(tail, maxFoldChars, '\n…（已截断）');
         const { chunks, clipped } = chunkMarkdownSafe(panelText, 4_000, 6);
-        const panelElements = chunks.map(chunk => mdElement(chunk));
+        const panelElements = chunks.flatMap(chunk => toElements(chunk));
         if (clipped || maxFoldChars !== null) {
           panelElements.push(noteElement('内容较长，已按上限折叠截断，完整内容请到 LoopX 查看。'));
         }
@@ -520,22 +759,29 @@ export function buildAnswerCard(input: AnswerCardInput): RenderedFeishuCard {
         elements.push(noteElement('内容较长，以上为前段摘要，完整内容请到 LoopX 查看。'));
       }
     }
-    if (url) elements.push(openUrlButton('在 LoopX 中查看', url));
+    if (url) {
+      elements.push(hrElement());
+      elements.push(openUrlButton('在 LoopX 中查看', url));
+    }
     return makeCard(title, 'done', elements, { subtitle, tag: '已完成', summary });
   };
 
-  // Tier 0: full answer (inline if concise, lead + collapsible full tail if long).
-  const full = renderCandidate(null, true);
+  // Tier 0: full answer with native table / hr adaptation (inline if concise, lead + collapsible tail if long).
+  const full = renderCandidate(null, true, true);
   if (fitsFeishuCardBudget(full)) return finalizeCard(full, fallback, 0);
+
+  // Tier 0b: full answer in plain Card 2.0 markdown if native table expansion exceeded budget.
+  const fullPlain = renderCandidate(null, true, false);
+  if (fitsFeishuCardBudget(fullPlain)) return finalizeCard(fullPlain, fallback, 0);
 
   // Tier 1: deterministically shrink folded panel body while preserving code fences.
   for (const cap of DEGRADE_PANEL_CAPS) {
-    const shrunk = renderCandidate(cap, true);
+    const shrunk = renderCandidate(cap, true, false);
     if (fitsFeishuCardBudget(shrunk)) return finalizeCard(shrunk, fallback, 1);
   }
 
   // Tier 2: summary + web link only (drop collapsible body).
-  const summaryOnly = renderCandidate(600, false);
+  const summaryOnly = renderCandidate(600, false, false);
   if (fitsFeishuCardBudget(summaryOnly)) return finalizeCard(summaryOnly, fallback, 2);
 
   // Tier 3: minimal guaranteed-safe fallback card.
@@ -569,28 +815,38 @@ const PHASE_LABELS: Record<ProgressCardInput['phase'], string> = {
 export function buildProgressCard(input: ProgressCardInput): RenderedFeishuCard {
   const title = `正在处理 · ${clipCardTitle(input.title, '对话')}`;
   const phaseLabel = PHASE_LABELS[input.phase];
+  const elapsedText = formatDurationZh(input.elapsedMs);
   const stats = [
     `当前阶段：${phaseLabel}`,
-    `已耗时 ${formatDurationZh(input.elapsedMs)}`,
+    `已耗时 ${elapsedText}`,
     ...(input.toolCount > 0 ? [`已执行 ${input.toolCount} 步工具`] : []),
   ].join(' · ');
 
-  const elements: Array<Record<string, unknown>> = [mdElement(stats)];
+  const metrics: Array<{ label: string; value: string }> = [
+    { label: '当前阶段', value: phaseLabel },
+    { label: '已耗时', value: elapsedText },
+    ...(input.toolCount > 0 ? [{ label: '工具进度', value: `已执行 ${input.toolCount} 步工具` }] : []),
+  ];
+  const elements: Array<Record<string, unknown>> = [metricColumnSet(metrics)];
   if (input.recentSteps.length > 0) {
     const bullets = input.recentSteps
       .slice(-4)
       .map(step => `- ${clipRunes(oneLine(maskFeishuEmails(step)), 60)}`)
       .join('\n');
+    elements.push(hrElement());
     elements.push(mdElement(`**最近进展**\n${bullets}`));
   }
 
   const actions: Array<Record<string, unknown>> = [
-    callbackButton('停止这一轮', { a: 'stop', tid: input.threadId }, 'danger'),
+    callbackButton('停止这一轮', { a: 'stop', tid: input.threadId }, 'danger', 'default'),
   ];
   const url = safeUrl(input.threadUrl);
   if (url) actions.push(openUrlButton('打开 LoopX', url));
   const row = buttonRow(actions);
-  if (row) elements.push(row);
+  if (row) {
+    elements.push(hrElement());
+    elements.push(row);
+  }
   elements.push(noteElement('进度会自动原地更新；发送 /stop 可随时中止。'));
 
   const card = makeCard(title, 'working', elements, { tag: '进行中', summary: `${title} · ${phaseLabel}` });
@@ -611,7 +867,10 @@ export function buildProgressSettledCard(input: ProgressSettledCardInput): Rende
   const body = input.answered ? '这一轮已结束，回答见下方的消息。' : '这一轮已结束，但回答没能发到这里，请到 LoopX 查看。';
   const elements: Array<Record<string, unknown>> = [mdElement(body)];
   const url = safeUrl(input.threadUrl);
-  if (url) elements.push(openUrlButton('在 LoopX 中查看', url));
+  if (url) {
+    elements.push(hrElement());
+    elements.push(openUrlButton('在 LoopX 中查看', url));
+  }
   const card = makeCard(title, 'neutral', elements, { tag: '已结束', summary: `${title} · 回答见下方` });
   return finalizeCard(card, `[LoopX] ${title}\n${body}`, 0);
 }
@@ -645,7 +904,7 @@ function approvalButtonStyle(kind: string, index: number): 'primary_filled' | 'd
   return 'default';
 }
 
-/** Builds the orange interactive approval card with 1-click buttons and text-reply fallback hints. */
+/** Builds the orange interactive approval card with adaptive 1-click buttons and text-reply fallback hints. */
 export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard {
   const title = `等你批准 · ${clipCardTitle(input.threadTitle, '会话')}`;
   // A tool title can be the command itself, so it gets the same masking as the command summary.
@@ -654,25 +913,35 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
   const elements: Array<Record<string, unknown>> = [
     mdElement(`**请求操作**：${actionTitle}`),
   ];
-  if (summary) {
+  if (summary && oneLine(summary) !== actionTitle) {
     const safeFence = summary.replace(/```/g, "'''");
-    elements.push(mdElement(`\`\`\`\n${safeFence}\n\`\`\``));
+    const codeBlock = mdElement(`\`\`\`\n${safeFence}\n\`\`\``);
+    if ([...summary].length > 400) {
+      elements.push(collapsiblePanel('查看命令与参数详情', [codeBlock], false));
+    } else {
+      elements.push(codeBlock);
+    }
   }
 
   const options = input.options.slice(0, 6);
-  const buttons = options.map((opt, idx) => callbackButton(
-    approvalOptionLabel(opt),
-    { a: 'approval', id: input.approvalId, opt: opt.optionId },
-    approvalButtonStyle(opt.kind, idx),
-  ));
-  if (buttons.length === 0) {
-    buttons.push(callbackButton('取消', { a: 'approval', id: input.approvalId, opt: '__cancel__' }, 'danger'));
-  }
-  const row = buttonRow(buttons);
-  if (row) elements.push(row);
+  const actionOptions: AdaptiveActionOption[] = options.length > 0
+    ? options.map((opt, idx) => ({
+        label: approvalOptionLabel(opt),
+        value: { a: 'approval', id: input.approvalId, opt: opt.optionId },
+        type: approvalButtonStyle(opt.kind, idx),
+      }))
+    : [{
+        label: '取消',
+        value: { a: 'approval', id: input.approvalId, opt: '__cancel__' },
+        type: 'danger',
+      }];
+  elements.push(...adaptiveActionButtons(actionOptions));
 
   const url = safeUrl(input.threadUrl);
-  if (url) elements.push(openUrlButton('在 LoopX 中查看', url));
+  if (url) {
+    elements.push(hrElement());
+    elements.push(openUrlButton('在 LoopX 中查看', url));
+  }
 
   const optionGuide = options.length > 0
     ? options.map((opt, idx) => `${idx + 1}. ${approvalOptionLabel(opt)}`).join(' / ')
@@ -714,10 +983,16 @@ export function buildResolvedApprovalCard(input: ResolvedApprovalCardInput): Ren
   };
   const state = meta[input.outcome];
   const elements: Array<Record<string, unknown>> = [
-    mdElement(`**请求操作**：${actionTitle}\n**处理结果**：${state.text}`),
+    metricColumnSet([
+      { label: '请求操作', value: actionTitle },
+      { label: '处理结果', value: state.text },
+    ]),
   ];
   const url = safeUrl(input.threadUrl);
-  if (url) elements.push(openUrlButton('在 LoopX 中查看', url));
+  if (url) {
+    elements.push(hrElement());
+    elements.push(openUrlButton('在 LoopX 中查看', url));
+  }
   const card = makeCard(title, state.level, elements, { tag: state.tag, summary: `${state.tag}：${actionTitle}` });
   return finalizeCard(card, `[LoopX] ${state.tag} · ${actionTitle}`, 0);
 }
@@ -755,7 +1030,9 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   }
 
   if (isPlan && input.plan?.trim()) {
-    elements.push(mdElement(clipMarkdownSafe(maskFeishuEmails(input.plan.trim()), 3_000, '\n…（计划已截断）')));
+    const planText = clipMarkdownSafe(maskFeishuEmails(input.plan.trim()), 3_000, '\n…（计划已截断）');
+    elements.push(...renderMarkdownElements(planText));
+    elements.push(hrElement());
   }
 
   const fallbackLines: string[] = [`[LoopX] ${title}`];
@@ -765,23 +1042,24 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
 
   const single = normalized.length === 1 ? normalized[0] : null;
   if (single && !single.multiple && single.options.length > 0 && single.options.length <= 4) {
-    const qLines = [`**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`];
+    const questionMd = `**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`;
+    elements.push(mdElement(questionMd));
+    fallbackLines.push(questionMd);
     single.options.forEach((opt, idx) => {
       const desc = opt.description ? ` — ${clipRunes(oneLine(maskFeishuEmails(opt.description)), 100)}` : '';
-      qLines.push(`${idx + 1}. **${clipRunes(oneLine(maskFeishuEmails(opt.label)), 80)}**${desc}`);
+      fallbackLines.push(`${idx + 1}. **${clipRunes(oneLine(maskFeishuEmails(opt.label)), 80)}**${desc}`);
     });
-    elements.push(mdElement(qLines.join('\n')));
-    fallbackLines.push(...qLines);
 
-    const optButtons = single.options.map((opt, idx) => callbackButton(
-      `${idx + 1}. ${opt.label}`,
-      { a: 'input_opt', id: input.inputId, q: single.id, v: opt.value },
-      idx === 0 ? 'primary_filled' : 'default',
-    ));
-    const row = buttonRow(optButtons);
-    if (row) elements.push(row);
+    const optActions: AdaptiveActionOption[] = single.options.map((opt, idx) => ({
+      label: opt.label,
+      description: opt.description,
+      value: { a: 'input_opt', id: input.inputId, q: single.id, v: opt.value },
+      type: idx === 0 ? 'primary_filled' : 'default',
+    }));
+    elements.push(...adaptiveActionButtons(optActions));
 
     if (single.freeText || single.customFieldId) {
+      elements.push(hrElement());
       elements.push({
         tag: 'form',
         name: `input_custom_${input.inputId.slice(0, 8)}`,
@@ -810,6 +1088,7 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   } else if (normalized.length > 0 && normalized.length <= 6) {
     const formElements: Array<Record<string, unknown>> = [];
     normalized.forEach((q, qIdx) => {
+      if (qIdx > 0) formElements.push(hrElement());
       const prefix = normalized.length > 1 ? `${qIdx + 1}. ` : '';
       const qLines = [`**${prefix}${clipRunes(oneLine(maskFeishuEmails(q.question)), 240)}**`];
       q.options.forEach((opt, optIdx) => {
@@ -866,11 +1145,14 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   }
 
   const footerActions: Array<Record<string, unknown>> = [
-    callbackButton('取消', { a: 'input_cancel', id: input.inputId }, 'default'),
+    callbackButton('取消', { a: 'input_cancel', id: input.inputId }, 'default', 'default'),
   ];
   if (url) footerActions.push(openUrlButton('在 LoopX 中查看', url));
   const footer = buttonRow(footerActions);
-  if (footer) elements.push(footer);
+  if (footer) {
+    elements.push(hrElement());
+    elements.push(footer);
+  }
   if (url) fallbackLines.push(`打开：${url}`);
 
   const summary = `${heading}：${clipRunes(oneLine(normalized[0]?.question || input.title || '待回答'), 60)}`;
@@ -908,10 +1190,16 @@ export function buildResolvedInputCard(input: ResolvedInputCardInput): RenderedF
   };
   const state = meta[input.outcome];
   const elements: Array<Record<string, unknown>> = [
-    mdElement(`**问题**：${topic}\n**结果**：${state.text}`),
+    metricColumnSet([
+      { label: '问题', value: topic },
+      { label: '结果', value: state.text },
+    ]),
   ];
   const url = safeUrl(input.threadUrl);
-  if (url) elements.push(openUrlButton('在 LoopX 中查看', url));
+  if (url) {
+    elements.push(hrElement());
+    elements.push(openUrlButton('在 LoopX 中查看', url));
+  }
   const card = makeCard(title, state.level, elements, { tag: state.tag, summary: `${state.tag}：${topic}` });
   return finalizeCard(card, `[LoopX] ${state.tag} · ${topic}`, 0);
 }
@@ -936,32 +1224,33 @@ export function buildThreadListCard(items: readonly ThreadListItem[]): RenderedF
     });
   }
 
-  const lines: string[] = [];
-  const quickButtons: Array<Record<string, unknown>> = [];
-  for (const item of items) {
+  const stateLabelOf = (item: ThreadListItem): string => {
+    if (item.waitingReason === 'approval') return '待审批';
+    if (item.waitingReason === 'question') return '待回答';
+    if (item.waitingReason === 'plan') return '计划待确认';
+    if (item.status === 'running') return '运行中';
+    if (item.status === 'error') return '异常';
+    return '空闲';
+  };
+
+  const elements: Array<Record<string, unknown>> = [];
+  const visibleItems = items.slice(0, 10);
+  visibleItems.forEach((item, idx) => {
+    if (idx > 0) elements.push(hrElement());
     const activeMark = item.active ? ' **[当前]**' : '';
-    const stateLabel = item.waitingReason === 'approval'
-      ? '待审批'
-      : item.waitingReason === 'question'
-        ? '待回答'
-        : item.waitingReason === 'plan'
-          ? '计划待确认'
-          : item.status === 'running'
-            ? '运行中'
-            : item.status === 'error'
-              ? '异常'
-              : '空闲';
     const queueText = item.queuedCount > 0 ? ` · 排队 ${item.queuedCount}` : '';
     const shortId = item.id.slice(0, 8);
-    lines.push(`${item.index}. **${clipRunes(oneLine(maskFeishuEmails(item.title || '未命名会话')), 36)}**${activeMark}\n   <font color='grey'>${stateLabel}${queueText} · ${item.agent} · \`${shortId}\`</font>`);
-    if (quickButtons.length < 4 && !item.active) {
-      quickButtons.push(callbackButton(`切换到 #${item.index}`, { a: 'use_thread', tid: item.id }, 'default'));
-    }
+    const titleText = clipRunes(oneLine(maskFeishuEmails(item.title || '未命名会话')), 36);
+    const leftMd = `**${item.index}. ${titleText}**${activeMark}\n<font color='grey'>${stateLabelOf(item)}${queueText} · ${item.agent} · \`${shortId}\`</font>`;
+    const rightEl = item.active
+      ? mdElement(`<font color='blue'>**当前**</font>`)
+      : callbackButton('切换', { a: 'use_thread', tid: item.id }, 'default', 'default');
+    elements.push(rowSplitColumnSet(leftMd, rightEl));
+  });
+  if (items.length > visibleItems.length) {
+    elements.push(noteElement(`另有 ${items.length - visibleItems.length} 个会话，可发送 \`/use <序号>\` 直接切换。`));
   }
-
-  const elements: Array<Record<string, unknown>> = [mdElement(lines.join('\n\n'))];
-  const row = buttonRow(quickButtons);
-  if (row) elements.push(row);
+  elements.push(hrElement());
   elements.push(noteElement('发送 `/use <序号>` 或 `/use <ID前缀>` 切换当前会话，发送 `/new` 开启新对话。'));
 
   const card = makeCard(`最近会话（${items.length}）`, 'info', elements, { tag: '会话列表', summary: `最近会话（${items.length}）` });
@@ -990,13 +1279,22 @@ export interface StatusCardInput {
 
 export function buildStatusCard(input: StatusCardInput): RenderedFeishuCard {
   if (!input.activeThread) {
+    const defaultAgent = input.defaultAgent || '未配置';
     const body = [
       '**当前会话**：未绑定（下一条消息将自动新建对话）',
-      `**默认智能体**：${input.defaultAgent || '未配置'}`,
+      `**默认智能体**：${defaultAgent}`,
       '',
       '常用命令：`/list` 查看会话 · `/new` 开新对话 · `/help` 查看帮助',
     ].join('\n');
-    const card = makeCard('LoopX 会话状态', 'info', [mdElement(body)], { tag: '待命', summary: 'LoopX 会话状态 · 未绑定' });
+    const elements: Array<Record<string, unknown>> = [
+      metricColumnSet([
+        { label: '当前会话', value: '未绑定（发消息自动新建）' },
+        { label: '默认智能体', value: defaultAgent },
+      ]),
+      hrElement(),
+      noteElement('常用命令：`/list` 查看会话 · `/new` 开新对话 · `/help` 查看帮助'),
+    ];
+    const card = makeCard('LoopX 会话状态', 'info', elements, { tag: '待命', summary: 'LoopX 会话状态 · 未绑定' });
     return finalizeCard(card, `[LoopX] ${body}`, 0);
   }
 
@@ -1013,21 +1311,33 @@ export function buildStatusCard(input: StatusCardInput): RenderedFeishuCard {
           : t.status === 'error'
             ? '上次未完成'
             : '空闲';
+  const safeTitle = clipRunes(oneLine(maskFeishuEmails(t.title)), 60);
+  const pendingTotal = t.pendingApprovals + t.pendingInputs;
   const lines = [
-    `**当前会话**：${clipRunes(oneLine(maskFeishuEmails(t.title)), 60)} (\`${t.id.slice(0, 8)}\`)`,
+    `**当前会话**：${safeTitle} (\`${t.id.slice(0, 8)}\`)`,
     `**智能体**：${t.agent}`,
     `**状态**：${statusText}`,
-    `**排队消息**：${t.queuedCount} · **待处理审批/提问**：${t.pendingApprovals + t.pendingInputs}`,
+    `**排队消息**：${t.queuedCount} · **待处理审批/提问**：${pendingTotal}`,
   ];
-  const elements: Array<Record<string, unknown>> = [mdElement(lines.join('\n'))];
+  const elements: Array<Record<string, unknown>> = [
+    mdElement(`**${safeTitle}**  \`${t.id.slice(0, 8)}\``),
+    metricColumnSet([
+      { label: '状态', value: statusText },
+      { label: '智能体', value: t.agent },
+      { label: '排队 / 待处理', value: `${t.queuedCount} / ${pendingTotal}` },
+    ]),
+  ];
   const actions: Array<Record<string, unknown>> = [];
   if (t.status === 'running') {
-    actions.push(callbackButton('停止当前轮次', { a: 'stop', tid: t.id }, 'danger'));
+    actions.push(callbackButton('停止当前轮次', { a: 'stop', tid: t.id }, 'danger', 'default'));
   }
   const url = safeUrl(t.threadUrl);
   if (url) actions.push(openUrlButton('打开 LoopX', url));
   const row = buttonRow(actions);
-  if (row) elements.push(row);
+  if (row) {
+    elements.push(hrElement());
+    elements.push(row);
+  }
   elements.push(noteElement('常用命令：`/new` 新对话 · `/list` 列表 · `/use <序号>` 切换 · `/stop` 停止 · `/help` 帮助'));
 
   const card = makeCard('LoopX 会话状态', level, elements, { tag: statusText, summary: `${t.title} · ${statusText}` });
@@ -1035,21 +1345,38 @@ export function buildStatusCard(input: StatusCardInput): RenderedFeishuCard {
 }
 
 export function buildHelpCard(): RenderedFeishuCard {
-  const lines = [
+  const commands = [
+    { cmd: '/new [首句]', desc: '开启全新对话' },
+    { cmd: '/stop（/cancel）', desc: '中止当前运行中的轮次' },
+    { cmd: '/list（/threads）', desc: '查看最近活跃会话列表' },
+    { cmd: '/use <序号|ID>', desc: '切换当前绑定的会话' },
+    { cmd: '/status', desc: '查看当前会话与待处理数' },
+    { cmd: '/approve /deny', desc: '批准或拒绝待处理审批' },
+    { cmd: '/help', desc: '显示本命令清单' },
+  ];
+  const tableElements = renderTableElements({
+    columns: [
+      { name: 'cmd', display_name: '命令', data_type: 'text', horizontal_align: 'left' },
+      { name: 'desc', display_name: '说明', data_type: 'text', horizontal_align: 'left' },
+    ],
+    rows: commands,
+    page_size: commands.length,
+    row_height: 'low',
+  });
+  const elements: Array<Record<string, unknown>> = [
+    mdElement('**直接发消息**：自动续接当前活跃会话（引用历史消息可切回原会话）。'),
+    ...tableElements,
+    noteElement('支持发送纯文本、富文本（含内嵌图）与图片消息。'),
+  ];
+  const fallbackLines = [
     '**直接发消息**：自动续接当前活跃会话（引用历史消息可切回原会话）。',
     '',
-    '- `/new [首句]` — 开启全新对话（带内容立即开聊，不带内容则下句新建）',
-    '- `/stop`（`/cancel`） — 中止当前活跃会话正在运行的轮次',
-    '- `/list`（`/threads`） — 查看最近活跃的会话列表与状态',
-    '- `/use <序号|ID前缀>` — 切换当前飞书绑定的目标会话',
-    '- `/status` — 查看当前会话标题、智能体、状态与待处理数',
-    '- `/approve` / `/deny` — 直接批准或拒绝当前待处理审批',
-    '- `/help` — 显示本命令清单',
+    ...commands.map(c => `- \`${c.cmd}\` — ${c.desc}`),
     '',
     '支持发送**纯文本、富文本（含内嵌图）与图片消息**。',
   ];
-  const card = makeCard('LoopX 飞书快捷命令', 'info', [mdElement(lines.join('\n'))], { tag: '帮助', summary: 'LoopX 飞书快捷命令' });
-  return finalizeCard(card, `[LoopX] 飞书快捷命令\n${lines.join('\n')}`, 0);
+  const card = makeCard('LoopX 飞书快捷命令', 'info', elements, { tag: '帮助', summary: 'LoopX 飞书快捷命令' });
+  return finalizeCard(card, `[LoopX] 飞书快捷命令\n${fallbackLines.join('\n')}`, 0);
 }
 
 export interface NoticeCardInput {
@@ -1062,9 +1389,12 @@ export interface NoticeCardInput {
 
 export function buildNoticeCard(input: NoticeCardInput): RenderedFeishuCard {
   const level = input.level ?? 'info';
-  const elements: Array<Record<string, unknown>> = [mdElement(input.body)];
+  const elements: Array<Record<string, unknown>> = [...renderMarkdownElements(input.body)];
   const url = safeUrl(input.threadUrl);
-  if (url) elements.push(openUrlButton('在 LoopX 中查看', url));
+  if (url) {
+    elements.push(hrElement());
+    elements.push(openUrlButton('在 LoopX 中查看', url));
+  }
   const card = makeCard(input.title, level, elements, { tag: input.tag, summary: `${input.title}：${clipRunes(oneLine(input.body), 60)}` });
   return finalizeCard(card, `[LoopX] ${input.title}\n${input.body}${url ? `\n打开：${url}` : ''}`, 0);
 }
@@ -1091,12 +1421,15 @@ export function buildStopConfirmCard(input: StopConfirmCardInput): RenderedFeish
     mdElement(`当前会话是 **${title}**（${state}）。要停止它，点下面的按钮；要停止别的会话，请稍后重新发送这条命令。`),
   ];
   const actions: Array<Record<string, unknown>> = [
-    callbackButton(`停止「${clipRunes(title, 12)}」`, { a: 'stop', tid: input.threadId }, 'danger'),
+    callbackButton(`停止「${clipRunes(title, 12)}」`, { a: 'stop', tid: input.threadId }, 'danger', 'default'),
   ];
   const url = safeUrl(input.threadUrl);
   if (url) actions.push(openUrlButton('在 LoopX 中查看', url));
   const row = buttonRow(actions);
-  if (row) elements.push(row);
+  if (row) {
+    elements.push(hrElement());
+    elements.push(row);
+  }
   const card = makeCard(titleText, 'action', elements, { tag: '待确认', summary: `${titleText}：当前会话是 ${title}` });
   return finalizeCard(card, `[LoopX] ${titleText}\n${body}\n当前会话：${title}（${state}）`, 0);
 }

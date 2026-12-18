@@ -23,6 +23,7 @@ import {
   maskFeishuEmails,
   maskFeishuSecrets,
   redactToolParams,
+  renderMarkdownElements,
   splitMarkdownSafe,
 } from '../src/feishu-chat-cards.js';
 
@@ -434,4 +435,168 @@ test('buildAnswerCard handles pathological multi-byte payloads through higher de
   assert.equal(fitsFeishuCardBudget(rendered.card), true);
   assert.ok(rendered.tier >= 1);
   assert.ok(rendered.cardJson.includes('https://example.invalid/#/thread/extreme'));
+});
+
+test('renderMarkdownElements follows minimal adaptation: native table / kv_cards / wide_fallback, native hr, and untouched code fences', () => {
+  // Plain markdown with no table or hr stays a single Card 2.0 markdown element.
+  const plain = renderMarkdownElements('第一段说明。\n\n- 要点一\n- 要点二');
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0].tag, 'markdown');
+
+  // Compact GFM table (<= 5 cols, short cells) -> native Card 2.0 table + email masking.
+  const compactMd = [
+    '结果汇总：',
+    '',
+    '| 模块 | 状态 | 负责人 |',
+    '| --- | :---: | ---: |',
+    '| Daemon | 通过 | dev@example.com |',
+    '| Web | 进行中 | ops |',
+    '',
+    '---',
+    '',
+    '后续待办。',
+  ].join('\n');
+  const compactEls = renderMarkdownElements(compactMd);
+  assert.equal(compactEls.filter(el => el.tag === 'table').length, 1);
+  assert.equal(compactEls.filter(el => el.tag === 'hr').length, 1);
+  const tableEl = compactEls.find(el => el.tag === 'table') as Record<string, unknown>;
+  assert.equal((tableEl.columns as unknown[]).length, 3);
+  assert.equal((tableEl.rows as unknown[]).length, 2);
+  assert.ok(!JSON.stringify(tableEl).includes('dev@example.com'));
+  assert.ok(JSON.stringify(tableEl).includes('[email]'));
+
+  // Long cell -> mobile-friendly kv_cards (no native table, hr between rows).
+  const longCellMd = [
+    '| 项目 | 详细说明 |',
+    '| --- | --- |',
+    '| 渲染层 | 这是一段超过三十二个视觉宽度单位的较长说明文字用于验证移动端自动降级为分条摘要 |',
+    '| 协议层 | 保持现有回调协议不变 |',
+  ].join('\n');
+  const kvEls = renderMarkdownElements(longCellMd);
+  assert.equal(kvEls.filter(el => el.tag === 'table').length, 0);
+  assert.ok(kvEls.some(el => el.tag === 'hr'));
+
+  // Wide table (> 5 cols) -> wide_fallback notice + kv_cards.
+  const wideMd = [
+    '| C1 | C2 | C3 | C4 | C5 | C6 |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| 1 | 2 | 3 | 4 | 5 | 6 |',
+  ].join('\n');
+  const wideEls = renderMarkdownElements(wideMd);
+  assert.equal(wideEls.filter(el => el.tag === 'table').length, 0);
+  assert.ok(JSON.stringify(wideEls).includes('超过飞书原生表格建议列数'));
+
+  // Table and hr inside fenced code blocks must NEVER be converted.
+  const fencedMd = [
+    '```markdown',
+    '| A | B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '---',
+    '```',
+  ].join('\n');
+  const fencedEls = renderMarkdownElements(fencedMd);
+  assert.equal(fencedEls.length, 1);
+  assert.equal(fencedEls[0].tag, 'markdown');
+});
+
+test('buildApprovalCard and buildInputCard use 3-tier adaptive buttons with native LoopX callbacks and preserve descriptions', () => {
+  // 2 short options -> horizontal flow column_set.
+  const twoOpt = buildApprovalCard({
+    approvalId: 'appr-h',
+    threadId: 't-1',
+    threadTitle: '发布',
+    title: 'Run tests',
+    toolCall: { rawInput: { command: 'npm test' } },
+    options: [
+      { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.ok(twoOpt.card.body.elements.some(el => el.tag === 'column_set' && el.flex_mode === 'flow'));
+  assert.ok(!twoOpt.cardJson.includes('agent_hitl_v1'), 'must emit native LoopX callbacks directly');
+  assert.ok(twoOpt.cardJson.includes('"a":"approval"'));
+
+  // 3 short options -> vertical width: fill buttons.
+  const threeOpt = buildApprovalCard({
+    approvalId: 'appr-v',
+    threadId: 't-1',
+    threadTitle: '发布',
+    title: 'Run tests',
+    toolCall: { rawInput: { command: 'Run tests' } },
+    options: [
+      { optionId: 'o1', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'o2', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'o3', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  const fillButtons = threeOpt.card.body.elements.filter(el => el.tag === 'button' && el.width === 'fill');
+  assert.equal(fillButtons.length, 3);
+  // Command identical to actionTitle must not be duplicated into a second code block.
+  assert.ok(!threeOpt.cardJson.includes('```\\nRun tests'));
+
+  // Long tool summary (> 400 chars) folds into collapsible_panel so buttons stay above the fold.
+  const longCmd = buildApprovalCard({
+    approvalId: 'appr-long',
+    threadId: 't-1',
+    threadTitle: '发布',
+    title: 'Run long script',
+    toolCall: { rawInput: { command: 'echo ' + 'x'.repeat(500) } },
+    options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+  });
+  assert.ok(longCmd.card.body.elements.some(el => el.tag === 'collapsible_panel'));
+
+  // Single-choice input with option descriptions -> Pattern A1 row_split preserving descriptions.
+  const withDesc = buildInputCard({
+    inputId: 'inp-desc',
+    threadId: 't-1',
+    threadTitle: '方案选择',
+    title: '选择渲染策略',
+    questions: [{
+      id: 'q1',
+      question: '选择渲染策略',
+      required: true,
+      options: [
+        { value: 'native', label: '原生组件', description: '优先使用 Card 2.0 表格与多列布局' },
+        { value: 'plain', label: '纯文本', description: '仅使用基础 Markdown 块' },
+      ],
+    }],
+  });
+  const rowSplits = withDesc.card.body.elements.filter(el => el.tag === 'column_set' && el.flex_mode === 'none');
+  assert.equal(rowSplits.length, 2);
+  assert.ok(withDesc.cardJson.includes('优先使用 Card 2.0 表格与多列布局'));
+  assert.ok(withDesc.cardJson.includes('"a":"input_opt"'));
+  assert.ok(!withDesc.cardJson.includes('agent_hitl_v1'));
+});
+
+test('structured cards (thread list, status, progress, help) use native Card 2.0 layout primitives', () => {
+  const listCard = buildThreadListCard([
+    { index: 1, id: '11111111-aaaa', title: '当前任务', agent: 'claude', status: 'running', waitingReason: null, queuedCount: 1, active: true },
+    { index: 2, id: '22222222-bbbb', title: '审批任务', agent: 'codex', status: 'running', waitingReason: 'approval', queuedCount: 0, active: false },
+  ]);
+  const listRows = listCard.card.body.elements.filter(el => el.tag === 'column_set' && el.flex_mode === 'none');
+  assert.equal(listRows.length, 2);
+  assert.ok(listCard.card.body.elements.some(el => el.tag === 'hr'));
+
+  const statusCard = buildStatusCard({
+    activeThread: { id: '11111111-aaaa', title: '当前任务', agent: 'claude', status: 'running', waitingReason: null, queuedCount: 1, pendingApprovals: 1, pendingInputs: 0 },
+    defaultAgent: 'claude',
+  });
+  assert.ok(statusCard.card.body.elements.some(el => el.tag === 'column_set' && el.flex_mode === 'trisect'));
+
+  const progressCard = buildProgressCard({
+    title: '排查',
+    phase: 'tool',
+    toolCount: 2,
+    recentSteps: ['读取文件'],
+    elapsedMs: 5_000,
+    threadId: 't-1',
+  });
+  assert.ok(progressCard.card.body.elements.some(el => el.tag === 'column_set' && el.flex_mode === 'trisect'));
+
+  const helpCard = buildHelpCard();
+  const helpTable = helpCard.card.body.elements.find(el => el.tag === 'table') as Record<string, unknown> | undefined;
+  assert.ok(helpTable, 'help card should render commands via native Card 2.0 table');
+  assert.equal((helpTable.columns as unknown[]).length, 2);
+  assert.equal((helpTable.rows as unknown[]).length, 7);
 });
