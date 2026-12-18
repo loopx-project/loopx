@@ -469,6 +469,43 @@ def builtin_capability_installed(
 
 
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
+# The split build and the installed ownership check use the same boundary.
+# Keep shared configuration, evidence and Inbox admission in Core.
+WORKSPACE_NATIVE_CHAT_MODULES = (
+    "loopx.capabilities.native_chat.codex_task_fold",
+    "loopx.capabilities.native_chat.managed_goal_continuation",
+    "loopx.capabilities.native_chat.managed_history",
+    "loopx.capabilities.native_chat.managed_inbox_read",
+    "loopx.capabilities.native_chat.managed_progress",
+    "loopx.capabilities.native_chat.managed_retry",
+    "loopx.capabilities.native_chat.managed_route",
+    "loopx.capabilities.native_chat.managed_session_poll",
+    "loopx.capabilities.native_chat.managed_watch",
+    "loopx.capabilities.native_chat.managed_worktree",
+    "loopx.capabilities.native_chat.model_settings_api",
+    "loopx.capabilities.native_chat.queue_api",
+    "loopx.capabilities.native_chat.report_failure_ledger",
+    "loopx.capabilities.native_chat.report_failure_probe",
+    "loopx.capabilities.native_chat.report_failure_proof",
+    "loopx.capabilities.native_chat.session_calendar_tasks",
+    "loopx.capabilities.native_chat.session_queue",
+    "loopx.capabilities.native_chat.steward_followup_reconcile",
+    "loopx.capabilities.native_chat.steward_managed_mode",
+    "loopx.capabilities.native_chat.steward_monitor",
+    "loopx.capabilities.native_chat.steward_monitor_config",
+    "loopx.capabilities.native_chat.steward_monitor_pump",
+    "loopx.capabilities.native_chat.steward_monitor_signals",
+    "loopx.capabilities.native_chat.steward_monitor_turns",
+    "loopx.capabilities.native_chat.steward_reports",
+    "loopx.capabilities.native_chat.steward_turn",
+    "loopx.capabilities.native_chat.steward_turn_common",
+    "loopx.capabilities.native_chat.steward_turn_context",
+    "loopx.capabilities.native_chat.steward_turn_execution",
+    "loopx.capabilities.native_chat.steward_turn_recovery",
+    "loopx.capabilities.native_chat.transports",
+    "loopx.capabilities.native_chat.turn_feedback",
+    "loopx.capabilities.native_chat.turn_release",
+)
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
 CORE_RUNTIME_COMPANION_DISTRIBUTIONS = (

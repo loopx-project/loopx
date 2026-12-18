@@ -1438,8 +1438,8 @@ def _select_full_install_command(command: str | None) -> bool:
         return False
     if not _standalone_core():
         return True
-    # Presets ship in Core, but their CLI requires the complete split installation.
-    if command == "preset":
+    # Both Core commands require the complete CLI compatibility installation.
+    if command in {"preset", "upgrade-plan"}:
         from .python_install_owner import split_cli_compatibility_ready
 
         return split_cli_compatibility_ready()
@@ -1456,6 +1456,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
     """Inspect whether the optional Workspace wheel is installed and matches Core."""
     from .python_install_owner import (
         WORKSPACE_DISTRIBUTION,
+        WORKSPACE_NATIVE_CHAT_MODULES,
         inspect_builtin_capability_distribution,
     )
 
@@ -1473,12 +1474,14 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
             "loopx.attached_session",
             "loopx.attached_session_api",
             "loopx.cli_commands.worker_bridge",
-            "loopx.capabilities.native_chat.session_calendar_tasks",
-            "loopx.capabilities.native_chat.steward_managed_mode",
-            "loopx.capabilities.native_chat.steward_monitor",
-            "loopx.capabilities.native_chat.steward_reports",
-            "loopx.capabilities.native_chat.steward_turn",
+            *WORKSPACE_NATIVE_CHAT_MODULES,
             "loopx.extensions.lark.steward_reports",
+            "loopx.presentation.codex_attached_api",
+            "loopx.presentation.configuration_api",
+            "loopx.presentation.explore_results_api",
+            "loopx.presentation.goal_amendment_api",
+            "loopx.presentation.goal_direction_api",
+            "loopx.presentation.request_control_api",
             "loopx.presentation.research_analysis_api",
             "loopx.presentation.runtime_workspace",
         ),
