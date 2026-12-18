@@ -45,7 +45,8 @@ test("complete source and result exceed RPC size without losing records or bypas
 test("inline protocol remains usable and semantic errors are not converted to empty success", async t => {
   const handler = withCoordinationSourceTransfer(method, projectCoordinationSource);
   assert.deepEqual(await handler(source), projectCoordinationSource(source));
-  await assert.rejects(handler(await transfer(t, {...source, todos: [source.todos[0], source.todos[0]]})), /duplicate todos/);
+  const duplicate = await transfer(t, {...source, todos: [source.todos[0], source.todos[0]]});
+  await assert.rejects(async () => handler(duplicate), /duplicate todos/);
 });
 
 for (const change of ["digest", "method", "size", "extra", "oversize", "replaced", "output"] as const) {
@@ -60,7 +61,7 @@ for (const change of ["digest", "method", "size", "extra", "oversize", "replaced
     if (change === "replaced") await writeFile(join(directory, "request.json"), JSON.stringify(source).replace("Retained", "Tampered"));
     if (change === "output") await writeFile(join(directory, "result.json"), "do not overwrite");
     let called = false;
-    await assert.rejects(withCoordinationSourceTransfer(method, () => {called = true; return {}; })(envelope));
+    await assert.rejects(async () => withCoordinationSourceTransfer(method, () => {called = true; return {}; })(envelope));
     assert.equal(called, false);
     if (change === "output") assert.equal(await readFile(join(directory, "result.json"), "utf8"), "do not overwrite");
   });
@@ -74,14 +75,14 @@ test("request symlink and shared directory reject", {skip: process.platform === 
   await rm(path);
   await symlink(join(envelope.directory, "other.json"), path);
   const handler = withCoordinationSourceTransfer(method, () => assert.fail("must not execute"));
-  await assert.rejects(handler(envelope), /regular file/);
+  await assert.rejects(async () => handler(envelope), /regular file/);
   await chmod(envelope.directory, 0o755);
-  await assert.rejects(handler(envelope), /private/);
+  await assert.rejects(async () => handler(envelope), /private/);
 });
 
 test("artifact budget also bounds returned bytes", async t => {
   const envelope = await transfer(t, {});
-  await assert.rejects(withCoordinationSourceTransfer(method,
+  await assert.rejects(async () => withCoordinationSourceTransfer(method,
     () => ({value: "x".repeat(MAX_SOURCE_TRANSFER_BYTES)}))(envelope), /exceeds 16 MiB/);
   assert.equal((await readFile(join(envelope.directory, "result.json"))).length, 0);
 });

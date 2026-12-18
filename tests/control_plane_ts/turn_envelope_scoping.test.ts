@@ -835,7 +835,7 @@ test("scopeTurnGoalAcceptance scopes unsettled recovery planning_horizon and sta
       .acceptance_contract as JsonObject).outcome_requirements as JsonObject).projection_mode,
     SCOPED_OUTCOME_PROJECTION_MODE,
   );
-  const preClaimWorkContextInput = {...baseNormalPayload(12, "a1", "todo-current"), selected_todo: null};
+  const preClaimWorkContextInput: JsonObject = {...baseNormalPayload(12, "a1", "todo-current"), selected_todo: null};
   const preClaimWorkContext = scopeTurnGoalAcceptance(
     preClaimWorkContextInput,
     {captureReferenceFile: "/tmp/ref.json"},
@@ -911,7 +911,7 @@ test("compactRoutineSettlementPlan trims non-explore graph boilerplate on unsett
     capability_id: "explore",
     content: {ok: true, graph_enabled: true, graph: boilerplateGraph()},
   };
-  const unsettled = {
+  const unsettled: JsonObject = {
     ...base,
     effective_action: "unsettled_host_turn_recovery",
     normal_delivery_allowed: false,

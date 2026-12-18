@@ -25,6 +25,8 @@
       "loopx.control_plane.work_items.progress_observation",
       "loopx.control_plane.work_items.progress_result",
       "loopx.entrypoint",
+      "loopx.extensions",
+      "loopx.extensions.progress_review",
       "loopx.file_lock"
     ],
     "loopx-memt-turn": [

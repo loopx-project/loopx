@@ -818,17 +818,16 @@ active users and recoverable dependency definitions. Keep this an explicit maint
 launched from Python and control-plane test drivers. New source files in these
 owners need no per-file compiler registration. All TypeScript tests under
 `tests/control_plane_ts/` and examples under `examples/coordination/` are included
-by default. The explicit legacy test exclusions in `tsconfig.control-plane.json`
-remain outside this typecheck until their existing errors are fixed; the coverage
-test bounds that list and checks its ordering, uniqueness and paths.
+by default with zero legacy exclusions; `tests/control_plane_ts/tsconfig_coverage.test.ts`
+enforces that `tsconfig.control-plane.json` keeps the exclude list empty.
 `npm run test:control-plane` separately discovers and executes
 `tests/control_plane_ts/*.test.ts`.
 
 `npm run typecheck:control-plane` 按既有目录发现全部控制面与 ZCode TypeScript
 源码，包含 Python 启动的独立桥接入口和控制面测试驱动；新增源码无需逐个登记。
 `tests/control_plane_ts/` 下的全部 TypeScript 测试及 `examples/coordination/`
-下的示例默认纳入类型检查。`tsconfig.control-plane.json` 中显式排除的历史测试，
-仍需修复已有类型错误后再纳入；覆盖测试约束该列表的数量上限、排序、唯一性和路径。
+下的示例默认全部纳入类型检查且不再保留历史排除项；`tests/control_plane_ts/tsconfig_coverage.test.ts`
+约束 `tsconfig.control-plane.json` 的排除列表保持为空。
 `npm run test:control-plane` 另行发现并运行 `tests/control_plane_ts/*.test.ts`。
 
 Run from the repository or dedicated worktree root with `uv`. The project's

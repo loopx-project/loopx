@@ -131,7 +131,7 @@ test("File page refuses foreign goal/lineage, old CAS, cursor gaps and duplicate
     const identity = await target.storeIdentity();
     if (identity.status !== "available") throw new Error("fixture identity missing");
     for (const kind of ["goal", "identity", "cas", "gap", "duplicate", "oversize"] as const) {
-      const rows = structuredClone(scan.transactions);
+      const rows = structuredClone([...scan.transactions]);
       if (kind === "goal") rows[0].projection.goal_id = "foreign";
       if (kind === "gap") rows[1].cursor = "8";
       if (kind === "duplicate") rows[1].operation_id = rows[0].operation_id;
