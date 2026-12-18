@@ -231,7 +231,7 @@ flowchart LR
 
 | 维度 | 约束性质 | 机器规则 / 字段 | 触发或忽略时的后果 |
 | --- | --- | --- | --- |
-| 预览 vs. 实际读取 | **机器强制约束** | 实际读取必须显式传 `--execute` | 默认调用返回 `status=preview`、`reason_code=preview_only`、`provider_call_count=0` |
+| 预览 vs. 实际读取 | **机器强制约束** | 实际读取必须显式传 `--execute` | 启用态下未传 `--execute` 返回 `status=preview`、`reason_code=preview_only`、`provider_call_count=0`；关闭态下未传 `--execute` 返回 `status=preview`、`reason_code=provider_not_configured`、`provider_call_count=0`（关闭态传 `--execute` 返回 `status=provider_unavailable`、`reason_code=provider_not_configured`、`provider_call_count=0`） |
 | 作用域、套接字与句柄校验 | **机器强制约束** | Socket 凭据 + `worker_session_scope_v0` 校验器 | 调用 provider 前直接封闭拒绝（`status=scope_rejected` 或 HTTP `403`） |
 | 歧义或缺失目标 | **机器强制约束** | 基数与可读性检查 | 返回 `multiple_bindings`、`target_not_found` 或 `target_unreadable`，绝不猜测 |
 | 体积封顶与脱敏 | **机器强制约束** | 单条 `<= 420` 字符、搜索 `<= 3.4k` 字符、`read_slice` `<= 8k` 字符与结构化脱敏 | 确定性截断并记录 `redaction_categories[]` |
@@ -240,7 +240,7 @@ flowchart LR
 
 Provider profile（同一 `(scope, source_class)` 路由下至多激活一个历史索引 provider）：
 
-1. **Workbench daemon SQLite profile（`workbench-session-store`，已在 `#10814` 落地）**：把 Workbench `events` 增量归约为带水位的轮次摘要（`_watermarks` + `_turns`）及在途热尾折叠（按 `toolId` 追踪并发 `openTools[]`，结构化数值 `exitCode` 优先于标准输出文本启发式，直接按字面词与结构化条件过滤，不单独维护字符倒排表）。关闭状态下创建 `0` 张派生表。
+1. **Workbench daemon SQLite profile（`workbench-session-store`，已在 `#10814` 落地）**：把 Workbench `events` 增量归约为带水位的轮次摘要（`_watermarks` + `_turns`）及在途热尾折叠（按 `toolId` 追踪并发 `openTools[]`，结构化数值 `exitCode` 优先于标准输出文本启发式，直接按字面词与结构化条件过滤，不单独维护字符倒排表）。关闭状态下在全新数据库上创建 `0` 张派生表；若此前已执行过检索再重新关闭，已有两张表保留在磁盘上，仅停止新的读取、写入与建表。
 2. **延后的独立进程外部 / 宿主原生 profile（`packages/`，不在 `v0` 运行时范围内）**：跨宿主原生 CLI 会话适配器（如外部 Attached 会话或 [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md)）继续严守进程外 JSON 预算与许可证边界，待 `v0` 配对评测证明净收益后再按独立可选包推进。
 
 ## 6. 备选方案与设计取舍
@@ -254,7 +254,7 @@ Provider profile（同一 `(scope, source_class)` 路由下至多激活一个历
 
 ## 7. 安全、隐私与兼容性
 
-- **默认关闭对等性与提示词注入解耦：** 未启用或未传 `--execute` 时，`provider_call_count=0` 且不建任何派生 SQLite 表。后端 Provider 启用态还必须与常驻提示词注入解耦，确保提示词模式设为 `off` 或 `gated` 时常规轮次保持完整的前缀 KV-Cache 对等性。
+- **默认关闭对等性与提示词注入解耦：** 未启用或未传 `--execute` 时，`provider_call_count=0` 且在全新数据库上不建任何派生 SQLite 表；此前执行后再重新关闭时，不删除已建表但不再执行任何新读取、写入或建表。后端 Provider 启用态还必须与常驻提示词注入解耦，确保提示词模式设为 `off` 或 `gated` 时常规轮次保持完整的前缀 KV-Cache 对等性。
 - **受众与生命周期隔离：** 调用方不会仅凭角色名称或单条引用消息继承跨 Goal、同级兄弟线程、分叉或归档访问权；Goal 生命周期变化后原有 Peer/派发查询自动失效。
 - **封闭拒绝 vs. 开放降级：** 作用域、凭据与句柄不一致时封闭拒绝；Provider 不可用或触及单次扫描预算时显式降级（`provider_unavailable` 或 `coverage_state=partial` / `budget_truncated`），绝不阻塞在途任务。
 
@@ -266,7 +266,7 @@ Provider profile（同一 `(scope, source_class)` 路由下至多激活一个历
 
 | 声明 | 测试或证据 | 要求结果 | 边界 / 排除项 |
 | --- | --- | --- | --- |
-| 默认关闭与 Preview-first 门禁 | `worker-session-retrieval.test.ts` 关闭态与未传 `--execute` 用例 | 关闭态 `0` 张派生 SQLite 表；不带 `--execute` 返回 `status=preview`、`reason_code=preview_only`、`provider_call_count=0` | Workbench 守护进程范围 |
+| 默认关闭与 Preview-first 门禁 | `worker-session-retrieval.test.ts` 全新库关闭态、启用预览与再关闭回退用例 | 全新库关闭态不创建派生表（`0` 张），未传 `--execute` 预览返回 `status=preview`、`reason_code=provider_not_configured`、`provider_call_count=0`，传 `--execute` 返回 `status=provider_unavailable`、`reason_code=provider_not_configured`、`provider_call_count=0`；启用态未传 `--execute` 返回 `status=preview`、`reason_code=preview_only`、`provider_call_count=0`；曾执行后再关闭时原有 `2` 张派生表仍在，保持 `provider_call_count=0` 且无新读、新写或新建表（`preview` / `provider_unavailable` 且 `reason_code=provider_not_configured`） | Workbench 守护进程范围 |
 | 封闭拒绝作用域与句柄校验 | 跨 Goal、跨生命周期、非法过滤参数及路径/凭据形态 `session_ref` / `binding_ref` 负向测试 | 返回精确 `RetrievalReasonCode` 的 `scope_rejected`，零正文泄露 | 作用域成员关系来自 Workbench / LoopX 绑定 |
 | 跨代次绑定与快照分页连续性 | 跨 `session_generation` 的派发重试/返工 + 固定快照与超大轮次的分页 `read-slice` | `locate` 返回区分尝试的 `binding_ref`；后续 `timeline` / `search` / `read-slice` 严格受快照上界约束；跨轮次 `event_ref` 混用封闭拒绝（`cross_scope_mismatch`）；旧线程缺失谱系降级为 `coverage_state=partial` | Workbench 派发绑定不证明外部 Core 执行尝试 |
 | 并发热尾与退出码保真度 | 交错 `openTools[]` 生命周期及含 `"Error"` 文本但 `exitCode: 0` 的命令测试 | 未结束工具不误报 `has_error`；结构化数值退出码优先于文本启发式 | 依赖宿主适配器上报工具生命周期事件 |

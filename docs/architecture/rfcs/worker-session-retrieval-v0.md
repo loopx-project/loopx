@@ -231,7 +231,7 @@ Every call returns `{ context, receipt }`:
 
 | Aspect | Enforcement class | Machine rule / field | Outcome when triggered or ignored |
 | --- | --- | --- | --- |
-| Preview vs. live read | **Machine-enforced** | `--execute` required for provider read | Default call returns `status=preview`, `reason_code=preview_only`, `provider_call_count=0` |
+| Preview vs. live read | **Machine-enforced** | `--execute` required for provider read | When enabled, non-`--execute` calls return `status=preview`, `reason_code=preview_only`, `provider_call_count=0`; when disabled, non-`--execute` calls return `status=preview`, `reason_code=provider_not_configured`, `provider_call_count=0` (and disabled `--execute` returns `status=provider_unavailable`, `reason_code=provider_not_configured`, `provider_call_count=0`) |
 | Scope, socket & handle check | **Machine-enforced** | Socket credential + `worker_session_scope_v0` validator | Fails closed (`status=scope_rejected` or HTTP `403`) before any provider read |
 | Ambiguous or missing target | **Machine-enforced** | Cardinality / readability check | Returns `multiple_bindings`, `target_not_found`, or `target_unreadable` without guessing |
 | Budget & redaction | **Machine-enforced** | `<= 420` chars/hit, `<= 3.4k` chars/search, `<= 8k` `read_slice`, structured redaction | Deterministic truncation + `redaction_categories[]` populated |
@@ -240,7 +240,7 @@ Every call returns `{ context, receipt }`:
 
 Provider profiles (at most one historical provider active per `(scope, source_class)` route):
 
-1. **Workbench daemon SQLite profile (`workbench-session-store`, shipped in `#10814`)**: incrementally reduces Workbench `events` into watermarked turn summaries (`_watermarks` + `_turns`) plus live open-turn hot-tail folding (`openTools[]` tracked by `toolId`, structured numeric `exitCode` preferred over stdout text heuristics, literal term + facet filtering without a separate character inverted-index table). Zero derived tables are created while disabled.
+1. **Workbench daemon SQLite profile (`workbench-session-store`, shipped in `#10814`)**: incrementally reduces Workbench `events` into watermarked turn summaries (`_watermarks` + `_turns`) plus live open-turn hot-tail folding (`openTools[]` tracked by `toolId`, structured numeric `exitCode` preferred over stdout text heuristics, literal term + facet filtering without a separate character inverted-index table). Zero derived tables are created on a fresh database while disabled; disabling after an earlier `--execute` stops new reads, writes, and table creation while retaining existing tables.
 2. **Deferred out-of-process external / host-native profiles (`packages/`, out of `v0` runtime scope)**: cross-host native CLI session adapters (e.g., for external attached sessions or [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md)) remain out-of-process behind the same JSON schema caps and license boundaries, deferred until `v0` paired evaluation demonstrates net value.
 
 ## 6. Alternatives and design choices
@@ -254,7 +254,7 @@ Provider profiles (at most one historical provider active per `(scope, source_cl
 
 ## 7. Safety, privacy, and compatibility
 
-- **Default-off parity & decoupled prompt hygiene:** When disabled (or called without `--execute`), `provider_call_count=0` and zero derived SQLite tables exist. Backend provider enablement must also be decoupled from standing prompt injection so normal Goal turns preserve KV-cache prefix parity when prompt hints are set to `off` or `gated`.
+- **Default-off parity & decoupled prompt hygiene:** When disabled or called without `--execute`, `provider_call_count=0` and zero derived SQLite tables are created on a fresh database; re-disabling after a prior execution performs no new reads, writes, or table creation (without dropping already-created tables). Backend provider enablement must also be decoupled from standing prompt injection so normal Goal turns preserve KV-cache prefix parity when prompt hints are set to `off` or `gated`.
 - **Audience & lifetime isolation:** Readers never inherit cross-Goal, sibling, fork, or archive access merely from a role name or quoted message; changing a Goal lifetime invalidates prior peer/dispatch lookups.
 - **Fail-closed vs. fail-open split:** Scope, credential, and handle mismatches fail closed; provider unavailability or scan-budget exhaustion degrades explicitly (`provider_unavailable` or `coverage_state=partial` / `budget_truncated`) without blocking active tasks.
 
@@ -266,7 +266,7 @@ Provider profiles (at most one historical provider active per `(scope, source_cl
 
 | Claim | Test or evidence | Required result | Boundary / exclusions |
 | --- | --- | --- | --- |
-| Default-off & preview-first guard | `worker-session-retrieval.test.ts` disabled & non-`--execute` cases | `0` derived SQLite tables when disabled; `status=preview`, `reason_code=preview_only`, `provider_call_count=0` without `--execute` | Workbench daemon scope |
+| Default-off & preview-first guard | `worker-session-retrieval.test.ts` fresh-DB disabled, enabled preview, and re-disabled rollback cases | Fresh DB disabled: `0` derived SQLite tables created, non-`--execute` preview returns `status=preview` with `reason_code=provider_not_configured` (`provider_call_count=0`), and `--execute` returns `status=provider_unavailable` with `reason_code=provider_not_configured` (`provider_call_count=0`); Enabled preview without `--execute`: `status=preview`, `reason_code=preview_only`, `provider_call_count=0`; Re-disabled after an earlier `--execute`: existing `2` derived tables remain on disk with `provider_call_count=0` and no new reads, writes, or table creation (`preview` / `provider_unavailable` with `reason_code=provider_not_configured`) | Workbench daemon scope |
 | Fail-closed scope & handle check | Cross-Goal, cross-lifetime, malformed filter, and path/secret-shaped `session_ref` / `binding_ref` negative tests | `status=scope_rejected` with exact `RetrievalReasonCode`, zero content leaked | Scope membership from Workbench / LoopX bindings |
 | Cross-generation binding & slice continuity | Dispatched retries/rework across `session_generation` epochs + paginated `read-slice` over fixed snapshots and oversized turns | `locate` emits distinct `binding_ref` values; follow-up `timeline` / `search` / `read-slice` stay pinned to authorized snapshot ceiling; cross-turn `event_ref` mismatch fails closed (`cross_scope_mismatch`); missing legacy lineage reports `coverage_state=partial` | Workbench dispatch lineage does not certify external Core attempts |
 | Concurrent hot-tail & exit-code fidelity | Interleaved `openTools[]` lifecycle and structured `exitCode: 0` with `"Error"` stdout text | Non-terminal tools do not false-positive as `has_error`; structured exit codes override diagnostic prose heuristics | Relies on host adapter emitting tool lifecycle events |
