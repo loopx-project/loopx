@@ -107,6 +107,65 @@ def cli_option_args(flag: str, value: object) -> list[str]:
     return [f"{flag}={text}"] if text.startswith("-") else [flag, text]
 
 
+def pin_cli_path(raw_path: str | Path) -> str:
+    """Anchor an explicit CLI path to the invoking cwd without stripping spaces or folding `..` before symlinks."""
+    text = str(raw_path)
+    if not text or any(ord(c) < 32 for c in text):
+        return text
+    return str(Path(text).expanduser().absolute())
+
+
+def explicit_global_cli_argv(
+    args: object,
+    *,
+    registry_path: Path | None = None,
+    registry_was_supplied: bool = False,
+    registry_override: str | None = None,
+    runtime_root_override: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Render the invoking LoopX CLI prefix plus explicit global source flags.
+
+    Generated migration, snapshot, and fallback commands must target the exact
+    same registry and runtime root even when copied into another working
+    directory, while keeping default invocations concise when no explicit
+    source override was supplied.
+    """
+    source_env = os.environ if env is None else env
+    argv = list(loopx_cli_argv())
+    raw_registry = getattr(args, "registry", None)
+    env_registry = source_env.get("LOOPX_REGISTRY", "").strip()
+    if registry_override is not None:
+        reg_override = (
+            "@host-global"
+            if registry_override == "@host-global"
+            else pin_cli_path(registry_override)
+        )
+        argv.extend(cli_option_args("--registry", reg_override))
+    elif registry_was_supplied or bool(env_registry):
+        if str(raw_registry) == "@host-global" or (not registry_was_supplied and env_registry == "@host-global"):
+            reg_value: str | None = "@host-global"
+        elif registry_path is not None:
+            reg_value = pin_cli_path(registry_path)
+        elif isinstance(raw_registry, str) and raw_registry.strip():
+            reg_value = pin_cli_path(raw_registry)
+        elif env_registry:
+            reg_value = pin_cli_path(env_registry)
+        else:
+            reg_value = None
+        if reg_value is not None:
+            argv.extend(cli_option_args("--registry", reg_value))
+    runtime_root = (
+        runtime_root_override
+        if runtime_root_override is not None
+        else getattr(args, "runtime_root", None)
+    )
+    if isinstance(runtime_root, str) and runtime_root.strip():
+        resolved_runtime = pin_cli_path(runtime_root)
+        argv.extend(cli_option_args("--runtime-root", resolved_runtime))
+    return argv
+
+
 def current_loopx_cli_argv(*, preserve_override: bool = True) -> list[str]:
     """Pin captured readers to this installed release or explicit CLI.
 

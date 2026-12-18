@@ -12,17 +12,26 @@ def local_private_config_digest(
 ) -> str | None:
     """Hash one project-local private config without returning its contents."""
 
+    snapshot = local_private_config_snapshot(project=project, config_path=config_path)
+    return snapshot[1] if snapshot is not None else None
+
+
+def local_private_config_snapshot(
+    *, project: str | Path, config_path: str | Path
+) -> tuple[bytes, str] | None:
+    """Return private bytes and their binding digest from the same local read."""
+
     root = Path(project).expanduser().resolve()
     relative = PurePosixPath(str(config_path or "").strip().replace("\\", "/"))
     if not relative.parts or relative.is_absolute() or ".." in relative.parts:
         return None
-    path = (root / Path(*relative.parts)).resolve()
     try:
+        path = (root / Path(*relative.parts)).resolve()
         path.relative_to(root)
         content = path.read_bytes()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
-    return f"sha256:{hashlib.sha256(content).hexdigest()}"
+    return content, f"sha256:{hashlib.sha256(content).hexdigest()}"
 
 
 def operator_inbox_binding(

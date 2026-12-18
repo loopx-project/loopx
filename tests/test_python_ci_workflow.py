@@ -19,7 +19,7 @@ WORKFLOW_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (WORKFLOW_ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("provider", ["loopx-ark-turn", "loopx-memt-turn"])
+@pytest.mark.parametrize("provider", ["loopx-memt-turn"])
 def test_core_collection_keeps_optional_provider_tests_explicit(tmp_path: Path, provider: str) -> None:
     (tmp_path / "pyproject.toml").write_text(
         (WORKFLOW_ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8",
@@ -1057,3 +1057,5 @@ def test_lint_test_suite_covers_all_loopx_packages_and_tab_indentation() -> None
     ]
     assert "tests" in positional
     assert "loopx" in positional
+    assert "scripts" in positional
+    assert "packages" in positional

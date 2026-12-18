@@ -312,6 +312,43 @@ def test_turn_runner_projects_only_the_resolved_operator_provider_pair(
     assert dict(captured[0].env or {}) == expected
 
 
+@pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.zstd"])
+@pytest.mark.parametrize("generation", [3, 4])
+@pytest.mark.parametrize("lineage_version", [1, 2])
+def test_unbound_dsh_resume_refuses_only_matching_sdk_history(tmp_path, generation, lineage_version, suffix):
+    lineage = {"goal_id": "goal", "agent_id": "agent", "todo_id": "todo"}
+    context = {"mode": "resume"}
+    request = {"work_contract": {}, "session": {"action": "start_new", "context_policy": context}}
+    native_id = f"dsh-lineage-v{lineage_version}-" + "a" * 64
+    home = tmp_path / "home"
+    args = dict(provider="deepseek-official", model="m", reasoning_effort="high", max_tokens=2048,
+                workspace="/project/a b/🚀", session_root=home, env={}, session_id=native_id)
+    project = home / "sessions" / "--project-a~0020b-~D83D~DE80--"
+    history = project / native_id / f"session.v{generation}{suffix}"
+    history.parent.mkdir(parents=True)
+    history.with_name("session.lock").touch()
+    other = project / ("dsh-lineage-v1-" + "b" * 64)
+    other.mkdir()
+    (other / history.name).touch()
+
+    def prepare():
+        return turn_dsh_host._prepare_dsh_session(tmp_path, None, request, lineage, args)
+
+    assert prepare().store_created is not None
+    history.write_bytes(b"opaque")
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_missing"):
+        prepare()
+    context["mode"] = "fresh"
+    assert prepare() is None
+    assert history.read_bytes() == b"opaque"
+    context["mode"] = "resume"
+    history.parent.rename(project / "original")
+    history.parent.symlink_to(project / "absent", target_is_directory=True)
+    with pytest.raises(BuiltInHostError, match="dsh_session_binding_missing"):
+        prepare()
+    assert not (tmp_path / "goals").exists()
+
+
 def test_dsh_profile_preserves_oar_bindings_and_refuses_sdk_history(tmp_path, monkeypatch):
     from loopx.control_plane.turn_driver.codex_sessions import _session_path, _store_codex_cli_session
 
@@ -983,7 +1020,7 @@ def test_nontext_candidate_fields_reach_the_executor_without_coercion(field, val
     adapted = turn_host_adapter.build_result(request, {**valid, field: value})
     assert type(adapted[field]) is type(value) and adapted[field] == value
     # The generic host route must reject the same raw JSON type even without
-    # the shared DSH/Ark adapter. A transport cannot repair malformed meaning.
+    # the shared DSH adapter. A transport cannot repair malformed meaning.
     direct = {**turn_host_adapter.build_result(request, valid), field: value}
     for result in (adapted, direct):
         verdict = validate_loopx_turn_host_result(_turn_plan(request), result)

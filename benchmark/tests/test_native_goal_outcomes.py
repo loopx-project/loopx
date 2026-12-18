@@ -163,11 +163,16 @@ def test_edgebench_retains_failed_native_score_without_claiming_completion(tmp_p
     assert not (tmp_path / "partial_result.json.tmp").exists()
 
 
-@pytest.mark.parametrize("outcome,expected_code", [
-    ("failed", 1), ("usage_limited", 1), ("cancelled", 130), (None, 1),
-    ("complete", 0), ("blocked", 0), ("paused", 0), ("budget_exhausted", 0),
+@pytest.mark.parametrize("outcome,expected_code,expected_outcome", [
+    ("failed", 1, "failed"), ("usage_limited", 1, "usage_limited"), ("cancelled", 130, "cancelled"),
+    (None, 1, "unknown"), ("unknown", 1, "unknown"), ("future-status", 1, "unknown"),
+    (True, 1, "unknown"), (["complete"], 1, "unknown"), ({"status": "complete"}, 1, "unknown"),
+    ("complete", 0, "complete"), ("blocked", 0, "blocked"), ("paused", 0, "paused"),
+    ("budget_exhausted", 0, "budget_exhausted"), (0, 1, "unknown"), ([], 1, "unknown"),
 ])
-def test_edgebench_cli_persists_native_outcome_even_when_transport_exits_zero(tmp_path, monkeypatch, outcome, expected_code):
+def test_edgebench_cli_persists_native_outcome_even_when_transport_exits_zero(
+    tmp_path, monkeypatch, outcome, expected_code, expected_outcome,
+):
     pytest.importorskip("sforge")
     pytest.importorskip("harbor")
     from benchmark.edgebench import run
@@ -187,7 +192,7 @@ def test_edgebench_cli_persists_native_outcome_even_when_transport_exits_zero(tm
     backend = SimpleNamespace(observe_local_images=lambda **keys: {},
                               registration_options=lambda provider: {},
                               execution_receipt={"exit_code": 0, "execution_started": True},
-                              native_goal_receipt={"native_goal_outcome": outcome} if outcome else None,
+                              native_goal_receipt={"native_goal_outcome": outcome} if outcome is not None else None,
                               provider_failure_receipt=({
                                   "schema_version": "codex_terminal_provider_failure_v0",
                                   "kind": "response_too_many_failed_attempts",
@@ -209,7 +214,7 @@ def test_edgebench_cli_persists_native_outcome_even_when_transport_exits_zero(tm
                      "--effort", "high", "--judge-url", "http://localhost:9999"])
     assert code == expected_code
     receipt = json.loads((trial / "runtime-receipt.json").read_text())
-    assert receipt["native_goal_outcome"] == (outcome or "unknown")
+    assert receipt["native_goal_outcome"] == expected_outcome
     assert receipt["score_countable"] is False
     assert receipt["status"] == ("terminal" if expected_code == 0 else
                                   "cancelled" if expected_code == 130 else "runner_failed")
@@ -218,6 +223,7 @@ def test_edgebench_cli_persists_native_outcome_even_when_transport_exits_zero(tm
     artifact = trial / ("final_result.json" if terminal else "partial_result.json")
     result = json.loads(artifact.read_text())
     assert result["runtime_status"] == receipt["status"]
+    assert result["native_goal_outcome"] == expected_outcome
     assert result["best_score"] == 4 and result["total_rounds"] == 1
     assert (trial / "final_result.json").exists() is terminal
     assert (trial / "partial_result.json").exists() is not terminal
@@ -253,7 +259,8 @@ def test_edgebench_cli_persists_native_outcome_even_when_transport_exits_zero(tm
 def test_docker_collection_preserves_real_worker_outcome(tmp_path, goal, turn, expected_status):
     from benchmark.edgebench.run import _result_status, _write_native_final_result
     from benchmark.runtime.sforge_backend import RecordingDockerBackend
-    from benchmark.runtime.harbor import NATIVE_GOAL_SOURCE_PATHS
+    from benchmark.runtime.source import NATIVE_GOAL_SOURCE_PATHS
+    from benchmark.runtime.codex import write_native_model_route
     from sforge.harness.run_agent import RunResult
 
     # The production worker really spawns a stdio app-server; only inference is
@@ -287,6 +294,8 @@ def test_docker_collection_preserves_real_worker_outcome(tmp_path, goal, turn, e
                "LOOPX_WAKE_LOG_DIR": "/logs/agent/wakes", "CODEX_BIN": "/tmp/codex",
                "MODEL_NAME": "fixture", "REASONING_EFFORT": "high", "PYTHONPATH": "/tmp/source",
                "OPENAI_BASE_URL": "http://localhost:8123/v1", "OPENAI_API_KEY": "fixture-key"}
+        route = write_native_model_route(tmp_path, env)
+        backend.copy_to_container(handle, route, PurePosixPath("/tmp/source/benchmark/runtime") / route.name)
         backend.execution_command = "python3 -m benchmark.runtime.worker"
         observed = backend.exec_run_with_timeout(handle, ["/bin/bash", "-c", backend.execution_command],
                                                 environment=env, timeout=30, user="root")

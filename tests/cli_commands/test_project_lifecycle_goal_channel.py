@@ -15,6 +15,7 @@ from loopx.cli_commands import (
     project_lifecycle_sinks,
 )
 from loopx.cli_runtime import add_subcommand_format, build_cli_parser
+from loopx.control_plane.effect_program import SettlementResult
 from loopx.control_plane.capability_hooks import (
     POST_WRITEBACK_HOOK_RESULT_SCHEMA_VERSION,
     PostWritebackHookRegistration,
@@ -424,8 +425,9 @@ def test_refresh_state_dispatches_and_replays_post_writeback_sidecar(
         project_lifecycle_refresh_state,
         "read_heartbeat_settlement",
         lambda *args, **kwargs: SimpleNamespace(
+            heartbeat_receipt=None,
             identity=SimpleNamespace(value=None),
-            delivery=SimpleNamespace(failure=None),
+            delivery=SettlementResult.pure({}),
             progress={
                 "schema_version": "quota_settlement_progress_v0",
                 "state": "settled",
@@ -436,12 +438,7 @@ def test_refresh_state_dispatches_and_replays_post_writeback_sidecar(
     )
     monkeypatch.setattr(
         project_lifecycle_refresh_state,
-        "settlement_result_payload",
-        lambda result: {"status": "settled"},
-    )
-    monkeypatch.setattr(
-        project_lifecycle_refresh_state,
-        "resolve_runtime_root",
+        "effective_runtime_root",
         lambda *args, **kwargs: runtime_root,
     )
     monkeypatch.setattr(

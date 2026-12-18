@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from . import __version__
 from .cli_commands.summary_all_registration import GLOBAL_READ_COMMANDS
@@ -32,6 +32,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "commands",
         "demo",
         "doctor",
+        "dsh-launch",
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
@@ -94,6 +95,7 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
         "deepresearch",
         "external-evidence",
         "agent-turn-recall",
+        "preset",
         "upgrade-plan",
     }
 ) | _WORKSPACE_CHAT_COMMANDS
@@ -103,12 +105,63 @@ _CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
 _CORE_BACKUP_COMMANDS = frozenset({"backup-state", "configuration-backup"})
 
 
+# Above this many choices an invalid-choice error names the closest match
+# instead of repeating every choice. The root command set points at
+# `commands --registered`; other large sets stay in that command's --help.
+_INLINE_CHOICE_LIMIT = 12
+# A usage line longer than this (24 of 470 parsers; `todo` and `quota` exceed
+# 4 KB) is replaced in error output by a pointer to the command's --help.
+_ERROR_USAGE_LIMIT = 1000
+
+
 class LoopXArgumentParser(argparse.ArgumentParser):
     """Require complete option names across the automation-facing CLI."""
 
     def __init__(self, *args, **kwargs) -> None:
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
+
+    def _hint_prog(self) -> str:
+        """Keep short PATH launches, but never redirect a hint to another install."""
+        script = sys.argv[0] if sys.argv else ""
+        name = self.prog.partition(" ")[0]
+        if (name not in ("loopx", "loopx.exe") or os.path.basename(script) != name
+                or not os.path.dirname(script)):
+            return self.prog
+        import shutil
+
+        from .install_contract import render_host_cli_command
+
+        # Windows console wrappers can strip .exe from argv[0].
+        if os.name == "nt" and not script.endswith(".exe"):
+            script += ".exe"
+        if shutil.which(name) == script:
+            return self.prog
+        return render_host_cli_command([script]) + self.prog[len(name):]
+
+    def error(self, message: str) -> NoReturn:
+        usage = self.format_usage()
+        if len(usage) > _ERROR_USAGE_LIMIT:
+            usage = f"usage: {self.prog} [options]  (see: {self._hint_prog()} --help)\n"
+        self.exit(2, f"{usage}{self.prog}: error: {message}\n")
+
+    def _check_value(self, action: argparse.Action, value: Any) -> None:
+        choices = action.choices
+        if choices is None or value in choices:
+            return
+        import difflib
+
+        names = [str(choice) for choice in choices]
+        close = difflib.get_close_matches(str(value), names, n=3)
+        if len(names) > _INLINE_CHOICE_LIMIT:
+            if getattr(action, "_loopx_root_commands", False):
+                detail = f"{len(names)} choices; see: {self._hint_prog()} commands --registered"
+            else:
+                detail = f"{len(names)} choices; see: {self._hint_prog()} --help"
+        else:
+            detail = f"choose from {', '.join(map(repr, names))}"
+        suggestion = f"; did you mean {' or '.join(map(repr, close))}?" if close else ""
+        raise argparse.ArgumentError(action, f"invalid choice: {value!r} ({detail}){suggestion}")
 
 
 class _SelectedParseRejected(Exception):
@@ -120,7 +173,7 @@ class _SelectedParseRejected(Exception):
 
 
 class _SelectedArgumentParser(LoopXArgumentParser):
-    def error(self, message: str) -> None:
+    def error(self, message: str) -> NoReturn:
         raise _SelectedParseRejected(self, message)
 
 
@@ -180,12 +233,31 @@ def resolve_global_output_format(args: argparse.Namespace) -> str:
     return "markdown"
 
 
+def _module_invocation_prog() -> str | None:
+    """Name a module launch by the command that re-runs it.
+
+    Before Python 3.14 argparse names `python -m loopx.cli` after the file
+    (`cli.py`), so a usage or `--help` hint copied from an error cannot run.
+    Console scripts and other launches keep argparse's own name.
+    """
+    main = sys.modules.get("__main__")
+    spec = getattr(main, "__spec__", None)
+    module = getattr(spec, "name", None)
+    if not isinstance(module, str) or not module.startswith("loopx") or not sys.executable:
+        return None
+    from .install_contract import render_host_cli_command
+
+    module = module.removesuffix(".__main__")
+    return render_host_cli_command([sys.executable, "-m", module])
+
+
 def build_cli_parser(
     *, parser_class: type[LoopXArgumentParser] = LoopXArgumentParser
 ) -> tuple[LoopXArgumentParser, argparse._SubParsersAction]:
     """Build the one canonical global grammar and return its command registrar."""
 
-    parser = parser_class(description="LoopX control-plane helper.")
+    prog = _module_invocation_prog()
+    parser = parser_class(description="LoopX control-plane helper.", **({"prog": prog} if prog else {}))
     parser.add_argument("--version", action="version", version=f"loopx {__version__}")
     parser.add_argument(
         "--registry",
@@ -199,7 +271,20 @@ def build_cli_parser(
         "--cli-bin", dest="control_cli_bin", type=validate_cli_bin,
         help="Preserve this executable name/path in generated control commands; does not execute it or change permissions.",
     )
-    return parser, parser.add_subparsers(dest="command", required=True)
+    # Only the selected root lacks the full command list. Its children use
+    # the canonical grammar and can render their own errors without a reparse.
+    child_class = LoopXArgumentParser if parser_class is _SelectedArgumentParser else parser_class
+    # The complete name list is `commands --registered`, read from this parser.
+    # Spelling every command into each usage line made one mistyped word print
+    # several kilobytes. `loopx --help` stays the short home page.
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=True,
+        parser_class=child_class,
+        metavar="<command>",
+    )
+    setattr(subparsers, "_loopx_root_commands", True)
+    return parser, subparsers
 
 
 def user_supplied_registry(argv: list[str] | None) -> bool:
@@ -679,6 +764,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .capabilities.external_research.cli import register_external_evidence_commands
 
         register_external_evidence_commands(subparsers, add_subcommand_format)
+    elif command == "preset":
+        from .cli_commands.preset import register_preset_commands
+
+        register_preset_commands(subparsers, add_subcommand_format)
     elif command == "upgrade-plan":
         from .cli_commands.support_control_promotion import register_promotion_control_commands
 
@@ -922,6 +1011,7 @@ def _dispatch_common_command(
     if args.command == "commands":
         from .help_surface import (
             build_command_reference_payload, render_command_reference_markdown,
+            render_registered_commands_markdown,
         )
 
         from .python_install_owner import split_cli_compatibility_ready
@@ -932,6 +1022,13 @@ def _dispatch_common_command(
             if _workspace_installed():
                 selected |= _WORKSPACE_COMMANDS
             available_commands = frozenset(selected)
+        if getattr(args, "registered", False):
+            print_payload(
+                {"ok": True, "commands": _registered_root_command_names(available_commands)},
+                output_format(args),
+                render_registered_commands_markdown,
+            )
+            return 0
         print_payload(build_command_reference_payload(available_commands=available_commands),
             output_format(args), render_command_reference_markdown)
         return 0
@@ -1246,6 +1343,10 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
             runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
         )
+    elif args.command == "preset":
+        from .cli_commands.preset import handle_preset_command
+
+        result = handle_preset_command(args, output_format=output_format, print_payload=print_payload)
     elif args.command == "upgrade-plan":
         from .cli_commands.support_control_promotion import handle_promotion_control_command
 
@@ -1299,9 +1400,21 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
     return result
 
 
+def _registered_root_command_names(available_commands: frozenset[str] | None) -> list[str]:
+    """Use the active command reference scope, including Core's direct backup routes."""
+    if available_commands is not None:
+        return sorted(available_commands | _CORE_BACKUP_COMMANDS)
+    from .cli import build_parser
+
+    for action in build_parser()._actions:
+        if getattr(action, "_loopx_root_commands", False) and action.choices is not None:
+            return sorted(str(name) for name in action.choices)
+    raise RuntimeError("missing root command registrar")
+
+
 def _available_selected_commands() -> frozenset[str]:
     from .capabilities.agent_turn_recall.catalog_entry import agent_turn_recall_installed
-    from .capabilities.benchmark_toolkit.catalog_entry import benchmark_toolkit_installed
+    from .capabilities.benchmark_catalog.catalog_entry import benchmark_toolkit_installed
     from .capabilities.deep_research.catalog_entry import research_workflows_installed
     from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
     from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
@@ -1320,6 +1433,19 @@ def _available_selected_commands() -> frozenset[str]:
     return frozenset(commands)
 
 
+def _select_full_install_command(command: str | None) -> bool:
+    if command not in _FULL_INSTALL_SELECTED_COMMANDS:
+        return False
+    if not _standalone_core():
+        return True
+    # Both Core commands require the complete CLI compatibility installation.
+    if command in {"preset", "upgrade-plan"}:
+        from .python_install_owner import split_cli_compatibility_ready
+
+        return split_cli_compatibility_ready()
+    return False
+
+
 def _standalone_core() -> bool:
     from .python_install_owner import active_core_distribution
 
@@ -1330,6 +1456,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
     """Inspect whether the optional Workspace wheel is installed and matches Core."""
     from .python_install_owner import (
         WORKSPACE_DISTRIBUTION,
+        WORKSPACE_NATIVE_CHAT_MODULES,
         inspect_builtin_capability_distribution,
     )
 
@@ -1344,12 +1471,17 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
             "loopx.dashboard_launcher",
             "loopx.cli_commands.support_control_chat",
             "loopx.cli_commands.support_control_chat_endpoint",
-            "loopx.capabilities.native_chat.session_calendar_tasks",
-            "loopx.capabilities.native_chat.steward_managed_mode",
-            "loopx.capabilities.native_chat.steward_monitor",
-            "loopx.capabilities.native_chat.steward_reports",
-            "loopx.capabilities.native_chat.steward_turn",
+            "loopx.attached_session",
+            "loopx.attached_session_api",
+            "loopx.cli_commands.worker_bridge",
+            *WORKSPACE_NATIVE_CHAT_MODULES,
             "loopx.extensions.lark.steward_reports",
+            "loopx.presentation.codex_attached_api",
+            "loopx.presentation.configuration_api",
+            "loopx.presentation.explore_results_api",
+            "loopx.presentation.goal_amendment_api",
+            "loopx.presentation.goal_direction_api",
+            "loopx.presentation.request_control_api",
             "loopx.presentation.research_analysis_api",
             "loopx.presentation.runtime_workspace",
         ),
@@ -1382,15 +1514,37 @@ def _wants_attached_worker_bridge(raw_argv: list[str]) -> bool:
     return find_spec("loopx.cli") is None
 
 
-def _run_full_cli(raw_argv: list[str]) -> int:
-    from .python_install_owner import split_cli_compatibility_ready
+def _run_full_cli(raw_argv: list[str], *, rejection: _SelectedParseRejected | None = None) -> int:
+    from .python_install_owner import inspect_cli_compatibility_distribution
 
-    if _standalone_core() and not split_cli_compatibility_ready():
-        parser, _ = build_cli_parser()
+    compatibility = inspect_cli_compatibility_distribution() if _standalone_core() else None
+    if compatibility is not None and not compatibility["ready"]:
+        if rejection is not None:
+            LoopXArgumentParser.error(rejection.parser, str(rejection))
+        parser, commands = build_cli_parser()
+        commands.metavar = "COMMAND"
+        if compatibility["installed"]:
+            dependencies = compatibility.get("unavailable_dependencies")
+            detail = f" Requires {', '.join(dependencies)}." if dependencies else ""
+            parser.error(
+                f"{compatibility['distribution']} is installed but unavailable.{detail} "
+                "Run loopx doctor --installation-only --deep to check this installation."
+            )
         parser.error(
             "this command or argument is unavailable in the standalone core; "
             "use its supported CLI options or the ordinary LoopX installation"
         )
+    if _standalone_core():
+        from .python_install_owner import split_cli_command_order
+
+        command = _top_level_command(raw_argv)
+        order = split_cli_command_order()
+        if order and command not in order:
+            # Validate the ordered choices only. A global option can mask a
+            # known command, whose remaining arguments need the full parser.
+            parser, subparsers = build_cli_parser()
+            subparsers.add_parser(order[0], aliases=order[1:], add_help=False)
+            parser.parse_known_args(raw_argv)
     from .cli import main as cli_main
 
     return cli_main(raw_argv)
@@ -1420,10 +1574,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"LoopX BYOC runtime blocked ({byoc['reason']}). Run loopx doctor for details.", file=sys.stderr)
             return 2
     if command is None and _standalone_core():
-        # The canonical global parser handles version and malformed/missing
-        # arguments without importing an intentionally omitted command facade.
-        parser, _ = build_cli_parser()
-        parser.parse_args(raw_argv)
+        # Keep version local. Only a complete installation can render the full command list.
+        parser, commands = build_cli_parser(parser_class=_SelectedArgumentParser)
+        commands.metavar = "COMMAND"
+        try:
+            parser.parse_args(raw_argv)
+        except _SelectedParseRejected as exc:
+            return _run_full_cli(raw_argv, rejection=exc)
         return 0
     from .usage_ping import begin, finish
 
@@ -1451,7 +1608,7 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
         register_machine_configuration_commands(subparsers, add_subcommand_format)
         return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
     if command == "benchmark" and _standalone_core():
-        from .capabilities.benchmark_toolkit.catalog_entry import (
+        from .capabilities.benchmark_catalog.catalog_entry import (
             BENCHMARK_TOOLKIT_INSTALL_HINT, benchmark_toolkit_installed,
         )
 
@@ -1572,14 +1729,18 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
     if command in _CORE_UPDATE_COMMANDS and _standalone_core():
         args = parse_cli_args(_build_selected_parser(command), raw_argv)
         return _dispatch_selected(args, raw_argv)
-    if command in _SELECTED_COMMANDS or (
-        command in _FULL_INSTALL_SELECTED_COMMANDS and not _standalone_core()
-    ):
+    if command in _SELECTED_COMMANDS or _select_full_install_command(command):
+        parser = _build_selected_parser(command)
         try:
-            args = parse_cli_args(_build_selected_parser(command), raw_argv)
+            args = parse_cli_args(parser, raw_argv)
         except _SelectedParseRejected as exc:
             if command == "lark-inbox" and _standalone_core():
                 LoopXArgumentParser.error(exc.parser, str(exc))
+            # The same registrar owns both subcommand grammars. Only root errors need full usage.
+            if command == "performance-diagnosis":
+                if exc.parser is not parser:
+                    LoopXArgumentParser.error(exc.parser, str(exc))
+                return _run_full_cli(raw_argv, rejection=exc)
             return _run_full_cli(raw_argv)
         if command == "capability" and args.capability_command == "inspect" and _standalone_core():
             return _dispatch_selected(args, raw_argv)

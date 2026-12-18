@@ -818,17 +818,16 @@ active users and recoverable dependency definitions. Keep this an explicit maint
 launched from Python and control-plane test drivers. New source files in these
 owners need no per-file compiler registration. All TypeScript tests under
 `tests/control_plane_ts/` and examples under `examples/coordination/` are included
-by default. The explicit legacy test exclusions in `tsconfig.control-plane.json`
-remain outside this typecheck until their existing errors are fixed; the coverage
-test bounds that list and checks its ordering, uniqueness and paths.
+by default with zero legacy exclusions; `tests/control_plane_ts/tsconfig_coverage.test.ts`
+enforces that `tsconfig.control-plane.json` keeps the exclude list empty.
 `npm run test:control-plane` separately discovers and executes
 `tests/control_plane_ts/*.test.ts`.
 
 `npm run typecheck:control-plane` 按既有目录发现全部控制面与 ZCode TypeScript
 源码，包含 Python 启动的独立桥接入口和控制面测试驱动；新增源码无需逐个登记。
 `tests/control_plane_ts/` 下的全部 TypeScript 测试及 `examples/coordination/`
-下的示例默认纳入类型检查。`tsconfig.control-plane.json` 中显式排除的历史测试，
-仍需修复已有类型错误后再纳入；覆盖测试约束该列表的数量上限、排序、唯一性和路径。
+下的示例默认全部纳入类型检查且不再保留历史排除项；`tests/control_plane_ts/tsconfig_coverage.test.ts`
+约束 `tsconfig.control-plane.json` 的排除列表保持为空。
 `npm run test:control-plane` 另行发现并运行 `tests/control_plane_ts/*.test.ts`。
 
 Run from the repository or dedicated worktree root with `uv`. The project's
@@ -1326,6 +1325,20 @@ changes remain subject to the existing owner review.
 以及重构后悄悄回到热路径的字段。预算保护有用且有界的决策。
 解释新增或删除的语义字段，预算调整按下述流程判断；默认 agent-facing 投影变化
 仍遵循既有的 owner review。
+
+When a default CLI surface exceeds its budget, the differential smoke reports
+counts for all overruns and up to three examples in `cli-output-ceiling-deltas`. Match the same row,
+output part (stdout or recovered body) and metric on both revisions. A null
+delta means the base lacks that measurement. A zero delta still fails the
+absolute limit. If POSIX scratch space is restricted, the fixture uses the
+native temporary directory and counts its full path. Compare both revisions
+under the same physical root before attributing growth to the candidate.
+
+默认 CLI 输出超限时，差分检查在 `cli-output-ceiling-deltas` 中汇总全部超限指标并列出最多三个实例。
+两个版本按同一场景、输出部分（标准输出或恢复正文）和指标配对。差值为空表示
+缺少对应基线，差值为零仍须遵守绝对上限。POSIX 临时目录受限时，夹具改用
+系统选定的临时目录，完整路径计入预算。判断候选是否引入增长前，应在相同的
+物理目录下对照两个版本。
 
 The full diagnostic packet remains an explicit drill-down surface. Moving a
 field off the default path is acceptable only when the default still tells the

@@ -261,173 +261,11 @@ def test_watch_source_accepts_standard_monitor_action_kind_and_rejects_write_kin
     assert managed_watch.watch_source({**base, "action_kind": "implement"}, "worker-monitor") is None
 
 
-def test_ark_managed_agent_registered_watch_admits_readonly_sandbox_and_next_window(
-    steward, tmp_path, monkeypatch,  # noqa: F811
-):
-    """An Ark Managed Agent session with a due monitor Todo gets remote_managed_sandbox read_only_advisory policy."""
-    from loopx.control_plane.effect_runtime import effect_runtime_result
-    from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    _, runtime, _, _, binding, _, _ = steward
-    initial, managed = original(steward)
-    storage(runtime, "sqlite")
-    plan = managed.prepare(binding["binding_id"], session_id=initial)["plan"]
-    employee = managed.prepare(
-        binding["binding_id"], session_id=initial, expected_plan_id=plan["plan_id"], execute=True
-    )["actor"]
-    goal, agent = employee["goal_id"], "ark-monitor-agent"
-    registry = json.loads(runtime.registry_path.read_text())
-    current = next(g for g in registry["goals"] if g["id"] == goal)
-    current["coordination"]["registered_agents"].append(agent)
-    runtime.registry_path.write_text(json.dumps(registry))
-    workspace = Path(load_goal_from_registry(runtime.registry_path, goal)["repo"]).resolve()
-    watch_due = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
-    item = cli(
-        runtime, "todo", "add", "--goal-id", goal, "--role", "agent",
-        "--text", "Run periodic read-only alert watch.", "--claimed-by", agent,
-        "--task-class", "continuous_monitor", "--action-kind", "monitor",
-        "--target-key", "ark-ma-periodic-watch", "--watch-only", "--cadence", "30m",
-        "--next-due-at", watch_due, "--execute",
-    )
-    sid = "a" * 32
-    session_state = {
-        "session_id": sid,
-        "goal_id": goal,
-        "goal_instance_id": None,
-        "managed_agent_id": agent,
-        "managed_workspace_path": str(workspace),
-        "agent_id": "ark-managed-agent",
-        "executor_endpoint_id": "ark-managed-agent",
-        "adapter_kind": "ark_managed_agent",
-        "session_mode": "managed_runtime",
-        "channel_id": f"agent.{agent}",
-        "status": "ready",
-        "active_turn_id": None,
-        "continue_goal": True,
-    }
-    actor = {
-        "schema_version": "loopx_managed_session_actor_v0",
-        "session_id": sid,
-        "goal_id": goal,
-        "goal_instance_id": None,
-        "agent_id": agent,
-        "workspace_path": str(workspace),
-    }
-    source = {
-        "todo_id": item["todo_id"],
-        "target_key": "ark-ma-periodic-watch",
-        "next_due_at": watch_due,
-        "cadence": "30m",
-        "action_kind": "monitor",
-    }
-    req = {
-        "operation": "native_turn",
-        "host": "ark-managed-agent",
-        "actor": actor,
-        "turn_instance_id": "monitor.watch-ark-1",
-        "todo_id": item["todo_id"],
-        "validation_command": None,
-        "work_kind": "native_turn",
-        "registered_watch": source,
-    }
-    admitted = effect_runtime_result(
-        "collaboration.session.managed_turn.admit",
-        {
-            "session": session_state,
-            "queued_turn_count": 0,
-            "goal_active": True,
-            "goal": {
-                "goal_id": goal,
-                "goal_instance_id": None,
-                "status": "active",
-                "workspace_path": str(workspace),
-                "registered_agents": [agent],
-            },
-            "request": req,
-            "registered_watch": source,
-        },
-    )
-    assert admitted["goal_workspace_path"] == str(workspace)
-    policy = effect_runtime_result(
-        "collaboration.session.managed_turn.sandbox_policy",
-        {
-            "host": "ark-managed-agent",
-            "actor": actor,
-            "authority": {
-                "should_run": True,
-                "normal_delivery_allowed": True,
-                "_work_identity": {"goal_id": goal, "agent_id": agent, "todo_id": item["todo_id"]},
-                "execution_preparation": {
-                    "todo_id": item["todo_id"],
-                    "agent_id": agent,
-                    "state": "ready",
-                    "delivery_allowed": True,
-                },
-                "heartbeat_receipt": {"settlement_identity": {"todo_id": item["todo_id"]}},
-                "selected_todo": {"todo_id": item["todo_id"]},
-                "work_boundary": {"write_scope": ["**"]},
-            },
-            "validation": {
-                "todo_id": item["todo_id"],
-                "state": "ready",
-            },
-            "registered_watch": source,
-        },
-    )
-    assert policy == {
-        "type": "remote_managed_sandbox",
-        "sandboxEnforced": True,
-        "readOnlyEnforced": False,
-        "workspacePath": str(workspace),
-        "admittedWriteScope": "read_only_advisory",
-    }
-    guard = continuation.check_continuation(ManagedSessionTurn(runtime), actor, (), session=session_state)[1]
-    assert guard["effective_action"] == "normal_run"
-    assert guard["selected_todo"]["todo_id"] == item["todo_id"]
-    turn_key = "sha256:" + ("1" * 64)
-    execution = {
-        "schema_version": "loopx_turn_execution_v0",
-        "ok": True,
-        "dry_run": False,
-        "replayed": False,
-        "execution_mode": "isolated-headless",
-        "mode": "run_once",
-        "result_kind": "wait",
-        "status": "stopped",
-        "host": {"kind": "ark-managed-agent"},
-        "scheduler": {"completed": False},
-        "quota_slot_spend_count": 0,
-        "effects": {
-            "host_invoked": True,
-            "state_written": False,
-            "quota_spent": False,
-            "scheduler_acknowledged": False,
-        },
-        "receipt": {
-            "schema_version": "loopx_turn_receipt_validation_v0",
-            "ok": True,
-            "result_kind": "wait",
-            "status": "stopped",
-            "turn_key": turn_key,
-            "lineage": {"goal_id": goal, "agent_id": agent, "todo_id": item["todo_id"]},
-            "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
-        },
-    }
-    decisions = scheduled_turn_followups(
-        guard,
-        [ScheduledTurnCheck(execution, watch_observation={"source": source, "host": "ark-managed-agent"})],
-        actor=actor,
-    )
-    assert decisions == [{"next_window": True}]
-
-
-@pytest.mark.parametrize("host_kind", ["oar", "ark-managed-agent"])
+@pytest.mark.parametrize("host_kind", ["oar"])
 def test_regular_non_watch_wait_with_empty_write_scope_does_not_report_task_read_only(
     steward, tmp_path, monkeypatch, host_kind,  # noqa: F811
 ):
-    """Regular Pi (OAR) and Ark MA tasks with write_scope=[] returning wait must not set task_read_only."""
-    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
+    """Regular Pi (OAR) tasks with write_scope=[] returning wait must not set task_read_only."""
     from loopx.chat.oar_chat_adapter import OarChatAdapter
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
@@ -476,25 +314,6 @@ def test_regular_non_watch_wait_with_empty_write_scope_does_not_report_task_read
         adapter.close_session = lambda: None
         adapter.detach_for_shutdown = lambda: None
         adapter.close = lambda: None
-    else:
-        session = store.create_session(
-            goal_id=goal, managed_agent_id=agent, managed_workspace_path=str(workspace),
-            agent_id="ark-managed-agent", executor_endpoint_id="ark-managed-agent",
-            adapter_kind="ark_managed_agent", upstream_thread_id="sesn-ark-wait-1",
-            channel_id=f"agent.{agent}",
-        )
-        adapter = object.__new__(ArkMaChatAdapter)
-        adapter.ark_agent_id = "ark-agent-wait-1"
-        adapter.session_id = "sesn-ark-wait-1"
-        adapter.context_generation = "epoch-1"
-        adapter.work_dir = workspace
-        adapter.healthcheck = lambda: True
-        adapter.ensure_started = lambda: None
-        adapter.start_native_task_turn = lambda *a, **kw: {"message": wait_answer}
-        adapter.set_launch_guard = lambda *a, **kw: None
-        adapter.close_session = lambda: None
-        adapter.detach_for_shutdown = lambda: None
-        adapter.close = lambda: None
 
     sid = session["session_id"]
     runtime.adapters[sid] = adapter
@@ -521,7 +340,6 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
         ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
         monitor_turn_id,
     )
-    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from loopx.control_plane.runtime.time import now_utc
     from loopx.control_plane.turn_driver.loop_controller import scheduled_turn_followups
 
@@ -533,7 +351,7 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
     employee = managed.prepare(
         binding["binding_id"], session_id=initial, expected_plan_id=plan["plan_id"], execute=True
     )["actor"]
-    goal, agent = employee["goal_id"], "watch-contract-fail-ark-ma"
+    goal, agent = employee["goal_id"], "watch-contract-fail-codex"
     registry = json.loads(runtime.registry_path.read_text())
     current = next(g for g in registry["goals"] if g["id"] == goal)
     current["coordination"]["registered_agents"].append(agent)
@@ -554,12 +372,18 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
         "cadence": item["cadence"],
         "action_kind": item["action_kind"],
     }
-    session = store.create_session(
-        goal_id=goal, managed_agent_id=agent, managed_workspace_path=str(workspace),
-        agent_id="ark-managed-agent", executor_endpoint_id="ark-managed-agent",
-        adapter_kind="ark_managed_agent", upstream_thread_id="sesn-ark-watch-cf-1",
+    fake = Path(runtime.codex_bin)
+    malformed_reply = json.dumps({"result_kind": "wait", "summary": 123, "recommended_action": None})
+    fake.write_text(fake.read_text().replace('"message": "Runtime response."', '"message": ' + repr(malformed_reply)))
+    session = runtime.open_session(
+        goal_id=goal,
+        agent_id="codex",
+        work_dir=workspace,
+        objective="Poll external alerts without changing workspace state.",
         channel_id=f"agent.{agent}",
-    )
+        mode="new",
+        managed_agent_id=agent,
+    )[0]
     sid = session["session_id"]
     actor = {
         "schema_version": "loopx_managed_session_actor_v0",
@@ -570,28 +394,23 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
         "workspace_path": str(workspace),
     }
     call_count = 0
+    real_ensure = runtime._ensure_adapter_locked
 
-    def malformed_host_reply(*args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        return {"message": json.dumps({"result_kind": "wait", "summary": 123, "recommended_action": None})}
+    def counting_ensure(*args, **kwargs):
+        adapter = real_ensure(*args, **kwargs)
+        if not getattr(adapter, "_counting_patched", False):
+            orig = adapter.start_native_task_turn
 
-    adapter = object.__new__(ArkMaChatAdapter)
-    adapter.runtime_id = "ark-managed-agent"
-    adapter.display_name = "Ark Managed Agent"
-    adapter.permission_mode = "unrestricted_explicit"
-    adapter.ark_agent_id = "ark-agent-watch-cf"
-    adapter.session_id = "sesn-ark-watch-cf-1"
-    adapter.context_generation = "epoch-1"
-    adapter.work_dir = workspace
-    adapter.healthcheck = lambda: True
-    adapter.ensure_started = lambda: None
-    adapter.start_native_task_turn = malformed_host_reply
-    adapter.set_launch_guard = lambda *a, **kw: None
-    adapter.close_session = lambda: None
-    adapter.detach_for_shutdown = lambda: None
-    adapter.close = lambda: None
-    runtime.adapters[sid] = adapter
+            def wrapped(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                return orig(*args, **kwargs)
+
+            adapter.start_native_task_turn = wrapped
+            adapter._counting_patched = True
+        return adapter
+
+    monkeypatch.setattr(runtime, "_ensure_adapter_locked", counting_ensure)
 
     service = ManagedSessionTurn(runtime)
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
@@ -687,3 +506,150 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
 
     cand, settled = retry_candidate(_StubStore(), actor, expected_operation, prior_lock_turn, None)
     assert cand is None and settled == retry_cf_turn
+
+
+def test_monitor_only_peer_runs_due_watch_alongside_unclaimed_advancement_and_opens_next_window(
+    steward, tmp_path, monkeypatch,  # noqa: F811
+):
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    store, runtime, _, _, binding, _, _ = steward
+    initial, managed = original(steward)
+    storage(runtime, "sqlite")
+    plan = managed.prepare(binding["binding_id"], session_id=initial)["plan"]
+    employee = managed.prepare(
+        binding["binding_id"],
+        session_id=initial,
+        expected_plan_id=plan["plan_id"],
+        execute=True,
+    )["actor"]
+    goal, agent = employee["goal_id"], "monitor-peer"
+    registry = json.loads(runtime.registry_path.read_text())
+    current = next(g for g in registry["goals"] if g["id"] == goal)
+    current["coordination"]["registered_agents"].append(agent)
+    current["coordination"]["agent_work_modes"] = {agent: "monitor_only"}
+    runtime.registry_path.write_text(json.dumps(registry))
+
+    workspace = Path(load_goal_from_registry(runtime.registry_path, goal)["repo"])
+    fake = Path(runtime.codex_bin)
+    answer = {
+        "result_kind": "wait",
+        "classification": "review",
+        "summary": "No new alert transitions observed.",
+        "next_action": "Wait for the next 30m watch window.",
+    }
+    fake.write_text(
+        fake.read_text().replace(
+            '"message": "Runtime response."',
+            '"message": ' + repr(json.dumps(answer)),
+        )
+    )
+    session = runtime.open_session(
+        goal_id=goal,
+        agent_id="codex",
+        work_dir=workspace,
+        objective="Monitor read-only alert feed",
+        channel_id=f"goal.{goal}",
+        mode="new",
+        managed_agent_id=agent,
+    )[0]
+    sid = session["session_id"]
+
+    # An unclaimed P1 advancement task on the same shared Goal must not starve the monitor_only peer.
+    cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        goal,
+        "--role",
+        "agent",
+        "--priority",
+        "P1",
+        "--text",
+        "Unclaimed shared-goal engineering task.",
+        "--execute",
+    )
+    watch_item = cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        goal,
+        "--role",
+        "agent",
+        "--priority",
+        "P1",
+        "--text",
+        "Poll read-only alert feed every 30m.",
+        "--claimed-by",
+        agent,
+        "--task-class",
+        "continuous_monitor",
+        "--action-kind",
+        "monitor",
+        "--target-key",
+        "alert-feed-watch",
+        "--watch-only",
+        "--cadence",
+        "30m",
+        "--next-due-at",
+        (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat(),
+        "--execute",
+    )
+
+    service = ManagedSessionTurn(runtime)
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    row = next(t for t in StewardMonitor(runtime).todos(actor) if t["todo_id"] == watch_item["todo_id"])
+    source = managed_watch.watch_source(row, agent)
+    assert source is not None
+
+    _, guard = continuation.check_continuation(service, actor, (), session=runtime.store.load_session(sid))
+    assert guard["effective_action"] == "monitor_due"
+    assert guard["should_run"] is True
+    assert guard["selected_todo"]["todo_id"] == watch_item["todo_id"]
+
+    # Window 1 dispatches and settles cleanly under monitor_due.
+    changed = pump_steward_monitors(runtime)
+    watch_turns = [t for t in changed if t.get("session_id") == sid]
+    assert len(watch_turns) == 1
+    done = finish(runtime, watch_turns[0])
+    assert done["status"] == "completed"
+    native = done["response"]["native_loopx"]
+    assert native["ok"] is True
+    assert native["result_kind"] == "wait"
+
+    # Before cadence elapses, observation_window schedules the next window via closedWatch(monitor_due).
+    _, guard_after = continuation.check_continuation(service, actor, (), session=runtime.store.load_session(sid))
+    assert guard_after["effective_action"] == "monitor_due"
+    operation, due = managed_watch.observation_window(service, actor, source, guard_after)
+    assert operation is None and due is not None
+
+    # Once cadence elapses, closedWatch accepts monitor_due and opens Window 2.
+    monkeypatch.setattr(managed_watch, "now_utc", lambda: due + timedelta(seconds=1))
+    next_operation, next_due = managed_watch.observation_window(service, actor, source, guard_after)
+    assert next_operation is not None and next_due is None
+
+    # Fail-closed: monitor_due paired with an advancement_task must never dispatch.
+    fake_service = Mock()
+    fake_service.store = runtime.store
+    fake_service.controller = runtime
+    monkeypatch.setattr(
+        continuation,
+        "check_continuation",
+        lambda *_args, **_kwargs: (
+            actor,
+            {
+                "should_run": True,
+                "effective_action": "monitor_due",
+                "selected_todo": {
+                    "todo_id": "todo_fake_adv",
+                    "task_class": "advancement_task",
+                    "claimed_by": agent,
+                    "status": "open",
+                },
+            },
+        ),
+    )
+    assert continuation.advance_idle_session(fake_service, actor) is None
+    fake_service.submit.assert_not_called()

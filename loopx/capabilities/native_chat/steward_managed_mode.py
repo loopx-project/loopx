@@ -13,12 +13,14 @@ from pathlib import Path
 import re
 from typing import Any
 
+from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...chat_store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
-from .managed_worktree import observed_worktree
+from ...turn_identity import MANAGED_OPERATION_ID_RE
+from .managed_worktree import observed_worktree, renew_binding, verified_worktree
 
 
 def _registered_goal_identity(goal: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -451,7 +453,8 @@ def managed_session_identity(controller: Any, *, goal_id: str, agent_id: str, wo
 def registered_managed_session_identity(*, registry_path: Path, goal_id: str, agent_id: str,
                                        session: dict[str, Any] | None = None,
                                        workspace: Path | None = None,
-                                       opening_worktree: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                                       opening_worktree: Mapping[str, Any] | None = None,
+                                       handoff: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Observe existing registration; the typed owner admits the exact binding."""
     from .conversation_bindings import ChatConversationBindings
     native_goal = load_goal_from_registry(registry_path, goal_id)
@@ -461,6 +464,7 @@ def registered_managed_session_identity(*, registry_path: Path, goal_id: str, ag
         "goal_active": bool(native_goal and native_goal.get("status") == "active" and not goal_is_stopped(native_goal)),
         "managed_agent_id": agent_id, "workspace_path": str(workspace.resolve()) if workspace else (goal or {}).get("workspace_path"),
         **({"opening_worktree": opening_worktree} if opening_worktree is not None else {}),
+        **({"handoff": handoff} if handoff is not None else {}),
         **({"session": session} if session is not None else {})})
 
 
@@ -469,7 +473,6 @@ MANAGED_SESSION_EXECUTOR_HOSTS: dict[str, str] = {
     "agy-cli": "oar",
     "pi": "oar",
     "opencode": "oar",
-    "ark-managed-agent": "ark-managed-agent",
 }
 
 
@@ -486,8 +489,6 @@ def managed_session_host_for_session(session: Mapping[str, Any]) -> str:
         and adapter_kind == "oar_runtime"
     ):
         return "oar"
-    if agent_id == "ark-managed-agent" and executor_id == "ark-managed-agent" and adapter_kind == "ark_managed_agent":
-        return "ark-managed-agent"
     return "codex-app-server"
 
 
@@ -501,7 +502,7 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
         return route
     if (controller.closed.is_set() or project_context is not None or steward_context is not None
             or is_manager_channel(channel_id) or executor not in MANAGED_SESSION_EXECUTOR_HOSTS or goal_id is None):
-        raise ValueError("registered managed Agents require a supported Goal managed host (codex, agy-cli, pi, opencode, or ark-managed-agent)")
+        raise ValueError("registered managed Agents require a supported Goal managed host (codex, agy-cli, pi, or opencode)")
     identity = managed_session_identity(controller, goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
     if channel_id not in (f"goal.{goal_id}", identity["channel_id"]):
         raise ValueError("the managed Agent channel cannot be substituted")
@@ -541,7 +542,7 @@ class ManagedSessionTurn:
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
-        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
+        if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("operation_id must be a bounded public token")
         session = self.store.load_session(session_id)
         if not session:
@@ -562,7 +563,7 @@ class ManagedSessionTurn:
               frozen_contract_recovery: dict[str, Any] | None = None,
               repair: dict[str, Any] | None = None,
               progress_settlement: dict[str, Any] | None = None,
-              continuation_retry: dict[str, Any] | None = None) -> dict[str, Any]:
+              continuation_retry: dict[str, Any] | None = None, maintain_worktree: bool = False) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
         from .steward_commands import native_goal_source
         from .steward_turn import StewardTurnHost
@@ -609,8 +610,8 @@ class ManagedSessionTurn:
                 "current_original_task": facts["current_original_task"]}
         # A missing checkout permits only the typed restore preview, never normal delivery.
         restoring = repair is not None and "missing_worktree" in repair
-        checkout = None if restoring else observed_worktree(self.store, session or {})
-        return ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
+        (checkout, renewal) = (None, None) if restoring else verified_worktree(self.store, session or {})
+        result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
             **(repair or {}),
@@ -627,11 +628,13 @@ class ManagedSessionTurn:
             **StewardTurnHost(self.controller).monitor_restart_basis(request),
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
+        if maintain_worktree and renewal and checkout and session and session.get("continue_goal") is True:
+            renew_binding(self.store, session, checkout, renewal)
+        return result
+
     def prepare_continuation(self, session_id: str, *, agent_id: str) -> dict[str, Any]:
         """Check the receiver before the owner retires an old wake source."""
         from .managed_goal_continuation import check_continuation, continuation_status
-        from ...extensions.lark.conversation_interaction import authorized_continuation_reply_routes
-
         request = self._request(session_id, agent_id, "preview")
         self.admit(request)
         row = self.store.load_session(session_id)
@@ -665,17 +668,22 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
-        from ...extensions.lark.conversation_interaction import (
-            authorized_continuation_reply_routes,
-        )
+        from ...extensions.managed_delivery import JOINED_CHAT_WILDCARD_ROUTE
 
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
         route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+
+        def _valid_route(candidate: object) -> bool:
+            return isinstance(candidate, str) and (
+                candidate == JOINED_CHAT_WILDCARD_ROUTE
+                or bool(re.fullmatch(route_pattern, candidate))
+            )
+
         normalized_routes: list[str] = []
         seen: set[str] = set()
         if reply_route is not None:
-            if not isinstance(reply_route, str) or not re.fullmatch(route_pattern, reply_route) or not continue_goal:
+            if not _valid_route(reply_route) or not continue_goal:
                 raise ValueError("reply_route requires an enabled continuation and an exact configured route key")
             seen.add(reply_route)
             normalized_routes.append(reply_route)
@@ -683,7 +691,7 @@ class ManagedSessionTurn:
             if not isinstance(reply_routes, (list, tuple)):
                 raise ValueError("reply_routes must be a list of configured route keys")
             for item in reply_routes:
-                if not isinstance(item, str) or not re.fullmatch(route_pattern, item) or not continue_goal:
+                if not _valid_route(item) or not continue_goal:
                     raise ValueError("reply_routes requires an enabled continuation and exact configured route keys")
                 if item not in seen:
                     seen.add(item)
@@ -726,10 +734,6 @@ class ManagedSessionTurn:
     def inspect(self, session_id: str, *, agent_id: str | None = None,
                 operation_id: str | None = None, include_calendar_task_sources: bool = False,
                 include_original_task: bool = False) -> dict[str, Any]:
-        from ...extensions.lark.conversation_interaction import (
-            authorized_continuation_reply_routes,
-        )
-
         session = self.store.load_session(session_id)
         if not session:
             raise KeyError("chat session was not found")
@@ -754,7 +758,7 @@ class ManagedSessionTurn:
                 result.update(continuation=continuation_status(self.controller, session),
                               reply_route=routes[0] if routes else None, reply_routes=routes)
         if operation_id is not None:
-            if not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", operation_id):
+            if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
                 raise ValueError("invalid operation identity")
             # Readback of an accepted/unknown request is not another execution.
             result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id))
@@ -836,11 +840,12 @@ class ManagedSessionTurn:
 
     def _completed_task_turn(self, actor: dict[str, Any], source: dict[str, Any]) -> dict[str, Any] | None:
         completion_key = source.get("completion_turn_key")
-        operation = re.fullmatch(r"managed-session\.([A-Za-z0-9._:-]{1,100})",
-            completion_key if isinstance(completion_key, str) else "")
-        if operation is None:
+        if not isinstance(completion_key, str) or not completion_key.startswith("managed-session."):
             return None
-        turn = self.store.turn_for_client(actor["session_id"], "managed." + operation[1])
+        operation = completion_key.removeprefix("managed-session.")
+        if not MANAGED_OPERATION_ID_RE.fullmatch(operation):
+            return None
+        turn = self.store.turn_for_client(actor["session_id"], "managed." + operation)
         if not isinstance(turn, dict):
             return None
         saved = turn.get("loopx_request")
@@ -861,6 +866,7 @@ class ManagedSessionTurn:
                _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
+               _idle_delegation: dict[str, str] | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
@@ -873,6 +879,10 @@ class ManagedSessionTurn:
                     raise ValueError("the original managed Session is unavailable for automatic continuation")
                 if _observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"):
                     raise ValueError("the managed conversation advanced during admission")
+                if _idle_delegation is not None:
+                    if todo_id or not operation_id.startswith("replan."):
+                        raise ValueError("intake requires an unbound review")
+                    request["idle_delegation"] = _idle_delegation
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:
@@ -1052,6 +1062,7 @@ class ManagedSessionTurn:
         Preparation may require the native owner to claim a lease. Its final
         admission and launch guards still own execution after this observation.
         """
+        from ...cli_commands.quota_context import live_admission_inputs
         from ...status import collect_status, AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK
         from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
         from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
@@ -1065,15 +1076,18 @@ class ManagedSessionTurn:
             goal_id=actor["goal_id"], agent_lane_id=actor["agent_id"],
             available_capabilities=None, include_presentation_projections=False)
         decision = build_live_quota_should_run_decision(status,
-            goal_id=actor["goal_id"], agent_id=actor["agent_id"], available_capabilities=None,
+            available_capabilities=None,
             include_scheduler_detail=False, codex_app_current_rrule=None,
-            registry_path=registry_path, runtime_root=root,
             requested_action_todo_id=request["todo_id"], turn_instance_id=request["turn_instance_id"],
             workspace_path=Path(actor["workspace_path"]),
             goal_ref=capture_first_party_host_goal_ref(registry_path=registry_path,
                 goal_id=actor["goal_id"]),
             scheduler_execution_context=scheduler_execution_context_for_turn(
-                host=str(request.get("host") or "codex-app-server"), execution_mode="isolated-headless"))
+                host=str(request.get("host") or "codex-app-server"), execution_mode="isolated-headless"),
+            **live_admission_inputs(
+                registry_path=registry_path, runtime_root=root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+            ),
+        )
         return decision_selection_admission(decision, requested_todo_id=request["todo_id"]).admitted
 
     def _validation_source(
@@ -1263,6 +1277,42 @@ def _compact_managed_monitor_entry(
     return entry
 
 
+def _monitor_followup_hold(
+    controller: Any, actor: Mapping[str, Any], todo: Mapping[str, Any],
+) -> dict[str, object] | None:
+    """Expose a blocked original dispatch separately from the last successful poll."""
+    from .steward_followup_reconcile import resolve_followup_journal_runtime_root, terminal_followup_outcome
+    from .steward_monitor_turns import advancement_turn_id, resolve_advancement_attempt_id
+    from .steward_turn_common import native_steward_client_id
+
+    # Follow the same bounded chain as the pump. Do not enumerate the session
+    # or inspect unrelated Turns, and never expose raw provider errors.
+    cache: dict[str, Mapping[str, object] | None] = {}
+    try:
+        pending = resolve_advancement_attempt_id(
+            controller.store, actor, advancement_turn_id(todo), cache=cache, controller=controller,
+        )
+        if pending is not None or not cache:
+            return None
+        token, turn = next(reversed(cache.items()))
+        if (not turn or turn.get("error_code") != "server_restarted"
+                or turn.get("client_turn_id") != native_steward_client_id(actor, token)):
+            return None
+        root, failed = resolve_followup_journal_runtime_root(controller, actor)
+        if failed or root is None:
+            return None
+        result = terminal_followup_outcome(
+            controller.store, actor, token, turn, runtime_root=root,
+            pre_dispatch_zero_write=False, todo_id=str(todo["todo_id"]),
+        )
+    except (OSError, KeyError, TypeError, RuntimeError, ValueError):
+        return None
+    if result != "host_outcome_unknown":
+        return None
+    return {"todo_id": todo["todo_id"], "error_code": "server_restarted",
+            "recovery_decision": {"action": "blocked", "reason": result}}
+
+
 def bound_steward_managed_monitors(
     controller: Any, session: Mapping[str, Any],
 ) -> dict[str, Any] | None:
@@ -1308,8 +1358,9 @@ def bound_steward_managed_monitors(
     from ...control_plane.runtime.time import chronology_key
     from .steward_monitor import FOLLOWUP_TARGET_PREFIX, StewardMonitor, read_steward_monitor_scope
 
+    service = StewardMonitor(controller)
     try:
-        raw_todos = StewardMonitor(controller).todos(actor)
+        raw_todos = service.todos(actor)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         raw_todos = []
     open_items = [
@@ -1333,6 +1384,10 @@ def bound_steward_managed_monitors(
     )
     runtime_root = getattr(controller, "coordination_runtime_root", controller.store.root.parent)
     protected_paths: list[Path] = [Path(controller.store.root), Path(runtime_root)]
+    followups = {
+        row.get("target_key"): row for row in service.runnable_advancement_todos(actor, todos=raw_todos)
+        if row.get("target_key") == FOLLOWUP_TARGET_PREFIX + str(row.get("unblocks_todo_id"))
+    }
     monitors: list[dict[str, Any]] = []
     for row in open_items[:16]:
         target_key = row.get("target_key")
@@ -1342,13 +1397,13 @@ def bound_steward_managed_monitors(
                 signal_scope = read_steward_monitor_scope(runtime_root, goal_id, target_key)
             except (OSError, ValueError, TypeError):
                 signal_scope = None
-        monitors.append(
-            _compact_managed_monitor_entry(
-                row,
-                signal_scope=signal_scope,
-                protected_paths=protected_paths,
-            )
-        )
+        entry = _compact_managed_monitor_entry(row, signal_scope=signal_scope, protected_paths=protected_paths)
+        followup = followups.get(FOLLOWUP_TARGET_PREFIX + str(row["todo_id"]))
+        if followup is not None:
+            hold = _monitor_followup_hold(controller, actor, followup)
+            if hold:
+                entry["followup"] = hold
+        monitors.append(entry)
     return {
         "available": True,
         "goal_id": goal_id,

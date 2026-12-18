@@ -83,6 +83,7 @@ from .host_failure import (
     bind_recovery_native_session,
 )
 from .host_process_transport import HostRequestFinalizer
+from .session_recovery import HostResultWithStoredSession
 from .subagent_execution_topology import (
     child_execution_receipts_json_schema,
 )
@@ -467,8 +468,8 @@ def _render_prompt(
     instructions = [
         ("Dispatch eligible work for this bounded LoopX Turn in the current workspace."
          if controller_dispatch else "Execute exactly one bounded LoopX Turn in the current workspace."),
-        ("Use task_context for the admitted work. Its interaction_contract.agent_channel carries work_context, required_reads and primary_action; the outer adapter retains the complete original source and Core effect instructions. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
-        + "Read work_context and remaining required_reads before primary_action; do not repeat fulfilled reads; perform work only when its contract allows it. The selected Todo summary is not its full requirements, and completing that work does not prove Goal completion.",
+        ("Use task_context.interaction_contract.agent_channel. The adapter keeps the original source and Core effects. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
+        + "Before primary_action read work_context and pending required_reads once. Work only as authorized. Todo summaries are partial; Todo completion does not prove Goal completion.",
         outer_executor_effect_boundary_rule("the adapter"),
         WORKFLOW_SKILLS_ROUTING_RULE,
     ]
@@ -481,7 +482,7 @@ def _render_prompt(
     if not controller_dispatch:
         instructions.extend(build_codex_material_result_instructions(checked))
     instructions.extend([
-        "For user_action_required, wait, or iteration_failed, leave material-only fields empty and explain the stop in summary. iteration_failed ends only this iteration and never requests a retry or successor.",
+        "user_action_required/wait/iteration_failed: explain the stop in summary; omit material values. iteration_failed ends this iteration only; no retry/successor request.",
         'completed_phases must be exactly ["host_execute","typed_result"], and turn_key must match the request.',
     ])
     if complete:
@@ -1406,7 +1407,7 @@ def run_codex_cli_host(
         return dispatch(source, on_usage_observed=observed[-1].update if on_usage_observed else None, **options)
 
     try:
-        return invoke(
+        result = invoke(
             request,
             session_id=session_id,
             mcp_server=mcp_server,
@@ -1422,5 +1423,8 @@ def run_codex_cli_host(
             finalize_request=finalize_for_dispatch if finalize_request is not None else None,
             input_text=initial_prompt if finalize_request is None else None,
         )
+        if written_doc is not None and not fresh_iteration and oar_runtime_id == "codex":
+            return HostResultWithStoredSession(result, written_doc["session_id"])
+        return result
     finally:
         observe_codex_attempt(observed, on_usage_observed)

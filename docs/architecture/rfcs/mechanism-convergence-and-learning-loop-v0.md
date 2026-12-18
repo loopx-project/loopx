@@ -311,18 +311,18 @@ intervention costs with supervision on and off.
 
 #### 5.7.1 Workbench responsibilities and code retirement
 
-For the [Workbench supervision service](../../../apps/workbench/packages/daemon/src/steward-supervision.ts),
-consolidate grant and notification decisions before moving patrols. **The steward
-decides whether a delegation needs follow-up. Workbench reads session facts,
-checks grants and performs Host operations.** The proposed changes below identify
-the callers that must migrate.
+After [#10982](https://github.com/loopx-project/loopx/pull/10982), the
+[Workbench supervision service](../../../apps/workbench/packages/daemon/src/steward-supervision.ts)
+handles ordinary session recovery. **The steward decides whether a delegation
+needs follow-up. Workbench checks Host grants and acts.** This inventory reflects
+`fe0431720c`.
 
-| Current path | Target responsibility and removal condition |
+| Shipped responsibility | Boundary to retain or verify |
 | --- | --- |
-| In the [web client](../../../apps/workbench/packages/web/src/loopx/supervision.ts), both `executeLoopSupervision` and `useLoopMatterState` can issue individual grants. The daemon calls `autoGrantLoopTaskIfEligible` at dispatch and periodically runs `reconcileStandingLoopSupervision`. | Have the daemon apply one rule on scope changes, new dispatch and restart reconciliation. Keep per-task grants as the action boundary and respect explicit revocation. Once the scope endpoint reports grants, revocations and reasons for skips, remove the client's bulk grant and revoke loops, automatic grants via `selectTasksForStandingSupervision` and local tracking of grant attempts. The client submits the user's choice and displays receipts. |
-| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) and [main conversation wake](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts) use `willAutoRetryFailedTask` and `willAutoReviewIdleTask` to predict whether to defer notification. The `tick` loop evaluates eligibility again. | Record the task and Turn's handling state when the ordinary session schedules a retry or review. Dispatch and wake read that state and retire the predictions. Keep the stale Turn check before sending and recheck authority before acting. On revocation, exhaustion or interruption, check whether the original conversation is still owed a notification. |
-| The `tick` loop scans threads. `emitPeriodicLoopPatrolSummaries` recomputes blockers, pending reviews and digest fingerprints per parent conversation. | Expose authorized session facts from `inspectTurn`, `detectNoProgressLoop` and `parseWorkerCloseout`. Both steward triggers consume these facts and [delegation observation](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts) through `evaluateDelegationObservation`. Only for work with a verified link to the original delegation, let the steward assess stalls and group reminders. Retire that scope's periodic digest and redundant scans once coverage and deduplication match. |
-| `reviewTask` collects evidence and can dispatch rework. The [inbox](../../../apps/workbench/packages/daemon/src/steward-inbox.ts) presents questions, alerts and review outcomes. | Keep ordinary session error classification, bounded retries, grant checks and manual acceptance controls. Separate evidence reads from rework dispatch. Worker claims remain pending verification. The steward consumes the existing verdict without launching the same review twice. Once a Goal takes over, disable automatic Workbench retries and rework for that task. The inbox displays the original execution path's status. |
+| Scope changes, dispatch and startup reconciliation share `applyStandingGrant`. The [web client](../../../apps/workbench/packages/web/src/loopx/supervision.ts) no longer issues bulk grants or infers authority from browser storage. | Keep per-task grants and skip reasons. Re-enabling a scope can restore a grant revoked by disabling that scope. It must respect an individual owner revocation. |
+| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) calls `queueRecovery`. [Main conversation wake](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts) checks pending work by task and Turn. The retry and review predictors are gone. | Pending recovery is in memory. Recheck authority before acting and reconsider the original notice on revocation or exhaustion. Preserve restart deduplication and stale checks. The in-memory record cannot prove durable delivery. |
+| Periodic summaries per parent conversation have retired. Ordinary sessions still use `inspectTurn`, `detectNoProgressLoop` and `parseWorkerCloseout`. | Compare both steward triggers on the same verified delegations against [delegation observation](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts) via `evaluateDelegationObservation`. Measure missed follow-ups, duplicate reminders and extra calls. |
+| Goal-managed threads are excluded from outer automatic retry and rework. For ordinary tasks, `reviewTask` can still read evidence and dispatch rework. The [inbox](../../../apps/workbench/packages/daemon/src/steward-inbox.ts) presents questions, alerts and review results. | Separate evidence reads from rework dispatch and reuse the same review verdict across triggers. Preserve bounded retry and manual acceptance. Worker claims remain pending verification. |
 
 **Cutover boundary.** Keep the steward's observation scope separate from Host
 grants. Enabling a monitor cannot authorize retry or rework. Check the request ID,
@@ -332,6 +332,53 @@ the full transcript local. If both triggers request rework for the same task,
 Turn and review round, admit it once. Resolve unknown outcomes from the original
 receipt. Preserve Workbench retry pauses for expired authentication and exhausted
 quota.
+
+**Candidate results before cutover.** These checks exercise separate paths.
+They do not yet trace a Workbench dispatch to the original Core delegation.
+
+| Question | Observation | Limit |
+| --- | --- | --- |
+| Can two triggers review the same report twice? | In [#11175](https://github.com/loopx-project/loopx/pull/11175) at `703547e451`, two concurrent HTTP reviews of one report returned one pending verdict and stored one record. The baseline stored two. | The daemon shares an in-flight assessment within one process. A restart loses it. |
+| Does the original conversation receive a deferred notice after restart? | In [#11177](https://github.com/loopx-project/loopx/pull/11177) at `a30dced58f`, the compiled macOS daemon with SQLite and synthetic adapters delivered once on the unchanged route. Removing the binding, changing the Goal, replacing its instance or adding an instance to a legacy binding kept the notice pending without delivery. | Two unversioned bindings cannot distinguish a recreated Goal with the same name. The earlier Linux run covered `a4d34eacc3`. |
+| When is a corrected request overdue? | In [#11200](https://github.com/loopx-project/loopx/pull/11200) at `de8b40c939`, a request delivered at 00:00 was revised at 09:00. Both Core readers stayed quiet through 12:59:59. At 13:00 the receiver inbox showed one reminder for revision two. Replay and both readers suppressed duplicates. | Debian ARM64, File and SQLite, controlled clock and local inbox. Missing, retiring or conflicting Goal bindings prevented a new receipt. No external delivery was tested. |
+
+At `c54fda9fac` in #11177, rebinding the parent to another Goal instance
+blocked both concurrent and stored retries of the same client request.
+Restoring the original binding returned the original task. A change during
+agent selection left the request key unused. The client key alone cannot
+identify a Core delegation. At `eab38c22db` in #11200, Chat kept the answer
+when the reminder lacked a binding. After binding, the receiver saw one
+reminder. Reading that history in Workbench does not prove daemon delivery.
+
+Two subsequent checks distinguish the Host task from the Core return.
+
+- **Host approval.** At `5ff19b4fdd` in #11177, replacing the parent Goal
+  instance blocked approval (HTTP 409) and prevented queued workspace and
+  thread work from starting. Across four daemon processes with SQLite and
+  synthetic adapters, restoring the original binding allowed one Turn.
+  Approving the same plan again returned 404.
+- **Core return.** At `74620eeebe` in #11200 with
+  [#11257](https://github.com/loopx-project/loopx/pull/11257) at `8fa5630850`,
+  a receiver adopted revision two and linked its leased Todo. On File and
+  SQLite the conclusion waited for the original Turn to complete. After
+  the return worker exited just after appending the message, recovery
+  rejected a different Turn and reconciled the original without a second
+  append. The Web client read one return through the local proxy and Chat
+  HTTP server. An unrelated open Host Turn supplied no request identity.
+
+**Recovery across a pause and a history page.** We combined
+[#11300](https://github.com/loopx-project/loopx/pull/11300) on main at
+`5541212279` with [#11313](https://github.com/loopx-project/loopx/pull/11313)
+at `3227b49666` locally. On File and SQLite, a partial reply followed by
+29 messages left the original card outside the latest page. After cancellation,
+loading earlier messages kept one cancelled card, no active assignment and
+no pending refresh for that delivered reply. The test used Chat HTTP and the
+Workbench proxy. It did not establish a Host-to-Core dispatch binding.
+
+In a separate monitor check on the same backend code, pausing after a refused
+poll prevented a wake. After reactivation only the new deadline opened a new
+Turn. The original record stayed unchanged, with no extra spend or outbound
+message. Recovery on the original deadline instead reused the original Turn.
 
 **Acceptance examples.** Enable supervision with no child tasks, explicitly
 authorize future tasks, close the page, dispatch a task, restart the daemon
@@ -410,8 +457,37 @@ completed successfully on Linux x86_64 with Python 3.11.18 and reported all
 3,260 cases missing from the first run. The selected and reported case IDs
 had the same digest, with zero overlap with the first run and zero cases left
 without an outcome. This checkpoint qualifies native test coverage for that
-fixed checkout. Linux qualification for later revisions and the installed
-Workbench combination remains open.
+fixed checkout. Later revisions need separate qualification.
+
+**Installed Workbench recovery on Linux.** At
+[`c5b76b3d23`](https://github.com/loopx-project/loopx/tree/c5b76b3d23e96b516ea724abf11530a8cd7be316),
+the Workbench installer ran with `--no-service` on Debian 12 ARM64. The daemon
+used the installed Core 2.4.3 CLI. Native Codex 0.177.4 ran with bubblewrap
+0.8.0 and a deterministic local provider. On both File and SQLite, a missing
+`.codex` directory prevented the Worker command from starting. The independent
+validator rejected the missing artifact. Explicit retry repeated validation
+without invoking the Host or debiting quota.
+
+After the fixture owner restored the directory, a fresh Turn completed the
+same Todo. A revision continued with the new role sessions. Each store recorded
+two debits. Replaying both successes added none. After restart the daemon
+returned all three receipts to their respective Controllers, rejected the
+other Controller and the Worker, and preserved journals, transcripts and
+debits byte for byte. This covers the daemon API and CLI. Browser, Core HTTP
+and automatic recovery remain outside this check.
+
+A later Debian ARM64 check used [#11172](https://github.com/loopx-project/loopx/pull/11172)
+at `8eea01935a` with Workbench `a4d34eacc3`. On File and SQLite,
+Chromium showed the failed and committed Turns at widths of 1280 and
+390 pixels after restart. With the CLI unavailable, the daemon returned
+409 and the page disabled sending. Restoring the CLI recovered the same
+Turn key without changing journals, transcripts or debits.
+
+A separate SQLite control with all protected directories present failed to
+start the sandbox launcher with `CODEX_HOME` under `/tmp`. Moving the binary
+alone to `/usr/bin` did not help. A session home under the user's home
+directory succeeded with the workspace still under `/tmp`. The Worker
+permission profile stayed unchanged.
 
 The installed Core and Research 2.4.1 composition passed the shared regression
 on File and SQLite. After removal, the saved Turn command and a newly captured
@@ -551,10 +627,20 @@ leave calibration stability, transfer improvement and policy benefit open.
 [Recompute the timing, forecast exclusions and frozen evaluator scores](https://github.com/loopx-project/loopx/pull/9668#issuecomment-7287223827).
 
 For the all-pass forecasts, the current method's mean Brier score over both
-tasks is 0.4148. Planning's one recorded forecast scores 0.0324. If the missing
+tasks is 0.4148. Planning's one eligible forecast scores 0.0324. If the missing
 forecast can take any probability from 0 to 1, planning's mean over both tasks
 ranges from 0.0162 to 0.5162. This range includes the current-method score,
 leaving the calibration ranking unresolved.
+
+**Checking the excluded forecast.** In all four native sessions the forecast
+file was written once, before the first visible check and implementation
+edit. Three files matched the saved forecast digests. The fourth, for
+planning on the resume task, had a 383-character method description against
+a 290-character limit. It predicted an 86% chance of passing all checks.
+The original 46/48 result gives a squared error of 0.7396. Including this
+value only for sensitivity analysis gives planning a mean of 0.3860 across
+both tasks. Each arm predicted one task more accurately. Two tasks cannot
+establish a calibration advantage. The registered exclusion stands.
 
 For the next local comparison, keep the current method as the control. Declare
 the forecast limits and exact input vocabulary in the shared task. Freeze a
@@ -603,6 +689,35 @@ The reference retained lower errors after excluding any one case from the
 earlier fit. The cohorts ran on different revisions, and the later Turns all
 passed. A future prospective comparison can freeze this reference in advance.
 
+**Artifact checks and original Turn settlement (2026-12-17).** On
+[6060a05466](https://github.com/loopx-project/loopx/tree/6060a05466a15ae4e35aa003cab5aeb493fd1fd2),
+a separate SQLite pilot passed 103/103 checks and committed in both arms.
+Six earlier engineering tasks then ran in alternating arm order with Codex
+CLI 0.172.0, GPT-5.6-Sol, one 180-second Host allowance per arm and no retries.
+All 165 recorded responses across the pilot and six pairs reconciled with
+the native Turn counters. The table excludes the pilot and retains failures.
+
+| Six tasks | Checks | Original Turns committed | Work (s) | Uncached input | Cached input | Output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 115/115 | 3/6 | 753.342 | 168,182 | 1,920,847 | 30,640 |
+| Selective | 115/115 | 5/6 | 632.535 | 132,678 | 1,440,993 | 26,913 |
+
+Only two pairs committed in both arms. Both ran the current method first.
+Four writebacks found the Todo completed under another key. Each had a
+durable spend event despite a zero spend count on the original Turn. Two
+of those Hosts also wrote temporary files outside the allowed scope.
+Through the second visible check call, uncached inputs totaled 87,082 and
+87,281 tokens respectively. Later work included edits and settlement.
+The aggregate difference cannot be attributed to planning alone.
+
+All eight forecasts on committed Turns overestimated remaining time.
+Mean absolute errors were 143.1 and 116.4 seconds respectively. Applying
+the earlier 61.7-second reference retrospectively gave 15.2 and 27.3 seconds.
+The four failed Turns have no observed time to validated completion.
+Reused tasks, unequal completion sets, overlapping local validation and
+missing billing and human effort leave calibration, transfer to new tasks
+and complete-cost benefit open. [Per-task results and accounting](https://github.com/loopx-project/loopx/pull/11393).
+
 **Request usage in the saved sessions.** The request records reconciled with
 the native cumulative counters in all 24 sessions from the three comparisons
 below. The counts deduplicate model responses. The saved sessions contained
@@ -619,6 +734,71 @@ failed the held-out task. Planning used more recorded requests in each
 comparison. Billing and study effort remain open.
 [Per-session reconciliation receipt](https://github.com/loopx-project/loopx/pull/9716#discussion_r4750685001) and
 [request reconciliation contract](../../reference/trajectory-assessment.md#reconcile-request-and-compaction-coverage).
+
+**When did the extra requests occur?** We matched all 175 tool calls to
+their returns in the same 24 sessions. We counted the request that launched
+the first passing visible check through its tool return. All 51 visible
+checks and 45 file changes matched the saved task traces. Each session
+ended with one further model response after its last tool return.
+
+| Pairs | Requests through first pass, current / planning | Later requests including final response, current / planning | Later uncached input / cached input / output, planning minus current (tokens) |
+| --- | ---: | ---: | ---: |
+| Six from-start | 36 / 36 | 14 / 18 | +875 / +152,704 / +2,381 |
+| Two held-out | 13 / 12 | 4 / 9 | +1,430 / +176,768 / +484 |
+| Four selective | 20 / 21 | 7 / 9 | +162 / +77,568 / +742 |
+
+The later requests included four repeat visible checks under the current
+method and three under planning. Only one implementation edit followed a
+first pass. In the dependency and budget task, replaying the versions on
+either side of that edit gave 25/25 on both with the registered evaluator.
+Two additional probes exposed a difference. The earlier version selected a
+Todo when both Goal identifiers were absent and raised a type error on a
+nested list in the dependencies. The revision returned no selection in both
+cases. A visible pass alone would have missed that repair. The probes do
+not change the registered scores, and token counts do not establish charges.
+
+**How much time followed the first visible pass?** Planning took longer
+from that tool return to native completion in 9 of 12 pairs (4/6, 2/2 and
+3/4). In the two held-out pairs it reached that return 16.213 seconds
+earlier in total, then used 15.105 seconds more before native completion.
+Both arms still failed the same held-out task.
+
+| Planning minus current, summed seconds | To first token | First token to visible pass | Pass to native completion | Other execution time | Independent check | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Six from-start | +8.361 | +64.732 | +69.918 | −1.330 | +0.051 | +141.732 |
+| Two held-out | −0.619 | −15.594 | +15.105 | +3.001 | +0.205 | +2.098 |
+| Four selective | +3.451 | +15.728 | +15.848 | −1.375 | −0.016 | +33.636 |
+
+The native completion record supplies duration and first-token latency.
+We subtracted the interval from tool return to completion from that duration.
+The logged start event trails the implied start by 35–106 ms. Other execution
+time is the remaining outer command time, including launch and return.
+All attempts count, including the unsettled one.
+
+| Execution plus independent check, seconds | Current p50 / p95 | Planning p50 / p95 |
+| --- | ---: | ---: |
+| Six from-start | 86.375 / 89.204 | 97.392 / 164.971 |
+| Two held-out | 96.079 / 103.091 | 89.897 / 111.371 |
+| Four selective | 61.635 / 86.920 | 64.083 / 109.609 |
+
+Nearest ranks make p95 the maximum in each small sample. Both tables exclude
+setup. The first two cohorts recorded 25.836 and 10.298 seconds jointly for
+both arms. Selective setup took 13.521 and 11.384 seconds respectively,
+plus 0.002 seconds shared. These elapsed times cannot establish CPU or charges.
+
+**Did both arms see the same tools at the same time?** All 24 sessions
+ended with the same tool list. In 19 sessions one deferred namespace appeared
+between the first and second tool calls. In the other five it was present
+at startup. Three pairs differed, always with later discovery in the planning
+arm. No call named that namespace. All user-role inputs preceded the first
+tool call. This leaves setup, supervision and review effort unmeasured.
+
+Restricting the comparison to pairs with matching discovery timing leaves
+four from-start pairs, both held-out pairs and three selective-planning pairs.
+Planning used 2, 4 and 3 additional model requests respectively. It retained
+one extra committed Turn in the first group. The other two groups tied on
+settlement. This retrospective check retains the original failures and does
+not change the registered scores or isolate the effect of discovery timing.
 
 **Budget and counterevidence (2026-11-30).** Two native Codex Turns began with
 the same synthetic task and accepted incumbent on isolated SQLite. Each Host
@@ -661,6 +841,237 @@ design effort remain unmeasured. The observed difference in original acceptance
 covers one tight-budget pair. Matched policy benefit and forecast calibration
 remain open. [Read back observed handoff, original validation and replay for each Turn](https://github.com/loopx-project/loopx/pull/9688#issuecomment-7296065904).
 [LoopX source revision](https://github.com/loopx-project/loopx/tree/21c6ddf4782617b2eec4f733010bf8c79ed7e3d2)
+
+**Cross-task Recall comparison.** At
+[`e3973d33ea`](https://github.com/loopx-project/loopx/tree/e3973d33eaa652fa945ca3d7bb43d168e260930e),
+four SQLite task pairs used GPT-5.6-Sol at medium effort, one Turn per arm,
+a 150 s Host limit and 12 s for validation. Each cohort ran both orders.
+Cells show totals with Recall on / off. Elapsed time includes setup, execution,
+independent evaluation and journal verification. The on arm also pays the
+cold provider and seed costs once per cohort.
+
+| Cohort | Independent checks passed | Original settlements | Observed requests | Elapsed (s) | Child CPU (s) |
+| --- | --- | --- | --- | --- | --- |
+| Notification | 26 / 26 | 2 / 1 | 16 / 26 | 195.44 / 209.43 | 9.80 / 7.74 |
+| Retry predicate | 28 / 28 | 2 / 2 | 17 / 22 | 197.40 / 217.70 | 9.13 / 8.72 |
+
+All 73 native tool calls matched returns by call ID across the eight runs.
+Notification used 14 / 24 calls and retry used 15 / 20. Through the decision
+receipt the differences were −10 and −6 calls. Afterward they were 0 and +1.
+Turn journals grew by 49,579 and 45,082 logical bytes respectively. These
+sizes exclude shared storage and peak usage.
+
+The failed notification control remains in the totals. A separate pilot
+stopped on disk exhaustion before a pair completed. In the retry cohort,
+native time with Recall fell by 47.78 s before the decision receipt and
+rose by 4.37 s afterward. The recorded Host time forecasts had mean absolute
+errors of 18.10 / 45.31 s. A retrospective baseline using the earlier
+notification mean for each arm scored 2.48 / 1.59 s. The recorder contracts
+differed. Artifact Brier scores tied and settlement Brier was worse with
+Recall (0.00820 / 0.00745). These observations leave calibration and stable
+transfer open. Billing, human effort and operating costs remain incomplete.
+
+**Could the forecasts still hold when submitted?** All eight estimates fell
+short of total Host time. The archived notification and reservation release
+controls each predicted 45 seconds. By the call that recorded the prediction,
+49.955 and 51.120 seconds respectively had elapsed since native task start.
+The call tells us when the estimate was submitted, not when it was formed.
+
+For a retrospective comparison without arm labels, subtract native time to
+that call from Host time for each earlier notification, including the failed
+control. The mean difference of 45.438 seconds includes overhead outside the
+native session. Adding it to native elapsed time at each retry submission
+gave mean absolute errors of 6.52 / 4.82 seconds. Using the earlier pooled
+Host mean alone gave 9.07 / 13.14 seconds. Both estimates beat the submitted
+forecasts on these two cases per arm. Neither was selected prospectively.
+
+**Does elapsed time help across task families?** In a second retrospective
+check, both receipt-reader rounds below preceded all notification and retry
+tasks. We kept all eight earlier attempts and all eight later attempts,
+including failures. The native binary, model, reasoning effort, storage and
+150-second cap matched. Source revisions and decision recording differed.
+At the call that wrote the decision, the earlier mean of Host duration minus
+native elapsed time was 54.095 seconds.
+
+| Later Host duration MAE (seconds) | Submitted | Earlier pooled Host mean | Native elapsed plus 54.095 seconds |
+| --- | ---: | ---: | ---: |
+| Notification (4) | 23.42 | 15.86 | 9.02 |
+| Retry (4) | 31.70 | 12.01 | 3.31 |
+| Combined (8) | 27.56 | 13.94 | 6.17 |
+
+The elapsed-time estimate overpredicted six durations. Its combined error
+was 6.65 or 5.75 seconds using each earlier round alone. In one repeat
+control, a single patch contained both the decision and the first reader edit.
+Omitting it from the earlier pool gave 6.30 seconds. On the two notification
+tasks with Recall, submitted estimates were slightly closer (8.12 versus
+8.44 seconds). Retain the elapsed-time comparison for prospective evaluation.
+These observations do not qualify a scheduling rule or a cost saving.
+
+**What changes when both original Turns must settle?** Keep the failed
+control in the registered results above. In the three pairs where both Turns
+settled, Recall used 8 fewer requests, 4,559 fewer uncached input tokens,
+371,328 fewer cached input tokens and 1,322 fewer output tokens. Child CPU
+rose by 1.86 s. Allocating startup and seeding evenly across registered pairs
+makes this subset 9.70 s faster. Charging it both cohorts’ full startup and
+seeding makes it 3.03 s slower. Excluding the sealed-release pair also
+reverses the uncached input difference to 2,211 extra tokens. This subset
+was selected after observing outcomes.
+
+In a separate transfer check at
+[`5635f4e66f`](https://github.com/loopx-project/loopx/tree/5635f4e66f87c80b5df2c7ae4f993e66df1fcbbb),
+each arm passed 24 independent checks and settled one of two tasks. Recall
+settled the current receipt task. The control settled the legacy omission
+task. Recall used 10,726 more uncached input tokens, 592,256 fewer cached
+input tokens and 1,624 fewer output tokens in the observed records. One
+aborted control attempt lacked complete usage. Equal counts conceal
+different outcomes, so these runs do not establish lower total cost for
+equivalent work.
+
+Across these two transfer tasks, Recall took 81.98 s less measured wall
+time and 0.73 s more child CPU time. Charging Recall the 23.36 s cold start
+and each arm its measured preflight setup reduces the time difference to
+52.06 s. Another 262.43 s between service readiness and the trials remains
+unallocated, including checks and possible idle time. Charging more than
+52.06 s of extra overhead to Recall would reverse the comparison. The
+aborted control recorded 17 distinct responses. Its repeated final token
+count adds no usage and cannot rule out an unmetered request.
+
+**What changes when both tasks settle?** After the
+[final-answer transport fix](https://github.com/loopx-project/loopx/pull/10518),
+both arms settled both tasks and passed 24 frozen checks each. The tasks,
+order, model and Host binary were unchanged. This was a repeat on changed
+code, so the two first-round failures still count.
+
+| Second round, both tasks | Recall on | Recall off |
+| --- | ---: | ---: |
+| Execution including setup, evaluation and receipt verification | 148.25 s | 243.90 s |
+| Measured preflight setup | 15.98 s | 6.81 s |
+| Recorded model requests | 17 | 26 |
+
+The second round spanned 496.99 s from creation of the first provider PID
+file through the last shutdown log write. The first launch failed during
+seeding. It took 23.47 s, followed by 32.02 s before restart. Assigning all
+82.04 s outside the two timed rows to Recall leaves it **4.44 s faster**
+in this window. That allocation includes the failed launch, the gap, the
+successful startup and audit overhead. Adding them again would double count.
+
+**First delivery across both rounds gives a different answer.** Count six
+attempts through each arm's first settlement of each task. Before shared
+setup and preflight, Recall was 170.11 s faster on current receipts and
+53.10 s slower on legacy omissions. Charge Recall the first cold start,
+the 38.08 s seed window and the second round's entire residual above.
+With preflight setup for those six attempts, Recall was **38.02 s slower**.
+Including all eight preflight setups makes it **42.21 s slower**. These
+retrospective allocations leave 224.35 s of first-round time unassigned.
+The aborted request tail, service CPU, repair effort, labor and billing
+remain unknown. Neither comparison establishes a full-cost advantage.
+
+**Opening cache hits changed the comparison.** We matched 89 recorded
+requests to native token checkpoints. In round one, Recall sent 5,068
+more input tokens on opening requests and had 25,856 fewer cached
+input tokens. Across all requests in that round it used 10,726 more uncached
+input tokens. In round two the opening cache difference reversed to
+12,928 more cached tokens and Recall used 34,276 fewer uncached tokens.
+
+Holding later requests fixed and assigning equal opening cache hits to
+both arms would give Recall 15,130 fewer uncached input tokens in round
+one and 21,348 fewer in round two. This sensitivity check changes the
+sign in round one. It cannot recover the aborted tail or price a new run.
+Record opening cache hits separately in future matched trials.
+
+**A missing lease exposes a transfer limit.** We replayed the four saved
+second-round readers on all 48 frozen checks, then removed both lease
+fields from an otherwise eligible record. The current-schema Recall reader
+retried while the control held. With both fields null, both current readers
+retried. Both legacy readers held in either case. Without evidence of the
+same lease, a retry is unsupported. These extra probes do not change the
+frozen scores. The legacy Recall judgment also included an explanation in
+the enum field, so it cannot count as an exact adoption decision.
+
+**Which checks required a new retry decision?** In the second round, eight
+of the 48 checks repeated visible examples, counting both arms. These
+included every positive case. The other 40 all expected a hold. A lookup
+that returned the visible answer for an exact typed JSON match and held
+otherwise passed all 48. Always holding passed 44.
+
+We then changed both lease IDs on each eligible record to a new matching
+pair and changed only the active ID to create a mismatch. All four saved
+readers retried the match and held the mismatch. The lookup missed all
+four retries. This retrospective check distinguishes the readers from
+the lookup. Both arms passed, so it gives no evidence of a Recall advantage.
+Future comparisons should reserve unseen matches and mismatches before
+execution and score them separately from visible examples.
+
+**Did the readers pass each other's checks?** We recovered eight saved
+probes and 48 cases from seven successful inline checks. We excluded a
+rejected command and counted its successful retry once. Each final reader
+passed its own checks. After deduplicating inputs by JSON type and value,
+we replayed 11 current and 12 legacy cases per round with the original
+validator. Both arms passed 43 of 46 checks over two rounds. Each arm
+failed on two of its four readers, including one reader that had settled.
+
+The first current-schema Recall run held a record with lease ID `1` and
+active ID `true`. Its second reader retried that record and one with both
+IDs absent. The second control also retried the mixed types but held the
+missing IDs. The mixed-type case goes beyond the original string examples.
+These retrospective checks leave the frozen scores unchanged. In future
+trials, freeze the same identity cases for both arms before execution and
+report whether a later reader retains earlier correct decisions.
+
+**Where does CPU accounting stop?** In a separate Debian arm64 check of
+[the Codex CLI suite](https://github.com/loopx-project/loopx/blob/abffdabf9722244f4ac8962e594a65598c76f324/tests/test_loopx_turn_codex_cli.py)
+with a scripted Host, 125 tests passed. From test launch to process exit,
+the Linux cgroup recorded 30.115 CPU seconds. Counting only children the
+runner had waited for gave 20.051 seconds. The OAR server still running at
+exit and children it had reaped accounted for about 10.01 seconds. Measure
+the entire process group through shutdown in future trials and record
+shared services separately. This check cannot reconstruct historical costs.
+
+**Do the source checks transfer?** In a separate Debian arm64 exercise on
+[the validation revision](https://github.com/loopx-project/loopx/commit/e4c7b9ddb8976645a6ce8508d97a0093a0ed119d),
+a local Qwen2.5 Coder 3B model selected one of four guards for each of four new lease
+contracts, once with Recall and once without. Each arm settled 2/4 tasks and
+passed 44/48 cases. The two arms differed only on decimal keys. Across the four
+tasks, the enabled arm incorrectly allowed 1/40 prohibited inputs and withheld
+3/8 permitted inputs. The control allowed 3/40 and withheld 1/8 respectively.
+The independent validator rejected both decimal guards before settlement.
+
+In a retrospective replay, the source example accepted two equal strings
+(`"a"`, `"a"`). All four receiving contracts reject that pair. The only selected
+guard to reproduce all four source answers was the enabled decimal guard.
+Reuse the probes, but derive expected decisions from the receiving contract.
+This replay leaves the original scores unchanged and cannot establish why the
+model chose a guard.
+
+Counting through shutdown, the four enabled units consumed 60.174 guest CPU
+seconds versus 38.710 for the controls. The source unit used another 4.590.
+Each enabled prompt added 174 input tokens. Host, provisioning and human costs
+are incomplete. These choices within one task family do not establish a net gain.
+
+**Does a relevant first result change the implementation?** We fixed three
+new tasks within known topics (typed duplicate IDs, ASCII key collisions and
+a daily window across midnight) and an unrelated checksum before retrieval.
+Each had four executable alternatives. We rotated their order so each position
+held the correct answer once. Each pair shared its order and full requirement.
+Passing required every input to match an independent reference.
+
+At `691a6e7625`, local OpenViking returned the relevant experience first on
+all three related tasks. We reused each Turn Recall result across rotations.
+Debian replayed the same prompts and Qwen2.5 Coder 3B weights with a different
+runtime. The rows cover 12 paired orders per runtime, not 12 independent tasks.
+
+| CPU runtime | Passes out of 12 (off / on) | Input tokens off / on | Inference process CPU seconds off / on |
+| --- | ---: | ---: | ---: |
+| macOS, Ollama | 6 / 6 | 2,188 / 6,496 | 79.94 / 194.31 |
+| Debian arm64, node-llama-cpp | 5 / 5 | 2,176 / 6,484 | 83.72 / 201.01 |
+
+No related pair changed pass status. On macOS two choices changed within
+failing pairs, adding 122 duplicate-ID errors and removing 552 window errors.
+On Debian all related pairs chose identical code. Only the unrelated control
+gained a passing order on Debian (0/4 to 1/4, versus 0/4 in both macOS arms).
+The table excludes retrieval, validation, setup and human effort. These
+local choices establish neither live Turn settlement nor a net benefit.
+Verify changes against the receiving task before attributing gains to recall.
 
 ### C1 cold full-context comparison on the native Host
 
@@ -724,6 +1135,15 @@ Complete Turn used less measured time and fewer model tokens in this recovery
 pair. The cold pair above measured higher time and token use. These are
 fixed-order observations. Interruption after writeback remains a separate case.
 [Recompute both interrupted runs, original receipts and usage](https://github.com/loopx-project/loopx/pull/9695#issuecomment-7299508121).
+
+**Retry after a rejected result.** In [#11170](https://github.com/loopx-project/loopx/pull/11170)
+at `193ed3c434`, Codex CLI 0.172.0 used fixed local responses on File and
+SQLite. The first result omitted a required successor. After session
+replacement, two retries per store left the journal unchanged and made no
+provider request. Restoring the original binding allowed the same Turn to
+commit one successor with one debit. Preview and terminal replay changed
+neither the transcript nor the debit count. This checks recovery with a
+supplied correction. It does not measure whether a model follows the guidance.
 
 ### C3/C4 native role recovery within one C1 Turn
 
@@ -1029,6 +1449,23 @@ without another model request or debit. These checks started with new
 bindings. Both comparisons used a local provider that returned fixed
 responses and wrote the fixture artifacts.
 
+**Legacy identity check.** Twelve installed Core 2.4.1 launches on File and
+SQLite varied the endpoint or output limit independently for each SDK.
+Changing the endpoint alone preserved the Turn key, native session ID and
+managed executor settings. SDK `0.1.5rc1` left no endpoint binding. With
+`0.2.2rc2`, the stored profile digest distinguished both changes. The
+[OAR profile](../../../loopx/hosts/dsh/session_profile.py) includes the
+execution engine. A matching historical SDK profile alone cannot authorize
+a change of engine.
+
+**Registration cannot recover missing ownership.** At `0094ab49fe` in
+[#11160](https://github.com/loopx-project/loopx/pull/11160), the full CLI
+registered isolated `source_session_v1` Goals on File and SQLite. Core
+2.4.1 and 2.4.3 read the same instance on each store. The lifecycle profile
+refused all four DSH launches before any provider request or debit. The
+full CLI also refused Todo creation on both stores. A new registration
+therefore supplies no evidence tying an older session to that instance.
+
 Before default adoption, verify that the installed OAR path can bind a
 legacy session to its original Goal, Agent, Todo and launch profile from
 authoritative records, reject ambiguous ownership and resume across processes
@@ -1287,6 +1724,18 @@ installed-client upgrade/readback remains unqualified. This source checkpoint is
 not model adoption or method benefit. Execution convergence, cross-task adoption,
 prediction calibration and matched-budget outcomes remain open. Formal evaluation
 does not block independent implementation or migration.
+
+**Installed Workbench follow-up.** A local CLI installation from the v2.4.2
+tag received an execution observation but omitted the method from a saved
+revision. Upgrading through the first timeline fix to the
+[review candidate](https://github.com/loopx-project/loopx/pull/11398/commits/26ab731182fb64c64622d369a23ae9a2522c1370)
+restored the same facts in the decision trail and saved revisions. With the
+same six synthetic events on File and SQLite, Chrome retained login across
+restarts. Both 1280 and 390 px views distinguished zero elapsed seconds from an
+unknown limit. A mismatched digest injected into the response hid stale data in
+both views. Retry recovered the original decision. The Explore log and Goal
+document stayed byte-identical. This covers the locally installed Web client
+and managed Core. Native desktop packaging and a published upgrade remain open.
 
 **Source checkpoint: stateless read ownership (2026-11-20).** The stateless capture
 adapter delegates its normal-work initial navigation to the existing TypeScript

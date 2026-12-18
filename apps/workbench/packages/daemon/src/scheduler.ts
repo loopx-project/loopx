@@ -69,7 +69,8 @@ export class Scheduler {
   private reviewFailure: { attempts: number; retryAt: number } | null = null;
   private readonly followUpFailures = new Map<string, { attempts: number; retryAt: number }>();
   private stopped = false;
-  private readonly quietArchives = new Set<string>();
+  /** Thread to the quiet scheduled turn while it settles; null for reviews and todo follow-ups. */
+  private readonly quietArchives = new Map<string, string | null>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastAutoArchiveAt = 0;
   private lastAutoArchiveDays: number | null = null;
@@ -116,12 +117,13 @@ export class Scheduler {
   /** A turn's ending settles its run: done, error, or skipped when it was stopped. */
   private onTurnEvent(ev: StoredEvent): void {
     if (this.manager.personal.review.onEvent(ev)) {
-      if (ev.data.quiet === true) { this.quietArchives.add(ev.threadId); this.archiveQuiet(ev.threadId); }
+      if (ev.data.quiet === true) this.archiveQuiet(ev.threadId, null);
       return;
     }
     if (ev.type === 'thread.updated') {
       if (ev.data.schedulesChanged === true) this.changed();
-      if (this.quietArchives.has(ev.threadId)) this.archiveQuiet(ev.threadId);
+      const scheduledTurnId = this.quietArchives.get(ev.threadId);
+      if (scheduledTurnId !== undefined) this.archiveQuiet(ev.threadId, scheduledTurnId);
       void this.followUps();
     }
     const end = turnOutcome(ev);
@@ -145,8 +147,8 @@ export class Scheduler {
           if (recent) this.manager.notice(recent, '连续 3 次跟进没有进展，已停止自动跟进');
         }
       }
-      if (outcome.status === 'quiet' && run.threadId && (run.newThread || run.scheduleId && this.store.getSchedule(run.scheduleId)?.mode === 'new')) {
-        this.quietArchives.add(run.threadId); this.archiveQuiet(run.threadId);
+      if (outcome.status === 'quiet' && run.threadId && run.newThread) {
+        this.archiveQuiet(run.threadId, run.scheduleId ? ev.turnId : null);
       }
       this.changed();
       return;
@@ -288,13 +290,13 @@ export class Scheduler {
     } finally { this.reviewing = false; }
   }
 
-  private archiveQuiet(threadId: string) {
+  private archiveQuiet(threadId: string, scheduledTurnId: string | null) {
     const thread = this.store.getThread(threadId);
-    if (!thread) { this.quietArchives.delete(threadId); return; }
-    if (thread.status === 'running') return;
+    if (thread?.status === 'running') { this.quietArchives.set(threadId, scheduledTurnId); return; }
     this.quietArchives.delete(threadId);
     // A notice sent during the turn is still something the person should see.
-    if (!thread.unread) void this.manager.updateThread(threadId, { archived: true }).catch(() => undefined);
+    if (!thread || thread.unread) return;
+    void this.manager.updateThread(threadId, { archived: true }, scheduledTurnId ?? undefined).catch(() => undefined);
   }
 
   /** Due one-shot follow-ups share turn execution and run history with recurring schedules. */
@@ -411,6 +413,8 @@ export class Scheduler {
         return record('error', err instanceof Error ? err.message : String(err));
       }
     }
+    // The first 'same' run can create a thread too, but it is meant for reuse.
+    const newThread = s.mode === 'new';
     const text = s.prompt.replace(/\{\{date\}\}/g, localDate(at, s.timezone));
     try {
       const runId = randomUUID();
@@ -423,14 +427,14 @@ export class Scheduler {
         if (this.store.runningScheduleRun(s.id)) throw new HttpError(409, 'schedule already running');
         const runCount = (current.runCount ?? 0) + 1;
         this.store.updateSchedule(s.id, { runCount, ...(current.maxRuns != null && runCount >= current.maxRuns ? { enabled: false } : {}) });
-        this.store.insertScheduleRun({ id: runId, scheduleId: s.id, status: 'running', threadId,
+        this.store.insertScheduleRun({ id: runId, scheduleId: s.id, status: 'running', threadId, newThread,
           turnId, startedAt: now, finishedAt: null, message: null });
       });
       if (!('turnId' in started)) return record('skipped', '对话里已有一轮在运行', threadId);
       const outcome = this.outcomes.get(started.turnId);
       if (outcome) {
         this.outcomes.delete(started.turnId);
-        if (outcome.status === 'quiet' && s.mode === 'new') { this.quietArchives.add(threadId); this.archiveQuiet(threadId); }
+        if (outcome.status === 'quiet' && newThread) this.archiveQuiet(threadId, started.turnId);
         this.store.updateScheduleRun(runId, { status: outcome.status, finishedAt: new Date().toISOString(), ...(outcome.message ? { message: outcome.message } : {}) });
       }
       return { status: 'running' };
@@ -561,7 +565,7 @@ export class Scheduler {
     }
     let agent = current.agent;
     if (input.agent !== undefined) agent = patch.agent = this.agent(input.agent);
-    if (input.cwd !== undefined && !('threadId' in input && input.threadId !== undefined)) patch.cwd = this.cwd(input.cwd);
+    if (input.cwd !== undefined && input.threadId == null) patch.cwd = this.cwd(input.cwd);
     if (input.cron !== undefined) {
       this.fields(input.cron);
       patch.cron = (input.cron as string).trim();

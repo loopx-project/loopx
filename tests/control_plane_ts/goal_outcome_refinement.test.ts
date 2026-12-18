@@ -141,7 +141,7 @@ test("refinement retains original intent, accumulates requirements and cannot in
   const original = fixture();
   assert.deepEqual(projectGoalAcceptance(original, goal), {});
   const state = refineGoalOutcome(original, goal, null, "author", patch());
-  const head = {...original, goal_outcomes: state};
+  const head: JsonObject = {...original, goal_outcomes: state};
   const next = refineGoalOutcome(head, goal, null, "author", patch({requirements: [{id: "order", description: "Show delegation before the task board"}],
     todo_ids: [], source: {ref: "message:correction", summary: "Reorder the functional sections"}}));
   assert.deepEqual(next.outcomes[0].requirements.map(r => r.id), ["opening", "order"]);
@@ -172,10 +172,10 @@ for (const outcomeId of ["tour", "middle", "last"]) test(`refining ${outcomeId} 
   assert.deepEqual(head, before, "refinement cannot mutate its source snapshot");
   assert.deepEqual(next.outcomes.map(row => row.id), ["tour", "middle", "last"]);
   for (const row of next.outcomes) {
-    const prior = before.goal_outcomes.outcomes.find((item: JsonObject) => item.id === row.id);
+    const prior = ((before.goal_outcomes as JsonObject).outcomes as JsonObject[]).find(item => item.id === row.id)!;
     if (row.id !== outcomeId) assert.deepEqual(row, prior);
     else {
-      assert.equal(row.revision, prior.revision + 1);
+      assert.equal(row.revision, (prior.revision as number) + 1);
       assert.deepEqual(row.requirements, prior.requirements);
       assert.deepEqual(row.sources, prior.sources);
       assert.equal(row.review!.items[0].conclusion, "unmet");
@@ -207,8 +207,9 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: one canon
   const snapshot = () => readCanonicalSnapshotFromStore({schema_version: CANONICAL_SNAPSHOT_PAGE_REQUEST,
     runtime_root: root, goal_id: goal, include_leases: false, projection_readback: null, after: null}, store);
   const empty = await snapshot();
-  assert.equal(empty.metadata.goal_acceptance_contract, undefined);
-  assert.equal(empty.metadata.goal_acceptance_oracle_observation_basis, undefined);
+  const emptyMetadata = empty.metadata as JsonObject;
+  assert.equal(emptyMetadata.goal_acceptance_contract, undefined);
+  assert.equal(emptyMetadata.goal_acceptance_oracle_observation_basis, undefined);
   const basis = await inspectGoalAcceptance(store, goal);
   const planning = () => inspectGoalAcceptance(store, goal, undefined, undefined, false, "author");
   assert.deepEqual((await planning()).planning_requirements, {agent_id: "author", declaration_current: false,
@@ -219,7 +220,7 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: one canon
     outcome_ids: ["tour"], linked_todo_ids: ["todo_tour"]});
   assert.deepEqual((await inspectGoalAcceptance(store, goal, undefined, undefined, false, "peer")).planning_requirements,
     {agent_id: "peer", declaration_current: false, outcome_ids: [], linked_todo_ids: []});
-  assert.equal((await snapshot()).metadata.goal_acceptance_oracle_observation_basis, undefined,
+  assert.equal(((await snapshot()).metadata as JsonObject).goal_acceptance_oracle_observation_basis, undefined,
     "ordinary outcome declarations do not authorize host artifact reads");
   const current = await inspectGoalAcceptance(store, goal);
   const validation_files = [{path: "check.py", sha256: "a".repeat(64)}];
@@ -228,13 +229,16 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: one canon
     expected_provider_revision: current.provider_revision, document: {outcome_id: "tour", criteria: [{id: "opening",
       validation_argv: ["python", "check.py"], validation_files, oracle}]}})).status, "applied");
   const committed = await store.loadAuthority();
+  assert.equal(committed.status, "loaded");
+  if (committed.status !== "loaded") return;
   const load = store.loadAuthority.bind(store); let sourceReads = 0;
   store.loadAuthority = async () => {sourceReads++; return load();};
   const observed = await snapshot();
   assert.equal(sourceReads, 1, "oracle refs and Todo/check projections use the same authority read");
-  const contract = observed.metadata.goal_acceptance_contract;
-  assert.equal(observed.snapshot.provider_revision, committed.provider_revision);
-  assert.deepEqual(observed.metadata.goal_acceptance_oracle_observation_basis, {
+  const observedMetadata = observed.metadata as JsonObject;
+  const contract = observedMetadata.goal_acceptance_contract as JsonObject;
+  assert.equal((observed.snapshot as JsonObject).provider_revision, committed.provider_revision);
+  assert.deepEqual(observedMetadata.goal_acceptance_oracle_observation_basis, {
     revision: contract.revision, digest: contract.digest, criteria: [{id: "opening", validation_files, oracle}],
   });
   assert.ok(!JSON.stringify(contract).includes("validation_argv"), "commands remain private host data");
@@ -310,10 +314,12 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: recreated
     refinement: patch({requirements: [{id: "new-scope", description: "Meet the recreated Goal's requested scope"}]})};
   assert.equal((await refineGoalAcceptanceOutcome(store, request)).status, "applied");
   const after = await store.loadAuthority();
+  assert.equal(after.status, "loaded");
+  if (after.status !== "loaded") return;
   const projected = (await inspectGoalAcceptance(store, goal, undefined, successor)).goal_acceptance_contract as JsonObject;
   const declarations = projected.outcome_requirements as JsonObject;
   assert.equal(declarations.current_lifetime, true);
-  assert.deepEqual(declarations.outcomes[0].requirements.map((row: JsonObject) => row.id), ["new-scope"]);
+  assert.deepEqual(((declarations.outcomes as JsonObject[])[0].requirements as JsonObject[]).map(row => row.id), ["new-scope"]);
   assert.equal((await refineGoalAcceptanceOutcome(store, first)).status, "replayed", "old receipt remains recoverable");
   assert.deepEqual(await store.loadAuthority(), after, "old replay cannot restore predecessor declarations");
   assert.equal((await refineGoalAcceptanceOutcome(store, {...first, operation_id: "late-predecessor",
@@ -348,7 +354,7 @@ for (const provider of ["file", "sqlite"] as const) for (const bindBy of ["refin
     assert.equal(applied.status, "applied");
     const current = (applied.goal_acceptance_contract as JsonObject).outcome_requirements as JsonObject;
     assert.equal(current.current_lifetime, true);
-    assert.deepEqual(current.outcomes[0].requirements.map((row: JsonObject) => row.id), ["opening", "appendix"]);
+    assert.deepEqual(((current.outcomes as JsonObject[])[0].requirements as JsonObject[]).map(row => row.id), ["opening", "appendix"]);
   });
 
 
@@ -392,7 +398,7 @@ test("outcome checkpoint notices new default review evidence without treating it
     const gap = outcomeGaps(revised);
     const requirement = ((projectGoalOutcomes(revised, goal, {})!.outcomes as JsonObject[])[0].requirements as JsonObject[])[0];
     assert.equal(requirement.planning_satisfied, false);
-    assert.equal(requirement.agent_review.independently_verified, false);
+    assert.equal((requirement.agent_review as JsonObject).independently_verified, false);
     return projectReplanSemantics({operation: "vision_ack", ack, acceptance_gaps: gap}).acknowledged;
   };
   assert.equal(accepts({...item, note: "The same opening is still absent"}), true);
@@ -431,8 +437,8 @@ test("two stale oracle artifact versions remain distinct replan evidence", () =>
       input_versions: [], output_versions: [{ref: "tour.txt", sha256}]}]});
   const stale = (value: JsonObject) => (value.outcome_requirements as JsonObject).acceptance_gaps as JsonObject[];
   const first = observed("b".repeat(64)), second = observed("c".repeat(64));
-  assert.equal((first.criteria[0] as JsonObject).oracle.state, "stale");
-  assert.equal((second.criteria[0] as JsonObject).oracle.state, "stale");
+  assert.equal(((first.criteria as JsonObject[])[0].oracle as JsonObject).state, "stale");
+  assert.equal(((second.criteria as JsonObject[])[0].oracle as JsonObject).state, "stale");
   const ack = outcomeAck(stale(first));
   assert.equal(projectReplanSemantics({operation: "vision_ack", ack, acceptance_gaps: stale(observed("b".repeat(64)))}).acknowledged, true);
   assert.equal(projectReplanSemantics({operation: "vision_ack", ack, acceptance_gaps: stale(second)}).acknowledged, false,

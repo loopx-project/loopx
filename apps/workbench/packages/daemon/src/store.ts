@@ -1957,10 +1957,10 @@ export class Store {
   }
 
   /** The events of one turn, oldest first. Callers with the authoritative start can seek to it. */
-  listTurnEvents(threadId: string, turnId: string, startSeq = -Infinity): StoredEvent[] {
+  listTurnEvents(threadId: string, turnId: string, startSeq = -Infinity, endSeq = Infinity, limit = -1): StoredEvent[] {
     const rows = this.db
-      .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ? ORDER BY seq ASC')
-      .all(threadId, turnId, startSeq) as unknown as EventRow[];
+      .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?')
+      .all(threadId, turnId, startSeq, endSeq, limit) as unknown as EventRow[];
     return rows.map(toEvent);
   }
 
@@ -2142,6 +2142,10 @@ export class Store {
     return (this.db.prepare('SELECT * FROM schedules ORDER BY created_at ASC').all() as unknown as ScheduleRow[]).map(toSchedule);
   }
 
+  hasBoundSchedule(threadId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM schedules WHERE mode = 'same' AND thread_id = ? LIMIT 1").get(threadId);
+  }
+
   getSchedule(id: string): ScheduleRecord | null {
     const row = this.db.prepare('SELECT * FROM schedules WHERE id = ?').get(id) as ScheduleRow | undefined;
     return row ? toSchedule(row) : null;
@@ -2251,6 +2255,7 @@ export class Store {
 
   findScheduleRunByTurn(turnId: string): ScheduleRunRecord | null {
     const row = this.db.prepare('SELECT * FROM schedule_runs WHERE turn_id = ? LIMIT 1').get(turnId) as ScheduleRunRow | undefined;
-    return row ? toScheduleRun(row) : null;
+    // Completion needs the original thread policy, but schedule history need not expose it.
+    return row ? { ...toScheduleRun(row), newThread: row.new_thread === 1 } : null;
   }
 }

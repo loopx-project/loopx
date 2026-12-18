@@ -7,7 +7,7 @@ import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, Loopx
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { boundedVisibleText, defaultGoalTitle, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
-import { GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
+import { cliFromEnv, cliSourceArgs, GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
   goal_filter: 'g1',
@@ -44,6 +44,38 @@ test('state reads are shared, remembered briefly and never cache a failure', asy
   await cache.get('g1');
   assert.equal(reads, 3);
   await cache.get('g1', true);
+  assert.equal(reads, 4);
+});
+
+test('refresh waits for a new observation and shares it across callers behind the same read', async () => {
+  let reads = 0;
+  const cache = new GoalStateCache(async () => {
+    reads++;
+    return projectGoalState(payload({ activation_state: reads === 1 ? 'active' : 'stopped' }), 'g1');
+  });
+  const older = cache.get('g1');
+  const fresh = Array.from({ length: 10 }, () => cache.get('g1', true));
+  const follower = cache.get('g1');
+  assert.equal(reads, 1);
+  assert.equal((await older).activation, 'active');
+  for (const state of await Promise.all([...fresh, follower])) assert.equal(state.activation, 'stopped');
+  assert.equal((await cache.get('g1')).activation, 'stopped');
+  assert.equal(reads, 2);
+});
+
+test('an earlier failure cannot veto a queued refresh and a failed refresh drops the cache', async () => {
+  let reads = 0;
+  const cache = new GoalStateCache(async () => {
+    if (++reads % 2) throw new Error('unavailable');
+    return projectGoalState(payload(), 'g1');
+  });
+  const previous = cache.get('g1');
+  const current = cache.get('g1', true);
+  await assert.rejects(previous, /unavailable/);
+  assert.equal((await current).activation, 'active');
+  const failed = cache.get('g1', true);
+  await assert.rejects(failed, /unavailable/);
+  assert.equal((await cache.get('g1')).activation, 'active');
   assert.equal(reads, 4);
 });
 
@@ -350,4 +382,40 @@ test('a rename updates every matching binding, announces once and survives late 
   assert.equal(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get('two')?.goalTitle, 'Updated');
   assert.equal((await service.goal('two', true)).binding.goalTitle, 'My goal');
   assert.deepEqual(announced, ['one', 'two', 'one', 'two']);
+});
+
+test('cliFromEnv and readGoalState preserve explicit LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT override', async () => {
+  const cli = cliFromEnv({
+    LOOPX_WORKBENCH_LOOPX_CMD: `${process.execPath}`,
+    LOOPX_WORKBENCH_LOOPX_REGISTRY: '/custom/reg.json',
+    LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT: '/custom/runtime-a',
+  });
+  assert.equal(cli.registry, '/custom/reg.json');
+  assert.equal(cli.runtimeRoot, '/custom/runtime-a');
+  assert.deepEqual(cliSourceArgs(cli), ['--registry', '/custom/reg.json', '--runtime-root', '/custom/runtime-a']);
+  assert.deepEqual(cliSourceArgs({ command: ['loopx'], registry: '-reg.json', runtimeRoot: '-rt' }), [
+    '--registry=-reg.json',
+    '--runtime-root=-rt',
+  ]);
+
+  const legacyCli = cliFromEnv({
+    LOOCHAT_LOOPX_REGISTRY: '/legacy/reg.json',
+    LOOCHAT_LOOPX_RUNTIME_ROOT: '/legacy/runtime',
+  });
+  assert.equal(legacyCli.runtimeRoot, '/legacy/runtime');
+
+  const state = await readGoalState('g1', {
+    registry: '/custom/reg.json',
+    runtimeRoot: '/custom/runtime-a',
+    command: [
+      process.execPath,
+      '-e',
+      `const args = process.argv.slice(1);
+       if (args[0] !== '--registry' || args[1] !== '/custom/reg.json') process.exit(2);
+       if (args[2] !== '--runtime-root' || args[3] !== '/custom/runtime-a') process.exit(3);
+       console.log(JSON.stringify(${JSON.stringify(payload())}));`,
+      '--',
+    ],
+  });
+  assert.equal(state.title, 'My goal');
 });

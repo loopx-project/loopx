@@ -16,7 +16,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport
+from ...extensions.codex_stdio import StdioNativeGoalTransport
 
 
 def _process_status(process: subprocess.Popen[str]) -> dict[str, Any]:

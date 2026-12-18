@@ -14,7 +14,6 @@ from loopx.capabilities.manager_context.roundtrip import (
     read_chat_history_selection,
 )
 from loopx.capabilities.native_chat.queue_api import ChatQueueRequestMixin
-from loopx.chat_server import ChatRequestHandler
 from loopx.chat_store import ChatSessionStore, utc_now
 from loopx.control_plane.collaboration.source_chat_observation import original_turn_reader
 from loopx.control_plane.effect_runtime import effect_runtime_request_scope
@@ -271,55 +270,6 @@ def test_plain_terminal_turn_cache_and_original_turn_reader_reuse_stat_fingerpri
 
 def test_socket_disconnect_during_response_does_not_emit_secondary_503() -> None:
     errors: list[tuple[str, int]] = []
-
-    class DummySnapshotHandler:
-        path = "/api/chat/sessions/s1?message_limit=200"
-
-        class server:
-            registry_path = Path("/tmp/registry.json")
-
-            class chat_store:
-                @staticmethod
-                def load_session(_sid: str) -> dict[str, object]:
-                    return {"session_id": "s1"}
-
-                @staticmethod
-                def session_snapshot(_sid: str, **_kwargs: object) -> dict[str, object]:
-                    return {
-                        "ok": True,
-                        "schema_version": "loopx_chat_store_v1",
-                        "session": {"session_id": "s1"},
-                        "messages": [],
-                        "active_turn": None,
-                    }
-
-            class private_media_history:
-                @staticmethod
-                def read(*_args: object) -> list[dict[str, object]]:
-                    return []
-
-            class runtime_controller:
-                coordination_runtime_root = Path("/tmp")
-                project_contexts = None
-
-                @staticmethod
-                def recover_exited_turn(_sid: str, _tid: str | None = None) -> None:
-                    return None
-
-        @staticmethod
-        def _link_history_images(_sid: str, _session: object, _sel: object, rows: list[dict[str, object]]) -> list[dict[str, object]]:
-            return rows
-
-        @staticmethod
-        def _send_json(_payload: object, status: int = 200) -> None:
-            raise BrokenPipeError(f"client disconnected on {status}")
-
-        @staticmethod
-        def _send_error(message: str, status: int = 400, **_kwargs: object) -> None:
-            errors.append((message, status))
-
-    ChatRequestHandler._session_snapshot(DummySnapshotHandler(), "s1")  # type: ignore[arg-type]
-    assert errors == []
 
     class DummyQueueHandler(ChatQueueRequestMixin):
         class server:

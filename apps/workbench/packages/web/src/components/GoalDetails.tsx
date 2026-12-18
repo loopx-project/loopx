@@ -22,14 +22,23 @@ import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalProgressHero } from './GoalProgressHero';
 import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
-import { readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
+import { createAcceptanceTreeReadArbiter, readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
 import { IconAlertTriangle, IconCheck, IconChevron, IconPlus, IconSurface } from './icons';
 
-const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer'));
+// A tab surviving an upgrade may request a module the new build no longer serves.
+// Keep the already-loaded details reader reachable without reloading the user's workspace.
+const GoalSurfaceRenderer = lazy(() => import('./GoalSurfaceRenderer').catch(() => ({
+  default: ({ onClassic }: { onClassic: () => void }) => (
+    <div className="goal-failure" role="alert">
+      <span>{t('a2ui.state.moduleFailed')}</span>
+      <button type="button" className="ghost" onClick={onClassic}>{t('a2ui.mode.hide')}</button>
+    </div>
+  ),
+})));
 
 type GoalDetailTabId = GoalSection | 'controller-profile';
 
@@ -145,11 +154,18 @@ function GoalOverviewRead({
   const [liveTree, setLiveTree] = useState<OverviewLiveTreeSnapshot | null>(null);
   const [gateError, setGateError] = useState('');
   const gateFlight = useRef(false);
+  const treeReadArbiter = useRef(createAcceptanceTreeReadArbiter());
   const goalIdRef = useRef(goalId);
+  const scope = `${token ?? ''}\0${goalId}`;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
   const canWrite = useRef(writable ? refreshKey : null);
   canWrite.current = writable ? refreshKey : null;
   const host = getLoopxHostId();
-  const stillWritable = () => goalIdRef.current === goalId && canWrite.current === refreshKey && host === getLoopxHostId();
+  const inScope = (targetGoalId: string, targetScope: string) =>
+    goalIdRef.current === targetGoalId && scopeRef.current === targetScope;
+  const stillWritable = (targetScope: string) => inScope(goalId, targetScope)
+    && canWrite.current === refreshKey && host === getLoopxHostId();
   const parentContract = goal?.acceptance?.goalId === goalId ? goal.acceptance.contract : null;
   const parentNativeRevision = parentContract?.acceptanceTree?.revision ?? null;
   const parentNativeRevisionRef = useRef<number | null>(parentNativeRevision);
@@ -157,8 +173,12 @@ function GoalOverviewRead({
   const parentTree = parentContract ? resolveAcceptanceTreeView(parentContract) : null;
   useEffect(() => {
     goalIdRef.current = goalId;
+    treeReadArbiter.current = createAcceptanceTreeReadArbiter();
+    gateFlight.current = false;
+    setGateBusy(false);
+    setTreeRunning(false);
     return () => { goalIdRef.current = ''; };
-  }, [goalId]);
+  }, [goalId, token]);
   useEffect(() => {
     if (!liveTree) return;
     if (liveTree.goalId !== goalId || (parentNativeRevision !== null && parentNativeRevision >= liveTree.tree.revision)) {
@@ -202,19 +222,22 @@ function GoalOverviewRead({
   const handleOverviewOwnerGate = async (decision: 'approve' | 'reject') => {
     if (gateFlight.current || !writable || !overviewTree?.pendingOwnerGate) return;
     const targetGoalId = goalId;
+    const targetScope = scope;
+    const writeArbiter = treeReadArbiter.current;
     const expectedGateId = overviewTree.pendingOwnerGate.gateId;
     gateFlight.current = true;
+    writeArbiter.beginAction();
     setGateBusy(true);
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
-      if (!stillWritable()) return;
+      if (!stillWritable(targetScope)) return;
       const liveGateId = readback.contract?.acceptanceTree?.pendingOwnerGate?.gateId ?? null;
       if (liveGateId !== expectedGateId) {
         throw new Error('stale_owner_gate');
       }
       const resolved = await resolveTreeOwnerGate(token, targetGoalId, decision, readback.providerRevision);
-      if (goalIdRef.current !== targetGoalId) return;
+      if (!inScope(targetGoalId, targetScope)) return;
       const nextTree = resolved.contract?.acceptanceTree ?? null;
       if (nextTree) {
         setLiveTree(prev =>
@@ -226,23 +249,29 @@ function GoalOverviewRead({
       setRevision(v => v + 1);
       onMutated?.();
     } catch {
-      if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
+      if (inScope(targetGoalId, targetScope)) setGateError(t('loopx.accept.unconfirmed'));
     } finally {
-      gateFlight.current = false;
-      setGateBusy(false);
+      writeArbiter.endAction();
+      if (inScope(targetGoalId, targetScope)) {
+        gateFlight.current = false;
+        setGateBusy(false);
+      }
     }
   };
   const handleOverviewRunTree = async () => {
     if (gateFlight.current || !writable || !overviewTree) return;
     const targetGoalId = goalId;
+    const targetScope = scope;
+    const writeArbiter = treeReadArbiter.current;
     gateFlight.current = true;
+    writeArbiter.beginAction();
     setTreeRunning(true);
     setGateError('');
     try {
       const readback = await readAcceptance(token, targetGoalId);
-      if (!stillWritable()) return;
+      if (!stillWritable(targetScope)) return;
       const ran = await runGoalAcceptanceTree(token, targetGoalId, readback.providerRevision, { run_mounted_packs: true });
-      if (goalIdRef.current !== targetGoalId) return;
+      if (!inScope(targetGoalId, targetScope)) return;
       const nextTree = ran.contract?.acceptanceTree ?? null;
       if (nextTree) {
         setLiveTree(prev =>
@@ -254,10 +283,13 @@ function GoalOverviewRead({
       setRevision(v => v + 1);
       onMutated?.();
     } catch {
-      if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unconfirmed'));
+      if (inScope(targetGoalId, targetScope)) setGateError(t('loopx.accept.unconfirmed'));
     } finally {
-      gateFlight.current = false;
-      setTreeRunning(false);
+      writeArbiter.endAction();
+      if (inScope(targetGoalId, targetScope)) {
+        gateFlight.current = false;
+        setTreeRunning(false);
+      }
     }
   };
   const handleManualRefresh = () => {
@@ -265,11 +297,17 @@ function GoalOverviewRead({
     onRefresh?.();
     if ((liveTree && liveTree.goalId === goalId) || overviewTree) {
       const targetGoalId = goalId;
+      const targetScope = scope;
+      const readArbiter = treeReadArbiter.current;
+      const attempt = readArbiter.beginRead();
       setGateError('');
       void readAcceptance(token, targetGoalId)
         .then(readback => {
-          if (goalIdRef.current !== targetGoalId) return;
+          if (!inScope(targetGoalId, targetScope)) return;
           const fresh = readback.contract?.acceptanceTree ?? null;
+          // A slow empty refresh from before a run/decision must never erase the valid tree
+          // that the mutation just returned. Non-empty revisions still merge monotonically.
+          if (!fresh && !readArbiter.canClear(attempt)) return;
           setLiveTree(prev =>
             mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fresh, {
               allowClear: true,
@@ -278,7 +316,7 @@ function GoalOverviewRead({
           );
         })
         .catch(() => {
-          if (goalIdRef.current === targetGoalId) setGateError(t('loopx.accept.unavailable'));
+          if (inScope(targetGoalId, targetScope)) setGateError(t('loopx.accept.unavailable'));
         });
     }
   };
@@ -339,7 +377,7 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ original, delegations, threadEvents, onOpenThread, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
@@ -505,7 +543,7 @@ export function GoalDetails({ original, delegations, threadEvents, onOpenThread,
     selectDirectSection(id, target);
   };
   const dispatch = {
-    agents, delegations, threadEvents, onOpenThread, onOpenSteward, onOpenConversation: bound ? onOpenConversation : undefined,
+    agents, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenConversation: bound ? onOpenConversation : undefined,
     threads: threads.filter(th => (th.loopx?.goalId ?? th.loopxInfo?.goalId) === goalId),
     onOpenExternalRuns: hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
       ? () => openFromHome('conversations') : undefined,

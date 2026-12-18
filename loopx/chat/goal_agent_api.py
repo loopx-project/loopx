@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 from ..cli_commands.registry_admin import register_agent_via_source_registry
@@ -97,6 +98,12 @@ def handle_register_goal_agent(handler: Any) -> None:
     )
 
 
+def managed_history_query(handler: ChatRequestHandler) -> dict[str, list[str]]:
+    """Map the exact member's opening preference to the standard history reader."""
+    limits = handler.headers.get_all("X-LoopX-Managed-History-Limit", [])
+    return {"message_limit": limits, "message_order": ["tail"]} if limits else {}
+
+
 def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str, list[str]]) -> None:
     # Agent registration is distinct from the executor's agent_id. Reuse Core's exact identity admission.
     from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
@@ -134,8 +141,17 @@ def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str
                 if permission is not None:
                     row["managed_permission"] = permission
             sessions.append(row)
-        return handler._send_json({"ok": True, "schema_version": "loopx_chat_session_list_v1",
+        directory = {"ok": True, "schema_version": "loopx_chat_session_list_v1",
             "goal_id": goal_id, "managed_agent_id": managed_agent_id,
-            "goal_instance_id": identity["goal_instance_id"], "sessions": sessions})
+            "goal_instance_id": identity["goal_instance_id"], "sessions": sessions}
+        # A normal list or revision poll never projects history. Only the exact,
+        # admitted receiver can opt in, including the legacy null Goal lifetime.
+        opening = getattr(handler, "headers", {}).get("X-LoopX-Managed-History") if selected else None
+        if selected and opening is not None:
+            if (not sessions or opening != json.dumps(identity["goal_instance_id"])
+                    or sessions[0]["goal_instance_id"] != identity["goal_instance_id"]):
+                return handler._send_error("Managed conversation unavailable.", status=409)
+            return handler._session_snapshot(selected[0], directory=directory)
+        return handler._send_json(directory)
     except (ValueError, RuntimeError, OSError, KeyError):
         return handler._send_error("The registered Agent's original managed conversations are unavailable.", status=409)

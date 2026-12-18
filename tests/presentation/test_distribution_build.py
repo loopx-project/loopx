@@ -151,10 +151,10 @@ def test_manager_discovery_projection_ships_with_its_skill(checkout, tmp_path):
         assert packaged[name] == (ROOT / name).read_bytes()
 
 
-def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
+def test_root_wheel_ships_control_plane_policies_and_restores_via_cli(
     checkout, tmp_path
 ):
-    """Root wheel package-data must ship handoff_fragments_policy.ts for installed CLI restore."""
+    """Exercise the TypeScript owners through an isolated root wheel installation."""
     from loopx.control_plane.handoff.handoff_fragments import (
         render_handoff_transport,
         split_handoff_text,
@@ -187,9 +187,16 @@ def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
 
     wheel_dir = tmp_path / "handoff-wheel"
     packaged = wheel(checkout, wheel_dir)
-    policy_rel = "loopx/control_plane/handoff/handoff_fragments_policy.ts"
-    assert policy_rel in packaged, f"root wheel missing packaged TS owner: {policy_rel}"
-    assert packaged[policy_rel] == (ROOT / policy_rel).read_bytes()
+    for policy_rel in (
+        "loopx/control_plane/domain_pack/external_event_ledger.ts",
+        "loopx/control_plane/domain_pack/manifest.ts",
+        "loopx/control_plane/handoff/handoff_fragments_policy.ts",
+        "loopx/control_plane/status/agent_lane_projection_policy.ts",
+        "loopx/control_plane/verify_tree/frontier.ts",
+        "loopx/control_plane/verify_tree/release.ts",
+    ):
+        assert policy_rel in packaged, f"root wheel missing packaged TS owner: {policy_rel}"
+        assert packaged[policy_rel] == (ROOT / policy_rel).read_bytes()
 
     destination = tmp_path / "installed-handoff"
     venv.EnvBuilder(with_pip=True).create(destination)
@@ -203,11 +210,29 @@ def test_handoff_fragments_policy_ships_in_root_wheel_and_restores_via_cli(
     env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "NODE_PATH"}}
     isolated = subprocess.run(
         [str(python), "-I", "-c",
-         "from pathlib import Path; import sys, loopx; "
-         "assert Path(loopx.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())"],
+         """
+from pathlib import Path
+import sys
+import loopx
+from loopx.control_plane.domain_pack_manifest import validate_domain_pack_manifest
+from loopx.control_plane.effect_runtime import effect_runtime_result
+
+assert Path(loopx.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+invalid = validate_domain_pack_manifest({})
+assert not invalid["ok"] and any(v["code"] == "invalid_schema_version" for v in invalid["violations"])
+assert effect_runtime_result("verify_tree.release", {"operation": "requirements"})["pack_ids"]
+assert effect_runtime_result("verify_tree.release", {"operation": "verify"}) == {"valid": False}
+"""],
         cwd=tmp_path, env=env, text=True, capture_output=True, timeout=30, check=False,
     )
     assert isolated.returncode == 0, isolated.stdout + isolated.stderr
+
+    for resource in (
+        "loopx/canary/module_metric_baseline.json",
+        "loopx/capabilities/reward_memory/OUTBOUND.md",
+        "loopx/capabilities/reward_memory/OUTBOUND.zh-CN.md",
+    ):
+        assert packaged[resource] == (ROOT / resource).read_bytes()
 
     plain_text = "# Plain Handoff\n\nVerify installed wheel restores plain markdown.\n"
     oversized_text = "\n".join([
@@ -243,13 +268,29 @@ def test_oar_session_host_survives_wheel_install_and_offline_sdist_rebuild(check
     with (checkout / "pyproject.toml").open("a") as configuration:
         configuration.write(f'"{package}"={json.dumps(data.get(package, []))}\n')
         configuration.write('"*"=["*.ts", "*.json", "*.js", "*.mjs"]\n')
-    # Keep the small, qualified frontend while using real runtime/client sources.
-    shutil.copytree(ROOT / "loopx", checkout / "loopx", dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "web", "node_modules"))
+    # Keep the real daemon and its TS imports. Rebuilding unrelated Python
+    # capabilities in every wheel and sdist can exhaust the test timeout.
+    plane = Path("loopx/control_plane")
+    shutil.copytree(ROOT / plane, checkout / plane, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("*.py", "__pycache__", "*.pyc", "node_modules"))
     for name in ("package.json", "package-lock.json", "MANIFEST.in"):
         shutil.copyfile(ROOT / name, checkout / name)
     resources = [
+        Path("loopx/__init__.py"),
+        Path("loopx/file_lock.py"),
+        Path("loopx/extensions/__init__.py"),
+        Path("loopx/extensions/process_runtime.py"),
+        Path("loopx/hosts/__init__.py"),
         Path("loopx/hosts/oar_client.py"),
+        Path("loopx/hosts/oar_deadline.py"),
+        Path("loopx/hosts/oar_distribution.py"),
+        plane / "__init__.py",
+        plane / "runtime/__init__.py",
+        plane / "runtime/file_paths.py",
+        plane / "runtime/node_probe.py",
+        plane / "runtime/private_permissions.py",
+        plane / "turn_driver/__init__.py",
+        plane / "turn_driver/windows_host_job.py",
         *(path.relative_to(ROOT) for path in (ROOT / "loopx/control_plane/oar").glob("*.ts")),
     ]
     assert Path("loopx/control_plane/oar/session_host_server.ts") in resources
@@ -319,7 +360,7 @@ import sys
 import loopx
 from loopx.hosts.oar_client import OarSessionClient, collect_oar_runtime_readiness, oar_package_manifest_path
 assert Path(loopx.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-assert oar_package_manifest_path().is_relative_to(Path(sys.prefix))
+assert oar_package_manifest_path().resolve().is_relative_to(Path(sys.prefix).resolve())
 assert collect_oar_runtime_readiness()["ready"] is True
 client = OarSessionClient(runtime_dir=Path(sys.prefix) / "oar-host")
 try:

@@ -40,6 +40,14 @@ def test_deliver_managed_session_report_to_lark_retries_cleanly_and_is_idempoten
             "delivery_part_count": 2,
         }
 
+    for field, invalid in (("project", None), ("config_path", False), ("route_key", "  ")):
+        with pytest.raises(ValueError):
+            deliver_managed_session_report_to_lark(
+                folder=folder, target={**target, field: invalid}, window_id="win-2026-12-11",
+                generation_id="gen-001", body="example", sender=fake_sender,
+            )
+    assert not calls
+
     # 1. Transient failure returns ok=False and writes no verified receipt.
     first = deliver_managed_session_report_to_lark(
         folder=folder,
@@ -170,7 +178,7 @@ def test_retired_optional_lark_route_returns_none_and_preserves_local_publish(
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        "loopx.extensions.lark.managed_session_reports.resolve_extension_activation",
+        "loopx.extensions.runtime.resolve_extension_activation",
         lambda *_a, **_kw: {
             "schema_version": "loopx_extension_activation_v0",
             "extension_id": "loopx-lark",
@@ -323,7 +331,7 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
         return {"ok": True, "status": "sent_verified", "idempotency_key": "sha256:" + "c" * 64}
 
     monkeypatch.setattr(
-        "loopx.extensions.lark.managed_session_reports.send_lark_inbox_message",
+        "loopx.extensions.lark.inbox_reply.send_lark_inbox_message",
         fake_send,
     )
 
@@ -342,7 +350,54 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
     assert reports.publish("s1", window) is True
     assert sender_calls["count"] == 2
 
+    # Health is a readback of this generation, even if an old receipt survives a retry.
+    from loopx.capabilities.native_chat import steward_reports
 
+    monkeypatch.setattr(steward_reports, "configuration_summary", lambda _: {"route_ref": "managed-session:s1"})
+    monkeypatch.setattr(steward_reports, "read_cadence_journal", lambda **_: {"window": window})
+    monkeypatch.setattr(reports, "subscription", lambda _: {})
+    monkeypatch.setattr(reports, "_execution_failed", lambda *_: False)
+    monkeypatch.setattr(reports, "_published_window", lambda _: True)
+    generation = folder / "private-generation.json"
+    generation.write_text(json.dumps({"window_id": "win-1", "generation_id": "gen-1", "generation_complete": True}))
+    path = folder / LARK_DELIVERY_RECEIPT_FILENAME
+    receipt = json.loads(path.read_text())
+    assert reports.health("s1")["lark_delivery_verified"] is True
+    for field in ("schema_version", "status", "window_id", "generation_id", "delivery_id", "route_key"):
+        path.write_text(json.dumps({**receipt, field: "" if field == "route_key" else "stale"}))
+        health = reports.health("s1")
+        assert health["publication_verified"] is True
+        assert health["lark_delivery_verified"] is False, field
+    path.write_text(json.dumps(receipt))
+    for key, value in (("generation_id", "gen-2"), ("window_id", "win-2"), ("generation_complete", False)):
+        generation.write_text(json.dumps({
+            "window_id": "win-1", "generation_id": "gen-1", "generation_complete": True, key: value,
+        }))
+        health = reports.health("s1")
+        assert health["generation_complete"] is (key == "generation_id")
+        assert health["lark_delivery_verified"] is False, key
+    generation.write_text("{")
+    assert reports.health("s1")["generation_complete"] is False
+    assert reports.health("s1")["lark_delivery_verified"] is False
+    generation.unlink()
+    assert reports.health("s1")["lark_delivery_verified"] is False
+    assert sender_calls["count"] == 2
+
+
+@pytest.fixture
+def _load_projector_consumers() -> None:
+    # These lazy imports bind commands and the projector by name. If first
+    # imported under monkeypatch, they keep the fakes after the test ends.
+    from importlib import import_module
+
+    import_module("loopx.capabilities.native_chat.managed_retry")
+    import_module("loopx.capabilities.native_chat.managed_route")
+    import_module("loopx.capabilities.native_chat.steward_reports")
+    import_module("loopx.capabilities.native_chat.managed_goal_continuation")
+    import_module("loopx.cli_commands.turn_decision")
+
+
+@pytest.mark.usefixtures("_load_projector_consumers")
 @pytest.mark.parametrize("work_kind", ["report", "scheduled_task"])
 def test_report_and_scheduled_turns_install_non_preempting_inbox_projector(
     tmp_path: Path, monkeypatch, work_kind: str
@@ -513,6 +568,7 @@ def test_report_candidate_normalization_and_prompt_rules_reject_surface_only_set
     assert preserved["delivery_outcome"] == "primary_goal_outcome"
 
 
+@pytest.mark.usefixtures("_load_projector_consumers")
 def test_correlated_report_replan_probe_governance_reuses_restricted_inbox_projector(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -665,6 +721,7 @@ def test_resolve_managed_session_report_lark_target_real_extension_activation(
     tmp_path: Path,
 ) -> None:
     """Real resolve_extension_activation returns enabled+doctor_verified (not active) and must resolve."""
+    from loopx.extensions import lark
     from loopx.extensions.runtime import (
         default_extension_state_file,
         disable_extension,
@@ -726,7 +783,7 @@ def test_resolve_managed_session_report_lark_target_real_extension_activation(
     )
     runtime_root = tmp_path / "runtime"
     state_file = default_extension_state_file(str(runtime_root))
-    manifest = Path(__file__).resolve().parents[1] / "loopx/extensions/lark/extension.toml"
+    manifest = Path(lark.__file__).with_name("extension.toml")
     install_extension(manifest, state_file=state_file, execute=True)
 
     resolved = resolve_managed_session_report_lark_target(
@@ -768,3 +825,89 @@ def test_report_prompt_directs_accountable_delivery_outcome(tmp_path: Path) -> N
     )
     assert "outcome_progress" in prompt
     assert "never surface_only" in prompt
+
+
+def test_deliver_managed_session_report_degrades_unresolved_literal_mentions_without_failing(
+    tmp_path: Path,
+) -> None:
+    """Frozen reports with incidental @mentions pass Lark outbound validation without granting mention authority."""
+    from loopx.extensions.lark.outbound import LarkOutboundTextError, normalize_lark_outbound_text
+
+    folder = tmp_path / "attempt-mention"
+    folder.mkdir()
+    target = {
+        "project": tmp_path,
+        "config_path": ".loopx/config/updates.json",
+        "route_key": "updates",
+    }
+    raw_body = (
+        "# Periodic Summary\\n- Waiting on @reviewer and <at broken> tag\n"
+        "- CJK adjacent malformed tags: 本周请 <at张三> 与 <at 李四> 以及 <at>王五</at> 跟进\n"
+        '- Verified owner: <at user_id="member_demo_1">Demo Owner</at>\n'
+        "```text\n@inside_code\n```\n"
+    )
+    with pytest.raises(LarkOutboundTextError):
+        normalize_lark_outbound_text(raw_body, limit=None, preserve_format=True)
+
+    delivered_texts: list[str] = []
+
+    def validating_sender(**kwargs: Any) -> dict[str, Any]:
+        normalized = normalize_lark_outbound_text(
+            kwargs["text"], limit=None, preserve_format=True
+        )
+        delivered_texts.append(normalized)
+        return {
+            "ok": True,
+            "status": "sent_verified",
+            "idempotency_key": "sha256:" + "b" * 64,
+            "content_format": kwargs["content_format"],
+            "delivery_part_count": 1,
+        }
+
+    res = deliver_managed_session_report_to_lark(
+        folder=folder,
+        target=target,
+        window_id="win-2026-12-15",
+        generation_id="gen-mention",
+        body=raw_body,
+        sender=validating_sender,
+    )
+    assert res["ok"] is True
+    assert res["reused"] is False
+    assert len(delivered_texts) == 1
+    sent = delivered_texts[0]
+    assert "＠reviewer" in sent
+    assert "@reviewer" not in sent
+    assert "‹at broken>" in sent
+    assert "‹at张三>" in sent
+    assert "‹at 李四>" in sent
+    assert "‹at>王五‹/at>" in sent
+    assert '<at user_id="member_demo_1">Demo Owner</at>' in sent
+    assert "```text\n@inside_code\n```" in sent
+
+    # Idempotent replay reuses verified receipt with zero duplicate sends.
+    replay = deliver_managed_session_report_to_lark(
+        folder=folder,
+        target=target,
+        window_id="win-2026-12-15",
+        generation_id="gen-mention",
+        body=raw_body,
+        sender=validating_sender,
+    )
+    assert replay["ok"] is True and replay["reused"] is True
+    assert len(delivered_texts) == 1
+
+    # Clean report bodies remain unchanged aside from standard outbound normalization.
+    clean_folder = tmp_path / "attempt-clean"
+    clean_folder.mkdir()
+    clean_body = "# Clean Report\n\n- All checks green."
+    clean_res = deliver_managed_session_report_to_lark(
+        folder=clean_folder,
+        target=target,
+        window_id="win-2026-12-15",
+        generation_id="gen-clean",
+        body=clean_body,
+        sender=validating_sender,
+    )
+    assert clean_res["ok"] is True
+    assert delivered_texts[-1] == clean_body

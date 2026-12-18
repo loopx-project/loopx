@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import run_json_cli_inprocess
 from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors, pump_steward_monitors
 from test_original_task_entry import (
     cart_host as cart_host,
@@ -57,37 +58,13 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert not pump_managed_session_monitors(controller)
     assert f"session.{sid}" in controller._steward_monitor_next_check
     assert request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": "codex", "continue_goal": True})[0] == 200
-    import subprocess
-    import sys
-
-    approved = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "loopx.entrypoint",
-            "--registry",
-            str(controller.registry_path),
-            "--runtime-root",
-            str(runtime),
-            "configure-goal",
-            "--goal-id",
-            "cart-repair",
-            "--write-scope",
-            "**",
-            "--boundary-authority-scope",
-            "**",
-            "--boundary-authority-source",
-            "owner-approved-exercise",
-            "--boundary-authority-decision-id",
-            "cart-workspace",
-            "--execute",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
+    code, approved = run_json_cli_inprocess(
+        "configure-goal", "--goal-id", "cart-repair", "--write-scope", "**",
+        "--boundary-authority-scope", "**", "--boundary-authority-source", "owner-approved-exercise",
+        "--boundary-authority-decision-id", "cart-workspace", "--execute",
+        registry_path=controller.registry_path, runtime_root=runtime,
     )
-    assert approved.returncode == 0, approved.stdout + approved.stderr
+    assert code == 0 and approved["ok"], approved
 
     todo_id = ids["todo_ids"][0]
     cart_path = project / "cart.py"
@@ -576,6 +553,11 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert outcome["error_code"] == "turn_todo_selection_rejected"
         else:
             assert outcome["error_code"] == "action_selection_required"
+            # An automatic retry needs a fresh offer. The global primary may
+            # already be retained, even if it was available at prompt time.
+            assert outcome["selection_required"] is True
+            assert "action_portfolio" not in outcome
+            assert "--todo-id" not in outcome["error"]
             assert outcome["agent_selection"]["todo_id"] is None
             if mode in ("retained", "new-wait"):
                 assert not list((runtime / "goals/cart-repair/turns").glob("*.json"))
@@ -684,12 +666,13 @@ def _check_final_recovery(controller, failed, recovered, choices, monkeypatch):
     original = failed["response"]["native_loopx"]
     chosen = choices[0]
     assert recovered["replayed"] is True
-    with monkeypatch.context() as patch:
-        patch.setattr(managed_retry, "DEFAULT_BOUNDED_PROGRESS_MAX_TURNS", 1)
-        assert managed_retry.held_choice_ids(store, row, actor, guard, revisions) == {chosen}
-        changed = {**revisions, chosen: "advancement." + "e" * 40}
-        assert not managed_retry.held_choice_ids(store, row, actor, guard, changed)
+    # Recovery has already settled this progress. It is not a retained
+    # stop, even when this is the sole completed step in the conversation.
+    assert not managed_retry.held_choice_ids(store, row, actor, guard, revisions)
+    changed = {**revisions, chosen: "advancement." + "e" * 40}
+    assert not managed_retry.held_choice_ids(store, row, actor, guard, changed)
 
+    # Explicit finite budgets still require the original matching proof.
     check = ScheduledTurnCheck(original, exhausted=True, recovered_progress=recovered)
     invalid = [
         check._replace(exhausted=False), check._replace(recovered_progress=None),
@@ -703,3 +686,81 @@ def _check_final_recovery(controller, failed, recovered, choices, monkeypatch):
     assert scheduled_turn_followups(guard, [check, *invalid], actor=actor) == [
         {"exclude_todo_id": chosen}, *({} for _ in invalid)
     ]
+
+
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_a_refused_model_is_named_in_the_managed_reply_and_stops_the_chain(
+    environment, cart_host, storage_provider, monkeypatch,
+):
+    """The executor refuses the session's model: the reply names the cause, and the chain stays bounded."""
+    import json
+
+    from loopx import chat_agent
+    from loopx.capabilities.native_chat import steward_monitor_turns
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    configure, *_ = environment
+    configure(storage_provider)
+    actions, request, controller, _capture, _project, runtime = cart_host
+    _, ids, _ = create_cart(cart_host)
+    sid = ids["session_id"]
+    (check,) = [
+        p
+        for p in actions.list(goal_id="cart-repair", context_kind="goal")
+        if p["action_kind"] == "goal.acceptance.check"
+    ]
+    assert request(f"/api/actions/{check['proposal_id']}/apply", {})[0] == 200
+    assert request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": "codex", "continue_goal": True})[0] == 200
+    code, approved = run_json_cli_inprocess(
+        "configure-goal", "--goal-id", "cart-repair", "--write-scope", "**",
+        "--boundary-authority-scope", "**", "--boundary-authority-source", "owner-approved-exercise",
+        "--boundary-authority-decision-id", "cart-workspace", "--execute",
+        registry_path=controller.registry_path, runtime_root=runtime,
+    )
+    assert code == 0 and approved["ok"], approved
+
+    dispatches = []
+
+    def refused(self, prompt, sink, *args, **kwargs):
+        # What the adapter raises when the app-server answers turn/start with this typed error.
+        dispatches.append(prompt)
+        raise chat_agent._terminal_turn_error({
+            "codexErrorInfo": "modelNotFound",
+            "message": "The 'private-account-model' model is not supported when using Codex with a ChatGPT account.",
+        }, "generic fallback")
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", refused)
+    monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+    expected_reply = (
+        "本轮执行失败。执行器当前不支持会话所选的模型。本次调用已调用执行器，未写回任务状态。"
+        "请为该执行器换一个当前账户可用的模型，或修正它的默认模型后再继续。"
+    )
+    effects = {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}
+
+    def refused_turn(turn):
+        done = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
+        result = done["response"]["native_loopx"]
+        assert (result["ok"], result["status"], result["result_kind"]) == (False, "failed", "host_failure")
+        assert result["error_code"] == chat_agent.UNSUPPORTED_MODEL_ERROR_CODE
+        assert result["reason"] == "CodexChatAgentError:" + chat_agent.UNSUPPORTED_MODEL_ERROR_CODE
+        assert result["effects"] == effects
+        assert done["response"]["message"] == expected_reply
+        # The provider's own text stays behind the executor boundary.
+        assert "private-account-model" not in json.dumps(done)
+        # The event the conversation stream receives carries the same reply.
+        completed = [e for e in controller.store.events_after(sid, turn["turn_id"], None) if e["kind"] == "turn.completed"]
+        assert completed[-1]["payload"]["response"] == done["response"]
+        return done
+
+    first, = pump_managed_session_monitors(controller)
+    first_done = refused_turn(first)
+
+    # The chain allows one pre-commit retry. It meets the same refusal, and nothing is dispatched after it.
+    controller._steward_monitor_next_check.clear()
+    retry, = pump_managed_session_monitors(controller)
+    retry_done = refused_turn(retry)
+    assert retry_done["client_turn_id"] == first_done["client_turn_id"] + ".precommit-retry"
+    for _ in range(3):
+        controller._steward_monitor_next_check.clear()
+        assert pump_managed_session_monitors(controller) == []
+    assert len(dispatches) == 2

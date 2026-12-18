@@ -14,7 +14,9 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -52,6 +54,38 @@ OPTIONAL_MEDIA_ROOTS = (
 MEDIA_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".mov", ".webm"}
 
 
+def changed_frontend_input(root: Path, revision: str, inputs: dict[str, str]) -> str | None:
+    """Find the first difference between the manifest and the pinned Git blobs."""
+    if not isinstance(inputs, dict):
+        raise ValueError("Expected a frontend digest map")
+    if not inputs:
+        return None
+    # Older Git only supports LF-delimited batch input. Resolve unusual names
+    # separately so the request stream always has exactly one line per file.
+    requests = []
+    for name in inputs:
+        if "\0" in name:
+            raise ValueError("Invalid frontend input path")
+        spec = f"{revision}:{name}"
+        if "\n" in spec or "\r" in spec:
+            spec = subprocess.check_output(["git", "rev-parse", "--verify", spec], cwd=root, text=True).strip()
+        requests.append(os.fsencode(spec) + b"\n")
+    with tempfile.TemporaryFile() as blobs:
+        subprocess.run(["git", "cat-file", "--batch"], cwd=root,
+                       input=b"".join(requests), stdout=blobs, check=True)
+        blobs.seek(0)
+        for name, digest in inputs.items():
+            header = re.fullmatch(rb"[0-9a-f]+ blob ([0-9]+)\n", blobs.readline())
+            if not header:  # Missing objects and trees are not file contents.
+                return name
+            data = blobs.read(int(header[1]))
+            if blobs.read(1) != b"\n" or source_digest(Path(name), data) != digest:
+                return name
+        if blobs.read(1):
+            raise ValueError("Unexpected extra frontend blobs")
+    return None
+
+
 def _qualified_default_contract(root: Path, revision: str) -> dict:
     with tempfile.TemporaryDirectory(prefix="loopx-runtime-contract-") as temporary:
         staging = Path(temporary)
@@ -70,10 +104,9 @@ def build(root: Path, output: Path, *, repository: str, channel: str) -> dict:
     manifest = validate_bundle(root / "loopx/web/chat", source_root=root)
     if manifest["source_revision"] != revision:
         raise ValueError("Frontend must belong to the exact committed source revision")
-    for name, digest in manifest["source_files"].items():
-        committed = subprocess.check_output(["git", "show", f"{revision}:{name}"], cwd=root)
-        if source_digest(Path(name), committed) != digest:
-            raise ValueError(f"Frontend input differs from committed source: {name}")
+    changed = changed_frontend_input(root, revision, manifest["source_files"])
+    if changed is not None:
+        raise ValueError(f"Frontend input differs from committed source: {changed}")
     # A channel descriptor must describe the committed runtime. The installation
     # qualification independently checks the default again after installation.
     default_contract = _qualified_default_contract(root, revision)

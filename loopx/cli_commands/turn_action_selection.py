@@ -28,6 +28,7 @@ class NativeTaskSelector:
     observe: Callable[[str, Callable[[], AbstractContextManager[None]], Callable[[Mapping[str, Any]], None]], str]
     automatic_ids: tuple[str, ...] = ()
     still_eligible: Callable[[str, Mapping[str, Any]], bool] | None = None
+    local_reader: bool = False
 
     def allows(self, decision: Mapping[str, Any]) -> bool:
         todo_id = (decision.get("selected_todo") or {}).get("todo_id")
@@ -128,7 +129,7 @@ def resolve_fresh_turn(
             prompt = _choice_prompt(
                 args, decision, registry_path, runtime_root, goal_ref,
                 automatic_ids=native_selector.automatic_ids if native_selector else (),
-                managed=native_selector is not None,
+                local_member=native_selector is not None and native_selector.local_reader,
             )
             codex_choice = None
             if native_selector is not None:
@@ -158,7 +159,7 @@ def resolve_fresh_turn(
                 raise ValueError("The agent's choice no longer matches the current Turn")
             if native_selector and not native_selector.allows(selected):
                 choice.todo_id = None
-                raise TurnChoiceRequired(decision, args.turn_instance_id)
+                raise TurnChoiceRequired(decision, args.turn_instance_id, automatic=bool(native_selector.automatic_ids))
             # Retain a new agent thread before the claim can commit without
             # an acknowledgement. Never replace a prior or explicit fresh session.
             if codex_choice is not None and args.iteration_context == "resume" and codex_choice.previous_binding is None:
@@ -195,7 +196,7 @@ def _native_choice(
     except (TypeError, ValueError, RecursionError):
         # No task was bound. Preserve the same open-choice contract for a
         # bounded retry, without reflecting untrusted answers into diagnostics.
-        raise TurnChoiceRequired(decision, turn_instance_id) from None
+        raise TurnChoiceRequired(decision, turn_instance_id, automatic=bool(selector.automatic_ids)) from None
 
 
 def _selection_admission(
@@ -220,7 +221,7 @@ def _selection_admission(
 
 
 def _selection_context(
-    facts: dict[str, Any], *, host: str, runtime_root: Path, admitted: bool,
+    facts: dict[str, Any], *, local_reader: bool, runtime_root: Path, admitted: bool,
 ) -> str:
     """Only project the selector's read-only view. Choice admission still reads fresh Quota."""
     from ..control_plane.turn_driver.native_context_profile import (
@@ -228,7 +229,7 @@ def _selection_context(
     )
 
     inline = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
-    if (not admitted or host not in ("codex-app-server", "codex-cli")
+    if (not admitted or not local_reader
             or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off" or not private_capture_supported()
             or len(inline.encode("utf-8")) <= NATIVE_CONTEXT_LARGE_OUTPUT_BYTES):
         return inline
@@ -256,30 +257,20 @@ def _selection_context(
 
 def _choice_prompt(
     args: argparse.Namespace, decision: Mapping[str, Any], registry_path: Path, runtime_root: Path,
-    goal_ref: Mapping[str, Any] | None, *, automatic_ids: tuple[str, ...] = (), managed: bool = False,
+    goal_ref: Mapping[str, Any] | None, *, automatic_ids: tuple[str, ...] = (), local_member: bool = False,
 ) -> str:
     facts = {key: decision[key] for key in (
         "goal_id", "planning_horizon", "action_portfolio", "latest_run_recommended_action", "active_state_next_action",
     ) if decision.get(key) is not None}
     facts.update(agent_id=args.agent_id, turn_instance_id=args.turn_instance_id)
     discovery = ""
-    if args.host == "ark-managed-agent":
-        # An observation in the remote sandbox has no local shell or capture reader.
-        horizon = facts.get("planning_horizon")
-        if isinstance(horizon, Mapping):
-            core = horizon.get("core_goal")
-            facts["planning_horizon"] = {
-                "objective": core.get("objective") if isinstance(core, Mapping) else None,
-                "work_items": horizon.get("work_items"),
-            }
-    else:
-        queue = managed_todo_read({
-            "agent_identity": {"agent_id": args.agent_id}, "goal_id": args.goal_id,
-            "registry": str(registry_path), "runtime_root": str(runtime_root),
-        }, goal_ref)
-        if queue:
-            facts["candidate_discovery_command"] = queue
-            discovery = "Use candidate_discovery_command if the suggestions miss better work. "
+    queue = managed_todo_read({
+        "agent_identity": {"agent_id": args.agent_id}, "goal_id": args.goal_id,
+        "registry": str(registry_path), "runtime_root": str(runtime_root),
+    }, goal_ref)
+    if queue:
+        facts["candidate_discovery_command"] = queue
+        discovery = "Use candidate_discovery_command if the suggestions miss better work. "
     if automatic_ids:
         facts["automatic_todo_ids"] = automatic_ids
         portfolio = decision.get("action_portfolio")
@@ -290,7 +281,7 @@ def _choice_prompt(
             ]
             facts["action_portfolio"] = {"suggested_actions": suggestions}
         discovery = "Choose only from automatic_todo_ids for this continuation. "
-    if managed and args.host == "codex-app-server" and decision.get("goal_id") == args.goal_id:
+    if local_member and decision.get("goal_id") == args.goal_id:
         from ..control_plane.quota.turn_envelope import selection_inbox
 
         incoming = selection_inbox(decision, args.agent_id)
@@ -305,5 +296,6 @@ def _choice_prompt(
         "Choose any eligible Todo for this agent. The ordering and selected labels are non-binding suggestions. "
         f"{discovery}This is read-only selection. Do not execute work, claim a Todo, change state or spend quota. "
         'Return only JSON {"todo_id":"<chosen id>"}. LoopX will recheck it before work in this session.\n'
-        + _selection_context(facts, host=args.host, runtime_root=runtime_root, admitted=decision.get("ok") is True)
+        + _selection_context(facts, local_reader=local_member or args.host == "codex-cli",
+                             runtime_root=runtime_root, admitted=decision.get("ok") is True)
     )

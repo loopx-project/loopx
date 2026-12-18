@@ -15,31 +15,42 @@ from pathlib import Path
 from runpy import run_path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-# These are distribution exclusions, not an authority or activation policy.
-EXCLUDED_TREES = ("loopx/web/", "loopx/canary/")
 CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
 CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
+CORE_ZCODE_IMAGES = "loopx/hosts/zcode_goal_mode/images/*.png"
 META_SOURCE_PACKAGE = "loopx-meta"
 CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
+CLI_COMPAT_FILES = {
+    Path("loopx/cli.py"),
+    Path("loopx/cli_commands/canary.py"),
+    Path("loopx/cli_commands/canary_release_qualification.py"),
+    Path("loopx/cli_commands/goal_channel.py"),
+    Path("loopx/cli_commands/goal_channel_operation.py"),
+}
+CLI_COMPAT_TREES = (Path("loopx/canary"), Path("loopx/control_plane/testing"))
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
+# Read the installer's stdlib-only manifest without importing the checkout.
+WORKSPACE_NATIVE_CHAT_MODULES = run_path(
+    str(REPOSITORY / "loopx/python_install_owner.py")
+)["WORKSPACE_NATIVE_CHAT_MODULES"]
 WORKSPACE_MODULES = {
     "loopx/chat.py",
-    # Native session adapters use the Workspace store and original conversation.
-    "loopx/capabilities/native_chat/managed_inbox_read.py",
-    "loopx/capabilities/native_chat/session_calendar_tasks.py",
-    "loopx/capabilities/native_chat/steward_managed_mode.py",
-    "loopx/capabilities/native_chat/steward_monitor.py",
-    "loopx/capabilities/native_chat/steward_reports.py",
-    "loopx/capabilities/native_chat/steward_turn.py",
-    "loopx/capabilities/native_chat/steward_turn_common.py",
-    "loopx/capabilities/native_chat/steward_turn_context.py",
-    "loopx/capabilities/native_chat/steward_turn_execution.py",
-    "loopx/capabilities/native_chat/steward_turn_recovery.py",
+    *(module.replace(".", "/") + ".py" for module in WORKSPACE_NATIVE_CHAT_MODULES),
     "loopx/dashboard_launcher.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
+    "loopx/attached_session.py",
+    "loopx/attached_session_api.py",
+    "loopx/cli_commands/worker_bridge.py",
     "loopx/control_plane/collaboration/steward_reports.ts",
     "loopx/extensions/lark/steward_reports.py",
+    # HTTP adapters that require the Workspace Chat package at import time.
+    "loopx/presentation/codex_attached_api.py",
+    "loopx/presentation/configuration_api.py",
+    "loopx/presentation/explore_results_api.py",
+    "loopx/presentation/goal_amendment_api.py",
+    "loopx/presentation/goal_direction_api.py",
+    "loopx/presentation/request_control_api.py",
     "loopx/presentation/research_analysis_api.py",
     "loopx/presentation/runtime_workspace.py",
 }
@@ -116,6 +127,7 @@ CAPABILITY_ENTRY_MODULES = {
     RECALL_DISTRIBUTION: {
         Path("loopx/capabilities/agent_turn_recall/cli.py"),
         Path("loopx/capabilities/agent_turn_recall/core.py"),
+        Path("loopx/capabilities/agent_turn_recall/turn_memory.py"),
     },
     PR_REVIEW_DISTRIBUTION: {
         Path("loopx/cli_commands/pr_review.py"),
@@ -175,6 +187,10 @@ def _benchmark_execution_source(path: Path) -> bool:
     return name.startswith(BENCHMARK_EXECUTION_PREFIXES) and name not in BENCHMARK_CATALOG_FILES
 
 
+def _cli_compat_source(path: Path) -> bool:
+    return path in CLI_COMPAT_FILES or any(path.is_relative_to(tree) for tree in CLI_COMPAT_TREES)
+
+
 def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     repository = repository.resolve()
     sources = _tracked_loopx_sources(repository)
@@ -183,11 +199,12 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
                    path.suffix in SOURCE_SUFFIXES
                    or path == CORE_METER_WORKER
                    or path.is_relative_to(CORE_METER_ASSETS)
+                   or path.match(CORE_ZCODE_IMAGES)
                )
                and path not in optional
-               and path.as_posix() != "loopx/cli.py"
+               and not _cli_compat_source(path)
                and not _workspace_source(path)
-               and not path.as_posix().startswith(EXCLUDED_TREES)]
+               and not path.is_relative_to("loopx/web")]
     if not sources or not (repository / "loopx/entrypoint.py").is_file():
         raise ValueError("a complete LoopX source checkout is required")
     with (repository / "pyproject.toml").open("rb") as project:
@@ -244,6 +261,7 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         manifest += "graft loopx/web/chat\n"
     elif distribution == "loopx-core":
         manifest += f"include {CORE_METER_WORKER.as_posix()}\ngraft {CORE_METER_ASSETS.as_posix()}\n"
+        manifest += f"include {CORE_ZCODE_IMAGES}\n"
     elif distribution == CLI_COMPAT_DISTRIBUTION:
         manifest += "include VERSION requires-release.txt\n"
     (output / "MANIFEST.in").write_text(manifest, encoding="utf-8")
@@ -313,11 +331,24 @@ def prepare_cli_compat_source(output: Path, *, repository: Path = REPOSITORY) ->
     repository = repository.resolve()
     sources = sorted(
         path for path in _tracked_loopx_sources(repository)
-        if path == Path("loopx/cli.py") or (path.is_relative_to("loopx/canary") and path.suffix in SOURCE_SUFFIXES)
+        if path.suffix in SOURCE_SUFFIXES and _cli_compat_source(path)
     )
-    if not {Path("loopx/cli.py"), Path("loopx/canary/__init__.py")} <= set(sources):
+    required = CLI_COMPAT_FILES | {tree / "__init__.py" for tree in CLI_COMPAT_TREES}
+    if not required <= set(sources):
         raise ValueError("the complete LoopX CLI source is required")
     output = _stage_source(output, repository, CLI_COMPAT_DISTRIBUTION, sources)
+    # Preserve argparse's exact choice order, including aliases. Inspect this
+    # checkout, never a previously installed CLI or its providers.
+    order = subprocess.check_output([sys.executable, "-I", "-S", "-c", """
+import argparse, json, sys
+sys.path.insert(0, ".")
+from loopx.cli import build_parser
+commands = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+print(json.dumps(list(commands.choices)))
+"""], cwd=repository)
+    (output / "loopx/cli-command-order.json").write_text(
+        json.dumps(json.loads(order)), encoding="ascii",
+    )
     _pin_release_dependencies(output, repository, SPLIT_RUNTIME_DISTRIBUTIONS)
     return output
 

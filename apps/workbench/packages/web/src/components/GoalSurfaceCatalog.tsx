@@ -162,9 +162,8 @@ function StatusBanner({ component, resolve, ctx }: NodeProps<A2UIStatusBanner>) 
   const owned = isA2UIBinding(component.title) && ['/goal/status', '/goal/title'].includes(component.title.$bind);
   const next = isA2UIBinding(component.subtitle) && component.subtitle.$bind === '/goal/recommendedAction';
   if (ctx.hero?.id === component.id) {
-    const { goal, latestProgress, executionTasks } = ctx.data;
-    const badge = executionTasks?.failed ? t('loopx.delivery.failed', executionTasks.failed)
-      : executionTasks?.awaitingReview ? t('loopx.delivery.review', executionTasks.awaitingReview) : goal.status;
+    const { goal, latestProgress } = ctx.data;
+    const badge = goal.status;
     const heading = !title || title === goal.status ? goal.title : title;
     return <header className="gs-hero" data-tint={shade === 'warn' || shade === 'danger' ? 'decision' : 'work'}>
       <GoalHorizon />
@@ -775,7 +774,8 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'MemoryList': return <MemoryList component={component} resolve={resolve} ctx={ctx} />;
     // The default overview already includes the native checks.
     case 'DeliveryChecks':
-      return ctx.editorial ? null : <DeliveryChecks data={ctx.data} detail={ctx.detail} />;
+      return ctx.editorial ? null : <DeliveryChecks data={ctx.data} detail={ctx.detail}
+        hasAcceptanceTree={Boolean(ctx.data.acceptanceTree)} />;
     case 'AcceptanceTreeCard': {
       if (ctx.editorial) return null;
       const tree = resolve<GoalSurfaceDataModel['acceptanceTree']>(component.tree);

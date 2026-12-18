@@ -12,6 +12,7 @@ from ..capabilities.anti_entropy.contract import (
     ANTI_ENTROPY_CAPABILITY_ID,
     RetirementBasis,
 )
+from ..paths import validate_goal_id_path_segment
 
 PrintPayload = Callable[
     [dict[str, Any], str, Callable[[dict[str, Any]], str]], str | None
@@ -125,38 +126,66 @@ def _render(payload: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _expand_path(raw_path: str, *, option_name: str) -> Path:
+    try:
+        return Path(raw_path).expanduser()
+    except RuntimeError as exc:
+        raise ValueError(f"invalid {option_name} path: {exc}") from exc
+
+
+def _validate_goal_id(raw_goal_id: str | None) -> str | None:
+    if raw_goal_id is None:
+        return None
+    return validate_goal_id_path_segment(raw_goal_id)
+
+
 def _read_diff_text(args: argparse.Namespace) -> str:
-    if args.diff_file == "-":
+    raw_diff_file = getattr(args, "diff_file", None)
+    if raw_diff_file is None:
+        return ""
+    if not raw_diff_file.strip():
+        raise ValueError("--diff-file must be a non-empty file path or '-'")
+    if raw_diff_file == "-":
         return sys.stdin.read()
-    if args.diff_file:
-        diff_path = Path(args.diff_file).expanduser()
-        if diff_path.is_file():
-            return diff_path.read_text(encoding="utf-8")
-        raise ValueError(f"diff file not found: {args.diff_file}")
-    return ""
+    diff_path = _expand_path(raw_diff_file, option_name="--diff-file")
+    if diff_path.is_dir():
+        raise ValueError(f"diff path is a directory, not a file: {raw_diff_file}")
+    if diff_path.is_file():
+        return diff_path.read_text(encoding="utf-8")
+    raise ValueError(f"diff file not found: {raw_diff_file}")
 
 
 def _read_basis_data(args: argparse.Namespace) -> Any:
     if args.basis_json is None:
         return None
     raw_basis = args.basis_json.strip()
+    if not raw_basis:
+        raise ValueError("--basis-json must be a non-empty JSON object or file path")
     if raw_basis.startswith("{") or raw_basis.startswith("["):
         return json.loads(raw_basis)
-    path = Path(raw_basis).expanduser()
+    path = _expand_path(raw_basis, option_name="--basis-json")
+    if path.is_dir():
+        raise ValueError(f"basis path is a directory, not a file: {raw_basis}")
     if path.is_file():
         return json.loads(path.read_text(encoding="utf-8"))
     try:
         return json.loads(raw_basis)
-    except Exception:
-        raise ValueError(f"basis file not found: {raw_basis}")
+    except ValueError:
+        raise ValueError(f"basis file not found: {raw_basis}") from None
 
 
 def _resolve_workspace(args: argparse.Namespace) -> Path | None:
-    if not getattr(args, "workspace", None):
+    raw_workspace = getattr(args, "workspace", None)
+    if raw_workspace is None:
         return None
-    workspace = Path(args.workspace).expanduser().resolve()
+    if not raw_workspace.strip():
+        raise ValueError("--workspace must be a non-empty directory path")
+    workspace_path = _expand_path(raw_workspace, option_name="--workspace")
+    if workspace_path.is_symlink() and not workspace_path.exists():
+        raise ValueError(f"workspace directory not found: {raw_workspace}")
+    workspace = workspace_path.resolve()
     if not workspace.is_dir():
-        raise ValueError(f"workspace directory not found: {args.workspace}")
+        raise ValueError(f"workspace directory not found: {raw_workspace}")
     return workspace
 
 
@@ -174,6 +203,7 @@ def handle_anti_entropy_command(
         command = args.anti_entropy_command
         # Shared input reading: both entries bind the same diff, basis, and
         # post-change workspace; only the outcome contract differs.
+        goal_id = _validate_goal_id(getattr(args, "goal_id", None))
         diff_text = _read_diff_text(args)
         basis_data = _read_basis_data(args)
         workspace = _resolve_workspace(args)
@@ -196,7 +226,7 @@ def handle_anti_entropy_command(
             payload = run_anti_entropy_verify(
                 diff_text=diff_text,
                 basis_data=basis_data,
-                goal_id=args.goal_id,
+                goal_id=goal_id,
                 workspace=workspace,
             )
         elif command == "inspect":
@@ -205,7 +235,7 @@ def handle_anti_entropy_command(
             payload = run_anti_entropy_feedback_cycle(
                 diff_text=diff_text,
                 basis=basis_data,
-                goal_id=args.goal_id,
+                goal_id=goal_id,
                 workspace=workspace,
             )
             payload = {"command": "inspect", **payload}

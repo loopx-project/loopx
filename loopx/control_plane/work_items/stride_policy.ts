@@ -133,6 +133,24 @@ function comparisonCandidates(value: unknown): JsonObject[] {
   });
 }
 
+// The choice to review precedes any proposal about route or stride. It has no
+// default: an old checkpoint with a stride is not an observed choice.
+export function periodicReviewChoice(value: unknown): JsonObject | null {
+  if (value === undefined) return null;
+  const input = requireJsonObject(value, "periodic_review");
+  exactFields(input, ["review", "reference_context_id", "reference_obligation_id"], "periodic_review");
+  if (typeof input.review !== "boolean") throw new EffectRuntimeRequestError("periodic_review.review must be boolean");
+  requireReviewReferences(input, "periodic_review");
+  return input;
+}
+
+function requireReviewReferences(input: JsonObject, label: string): void {
+  if (!/^replan-context-[a-f0-9]{24}$/.test(requireNonEmptyString(input.reference_context_id, label + ".reference_context_id")) ||
+      !/^replan-[a-f0-9]{16}$/.test(requireNonEmptyString(input.reference_obligation_id, label + ".reference_obligation_id"))) {
+    throw new EffectRuntimeRequestError(label + " requires the delivered context and admitted obligation identities");
+  }
+}
+
 /** Agent interpretations are structured claims, not certified evidence or authority. */
 export function normalizeStrideDecision(value: unknown, bounded: BoundedText = text):
   [JsonObject | null, Record<string, number>] {
@@ -153,10 +171,7 @@ export function normalizeStrideDecision(value: unknown, bounded: BoundedText = t
   if ((!historical && !isLiveStrideDecisionSchema(input.schema_version)) || normalizeStrideStrategy(strategyVersion) !== "evidence_conditioned_v1") {
     throw new EffectRuntimeRequestError("stride_decision requires stride_decision_v2 or stride_decision_v3 and evidence_conditioned_v1; v1 is historical only");
   }
-  if (!/^replan-context-[a-f0-9]{24}$/.test(requireNonEmptyString(input.reference_context_id, "stride_decision.reference_context_id")) ||
-      !/^replan-[a-f0-9]{16}$/.test(requireNonEmptyString(input.reference_obligation_id, "stride_decision.reference_obligation_id"))) {
-    throw new EffectRuntimeRequestError("stride_decision requires the delivered context and admitted obligation identities");
-  }
+  requireReviewReferences(input, "stride_decision");
   requireStringLiteral(input.basis, decisionSchema.basis_options, "stride_decision.basis");
   const axes = requireJsonObject(input.axes, "stride_decision.axes");
   exactFields(axes, decisionSchema.axis_names, "stride_decision.axes");
@@ -540,7 +555,7 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     minimal_example: example,
     attachment: "agent_vision.stride_decision", requires_evidence_linked_path: true,
     required_on_periodic_review: true,
-    rule: "Periodic/stall reviews require an evidence-linked Vision path and stride decision before settlement. " +
+    rule: "Periodic/stall reviews require an evidence-linked Vision path and stride decision unless writeback_contract offers explicit continuation and review=false. " +
       "Use compact_authoring (stride_decision_v3: string axes, 2-field next_probe) or full stride_decision_v2 ({plan,reason} axes, 5-field next_probe). " +
       "Grow consolidates work/validation into one deliverable; switch names reference method and mechanism change; verify resolves grow-or-switch. " +
       "Apply via Todo commands, record verified IDs in todo_delta, retain unfinished work (retain:<todo_id>), optional meta_goal {todo_id, objective, resolution_criterion, evidence_refs: []}. " +

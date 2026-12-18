@@ -35,6 +35,7 @@ def _clean_install_env(home: Path) -> dict[str, str]:
             "LOOPX_PYTHON": sys.executable,
             "LOOPX_USAGE_PING": "0",
             "LOOPX_INSTALL_DESKTOP_APP": "0",
+            "LOOPX_INSTALL_WORKBENCH": "0",
             "LOOPX_INSTALL_GUARD_HELD": "0",
             "SHELL": "/bin/zsh",
         }
@@ -311,7 +312,7 @@ def test_install_local_installs_antigravity_skills_by_default_and_respects_expli
     tmp_path: Path,
 ) -> None:
     from loopx.skill_install_readback import (
-        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        REQUIRED_HOST_SKILL_IDS,
         inspect_skill_install_readback,
     )
     from loopx.slash_command_install import inspect_skill_facades
@@ -354,7 +355,7 @@ def test_install_local_installs_antigravity_skills_by_default_and_respects_expli
 
     readback = inspect_skill_install_readback(
         skills_dir=agy_skills,
-        required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        required_skill_ids=REQUIRED_HOST_SKILL_IDS,
     )
     assert readback["ready"] is True, readback
     assert readback["integrity_ok"] is True, readback

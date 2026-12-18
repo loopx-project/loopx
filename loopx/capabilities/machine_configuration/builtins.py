@@ -42,6 +42,11 @@ _BUILTIN_NAMESPACES = (
         "manager_runtime_machine_configuration_namespace",
     ),
     (
+        "turn_memory",
+        "loopx.capabilities.turn_memory.contract",
+        "turn_memory_machine_configuration_namespace",
+    ),
+    (
         "periodic_report",
         "loopx.capabilities.periodic_report.machine_defaults",
         "periodic_report_machine_configuration_namespace",
@@ -73,7 +78,7 @@ _BUILTIN_NAMESPACES = (
     ),
     (
         "verify_tree_packs",
-        "loopx.capabilities.machine_configuration.verify_tree_packs",
+        "loopx.capabilities.machine_configuration.verify_tree_config",
         "verify_tree_packs_machine_configuration_namespace",
     ),
 )

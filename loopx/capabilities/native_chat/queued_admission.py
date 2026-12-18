@@ -1,14 +1,11 @@
 """IO admission to the existing same-Session queue; Core owns source authority."""
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...chat.attachments import require_text_document_route, steering_images, supports_steering_images
-from ...attached_session import enqueue_attached_agent_turn
-from ...chat_store import CHAT_SESSION_MODE_ATTACHED, CHAT_SESSION_MODE_MANAGED
 from ...control_plane.collaboration import conversation_scope
 from . import project_context as project_context_policy
 
@@ -28,10 +25,14 @@ def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
 
 def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, message: str,
                  attachments: list[dict[str, Any]] | None, work_dir: Path | None, objective: str,
-                 origin: str, external_agent_target: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+                 origin: str, external_agent_target: dict[str, Any] | None,
+                 validate_session: Callable[[Mapping[str, object]], None] | None = None) -> tuple[dict[str, Any], bool]:
     session = controller.store.load_session(session_id)
     if session is None or session.get("status") == "closed":
         raise KeyError("chat session was not found")
+    from ...chat.attachments import require_text_document_route
+    from ...chat_store import CHAT_SESSION_MODE_ATTACHED
+
     require_text_document_route(session, attachments, origin=origin)
     bound = session.get("steward_context") or session.get("project_context") or {}
     if bound.get("audience") in {"bound_owner", "bound_group"}:
@@ -55,6 +56,8 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
     if session.get("session_mode") == CHAT_SESSION_MODE_ATTACHED:
         if attachments:
             raise ValueError("attached host session queue does not yet accept attachments")
+        from ...attached_session import enqueue_attached_agent_turn
+
         turn, created = enqueue_attached_agent_turn(
             store=controller.store,
             registry_path=controller.registry_path,
@@ -73,6 +76,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
             message=message,
             attachments=attachments,
             origin=origin,
+            validate_session=validate_session,
         )
         controller.resume_session_queue(
             session_id=session_id,
@@ -154,6 +158,7 @@ def steer_queued_turn(
     controller: "ChatRuntimeController", *, session_id: str, queued_turn_id: str, expected_turn_id: str,
     client_ingress_id: str, admitted_steward: dict[str, Any] | None = None, local_web: bool = False,
 ) -> dict[str, Any]:
+    from ...chat.attachments import steering_images, supports_steering_images
     from ...control_plane.chat_turn_acceptance import plan_queued_chat_steering
 
     ingress_id = "queue-steer-" + hashlib.sha256(
@@ -371,6 +376,7 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
     """Read native evidence for the saved operation without sending its input."""
     from .codex_adapter import CodexAppServerAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
+    from ...chat_store import CHAT_SESSION_MODE_MANAGED
     from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
     capture = receipt.get("native_steering")

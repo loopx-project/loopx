@@ -35,7 +35,7 @@ def prepare_turn_host_arguments(
         native_host_runner is None or native_session_binding_resolver is None
     ):
         raise ValueError("app-server execution requires its original in-process Chat connection")
-    if args.host not in {"codex-app-server", "oar", "ark-managed-agent"} and (
+    if args.host not in {"codex-app-server", "oar"} and (
         native_host_runner is not None or native_session_binding_resolver is not None
     ):
         raise ValueError("a native Chat connection cannot replace a selected CLI host")
@@ -60,7 +60,7 @@ def prepare_turn_host_arguments(
         if getattr(args, "host_adapter_request_schema", None):
             raise ValueError("--host-adapter-request-schema is only for generic-cli")
     if native_task_validator is not None and (
-        args.host not in {"codex-app-server", "oar", "ark-managed-agent"} or native_host_runner is None
+        args.host not in {"codex-app-server", "oar"} or native_host_runner is None
     ):
         raise ValueError("a native task validator cannot replace a selected CLI validator")
     task_validator = native_task_validator
@@ -311,6 +311,11 @@ def bind_codex_role_preview(
     if operator_input:
         from ..control_plane.turn_driver.host_process_transport import HOST_PROCESS_RECORD_ENV
 
+        if not args.execute and pinned is None and plan.get("goal_ref") is None:
+            # Preview has no launch witness. Execution still verifies the current registration.
+            from ..control_plane.turn_driver.codex_role_continuity import role_creation_receipt_binding
+
+            creation_binding = role_creation_receipt_binding(runtime_root, registry_path, args.goal_id, goal_identity[1])
         if creation_binding is None and plan.get("goal_ref") is None:
             raise ValueError("Native role input requires the original canonical Goal creation")
         if os.environ.get(HOST_PROCESS_RECORD_ENV):

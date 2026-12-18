@@ -47,7 +47,6 @@ from ..quota.decision_summary import (
 from ..quota.heartbeat_recommendation import (
     build_action_selection_recovery_recommendation,
     build_heartbeat_recommendation,
-    refine_heartbeat_recommendation,
 )
 from ..quota.policy_constants import MONITOR_DUE_ITEM_LIMIT
 from ..quota.selected_todo_projection import (
@@ -395,17 +394,10 @@ def _resolve_agent_lane_delivery_route(
         }, should_run
 
     item = prepared.item
-    fallback = prepared.receipt_bound_agent_next_action
-    if (
-        fallback is None
-        and not due_monitor_attempt
-        and not prepared.inbox_priority_due
-        and not task_orchestration_contract_is_actionable(
-            prepared.task_orchestration_contract
-        )
-        and not prepared.capability_monitor_fallback
-    ):
-        fallback = build_agent_lane_next_action(
+
+    def project_candidate(override: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        return build_agent_lane_next_action(
+            selected_todo_override=override,
             agent_identity=prepared.agent_identity,
             agent_todo_summary=prepared.agent_todo_summary,
             capability_gate=prepared.capability_gate,
@@ -420,6 +412,18 @@ def _resolve_agent_lane_delivery_route(
                 )
             ),
         )
+
+    fallback = prepared.receipt_bound_agent_next_action
+    if (
+        fallback is None
+        and not due_monitor_attempt
+        and not prepared.inbox_priority_due
+        and not task_orchestration_contract_is_actionable(
+            prepared.task_orchestration_contract
+        )
+        and not prepared.capability_monitor_fallback
+    ):
+        fallback = project_candidate()
     if receipt_bound_replan_decision:
         # The replan obligation is the immutable settlement authority for this
         # decision. A newly runnable Todo remains visible in summaries, but it
@@ -459,6 +463,20 @@ def _resolve_agent_lane_delivery_route(
         and replan_candidate is None
     ):
         return None, should_run
+    # Open work remains visible when an execution lease removes it from
+    # fresh offers. Give the router only a candidate we can actually return.
+    # An override is a preference and can resolve to a different queue item.
+    continuity_candidate = None
+    if isinstance(continuity_todo, dict):
+        prior_id = normalize_todo_id(continuity_todo.get("todo_id"))
+        continuity_candidate = project_candidate({
+            "todo_id": prior_id,
+            "selected_by": "in_flight_todo",
+            "source": "delivery_continuity.latest_accountable_delivery",
+        })
+        if not prior_id or normalize_todo_id((continuity_candidate or {}).get("todo_id")) != prior_id:
+            continuity_todo = None
+            continuity_candidate = None
     delivery_route = evaluate_delivery_route(
         agent_id=delivery_agent_id,
         previous_todo_id=(
@@ -516,32 +534,10 @@ def _resolve_agent_lane_delivery_route(
     selection = delivery_route["selection"]
     if selection == "continuity":
         delivery_continuity = delivery_route.get("continuity") or {}
-        selected_action = build_agent_lane_next_action(
-            agent_identity=prepared.agent_identity,
-            agent_todo_summary=prepared.agent_todo_summary,
-            capability_gate=prepared.capability_gate,
-            scoped_user_gate_fallback=prepared.scoped_user_gate_fallback,
-            receipt_bound_todo_id=prepared.receipt_bound_todo_id,
-            selected_todo_override={
-                "todo_id": delivery_continuity.get("todo_id"),
-                "selected_by": "in_flight_todo",
-                "source": "delivery_continuity.latest_accountable_delivery",
-                "selection_reason": delivery_continuity.get("reason"),
-            },
-            active_next_action=(
-                item.get("active_state_next_action")
-                or (
-                    item.get("project_asset", {}).get("next_action")
-                    if isinstance(item.get("project_asset"), dict)
-                    else None
-                )
-            ),
-        )
-        if not isinstance(selected_action, dict):
-            raise RuntimeError(
-                "TypeScript selected delivery continuity without a "
-                "projectable Todo candidate"
-            )
+        if (continuity_candidate is None or normalize_todo_id(delivery_continuity.get("todo_id"))
+                != normalize_todo_id(continuity_candidate.get("todo_id"))):
+            raise RuntimeError("delivery router selected an unavailable continuity candidate")
+        selected_action = {**continuity_candidate, "selection_reason": delivery_continuity.get("reason")}
     elif selection == "replan":
         if replan_candidate is None:
             raise RuntimeError("TypeScript selected replan without an eligible successor")
@@ -770,6 +766,7 @@ def _resolve_quota_should_run_route(
             if prepared.receipt_bound_todo_id is None
             else None
         ),
+        periodic_replan_work=prepared.periodic_replan_work,
         vision_initialization_context=prepared.vision_initialization_context,
     )
     if prepared.receipt_bound_replay_phase is ReceiptBoundReplayPhase.SETTLED:
@@ -835,10 +832,6 @@ def _resolve_quota_should_run_route(
         replan_obligation=prepared.replan_obligation,
         select_replan_obligation=False,
         monitor_due_item_limit=MONITOR_DUE_ITEM_LIMIT,
-    )
-    heartbeat_recommendation = refine_heartbeat_recommendation(
-        heartbeat_recommendation,
-        should_run=should_run,
         capability_gate=prepared.capability_gate,
         capability_monitor_fallback=prepared.capability_monitor_fallback,
         workspace_guard=(None if replan_decision_allowed else prepared.workspace_guard),
@@ -1469,6 +1462,7 @@ def _build_active_quota_payload(
         payload["autonomous_replan_obligation"] = obligation
         payload["replan_action_packet"] = build_replan_action_packet(
             obligation,
+            normal_delivery_allowed=route.normal_delivery_allowed,
             goal_id=prepared.safe_goal_id,
             agent_id=(
                 quota_decision_agent_id(payload) or prepared.requested_agent_id
@@ -1484,6 +1478,8 @@ def _build_quota_should_run_payload(
     route: _QuotaDecisionRoute,
     *,
     turn_instance_id: str | None = None,
+    execution_turn_instance_id: str | None = None,
+    quota_preview: bool = False,
     include_agent_todo_detail: bool = False,
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
@@ -1510,6 +1506,8 @@ def _build_quota_should_run_payload(
             prepared.item, selected_todo, project_asset=prepared.project_asset,
             captured_local_workspace=prepared.captured_local_workspace,
         )
+    unbound = not (prepared.receipt_bound_todo_id or prepared.requested_action_todo_id)
+    lease_turn = turn_instance_id if turn_instance_id is not None else execution_turn_instance_id
     apply_selected_todo_execution_preparation(
         payload,
         runtime_root=_interaction_runtime_root(runtime_root, prepared.status_payload),
@@ -1527,6 +1525,11 @@ def _build_quota_should_run_payload(
             else None
         ),
         receipt_bound=prepared.receipt_bound_todo_id is not None,
+        unbound_turn_instance_id=lease_turn if unbound else None,
+        unbound_preview=(
+            unbound and lease_turn is None
+            and (quota_preview or prepared.resolved_scheduler_context.turn_driver_owned)
+        ),
     )
     _attach_automation_cadence_readback(
         payload,

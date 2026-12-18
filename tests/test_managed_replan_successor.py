@@ -1,14 +1,18 @@
 """Successor staging must not rewrite the evidence used to authorize the replan."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, steward_turn_execution
+from loopx.capabilities.native_chat.managed_retry import _journal_observation, next_replan_attempt
 from loopx.cli_commands import turn_run_once, turn_todo_writeback
 from loopx.configure_goal import configure_goal
+from loopx.control_plane.runtime.time import parse_timestamp
+from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, managed_fixture
-from test_managed_replan_refresh import _decision
+from test_managed_replan_refresh import _decision, _native_replan_followup
 
 steward = steward_fixture
 
@@ -45,11 +49,16 @@ def test_successor_excludes_only_its_own_staging_from_review(steward, tmp_path, 
         monkeypatch.setattr(turn_run_once, "materialize_replan_successor_before_refresh", interleave)
     finalize = steward_turn_execution._finalize_candidate_and_build_result
 
+    reviews = []
+
     def answer(host, **kwargs):
         starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
         prompt = starts[-1]["input"][0]["text"].split("Steward governance replan context (data):\n", 1)[1]
         context, _ = json.JSONDecoder().raw_decode(prompt)
         result = _decision(context)
+        reviews.append(context["review"]["context_id"])
+        if len(reviews) > 1:
+            return finalize(host, **{**kwargs, "response": {"message": json.dumps(result)}})
         result["replan_successor_json"] = json.dumps({
             "schema_version": "turn_replan_successor_v0", "mode": "create_successor",
             "text": "Verify the new evidence.", "priority": "P1", "action_kind": "validate",
@@ -69,15 +78,58 @@ def test_successor_excludes_only_its_own_staging_from_review(steward, tmp_path, 
         assert outcome["result_kind"] == "writeback_failed"
         assert not outcome["effects"]["quota_spent"] and not outcome["effects"]["state_written"]
         assert successor["status"] == "deferred"
+        monkeypatch.setattr(turn_run_once, "materialize_replan_successor_before_refresh", materialize)
+        end = int(parse_timestamp(settled["completed_at"]).timestamp() * 1000)
+        snapshot = continuation.check_continuation(service, actor, (), session=steward[0].load_session(sid))[1]
+        obligation = snapshot["replan_action_packet"]["obligation_id"]
+        _assert_rejected_writeback(runtime, actor, settled, snapshot, obligation)
+        assert _native_replan_followup(runtime, actor, steward[0].load_session(sid), settled,
+                                       snapshot["replan_action_packet"]) == [{"recheck_after_seconds": 0}]
+        assert next_replan_attempt(service, actor, snapshot, obligation, now_ms=end) == (
+            pending["client_turn_id"].removeprefix("managed.") + ".review.1", None)
+        retry = continuation.advance_idle_session(service, actor)
+        assert retry and retry["client_turn_id"] == pending["client_turn_id"] + ".review.1"
+        reviewed = finish(runtime, retry)["response"]["native_loopx"]
+        assert reviewed["status"] == "committed" and reviewed["quota_slot_spend_count"] == 1
+        assert next_replan_attempt(service, actor, snapshot, obligation, now_ms=end + 7_200_000) == (None, None)
+        assert len(reviews) == 2 and reviews[0] != reviews[1]
+        rows = cli(runtime, "todo", "list", "--goal-id", owner["goal_id"])["todos"]
+        assert [(t["todo_id"], t["status"]) for t in rows if t.get("target_key") == "follow-up-verification"] == [
+            (successor["todo_id"], "deferred")
+        ]
     else:
         assert outcome["status"] == "committed"
         assert outcome["quota_slot_spend_count"] == 1
         assert successor["status"] == "open"
 
 
-def test_create_preview_keeps_independent_semantic_refusals():
-    from types import SimpleNamespace
+def _assert_rejected_writeback(runtime, actor, settled, snapshot, obligation):
+    execution = settled["response"]["native_loopx"]
+    proof = _journal_observation(runtime, actor, settled, execution, review=True)
+    assert _journal_observation(runtime, actor, settled, {**execution, "settlement_result": None}, review=True) is None
+    original = ScheduledTurnCheck(execution, review_observation=proof)
+    settlement = execution["settlement_result"]
+    refused = [
+        original._replace(execution={**execution, **change}) for change in (
+            {"error_code": "other"}, {"replayed": True}, {"quota_slot_spend_count": 1},
+            {"settlement_result": None}, {"effects": {**execution["effects"], "state_written": True}},
+        )
+    ]
+    refused.extend(original._replace(review_observation={**proof, **change}) for change in (
+        {"automatic": False}, {"cited": "unrelated"}, {"settlement_matches": False},
+        {"recovery": {**proof["recovery"], "reinvoke_host": True}},
+        {"context": snapshot["replan_action_packet"]["stride_control"]["reference_context_id"]},
+    ))
+    for change in ({"receipts": []}, {"receipts": settlement["receipts"] * 2},
+                   {"failure": {"kind": "unknown", "step_kind": "durable_writeback"}}):
+        altered = {**settlement, **change}
+        refused.append(ScheduledTurnCheck({**execution, "settlement_result": altered},
+                                          review_observation=proof))
+    checks = scheduled_turn_followups(snapshot, [original, *refused], actor=actor, obligation=obligation, wait_count=1)
+    assert checks == [{"recheck_after_seconds": 0}] + [{}] * len(refused)
 
+
+def test_create_preview_keeps_independent_semantic_refusals():
     def refused(reason, required):
         return SimpleNamespace(semantic_delta={"reason_code": reason, "required_any_of": required},
                                obligation={"resolution_mode": "todo_lifecycle_settlement"})

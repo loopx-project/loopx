@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
 import runpy
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -251,7 +253,7 @@ def release_source_repo(tmp_path: Path) -> Path:
     return source_repo
 
 
-@pytest.mark.parametrize("boundary", ["time", "receipt", "source", "id"])
+@pytest.mark.parametrize("boundary", ["time", "receipt", "source", "id", "conflict"])
 def test_release_cli_never_echoes_verification_metadata(
     tmp_path: Path, release_source_repo: Path, boundary: str,
 ) -> None:
@@ -269,17 +271,25 @@ def test_release_cli_never_echoes_verification_metadata(
         checks[marker] = {}
     elif boundary == "source":
         verify["source"] = {**verify["source"], marker: True}
-    else:
+    elif boundary == "receipt":
         verify[marker] = {}
     path = tmp_path / "manifest.json"
-    path.write_text(json.dumps(manifest), encoding="utf-8")
+    raw = json.dumps(manifest)
+    if boundary == "conflict":
+        # A later success must never obscure a failure in the same object.
+        raw = raw.replace('"status": "passed"', '"status": "failed", "status": "passed"', 1)
+    path.write_text(raw, encoding="utf-8")
     result = subprocess.run([
         sys.executable, "-m", "loopx.cli", "--format", "json", "canary", "release-qualification",
         "--manifest-json", str(path), "--repo-root", str(release_source_repo),
     ], cwd=REPO_ROOT, capture_output=True, text=True)
     assert marker not in result.stdout + result.stderr
     assert result.returncode == 1
-    assert json.loads(result.stdout)["ok"] is False
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    if boundary == "conflict":
+        assert payload["error"] == "manifest_invalid_json"
+        assert payload["ready_for_release"] is False
 
 
 @pytest.mark.parametrize("module", [
@@ -493,7 +503,6 @@ def test_pyproject_pytest_norecursedirs_prunes_dotfiles_and_node_modules() -> No
     norecursedirs = config["tool"]["pytest"]["ini_options"]["norecursedirs"]
     assert ".*" in norecursedirs
     assert "node_modules" in norecursedirs
-    assert "packages/loopx-ark-turn" in norecursedirs
     assert "packages/loopx-memt-turn" in norecursedirs
 
 
@@ -640,8 +649,9 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
     xml_path = tmp_path / "pytest-shard-1.xml"
     xml_path.write_text(
         '<?xml version="1.0" encoding="utf-8"?><testsuites>'
-        '<testsuite name="pytest" tests="10" errors="0" failures="0" skipped="2" time="1.0"/>'
-        "</testsuites>\n",
+        '<testsuite name="pytest" tests="10" errors="0" failures="0" skipped="2" time="1.0">'
+        + "<testcase/>" * 8 + "<testcase><skipped/></testcase>" * 2
+        + "</testsuite></testsuites>\n",
         encoding="utf-8",
     )
     expected = _source()
@@ -650,7 +660,7 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
     )
     receipt = {
         "source": expected, "current_source": expected, "selection_fingerprint": selection_fp,
-        "exit_code": 0, "group": 1, "groups": 12,
+        "exit_code": 0, "group": 1, "groups": 12, "operator_state_used": False,
         "junit_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
     }
     summary_path.write_text(json.dumps(receipt), encoding="utf-8")
@@ -677,7 +687,11 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
     assert reuse(_source(commit="9" * 40)) is None
     assert reuse(_source(tree="9" * 40)) is None
     assert reuse(_source(dirty=True)) is None
-    for change in ({"exit_code": 1}, {"group": True}, {"current_source": _source(dirty=True)}):
+    for change in (
+        {"exit_code": 1}, {"group": True}, {"current_source": _source(dirty=True)},
+        {"source": {**expected, "git_dirty": 0}}, {"current_source": {**expected, "git_dirty": 0}},
+        {"operator_state_used": True}, {"operator_state_used": 0},
+    ):
         summary_path.write_text(json.dumps({**receipt, **change}), encoding="utf-8")
         assert reuse() is None
     del receipt["junit_sha256"]
@@ -688,7 +702,8 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
 
     xml_two = tmp_path / "pytest-shard-2.xml"
     xml_two.write_text(
-        '<testsuite name="pytest" tests="5" errors="0" failures="0" skipped="1" time="0.5"/>\n',
+        '<testsuite name="pytest" tests="5" errors="0" failures="0" skipped="1" time="0.5">'
+        + "<testcase/>" * 4 + "<testcase><skipped/></testcase></testsuite>\n",
         encoding="utf-8",
     )
     second = {**receipt, "group": 2, "junit_sha256": hashlib.sha256(xml_two.read_bytes()).hexdigest()}
@@ -707,6 +722,12 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
     assert not runner._reduce_shards(tmp_path, [first, other])[1]
     for invalid in (b"partial", b"<testsuites/>", b'<testsuite tests="1" failures="0" errors="0" skipped="2"/>'):
         xml_two.write_bytes(invalid)
+        assert runner._junit_report(xml_two) is None
+
+    for detail in ("", "<testcase><error/></testcase>", "<testcase><skipped/></testcase>"):
+        xml_two.write_text(
+            f'<testsuite tests="1" failures="0" errors="0" skipped="0">{detail}</testsuite>'
+        )
         assert runner._junit_report(xml_two) is None
 
     receipt_check = {
@@ -790,12 +811,25 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
     assert str(tmp_path) not in json.dumps(receipt)
 
 
-def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", ["test_failure", "masked_failure", "missing_report"])
+def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fault: str) -> None:
     repo = _clean_release_repo(tmp_path, {"test_base.py": "def test_base(): pass\n"})
     changed = "tests/test_changed.py"
     (repo / changed).write_text(
-        "def test_visible(): pass\ndef test_regression(): assert False\n", encoding="utf-8"
+        "from pathlib import Path\n"
+        "def test_visible(): pass\n"
+        "def test_regression():\n"
+        "    Path('../namespace').write_text(str(Path.home().parent))\n"
+        f"    assert {fault == 'missing_report'}\n", encoding="utf-8"
     )
+    if fault != "test_failure":
+        hook = (
+            "def pytest_sessionfinish(session): session.exitstatus = 0"
+            if fault == "masked_failure"
+            else "from pathlib import Path\ndef pytest_unconfigure(config): Path(config.option.xmlpath).unlink()"
+        )
+        (repo / "tests/conftest.py").write_text(hook + "\n", encoding="utf-8")
+        _git(repo, "add", "tests/conftest.py")
     _git(repo, "add", changed)
     _git(repo, "commit", "-m", "change")
     out = tmp_path / "out"
@@ -806,18 +840,127 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path) ->
         [
             sys.executable, str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
             "--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
-            "--shards", "1", "--no-pytest-split", "--resume",
+            "--shards", "1", "--no-pytest-split", "--resume", "--no-keep-failed-namespaces",
         ],
         cwd=REPO_ROOT, env={**os.environ, "PYTEST_ADDOPTS": "-k visible"},
         capture_output=True, text=True,
     )
     assert result.returncode == 1, result.stdout + result.stderr
+    assert not (out / "pytest-shard-1.log").exists()
     preflight = json.loads(result.stdout)["preflight"]
     assert preflight["selected_tests"] == [changed]
     assert preflight["exit_code"] == 1
-    assert (out / "preflight.xml").is_file()
+    assert json.loads((out / "preflight-summary.json").read_text()) == preflight
+    assert (out / "preflight.xml").is_file() == (fault != "missing_report")
+    if fault == "missing_report":
+        assert "JUnit report is missing or invalid" in result.stderr
+    elif fault == "masked_failure":
+        assert "JUnit report contains failures or errors" in result.stderr
     assert not receipt.exists()
     assert not (out / "pytest-shard-1.xml").exists()
+    assert not Path((tmp_path / "namespace").read_text()).exists()
+
+
+@pytest.mark.parametrize("target", ["preflight.xml", "pytest-shard-1.xml", "pytest-shard-1-durations.json"])
+@pytest.mark.parametrize("cleanup", [False, True], ids=["default", "explicit-cleanup"])
+def test_release_publish_failure_respects_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, cleanup: bool,
+) -> None:
+    qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_sample(): pass\n"})
+    out = tmp_path / "out"
+    stopped: list[Path] = []
+    error = OSError(errno.ENOSPC, "no space for release evidence")
+    publish = qualify.__globals__["write_bytes_atomic"]
+    original = "durations.json" if target.endswith(".json") else "report.xml"
+    attempted: list[bytes] = []
+
+    def fail_publish(path: Path, payload: bytes) -> None:
+        if path != out.resolve() / target:
+            publish(path, payload)
+            return
+        assert len(stopped) == 1
+        attempted.append(payload)
+        raise error
+
+    monkeypatch.setitem(qualify.__globals__, "_shard_temp_base_dir", lambda: str(tmp_path))
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: stopped.append)
+    monkeypatch.setitem(qualify.__globals__, "write_bytes_atomic", fail_publish)
+    args = ["--repo-root", str(repo), "--output-dir", str(out), "--shards", "1"]
+    if target == "preflight.xml":
+        (repo / "tests/test_sample.py").write_text("def test_changed(): pass\n", encoding="utf-8")
+        _git(repo, "commit", "-am", "change")
+        args.extend(["--preflight-since", "HEAD^", "--no-pytest-split"])
+    else:
+        args.extend(["--durations-out", str(tmp_path / "merged.json")])
+    if cleanup:
+        args.append("--no-keep-failed-namespaces")
+    with pytest.raises(OSError) as exc:
+        qualify(args)
+    assert exc.value is error
+    (root,) = stopped
+    (payload,) = attempted
+    if cleanup:
+        assert not root.exists()
+    else:
+        assert (root / original).read_bytes() == payload
+    assert not (out / target).exists()
+    assert not (out / "preflight-summary.json").exists()
+    assert not (out / "pytest-shard-1-process-summary.json").exists()
+    assert not (out / "receipt-pytest.json").exists()
+    if target == "preflight.xml":
+        assert not (out / "pytest-shard-1.log").exists()
+
+
+def test_release_failed_attempt_cleanup_respects_shutdown_and_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
+    repo = _clean_release_repo(tmp_path, {"test_sample.py": "def test_sample(): pass\n"})
+    out = tmp_path / "out"
+    stopped: list[Path] = []
+
+    def stop(root: Path) -> None:
+        assert (root / "home").is_dir()
+        stopped.append(root)
+
+    monkeypatch.setitem(qualify.__globals__, "_shard_temp_base_dir", lambda: str(tmp_path))
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: stop)
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out), "--shards", "1",
+        "--no-pytest-split", "--python", str(tmp_path / "missing-python"),
+    ]
+    with pytest.raises(FileNotFoundError):
+        qualify(args)
+    (retained,) = stopped
+    assert retained.is_dir()
+
+    with pytest.raises(FileNotFoundError):
+        qualify([*args, "--no-keep-failed-namespaces"])
+    assert len(stopped) == 2
+    assert retained.is_dir() and not stopped[1].exists()
+    assert not (out / "receipt-pytest.json").exists()
+
+    def failed_stop(root: Path) -> None:
+        stop(root)
+        raise RuntimeError("shutdown failed")
+
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: failed_stop)
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        qualify([*args, "--no-keep-failed-namespaces"])
+    assert len(stopped) == 3 and stopped[2].is_dir()
+
+    # A startup error must not leave the previous preflight looking successful.
+    (repo / "tests/test_sample.py").write_text("def test_changed(): pass\n")
+    _git(repo, "add", "tests/test_sample.py")
+    _git(repo, "commit", "-m", "change")
+    summary = out / "preflight-summary.json"
+    summary.write_text('{"exit_code": 0}')
+    monkeypatch.setitem(qualify.__globals__, "_load_runtime_stopper", lambda _: stop)
+    with pytest.raises(FileNotFoundError):
+        qualify([*args, "--preflight-since", "HEAD^", "--no-keep-failed-namespaces"])
+    assert not summary.exists()
+    assert len(stopped) == 4 and not stopped[3].exists()
 
 
 def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -> None:
@@ -827,13 +970,13 @@ def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -
     (repo / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\n'
         'norecursedirs = [".*", "*.egg", ".local", "build", "dist", "deprecate", '
-        '"node_modules", "venv", "packages/loopx-ark-turn", "packages/loopx-memt-turn"]\n',
+        '"node_modules", "venv", "packages/loopx-sample-turn", "packages/loopx-memt-turn"]\n',
         encoding="utf-8",
     )
     candidates = [
-        "packages/loopx-ark-turn/tests/test_host.py",
+        "packages/loopx-sample-turn/tests/test_host.py",
         "packages/loopx-memt-turn/tests/test_memt.py",
-        "packages/loopx-ark-turn-other/tests/test_other.py",
+        "packages/loopx-sample-turn-other/tests/test_other.py",
         ".venv/lib/test_hidden.py",
         "tests/.local/test_private.py",
         "tests/pkg.egg/test_egg.py",
@@ -848,7 +991,7 @@ def test_select_preflight_tests_honors_pyproject_norecursedirs(tmp_path: Path) -
 
     selected = runner["select_preflight_tests"](candidates, repo_root=repo)
     assert selected == [
-        "packages/loopx-ark-turn-other/tests/test_other.py",
+        "packages/loopx-sample-turn-other/tests/test_other.py",
         "tests/test_core.py",
     ]
 
@@ -931,19 +1074,20 @@ def test_release_shards_freeze_implicit_timings_and_resume_the_same_partition(
     import xml.etree.ElementTree as ET
 
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    # A cache refresh between serial workers must not change the second group's membership.
+    # A slow final test used to leave the second shard empty. Clear the cache
+    # in the first worker to check that both workers use the original partition.
     repo = _clean_release_repo(tmp_path, {
         "test_cases.py": (
             "from pathlib import Path\n"
-            "def test_a(): Path('.test_durations').write_text('{}')\n"
+            "def test_a(): pass\n"
             "def test_b(): pass\n"
             "def test_c(): pass\n"
-            "def test_d(): pass\n"
+            "def test_d(): Path('.test_durations').write_text('{}')\n"
         ),
     })
     (repo / ".test_durations").write_text(json.dumps({
         f"tests/test_cases.py::test_{key}": seconds
-        for key, seconds in zip("abcd", (10, 1, 1, 1), strict=True)
+        for key, seconds in zip("abcd", (1, 1, 1, 10), strict=True)
     }))
     out = tmp_path / "out"
 
@@ -963,10 +1107,10 @@ def test_release_shards_freeze_implicit_timings_and_resume_the_same_partition(
             for group in (1, 2)
         ]
 
-    assert run() == [["test_a"], ["test_b", "test_c", "test_d"]]
-    # The new cache is outside Git identity. Combining old group 1 with new group 2 drops test_b.
+    assert run() == [["test_d"], ["test_a", "test_b", "test_c"]]
+    # The cache changed outside Git. Reusing the old first group would duplicate test_d and lose test_a.
     (out / "pytest-shard-2.xml").unlink()
-    assert run() == [["test_a", "test_b"], ["test_c", "test_d"]]
+    assert run() == [["test_a", "test_c"], ["test_b", "test_d"]]
 
 
 def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: Path) -> None:
@@ -1031,6 +1175,10 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
     )
     resumed_out = tmp_path / "resumed-durations.json"
     assert qualify(resumed_out, "--resume") == [True, True]
+    # An ambiguous status should invalidate only its own shard.
+    first = out_dir / "pytest-shard-1-process-summary.json"
+    first.write_text('{"exit_code": 1,' + first.read_text(encoding="utf-8").lstrip()[1:], encoding="utf-8")
+    assert qualify(resumed_out, "--resume") == [False, True]
     # An otherwise successful XML report from another group cannot prove coverage.
     second_xml = out_dir / "pytest-shard-2.xml"
     second_xml.write_text(shard1_xml, encoding="utf-8")
@@ -1084,6 +1232,21 @@ def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged
     repaired = json.loads(merged.read_text())
     assert repaired.keys() == original.keys()
     assert repaired["tests/test_cases.py::test_a"] == original["tests/test_cases.py::test_a"]
+
+    # The digest binds the bytes but cannot certify a contradictory passing total.
+    xml = out / "pytest-shard-2.xml"
+    report = ET.parse(xml)
+    case = report.find(".//testcase")
+    assert case is not None
+    ET.SubElement(case, "failure")
+    report.write(xml, encoding="utf-8")
+    summary = out / "pytest-shard-2-process-summary.json"
+    data = json.loads(summary.read_text())
+    data["junit_sha256"] = hashlib.sha256(xml.read_bytes()).hexdigest()
+    summary.write_text(json.dumps(data))
+    assert run() == [True, False]
+    assert ET.parse(xml).find(".//failure") is None
+    repaired = json.loads(merged.read_text())
 
     # Missing timing evidence requires remeasurement. A failed wave must not
     # replace the last complete scheduling input with a partial one.

@@ -325,15 +325,18 @@ export function useThreadActions(deps: Deps) {
     };
   };
 
-  /** What a row's menu offers: how the thread sits in the list. As in ChatGPT and the Claude app,
-   *  a row menu holds only row management, never the conversation's own tools. */
-  const managedItems = (thread: Thread): MenuEntry[] => {
+  /** The source transcript and both menus share eligibility and the same action. */
+  const agentHandoff = (thread: Thread) => {
     const binding = goalOf(thread);
-    if (thread.archivedAt || !binding?.canHandoff || !deps.onAgentHandoff) return [];
+    if (thread.archivedAt || !binding?.canHandoff || !deps.onAgentHandoff) return;
     const done = binding.handoff?.phase === 'completed';
-    return [{ id: 'agent-handoff', label: t(done ? 'loopx.handoff.open' : 'loopx.handoff.title'),
+    return { id: 'agent-handoff', label: t(done ? 'loopx.handoff.open' : 'loopx.handoff.title'),
       icon: done ? IconExternal : IconHandover, disabled: !done && thread.status === 'running',
-      onSelect: () => deps.onAgentHandoff?.(thread) }];
+      onSelect: () => deps.onAgentHandoff?.(thread) };
+  };
+  const managedItems = (thread: Thread): MenuEntry[] => {
+    const item = agentHandoff(thread);
+    return item ? [item] : [];
   };
 
   const deleteItems = (thread: Thread): MenuEntry[] => {
@@ -697,6 +700,7 @@ export function useThreadActions(deps: Deps) {
   );
 
   return {
+    agentHandoff,
     openThreadMenu: (thread: Thread, x: number, y: number) => setMenu({ thread, x, y, where: 'list' }),
     /** Opens the open thread's own "…": the conversation's tools, without the list's management. */
     openPageMenu: (thread: Thread, x: number, y: number) => { warmReferenceMachine(); setMenu({ thread, x, y, where: 'page' }); },

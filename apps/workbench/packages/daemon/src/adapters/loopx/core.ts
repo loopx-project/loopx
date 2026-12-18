@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { realPath } from '../../workdirs.js';
 import { compactGoalText } from './goal-title.js';
 import { coreUrl } from './proxy.js';
-import type { LoopxCli } from './status.js';
+import { cliSourceArgs, type LoopxCli } from './status.js';
 
 /** The core refused or failed; `status` is the core's own, `code` its error_code when it gave one. */
 export class CoreError extends Error {
@@ -63,6 +63,7 @@ interface RegistryGoalRow {
   id?: string;
   repo?: string;
   status?: string;
+  activation_state?: unknown;
 }
 
 /**
@@ -110,7 +111,7 @@ async function registeredGoals(cli: LoopxCli): Promise<RegistryGoalRow[]> {
   if (!cli.registry) return [];
   const [exe, ...prefix] = cli.command;
   const { stdout, code } = await new Promise<{ stdout: string; code: number }>((resolve, reject) => {
-    execFile(exe, [...prefix, '--registry', cli.registry!, '--format', 'json', 'registry'], {
+    execFile(exe, [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'registry'], {
       cwd: cli.cwd, timeout: 20000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' },
     }, (error, stdout) => {
       if (!error) return resolve({ stdout, code: 0 });
@@ -126,11 +127,15 @@ async function registeredGoals(cli: LoopxCli): Promise<RegistryGoalRow[]> {
   return verifiedRegisteredGoals(result);
 }
 
-export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
-  const matches = (await registeredGoals(cli)).filter(g => g?.id === goalId);
+export async function registeredGoalWorkspace(goalId: string, cli: LoopxCli) {
+  const matches = (await registeredGoals(cli)).filter(g => g.id === goalId);
   if (matches.length !== 1) return null;
-  const repo = matches[0]?.repo;
-  return typeof repo === 'string' && repo ? repo : null;
+  const { repo, activation_state } = matches[0]!;
+  return typeof repo === 'string' && repo ? { root: repo, activation: activation_state } : null;
+}
+
+export async function registeredGoalRoot(goalId: string, cli: LoopxCli): Promise<string | null> {
+  return (await registeredGoalWorkspace(goalId, cli))?.root ?? null;
 }
 
 export interface JoinCoreBindingResult {
@@ -149,9 +154,9 @@ export async function recordWorkbenchThreadBinding(
   const { registry } = cli;
   if (!registry) return { ...identity, status: 'unavailable', reason: 'registry_unconfigured' };
   const [exe, ...prefix] = cli.command;
-  const runtime = basename(registry) === 'registry.global.json' ? ['--runtime-root', dirname(registry)] : [];
+  const runtimeRoot = cli.runtimeRoot ?? (basename(registry) === 'registry.global.json' ? dirname(registry) : undefined);
   const args = [
-    ...prefix, ...runtime, '--registry', registry, '--format', 'json', 'bind-agent-thread',
+    ...prefix, ...cliSourceArgs({ ...cli, registry, ...(runtimeRoot ? { runtimeRoot } : {}) }), '--format', 'json', 'bind-agent-thread',
     '--goal-id', goalId, '--thread-id', threadId, '--host-surface', identity.hostSurface, '--agent-id', agentId, '--execute',
   ];
   try {

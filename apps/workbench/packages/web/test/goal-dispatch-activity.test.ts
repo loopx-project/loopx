@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { StewardTaskRecord, Thread } from '../src/api';
 import type { ManagerDelegation } from '../src/loopx/manager';
 import { deriveGoalDispatchedAgents as derive, extractHostSubagentsFromEvents as extract,
-  filterDockDispatchedEntries, filterSidebarDispatchedEntries } from '../src/loopx/goal-dispatch-activity';
+  filterDockDispatchedEntries, filterSidebarDispatchedEntries, isAsyncSubagentHost } from '../src/loopx/goal-dispatch-activity';
 import { parseLoopxStatus, type HostTurnThread } from '../src/loopx/status';
 import type { StoredEvent } from '../src/timeline';
 
@@ -40,7 +40,10 @@ test('delegation state comes exclusively from decision, receipt, and return stat
     [{}, 'delivered', true, false], [{ decision: 'not_recorded', readStatus: 'supplied' }, 'read', true, false],
     [{ decision: 'adopt' }, 'adopted', true, true], [{ decision: 'defer' }, 'deferred', false, false],
     [{ decision: 'reject' }, 'rejected', false, false], [{ returnStatus: 'queued' }, 'returning', true, true],
+    [{ returnStatus: 'delivered', decision: 'adopt', hasRemainingWork: true }, 'adopted', true, true],
     [{ returnStatus: 'delivered', decision: 'adopt' }, 'returned', false, false],
+    [{ requestCancelled: true, decision: 'adopt' }, 'cancelled', false, false],
+    [{ requestCancelled: true, decision: 'adopt', returnStatus: 'delivered' }, 'cancelled', false, false],
     [{ returnStatus: 'unavailable', decision: 'adopt' }, 'unknown', false, false],
     [{ decision: 'unavailable' }, 'unknown', false, false], [{ decision: 'adopt later' }, 'unknown', false, false],
   ];
@@ -115,16 +118,125 @@ test('ignore prose, lookalike tools, unpaired results, and invalid destinations'
   }
 });
 
+test('an open host Turn does not establish which request an agent is working on', () => {
+  const a = delegation({ requestId: 'a' });
+  const b = delegation({ requestId: 'b', readStatus: 'supplied' });
+  for (const delegations of [[a], [a, b], [b, a]]) {
+    const result = derive({ goalId, delegations, goal: goal(turn('turn_open')) });
+    const requests = result.entries.filter(e => e.source === 'core_delegation');
+    assert.equal(requests.length, delegations.length);
+    for (const row of requests) {
+      assert.equal(row.state, row.requestId === 'a' ? 'delivered' : 'read');
+      assert.equal(row.hostSurface, null);
+      assert.equal(row.updatedAt, null);
+      assert.equal(row.live, false);
+      assert.equal(row.target.kind, 'steward');
+    }
+    const running = result.entries.filter(e => e.live);
+    assert.deepEqual(running.map(e => [e.source, e.hostSurface, e.requestId]), [['core_turn', 'acp', null]]);
+  }
+});
+
+test('AGY async invoke remains active after parent turn.done when the daemon observes the child', () => {
+  const parent: Thread = { id: 'parent', agent: 'agy', agentSessionId: 'parent-session-01', status: 'idle', archivedAt: null,
+    doneAt: null, cwd: '/synthetic/workspace', title: 'Synthetic parent' } as Thread;
+  const events = [
+    ev(1, 'tool.start', { id: 'call_001', tool: 'invoke_subagent', status: 'in_progress', input: { Role: 'P1/P2 Fixer', TypeName: 'self' } }),
+    ev(2, 'tool.end', { id: 'call_001', tool: 'invoke_subagent', status: 'completed' }),
+    ev(3, 'turn.done', {}, 't'),
+  ];
+  const observed = { byThread: { parent: [{ callId: 'agy-step-4-0', conversationId: '00000000-0000-4000-8000-000000000002',
+    role: 'P1/P2 Fixer', typeName: 'self', status: 'running' as const, startedAt: at, updatedAt: at }] }, observedThreadIds: ['parent'] };
+  const rows = extract(events, goalId, [parent], observed, Date.parse('2026-05-01T10:05:00Z'));
+  assert.equal(rows.length, 1, 'event call and native observer reconcile into one row');
+  assert.deepEqual([rows[0]!.state, rows[0]!.live, rows[0]!.active, rows[0]!.conversationId, rows[0]!.displayName],
+    ['running', true, true, '00000000-0000-4000-8000-000000000002', 'P1/P2 Fixer']);
+
+  for (const status of ['completed', 'cancelled', 'failed'] as const) {
+    const terminal = { byThread: { parent: [{ ...observed.byThread.parent[0]!, status }] }, observedThreadIds: ['parent'] };
+    const entry = extract(events, goalId, [parent], terminal, Date.parse('2026-05-01T10:05:00Z'))[0]!;
+    assert.deepEqual([entry.state, entry.live, entry.active], [status, false, false]);
+  }
+  const launchOnly = events.slice(0, 3);
+  const fresh = extract(launchOnly, goalId, [parent], { observedThreadIds: [] }, Date.parse('2026-05-01T10:05:00Z'))[0]!;
+  assert.deepEqual([fresh.state, fresh.active, fresh.live], ['dispatched', true, true]);
+  const stale = extract(launchOnly, goalId, [parent], { observedThreadIds: [] }, Date.parse('2026-05-01T10:11:00Z'))[0]!;
+  assert.deepEqual([stale.state, stale.active, stale.live], ['unknown', false, false]);
+  const absentFromAuthoritativeRead = extract(launchOnly, goalId, [parent], { byThread: { parent: [] }, observedThreadIds: ['parent'] })[0]!;
+  assert.deepEqual([absentFromAuthoritativeRead.state, absentFromAuthoritativeRead.active], ['completed', false]);
+
+  const otherGoalThread: Thread = { id: 'other-parent', agent: 'agy', agentSessionId: 'parent-session-02', status: 'idle',
+    archivedAt: null, doneAt: null, cwd: '/synthetic/workspace', title: 'Other goal', loopxInfo: { goalId: 'other-goal', goalTitle: 'Other' } } as Thread;
+  assert.deepEqual(extract([], 'other-goal', [otherGoalThread], observed, Date.parse('2026-05-01T10:05:00Z')), [],
+    'observed subagents from another Goal thread never leak into sibling Goals');
+});
+
+test('Codex native subagent stays live after parent completion, deduplicates exact Core child IDs, and settles by observation', () => {
+  const codexGoalId = 'g-codex-native';
+  const childId = 'synthetic-codex-child-001';
+  const parent: Thread = { id: 'codex-parent', agent: 'codex', agentSessionId: 'synthetic-codex-parent-001',
+    status: 'idle', archivedAt: null, doneAt: null, cwd: '/synthetic/workspace', title: 'Synthetic parent',
+    loopxInfo: { goalId: codexGoalId, goalTitle: 'Synthetic Goal' } } as Thread;
+  const child: Thread = { id: 'codex-child', agent: 'codex', agentSessionId: childId, status: 'idle', archivedAt: null,
+    doneAt: null, cwd: '/synthetic/workspace', title: 'Synthetic child', loopxInfo: { goalId: codexGoalId, goalTitle: 'Synthetic Goal' } } as Thread;
+  assert.equal(isAsyncSubagentHost('codex'), true);
+  assert.equal(isAsyncSubagentHost('codex:synthetic-account'), true);
+  assert.equal(isAsyncSubagentHost('agy:synthetic-account'), true);
+  assert.equal(isAsyncSubagentHost('pi'), false);
+  const events = [
+    { ...ev(1, 'tool.start', { id: 'call_spawn_synthetic_001', tool: 'spawn_agent', status: 'in_progress', input: { role: 'Synthetic worker' } }), threadId: parent.id },
+    { ...ev(2, 'tool.end', { id: 'call_spawn_synthetic_001', tool: 'spawn_agent', status: 'completed', output: { receiverThreadIds: [childId] } }), threadId: parent.id },
+    { ...ev(3, 'tool.start', { id: 'call_wait_synthetic_001', tool: 'wait', status: 'in_progress' }), threadId: parent.id },
+    { ...ev(4, 'tool.end', { id: 'call_wait_synthetic_001', tool: 'wait', status: 'completed' }), threadId: parent.id },
+    { ...ev(5, 'tool.start', { id: 'call_close_synthetic_001', tool: 'close_agent', status: 'in_progress' }), threadId: parent.id },
+    { ...ev(6, 'tool.end', { id: 'call_close_synthetic_001', tool: 'close_agent', status: 'completed' }), threadId: parent.id },
+    { ...ev(7, 'turn.done', {}, 'synthetic-codex-turn-001'), threadId: parent.id },
+  ];
+  const observedSubagents = { byThread: { [parent.id]: [{ callId: 'call_spawn_synthetic_001', conversationId: childId,
+    role: 'Synthetic worker', status: 'running' as const, startedAt: at, updatedAt: at }] }, observedThreadIds: [parent.id] };
+  const rows = extract(events, codexGoalId, [parent, child], observedSubagents);
+  assert.equal(rows.length, 1, 'wait and close calls never create duplicate subagent rows');
+  assert.deepEqual([rows[0]!.state, rows[0]!.live, rows[0]!.conversationId, rows[0]!.target],
+    ['running', true, childId, { kind: 'thread', threadId: child.id }]);
+
+  const parsed = parseLoopxStatus({ run_history: { goals: [{ id: codexGoalId, host_thread_activity: {
+    schema_version: 'loopx_host_thread_activity_v0', observed_at: at, completeness: 'complete',
+    threads: [{ agent_id: 'reviewer', host_surface: 'acp', state: 'turn_open' }],
+  }, subagent_activity: {
+    source: 'run_history', parent_goal_id: codexGoalId, child_count: 2, visible_child_count: 2,
+    completed_count: 0, active_count: 2, quota_spend_slots: 0,
+    items: [
+      { run_id: childId, goal_id: codexGoalId, agent_role: 'Core child', state: 'running' },
+      { run_id: 'synthetic-distinct-core-run-001', goal_id: codexGoalId, agent_role: 'Core peer', state: 'running' },
+    ],
+  } }] } }).goals[0]!;
+  const reconciled = derive({ goalId: codexGoalId, goal: parsed, threadEvents: events, localThreads: [parent, child], observedSubagents });
+  assert.equal(reconciled.entries.filter(entry => entry.source === 'core_turn').length, 1);
+  assert.equal(reconciled.entries.filter(entry => entry.source === 'core_subagent').length, 2);
+  assert.equal(reconciled.entries.filter(entry => entry.source === 'host_subagent').length, 0);
+  const matchedCore = reconciled.entries.find(entry => entry.source === 'core_subagent' && entry.conversationId === childId)!;
+  assert.equal(matchedCore.target.kind, 'thread');
+  assert.equal(reconciled.entries.some(entry => entry.source === 'core_subagent' && entry.displayName === 'Core peer'), true);
+  assert.deepEqual(extract(events, 'g-sibling', [parent], observedSubagents), [], 'sibling Goals stay isolated');
+
+  for (const status of ['completed', 'failed', 'cancelled'] as const) {
+    const terminal = { byThread: { [parent.id]: [{ ...observedSubagents.byThread[parent.id]![0]!, status }] }, observedThreadIds: [parent.id] };
+    const summary = derive({ goalId: codexGoalId, threadEvents: events, localThreads: [parent], observedSubagents: terminal });
+    assert.equal(summary.activeEntries.length, 0, `${status} clears the active row`);
+    assert.equal(summary.entries.find(entry => entry.source === 'host_subagent')?.state, status);
+  }
+});
+
 test('deduplicate only represented work, keeping the native call distinct and using exact thread targets', () => {
   const local = { id: 'local', agent: 'worker', status: 'running' } as Thread;
   const task = { agent: 'worker', threadId: 'local', status: 'running' } as StewardTaskRecord;
   const params = { goalId, goal: goal(turn('turn_open')), threadEvents: [start], localThreads: [local] };
   const result = derive({ ...params, delegations: [delegation({ decision: 'adopt' })] });
-  assert.equal(result.entries.length, 2);
-  assert.equal(result.entries.find(e => e.source === 'core_delegation')?.hostSurface, 'acp');
+  assert.equal(result.entries.length, 3);
+  assert.equal(result.entries.find(e => e.source === 'core_delegation')?.hostSurface, null);
   assert.equal(filterDockDispatchedEntries(result, [task]).entries.length, 2);
   for (const th of [local, { ...local, status: 'idle' as const, waiting: true }]) {
-    assert.deepEqual(filterSidebarDispatchedEntries(result, [th]).map(e => e.source), ['host_subagent']);
+    assert.deepEqual(filterSidebarDispatchedEntries(result, [th]).map(e => e.source).sort(), ['core_delegation', 'host_subagent']);
   }
   const plain = derive(params);
   assert.equal(filterDockDispatchedEntries(plain, [{ ...task, threadId: 'other' }]).activeCount, 2);

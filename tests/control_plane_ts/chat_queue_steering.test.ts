@@ -121,7 +121,8 @@ test("partial input writes exclude both FIFO and steering; exact retries finish 
   assert.deepEqual(selectQueuedChatTurns({turns: [turn], include_reserved: true}).turn_ids, ["queued"]);
   assert.deepEqual(selectQueuedChatTurns({turns: [{...turn, expires_at: "2020-01-01T00:00:00Z"}],
     capacity_at: "2026-01-01T00:00:00Z", include_reserved: true}).turn_ids, ["queued"]);
-  assert.equal(planQueuedChatSteering({...f, turn}).error_code, "queue_mutation_in_progress");
+  const steering = planQueuedChatSteering({...f, turn});
+  assert.equal("error_code" in steering ? steering.error_code : undefined, "queue_mutation_in_progress");
   assert.equal(planQueuedChatMutation({...f, turn, request}).action, "apply");
   assert.equal(planQueuedChatMutation({...f, turn, request: {...request, operation_id: "different"}}).error_code, "queue_mutation_in_progress");
   const ended = {...f.turn, status: "interrupted", input_revision: 1, operations: [pending]};

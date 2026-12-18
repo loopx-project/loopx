@@ -688,9 +688,16 @@ def test_turn_history_matches_full_history_collaboration_and_returns(flow):  # n
         cursor = page["message_page"]["next_cursor"]
         if cursor is None:
             break
-    assert rows == expected
-    assert sum(bool(row.get("collaboration")) for row in rows) == 1
-    assert rows[-1].get("return_delivery"), "Scoped history retains actual return delivery readback"
+    # A one-message page cannot show the original card alongside its reply.
+    # Only the public status and purpose may follow the reply onto that page.
+    card, = [row["collaboration"] for row in expected if row.get("collaboration")]
+    delivery = expected[-1]["return_delivery"]
+    assert "collaboration" not in delivery
+    relay = {key: card[key] for key in (
+        "schema_version", "goal_id", "request_id", "agent_id", "decision", "read_status", "returns",
+    )}
+    relay["brief"] = {"purpose": _history_page_brief()["purpose"]}
+    assert rows == [*expected[:-1], {**expected[-1], "return_delivery": {**delivery, "collaboration": relay}}]
 
 
 def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordinary, monkeypatch):  # noqa: F811
@@ -2530,3 +2537,180 @@ def test_external_steward_reuses_machine_grant_and_original_delegation(steward, 
     transport.bindings.disconnect(binding["binding_id"], expected_revision=transport.bindings.read()["revision"])
     with pytest.raises(ValueError, match="no longer authorized"):
         transport.core.admit(**{**args, "request_ref": "f" * 24})
+
+
+@pytest.fixture
+def private_lobby_tail(steward):  # noqa: F811
+    import http.client
+    import threading
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    store, runtime, provider, transport, binding, *_ = steward
+    bindings = transport.bindings
+    event = provider.event("steward-app", "lobby-tail", "Review the current chapter")
+    transport.admit("steward-app", event)
+    request = transport.core.read_request(identity_ref(binding["provider_ref"], event["message_id"]))
+    sid = request["session_id"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=request["turn_id"], timeout_sec=15)["status"] == "completed"
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
+    server.registry_path, server.runtime_root = runtime.registry_path, store.root.parent
+    server.selected_goal_id = ""
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+
+    def read(known=None, status=200, *, opening=None):
+        headers = {"X-LoopX-If-Manager-Tail": known} if known else {}
+        with closing(http.client.HTTPConnection(*server.server_address, timeout=15)) as connection:
+            if opening is None:
+                connection.request("GET", f"/api/chat/sessions/{sid}?message_order=tail&message_limit=30", headers=headers)
+            else:
+                if opening:
+                    headers["X-LoopX-Manager-Tail"] = "30"
+                connection.request("POST", "/api/chat/sessions", json.dumps({"context_kind": "manager"}), headers)
+            response = connection.getresponse()
+            payload = json.loads(response.read())
+            assert response.status == status
+            return payload
+
+    try:
+        yield store, bindings, binding["binding_id"], sid, read
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_selected_steward_tail_follows_only_the_current_private_lobby(private_lobby_tail, monkeypatch):
+    from loopx.capabilities.manager_context.chat_history import manager_tail_marker
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    assert "manager_tail" not in read()
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    first = read()
+    marker = first["manager_tail"]
+    owner = store.load_session(sid)
+    selection = dict(message_order="tail", message_limit=30, message_cursor=None, turn_id=None, report_message_id=None)
+    for mismatch in ({"goal_id": "work"}, {"managed_agent_id": "member"}, {"status": "closed"},
+                     {"steward_context": None}, {"steward_context": {**owner["steward_context"], "topic_ref": "topic"}}):
+        assert manager_tail_marker(store, sid, {**owner, **mismatch}, selection, bindings=bindings) is None
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            pytest.fail("an idle pulse must not rediscover sessions, observe a provider or read history")
+        patch.setattr(bindings, "observe", unexpected)
+        patch.setattr(store, "iter_session_metadata", unexpected)
+        patch.setattr(store, "session_snapshot", unexpected)
+        assert read(marker) == {"ok": True, "session_id": sid, "unchanged_manager_tail": marker}
+    store.append_message(sid, role="agent", text="Chapter reviewed")
+    changed = read(marker)
+    assert changed["manager_tail"] != marker
+    assert changed["messages"][-1]["text"] == "Chapter reviewed"
+    with monkeypatch.context() as patch:
+        observe = bindings.observe
+        patch.setattr(bindings, "observe", lambda profile: {**observe(profile), "operator_ref": "f" * 24})
+        assert "manager_tail" not in read()
+    with monkeypatch.context() as patch:
+        selected = bindings.app_steward_session()
+        patch.setattr(bindings, "app_steward_session", lambda: {**selected, "session_id": "other"})
+        assert "manager_tail" not in read()
+    bindings.disconnect(binding_id, expected_revision=bindings.read()["revision"])
+    revoked = read(changed["manager_tail"], status=409)
+    assert "messages" not in revoked and "manager_tail" not in revoked and "unchanged_manager_tail" not in revoked
+    assert "manager_tail" not in read()
+
+
+
+@pytest.mark.parametrize(("action", "conditional"), [
+    ("deselect", True), ("disconnect", True), ("reselect", True), ("deselect", False),
+    ("wrong-channel", True), ("append", True),
+])
+def test_private_steward_tail_rechecks_binding_after_projection(private_lobby_tail, monkeypatch, action, conditional):
+    from unittest.mock import Mock
+    from loopx import chat_server
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    marker = read()["manager_tail"]
+    store.append_message(sid, role="agent", text="Before projection")
+    project = chat_server.read_chat_history_selection
+    resolve = Mock(wraps=bindings.app_steward_session)
+    calls = []
+
+    def delayed(*args, **kwargs):
+        calls.append(True)
+        if action == "disconnect":
+            bindings.disconnect(binding_id, expected_revision=bindings.read()["revision"])
+        elif action in ("deselect", "reselect"):
+            bindings.select_app_steward(None, expected_revision=bindings.read()["revision"])
+            if action == "reselect":
+                bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+        store.append_message(sid, role="agent", text="During projection")
+        page = project(*args, **kwargs)
+        if action == "wrong-channel":
+            page["session"]["channel_id"] = "other"
+        return page
+
+    with monkeypatch.context() as patch:
+        patch.setattr(chat_server, "read_chat_history_selection", delayed)
+        patch.setattr(bindings, "app_steward_session", resolve)
+        denied = conditional and action != "append"
+        page = read(marker if conditional else None, status=409 if denied else 200)
+    assert len(calls) == resolve.call_count == 1
+    if denied:
+        assert "messages" not in page and "During projection" not in json.dumps(page)
+    else:
+        assert page["messages"][-1]["text"] == "During projection"
+    if action == "append":
+        assert read(page["manager_tail"])["messages"][-1]["text"] == "During projection"
+    else:
+        assert "manager_tail" not in page and "unchanged_manager_tail" not in page
+
+
+def test_private_steward_open_can_include_one_verified_tail(private_lobby_tail, monkeypatch):
+    from unittest.mock import Mock
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    for i in range(32):
+        store.append_message(sid, role="agent", text=f"Chapter {i}")
+    provider = Mock(wraps=bindings.observe)
+    monkeypatch.setattr(bindings, "observe", provider)
+    opened = read(opening=True)
+    assert opened["session_id"] == sid and opened["resumed"] is True
+    assert provider.call_count == 1
+    page = opened["history"]
+    assert [m["text"] for m in page["messages"]] == [f"Chapter {i}" for i in range(2, 32)]
+    assert read(page["manager_tail"])["unchanged_manager_tail"] == page["manager_tail"]
+    assert provider.call_count == 1
+    assert page == read()
+    assert provider.call_count == 2
+    assert "history" not in read(opening=False)
+    assert provider.call_count == 3
+    provider.side_effect = ValueError("provider offline")
+    assert "history" not in read(opening=True, status=400)
+    assert provider.call_count == 4
+
+
+@pytest.mark.parametrize("action", ["disconnect", "reselect", "wrong-channel"])
+def test_bound_open_drops_the_entire_page_if_authority_changes(private_lobby_tail, monkeypatch, action):
+    from loopx import chat_server
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    project = chat_server.read_chat_history_selection
+
+    def change(*args, **kwargs):
+        if action == "disconnect":
+            bindings.disconnect(binding_id, expected_revision=bindings.read()["revision"])
+        elif action == "reselect":
+            bindings.select_app_steward(None, expected_revision=bindings.read()["revision"])
+            bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+        store.append_message(sid, role="agent", text="After revocation")
+        page = project(*args, **kwargs)
+        if action == "wrong-channel":
+            page["session"]["channel_id"] = "different"
+        return page
+
+    monkeypatch.setattr(chat_server, "read_chat_history_selection", change)
+    rejected = read(opening=True, status=409)
+    assert "history" not in rejected and "After revocation" not in json.dumps(rejected)

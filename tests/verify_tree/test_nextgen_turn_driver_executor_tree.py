@@ -21,15 +21,17 @@ Covers these Turn Driver & Executor invariants:
 - VT-TURN-DRIVER-05: Multi-step executor continuation, semantic-unit fold
   (`FoldToReceipt`) / `KeepRaw` invariants, and File vs SQLite authority parity.
 - VT-TURN-DRIVER-06: Delegated `task-lease` renewal version advancement, stale
-  expected-version rejection, release invalidation, and un-transferred claim guard.
+  expected-version rejection, release invalidation, foreign claim fencing and
+  historical replay after same-owner reacquisition on File and SQLite.
 - VT-TURN-DRIVER-07: Managed session scope, independent checkout delivery,
   command-validated completion, peer returns after settlement and idempotent replay on SQLite and files.
 - VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
   its reservation from task writeback. Quota keeps waiting Todos open and
   automatic selection admits independent work or a revised Todo without a debit.
+  Fresh delegations reach the same member without replaying held work.
 
-- VT-TURN-DRIVER-09: A bounded progress segment hands off to read-only
-  review even when a recent review reset the periodic interval.
+- VT-TURN-DRIVER-09: Two six-work-Turn Quota intervals span the old eight-Turn
+  boundary. The second read-only Replan waits without a duplicate debit.
 
 Zero internal `loopx.*` imports, zero monkeypatches, and zero internal helper
 assertions so the exact suite can run unchanged against a next-gen rewrite
@@ -68,12 +70,15 @@ def _isolated_env(
 ) -> dict[str, str]:
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
+    # A checkout above the fixture must not turn a plain project into a Git workspace.
+    env["GIT_CEILING_DIRECTORIES"] = str(home_dir.parent.resolve())
     env["USERPROFILE"] = str(home_dir)
     env["LOOPX_USAGE_PING"] = "0"
     for key in (
         "LOOPX_REGISTRY",
         "LOOPX_RUNTIME_ROOT",
         "CODEX_HOME",
+        "LOOPX_CHAT_CODEX_HOME",
         "CODEX_THREAD_ID",
         "CODEX_ROLLOUT_TRACE_ROOT",
         "ANTIGRAVITY_CONVERSATION_ID",
@@ -339,8 +344,7 @@ def _add_and_claim_todo(
         agent_id,
         "--claimed-by",
         agent_id,
-        "--task-lease-idempotency-key",
-        lease_key or f"lease-{todo_id}",
+        *(["--task-lease-idempotency-key", lease_key] if lease_key is not None else []),
         cwd=cwd,
         home_dir=home_dir,
     )
@@ -610,7 +614,6 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
         goal_id=goal_id,
         agent_id=agent_id,
         text="Deliver verified progress through the turn driver lifecycle.",
-        lease_key="vt-td-01-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -699,7 +702,10 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     assert turn_key.startswith("sha256:")
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(json.loads(val_log.read_text(encoding="utf-8"))) == 1
-    assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+    spent = _spend_run_rows(runtime_root, goal_id)
+    assert len(spent) == 1
+    assert spent[0]["effect_ref"] == executed["receipt"]["settlement_effect_id"] + "#quota_spend"
+    assert executed["scheduler"]["completed"] is True
 
     journal_path = _turn_journal_path(runtime_root, goal_id, turn_key)
     assert journal_path.is_file(), f"missing durable turn journal at {journal_path}"
@@ -719,9 +725,26 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     assert rc_rep == 0, (replayed, p_rep.stderr)
     assert replayed["status"] == "committed"
     assert replayed["replayed"] is True
+    assert not any(replayed["effects"].values())
+    assert replayed["receipt"]["settlement_effect_id"] == executed["receipt"]["settlement_effect_id"]
+    assert replayed["scheduler"] == executed["scheduler"]
+
+    # 5. Return to the same Turn through Quota. The first progress update
+    # paid its slot but supplied no initial vision. Only a supplement is due.
+    code, guard, process = _run_json(
+        *base_args, "quota", "should-run", "--goal-id", goal_id, "--agent-id", agent_id,
+        "--turn-instance-id", "vt-td-01-turn-1", "--runtime-profile", "generic_cli",
+        "--context-delivery", "off", cwd=project_dir, home_dir=home_dir,
+    )
+    assert code == 0 and guard["ok"], (guard, process.stderr)
+    assert guard["heartbeat_receipt"]["settlement_identity"]["effect_id"] == executed["receipt"]["settlement_effect_id"]
+    assert guard["quota"]["spent_slots"] == 1
+    assert guard["settlement_progress"]["checkpoint_recovery_required"] is True
+    assert guard["unsettled_host_turn_recovery"]["binding_id"] == todo_id
+    assert guard["recovery_delivery_allowed"] is False and guard["execution_obligation"]["delivery_allowed"] is False
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(json.loads(val_log.read_text(encoding="utf-8"))) == 1
-    assert len(_spend_run_rows(runtime_root, goal_id)) == 1
+    assert _spend_run_rows(runtime_root, goal_id) == spent
 
 
 def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scope(
@@ -738,7 +761,6 @@ def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scop
         goal_id=goal_id,
         agent_id=agent_id,
         text="Verify OAR session credential redaction hygiene and tool scope.",
-        lease_key="vt-td-02-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -934,7 +956,6 @@ def test_vt_turn_driver_03_host_failure_malformed_schema_timeout_and_recovery(
         goal_id=goal_id,
         agent_id=agent_id,
         text="Verify fail-closed fault handling and clean retry recovery.",
-        lease_key="vt-td-03-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -1283,22 +1304,24 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         project_dir, home_dir, _registry, runtime_root, base_args = _bootstrap_goal(
             root, goal_id=goal_id, agents=(agent_id,), provider=provider
         )
+        step_1_id = f"vt-td-05-{provider}-step-1"
         todo_1, _ = _add_and_claim_todo(
             base_args,
             goal_id=goal_id,
             agent_id=agent_id,
             text="Complete step one and emit a verified semantic-unit fold.",
-            lease_key=f"vt-td-05-{provider}-lease-1",
+            lease_key=step_1_id,
             cwd=project_dir,
             home_dir=home_dir,
             priority="P0",
         )
+        step_2_id = f"vt-td-05-{provider}-step-2"
         todo_2, _ = _add_and_claim_todo(
             base_args,
             goal_id=goal_id,
             agent_id=agent_id,
             text="Continue step two under KeepRaw when no inline savings apply.",
-            lease_key=f"vt-td-05-{provider}-lease-2",
+            lease_key=step_2_id,
             cwd=project_dir,
             home_dir=home_dir,
             priority="P1",
@@ -1348,6 +1371,20 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
             "--execute",
         )
 
+        # Neither occupied execution is a fresh choice. The two explicit
+        # continuations below must still use their original lease proofs.
+        scope = ("--goal-id", goal_id, "--agent-id", agent_id, "--available-capability", "filesystem_read")
+        for entry in (("turn", "plan", "--host", "codex-cli", "--execution-mode", "isolated-headless"),
+                      ("quota", "should-run", "--runtime-profile", "antigravity_app", "--context-delivery", "off", "--dry-run")):
+            code, decision, proc = _run_json(*base_args, *entry, *scope, cwd=project_dir, home_dir=home_dir)
+            assert code == 0, (decision, proc.stderr)
+            if entry[0] == "turn":
+                assert not decision["route"]["would_invoke_host"] and not any(decision["effects"].values())
+                assert decision["route"]["effective_action"] == "quota_skip"
+            else:
+                assert not decision["should_run"] and not decision.get("selected_todo")
+                assert not decision.get("action_portfolio")
+
         # Step 1: Complete todo_1 -> commits FoldToReceipt and advances continuation.
         fold_step1 = {
             "enabled": True,
@@ -1363,7 +1400,7 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
             *common_codex,
             "--todo-id", todo_1,
             "--turn-instance-id",
-            f"vt-td-05-{provider}-step-1",
+            step_1_id,
             "--semantic-unit-fold-json",
             json.dumps(fold_step1),
             cwd=project_dir,
@@ -1390,7 +1427,7 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         rc_s2, s2_out, p_s2 = _run_json(
             *common_codex,
             "--turn-instance-id",
-            f"vt-td-05-{provider}-step-2",
+            step_2_id,
             "--semantic-unit-fold-json",
             json.dumps(fold_step2),
             cwd=project_dir,
@@ -1436,18 +1473,16 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
     assert observed["file"] == observed["sqlite"], observed
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
-    tmp_path: Path,
+    tmp_path: Path, provider: str,
 ) -> None:
-    """VT-TURN-DRIVER-06: Delegated lease renewal advances version, rejects stale versions, and releases cleanly."""
+    """VT-TURN-DRIVER-06: a replayed lease receipt never restores execution authority."""
     goal_id = "vt-td-06"
-    worker_a = "vt-worker-a"
-    worker_b = "vt-worker-b"
+    worker_a, worker_b = "vt-worker-a", "vt-worker-b"
     lease_key = "vt-td-06-lease-key"
     project_dir, home_dir, _registry, _runtime_root, base_args = _bootstrap_goal(
-        tmp_path,
-        goal_id=goal_id,
-        agents=(worker_a, worker_b),
+        tmp_path, goal_id=goal_id, agents=(worker_a, worker_b), provider=provider,
     )
     todo_id, lease = _add_and_claim_todo(
         base_args,
@@ -1461,203 +1496,47 @@ def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
     assert lease["version"] == 1
     assert lease["lease_epoch"] == 1
 
-    # 1. Inspect confirms active lease ownership.
-    rc_ins, insp, p_ins = _run_json(
-        *base_args,
-        "task-lease",
-        "inspect",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_ins == 0 and insp["active"] is True, (insp, p_ins.stderr)
-    assert insp["lease"]["owner"] == worker_a
-    assert insp["lease"]["idempotency_key"] == lease_key
+    target = ("--goal-id", goal_id, "--todo-id", todo_id)
+    proof = ("--owner", worker_a, "--idempotency-key", lease_key)
+    renew = ("renew", *proof, "--expected-version", "1", "--ttl-seconds", "600")
+    release = ("release", *proof, "--expected-version", "2")
 
-    # 2. Renew advances version preserving lease_epoch and idempotency_key.
-    rc_ren, renewed, p_ren = _run_json(
-        *base_args,
-        "task-lease",
-        "renew",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        worker_a,
-        "--idempotency-key",
-        lease_key,
-        "--expected-version",
-        "1",
-        "--ttl-seconds",
-        "600",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_ren == 0 and renewed["ok"] is True, (renewed, p_ren.stderr)
+    def task_lease(action: str, *args: str, error: str | None = None) -> dict[str, Any]:
+        rc, data, proc = _run_json(
+            *base_args, "task-lease", action, *target, *args, cwd=project_dir, home_dir=home_dir,
+        )
+        if error is None:
+            assert rc == 0 and data["ok"] is True, (data, proc.stderr)
+        else:
+            assert rc != 0 and data.get("ok") is False, data
+            assert data.get("error_code") == error, data
+        return data
+
+    initial = task_lease("inspect")
+    assert initial["active"] is True
+    assert initial["lease"]["owner"] == worker_a
+    assert initial["lease"]["idempotency_key"] == lease_key
+
+    renewed = task_lease(*renew)
     assert renewed["lease"]["version"] == 2
     assert renewed["lease"]["lease_epoch"] == 1
     assert renewed["lease"]["idempotency_key"] == lease_key
+    replay = task_lease(*renew)
+    assert replay["status"] == "replayed" and replay["lease"] == renewed["lease"]
+    task_lease("renew", *proof, "--expected-version", "1", "--ttl-seconds", "900",
+               error="coordination_operation_identity_mismatch")
+    task_lease("renew", *proof, "--expected-version", "0", "--ttl-seconds", "900",
+               error="version_mismatch")
 
-    # 3. Exact replay preserves idempotency (version stays 2); mismatched intent with stale version fails closed.
-    rc_rep, rep, _ = _run_json(
-        *base_args,
-        "task-lease",
-        "renew",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        worker_a,
-        "--idempotency-key",
-        lease_key,
-        "--expected-version",
-        "1",
-        "--ttl-seconds",
-        "600",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_rep == 0 and rep["ok"] is True and rep["status"] == "replayed", rep
-    assert rep["lease"]["version"] == 2
-
-    rc_stale, stale, _ = _run_json(
-        *base_args,
-        "task-lease",
-        "renew",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        worker_a,
-        "--idempotency-key",
-        lease_key,
-        "--expected-version",
-        "1",
-        "--ttl-seconds",
-        "900",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_stale != 0 and stale.get("ok") is False, stale
-    assert stale.get("error_code") == "coordination_operation_identity_mismatch", stale
-
-    rc_stale_ver, stale_ver, _ = _run_json(
-        *base_args,
-        "task-lease",
-        "renew",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        worker_a,
-        "--idempotency-key",
-        lease_key,
-        "--expected-version",
-        "0",
-        "--ttl-seconds",
-        "900",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_stale_ver != 0 and stale_ver.get("ok") is False, stale_ver
-    assert stale_ver.get("error_code") == "version_mismatch", stale_ver
-
-    # 4. Release invalidates the active lease and rejects un-transferred foreign claim + post-release renew.
-    rc_rel, released, p_rel = _run_json(
-        *base_args,
-        "task-lease",
-        "release",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        worker_a,
-        "--idempotency-key",
-        lease_key,
-        "--expected-version",
-        "2",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_rel == 0 and released["ok"] is True, (released, p_rel.stderr)
-
-    rc_ins2, insp2, _ = _run_json(
-        *base_args,
-        "task-lease",
-        "inspect",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_ins2 == 0 and insp2["active"] is False, insp2
-    assert insp2["lease"]["status"] == "released"
-    released_version = str(insp2["lease"]["version"])
-
-    rc_post_ren, post_ren, _ = _run_json(
-        *base_args,
-        "task-lease",
-        "renew",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        worker_a,
-        "--idempotency-key",
-        lease_key,
-        "--expected-version",
-        released_version,
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_post_ren != 0 and post_ren.get("ok") is False, post_ren
-    assert post_ren.get("error_code") == "lease_not_active", post_ren
-
-    rc_post_wrong, post_wrong, _ = _run_json(
-        *base_args,
-        "task-lease",
-        "renew",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        worker_a,
-        "--idempotency-key",
-        lease_key,
-        "--expected-version",
-        "999",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_post_wrong != 0 and post_wrong.get("ok") is False, post_wrong
-    assert post_wrong.get("error_code") == "version_mismatch", post_wrong
-
-    rc_ins3, insp3, _ = _run_json(
-        *base_args,
-        "task-lease",
-        "inspect",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_ins3 == 0 and insp3["active"] is False, insp3
-    assert insp3["lease"]["status"] == "released"
-    assert str(insp3["lease"]["version"]) == released_version
+    released = task_lease(*release)
+    retired = task_lease("inspect")
+    assert retired["active"] is False and retired["lease"]["status"] == "released"
+    assert retired["lease"] == released["lease"]
+    released_version = str(retired["lease"]["version"])
+    task_lease("renew", *proof, "--expected-version", released_version, error="lease_not_active")
+    task_lease("renew", *proof, "--expected-version", "999", error="version_mismatch")
+    unchanged = task_lease("inspect")
+    assert unchanged["active"] is False and unchanged["lease"] == retired["lease"]
 
     rc_for_claim, for_claim, _ = _run_json(
         *base_args,
@@ -1697,6 +1576,24 @@ def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
     )
     assert rc_plan == 0, plan
     assert plan["route"]["would_invoke_host"] is False, plan
+
+    # The old renewal says active and the old release says released. Neither
+    # describes the next execution, even though its owner and Todo are identical.
+    next_key = "vt-td-06-next"
+    successor = task_lease(
+        "acquire", "--owner", worker_a, "--idempotency-key", next_key,
+        "--expected-version", released_version, "--ttl-seconds", "600",
+    )
+    assert successor["acquired"] is True
+    assert successor["lease"]["owner"] == worker_a
+    assert successor["lease"]["idempotency_key"] == next_key
+    assert successor["lease"]["lease_epoch"] == 2
+    assert successor["lease"]["version"] == int(released_version) + 1
+    for operation, receipt in ((renew, renewed), (release, released)):
+        historical = task_lease(*operation)
+        assert historical["status"] == "replayed" and historical["lease"] == receipt["lease"]
+        current = task_lease("inspect")
+        assert current["active"] is True and current["lease"] == successor["lease"]
 
 
 # Model no approval logic here. The peer edits only when the host requests it.
@@ -1754,11 +1651,11 @@ for line in sys.stdin:
                 context = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])[0]
                 review = context["review"]
                 expected = Path(__file__).with_suffix(".progress").read_text()
-                if any(t.get("todo_id") == expected and t["run_count"] == 2 for t in review["triggers"]):
+                assert any(t["kind"] == "periodic_review_due" and t["run_count"] == 6 for t in review["triggers"])
+                if len(Path(__file__).with_suffix(".continuity").read_text().splitlines()) == 13:
                     outcome = {"result_kind": "wait", "classification": "observation",
                                "summary": "Waiting for the final section.", "next_action": "Check the source."}
                 else:
-                    assert any(t["run_count"] == 6 for t in review["triggers"])
                     vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
                               "vision_patch": {"acceptance_summary": "Verify the remaining sections."},
                               "path_delta": {"schema_version": "goal_path_delta_v0", "outcome": "replan",
@@ -1803,12 +1700,12 @@ for line in sys.stdin:
         incoming = Path(__file__).with_suffix(".request")
         expected = incoming.with_suffix(".return")
         segment = Path(__file__).with_suffix(".progress")
-        if expected.exists() or segment.exists():
+        if incoming.exists() or expected.exists() or segment.exists():
             import hashlib
             import shlex
 
-            def selected(template, pointer, sha):
-                args = shlex.split(template.replace("<pointer>", pointer))
+            def read(command, sha, *, complete=True):
+                args = shlex.split(command)
                 cli = json.loads(expected.with_suffix(".cli").read_text())
                 body = ""
                 for _ in range(16):
@@ -1816,11 +1713,19 @@ for line in sys.stdin:
                         [*cli, "--format", "json", *args[args.index("quota"):]], timeout=15))
                     assert part["sha256"] == sha and part["offset"] == len(body.encode())
                     body += part["content"]
+                    end = len(body.encode())
                     if part["eof"]:
+                        assert end == part["total_bytes"]
                         break
+                    assert end == part["next_offset"] > part["offset"]
                     args = shlex.split(part["next_command"])
                 assert part["eof"]
-                selection = json.loads(body)
+                if complete:
+                    assert hashlib.sha256(body.encode()).hexdigest() == sha
+                return json.loads(body)
+
+            def selected(template, pointer, sha):
+                selection = read(template.replace("<pointer>", pointer), sha, complete=False)
                 entry, = selection["selections"]
                 if selection["schema_version"] == "context_capture_selection_v2":
                     prefix, suffix, received, *_ = entry
@@ -1833,25 +1738,15 @@ for line in sys.stdin:
             message, = [x["text"] for x in params["input"] if "# Manager Inbox" in x.get("text", "")]
             packet = json.loads(message.split("# Manager Inbox", 1)[1].split("\n```json\n")[1].split("\n```")[0])
             if packet.get("read_complete") is False:
-                command = shlex.split(packet["command"])
-                if "--reference-file" in command:
-                    reference = Path(command[command.index("--reference-file") + 1])
-                    path = Path(json.loads(reference.read_text())["path"])
-                else:
-                    path = Path(command[command.index("--capture-file") + 1])
-                source = path.read_bytes()
-                assert hashlib.sha256(source).hexdigest() == packet["sha256"]
-                packet = json.loads(source)
+                packet = read(packet["command"], packet["sha256"])
+            warm = packet.get("continuity_basis") == "captured_file"
+            if warm:
+                recovery = packet["recovery"]
+                packet = read(recovery["command"], recovery["sha256"])
             if segment.exists():
-                warm = packet.get("continuity_basis") == "captured_file"
-                if warm:
-                    command = shlex.split(packet["recovery"]["command"])
-                    source = Path(command[command.index("--capture-file") + 1]).read_bytes()
-                    assert hashlib.sha256(source).hexdigest() == packet["recovery"]["sha256"]
-                    packet = json.loads(source)
                 log = segment.with_suffix(".continuity")
                 turn_number = 1 + (len(log.read_text().splitlines()) if log.exists() else 0)
-                if turn_number == 10:
+                if turn_number == 14:
                     # A confirmed message stays optional across compaction,
                     # but the pending request and its original must survive.
                     assert not packet["items"] and packet["unfinished_delegations"]["incoming_count"] == 1
@@ -1862,18 +1757,18 @@ for line in sys.stdin:
                     assert item["request_id"] == entry["request_id"]
                 else:
                     item, = packet["items"]
-                    if turn_number == 9:
+                    if turn_number == 13:
                         outcome["inbox_read"] = packet["read_confirmation"]
                 assert item["brief"]["context"].endswith("Check the final appendix.")
                 assert item["recorded_decision"] is None
                 with log.open("a") as reads:
                     print("warm" if warm else "full", file=reads)
-                if turn_number in (2, 9):
+                if turn_number in (2, 13):
                     for change in ("item/started", "item/completed"):
                         send(method=change, params={"threadId": thread, "turnId": key,
                             "item": {"type": "contextCompaction", "id": "compact"}})
-        if expected.exists():
             pages = packet.get("pages", [packet])
+        if expected.exists():
             received, = [r for page in pages for r in page.get("peer_returns", {}).get("items", [])]
             assert received["request_id"] == expected.read_text()
             assert received["text"] == "The original introduction needs the checked line."
@@ -1888,10 +1783,12 @@ for line in sys.stdin:
                 assert received["brief"]["context"].endswith("Check the closing line.")
         if incoming.exists():
             rid = incoming.read_text()
-            prompt = json.dumps(packet if expected.exists() else params["input"])
-            assert rid in prompt and "Return the introduction check" in prompt
+            # A request may be delivered by reference even without a peer return.
+            item, = [row for page in pages for row in page["items"] if row["request_id"] == rid]
+            assert item["brief"]["context"] == "Return the introduction check"
             if policy.get("type") == "readOnly":
-                assert "Check the follow-up." in prompt and "latest_result_key" in prompt
+                assert item["remaining_work"]["summary"] == "Check the follow-up."
+                assert item["latest_result_key"] == "conclusion"
                 outcome["inbox_actions"] = [{"request_id": rid, "phase": "conclusion",
                     "reply_text": "Confirmed the follow-up."}]
             else:
@@ -2015,9 +1912,9 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             )
             assert code == 0 and receipt["ok"], receipt
             trace.with_suffix(".request").write_text(receipt["request_id"])
+            trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
         if scope in ("repository", "dirty"):
             if scope == "repository":
-                trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
                 brief.write_text(json.dumps({**json.loads(brief.read_text()),
                     "context": "Read the introduction and review the evidence. " * 114 + "Check the closing line."}))
             code, asked, _ = _run_json(
@@ -2051,7 +1948,8 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         assert not replay["created"] and replay["turn"]["turn_id"] == turn_id
         record, = [json.loads(line) for line in trace.read_text().splitlines()]
         checkout = Path(record["cwd"])
-        assert checkout != project and source.read_text() == "local change\n"
+        assert checkout.is_relative_to(root) and checkout != project
+        assert source.read_text() == "local change\n"
         assert record["thread"] == "verify-session" and record["approval"] == "never"
         assert record["note"] is (scope in {"repository", "dirty", "replan"})
         result = turn["response"]["native_loopx"]
@@ -2160,6 +2058,21 @@ def _check_managed_replan_wake(request, route, owner, trace):
     assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
+def _request_handbook_review(root, base, project, home, goal, worker):
+    brief = root / "brief.json"
+    brief.write_text(json.dumps({
+        "schema_version": "collaboration_brief_v0", "purpose": "Check the handbook",
+        "context": "Review the printed section. " * 180 + "Check the final appendix.",
+        "inputs": [], "constraints": [], "acceptance": ["Check retained sections"],
+        "return_requirement": "Report verified differences",
+    }))
+    code, sent, _ = _run_json(*base, "manager-inbox", "request", "--goal-id", goal, "--agent-id", "peer",
+        "--peer-agent-id", worker, "--operation-id", "verify", "--brief-file", str(brief),
+        cwd=project, home_dir=home)
+    assert code == 0 and sent["ok"], sent
+    return sent["request_id"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
 def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, provider: str) -> None:
@@ -2167,8 +2080,12 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
     goal, worker = "selection-reentry", "vt-worker"
     root = tmp_path.resolve()
     project, home, _, runtime, base = _bootstrap_goal(
-        root, goal_id=goal, agents=(worker,), init_git=True, provider=provider, write_scopes=("**",),
+        root, goal_id=goal, agents=(worker, "peer"), init_git=True, provider=provider, write_scopes=("**",),
     )
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
+
+    attached = root / "attached"
+    subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(attached)], cwd=project, check=True)
 
     def add_task(part):
         code, added, _ = _run_json(
@@ -2182,7 +2099,7 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
     def preview():
         code, guard, _ = _run_json(
             *base, "quota", "should-run", "--goal-id", goal, "--agent-id", worker,
-            "--dry-run", "--context-delivery", "off", cwd=project, home_dir=home,
+            "--dry-run", "--context-delivery", "off", cwd=attached, home_dir=home,
         )
         assert code == 0 and guard["should_run"] and guard["effective_action"] == "normal_run", guard
         return guard["selected_todo"]["todo_id"]
@@ -2269,13 +2186,24 @@ def test_vt_turn_driver_08_waiting_choices_and_quota_reentry(tmp_path: Path, pro
         assert revised[-1]["policy"]["type"] == "workspaceWrite"
         assert wake(7, retained=True) == revised
         assert_waits(*tasks, glossary, other)
+        # A new request can open one review while Quota still sees the held tasks.
+        sent = _request_handbook_review(root, base, project, home, goal, worker)
+        assert preview() in [*tasks, glossary]
+        review = wake(8)
+        assert review[-1]["policy"]["type"] == "readOnly" and not review[-1]["offered"]
+        assert review[-1]["thread"] == revised[-1]["thread"]
+        assert wake(8, retained=True) == review
+        receipts = [json.loads(p.read_text()) for p in (runtime / "goals" / goal / "turns").glob("*.json")]
+        reviewed, = [row for row in receipts if row["plan"]["route"]["kind"] == "replan_required"]
+        assert reviewed["result_kind"] == "wait" and sent + ":1" in json.dumps(reviewed)
+        assert len(receipts) == 6 and not _spend_run_rows(runtime, goal)
         assert not request(route, {**settings, "continue_goal": False})["continue_goal"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
-def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, provider: str) -> None:
-    """The public managed wake must request a review, never a ninth task or an empty queue."""
+def test_vt_turn_driver_09_managed_work_follows_quota_replan_intervals(tmp_path: Path, provider: str) -> None:
+    """One wake follows Quota past eight work Turns, then retains the second Replan wait."""
     goal, worker = "bounded-review", "vt-worker"
     root = tmp_path.resolve()
     project, home, _, runtime, base = _bootstrap_goal(
@@ -2284,17 +2212,7 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
     # Multiple registered members use independent checkouts, including the
     # offline project whose synthetic origin has no remote tracking refs.
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
-    brief = root / "brief.json"
-    brief.write_text(json.dumps({
-        "schema_version": "collaboration_brief_v0", "purpose": "Check the handbook",
-        "context": "Review the printed section. " * 180 + "Check the final appendix.",
-        "inputs": [], "constraints": [], "acceptance": ["Check retained sections"],
-        "return_requirement": "Report verified differences",
-    }))
-    code, sent, _ = _run_json(*base, "manager-inbox", "request", "--goal-id", goal, "--agent-id", "peer",
-        "--peer-agent-id", worker, "--operation-id", "verify", "--brief-file", str(brief),
-        cwd=project, home_dir=home)
-    assert code == 0 and sent["ok"], sent
+    _request_handbook_review(root, base, project, home, goal, worker)
     for args in (
         ["configure-goal", "--goal-id", goal, "--execution-replan-after-turns", "6"],
         ["todo", "add", "--goal-id", goal, "--role", "agent", "--claimed-by", worker,
@@ -2311,33 +2229,40 @@ def test_vt_turn_driver_09_segment_ends_before_periodic_review(tmp_path: Path, p
         settings = {"agent_id": worker, "continue_goal": True}
         assert request(route, settings)["continue_goal"]
         status = route + "?agent_id=" + worker
-        deadline = time.monotonic() + 90
+        # Two complete intervals. Observe settlement before checking the retained wait.
+        deadline = time.monotonic() + 14 * 9 + 25
+        count = 0
         while time.monotonic() < deadline:
-            if (trace.exists() and len(trace.read_text().splitlines()) >= 10
-                    and request(status)["continuation"]["state"] != "running"):
+            count = len(trace.read_text().splitlines()) if trace.exists() else 0
+            assert count <= 14, "managed work continued past a Quota wait"
+            if count == 14 and request(status)["continuation"]["state"] != "running":
                 break
             time.sleep(0.25)
+        else:
+            pytest.fail(f"second Quota interval did not finish before the wake check (observed {count}/14 calls)")
         # Observe the wait without sitting through the next polling interval.
         assert request(route, settings)["continue_goal"]
-        deadline = time.monotonic() + 25
+        deadline = min(deadline, time.monotonic() + 25)
         while time.monotonic() < deadline:
             view = request(status)["continuation"]
             if view["state"] not in ("checking", "eligible"):
                 break
             time.sleep(0.25)
+        else:
+            pytest.fail("the follow-up wake did not return to a scheduled wait")
         assert view["state"] == "scheduled" and view["next_eligible_at_ms"] > time.time() * 1000, view
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
-        assert [call["policy"]["type"] for call in calls] == ["workspaceWrite"] * 6 + ["readOnly"] + ["workspaceWrite"] * 2 + ["readOnly"]
+        assert [call["policy"]["type"] for call in calls] == (["workspaceWrite"] * 6 + ["readOnly"]) * 2
         assert len({call["thread"] for call in calls}) == 1
         # Reuse within a work segment. Each policy transition starts cold,
         # even on the same thread. Every supplied snapshot retained the request.
         reads = trace.with_suffix(".continuity").read_text().splitlines()
         # Native compaction after request two retires the old baseline once.
         assert len(reads) == len(calls) and reads[:4] == ["full", "warm", "full", "warm"], reads
-        assert reads[6:] == ["full", "full", "warm", "full"], reads
+        assert reads[6:] == ["full", "full"] + ["warm"] * 5 + ["full"], reads
         charges = _spend_run_rows(runtime, goal)
-        assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 9
-        assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 2
+        assert len(charges) == len({row["turn_instance_id"] for row in charges}) == 13
+        assert [row.get("todo_id") for row in charges] == [todo] * 6 + [None] + [todo] * 6
         work = [row["settlement_identity"] for row in _read_run_index(runtime, goal)
                 if row.get("classification") != "quota_slot_spent" and row.get("settlement_identity")]
         for row in charges:

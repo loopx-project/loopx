@@ -132,3 +132,30 @@ def test_cli_merges_a_shard_directory_into_the_workflow_ready_gate(
     assert payload["ready"] is (not failing_shard)
     assert "inventory" not in payload
     assert str(tmp_path) not in json.dumps(payload, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_cleanup_failure_blocks_readiness_without_blaming_a_passing_script(
+    tmp_path: Path, timed_out: bool
+) -> None:
+    scripts = [entry["script"] for entry in build_smoke_fleet_health(include_inventory=True)["inventory"]]
+    receipt = _passing_receipt(scripts)
+    receipt.update(
+        ok=False,
+        failure_count=2 if timed_out else 1,
+        cleanup_failures=[{"ok": False, "reason": "private cleanup detail"}],
+    )
+    if timed_out:
+        receipt["timeout_count"] = 1
+        receipt["selected_checks"][0].update(status="timed_out", ok=False)
+    (tmp_path / "shard.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    code, report = _run_smoke_health_cli(tmp_path)
+
+    assert code == 0 and report["ok"] is True
+    assert report["ready"] is False
+    health = report["receipt_health"]
+    assert health["failure_count"] == receipt["failure_count"]
+    assert health["timeout_count"] == receipt["timeout_count"]
+    assert [item["script"] for item in health["failure_examples"]] == ([scripts[0]] if timed_out else [])
+    assert "private cleanup detail" not in json.dumps(report)

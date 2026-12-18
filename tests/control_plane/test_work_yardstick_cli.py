@@ -13,6 +13,7 @@ import shlex
 import pytest
 
 from benchmark.runtime.context_delivery import preflight_context_instruction
+from tests.control_plane.codex_checkpoint_fixture import selected_context_rows
 from tests.control_plane.test_quota_settlement_cli import (
     _configure_read_only_todo, _heartbeat_receipt_count, _initialize_fixture_authority, _projected_cli_args,
     _spend_run_count, _write_fixture, _run_cli, GOAL_ID, AGENT_ID, TODO_ID,
@@ -215,7 +216,7 @@ def test_bound_benchmark_replan_opening_shows_scoped_reversal(tmp_path, monkeypa
     assert guard["schema_version"] == "loopx_turn_envelope_v1"
     identity = guard["heartbeat_receipt"]["settlement_identity"]
     assert identity["todo_id"] == TODO_ID and identity["turn_instance_id"] == turn
-    assert guard["effective_action"] == "autonomous_replan_required"
+    assert guard["effective_action"] == "normal_run" and guard["normal_delivery_allowed"]
     assert guard[obligation]["obligation_id"] == unbound[obligation]["obligation_id"]
     explore = guard[obligation]["replan_context"]["explore_basis"]
     assert explore["revision"] == unbound_explore["revision"]
@@ -231,15 +232,6 @@ def test_bound_benchmark_replan_opening_shows_scoped_reversal(tmp_path, monkeypa
     page = run(project, runtime, path, *command[command.index("quota"):])
     assert page["offset"] == 0 and not page["eof"]
     assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) + 1 <= 12000
-    basis = f"/{obligation}/replan_context/explore_basis/work_yardsticks/0/"
-    for field, expected in (("proxy_order_reversed", True), ("comparison_candidate_ref", "candidate:a"),
-                            ("source_finding_id", declaration["finding_id"]),
-                            ("proxy_comparison_scope", profiles["proxy"]["comparison_scope"]),
-                            ("comparison_finding_ids", finding_ids)):
-        marker = json.dumps(basis + field) + ',"value":'
-        offset = page["content"].index(marker) + len(marker)
-        observed, _ = json.JSONDecoder().raw_decode(page["content"], offset)
-        assert observed == staged_cue[field] == expected
     _, reference = read_context_read_reference(page["reference_file"])
     assert reference["sha256"] == hashlib.sha256(selected.read_bytes()).hexdigest()
     chunks = [page["content"]]
@@ -249,7 +241,21 @@ def test_bound_benchmark_replan_opening_shows_scoped_reversal(tmp_path, monkeypa
         _, follow = read_context_read_reference(page["reference_file"])
         assert follow["path"] == reference["path"] and follow["sha256"] == reference["sha256"]
         chunks.append(page["content"])
-    values = {row["pointer"]: row["value"] for row in json.loads("".join(chunks))["selections"]}
+    content = "".join(chunks)
+    rows = selected_context_rows(content)
+    values = {row["pointer"]: row["value"] for row in rows}
+    # The reversal must fit on page one in BOTH the packed native wire
+    # format and the flat CLI format. Compare the exact row actually sent.
+    wire = {row["pointer"]: entry for row, entry in zip(rows, json.loads(content)["selections"], strict=True)}
+    # After selection the ordinary work graph delivers the complete cue on page one.
+    [pointer] = [key for key in values if key.endswith("/content/graph/work_yardsticks/0")]
+    assert values[pointer]["todo_id"] == TODO_ID
+    assert json.dumps(wire[pointer], ensure_ascii=False, separators=(",", ":")) in chunks[0]
+    for field, expected in (("proxy_order_reversed", True), ("comparison_candidate_ref", "candidate:a"),
+                            ("source_finding_id", declaration["finding_id"]),
+                            ("proxy_comparison_scope", profiles["proxy"]["comparison_scope"]),
+                            ("comparison_finding_ids", finding_ids)):
+        assert values[pointer][field] == staged_cue[field] == expected
     assert values["/goal_boundary"]["write_scope"] == scope
     assert _spend_run_count(runtime) == 1
 

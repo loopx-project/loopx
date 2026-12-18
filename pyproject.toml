@@ -5,12 +5,45 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "loopx"
 version = "2.4.3"
-description = "A Loop Engineering control plane for long-running agent goals (requires Node.js 24.21.0+)."
+description = "Open, local-first stateful control plane for long-running AI coding agents across Codex, Claude Code, Gemini, DeepSeek, and custom runtimes (requires Node.js 24.21.0+)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "LICENSE-MIT"]
 authors = [{ name = "LoopX contributors" }]
+keywords = [
+  "ai-agents",
+  "coding-agents",
+  "long-horizon-agents",
+  "agent-control-plane",
+  "agent-orchestration",
+  "stateful-agents",
+  "codex",
+  "claude-code",
+  "mcp",
+  "multi-agent",
+  "autonomous-agents",
+  "developer-tools",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: JavaScript",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Build Tools",
+  "Topic :: Software Development :: Quality Assurance",
+]
 # Windows does not supply the IANA database used by zoneinfo for schedules.
 # The TypeScript control plane and OAR runtime require system Node.js >= 24.21.0
 # (MINIMUM_NODE_VERSION); pip cannot install Node.js.
@@ -96,6 +129,7 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 "loopx.control_plane.capabilities" = ["*.ts"]
 "loopx.control_plane.collaboration" = ["*.ts", "*.json"]
 "loopx.control_plane.coordination" = ["*.ts", "*.json"]
+"loopx.control_plane.domain_pack" = ["*.ts"]
 "loopx.control_plane.goals" = ["*.ts"]
 "loopx.control_plane.goals.goal_frontier" = ["*.ts"]
 "loopx.control_plane.handoff" = ["*.ts"]
@@ -104,10 +138,14 @@ exclude = ["loopx.control_plane.oar.node_modules*"]
 "loopx.control_plane.quota" = ["*.ts"]
 "loopx.control_plane.runtime" = ["*.ts"]
 "loopx.control_plane.scheduler" = ["*.ts"]
+"loopx.control_plane.status" = ["*.ts"]
 "loopx.control_plane.todos" = ["*.ts", "*.json"]
 "loopx.control_plane.turn_driver" = ["*.ts"]
+"loopx.control_plane.verify_tree" = ["*.ts"]
 "loopx.control_plane.work_items" = ["*.ts"]
 "*" = ["README.md", "README.zh-CN.md", "docs/*.md", "docs/protocols/*.md"]
+"loopx.canary" = ["module_metric_baseline.json"]
+"loopx.capabilities.reward_memory" = ["OUTBOUND.md", "OUTBOUND.zh-CN.md"]
 "loopx.capabilities.content_ops" = ["templates/*.json", "experiences/*.json"]
 "loopx.capabilities.pr_review_queue" = ["experiences/*/*/*.json", "experiences/*.md"]
 "loopx.capabilities.manager_context" = ["*.ts", "skills/loopx-manager/SKILL.md", "templates/*.md"]
@@ -229,7 +267,7 @@ faulthandler_timeout = 180
 faulthandler_exit_on_timeout = true
 markers = ["stage2c_e2e: real process Stage 2C correctness and recovery acceptance"]
 # Private snapshots and packaging copies are not source tests; optional provider suites have dedicated workflows.
-norecursedirs = [".*", "*.egg", ".local", "build", "dist", "deprecate", "node_modules", "venv", "packages/loopx-ark-turn", "packages/loopx-memt-turn"]
+norecursedirs = [".*", "*.egg", ".local", "build", "dist", "deprecate", "node_modules", "venv", "packages/loopx-memt-turn"]
 
 [tool.coverage.run]
 source = ["loopx"]

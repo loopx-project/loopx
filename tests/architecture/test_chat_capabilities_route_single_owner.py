@@ -47,7 +47,8 @@ DECLARED_WEB_CLIENT_RESTATEMENTS = {
         else {}
     ),
     "apps/workbench/packages/web/src/loopx/lark-bridge.ts": 1,
-    "apps/workbench/packages/daemon/src/adapters/loopx/managed-sessions.ts": 1,
+    "apps/workbench/packages/web/src/loopx/executor-model.ts": 1,
+    "apps/workbench/packages/daemon/src/adapters/loopx/managed-sessions.ts": 2,
 }
 
 

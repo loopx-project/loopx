@@ -4,9 +4,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Set as AbstractSet
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Protocol, TypeAlias, TypeGuard, cast
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
+from .attachments import normalize_local_chat_attachments, validate_chat_turn_envelope
+
+if TYPE_CHECKING:
+    from ..chat_runtime import ChatRuntimeController
 
 LockFileFn: TypeAlias = Callable[..., AbstractContextManager[Path]]
 
@@ -27,6 +31,33 @@ class QueuedTurnAttachmentRecoveryError(ValueError):
 
 class ChatTurnAcceptanceReadError(ValueError):
     """An existing Turn could not be verified for admission or replay."""
+
+
+class ChatTurnPreconditionFailed(ValueError):
+    """A different revision won admission before this message was sent."""
+
+
+def local_turn_input(
+    session: dict[str, object], body: dict[str, object], *, local_controller: ChatRuntimeController | None,
+) -> tuple[str, str | None, list[dict[str, object]]]:
+    """Validate the complete local submission before admission or durable queueing."""
+    validate_chat_turn_envelope(body)
+    if set(body) - {"message", "client_turn_id", "attachments", "delivery", "if_session_updated_at"}:
+        raise ValueError("unknown turn field")
+    if body.get("delivery") not in (None, "queue"):
+        raise ValueError("delivery must be queue when supplied")
+    version = body.get("if_session_updated_at")
+    if "if_session_updated_at" in body and (
+        not isinstance(version, str) or not version.strip() or body.get("delivery") is not None
+        or session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
+        or session.get("steward_context") is not None or session.get("project_context") is not None
+    ):
+        raise ValueError("a turn precondition requires a direct managed member message")
+    message = str(body.get("message") or "").strip()
+    if not message:
+        raise ValueError("message is required")
+    attachments = normalize_local_chat_attachments(session, body.get("attachments"), local_controller=local_controller)
+    return message, version if isinstance(version, str) else None, attachments
 
 
 def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:

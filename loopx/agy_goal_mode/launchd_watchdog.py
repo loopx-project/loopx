@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from ..hosts.agy import launchd_watchdog as _target
 
+__all__ = [name for name in vars(_target) if not name.startswith("_")]
+
 
 def __getattr__(name: str) -> object:
     return getattr(_target, name)

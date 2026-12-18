@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer, type ReactTestRendererJSON, type ReactTestRendererNode } from 'react-test-renderer';
+import { deliveryChecks } from '../../daemon/src/adapters/loopx/goal-progress';
 import { projectSurfaceTrees } from '../../daemon/src/a2ui-verify-tree';
 import { Api, ApiError } from '../src/api';
 import type { ReactTestInstance } from 'react-test-renderer';
@@ -19,6 +20,7 @@ import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/com
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalItemActions } from '../src/components/GoalItemActions';
+import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
 import { IconSparkle } from '../src/components/icons';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
 import { demoData } from '../src/demo/data';
@@ -284,6 +286,16 @@ const typesOf = (surface: A2UISurfaceSpec): string[] => {
   };
   return walk(surface.rootId).filter(type => type !== 'Stack');
 };
+
+test('dispatch counts cannot replace Goal status or Todo progress in a generated layout', () => {
+  const goal = detail({ status: 'completed' });
+  const baseline = synthesizeLocalGoalSurface(goal, 'watch').dataModel;
+  const observed = synthesizeLocalGoalSurface(goal, 'watch', null, { ...baseline,
+    executionTasks: { total: 7, completed: 6, awaitingReview: 0, failed: 1, running: 0, updatedAt: 'now', items: [] },
+  }).dataModel;
+  assert.equal(observed.goal.status, baseline.goal.status);
+  assert.equal(observed.goal.todoProgress, baseline.goal.todoProgress);
+});
 
 test('the default layout is a valid surface for every stage, built only from what the Goal says', () => {
   const expected: Record<GoalSurfaceStage, string[]> = {
@@ -1710,6 +1722,88 @@ function reviewTrees() {
   return JSON.parse(JSON.stringify({ ...stageEnvelope('g', 'review', treeLayout).dataModel, ...trees }));
 }
 
+function nativeTreeWithoutPackInput() {
+  return {
+    schema_version: 'loopx_goal_acceptance_tree_v0', revision: 2, objective: 'Keep recall verifiable',
+    gates: [
+      ...Array.from({ length: 3 }, (_, i) => ({ id: `passed.${i}`, title: `Passed ${i}`, verdict: 'passed' })),
+      { id: 'g.failure', title: 'Recall regression', verdict: 'failed', check_argv: ['verify'],
+        threshold: { operator: '>=', value: 0.99 }, counterexample_ref: 'case-42' },
+      ...Array.from({ length: 5 }, (_, i) => ({ id: `open.${i}`, title: `Open ${i}`, verdict: 'unverified' })),
+    ],
+  };
+}
+
+function overviewModel(acceptanceRead: boolean, withNativeTree: boolean) {
+  return {
+    goal: { id: 'g', title: 'Keep recall verifiable' },
+    deliveryChecks: deliveryChecks([], []),
+    ...projectSurfaceTrees('g', {
+      acceptanceRead,
+      ...(withNativeTree ? { goal_acceptance_contract: { acceptance_tree: nativeTreeWithoutPackInput() } } : {}),
+    }),
+  };
+}
+
+async function renderTreeOverview(model: ReturnType<typeof overviewModel>,
+  readerTree: ReturnType<typeof projectSurfaceTrees>['acceptanceTree'] | null = null) {
+  const overviewGoal: LoopxGoal = {
+    goalId: 'g', title: 'Keep recall verifiable', status: 'active', activationState: 'active',
+    objective: 'Keep recall verifiable', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
+  };
+  const emptyDetail: LoopxGoalDetail = {
+    goalId: 'g', title: 'Keep recall verifiable', activationState: 'active', status: 'active', waitingOn: null,
+    recommendedAction: null, hostTurns: null, channel: null, monitors: [],
+    userTodos: { items: [], total: 0, done: 0, open: 0, complete: true },
+    agentTodos: { items: [], total: 0, done: 0, open: 0, complete: true },
+  };
+  return render(React.createElement(GoalItemActions.Provider, { value: { discuss() {} } },
+    React.createElement(GoalSurfaceOverview, {
+      reader: { goal: overviewGoal, tree: readerTree ?? null, onOpen() {} },
+      detail: emptyDetail, data: model, children: null,
+    })));
+}
+
+test('overview separates a real native tree and reader fallback from absent or unavailable packs', async context => {
+  context.after(unmountAll);
+
+  const projected = overviewModel(true, true);
+  assert.equal(projected.acceptanceTree?.gates.length, 9);
+  assert.equal(projected.verifySummary.packStatus, 'absent');
+  const projectedView = await renderTreeOverview(projected);
+  assert.equal(projectedView.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+  assert.equal(projectedView.root.findAllByProps({ 'data-testid': 'acceptance-empty-unconfigured' }).length, 0);
+  assert.equal(projectedView.root.findAllByProps({ 'data-testid': 'acceptance-empty-unavailable' }).length, 0);
+  assert.ok(!says(projectedView.root).includes(t('loopx.accept.empty.title')));
+  assert.ok(!says(projectedView.root).includes(t('loopx.delivery.criteria')),
+    'an existing tree must not prompt the user to define acceptance criteria again');
+  const absentPack = projectedView.root.findByProps({ 'data-testid': 'delivery-pack-status' });
+  assert.equal(absentPack.props['data-pack-status'], 'absent');
+  assert.ok(says(absentPack).includes(t('loopx.delivery.absent')));
+
+  const fallback = overviewModel(false, true);
+  const { acceptanceTree: readerTree, ...fallbackData } = fallback;
+  assert.ok(readerTree);
+  assert.equal(fallback.verifySummary.packStatus, 'unavailable');
+  const fallbackView = await renderTreeOverview(fallbackData, readerTree);
+  assert.equal(fallbackView.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 1);
+  assert.equal(fallbackView.root.findAllByProps({ 'data-testid': 'acceptance-empty-unconfigured' }).length, 0);
+  assert.equal(fallbackView.root.findAllByProps({ 'data-testid': 'acceptance-empty-unavailable' }).length, 0);
+  const unavailablePack = fallbackView.root.findByProps({ 'data-testid': 'delivery-pack-status' });
+  assert.equal(unavailablePack.props['data-pack-status'], 'unavailable');
+  assert.ok(says(unavailablePack).includes(t('loopx.delivery.unavailable')));
+
+  const unconfigured = await renderTreeOverview(overviewModel(true, false));
+  assert.equal(unconfigured.root.findAllByProps({ 'data-testid': 'acceptance-tree-card' }).length, 0);
+  assert.equal(unconfigured.root.findAllByProps({ 'data-testid': 'acceptance-empty-unconfigured' }).length, 1);
+  assert.equal(unconfigured.root.findAllByProps({ 'data-testid': 'acceptance-empty-unavailable' }).length, 0);
+  assert.ok(says(unconfigured.root).includes(t('loopx.delivery.criteria')));
+
+  const readFailed = await renderTreeOverview(overviewModel(false, false));
+  assert.equal(readFailed.root.findAllByProps({ 'data-testid': 'acceptance-empty-unconfigured' }).length, 0);
+  assert.equal(readFailed.root.findAllByProps({ 'data-testid': 'acceptance-empty-unavailable' }).length, 1);
+});
+
 test('tree components reject forged bindings, write controls and malformed readbacks', () => {
   assert.deepEqual(validateA2UISurface(treeLayout), []);
   for (const [index, fields] of [
@@ -1757,7 +1851,11 @@ test('a ready event replaces the review layout with native ratchet and pack widg
   assert.match(card.props.className, /is-compact/);
   assert.match(card.findByProps({ className: 'curve-ratchet' }).props.d, /^M .* H .* V /);
   assert.equal(card.findAllByType('circle').length, 3);
-  assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-gates' }).findAllByType('li').length, 4);
+  const gateGroups = card.findByProps({ 'data-testid': 'acceptance-tree-gates' });
+  assert.equal(gateGroups.findAllByType('li').length, 7, 'all gates remain reachable through progressive disclosure');
+  assert.equal(card.findByProps({ className: 'acceptance-tree-gates is-priority' }).findAllByType('li').length, 1);
+  assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-passed' }).props.open, false);
+  assert.equal(card.findByProps({ 'data-testid': 'acceptance-tree-passed-gates' }).findAllByType('li').length, 6);
   assert.ok(says(card).includes(t('loopx.accept.tree.badgeAbba')));
   assert.ok(says(card).includes(t('loopx.accept.tree.m1Voided', 1)));
   assert.match(says(card), /Review threshold/);

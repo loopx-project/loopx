@@ -25,12 +25,13 @@ from .steward_turn_common import (
 _GOVERNANCE_CONTRACT_REMINDER = (
     "\nGovernance contract reminder: Settle the pending autonomous replan by returning `result_kind='replan_required'` (or `'wait'` only if required evidence is genuinely unavailable). "
     "Keep each `work_evidence` and `validation_evidence` item <=200 chars (1-8 public-safe items, <=1200 chars total per field) with zero local file paths. "
-    "When `Steward governance replan context` supplies `writeback`: set `agent_vision_json` (JSON string of `goal_vision_replan_contract_v0`) keeping total counted text <=1400 chars (hard cap 1800; keep each `stride_decision` plan/reason/probe field <=60 chars), and omit `vision_unchanged_reason`. "
+    "Use the review's decision_followthrough with the member-specific evidence and deferred IDs below. "
+    "With staged or inline `writeback`, set `agent_vision_json` (JSON string of `goal_vision_replan_contract_v0`) keeping total counted text <=1400 chars (hard cap 1800; keep each `stride_decision` plan/reason/probe field <=60 chars), and omit `vision_unchanged_reason`. "
     "If keeping `current_agent_vision.vision_patch` identical, set `path_delta_mode='unchanged'` and `path_delta.outcome='continue'` (or `'no_change'`); if updating any `vision_patch` field or creating an initial baseline, set `path_delta_mode='material_replan'` and `path_delta.outcome='replan'`. "
-    "Populate `path_delta.evidence_refs` from `review.recent_evidence` (1-3 IDs), `todo_delta` (<=8) using `retain:<todo_id>` for every ID in `review.current_agent_overdue_ready_deferred_todo_ids` first, then verified `open_agent_todos`. If the overdue count exceeds the supplied IDs, return `wait`. When `writeback.stride_control.required_on_periodic_review` is true include `agent_vision.stride_decision` using `stride_control.compact_authoring` (`stride_decision_v3`: string axes + 2-field `next_probe`) or full `stride_control` (`stride_decision_v2`), with exact `reference_context_id` and `reference_obligation_id` from `stride_control` (plus `previous_review` when `previous_decision_ref` is non-null). "
+    "Populate `path_delta.evidence_refs` from `review.recent_evidence` (1-3 IDs), `todo_delta` (<=8) using `retain:<todo_id>` for every ID in `review.current_agent_overdue_ready_deferred_todo_ids` first, then verified `open_agent_todos`. If the overdue count exceeds the supplied IDs, return `wait`. When `writeback.writeback_contract.periodic_review` is offered, answer it once as instructed there. Only an explicit eligible review=false omits the stride. Otherwise when `writeback.stride_control.required_on_periodic_review` is true include `agent_vision.stride_decision` using `stride_control.compact_authoring` (`stride_decision_v3`: string axes + 2-field `next_probe`) or full `stride_control` (`stride_decision_v2`), with exact `reference_context_id` and `reference_obligation_id` from `stride_control` (plus `previous_review` when `previous_decision_ref` is non-null). "
     "For `previous_review`, set `reference_decision_ref` to `review.decision_followthrough.previous_decision.evidence_ref` and populate `evidence_refs` ONLY with delivered `evidence_ref` IDs from `review.recent_evidence`, `review.decision_followthrough.observations`, or `review.decision_followthrough.ordinary_work.evidence` (never cite `previous_decision.evidence_ref`, `history_evidence_ref`, or undelivered IDs). "
     "If `review.decision_followthrough.observations` and `ordinary_work.evidence` are empty, set `adoption='unknown'`, `information_gain='unknown'`, and `goal_gain='unknown'`; if `planned_work` is non-empty and none of your cited `evidence_refs` appear in `planned_work[*].observation_refs` or `ordinary_evidence_refs` (or `execution_and_goal_gain=='unknown'`), set `adoption='unknown'` and `goal_gain='unknown'`. "
-    "The review and writeback excerpts below are bounded. Use the supplied Quota readers for missing details. "
+    "Excerpts are bounded. Use the supplied Quota readers for missing details. "
     "A null current_agent_vision means no active plan. Missing member fields are unknown. "
     "Open Todos may include unclaimed work. Check ownership before retaining a task. "
     "Return only the single typed JSON object without invoking periodic-report CLI commands or inspecting host source code."
@@ -163,7 +164,7 @@ def governance_replan_context(
     actor: Mapping[str, object],
     authority: Mapping[str, object],
 ) -> dict[str, object]:
-    """Project public-safe review/writeback/vision context for text-only Steward replanning."""
+    """Keep member facts alongside the managed or text-only replan contract."""
     from ...cli_runtime import _build_selected_parser
     from ...cli_commands.quota_native_context import read_replan_view
     from ...control_plane.goals.goal_frontier.semantic_history import latest_agent_vision_from_status_payload
@@ -211,6 +212,17 @@ def governance_replan_context(
         return None
 
     payload: dict[str, object] = {}
+    # Keep the derived per-member evidence and deferred IDs. The bound
+    # readers already carry the review history and writeback instructions.
+    task = as_mapping(as_mapping(model_input).get("task_context"))
+    review_read = as_mapping(task.get("autonomous_replan_obligation")).get("context_read")
+    pointers = as_mapping(detail_ref).get("offloaded_pointers")
+    staged = (
+        actor.get("schema_version") == "loopx_managed_session_actor_v0"
+        and isinstance(review_read, str) and bool(review_read) and detail_packet is not None
+        and review_read == detail_packet.get("review") and bool(detail_packet.get("writeback"))
+        and isinstance(pointers, list) and "/autonomous_replan_obligation/replan_context" in pointers
+    )
     if packet is not None:
         review_view = _read_stage("review", packet.get("review"))
         if review_view is not None:
@@ -227,11 +239,11 @@ def governance_replan_context(
                 "objective": core_goal.get("objective") if core_goal is not None else None,
                 "triggers": review_view.get("triggers"),
                 "recent_evidence": recent_evidence,
-                "decision_followthrough": review_view.get("decision_followthrough"),
+                **({} if staged else {"decision_followthrough": review_view.get("decision_followthrough")}),
                 **_review_deferred(review_view, actor.get("agent_id")),
                 **({"todo_meta_goals": review_view["todo_meta_goals"]} if "todo_meta_goals" in review_view else {}),
             }
-        writeback_view = _read_stage("writeback", packet.get("writeback"))
+        writeback_view = None if staged else _read_stage("writeback", packet.get("writeback"))
         if writeback_view is not None:
             payload["writeback"] = {
                 "obligation_id": writeback_view.get("obligation_id"),
@@ -437,14 +449,20 @@ def build_steward_turn_prompt(
     report_context: str,
     steward_actions_state: dict[str, object] | None = None,
     deliver_model_input: Callable[[str, Mapping[str, object], str], str] | None = None,
-    remote_only_sandbox: bool | None = None,
 ) -> str:
     """Assemble the complete model prompt with portfolio context, reminders, and task criteria."""
     from ...control_plane.turn_driver.host_candidate import render_prompt
 
     # Portfolio evidence keeps its original reader and original grant;
     # it is data alongside the signed native work, never a new actor.
-    if governance_work:
+    single_goal_managed = (
+        actor.get("schema_version") == "loopx_managed_session_actor_v0"
+        and not steward_advancement
+    )
+    # Only the text-only Steward needs a reduced governance packet. A managed
+    # agent is asked to read work sources even during an automatic review.
+    # Keep the same checked Core projection, reader and continuity as a Todo.
+    if governance_work and not single_goal_managed:
         from .steward_monitor import governance_turn_prompt_authority
 
         prompt = str(
@@ -465,28 +483,11 @@ def build_steward_turn_prompt(
             )
         ) + report_context
     else:
-        from ...control_plane.turn_driver.ark_ma_turn_host import (
-            ARK_MA_HOST_KIND,
-            ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION,
-        )
-
-        single_goal_managed = (
-            actor.get("schema_version") == "loopx_managed_session_actor_v0"
-            and not steward_advancement
-        )
-        is_ark_ma_host = str(request.get("host") or "") == ARK_MA_HOST_KIND
-        remote_ma_host = (
-            remote_only_sandbox
-            if remote_only_sandbox is not None
-            else is_ark_ma_host
-        )
         prompt = str(
             render_prompt(
                 authority,
-                allow_completion=bool(managed_turn_active or steward_advancement),
+                allow_completion=not governance_work and bool(managed_turn_active or steward_advancement),
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
-                inline_provenance_note=remote_ma_host,
-                detail_read_instruction=ARK_MA_REMOTE_DETAIL_READ_INSTRUCTION if remote_ma_host else None,
             )
         )
         if not single_goal_managed:
@@ -590,6 +591,20 @@ def finalize_steward_execution_response(
             for item in handoffs if isinstance(handoffs, list) else [handoffs]:
                 if not as_mapping(item).get("followup_key"):
                     raise ValueError("delegation follow-through cannot dispatch a fresh request")
+        if handoffs:
+            # Chat publishes after settlement, possibly to multiple recipients.
+            # Keep the original source on this execution only, outside the response.
+            controller = host.controller
+            target = source.get("target_key")
+
+            def handoff_allowed() -> bool:
+                try:
+                    live = require_followup_source(native_agent_todos(controller, actor), monitor_id, actor["agent_id"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    return False
+                return live.get("target_key") == target
+
+            host.handoff_allowed = handoff_allowed
     raw_user_actions = steward_actions_state.get("user_actions")
     typed_user_actions: list[dict[str, str]] = (
         [

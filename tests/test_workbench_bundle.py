@@ -68,6 +68,40 @@ def test_parallel_module_copy_completes_or_removes_partial_staging(tmp_path, mon
     assert (src / "package-0/index.js").read_text() == "package 0\n"
 
 
+def test_release_omits_only_unused_oar_optional_edges_and_cleans_up_on_failure(tmp_path):
+    lock = tmp_path / "package-lock.json"
+    shrinkwrap = tmp_path / "npm-shrinkwrap.json"
+    packages = {
+        "node_modules/@botiverse/oar": {
+            "integrity": "sha512-locked",
+            "dependencies": {"required": "1"},
+            "optionalDependencies": {
+                "@botiverse/bottega": "1",
+                "@earendil-works/pi-ai": "1",
+                "@earendil-works/pi-coding-agent": "1",
+                "future-runtime": "1",
+            },
+        },
+        "node_modules/@cursor/sdk": {"optionalDependencies": {"platform-sdk": "1"}},
+        "packages/other": {"dependencies": {"@earendil-works/pi-ai": "1"}},
+    }
+    original = json.dumps({"packages": packages}, indent=2)
+    lock.write_text(original)
+    with pytest.raises(RuntimeError, match="build failed"):
+        with workbench_bundle.release_dependencies(tmp_path):
+            packages["node_modules/@botiverse/oar"]["optionalDependencies"] = {"future-runtime": "1"}
+            assert json.loads(shrinkwrap.read_text()) == {"packages": packages}
+            assert lock.read_text() == original
+            raise RuntimeError("build failed")
+    assert not shrinkwrap.exists()
+    assert lock.read_text() == original
+
+    shrinkwrap.write_text("existing")
+    with pytest.raises(FileExistsError), workbench_bundle.release_dependencies(tmp_path):
+        pytest.fail("must not replace an existing shrinkwrap")
+    assert shrinkwrap.read_text() == "existing"
+
+
 @pytest.mark.skipif(not shutil.which("npm"), reason="requires npm workspaces")
 def test_upgrade_reuses_verified_workspaces_and_rebuilds_changed_input_or_output(tmp_path):
     source = tmp_path / "source"
@@ -113,7 +147,12 @@ for (const path of ['daemon/dist/index.js', 'daemon/dist/daemon-main.js', 'daemo
             assert (dest / name).read_bytes() == (source / name).read_bytes()
         return dest, message
 
+    # An upgrade must accept the serial source fingerprint from earlier releases.
+    for index in range(75):
+        (daemon / f"input-{index}.ts").write_text(f"// {index}\n")
+    expected = workbench_bundle.digest(source, [source], source=True)
     first, output = stage("first")
+    assert json.loads((first / workbench_bundle.RECEIPT).read_text())["inputs"]["source"] == expected
     assert "built and verified" in output
     second, output = stage("second", first)
     assert "reused and verified" in output
@@ -155,3 +194,43 @@ def test_linked_apps_directory_keeps_external_checkout_untouched(tmp_path):
     assert result.returncode != 0
     assert "local staging directory" in result.stderr
     assert receipt.read_text() == "original checkout receipt"
+
+
+@pytest.mark.skipif(not shutil.which("npm"), reason="requires npm workspaces")
+@pytest.mark.parametrize("existing_ui", [False, True])
+def test_failed_daemon_build_joins_staging_and_preserves_published_ui(tmp_path, monkeypatch, existing_ui):
+    source = SCRIPT.parents[1] / "apps/workbench"
+    manifest = json.loads((source / "package.json").read_text())
+    (tmp_path / "package.json").write_text(json.dumps({
+        "name": "fixture", "private": True, "workspaces": ["packages/*"],
+        "scripts": {"build": manifest["scripts"]["build"]},
+    }))
+    (tmp_path / "scripts").mkdir()
+    shutil.copy(source / "scripts/build-workspaces.mjs", tmp_path / "scripts")
+    for name, package, script in (
+        ("daemon", "@loopx/workbench-daemon", """
+import { writeFileSync } from 'node:fs';
+writeFileSync('attempted', 'yes');
+process.exitCode = 7;
+"""),
+        ("web", "@loopx/workbench-web", """
+import { writeFileSync } from 'node:fs';
+setTimeout(() => writeFileSync('finished', 'yes'), 250);
+"""),
+        ("ext-loopx", "@calli/ext-loopx", "import { writeFileSync } from 'node:fs'; writeFileSync('ran', 'yes')"),
+    ):
+        directory = tmp_path / "packages" / name
+        directory.mkdir(parents=True)
+        (directory / "package.json").write_text(json.dumps({
+            "name": package, "version": "1.0.0", "scripts": {"build": "node build.mjs"},
+        }))
+        (directory / "build.mjs").write_text(script)
+    web = tmp_path / "packages/web"
+    if existing_ui:
+        (web / "dist").mkdir()
+    monkeypatch.setenv("LOOPX_WORKBENCH_RELEASE_BUILD", "1")
+    result = subprocess.run(["npm", "run", "build"], cwd=tmp_path, timeout=30)
+    assert result.returncode != 0
+    assert (tmp_path / "packages/daemon/attempted").is_file()
+    assert (web / "finished").exists() == (sys.platform == "darwin" and not existing_ui)
+    assert not (tmp_path / "packages/ext-loopx/ran").exists()

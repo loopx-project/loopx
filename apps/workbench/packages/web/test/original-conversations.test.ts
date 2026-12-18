@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   OriginalSessionUnavailableError,
   OriginalTaskDeclined,
+  formatManagedOriginalLabel,
   originalConversations, managedSidebarSessions,
   originalHistory,
   probeOriginalConversations,
@@ -11,6 +12,7 @@ import {
   originalTaskTurn,
 } from '../src/loopx/original-conversations.js';
 import { parseLoopxStatus } from '../src/loopx/status.js';
+import { t } from '../src/i18n/index.js';
 
 const session = { session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', agent_id: 'codex',
   goal_instance_id: 'lifetime', channel_id: 'agent.writer', session_mode: 'managed_runtime', status: 'active' };
@@ -20,6 +22,16 @@ const snapshot = { ok: true, schema_version: 'loopx_chat_store_v1', session,
   messages: [{ role: 'user', text: 'Only the selected history', message_id: 'm' }] };
 const target = { goalId: 'goal', agentId: 'writer', instance: 'lifetime', sessionId: 'second', updatedAt: null };
 const signal = new AbortController().signal;
+
+test('managed session labels use friendly executor names and preserve custom member roles', () => {
+  assert.equal(formatManagedOriginalLabel({ agentId: 'antigravity', executorId: 'codex' }),
+    t('loopx.original.managedSessionNamed', 'Codex'));
+  assert.equal(formatManagedOriginalLabel({ agentId: 'release-reviewer', executorId: 'codex' }),
+    'release-reviewer · Codex');
+  assert.equal(formatManagedOriginalLabel({ agentId: 'writer', executorId: 'claude-code' }, [
+    { id: 'claude-code', label: 'Claude Enterprise' },
+  ]), 'writer · Claude Enterprise');
+});
 
 test('original conversations use registered identities independent of host eligibility', () => {
   const row = { id: 'goal', zcode_goal_eligible_agent_ids: ['host'], coordination: { registered_agents: ['writer'] } };
@@ -1296,6 +1308,15 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(listButtons.length, 2);
   await act(async () => { listButtons[0]!.props.onClick(); await flush(); await flush(); });
 
+  // Back navigation stays above the transcript; the collapsed technical drawer stays below it.
+  const reader = ui.root.findByProps({ className: 'goal-files-reader' });
+  const childIndex = (className: string) => reader.children
+    .findIndex(child => typeof child !== 'string' && child.props?.className === className);
+  assert.ok(childIndex('original-session-nav') >= 0);
+  assert.ok(childIndex('original-session-nav') < childIndex('original-messages'));
+  assert.ok(childIndex('original-messages') < childIndex('original-selection'));
+  assert.equal(reader.findByProps({ className: 'original-selection' }).findByType('details').props.open, undefined);
+
   // 2. Trigger delayed advance on sess-one -> controls become busy while in-flight.
   await act(async () => {
     ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
@@ -1305,7 +1326,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, true);
 
   // 3. Click Back and switch to sess-two while sess-one's advance is still pending.
-  const backButton = ui.root.findByProps({ className: 'original-selection' }).findByType('button');
+  const backButton = ui.root.findByProps({ className: 'original-session-nav' }).findByType('button');
   await act(async () => { backButton.props.onClick(); await flush(); await flush(); });
   assert.equal(abortedFirstAdvance, true, 'switching back must abort in-flight sess-one request');
 
@@ -1664,6 +1685,52 @@ test('OriginalConversations handles register validation, server 409, partial lau
   }
 });
 
+test('open the exact registered history in one GET and keep revision polls metadata only', async t => {
+  const row = { ...session, transcript_revision: 'v1' };
+  const reads: (string | null)[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second');
+    assert.equal(init.method ?? 'GET', 'GET');
+    const preference = new Headers(init.headers).get('X-LoopX-Managed-History');
+    reads.push(preference);
+    return Response.json({ ...directory, sessions: [row], ...(preference ? { history: snapshot } : {}) });
+  });
+  const loaded = await readOriginalHistory(target, 'test', signal);
+  assert.deepEqual(loaded?.messages.map(m => m.text), ['Only the selected history']);
+  assert.equal(loaded?.transcriptRevision, 'v1');
+  assert.equal(await readOriginalHistory(target, 'test', signal, loaded?.transcriptRevision), null);
+  assert.deepEqual(reads, ['"lifetime"', null]);
+});
+
+test('reject mismatched inline history without fetching another transcript', async t => {
+  const replies = [
+    { ...directory, sessions: [], history: snapshot },
+    ...[null, { ...snapshot, ok: false }, { ...snapshot, messages: null },
+      ...[{ session_id: 'first' }, { goal_instance_id: 'old' }, { managed_agent_id: 'other' },
+        { status: 'closed' }, { channel_id: 'manager' }, { goal_id: 'other' }].map(change =>
+        ({ ...snapshot, session: { ...session, ...change } })),
+    ].map(history => ({ ...directory, sessions: [session], history })),
+  ];
+  for (const reply of replies) {
+    const read = t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
+    await assert.rejects(originalHistory(target, 'test', signal), OriginalSessionUnavailableError);
+    assert.equal(read.mock.callCount(), 1);
+    read.mock.restore();
+  }
+});
+
+test('an explicit executor or subscription requires a separate binding check before history', async t => {
+  const headers: (string | null)[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    headers.push(new Headers(init.headers).get('X-LoopX-Managed-History'));
+    return Response.json(directory);
+  });
+  for (const binding of [{ executorId: 'other' }, { subscriptionSlot: 'other' }]) {
+    await assert.rejects(originalHistory({ ...target, ...binding }, 'test', signal), OriginalSessionUnavailableError);
+  }
+  assert.deepEqual(headers, [null, null]);
+});
+
 test('the sidebar projects only verified unrepresented receivers and reads no transcripts', async t => {
   const requests: string[] = [];
   const index = { ...directory, sessions: [
@@ -1711,4 +1778,130 @@ test('an explicit original cannot drift to the sole remaining agent', async ctx 
   const select = ui.root.findByProps({ 'aria-pressed': false });
   await act(async () => select.props.onClick());
   assert.ok(reads.some(url => url.includes('managed_agent_id=editor')));
+});
+
+test('an owner sees a verified receiver before the board or an unrelated Goal settles', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const requests: string[] = [];
+  const scope = (id: string) => ({ id, display_name: 'Drafts', registry_member: true, activation_state: 'active' });
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push(url);
+    assert.equal(init.method ?? 'GET', 'GET');
+    if (url.endsWith('?view=workspace-directory')) return Response.json({
+      ok: true, schema_version: 'loopx_workspace_directory_v1',
+      goals: [scope('slow'), scope('goal'), { ...scope('deleted'), registry_member: false },
+        { ...scope('linked'), source_access: { read_only: true } }, { ...scope('stopped'), activation_state: 'stopped' }],
+    });
+    if (url.includes('goal_id=slow')) return new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    if (url.includes('managed_agent_id=writer')) return Response.json(directory);
+    if (url.includes('managed_agent_id=removed')) return new Response(null, { status: 409 });
+    return Response.json({ ...directory, sessions: [
+      { ...session, managed_agent_id: 'removed', channel_id: 'agent.removed' }, session,
+    ] });
+  });
+  const board = parseLoopxStatus({ run_history: { goals: [{ id: 'goal', coordination: { registered_agents: [] } }] } });
+  function List({ token, loaded }: { token?: string; loaded?: boolean }) {
+    const originals = useManagedSidebar(token, loaded ? board.goals : undefined, []);
+    return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
+  }
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(List)); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(requests.length, 0);
+  await act(async () => ui.update(React.createElement(List, { token: 'owner' })));
+  assert.deepEqual(ui.root.findByType('ol').children, ['second']);
+  assert.ok(requests.every(url => !/(deleted|linked|stopped|session_id=)/.test(url)));
+  await act(async () => ui.update(React.createElement(List, { token: 'owner', loaded: true })));
+  assert.deepEqual(ui.root.findByType('ol').children, []);
+  await act(async () => ui.update(React.createElement(List)));
+  assert.deepEqual(ui.root.findByType('ol').children, []);
+});
+
+test('a slow member cannot erase a verified sibling or publish after a change of owner', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const members = ['writer', 'reader', 'editor'];
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: members } },
+  ] } });
+  const sessions = members.map(id => ({
+    ...session, session_id: id, managed_agent_id: id, channel_id: 'agent.' + id,
+  }));
+  let deadline!: AbortController;
+  ctx.mock.method(AbortSignal, 'timeout', () => (deadline = new AbortController()).signal);
+  let late!: () => void;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const member = new URL(url, 'http://localhost').searchParams.get('managed_agent_id');
+    const owner = new Headers(init.headers).get('Authorization');
+    if (owner === 'Bearer other') return Response.json({ ...directory, sessions: [] });
+    if (!member) return Response.json({ ...directory, sessions });
+    if (member === 'reader') return new Promise<Response>((_, reject) =>
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    const reply = () => Response.json({ ...directory, managed_agent_id: member,
+      sessions: sessions.filter(row => row.managed_agent_id === member) });
+    if (member === 'editor' && owner === 'Bearer next') {
+      return new Promise<Response>(resolve => { late = () => resolve(reply()); });
+    }
+    return reply();
+  });
+  function List({ token }: { token: string }) {
+    const originals = useManagedSidebar(token, goals, []);
+    return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
+  }
+  const render = (token: string) => React.createElement(List, { token });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render('owner')); });
+  ctx.after(() => act(() => ui.unmount()));
+  const rows = () => ui.root.findByType('ol').children;
+  assert.deepEqual(rows(), ['writer']);
+  await act(async () => deadline.abort());
+  assert.deepEqual(rows(), ['writer', 'editor']);
+  await act(async () => ui.update(render('next')));
+  await act(async () => deadline.abort());
+  assert.deepEqual(rows(), ['writer']);
+  await act(async () => ui.update(render('other')));
+  await act(async () => late());
+  assert.deepEqual(rows(), []);
+});
+
+test('a verified executor may retry only an unsupported tail on an older Core', async t => {
+  const receiver = { ...target, executorId: 'codex' };
+  const registration = '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second';
+  const detail = '/api/loopx/api/chat/sessions/second';
+  const tail = detail + '?message_limit=20&message_order=tail';
+  const reads: string[] = [];
+  let status = 400;
+  let changed = false;
+  let cancel = false;
+  const deadline = new AbortController();
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.signal, deadline.signal);
+    assert.equal(init.priority, 'high');
+    assert.equal(new Headers(init.headers).has('X-LoopX-Managed-History'), false);
+    reads.push(url);
+    if (url === registration) return Response.json(directory);
+    if (url === detail) return Response.json(changed ? { ...snapshot, session: { ...session, agent_id: 'other' } } : snapshot);
+    if (cancel) deadline.abort();
+    return new Response(null, { status });
+  });
+  const read = (cursor?: string) => readOriginalHistory(receiver, 'test', deadline.signal, null, undefined, { limit: 20, cursor });
+  assert.deepEqual((await read())?.messages.map(message => message.text), ['Only the selected history']);
+  assert.deepEqual(reads.splice(0), [registration, tail, detail]);
+  changed = true;
+  await assert.rejects(read(), OriginalSessionUnavailableError);
+  assert.deepEqual(reads.splice(0), [registration, tail, detail]);
+  await assert.rejects(read('earlier'), { status: 400 });
+  assert.deepEqual(reads.splice(0), [registration, tail + '&message_cursor=earlier']);
+  for (status of [401, 403, 404, 409, 503]) {
+    await assert.rejects(read(), { status });
+    assert.deepEqual(reads.splice(0), [registration, tail]);
+  }
+  cancel = true;
+  status = 400;
+  await assert.rejects(read(), { status });
+  assert.deepEqual(reads.splice(0), [registration, tail]);
 });

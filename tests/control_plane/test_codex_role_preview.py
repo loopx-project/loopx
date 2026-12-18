@@ -114,7 +114,8 @@ elif prompt.startswith(("Worker return:", "Correct the original Turn receipt."))
         packet = json.loads(prompt.rsplit("\n", 1)[1])
         assert Path(packet["artifacts"][0]).read_text(encoding="utf-8") == __EXPECTED__
         Path(__CONTROLLER_SCHEMA_DIR__, "assessment.json").write_text(json.dumps(schema))
-        assert "Use validated_completion when" in prompt
+        assert "validated_completion requires all selected Todo requirements met" in prompt
+        assert "validated_progress with remaining check or iteration in next_action" in prompt
         assert "prior_assumption" in prompt and "observed_reality" in prompt
         fields = fields["anyOf"][0]
     final = {key: "" for key in fields["properties"]}
@@ -146,7 +147,7 @@ else:
     Path(__TURN_KEY__).write_text(turn_key)
     assert "You are the Controller" in prompt
     assert "Execute exactly one bounded LoopX Turn" not in prompt
-    assert "Use validated_completion when" not in prompt
+    assert "validated_completion requires" not in prompt
     schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_bytes())
     Path(__CONTROLLER_SCHEMA_DIR__, "initial.json").write_text(json.dumps(schema))
     result = {"instruction": "Prepare the artifact in the shared workspace.", "result": None}
@@ -723,6 +724,15 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
     def run(instance, context, *extra, resume_key=None):
         return smoke["_run_cli"](arguments(instance, context, *extra, resume_key=resume_key))
 
+    if not recover_first:
+        preview = arguments("initial-role-pair", "fresh", "--codex-controller-input")
+        preview.remove("--execute")
+        code, plan = smoke["_run_cli"](preview)
+        assert code == 0 and plan["status"] == "preview", plan
+        assert not list((runtime / "goals" / goal / "turns").glob("*.json"))
+        assert smoke["_quota_spend_count"](runtime) == 0
+        assert not list(probe.iterdir())
+
     if recover_first:
         from loopx.control_plane.turn_driver import codex_roles
 
@@ -764,6 +774,10 @@ def test_new_turn_continues_only_the_latest_pair_from_the_original_goal_creation
     different_creation["goals"][0]["creation_operation_id"] = "goal-create:replacement"
     registry.write_text(json.dumps(different_creation))
     try:
+        preview = arguments("changed-role-creation", "fresh", "--codex-controller-input")
+        preview.remove("--execute")
+        code, rejected = smoke["_run_cli"](preview)
+        assert code == 1 and "requires the original canonical Goal creation" in rejected["error"]
         code, creation_changed = run("changed-role-creation", "resume", *continuation)
         assert code == 1 and "requires the original canonical Goal creation" in creation_changed["error"]
         assert activity.read_bytes() == before and smoke["_quota_spend_count"](runtime) == 1

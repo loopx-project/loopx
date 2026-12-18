@@ -18,6 +18,7 @@ from ..goals.goal_frontier.semantic_history import (
     latest_autonomous_replan_ack_from_status_payload,
 )
 from ..goals.goal_vision_read_model import parse_vision_todo_delta_entries
+from ..runtime.run_context_retention import goal_semantic_history_from_runs
 from ..status.autonomous_replan_projection import (
     AUTONOMOUS_RUN_HISTORY_NEUTRAL_CLASSIFICATIONS,
     autonomous_replan_obligation_from_runs,
@@ -334,6 +335,7 @@ def _build_writeback_projection_context(
                     **(registry_goal or {}),
                     "id": goal_id,
                     "latest_runs": owned_history,
+                    "semantic_history": goal_semantic_history_from_runs(owned_history),
                 }
             ]
         },
@@ -453,10 +455,12 @@ def qualify_replan_writeback(
     raw_user_todos = todo_projection.get("user_todos")
     raw_agent_todos = todo_projection.get("agent_todos")
     backlog_hygiene_out: dict[str, Any] = {}
+    bound_work_todo_id = settlement_todo_id if guard_scoped and guard_semantic_replan_obligation_id else None
     user_todos, agent_todos, agent_todo_source_items = select_quota_todo_summaries_with_terminal(
         raw_user_todos,
         raw_agent_todos,
         agent_identity=agent_identity,
+        bound_work_todo_id=bound_work_todo_id,
         consume_backlog_hygiene=True,
         backlog_hygiene_out=backlog_hygiene_out,
     )
@@ -585,6 +589,8 @@ def qualify_replan_writeback(
         progress_observation=progress_observation,
         agent_vision=agent_vision,
         history_runs=newest_first_runs,
+        bound_work_todo_id=bound_work_todo_id,
+        runnable_bound_todo_id=(agent_todos or {}).get("runnable_bound_todo_id"),
         recovering_writeback_path=recovering_writeback_path,
         open_runnable_advancement_count=todo_scoped_runnable_advancement_count(
             agent_todos, agent_id=safe_agent_id,
@@ -844,6 +850,8 @@ def qualify_refresh_replan_writeback(
         replan_source_route=replan_source_route, replan_explore_reader=replan_explore_reader,
         goal_ref=goal_ref,
     )
+    if (agent_vision or {}).get("periodic_review") is not None and not (semantic_delta or {}).get("periodic_review"):
+        raise ValueError("periodic_review must match a qualified periodic work receipt")
     if recorded_stride_meta_goal({"agent_vision": agent_vision}) is not None and (
         not semantic_delta or "fresh_vision_path_outcome" not in semantic_delta.get("satisfying_outcomes", [])
     ):

@@ -1032,3 +1032,216 @@ def test_transient_reaction_delete_failure_persists_cleanup_pending_and_recovers
     assert steering.reconcile_pending_managed_inbox_deliveries(
         service.controller, session=session, runner=runner
     ) == []
+
+
+def test_managed_turn_admit_allows_inbox_steer_only_for_active_inbox_mention_turn(tmp_path: Path) -> None:
+    from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+    valid_client_turn_id = "inbox." + ("a" * 64)
+    valid_session_id = "0" * 32
+    session = {
+        "session_id": valid_session_id,
+        "goal_id": "goal-demo",
+        "managed_agent_id": "agent-demo",
+        "managed_workspace_path": str(workspace),
+        "agent_id": "pi",
+        "adapter_kind": "oar_runtime",
+        "executor_endpoint_id": "pi",
+        "session_mode": "managed_runtime",
+        "channel_id": "agent.agent-demo",
+        "status": "busy",
+        "active_turn_id": "turn-active-inbox",
+        "continue_goal": True,
+    }
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "goal-demo",
+        "goal_instance_id": None,
+        "session_id": valid_session_id,
+        "agent_id": "agent-demo",
+        "workspace_path": str(workspace),
+    }
+    request = {
+        "operation": "native_turn",
+        "host": "oar",
+        "actor": actor,
+        "turn_instance_id": "managed-session.inbox-steer",
+        "todo_id": None,
+        "work_kind": "native_turn",
+        "validation_command": None,
+    }
+    goal = {
+        "goal_id": "goal-demo",
+        "goal_instance_id": None,
+        "workspace_path": str(workspace),
+        "registered_agents": ["agent-demo"],
+    }
+    active_inbox_turn = {
+        "turn_id": "turn-active-inbox",
+        "session_id": valid_session_id,
+        "status": "running",
+        "origin": "lark",
+        "client_turn_id": valid_client_turn_id,
+        "loopx_request": None,
+    }
+
+    admitted = ChatConversationBindings._core(
+        "collaboration.session.managed_turn.admit",
+        {
+            "session": session,
+            "request": request,
+            "turn": active_inbox_turn,
+            "goal": goal,
+            "goal_active": True,
+            "monitor_todo": None,
+            "queued_turn_count": 0,
+        },
+    )
+    assert admitted["actor"]["agent_id"] == "agent-demo"
+
+    # Fail closed when turn is omitted, non-inbox, non-running, wrong instance id, or not enrolled.
+    negative_cases = [
+        (session, request, None),
+        (session, request, {**active_inbox_turn, "client_turn_id": "inbox.not-a-sha256"}),
+        (session, request, {**active_inbox_turn, "origin": "web"}),
+        (session, request, {**active_inbox_turn, "status": "completed"}),
+        (session, request, {**active_inbox_turn, "turn_id": "turn-other"}),
+        (session, request, {**active_inbox_turn, "session_id": "3" * 32}),
+        (session, {**request, "turn_instance_id": "managed-session.advancement"}, active_inbox_turn),
+        ({**session, "continue_goal": False}, request, active_inbox_turn),
+    ]
+    for neg_session, neg_request, neg_turn in negative_cases:
+        with pytest.raises(ValueError, match="busy or no longer owns this Turn"):
+            ChatConversationBindings._core(
+                "collaboration.session.managed_turn.admit",
+                {
+                    "session": neg_session,
+                    "request": neg_request,
+                    "turn": neg_turn,
+                    "goal": goal,
+                    "goal_active": True,
+                    "monitor_todo": None,
+                    "queued_turn_count": 0,
+                },
+            )
+
+
+def test_steer_running_inbox_passes_active_inbox_turn_to_admit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    project.mkdir(parents=True)
+    runtime.mkdir(parents=True)
+    collector, inbox_a, _inbox_b, _inbox_ro = _write_multi_route_collector(project)
+    now = datetime.now(timezone.utc)
+    started = now - timedelta(seconds=60)
+    fresh_ms = int((now - timedelta(seconds=10)).timestamp() * 1000)
+    ingest_lark_event_inbox(
+        project=project,
+        config_path=inbox_a,
+        events=[
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": "evt_follow_up_1",
+                "message_id": "om_follow_up_during_inbox_turn",
+                "route_key": "group_a",
+                "chat_type": "group",
+                "thread_id": "omt_follow_1",
+                "sender_type": "user",
+                "content": "@Context Bot follow up while active inbox turn runs",
+                "mentions": [{"name": "Context Bot", "id": {"open_id": "cli_test"}}],
+            }
+        ],
+        live_received_at_ms=fresh_ms,
+        execute=True,
+    )
+    active_turn = {
+        "turn_id": "turn-inbox-1",
+        "session_id": "sess-inbox-follow",
+        "status": "running",
+        "origin": "lark",
+        "client_turn_id": "inbox." + ("b" * 64),
+        "started_at": started.isoformat().replace("+00:00", "Z"),
+        "upstream_turn_id": "oar:sesn-1:sevt-1",
+        "loopx_request": None,
+    }
+    session = {
+        "session_id": "sess-inbox-follow",
+        "goal_id": "g1",
+        "managed_agent_id": "agent-1",
+        "adapter_kind": "oar_runtime",
+        "active_turn_id": "turn-inbox-1",
+        "continue_goal": True,
+        "continuation_reply_routes": ["group_a"],
+    }
+    admit_calls: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    enqueued: list[dict[str, Any]] = []
+    runner = _FakeLarkRunner()
+
+    class _FakeStore:
+        def load_session(self, sid: str) -> dict[str, Any]:
+            return dict(session)
+
+        def turn_for_client(self, sid: str, cid: str) -> None:
+            return None
+
+        def steering_receipt(self, sid: str, cid: str) -> None:
+            return None
+
+        def load_turn(self, sid: str, tid: str) -> dict[str, Any] | None:
+            return active_turn if tid == "turn-inbox-1" else None
+
+    class _FakeController:
+        def __init__(self) -> None:
+            self.store = _FakeStore()
+            self.runtime_root = runtime
+            self.adapters = {
+                session["session_id"]: type(
+                    "_QueueOnlyAdapter",
+                    (),
+                    {"capabilities": staticmethod(lambda: {"steering": False})},
+                )()
+            }
+
+        def enqueue_turn(self, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+            row = {"turn_id": "turn-inbox-2", "status": "queued", **kwargs}
+            enqueued.append(row)
+            return row, True
+
+    class _FakeService:
+        def __init__(self) -> None:
+            self.controller = _FakeController()
+            self.store = self.controller.store
+
+        def _request(self, sid: str, agent_id: str, op_id: str) -> dict[str, Any]:
+            return {"operation": "native_turn", "turn_instance_id": f"managed-session.{op_id}", "actor": {"session_id": sid, "agent_id": agent_id}}
+
+        def admit(self, req: dict[str, Any], *, turn: dict[str, Any] | None = None) -> dict[str, Any]:
+            admit_calls.append((req, turn))
+            assert turn is active_turn
+            return {"ok": True}
+
+    monkeypatch.setattr(steering, "native_goal_source", lambda _c, _g: (tmp_path / "reg.json", runtime))
+    monkeypatch.setattr(
+        steering,
+        "resolve_goal_project_route",
+        lambda **_kw: (
+            {"control_plane": {"lark_event_inbox": {"enabled": True, "config_path": str(collector)}}},
+            project,
+            None,
+        ),
+    )
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
+
+    observations: dict[str, Any] = {}
+    steering.steer_running_inbox(_FakeService(), session, active_turn, observations, runner=runner)
+    assert len(admit_calls) == 1
+    assert admit_calls[0][1] is active_turn
+    assert len(enqueued) == 1
+    assert "om_follow_up_during_inbox_turn" in enqueued[0]["message"]
+    assert any("已加入当前会话队列" in r["text"] for r in runner.sent_replies)

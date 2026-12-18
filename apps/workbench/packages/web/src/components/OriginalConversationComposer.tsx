@@ -5,6 +5,7 @@ import { Lightbox } from './Lightbox';
 import { IconClose, IconImage } from './icons';
 import {
   originalHistory,
+  readOriginalHistory,
   OriginalSteerRefused,
   steerOriginalTurn,
   type OriginalConversation,
@@ -60,6 +61,7 @@ export function OriginalConversationComposer({
   activeTurn = null,
   messageReadOnly = false,
   imagesEnabled = false,
+  steeringImages = imagesEnabled,
   onHistory,
   onTurnStarted,
   onSteered,
@@ -70,6 +72,7 @@ export function OriginalConversationComposer({
   activeTurn?: ManagerActiveTurn | null;
   messageReadOnly?: boolean;
   imagesEnabled?: boolean;
+  steeringImages?: boolean;
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
   onSteered?: (turnId: string, update: SteeringUpdate) => void;
@@ -84,6 +87,8 @@ export function OriginalConversationComposer({
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
   const [images, setImages] = useState<ChatImage[]>([]);
+  const [pasteBlocked, setPasteBlocked] = useState(false);
+  useEffect(() => setPasteBlocked(false), [imagesEnabled]);
   const [preparing, setPreparing] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const [storageFailed, setStorageFailed] = useState(false);
@@ -106,13 +111,20 @@ export function OriginalConversationComposer({
 
   const accepted = Boolean(retry?.turnId);
   const steeringActive = Boolean(retry ? retry.steerTarget : activeTurn);
-  const canPick = imagesEnabled && (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed;
+  const canEditImages = (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed && !preparing;
+  const canPick = imagesEnabled && canEditImages;
   const missingImages = Boolean(retry?.imageKey && !images.length && !accepted);
-  const disabled = busy || storageFailed || preparing || missingImages
+  // A fresh image turn can be supported without a live image-steering channel.
+  // Keep its preview local until the user can submit the complete message.
+  const unsupportedSteer = !steeringImages && images.length > 0 && steeringActive && !accepted;
+  const waitForImages = imagesEnabled && unsupportedSteer && !retry;
+  const showSteer = steeringActive && !unsupportedSteer;
+  const disabled = busy || storageFailed || preparing || missingImages || unsupportedSteer
     || (!accepted && !draft.trim() && !images.length) || (images.length > 0 && !imagesEnabled);
 
   async function pick(files: File[]) {
-    if (!canPick || preparing || !files.length) return;
+    if (!canPick || !files.length) return;
+    setPasteBlocked(false);
     if (images.length + files.length > 4) return setError(t('composer.maxImages', 4));
     setError(null);
     setPreparing(true);
@@ -134,6 +146,7 @@ export function OriginalConversationComposer({
     sessionStorage.removeItem(storageKey);
     setRetry(null);
     setImages([]);
+    setPasteBlocked(false);
     setDraft('');
     setError(null);
   }
@@ -141,6 +154,7 @@ export function OriginalConversationComposer({
   async function submit() {
     const message = draft.trim();
     if (disabled || controller.current) return;
+    setPasteBlocked(false);
     const action = new AbortController();
     controller.current = action;
     setBusy(true);
@@ -164,8 +178,12 @@ export function OriginalConversationComposer({
         return;
       }
 
-      await originalHistory(target, token, action.signal);
+      const fresh = await readOriginalHistory(target, token, action.signal);
       if (action.signal.aborted) return;
+      if (images.length && !retry && (!fresh?.imagesEnabled || fresh.activeTurn)) {
+        setError(t(fresh?.imagesEnabled ? 'loopx.original.waitForImages' : 'loopx.original.imagesUnavailable'));
+        return;
+      }
       setRetry(attempt);
       sessionStorage.setItem(storageKey, JSON.stringify(attempt));
       const streamPath = (turnId: string) =>
@@ -218,38 +236,57 @@ export function OriginalConversationComposer({
     }
   }
 
-  return <form className="original-composer" data-original-composer-mode={steeringActive ? 'steer' : 'send'} onSubmit={e => { e.preventDefault(); return submit(); }}>
+  return <form className="original-composer" data-original-composer-mode={showSteer ? 'steer' : 'send'} onSubmit={e => { e.preventDefault(); return submit(); }}>
+    <ConversationImages images={images} remove={index => {
+      if (canEditImages) {
+        setImages(prev => prev.filter((_, i) => i !== index));
+        setError(null);
+      }
+    }} />
+    {(!imagesEnabled || (unsupportedSteer && retry)) && images.length > 0 &&
+      <p role="status" className="original-steer-notice">{t('loopx.original.imagesUnavailable')}</p>}
     {imagesEnabled && <>
-      <ConversationImages images={images} remove={index => {
-        if (canPick && !preparing) setImages(prev => prev.filter((_, i) => i !== index));
-      }} />
       <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
-      <button type="button" className="icon-btn" disabled={!canPick || preparing || images.length >= 4}
-        aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
-        onClick={() => picker.current?.click()}><IconImage size={20} /></button>
     </>}
-    <textarea
-      onPaste={event => {
-        const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
-        if (!files.length) return;
-        event.preventDefault();
-        if (canPick) return pick(files);
-        setError(t('composer.imageFailed'));
-      }}
-      aria-label={t('loopx.original.message')}
-      placeholder={steeringActive ? t('loopx.original.steerPlaceholder') : t('loopx.original.message')}
-      value={draft}
-      readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
-      onChange={e => { setDraft(e.target.value); setSteeredNotice(null); }}
-    />
-    <button type="submit" className="ghost" disabled={disabled}>
-      {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : steeringActive ? t('loopx.original.steer')
-        : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send')}
-    </button>
-    {retry && !busy && !accepted && <button type="button" className="ghost" onClick={forgetAttempt}>
-      {t('loopx.original.discardAttempt')}
-    </button>}
+    <div className="original-composer-pill">
+      {imagesEnabled && <button type="button" className="icon-btn original-composer-image" disabled={!canPick || images.length >= 4}
+        aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
+        onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
+      <textarea
+        rows={1}
+        onPaste={event => {
+          const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+          if (!files.length) return;
+          event.preventDefault();
+          if (imagesEnabled && preparing) return setPasteBlocked(true);
+          if (retry && !canPick) return;
+          const text = event.clipboardData.getData?.('text/plain');
+          if (text && !retry) {
+            const area = event.currentTarget;
+            area.setRangeText(text, area.selectionStart, area.selectionEnd, 'end');
+            setDraft(area.value);
+          }
+          if (canPick) return pick(files);
+          setPasteBlocked(true);
+        }}
+        aria-label={t('loopx.original.message')}
+        placeholder={showSteer ? t('loopx.original.steerPlaceholder') : t('loopx.original.message')}
+        value={draft}
+        readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
+        onChange={e => { setDraft(e.target.value); setPasteBlocked(false); setSteeredNotice(null); }}
+      />
+      <button type="submit" className={`${messageReadOnly ? 'ghost' : 'primary'} original-composer-submit`} disabled={disabled}>
+        {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : showSteer ? t('loopx.original.steer')
+          : messageReadOnly ? t('loopx.original.askReadOnly') : t('common.send')}
+      </button>
+      {retry && !busy && !accepted && <button type="button" className="ghost original-composer-discard" onClick={forgetAttempt}>
+        {t('loopx.original.discardAttempt')}
+      </button>}
+    </div>
+    {waitForImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.waitForImages')}</p>}
+    {pasteBlocked && !imagesEnabled && <p role="alert" className="goal-failure">{t('loopx.original.pasteUnavailable')}</p>}
+    {pasteBlocked && imagesEnabled && <p role="status" className="original-steer-notice">{t('loopx.original.pasteAgain')}</p>}
     {missingImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.reselectImages')}</p>}
     {steeredNotice && steeredNotice === activeTurn?.turnId && !error && <p role="status" className="original-steer-notice">{t('loopx.original.steerSent')}</p>}
     {(error || storageFailed) && <p role="alert" className="goal-failure">{error || t('loopx.original.sendError')}</p>}

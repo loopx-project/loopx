@@ -19,9 +19,10 @@ Common environment variables:
   LOOPX_INSTALL_SKILL=0            Skip packaged workflow skills.
   LOOPX_SKILLS_DIR=/path           Install workflow skills into this host-native root.
   LOOPX_SKILL_DEDUPE_OTHER_ROOT=1  Retire managed LoopX skill copies from the alternate well-known root.
-  LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (ark-managed-agent).
+  LOOPX_ENTRY_HOST_SURFACE=...     Bind generated $loopx to an exact host (deepseek-harness-native, agy, antigravity-app).
   LOOPX_INSTALL_SLASH_COMMANDS=0   Skip Codex, Claude, OpenCode, and Antigravity command skills.
   LOOPX_INSTALL_OPENCODE=0         Install the OpenCode goal bridge surface.
+  LOOPX_INSTALL_WORKBENCH=0       Skip the optional Workbench build for a CLI-only source install.
   LOOPX_INSTALL_DESKTOP_APP=auto   Keep bundled macOS Apps, install/update thin Apps (1=force thin build, 0=skip).
   LOOPX_DESKTOP_APP_DIR=/path      Destination directory for LoopX.app (default: /Applications or ~/Applications).
   CODEX_HOME=/path                 Override the Codex home directory.'
@@ -62,10 +63,14 @@ if [[ "${LOOPX_SKILLS_DIR+x}" == "x" ]]; then
 fi
 skills_dir="${LOOPX_SKILLS_DIR:-$codex_home/skills}"
 entry_host_surface="${LOOPX_ENTRY_HOST_SURFACE:-}"
-if [[ -n "$entry_host_surface" && "$entry_host_surface" != "ark-managed-agent" ]]; then
-  echo "loopx installer error: unsupported LOOPX_ENTRY_HOST_SURFACE: $entry_host_surface" >&2
-  exit 2
-fi
+case "$entry_host_surface" in
+  ""|deepseek-harness-native|agy|antigravity-app)
+    ;;
+  *)
+    echo "loopx installer error: unsupported LOOPX_ENTRY_HOST_SURFACE: $entry_host_surface" >&2
+    exit 2
+    ;;
+esac
 man_root="${LOOPX_MAN_ROOT:-$HOME/.local/share/man}"
 man_dir="${LOOPX_MAN_DIR:-$man_root/man1}"
 install_skill="${LOOPX_INSTALL_SKILL:-1}"
@@ -912,7 +917,8 @@ find "$release_tmp" -name __pycache__ -type d -prune -exec rm -rf {} +
 find "$release_tmp" -name '*.pyc' -type f -delete
 # Source installs build the shipped Workbench in staging, before switching the CLI.
 # Published runtime artifacts have their own prebuilt delivery contract.
-if [[ "${LOOPX_PREBUILT_RUNTIME:-0}" != "1" && ! -L "$release_tmp/apps" && ! -L "$release_tmp/apps/workbench"
+if [[ "${LOOPX_INSTALL_WORKBENCH:-1}" != "0" && "${LOOPX_PREBUILT_RUNTIME:-0}" != "1"
+      && ! -L "$release_tmp/apps" && ! -L "$release_tmp/apps/workbench"
       && -f "$release_tmp/apps/workbench/package-lock.json" ]]; then
   workbench_args=("$release_tmp/apps/workbench")
   if [[ -n "${previous_release:-}" ]]; then

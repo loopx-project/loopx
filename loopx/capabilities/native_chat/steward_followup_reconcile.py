@@ -4,8 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from ...control_plane.turn_driver.host_failure import PRE_DISPATCH_RE_RAISED_LAUNCH_CODES
 from ...control_plane.turn_driver.transaction import LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+
+if TYPE_CHECKING:
+    from .steward_monitor_turns import StewardControllerProtocol
 
 TURN_DELIVERY_EFFECT_FIELDS = ("state_written", "quota_spent", "scheduler_acknowledged")
 
@@ -19,6 +24,8 @@ def has_steward_delivery_output(turn: Mapping[str, object]) -> bool:
     return isinstance(resp, Mapping) and bool(
         resp.get("steward_owner_report_queued")
         or resp.get("context_handoff")
+        or resp.get("context_handoff_receipt")
+        or resp.get("context_handoff_receipts")
         or resp.get("steward_user_action_receipts")
     )
 
@@ -62,10 +69,51 @@ def classify_native_payload_effects(payload: object) -> str:
     return "unknown"
 
 
+def followup_interruption_code(turn: Mapping[str, object]) -> str | None:
+    """Return only adapter codes with an existing native interruption contract."""
+    if turn.get("error_code") == "server_restarted":
+        return "server_restarted"
+    response = turn.get("response")
+    native = response.get("native_loopx") if isinstance(response, Mapping) else None
+    code = native.get("error_code") if isinstance(native, Mapping) else None
+    return code if isinstance(code, str) and code in PRE_DISPATCH_RE_RAISED_LAUNCH_CODES else None
+
+
+def _matches_interrupted_attempt(
+    turn: Mapping[str, object], actor: Mapping[str, object], instance: str, todo_id: str | None,
+) -> bool:
+    request = turn.get("loopx_request")
+    if (not todo_id or turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True
+            or not actor.get("session_id") or turn.get("session_id") != actor["session_id"]
+            or not isinstance(request, Mapping) or request.get("actor") != actor
+            or request.get("turn_instance_id") != instance or request.get("todo_id") != todo_id
+            or request.get("work_kind") != "native_turn"):
+        return False
+    response = turn.get("response")
+    if turn.get("error_code") == "server_restarted":
+        return turn.get("status") == "failed" and response is None
+    native = response.get("native_loopx") if isinstance(response, Mapping) else None
+    effects = native.get("effects") if isinstance(native, Mapping) else None
+    return (
+        turn.get("status") == "completed" and turn.get("error_code") is None
+        and turn.get("upstream_turn_id") is None and turn.get("delta_count") == 0
+        and isinstance(native, Mapping) and native.get("ok") is False
+        and native.get("schema_version") == LOOPX_TURN_EXECUTION_SCHEMA_VERSION
+        and native.get("mode") == "run_once" and native.get("effects_scope") == "current_invocation"
+        and native.get("receipt") is None and native.get("agent_selection") is None
+        and isinstance(native.get("resume_turn_key"), str) and bool(native["resume_turn_key"])
+        and isinstance(effects, Mapping) and effects.get("host_invoked") is False
+        and effects.get("quota_spent") is False and effects.get("scheduler_acknowledged") is False
+        and (effects.get("state_written") is None or effects.get("state_written") is False)
+    )
+
+
 def _inspect_turn_native_events(
     store: object,
     actor: Mapping[str, object],
     turn: Mapping[str, object],
+    *,
+    interrupted: bool = False,
 ) -> tuple[str, list[str], list[str]]:
     """Read persisted native_loopx result events from the Chat turn event log."""
     events_after = getattr(store, "events_after", None)
@@ -78,7 +126,7 @@ def _inspect_turn_native_events(
         or not isinstance(session_id, str)
         or not session_id
     ):
-        return "absent", [], []
+        return ("unknown" if interrupted else "absent"), [], []
     try:
         raw_events = events_after(session_id, turn_id, None)
     except (OSError, ValueError, RuntimeError):
@@ -91,12 +139,27 @@ def _inspect_turn_native_events(
     replan_keys: list[str] = []
     for event in raw_events:
         if not isinstance(event, Mapping):
+            if interrupted:
+                return "unknown", [], []
             continue
         kind = event.get("kind")
+        if kind == "turn.completed":
+            final = event.get("payload")
+            if isinstance(final, Mapping) and has_steward_delivery_output(final):
+                return "committed", [], []
         if kind not in ("native_loopx.result", "native_loopx.replan_result"):
             continue
         payload = event.get("payload")
+        # A pre-launch refusal may leave state_written unknown in the outer
+        # invocation. Only its identical event may defer to the original journal.
+        response = turn.get("response")
+        if interrupted and (kind != "native_loopx.result" or not isinstance(response, Mapping)
+                            or response.get("native_loopx") != payload):
+            return "unknown", [], []
         verdict = classify_native_payload_effects(payload)
+        if interrupted and verdict == "unknown":
+            # This is only an echo, never positive no-write evidence.
+            continue
         resume_key = payload.get("resume_turn_key") if isinstance(payload, Mapping) else None
         if kind == "native_loopx.result":
             primary_verdicts.append(verdict)
@@ -116,6 +179,29 @@ def _inspect_turn_native_events(
     return "absent", primary_keys, replan_keys
 
 
+def resolve_followup_journal_runtime_root(
+    controller: StewardControllerProtocol | None,
+    actor: Mapping[str, object],
+) -> tuple[Path | None, bool]:
+    """Return (runtime_root, lookup_failed) for native Turn journal reconciliation."""
+    raw_registry = getattr(controller, "registry_path", None)
+    raw_runtime_root = getattr(controller, "coordination_runtime_root", None)
+    goal_id = actor.get("goal_id")
+    if controller is not None and isinstance(raw_registry, Path):
+        if not isinstance(goal_id, str) or not goal_id:
+            return None, True
+        from .steward_commands import native_goal_source
+
+        try:
+            _, goal_root = native_goal_source(controller, goal_id)
+            return goal_root, False
+        except (OSError, ValueError, RuntimeError):
+            return None, True
+    if isinstance(raw_runtime_root, Path):
+        return raw_runtime_root, False
+    return None, False
+
+
 def _inspect_turn_native_journals(
     runtime_root: Path | None,
     *,
@@ -125,6 +211,7 @@ def _inspect_turn_native_journals(
     primary_resume_keys: Sequence[str],
     replan_resume_keys: Sequence[str],
     exact_attempt: bool = False,
+    interrupted_todo_id: str | None = None,
 ) -> str:
     """Reconcile prior native Turn journal(s) via the canonical TS journal owner."""
     if runtime_root is None:
@@ -161,9 +248,13 @@ def _inspect_turn_native_journals(
         )
         for inst_id in instance_ids:
             found_primary = matches[inst_id]
+            found_replan = matches[inst_id + ".replan"]
+            if interrupted_todo_id and (
+                not found_primary or found_replan or replan_keys or (primary_keys and primary_keys != [found_primary])
+            ):
+                return "unknown"
             if found_primary and found_primary not in primary_keys:
                 primary_keys.append(found_primary)
-            found_replan = matches[inst_id + ".replan"]
             if exact_attempt and (found_replan or (found_primary and found_primary not in primary_resume_keys)):
                 return "unknown"
             if found_replan and found_replan not in replan_keys:
@@ -177,6 +268,15 @@ def _inspect_turn_native_journals(
             journal = load_turn_journal(path)
             if journal is None:
                 return "absent"
+            if interrupted_todo_id:
+                plan = journal.get("plan")
+                tx = plan.get("transaction") if isinstance(plan, Mapping) else None
+                settlement = tx.get("settlement_plan") if isinstance(tx, Mapping) else None
+                identity = settlement.get("identity") if isinstance(settlement, Mapping) else None
+                if (not isinstance(identity, Mapping) or identity.get("goal_id") != goal_id
+                        or identity.get("agent_id") != agent_id or identity.get("todo_id") != interrupted_todo_id
+                        or identity.get("turn_instance_id") != attempt_turn_instance_id):
+                    return "unknown"
             projection = interpret_turn_journal_projection(
                 journal, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
             )
@@ -184,6 +284,10 @@ def _inspect_turn_native_journals(
             return "unknown"
         if projection.get("journal_consistent") is not True:
             return "unknown"
+        decision = projection.get("recovery_decision")
+        if (interrupted_todo_id and isinstance(decision, Mapping)
+                and decision.get("reason") == "host_outcome_unknown" and decision.get("action") == "blocked"):
+            return "host_outcome_unknown"
         recorded = projection.get("recorded_effects")
         jstatus = projection.get("journal_status")
         if (
@@ -204,6 +308,8 @@ def _inspect_turn_native_journals(
     all_verdicts = primary_verdicts + replan_verdicts
     if "committed" in all_verdicts:
         return "committed"
+    if primary_verdicts == ["host_outcome_unknown"] and not replan_verdicts:
+        return "host_outcome_unknown"
     if "unknown" in all_verdicts:
         return "unknown"
     if primary_verdicts and all(verdict == "zero_write" for verdict in primary_verdicts):
@@ -211,7 +317,7 @@ def _inspect_turn_native_journals(
     return "absent"
 
 
-def is_reconciled_zero_write_terminal_followup_turn(
+def terminal_followup_outcome(
     store: object,
     actor: Mapping[str, object],
     attempt_turn_instance_id: str,
@@ -219,11 +325,15 @@ def is_reconciled_zero_write_terminal_followup_turn(
     *,
     pre_dispatch_zero_write: bool,
     runtime_root: Path | None = None,
-) -> bool:
-    """Return True only when a terminal follow-up Turn is reconciled as zero-write across native records."""
+    todo_id: str | None = None,
+) -> str:
+    """Use the same native effect evidence for monitor recovery and read-only diagnosis."""
     if turn.get("status") not in {"completed", "failed", "interrupted"} or has_steward_delivery_output(turn):
-        return False
+        return "unknown"
 
+    interrupted = followup_interruption_code(turn) is not None
+    if interrupted and not _matches_interrupted_attempt(turn, actor, attempt_turn_instance_id, todo_id):
+        return "unknown"
     pre_dispatch_verdict = "zero_write" if pre_dispatch_zero_write else "absent"
     resp = turn.get("response")
     response_resume_keys: list[str] = []
@@ -239,7 +349,7 @@ def is_reconciled_zero_write_terminal_followup_turn(
     else:
         response_verdict = "unknown"
 
-    events_verdict, event_primary_keys, event_replan_keys = _inspect_turn_native_events(store, actor, turn)
+    events_verdict, event_primary_keys, event_replan_keys = _inspect_turn_native_events(store, actor, turn, interrupted=interrupted)
     journal_verdict = _inspect_turn_native_journals(
         runtime_root,
         actor=actor,
@@ -247,14 +357,17 @@ def is_reconciled_zero_write_terminal_followup_turn(
         attempt_turn_instance_id=attempt_turn_instance_id,
         primary_resume_keys=[*response_resume_keys, *event_primary_keys],
         replan_resume_keys=event_replan_keys,
+        interrupted_todo_id=todo_id if interrupted else None,
     )
 
     if "committed" in (pre_dispatch_verdict, response_verdict, events_verdict, journal_verdict):
-        return False
-    if journal_verdict == "unknown":
-        return False
-    if journal_verdict == "zero_write":
-        return True
+        return "committed"
+    if interrupted:
+        # An interrupted Chat Turn is not evidence of zero writes. Require the
+        # matching terminal journal, even on manual polls and material changes.
+        return "unknown" if events_verdict == "unknown" or journal_verdict == "absent" else journal_verdict
+    if journal_verdict != "absent":
+        return journal_verdict
     if response_verdict == "unknown" or events_verdict == "unknown":
-        return False
-    return "zero_write" in (pre_dispatch_verdict, response_verdict, events_verdict)
+        return "unknown"
+    return "zero_write" if "zero_write" in (pre_dispatch_verdict, response_verdict, events_verdict) else "unknown"

@@ -1127,7 +1127,8 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
     assert "com.loopx.agy-watchdog" in skill_md
 
     conv_id = "818ac7c0-0c86-4c4c-8828-e176b2622667"
-    monkeypatch.setattr(sys, "platform", "darwin")
+    # The Doctor simulation below runs in this process. CLI children use their native platform.
+    native_darwin = sys.platform == "darwin"
     fake_bin = tmp_path / "fake-launchctl-bin"
     fake_bin.mkdir(parents=True, exist_ok=True)
     mode_file = tmp_path / "launchctl_mode.txt"
@@ -1175,7 +1176,7 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
         "ANTIGRAVITY_CONVERSATION_ID": conv_id,
     }
 
-    # 2a. State = unbound on Darwin -> start-goal --guided emits --with-agy-hooks --with-agy-watchdog
+    # 2a. The guided command and required readback must agree on watchdog support.
     unbound_start = run_cli(
         "--registry", str(registry_path),
         "--runtime-root", str(runtime_root),
@@ -1193,11 +1194,17 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
     unbound_payload = json.loads(unbound_start.stdout)
     bind_cmd_1 = unbound_payload["command_pack"]["commands"]["goal_start_bind_thread"]
     assert bind_cmd_1 is not None
-    assert "--with-agy-hooks --with-agy-watchdog --execute" in bind_cmd_1
     bind_step_1 = next(
         s for s in unbound_payload["guided_transaction"]["ordered_steps"] if s["id"] == "bind_thread_identity"
     )
-    assert bind_step_1["result_contract"]["required_result"]["antigravity_watchdog"] == {"ok": True}
+    required = bind_step_1["result_contract"]["required_result"]
+    if native_darwin:
+        assert "--with-agy-hooks --with-agy-watchdog --execute" in bind_cmd_1
+        assert required["antigravity_watchdog"] == {"ok": True}
+    else:
+        assert "--with-agy-hooks --execute" in bind_cmd_1
+        assert "--with-agy-watchdog" not in bind_cmd_1
+        assert "antigravity_watchdog" not in required
 
     # 2b. Counterexample state = bound with --with-agy-hooks ONLY (missing LaunchAgent plist)
     fake_cli = (
@@ -1244,6 +1251,7 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
     ) is False
 
     # Doctor flags the Stop-hooked session missing its LaunchAgent plist
+    monkeypatch.setattr(sys, "platform", "darwin")
     doc_missing = collect_doctor(agent_type="antigravity-app")
     assert len(doc_missing["antigravity"]["missing_launchd_watchdogs"]) == 1
     assert doc_missing["antigravity"]["missing_launchd_watchdogs"][0]["agent_id"] == "antigravity-architect"
@@ -1252,7 +1260,7 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
         for cmd in doc_missing["antigravity"]["repair_commands"]
     )
 
-    if sys.platform == "darwin" and os.uname().sysname == "Darwin":
+    if native_darwin:
         # Subprocess CLI runs on real Darwin: start-goal re-emits bind_thread_identity and heartbeat-prompt injects self-heal
         recheck_start = run_cli(
             "--registry", str(registry_path),
@@ -1292,7 +1300,7 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
     # 2c. [P2] Regression: real installer writes plist on disk, then `launchctl bootstrap` FAILS (`written=True, loaded=False`).
     # While `launchctl print` confirms the service is still unloaded (113), ALL THREE recovery surfaces must remain active!
     mode_file.write_text("bootstrap_fail\n", encoding="utf-8")
-    failed_bind = run_cli(
+    watchdog_args = (
         "--registry", str(registry_path),
         "--runtime-root", str(runtime_root),
         "bind-agent-thread",
@@ -1307,15 +1315,24 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
         "--watchdog-state-dir", str(watchdog_state),
         "--cli-bin", str(fake_cli),
         "--execute",
-        cwd=project,
-        env=env,
     )
+    failed_bind = run_cli(*watchdog_args, cwd=project, env=env)
     assert failed_bind.returncode == 1
-    failed_payload = json.loads(failed_bind.stdout)
-    assert failed_payload["antigravity_watchdog"]["written"] is True
-    assert failed_payload["antigravity_watchdog"]["loaded"] is False
-    assert failed_payload["antigravity_watchdog"]["error_kind"] == "launchctl_bootstrap_failed"
-    assert Path(str(failed_payload["antigravity_watchdog"]["plist_path"])).is_file()
+    watchdog = json.loads(failed_bind.stdout)["antigravity_watchdog"]
+    assert watchdog["loaded"] is False
+    if native_darwin:
+        assert watchdog["error_kind"] == "launchctl_bootstrap_failed"
+    else:
+        assert watchdog["error_kind"] == "launchd_unsupported_platform"
+        assert watchdog["written"] is False
+        assert not Path(watchdog["plist_path"]).exists()
+        # Stage the same unloaded plist for the simulated Darwin Doctor without calling launchctl.
+        staged = run_cli(*watchdog_args, "--no-load", cwd=project, env=env)
+        assert staged.returncode == 0, staged.stderr or staged.stdout
+        watchdog = json.loads(staged.stdout)["antigravity_watchdog"]
+        assert watchdog["loaded"] is False
+    assert watchdog["written"] is True
+    assert Path(watchdog["plist_path"]).is_file()
 
     assert antigravity_thread_missing_launchd_watchdog(
         goal_id="wd-autowire-goal",
@@ -1341,7 +1358,7 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
         for cmd in doc_unloaded["antigravity"]["repair_commands"]
     )
 
-    if sys.platform == "darwin" and os.uname().sysname == "Darwin":
+    if native_darwin:
         unloaded_start = run_cli(
             "--registry", str(registry_path),
             "--runtime-root", str(runtime_root),
@@ -1405,26 +1422,10 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
 
     # 2e. Once `launchctl bootstrap` succeeds AND `launchctl print` confirms `loaded`, all 3 surfaces converge to quiet steady state!
     mode_file.write_text("loaded\n", encoding="utf-8")
-    full_bind = run_cli(
-        "--registry", str(registry_path),
-        "--runtime-root", str(runtime_root),
-        "bind-agent-thread",
-        "--goal-id", "wd-autowire-goal",
-        "--thread-id", conv_id,
-        "--host-surface", "agy",
-        "--agent-id", "antigravity-architect",
-        "--with-agy-hooks",
-        "--with-agy-watchdog",
-        "--agy-home", str(agy_cfg),
-        "--launch-agents-dir", str(launch_dir),
-        "--watchdog-state-dir", str(watchdog_state),
-        "--cli-bin", str(fake_cli),
-        "--execute",
-        cwd=project,
-        env=env,
-    )
-    assert full_bind.returncode == 0, full_bind.stderr
-    assert json.loads(full_bind.stdout)["antigravity_watchdog"]["loaded"] is True
+    if native_darwin:
+        full_bind = run_cli(*watchdog_args, cwd=project, env=env)
+        assert full_bind.returncode == 0, full_bind.stderr
+        assert json.loads(full_bind.stdout)["antigravity_watchdog"]["loaded"] is True
 
     doc_clean = collect_doctor(agent_type="antigravity-app")
     assert doc_clean["antigravity"]["written_watchdog_count"] == 1
@@ -1436,7 +1437,7 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
     assert doc_clean["antigravity"]["missing_launchd_watchdogs"] == []
     assert doc_clean["antigravity"]["unknown_launchd_watchdogs"] == []
 
-    if sys.platform == "darwin" and os.uname().sysname == "Darwin":
+    if native_darwin:
         clean_start = run_cli(
             "--registry", str(registry_path),
             "--runtime-root", str(runtime_root),
@@ -1561,7 +1562,7 @@ def test_antigravity_macos_watchdog_autowired_across_slash_skill_start_goal_hear
     assert direct_probes[0] not in slow_labels
     assert direct_elapsed < 1.0
 
-    if sys.platform == "darwin" and os.uname().sysname == "Darwin":
+    if native_darwin:
         probe_log.write_text("", encoding="utf-8")
         t_hb = time.monotonic()
         hb_scoped = run_cli(

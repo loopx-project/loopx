@@ -11,6 +11,7 @@ import base64
 import csv
 import hashlib
 from dataclasses import dataclass
+from functools import cache
 from collections.abc import Callable
 from importlib.metadata import Distribution, PackageNotFoundError, PackagePath, distribution, distributions
 from importlib.util import find_spec
@@ -23,12 +24,100 @@ from typing import Any
 
 
 CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
+# RECORD alone cannot reveal a file removed along with its ownership entry.
+CLI_COMPAT_RESOURCES = (
+    "loopx/canary/__init__.py",
+    "loopx/canary/catalog_markdown.py",
+    "loopx/canary/core_domain_profiles.py",
+    "loopx/canary/family_profiles.py",
+    "loopx/canary/maintainability_ratchet.py",
+    "loopx/canary/module_metric_baseline.json",
+    "loopx/canary/package_profiles.py",
+    "loopx/canary/planner.py",
+    "loopx/canary/premerge.py",
+    "loopx/canary/qualification_profiles.py",
+    "loopx/canary/quality_surface_catalog.py",
+    "loopx/canary/release_profiles.py",
+    "loopx/canary/runner.py",
+    "loopx/canary/smoke_health.py",
+    "loopx/canary/smoke_profiles.py",
+    "loopx/canary/workflow_domain_profiles.py",
+    "loopx/cli.py",
+    "loopx/cli_commands/canary.py",
+    "loopx/cli_commands/canary_release_qualification.py",
+    "loopx/cli_commands/goal_channel.py",
+    "loopx/cli_commands/goal_channel_operation.py",
+    "loopx/control_plane/testing/__init__.py",
+    "loopx/control_plane/testing/action_portfolio_scenarios.py",
+    "loopx/control_plane/testing/actual_default_model_behavior_catalog.py",
+    "loopx/control_plane/testing/actual_default_model_behavior_portfolio.py",
+    "loopx/control_plane/testing/actual_default_model_behavior_sources.py",
+    "loopx/control_plane/testing/actual_default_model_behavior_validators.py",
+    "loopx/control_plane/testing/authority_e2e_fixtures.py",
+    "loopx/control_plane/testing/authority_e2e_ladder.py",
+    "loopx/control_plane/testing/authority_e2e_row_support.py",
+    "loopx/control_plane/testing/canary_harness.py",
+    "loopx/control_plane/testing/capability_monitor_repair_tool_behavior.py",
+    "loopx/control_plane/testing/cli_output_budget.py",
+    "loopx/control_plane/testing/cli_output_differential.py",
+    "loopx/control_plane/testing/cli_output_differential_allowances.py",
+    "loopx/control_plane/testing/cli_output_differential_carriers.py",
+    "loopx/control_plane/testing/cli_output_differential_migrations.py",
+    "loopx/control_plane/testing/cli_output_semantics.py",
+    "loopx/control_plane/testing/continuation_verb_guard.py",
+    "loopx/control_plane/testing/control_plane_composition_scenarios.py",
+    "loopx/control_plane/testing/decision_replay.py",
+    "loopx/control_plane/testing/doubao_model_behavior_actor.py",
+    "loopx/control_plane/testing/host_prompt_behavior.py",
+    "loopx/control_plane/testing/model_behavior_action_oracles.py",
+    "loopx/control_plane/testing/model_behavior_corpus.py",
+    "loopx/control_plane/testing/model_behavior_packet_safety.py",
+    "loopx/control_plane/testing/model_behavior_qualification.py",
+    "loopx/control_plane/testing/model_behavior_retained_cases.py",
+    "loopx/control_plane/testing/model_tool_behavior.py",
+    "loopx/control_plane/testing/onboarding_model_behavior_qualification.py",
+    "loopx/control_plane/testing/quota_fixtures.py",
+    "loopx/control_plane/testing/quota_should_run_parity.py",
+    "loopx/control_plane/testing/release_commit_qualification.py",
+    "loopx/control_plane/testing/release_evaluation_gate.py",
+    "loopx/control_plane/testing/release_metadata.py",
+    "loopx/control_plane/testing/replan_semantic_action_behavior.py",
+    "loopx/control_plane/testing/replan_semantic_action_fixture.py",
+    "loopx/control_plane/testing/replan_vision_closeout_behavior.py",
+    "loopx/control_plane/testing/scoped_gate_successor_tool_behavior.py",
+    "loopx/control_plane/testing/selected_todo_tool_behavior.py",
+    "loopx/control_plane/testing/terminal_settlement_tool_behavior.py",
+    "loopx/control_plane/testing/turn_journal_characterization.py",
+    "loopx/control_plane/testing/vision_shell_host.py",
+)
+
+
+def _lookup_distribution(name: str) -> tuple[Distribution | None, bool]:
+    """Return the installation and whether metadata failed during lookup."""
+    try:
+        return distribution(name), False
+    except PackageNotFoundError:
+        return None, False
+    except (OSError, UnicodeError):
+        # Python 3.15 can read metadata while selecting a distribution.
+        # Discovery can still identify the installation by location.
+        return next(iter(Distribution.discover(name=name)), None), True
+
+
+def core_distribution_version(core: Distribution) -> str | None:
+    """An unreadable or absent version cannot establish a release match."""
+    try:
+        return core.version or None
+    except (OSError, UnicodeError, KeyError):
+        return None
 
 
 def active_core_distribution() -> Distribution | None:
     """Identify Core from the active package location, including meta installs."""
     try:
-        core = distribution("loopx-core")
+        core, _ = _lookup_distribution("loopx-core")
+        if core is None:
+            return None
         installed = Path(core.locate_file("loopx/python_install_owner.py")).resolve()
     except (PackageNotFoundError, OSError, RuntimeError):
         return None
@@ -48,28 +137,27 @@ def inspect_cli_compatibility_distribution(
         CLI_COMPAT_DISTRIBUTION,
         ("loopx.cli", "loopx.canary"),
         builtin_cli_present=builtin_cli_present,
-        resources=("loopx/cli.py", "loopx/canary/planner.py", "loopx/canary/premerge.py", "loopx/canary/runner.py"),
+        resources=CLI_COMPAT_RESOURCES,
     )
     if not state["ready"] or state["core_version"] is None:
         return state
 
     version = state["core_version"]
     names = ("loopx-core", *CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
-    expected = {f"{name}=={version}" for name in names}
-    try:
-        declared = set(distribution(CLI_COMPAT_DISTRIBUTION).requires or ())
-    except (PackageNotFoundError, OSError, UnicodeError):
-        declared = set()
-    if declared != expected:
-        state.update(ready=False, reason="invalid_companion_metadata", reasons=["invalid_companion_metadata"])
-        return state
+    from .capabilities.benchmark_catalog.catalog_entry import benchmark_toolkit_installed
 
     unavailable = []
     for name in names:
         try:
-            if distribution(name).version == version:
+            dependency = distribution(name)
+            if name == "loopx-core":
+                if dependency.version == version:
+                    continue
+            elif _companion_metadata_matches(dependency, name, version) and (
+                name != BENCHMARK_TOOLKIT_DISTRIBUTION or benchmark_toolkit_installed(builtin_cli_present=False)
+            ):
                 continue
-        except (PackageNotFoundError, OSError, UnicodeError):
+        except (PackageNotFoundError, KeyError, OSError, ValueError):
             pass
         unavailable.append(f"{name}=={version}")
     if unavailable:
@@ -78,6 +166,27 @@ def inspect_cli_compatibility_distribution(
             unavailable_dependencies=unavailable,
         )
     return state
+
+
+def split_cli_command_order() -> tuple[str, ...]:
+    """Use only an intact wheel index. Older installations retain the full parser."""
+    try:
+        files = distribution(CLI_COMPAT_DISTRIBUTION).files or ()
+        for item in files:
+            if item.as_posix() != "loopx/cli-command-order.json":
+                continue
+            if item.hash is None or item.hash.mode != "sha256":
+                return ()
+            content = distribution_record_path(item).read_bytes()
+            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=")
+            if digest.decode("ascii") != item.hash.value:
+                return ()
+            names = json.loads(content)
+            if isinstance(names, list) and all(isinstance(n, str) and n for n in names):
+                return tuple(names)
+    except (OSError, PackageNotFoundError, ValueError, csv.Error):
+        pass
+    return ()
 
 
 def split_cli_compatibility_ready() -> bool:
@@ -170,6 +279,9 @@ def distribution_recorded_files(installed: Distribution) -> list[tuple[str, Path
             )
             for item in installed.files
         ]
+    # csv accepts NULs, but a recorded path containing one cannot be resolved.
+    if "\x00" in record_text:
+        return None
     try:
         rows = list(csv.reader(record_text.splitlines()))
     except csv.Error:
@@ -178,6 +290,9 @@ def distribution_recorded_files(installed: Distribution) -> list[tuple[str, Path
     for row in rows:
         if not row or not row[0]:
             continue
+        # An invalid path makes the ownership manifest unverifiable.
+        if "\x00" in row[0]:
+            return None
         item = PackagePath(row[0])
         item.dist = installed
         entries.append((item.as_posix(), distribution_record_path(item)))
@@ -218,6 +333,7 @@ def inspect_builtin_capability_distribution(
     *,
     builtin_cli_present: bool | None = None,
     resources: tuple[str, ...] = (),
+    verify_content: bool = False,
 ) -> dict[str, Any]:
     """Inspect companion capability installation, version, and file ownership."""
     if builtin_cli_present is None:
@@ -236,20 +352,9 @@ def inspect_builtin_capability_distribution(
             "unowned_modules": [],
             "unowned_resources": [],
         }
-    try:
-        core_version: str | None = distribution("loopx-core").version
-    except PackageNotFoundError:
-        core_version = None
-    metadata_unreadable = False
-    try:
-        implementation = distribution(distribution_name)
-    except PackageNotFoundError:
-        implementation = None
-    except (OSError, UnicodeError):
-        # Python 3.15 can read metadata while selecting a distribution.
-        # Discovery confirms installation without requiring readable metadata.
-        implementation = next(iter(Distribution.discover(name=distribution_name)), None)
-        metadata_unreadable = True
+    core, invalid_core = _lookup_distribution("loopx-core")
+    core_version = core_distribution_version(core) if core is not None and not invalid_core else None
+    implementation, metadata_unreadable = _lookup_distribution(distribution_name)
     if implementation is None:
         return {
             "distribution": distribution_name,
@@ -272,11 +377,20 @@ def inspect_builtin_capability_distribution(
         except (OSError, UnicodeError):
             pass
     editable_flag = read_editable_direct_url(implementation)
-    invalid_metadata = version is None or editable_flag is None
+    invalid_metadata = version is None or editable_flag is None or (
+        (distribution_name == CLI_COMPAT_DISTRIBUTION or distribution_name in CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+        and not _companion_metadata_matches(implementation, distribution_name, version)
+    )
     editable = bool(editable_flag)
     entries = distribution_recorded_files(implementation)
     package_parent = Path(__file__).resolve().parent.parent
-    recorded = {path.resolve() for _name, path in entries or ()}
+    # RECORD, module origins and resources overlap. Resolve each exact spelling
+    # once per inspection so a later call still observes repairs and removals.
+    @cache
+    def resolved(name: str) -> Path:
+        return Path(name).resolve()
+
+    recorded = {resolved(str(path)) for _name, path in entries or ()}
     missing_recorded_assets: list[str] = []
     unowned_recorded_assets: list[str] = []
     if entries is None:
@@ -288,7 +402,7 @@ def inspect_builtin_capability_distribution(
             target = package_parent / name
             if ".." in Path(name).parts or target.is_symlink() or not target.is_file():
                 missing_recorded_assets.append(name)
-            elif path.resolve() != target.resolve():
+            elif resolved(str(path)) != resolved(str(target)):
                 unowned_recorded_assets.append(name)
 
     missing_modules: list[str] = []
@@ -298,7 +412,7 @@ def inspect_builtin_capability_distribution(
         if spec is None or spec.origin is None or not Path(spec.origin).is_file():
             missing_modules.append(module)
             continue
-        if Path(spec.origin).resolve() not in recorded:
+        if resolved(spec.origin) not in recorded:
             unowned_modules.append(module)
     missing_resources: list[str] = list(missing_recorded_assets)
     unowned_resources: list[str] = list(unowned_recorded_assets)
@@ -307,12 +421,14 @@ def inspect_builtin_capability_distribution(
         if target.is_symlink() or not target.is_file():
             if resource not in missing_resources:
                 missing_resources.append(resource)
-        elif target.resolve() not in recorded:
+        elif resolved(str(target)) not in recorded:
             if resource not in unowned_resources:
                 unowned_resources.append(resource)
 
     reasons: list[str] = []
-    if core_version is None:
+    if invalid_core or (core is not None and not core_version):
+        reasons.append("invalid_core_metadata")
+    elif core_version is None:
         reasons.append("core_distribution_missing")
     elif version is not None and version != core_version:
         reasons.append("version_mismatch")
@@ -324,6 +440,10 @@ def inspect_builtin_capability_distribution(
         reasons.append("missing_files")
     if unowned_modules or unowned_resources:
         reasons.append("unowned_files")
+    if verify_content and not reasons:
+        sources = tuple(module.replace(".", "/") + ".py" for module in modules)
+        if not _recorded_sources_match(implementation, package_parent, sources + resources):
+            reasons.append("invalid_companion_metadata")
     return {
         "distribution": distribution_name,
         "installed": True,
@@ -358,6 +478,43 @@ def builtin_capability_installed(
 
 
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
+# The split build and the installed ownership check use the same boundary.
+# Keep shared configuration, evidence and Inbox admission in Core.
+WORKSPACE_NATIVE_CHAT_MODULES = (
+    "loopx.capabilities.native_chat.codex_task_fold",
+    "loopx.capabilities.native_chat.managed_goal_continuation",
+    "loopx.capabilities.native_chat.managed_history",
+    "loopx.capabilities.native_chat.managed_inbox_read",
+    "loopx.capabilities.native_chat.managed_progress",
+    "loopx.capabilities.native_chat.managed_retry",
+    "loopx.capabilities.native_chat.managed_route",
+    "loopx.capabilities.native_chat.managed_session_poll",
+    "loopx.capabilities.native_chat.managed_watch",
+    "loopx.capabilities.native_chat.managed_worktree",
+    "loopx.capabilities.native_chat.model_settings_api",
+    "loopx.capabilities.native_chat.queue_api",
+    "loopx.capabilities.native_chat.report_failure_ledger",
+    "loopx.capabilities.native_chat.report_failure_probe",
+    "loopx.capabilities.native_chat.report_failure_proof",
+    "loopx.capabilities.native_chat.session_calendar_tasks",
+    "loopx.capabilities.native_chat.session_queue",
+    "loopx.capabilities.native_chat.steward_followup_reconcile",
+    "loopx.capabilities.native_chat.steward_managed_mode",
+    "loopx.capabilities.native_chat.steward_monitor",
+    "loopx.capabilities.native_chat.steward_monitor_config",
+    "loopx.capabilities.native_chat.steward_monitor_pump",
+    "loopx.capabilities.native_chat.steward_monitor_signals",
+    "loopx.capabilities.native_chat.steward_monitor_turns",
+    "loopx.capabilities.native_chat.steward_reports",
+    "loopx.capabilities.native_chat.steward_turn",
+    "loopx.capabilities.native_chat.steward_turn_common",
+    "loopx.capabilities.native_chat.steward_turn_context",
+    "loopx.capabilities.native_chat.steward_turn_execution",
+    "loopx.capabilities.native_chat.steward_turn_recovery",
+    "loopx.capabilities.native_chat.transports",
+    "loopx.capabilities.native_chat.turn_feedback",
+    "loopx.capabilities.native_chat.turn_release",
+)
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
 CORE_RUNTIME_COMPANION_DISTRIBUTIONS = (
@@ -398,6 +555,59 @@ def core_upgrade_requires_matched_release() -> bool:
         return True
 
 
+def _companion_metadata_matches(installed: Distribution, name: str, version: str) -> bool:
+    """Match the split builder's exact, unconditional release pins before dispatch."""
+    expected = {"loopx-core"}
+    if name == CLI_COMPAT_DISTRIBUTION:
+        expected.update(CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+    try:
+        metadata = installed.metadata
+        names = metadata.get_all("Name") or []
+        if len(names) != 1 or re.sub(r"[-_.]+", "-", names[0]).lower() != name:
+            return False
+        if metadata.get_all("Version") != [version]:
+            return False
+        for requirement in metadata.get_all("Requires-Dist") or ():
+            match = re.fullmatch(r"([A-Za-z0-9_.-]+)\s*==\s*" + re.escape(version), requirement.strip())
+            if not match:
+                return False
+            dependency = re.sub(r"[-_.]+", "-", match[1]).lower()
+            if dependency not in expected:
+                return False
+            expected.remove(dependency)
+        return not expected and _recorded_metadata_matches(installed)
+    except (KeyError, OSError, ValueError, csv.Error):
+        return False
+
+
+def _recorded_sources_match(installed: Distribution, root: Path, sources: tuple[str, ...]) -> bool:
+    """Check selected wheel sources against RECORD without importing their parent."""
+    expected = {root / source for source in sources}
+    seen: set[Path] = set()
+    try:
+        for item in installed.files or ():
+            path = distribution_record_path(item)
+            if path not in expected:
+                continue
+            if path in seen or path.is_symlink() or not path.is_file() or path.stat().st_size != item.size:
+                return False
+            if item.hash is None or item.hash.mode != "sha256":
+                return False
+            if _record_digest(path.read_bytes(), item.hash.mode) != item.hash.value:
+                return False
+            seen.add(path)
+    except (OSError, TypeError, ValueError, csv.Error):
+        return False
+    return seen == expected
+
+
+def _record_digest(content: bytes, algorithm: str) -> str | None:
+    digest = hashlib.new(algorithm, content)
+    if not digest.digest_size:
+        return None
+    return base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii")
+
+
 def _recorded_metadata_matches(installed: Distribution) -> bool:
     # A truncated METADATA can still contain every required header. Check
     # available wheel RECORD evidence before trusting an absent dependency.
@@ -418,10 +628,7 @@ def _recorded_metadata_matches(installed: Distribution) -> bool:
                 return False
             if checksum:
                 algorithm, expected = checksum.split("=", 1)
-                digest = hashlib.new(algorithm, content)
-                if not digest.digest_size:
-                    return False
-                if base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii") != expected:
+                if _record_digest(content, algorithm) != expected:
                     return False
     return True
 

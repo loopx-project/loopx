@@ -28,6 +28,34 @@ HOST_FAILURE_KINDS = frozenset(
         "unknown",
     }
 )
+_NON_RETRYABLE_OUTER_ERROR_CODES = frozenset(
+    {
+        "interrupted",
+        "oar_abort_unconfirmed",
+        "oar_session_busy",
+        "protocol_error",
+    }
+)
+_CHAT_ERROR_CODE_FAILURE_KINDS: dict[str, str] = {
+    "agent_endpoint_unavailable": "contract_rejected",
+    "hard_timeout": "executor_timeout",
+    "idle_timeout": "executor_timeout",
+    "native_goal_adapter_mismatch": "contract_rejected",
+    "session_closed": "session_missing",
+    "session_not_found": "session_missing",
+    "transport_disconnected": "transport_lost",
+}
+_KNOWN_CHAT_ERROR_CODES = frozenset(
+    HOST_FAILURE_KINDS
+    | _NON_RETRYABLE_OUTER_ERROR_CODES
+    | frozenset(_CHAT_ERROR_CODE_FAILURE_KINDS)
+    | frozenset(
+        {
+            "host_gate",
+            "runtime_error",
+        }
+    )
+)
 class BuiltInHostError(RuntimeError):
     """A public-safe built-in host failure classification."""
 
@@ -58,6 +86,14 @@ def bind_recovery_native_session(request: Mapping[str, Any], session_id: str | N
         return request
     if session_id is None or native_session_digest(session_id) != session["native_session_sha256"]:
         raise BuiltInHostError("failed_turn_native_session_binding_changed", failure_kind="contract_rejected")
+    return without_recovery_native_session(request)
+
+
+def without_recovery_native_session(request: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Project prompt input for adapters that select the session after rendering."""
+    session = request.get("session")
+    if not isinstance(session, Mapping) or "native_session_sha256" not in session:
+        return request
     return {**request, "session": {field: value for field, value in session.items() if field != "native_session_sha256"}}
 
 
@@ -227,3 +263,35 @@ def project_host_failure(journal: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(failure, Mapping)
         else {}
     )
+
+
+def classify_host_runner_exception(exc: BaseException) -> tuple[str, str]:
+    """Classify a host-runner exception into a public-safe (reason, failure_kind) pair."""
+    if isinstance(exc, BuiltInHostError):
+        return exc.reason, exc.failure_kind
+    exc_name = type(exc).__name__
+    raw_code = getattr(exc, "error_code", None)
+    normalized_code = raw_code.strip().lower() if isinstance(raw_code, str) else ""
+    safe_code = normalized_code if normalized_code in _KNOWN_CHAT_ERROR_CODES else None
+    reason = f"{exc_name}:{safe_code}" if safe_code is not None else exc_name
+
+    if safe_code in _NON_RETRYABLE_OUTER_ERROR_CODES:
+        return reason, "unknown"
+
+    if safe_code is not None and safe_code in HOST_FAILURE_KINDS:
+        return reason, safe_code
+
+    direct_kind = getattr(exc, "failure_kind", None)
+    if isinstance(direct_kind, str) and direct_kind in HOST_FAILURE_KINDS and direct_kind != "unknown":
+        return reason, direct_kind
+
+    is_timeout = (
+        isinstance(exc, TimeoutError)
+        or exc_name == "CodexChatTimeoutError"
+        or getattr(exc, "native_routing_timeout", False) is True
+    )
+    if is_timeout:
+        return reason, "executor_timeout"
+    if safe_code is not None and safe_code in _CHAT_ERROR_CODE_FAILURE_KINDS:
+        return reason, _CHAT_ERROR_CODE_FAILURE_KINDS[safe_code]
+    return reason, "unknown"

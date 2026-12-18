@@ -503,14 +503,11 @@ def select_quota_todo_summaries(
 
 def select_quota_todo_summaries_with_terminal(
     user_source: object, agent_source: object, *, agent_identity: PayloadView | None,
+    bound_work_todo_id: str | None = None,
     consume_backlog_hygiene: bool = False,
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, list[Payload]]:
-    """Read two summaries and complete Agent terminal rows in one transaction.
-
-    Reuse the typed quota and display owners while requesting only consumed
-    views. Ordinary quota retains its own full displays and prepared wait facts.
-    """
+    """Read both summaries and the full Agent terminal view in one typed transaction."""
     from .quota_selection import _decode_quota_summary_wire
 
     sources: list[tuple[str, Payload]] = [
@@ -526,9 +523,11 @@ def select_quota_todo_summaries_with_terminal(
             display_view_names=["terminal"] if role == "agent" else None,
         )
         if role == "agent":
-            attach_backlog_hygiene_request(
+            summary_request = attach_backlog_hygiene_request(
                 request, consume_backlog_hygiene=consume_backlog_hygiene,
             )
+            if summary_request is not None and bound_work_todo_id:
+                summary_request["bound_work_todo_id"] = bound_work_todo_id
         requests.append(request)
     summaries: dict[str, Payload] = {}
     terminal: list[Payload] = []
@@ -553,6 +552,7 @@ def select_quota_todo_contexts(
     user_canonical: object, user_asset: object, agent_canonical: object, agent_asset: object,
     *, agent_identity: PayloadView | None, available_capabilities: object,
     reuse_fresh_canonical_snapshot: bool = False, consume_vision_wait_basis: bool = True,
+    include_execution_holds: bool = False,
     consume_backlog_hygiene: bool = False, hygiene_ack_sources: Sequence[PayloadView] = (),
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, dict[str, list[Payload]], list[Payload]]:
@@ -577,6 +577,8 @@ def select_quota_todo_contexts(
             hygiene_ack_sources=hygiene_ack_sources,
         )
         if summary_req is not None:
+            if role == "agent" and include_execution_holds and (authority_checks or "source_reference" in summary_req):
+                summary_req["include_execution_holds"] = True
             summary_req["consume_source_summary"] = role == "user"
             summary_req["consume_vision_wait_basis"] = role == "agent" and consume_vision_wait_basis
         requests.append(request)

@@ -18,7 +18,13 @@ from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...control_plane.projects.registry_codec import load_registry
 from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor_todo_next_due_at
 from ...registry import registry_goals
-from .managed_session_poll import idle_for_poll, launching_goals, poll_continuation_only, prioritize_deferred
+from .managed_session_poll import (
+    idle_for_poll,
+    launching_goals,
+    poll_continuation_only,
+    prioritize_deferred,
+    reconcile_draining_peer_inbox,
+)
 from .steward_commands import native_agent_todos, native_goal_periodic_report_config
 from .steward_managed_mode import StewardManagedMode
 from .steward_monitor_turns import (
@@ -69,10 +75,7 @@ def _failure_key(lane: str, owner_id: str, item_id: str = "") -> str:
 
 
 _SESSION_FAILURE_LANES = (
-    "session.admit",
-    "watch.session",
-    "calendar.session",
-    "report.session",
+    "session.admit", "watch.session", "calendar.session", "report.session", "blocker_digest.session",
 )
 
 
@@ -300,7 +303,10 @@ class _WitnessCtx:
         )
 
     def clear(self, failure_key: str) -> None:
-        _clear_failure(self.cache, self.failures, failure_key, witnesses=self.witnesses)
+        if failure_key:
+            self.cache.pop(failure_key, None)
+            self.failures.pop(failure_key, None)
+            self.witnesses.pop(failure_key, None)
 
     def fail(self, failure_key: str, base_message: str, exc: BaseException, *, stage: str, throttle_key: str = "", todo_id: str = "", target_key: str = "") -> None:
         _record_session_failure(
@@ -312,18 +318,6 @@ class _WitnessCtx:
 
 def _any_session_failure_active(cache: dict[str, float], session_id: str, now_mono: float) -> bool:
     return any(_failure_active(cache, _failure_key(lane, session_id), now_mono) for lane in _SESSION_FAILURE_LANES)
-
-
-def _clear_failure(
-    cache: dict[str, float], failures: dict[str, tuple[int, str]], failure_key: str,
-    *, witnesses: dict[str, _WitnessRecord] | None = None,
-) -> None:
-    if not failure_key:
-        return
-    cache.pop(failure_key, None)
-    failures.pop(failure_key, None)
-    if witnesses is not None:
-        witnesses.pop(failure_key, None)
 
 
 def _record_failure(
@@ -488,38 +482,29 @@ def _process_steward_binding(
                 wctx.fail(report_fail_key, "An original steward report is unavailable; its window and other work are retained", exc, stage="steward_report")
     todos = service.todos(actor)
     if bg_can_dispatch:
-        due = service.due_monitors(actor, todos=todos)
-        if due:
-            dispatched = False
-            for todo in due:
-                todo_id_str, target_key_str = str(todo["todo_id"]), str(todo.get("target_key") or "")
-                monitor_fail_key = _failure_key("monitor", binding_id, todo_id_str)
-                if wctx.active(monitor_fail_key, todo_id=todo_id_str, target_key=target_key_str):
-                    continue
-                try:
-                    accepted, created = StewardTurnHost(controller).submit(
-                        binding_id, turn_instance_id=monitor_turn_id(todo), todo_id=todo["todo_id"],
-                        work_kind="monitor", monitor_deadline=todo["next_due_at"],
-                    )
-                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-                    wctx.fail(monitor_fail_key, "A native steward monitor is unavailable; original work retained", exc, stage="steward_monitor", todo_id=todo_id_str, target_key=target_key_str)
-                    continue
-                wctx.clear(monitor_fail_key)
-                if created:
-                    changed.append(_coerce_dict(accepted))
-                    dispatched = True
-                    break
-                if isinstance(accepted, dict) and accepted.get("status") in {"queued", "running"}:
-                    dispatched = True
-                    break
-            if dispatched:
+        for todo in service.due_monitors(actor, todos=todos):
+            todo_id_str, target_key_str = str(todo["todo_id"]), str(todo.get("target_key") or "")
+            monitor_fail_key = _failure_key("monitor", binding_id, todo_id_str)
+            if wctx.active(monitor_fail_key, todo_id=todo_id_str, target_key=target_key_str):
+                continue
+            try:
+                accepted, created = StewardTurnHost(controller).submit(
+                    binding_id, turn_instance_id=monitor_turn_id(todo), todo_id=todo["todo_id"],
+                    work_kind="monitor", monitor_deadline=todo["next_due_at"],
+                )
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                wctx.fail(monitor_fail_key, "A native steward monitor is unavailable; original work retained", exc, stage="steward_monitor", todo_id=todo_id_str, target_key=target_key_str)
+                continue
+            wctx.clear(monitor_fail_key)
+            if created:
+                changed.append(_coerce_dict(accepted))
+            if created or (isinstance(accepted, dict) and accepted.get("status") in {"queued", "running"}):
                 if fg_can_dispatch:
                     fg_checked[binding_id] = False
                 return
-    advancement_dispatched = False
     if fg_can_dispatch:
         for adv in service.runnable_advancement_todos(actor, todos=todos):
-            turn_id_token = resolve_advancement_turn_id(controller.store, actor, adv)
+            turn_id_token = resolve_advancement_turn_id(controller.store, actor, adv, controller=controller)
             if turn_id_token is None:
                 continue
             adv_todo_id = str(adv["todo_id"])
@@ -536,10 +521,8 @@ def _process_steward_binding(
             wctx.clear(adv_fail_key)
             if created:
                 changed.append(_coerce_dict(accepted))
-            advancement_dispatched = True
-            break
-    if not advancement_dispatched:
-        _schedule_soonest_monitor_backoff(cache, binding_id, todos)
+            return
+    _schedule_soonest_monitor_backoff(cache, binding_id, todos)
 
 
 # Pin the runtime for one session only. Other agents and later ticks resolve independently.
@@ -576,32 +559,33 @@ def _process_managed_session(
     wctx = _WitnessCtx(controller, cache, failures, witnesses, now_mono, [session_id], session_goal_id)
     report_config = {} if continuation_only else native_goal_periodic_report_config(controller, session_goal_id)
     route_ref = "managed-session:" + session_id
-    calendar_fail_key = _failure_key("calendar.session", session_id)
-    if report_config.get("enabled") is True and report_config.get("profile_preset") == "session-task" and report_config.get("route_ref") == route_ref and not wctx.active(calendar_fail_key):
-        from .session_calendar_tasks import SessionCalendarTasks
-
+    preset = report_config.get("profile_preset") if report_config.get("enabled") is True and report_config.get("route_ref") == route_ref else None
+    if preset in {"session-task", "weekly-progress"}:
+        is_task = preset == "session-task"
+        slot_key = _failure_key("calendar.session" if is_task else "report.session", session_id)
+        if not wctx.active(slot_key):
+            from .session_calendar_tasks import SessionCalendarTasks
+            from .steward_reports import ManagedSessionReports
+            try:
+                runner = SessionCalendarTasks(controller) if is_task else ManagedSessionReports(controller)
+                accepted, created = runner.frontier(session_id)
+                wctx.clear(slot_key)
+                if created:
+                    cache.pop(deferred, None)
+                    changed.append(_coerce_dict(accepted))
+                    return
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                wctx.fail(slot_key, "A managed calendar task is unavailable; its original window and work are retained" if is_task else "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_calendar" if is_task else "managed_report")
+    elif preset == "blocker-digest" and not wctx.active(_failure_key("blocker_digest.session", session_id)):
+        digest_key = _failure_key("blocker_digest.session", session_id)
+        from .managed_blocker_digest import ManagedSessionBlockerDigest
         try:
-            accepted, created = SessionCalendarTasks(controller).frontier(session_id)
-            wctx.clear(calendar_fail_key)
-            if created:
-                cache.pop(deferred, None)
-                changed.append(_coerce_dict(accepted))
-                return
+            delivered, mutated = ManagedSessionBlockerDigest(controller).deliver_due(session_id)
+            wctx.clear(digest_key)
+            if mutated:
+                changed.append(_coerce_dict(delivered))
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            wctx.fail(calendar_fail_key, "A managed calendar task is unavailable; its original window and work are retained", exc, stage="managed_calendar")
-    report_fail_key = _failure_key("report.session", session_id)
-    if report_config.get("enabled") is True and report_config.get("profile_preset") == "weekly-progress" and report_config.get("route_ref") == route_ref and not wctx.active(report_fail_key):
-        from .steward_reports import ManagedSessionReports
-
-        try:
-            accepted, created = ManagedSessionReports(controller).frontier(session_id)
-            wctx.clear(report_fail_key)
-            if created:
-                cache.pop(deferred, None)
-                changed.append(_coerce_dict(accepted))
-                return
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            wctx.fail(report_fail_key, "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_report")
+            wctx.fail(digest_key, "A managed blocker digest is unavailable; its original window and other work are retained", exc, stage="managed_blocker_digest")
     backed_off = enrolled and wctx.active(goal_fail_key)
     if enrolled and (backed_off or session_goal_id in launching):
         from .managed_goal_continuation import record_deferred_check
@@ -669,6 +653,7 @@ def pump_steward_monitors(
     cancelled: _CancelCheck = lambda: False,
 ) -> list[dict[str, object]]:
     """One cheap frontier check in the existing host; never consume messages."""
+    from ...chat_runtime import ChatTurnAcceptanceUnavailableError
     if controller.closed.is_set() or cancelled():
         return []
     changed = pump_managed_session_monitors(controller, cancelled=cancelled)
@@ -705,6 +690,8 @@ def pump_steward_monitors(
         try:
             _process_steward_binding(controller, service, binding, cache=cache, failures=failures, witnesses=witnesses, fg_checked=fg_checked, changed=changed)
             wctx.clear(binding_fail_key)
+        except ChatTurnAcceptanceUnavailableError:
+            continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             # One unreadable conversation or unavailable provider must not starve other monitors.
             wctx.fail(binding_fail_key, "A native steward monitor is unavailable; original work retained", exc, stage="steward_binding", throttle_key=throttle_key)
@@ -715,6 +702,8 @@ def pump_managed_session_monitors(
     controller: StewardControllerProtocol, *, cancelled: _CancelCheck = lambda: False,
 ) -> list[dict[str, object]]:
     """Advance enrolled Goals and explicit session watches on the existing host."""
+    from ...chat_runtime import ChatTurnAcceptanceUnavailableError
+    from .turn_release import session_owner
     changed: list[dict[str, object]] = []
     cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
     failures: dict[str, tuple[int, str]] = _ensure_dict_cache(controller, "_steward_monitor_failure_state")
@@ -735,9 +724,21 @@ def pump_managed_session_monitors(
         if wctx.active(admit_fail_key, throttle_key=session_throttle_key):
             continue
         try:
-            _process_managed_session(controller, session, launching=launching,
-                                     cache=cache, failures=failures, witnesses=witnesses, changed=changed)
+            if not session.get("managed_agent_id"):
+                continue
+            # A draining peer still owns live Inbox delivery and recovery.
+            # Defer only its Session, before recording any admission evidence.
+            with session_owner(controller, session_id):
+                _process_managed_session(controller, session, launching=launching,
+                                         cache=cache, failures=failures, witnesses=witnesses, changed=changed)
             wctx.clear(admit_fail_key)
+        except ChatTurnAcceptanceUnavailableError:
+            reconcile_draining_peer_inbox(
+                controller,
+                session,
+                _ensure_dict_cache(controller, "_managed_inbox_live_observations"),
+            )
+            continue
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             if session_id and session.get("continue_goal") is True:
                 from .managed_goal_continuation import record_check

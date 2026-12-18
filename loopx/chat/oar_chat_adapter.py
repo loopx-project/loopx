@@ -13,6 +13,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
+import tempfile
 import threading
 from typing import Any, Callable
 import uuid
@@ -20,6 +21,7 @@ import uuid
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..hosts.oar_client import (
+    DEFAULT_RPC_TIMEOUT_SECONDS,
     OAR_TERMINAL_SESSION_REJECTIONS,
     OarHostError,
     OarSessionClient,
@@ -103,6 +105,7 @@ class OarChatAdapter:
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
+    _accepts_images: bool = field(default=False, init=False, repr=False)
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
     _unhealthy: bool = field(default=False, init=False, repr=False)
     context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
@@ -178,6 +181,10 @@ class OarChatAdapter:
         adapter._ensure_oar_session()
         return adapter
 
+    @property
+    def accepts_images(self) -> bool:
+        return self._accepts_images
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "adapter_kind": "oar_runtime",
@@ -220,6 +227,8 @@ class OarChatAdapter:
                     error_code=exc.failure_kind or exc.code,
                 ) from exc
             self._oar_session_key = str(opened["session_key"])
+            capabilities = opened.get("capabilities")
+            self._accepts_images = isinstance(capabilities, Mapping) and capabilities.get("images") is True
             self._unhealthy = False
             native_id = str(opened.get("native_session_id") or "")
             if native_id:
@@ -291,6 +300,17 @@ class OarChatAdapter:
         with self._turns.start() as turn:
             return self._run_turn(message, event_sink, turn, launch_guard=self._launch_guard)
 
+    def start_turn_with_attachments(
+        self, message: str, event_sink: EventSink | None, attachments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        from .attachments import materialize_oar_attachments
+
+        if self.permission_mode != "unrestricted_explicit":
+            raise ValueError("This endpoint does not allow local image input")
+        with self._turns.start() as turn, tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") as folder:
+            _, images = materialize_oar_attachments(attachments, Path(folder), images_only=True)
+            return self._run_turn(message, event_sink, turn, images=images, launch_guard=self._launch_guard)
+
     def start_native_task_turn(
         self,
         message: str,
@@ -333,11 +353,10 @@ class OarChatAdapter:
         selected = str(expected_turn_id or "").strip()
         if not text or not selected:
             raise ValueError("steering requires a message and expected active turn id")
-        current = self._turns.current_id()
-        if not current or current != selected:
+        if not self._turns.wait_for_prompt(selected, DEFAULT_RPC_TIMEOUT_SECONDS):
             raise _oar_chat_error(
                 self.display_name,
-                f"{self.display_name} steering target turn is no longer active.",
+                f"{self.display_name} steering target is not an active prompt.",
                 error_code="steer_turn_mismatch",
                 action="Send a new message or retry against the active turn.",
             )
@@ -399,11 +418,14 @@ class OarChatAdapter:
         turn: OarChatTurn,
         *,
         raw_prompt: bool = False,
+        images: list[dict[str, str]] | None = None,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
         sandbox_disclosure: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         emit: EventSink = event_sink if event_sink is not None else (lambda _kind, _payload: None)
         client, session_key = self._ensure_oar_session()
+        if images and not self.accepts_images:
+            raise ValueError("This runtime did not advertise image input. No message was sent.")
         started_payload: dict[str, Any] = {"upstream_turn_id": turn.id}
         if sandbox_disclosure is not None:
             started_payload["sandbox_policy"] = dict(sandbox_disclosure)
@@ -416,7 +438,9 @@ class OarChatAdapter:
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
             kind = str(event.get("kind") or "")
-            if kind == "tool_call_started":
+            if kind == "turn_started" and is_oar_root_event(event, self.session_id):
+                turn.prompt_started()
+            elif kind == "tool_call_started":
                 emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
             elif kind == "reasoning":
                 emit("agent.phase", {"label": f"{self.display_name} 正在思考"})
@@ -451,6 +475,7 @@ class OarChatAdapter:
                 session_key,
                 lambda: {
                     "sessionKey": session_key, "input": prompt,
+                    **({"images": images} if images else {}),
                     **({"expectedModel": self.requested_model} if raw_prompt and self.requested_model else {}),
                     **({"expectedEffort": self.requested_reasoning_effort}
                        if raw_prompt and self.requested_reasoning_effort else {}),
@@ -506,6 +531,13 @@ class OarChatAdapter:
                 with self.lock:
                     if self._oar_session_key == session_key:
                         self._unhealthy = True
+            if prompt_result.get("failure") == "input_too_large":
+                raise _oar_chat_error(
+                    self.display_name,
+                    f"{self.display_name} rejected the input before starting the turn.",
+                    error_code="input_too_large",
+                    action="Reduce the initial context and retry.",
+                )
             reason = str(prompt_result.get("reason") or code or "prompt rejected")
             raise _oar_chat_error(
                 self.display_name,

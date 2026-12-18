@@ -125,6 +125,7 @@ def _run_probe(
     receipt_path: Path,
     cwd: Path,
     enforce_budget: bool,
+    base_receipt: Path | None = None,
 ) -> None:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(source_root)
@@ -160,6 +161,8 @@ def _run_probe(
         ]
     if not enforce_budget:
         command.append("--measurement-only")
+    elif base_receipt is not None:
+        command.extend(["--base-receipt", str(base_receipt)])
     _run(
         command,
         cwd=cwd,
@@ -350,6 +353,7 @@ def main() -> int:
             receipt_path=candidate_receipt,
             cwd=temp_root,
             enforce_budget=True,
+            base_receipt=base_receipt,
         )
 
         comparison = compare_cli_output_receipts(

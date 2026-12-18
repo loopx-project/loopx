@@ -1,4 +1,4 @@
-import { test, before, after } from 'node:test';
+import { test, before, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -78,7 +78,7 @@ const api = async (path: string, init: RequestInit = {}): Promise<Response> =>
 
 interface RunJson {
   id: string;
-  status: 'running' | 'done' | 'error' | 'skipped' | 'missed';
+  status: 'running' | 'done' | 'quiet' | 'error' | 'skipped' | 'missed';
   threadId: string | null;
   message: string | null;
 }
@@ -132,6 +132,16 @@ const scheduleBody = {
   cron: '* * * * *',
   mode: 'new',
   cwd: null as string | null,
+};
+
+/** Starts a held schedule via the same endpoint as the Workbench. Give the caller time to intervene. */
+const startQuietRun = async (scheduleId: string): Promise<string> => {
+  assert.equal((await api(`/api/schedules/${scheduleId}/run`, { method: 'POST' })).status, 202);
+  const [run] = await runsOf(scheduleId);
+  assert.equal(run.status, 'running');
+  assert.ok(run.threadId);
+  manager.quiet(run.threadId);
+  return run.threadId;
 };
 
 before(async () => {
@@ -291,6 +301,201 @@ test('schedules: same mode keeps one thread; rebinding adopts the new thread', a
   const patched = (await (await api(`/api/schedules/${s.id}`, { method: 'PATCH', body: JSON.stringify({ threadId: other.id }) })).json()) as ScheduleJson;
   assert.equal(patched.threadId, other.id);
 });
+
+for (const mode of ['new', 'same']) {
+  test(`schedules: an editor save without a bound thread runs in the edited directory (${mode})`, async () => {
+    const dir = mkdtempSync(join(workroot, 'next-'));
+    const s = await createSchedule({ ...scheduleBody, mode, enabled: false });
+    // The editor sends an explicit null rather than omitting threadId.
+    const body = { ...scheduleBody, mode, cwd: dir, threadId: null };
+    const path = `/api/schedules/${s.id}`;
+    const saved = await api(path, { method: 'PATCH', body: JSON.stringify(body) });
+    assert.equal(saved.status, 200);
+    assert.equal(((await saved.json()) as ScheduleJson).cwd, dir);
+    assert.equal(store.getSchedule(s.id)?.cwd, dir);
+
+    assert.equal((await api(`${path}/run`, { method: 'POST' })).status, 202);
+    const run = await settle(s.id);
+    assert.equal(run?.status, 'done');
+    assert.ok(run?.threadId);
+    assert.equal(store.getThread(run.threadId)?.cwd, dir);
+  });
+}
+
+test('schedules: binding owns the directory; unbinding validates an edit before saving', async () => {
+  const thread = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const s = await createSchedule({ ...scheduleBody, cwd: mkdtempSync(join(workroot, 'old-')), mode: 'same', enabled: false });
+  const patch = (fields: Record<string, unknown>) =>
+    api(`/api/schedules/${s.id}`, { method: 'PATCH', body: JSON.stringify(fields) });
+  const missing = join(workroot, 'missing');
+  assert.equal((await patch({ threadId: thread.id, cwd: missing })).status, 200);
+  assert.equal(store.getSchedule(s.id)?.cwd, workroot);
+  assert.equal((await patch({ threadId: null, cwd: missing })).status, 400);
+  assert.equal(store.getSchedule(s.id)?.threadId, thread.id);
+  assert.equal(store.getSchedule(s.id)?.cwd, workroot);
+
+  assert.equal((await patch({ threadId: null })).status, 200);
+  assert.equal(store.getSchedule(s.id)?.threadId, null);
+  assert.equal(store.getSchedule(s.id)?.cwd, workroot);
+});
+
+for (const { mode, next, bound, bindRun, notice, archived } of [
+  { mode: 'same', archived: false },
+  { mode: 'new', archived: true },
+  { mode: 'same', next: 'new', bound: true, archived: false },
+  { mode: 'same', next: 'new', archived: false },
+  { mode: 'new', next: 'same', archived: true },
+  { mode: 'new', next: 'same', bindRun: true, archived: false },
+  { mode: 'new', next: 'same', notice: true, archived: false },
+]) {
+  const context = bound ? 'already bound' : bindRun ? 'bound during run' : notice ? 'unread notice' : 'first run';
+  test(`schedules: quiet run in ${mode}${next ? ` edited to ${next}` : ''} (${context})`, async () => {
+    const thread = bound ? await manager.createThread({ agent: 'stub', cwd: workroot }) : null;
+    const s = await createSchedule({ ...scheduleBody, mode, threadId: thread?.id ?? null, enabled: false });
+    const path = `/api/schedules/${s.id}`;
+    hold();
+    try {
+      const threadId = await startQuietRun(s.id);
+      if (thread) assert.equal(threadId, thread.id);
+      if (notice) manager.notice(threadId, 'Needs attention');
+      if (next) {
+        const body = { mode: next, threadId: bindRun ? threadId : null };
+        const saved = await api(path, { method: 'PATCH', body: JSON.stringify(body) });
+        assert.equal(saved.status, 200);
+        assert.equal(((await saved.json()) as ScheduleJson).mode, next);
+      }
+      release();
+      assert.equal((await settle(s.id))?.status, 'quiet');
+      const ended = store.getThread(threadId);
+      assert.equal(ended?.status, 'idle');
+      assert.equal(ended.unread, !!notice);
+      assert.equal(!!ended.archivedAt, archived);
+    } finally {
+      release();
+      await api(path, { method: 'DELETE' });
+    }
+  });
+}
+
+const deferred = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+};
+
+function holdArchive(t: TestContext) {
+  const closing = deferred(), closed = deferred();
+  t.after(closed.resolve);
+  t.mock.method(stubAdapter, 'start', async () => ({
+    ...stubSession(),
+    async close() { closing.resolve(); await closed.promise; },
+  }));
+  const updates = t.mock.method(manager, 'updateThread');
+  return { closing: closing.promise, async finish(threadId: string) {
+    closed.resolve();
+    const archive = updates.mock.calls.find(c => c.arguments[0] === threadId && c.arguments[1].archived);
+    assert.ok(archive);
+    await archive.result;
+  } };
+}
+
+test('schedules: quiet run keeps a thread bound while its session closes', { timeout: 5000 }, async t => {
+  const archive = holdArchive(t);
+  const s = await createSchedule({ ...scheduleBody, enabled: false });
+  t.after(() => scheduler.remove(s.id));
+  hold();
+  try {
+    const threadId = await startQuietRun(s.id);
+    release();
+    await archive.closing;
+    const bound = await createSchedule({ ...scheduleBody, mode: 'same', threadId, cron: '0 0 1 1 *' });
+    t.after(() => scheduler.remove(bound.id));
+    assert.equal(bound.problem, null);
+    await archive.finish(threadId);
+    assert.equal(store.getThread(threadId)?.archivedAt, null);
+    assert.equal((await scheduler.runNow(bound.id)).status, 'running');
+    assert.equal((await settle(bound.id))?.threadId, threadId);
+  } finally {
+    release();
+  }
+});
+
+test('schedules: a quiet run leaves an accepted follow-up in the queue to finish', { timeout: 5000 }, async t => {
+  const sessions = t.mock.method(stubAdapter, 'start');
+  const s = await createSchedule({ ...scheduleBody, enabled: false });
+  const path = `/api/schedules/${s.id}`;
+  hold();
+  try {
+    const threadId = await startQuietRun(s.id);
+    assert.equal((await api(path, { method: 'PATCH', body: JSON.stringify({ mode: 'same', threadId: null }) })).status, 200);
+    const threadPath = `/api/threads/${threadId}`;
+    const response = await api(`${threadPath}/turns`, { method: 'POST', body: JSON.stringify({ text: 'follow-up', queue: true }) });
+    assert.equal(response.status, 202);
+    assert.equal((await response.json() as { queued?: boolean }).queued, true);
+    release();
+    assert.equal((await settle(s.id))?.status, 'quiet');
+    for (let i = 0; i < 100; i++) {
+      const thread = manager.threadView(threadId);
+      if (thread.archivedAt || thread.status === 'idle' && !thread.queued.length && thread.unread) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const thread = manager.threadView(threadId);
+    assert.equal(thread.archivedAt, null);
+    assert.deepEqual(thread.queued, []);
+    const starts = store.listEventsOfType(threadId, 'turn.started');
+    assert.equal(starts.length, 2);
+    assert.equal(starts[0].data.scheduled, true);
+    assert.equal(starts[1].data.displayText ?? starts[1].data.text, 'follow-up');
+    assert.ok(store.listEventsOfType(threadId, 'message.delta').some(e => e.data.text === 'echo: follow-up'));
+    assert.equal(sessions.mock.callCount(), 1, 'keep the session open for its queued follow-up');
+  } finally {
+    release();
+    scheduler.remove(s.id);
+  }
+});
+
+for (const admitting of [false, true]) {
+  test(`schedules: an earlier quiet run cannot archive a newer turn (${admitting ? 'admitting' : 'finished and read'})`, { timeout: 5000 }, async t => {
+    const archive = holdArchive(t);
+    const s = await createSchedule({ ...scheduleBody, enabled: false });
+    t.after(() => scheduler.remove(s.id));
+    const checking = deferred(), checked = deferred();
+    t.after(checked.resolve);
+    if (admitting) t.mock.method(manager, 'checkImages', async () => { checking.resolve(); await checked.promise; });
+    hold();
+    try {
+      const threadId = await startQuietRun(s.id);
+      release();
+      await archive.closing;
+      const threadPath = `/api/threads/${threadId}`;
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+      const body = { text: 'a newer turn', ...(admitting ? { images: [{ data: png, mimeType: 'image/png' }] } : {}) };
+      const sent = api(`${threadPath}/turns`, { method: 'POST', body: JSON.stringify(body) });
+      if (admitting) {
+        await checking.promise;
+        assert.equal(store.listTurns(threadId).length, 1, 'the follow-up has not yet started');
+        await archive.finish(threadId);
+        checked.resolve();
+      }
+      const response = await sent;
+      assert.equal(response.status, 202);
+      for (let i = 0; i < 100 && !store.getThread(threadId)?.unread; i++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(store.getThread(threadId)?.status, 'idle');
+      assert.equal(store.getThread(threadId)?.unread, true);
+      assert.equal(store.listTurns(threadId).length, 2);
+      if (!admitting) {
+        const read = await api(threadPath, { method: 'PATCH', body: JSON.stringify({ unread: false }) });
+        assert.equal(read.status, 200);
+        assert.equal((await read.json() as { unread: boolean }).unread, false);
+        await archive.finish(threadId);
+      }
+      assert.equal(manager.threadView(threadId).archivedAt, null);
+    } finally {
+      release();
+      checked.resolve();
+    }
+  });
+}
 
 test('schedules: a previous run still going means the next one is skipped', async () => {
   const s = await createSchedule({ ...scheduleBody, name: '慢任务' });

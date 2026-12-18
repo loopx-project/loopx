@@ -1868,6 +1868,7 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
         "todo_id": "todo_followup_1",
         "status": "open",
         "task_class": "advancement_task",
+        "claimed_by": actor["agent_id"], "unblocks_todo_id": monitor_todo["todo_id"],
         "target_key": "steward-monitor-followup:todo_mon_1",
         "updated_at": "2026-12-08T10:45:43Z",
         "note": "",
@@ -2269,6 +2270,11 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
             "scheduler": {"acknowledged": True},
         },
     )
+    assert resolve_advancement_turn_id(failed_zero_store, actor, todo, now=after_cooldown) == base + ".precommit-retry"
+    assert resolve_advancement_turn_id(
+        failed_zero_store, actor, todo, now=after_cooldown,
+        controller=SimpleNamespace(coordination_runtime_root=committed_root),
+    ) is None
     assert is_exhausted_zero_write_followup_todo(
         FakeStore(wait_turn), actor, todo, now=after_cooldown, runtime_root=committed_root
     ) is False
@@ -2610,6 +2616,7 @@ def test_followup_rearm_fails_closed_on_transient_goal_route_failure_with_separa
         "todo_id": "todo_followup_split_1",
         "status": "open",
         "task_class": "advancement_task",
+        "claimed_by": actor["agent_id"], "unblocks_todo_id": monitor_todo["todo_id"],
         "target_key": "steward-monitor-followup:todo_mon_split_1",
         "updated_at": "2026-12-08T10:45:43Z",
         "note": "",

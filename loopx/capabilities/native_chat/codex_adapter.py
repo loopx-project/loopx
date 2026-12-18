@@ -37,7 +37,7 @@ from ...hosts.codex_capabilities import (
 
 if TYPE_CHECKING:
     from ...chat_runtime import ChatRuntimeAdapter, ChatRuntimeController
-    from ...extensions.lark.private_ingress import NativeReplyContext
+    from ...extensions.managed_delivery import NativeReplyContext
     from .external_conversations import ChatExternalConversations
 
 JsonDict = dict[str, object]
@@ -1343,11 +1343,18 @@ class CodexAppServerAdapter:
 def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, message: str,
                           event_sink: EventSink, attachments: list[JsonDict]) -> JsonDict:
     """Keep attachment support and recovered source-route checks at the adapter."""
-    from ...chat.attachments import require_text_document_route
+    from ...chat.attachments import managed_image_runtime, require_text_document_route
+    from ...chat.oar_chat_adapter import OarChatAdapter
     from .antigravity_adapter import AntigravityAdapter
     require_text_document_route(session, attachments, origin=str(turn.get("origin") or "web"))
+    if isinstance(adapter, OarChatAdapter):
+        if turn.get("origin") != "web" or managed_image_runtime(session) != adapter.runtime_id:
+            raise ValueError("Image input does not match this local managed conversation")
+        return adapter.start_turn_with_attachments(message, event_sink, attachments)
     if not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
-        raise ValueError("attachments currently require the Codex or Antigravity Agent endpoint")
+        raise ValueError(
+            "attachments currently require the Codex or Antigravity endpoint"
+        )
     return adapter.start_turn_with_attachments(message, event_sink, attachments)
 
 
@@ -1357,7 +1364,7 @@ def start_external_turn(store: object, adapter: ChatRuntimeAdapter, session: Jso
     if (not isinstance(adapter, CodexAppServerAdapter) or adapter.uses_oar_backend
             or adapter.session.read_only_review or turn.get("origin") != "lark"):
         return adapter.start_turn(message, event_sink)
-    from ...extensions.lark.private_ingress import native_reply_context
+    from ...extensions.managed_delivery import native_reply_context
 
     native = adapter.session
     previous, adapter._native_reply_context = adapter._native_reply_context, None

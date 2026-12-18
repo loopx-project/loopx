@@ -48,7 +48,7 @@ async function verifyLeaseSelection(store: AuthorityStore): Promise<void> {
   assert.equal(snapshot.store_identity, (full.snapshot as JsonObject).store_identity);
   assert.notEqual(snapshot.query_sha256, (full.snapshot as JsonObject).query_sha256);
   const after = {snapshot, todo_offset: 0, lease_offset: 1};
-  const last = await readCanonicalSnapshotFromStore({...request, lease_todo_ids: ids.toReversed(), after}, store);
+  const last = await readCanonicalSnapshotFromStore({...request, lease_todo_ids: [...ids].reverse(), after}, store);
   assert.deepEqual(last.leases, (page.leases as JsonObject[]).slice(1));
   await assert.rejects(readCanonicalSnapshotFromStore({...request,
     lease_todo_ids: [...ids.slice(0, 2), "todo_different_missing_lease"], after}, store), /canonical snapshot changed/);
@@ -62,6 +62,23 @@ for (const provider of (qualifiedSqlite ? ["file", "sqlite"] : ["file"]) as ("fi
     const {store} = await fixture(t, provider);
     await verifyLeaseSelection(store);
   });
+  for (const state of ["active", "retiring"] as const) {
+    test(`${provider}: exact Todo snapshot rejects foreign and retiring lifetimes (${state})`, async t => {
+      const {store} = await fixture(t, provider);
+      const {projection} = productionScaleCoordinationFixture("goal-a", "native");
+      const ref = {goal_id: "goal-a", goal_instance_id: "ginst_" + "a".repeat(32)};
+      projection.goal_acceptance_lifecycle = {schema_version: "loopx_goal_acceptance_lifecycle_v0", state, goal_ref: ref};
+      await seedSnapshot(store, projection);
+      const before = await store.loadAuthority();
+      const request = snapshotRequest({include_leases: false, goal_ref: ref});
+      const read = (extra: JsonObject) => readCanonicalSnapshotFromStore({...request, ...extra}, store);
+      await assert.rejects(read({goal_ref: {...ref, goal_instance_id: "ginst_" + "b".repeat(32)}}), /lifetime/);
+      await assert.rejects(read({include_leases: true}), /read-only/);
+      if (state === "retiring") await assert.rejects(read({}), /lifetime/);
+      else assert.equal((await read({})).status, "page");
+      assert.deepEqual(await store.loadAuthority(), before);
+    });
+  }
   for (const defect of ["manifest", "digest"] as const) {
     test(`${provider}: invalid projection is distinct from an invalid snapshot request (${defect})`, async t => {
       const root = await mkdtemp(join(tmpdir(), "snapshot-invalid-projection-"));

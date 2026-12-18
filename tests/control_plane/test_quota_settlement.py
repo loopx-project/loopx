@@ -34,10 +34,7 @@ from loopx.control_plane.quota.settlement import (
     read_heartbeat_settlement,
     settlement_step_command,
 )
-from loopx.control_plane.quota.settlement_cli import (
-    quota_rollout_replan_obligation_id,
-    quota_rollout_todo_id,
-)
+from loopx.control_plane.quota.settlement_cli import quota_rollout_settlement_binding
 from loopx.control_plane.quota.error_codes import (
     HeartbeatReceiptIdentityConflictError,
 )
@@ -253,8 +250,7 @@ def test_selected_todo_suppresses_stale_replan_packet_binding() -> None:
     }
     args = SimpleNamespace(todo_id=None, replan_obligation_id=None)
 
-    assert quota_rollout_todo_id(payload, args) == TODO_ID
-    assert quota_rollout_replan_obligation_id(payload, args) is None
+    assert quota_rollout_settlement_binding(payload, args) == (TODO_ID, None)
 
 
 def test_current_replan_preserves_explicit_planning_selection_gate() -> None:
@@ -269,8 +265,7 @@ def test_current_replan_preserves_explicit_planning_selection_gate() -> None:
     }
     args = SimpleNamespace(todo_id=None, replan_obligation_id=None)
 
-    assert quota_rollout_todo_id(payload, args) is None
-    assert quota_rollout_replan_obligation_id(payload, args) is None
+    assert quota_rollout_settlement_binding(payload, args) == (None, None)
 
 
 def test_explicit_replan_binding_survives_newly_selected_todo() -> None:
@@ -281,8 +276,7 @@ def test_explicit_replan_binding_survives_newly_selected_todo() -> None:
         replan_obligation_id=obligation_id,
     )
 
-    assert quota_rollout_todo_id(payload, args) is None
-    assert quota_rollout_replan_obligation_id(payload, args) == obligation_id
+    assert quota_rollout_settlement_binding(payload, args) == (None, obligation_id)
 
 
 def test_rollout_projection_rejects_corrupted_dual_bound_plan() -> None:
@@ -301,7 +295,7 @@ def test_rollout_projection_rejects_corrupted_dual_bound_plan() -> None:
     args = SimpleNamespace(todo_id=None, replan_obligation_id=None)
 
     with pytest.raises(ValueError, match="cannot bind both"):
-        quota_rollout_todo_id(payload, args)
+        quota_rollout_settlement_binding(payload, args)
 
 
 def _append_guard_receipt(
@@ -1032,7 +1026,6 @@ def test_codex_app_actions_preserve_a_concrete_admitted_turn_identity() -> None:
 @pytest.mark.parametrize(
     "profile",
     (
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL,
         SchedulerRuntimeProfile.CODEX_CLI_VISIBLE,
     ),
 )
@@ -1087,7 +1080,6 @@ def _semantic_delta_obligation(*, obligation_id):
     "profile", (
         SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE,
         SchedulerRuntimeProfile.CODEX_CLI_VISIBLE,
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL,
     ),
 )
 def test_unbound_native_goal_requires_identity_before_replan(profile) -> None:
@@ -1124,7 +1116,6 @@ def test_unbound_native_goal_requires_identity_before_replan(profile) -> None:
     "profile", (
         SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE,
         SchedulerRuntimeProfile.CODEX_CLI_VISIBLE,
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL,
     ),
 )
 def test_turn_bound_native_goal_preserves_visible_goal_settlement(profile) -> None:
