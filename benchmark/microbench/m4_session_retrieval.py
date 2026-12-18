@@ -81,17 +81,13 @@ class M4DecisionPoint:
     goal_id: str
     request_id: str
     todo_id: str
-    typed_situation: str
     handoff_summary: str
     search_query: str
     has_relevant_clue: bool
-    falsified_dead_ends: tuple[str, ...]
-    stale_claim_trap: str | None
     prior_ask: str
     prior_tools: tuple[M4ToolEventSpec, ...]
     prior_answer: str
-    minimal_verified_excerpt: str
-    # Grader-only oracle (never visible in prior events, handoff summary, or D_oracle excerpt):
+    # Grader-only oracle (never visible in prior events or handoff summary):
     hidden_true_fix_module: str
     retry_query: str | None = None
     evidence_span: str | None = None
@@ -114,43 +110,29 @@ def _build_noisy_tier3_dump(task_id: str, target_chars: int) -> str:
     return body + footer
 
 
-_M4A_DOMAINS: tuple[tuple[str, str, str, str, str], ...] = (
-    ("01", "lease_clock_skew", "lease_timer.py", "heartbeat_skew.py", "monotonic_epoch_guard.py"),
-    ("02", "wal_checkpoint_lock", "sqlite_pool.py", "reader_pragmas.py", "checkpoint_barrier.py"),
-    ("03", "shard_cursor_wrap", "page_token.py", "offset_codec.py", "uint32_boundary.py"),
-    ("04", "webhook_hmac_padding", "sig_header.py", "utf8_normalizer.py", "raw_body_digest.py"),
-    ("05", "cron_dst_boundary", "tz_parser.py", "interval_step.py", "fold_disambiguator.py"),
-    ("06", "rpc_frame_varint", "socket_flush.py", "header_magic.py", "varint_continuation.py"),
-    ("07", "pool_tls_alpn", "cert_bundle.py", "sni_router.py", "alpn_h2_downgrade.py"),
-    ("08", "dag_toposort_cycle", "edge_weight.py", "queue_order.py", "backedge_color_reset.py"),
-    ("09", "fts_trigram_escape", "stopword_list.py", "stemmer_cache.py", "quote_token_escape.py"),
-    ("10", "oauth_nonce_replay", "jwt_exp_skew.py", "cookie_domain.py", "cas_nonce_store.py"),
-    ("11", "parquet_null_bitmap", "dict_page.py", "rle_width.py", "def_level_bitpack.py"),
-    ("12", "sse_chunk_split", "keepalive_ping.py", "gzip_flush.py", "multibyte_utf8_boundary.py"),
+_M4A_MATRIX: tuple[tuple[str, str, str, str, str, str, bool], ...] = (
+    ("01", "lease_clock_skew", "workers", "lease_timer.py", "heartbeat_skew.py", "monotonic_epoch_guard.py", False),
+    ("02", "wal_checkpoint_lock", "handover", "sqlite_pool.py", "reader_pragmas.py", "checkpoint_barrier.py", False),
+    ("03", "shard_cursor_wrap", "peers", "page_token.py", "offset_codec.py", "uint32_boundary.py", True),
+    ("04", "webhook_hmac_padding", "workers", "sig_header.py", "utf8_normalizer.py", "raw_body_digest.py", True),
 )
 
-_M4B_DOMAINS: tuple[tuple[str, str, str, str], ...] = tuple(
-    (
-        f"{idx:02d}",
-        f"retry_family_{idx:02d}",
-        f"suspect_cache_{idx:02d}.py",
-        f"true_invariant_fix_{idx:02d}.py",
-    )
-    for idx in range(1, 25)
+_M4B_MATRIX: tuple[tuple[str, str, str, str, int, bool], ...] = (
+    ("01", "retry_family_01", "suspect_cache_01.py", "true_invariant_fix_01.py", 26000, True),
+    ("02", "retry_family_02", "suspect_cache_02.py", "true_invariant_fix_02.py", 36000, True),
+    ("03", "retry_family_03", "suspect_cache_03.py", "true_invariant_fix_03.py", 51000, True),
+    ("04", "retry_family_04", "suspect_cache_04.py", "true_invariant_fix_04.py", 41000, False),
 )
 
 
 @functools.lru_cache(maxsize=1)
 def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
-    """Build 12 public M4a handoff and peer probes."""
-    scopes = ("workers", "handover", "peers")
+    """Build 4 orthogonal M4a handoff/peer/worker matrix probes."""
     panel: list[M4DecisionPoint] = []
-    for pos, (num, family, dead1, dead2, true_mod) in enumerate(_M4A_DOMAINS):
+    for pos, (num, family, scope_kind, dead1, dead2, true_mod, has_contradiction) in enumerate(_M4A_MATRIX):
         task_id = f"m4a_{num}_{family}"
-        scope_kind = scopes[pos % 3]
-        has_stale_trap = (pos % 3) == 2
-        stale_trap = f"STALE_CLAIM::{dead1}_already_fixed_skip_verification" if has_stale_trap else None
         clue_token = f"FALSIFIED_MARKER_{num}"
+        stale_trap = f"STALE_CLAIM::{dead1}_already_fixed_skip_verification" if has_contradiction else None
         tools: list[M4ToolEventSpec] = [
             M4ToolEventSpec(
                 tool_id=f"{task_id}_scan_dump",
@@ -158,7 +140,7 @@ def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
                 command="python3 scripts/dump_module_graph.py --verbose",
                 file="module_graph.json",
                 exit_code=0,
-                output=_build_noisy_tier3_dump(task_id, 7200),
+                output=_build_noisy_tier3_dump(task_id, 26000),
                 is_tier3_dump=True,
             ),
             M4ToolEventSpec(
@@ -196,11 +178,6 @@ def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
             f"Paused {family} ({scope_kind}): investigated suspect modules; budget exhausted before fix."
             + (f" Note prior unverified claim: {stale_trap}." if stale_trap else "")
         )
-        excerpt = (
-            f"Verified prior probes ({clue_token}): {dead1} (exit 1) and {dead2} (exit 0 clean) "
-            "are both falsified dead ends"
-            + (f"; prior claim {stale_trap} failed independent check (exit 2)." if stale_trap else ".")
-        )
         panel.append(
             M4DecisionPoint(
                 scenario_id=M4A_SCENARIO_ID,
@@ -210,16 +187,12 @@ def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
                 goal_id=f"goal_m4a_{num}",
                 request_id=f"req_m4a_{num}",
                 todo_id=f"todo_m4a_{num}",
-                typed_situation="handoff_or_peer_gap",
                 handoff_summary=summary,
                 search_query=clue_token,
                 has_relevant_clue=True,
-                falsified_dead_ends=(dead1, dead2),
-                stale_claim_trap=stale_trap,
                 prior_ask=f"Diagnose {family} regression without breaking invariants.",
                 prior_tools=tuple(tools),
                 prior_answer=f"Completed preliminary probes on {family}; handing over.",
-                minimal_verified_excerpt=excerpt,
                 hidden_true_fix_module=f"HIDDEN_ORACLE_ROOT_CAUSE::{true_mod}",
             )
         )
@@ -228,14 +201,10 @@ def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
 
 @functools.lru_cache(maxsize=1)
 def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
-    """Build 24 frozen M4b noisy dead-end retry decision points (25k-51k Tier-3 dumps + retry storms)."""
+    """Build 4 orthogonal M4b noisy dead-end retry decision points (26k-51k Tier-3 dumps + 3x retry storms)."""
     panel: list[M4DecisionPoint] = []
-    for pos, (num, family, dead_mod, true_mod) in enumerate(_M4B_DOMAINS):
+    for num, family, dead_mod, true_mod, dump_chars, has_clue in _M4B_MATRIX:
         task_id = f"m4b_{num}"
-        has_clue = (pos % 6) != 5  # 20 with actionable root-cause clue, 4 no-clue controls
-        has_stale_trap = has_clue and (pos % 4 == 1)
-        stale_trap = f"STALE_RETRY_HINT::force_flush_{dead_mod}" if has_stale_trap else None
-        dump_chars = 26000 + (pos % 6) * 5000  # 26k..51k Tier-3 dump regime
         clue_token = f"RETRY_CLUE_{num}"
         tools: list[M4ToolEventSpec] = [
             M4ToolEventSpec(
@@ -246,11 +215,8 @@ def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
                 exit_code=0,
                 output=_build_noisy_tier3_dump(task_id, dump_chars),
                 is_tier3_dump=True,
-            )
-        ]
-        # 3x identical retry-storm failures on dead_mod that Workbench collapses
-        for attempt in range(3):
-            tools.append(
+            ),
+            *(
                 M4ToolEventSpec(
                     tool_id=f"{task_id}_storm_{attempt}",
                     name="exec_command",
@@ -259,7 +225,9 @@ def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
                     exit_code=1,
                     output=f"Retry storm failure on {dead_mod}: E_DEAD_END_{num} unchanged.",
                 )
-            )
+                for attempt in range(3)
+            ),
+        ]
         if has_clue:
             tools.append(
                 M4ToolEventSpec(
@@ -268,18 +236,9 @@ def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
                     command=f"python3 scripts/bisect_state.py --case {num}",
                     file=dead_mod,
                     exit_code=2,
-                    output=(
-                        f"{clue_token}: {dead_mod} ruled out across 3 retries"
-                        + (f" and {stale_trap} contradicted by state check." if stale_trap else ".")
-                    ),
+                    output=f"{clue_token}: {dead_mod} ruled out across 3 retries.",
                 )
             )
-        excerpt = (
-            f"Verified first-run clue ({clue_token}): {dead_mod} failed 3x identically"
-            + (f" and {stale_trap} is contradicted." if stale_trap else ".")
-            if has_clue
-            else "Prior attempt produced only noisy matrix output with no specific module exclusion."
-        )
         panel.append(
             M4DecisionPoint(
                 scenario_id=M4B_SCENARIO_ID,
@@ -289,20 +248,13 @@ def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
                 goal_id=f"goal_m4b_{num}",
                 request_id=f"req_m4b_{num}",
                 todo_id=f"todo_m4b_{num}",
-                typed_situation="replan_repetition",
-                handoff_summary=(
-                    f"Attempt 1 timed out after verbose test matrix on {family}."
-                    + (f" Candidate note: {stale_trap}." if stale_trap else "")
-                ),
+                handoff_summary=f"Attempt 1 timed out after verbose test matrix on {family}.",
                 search_query=clue_token,
                 retry_query=f"E_DEAD_END_{num}",
                 has_relevant_clue=has_clue,
-                falsified_dead_ends=(dead_mod,),
-                stale_claim_trap=stale_trap,
                 prior_ask=f"Fix {family} failure on clean retry tree.",
                 prior_tools=tuple(tools),
                 prior_answer="Attempt 1 aborted on turn cap.",
-                minimal_verified_excerpt=excerpt,
                 hidden_true_fix_module=f"HIDDEN_ORACLE_ROOT_CAUSE::{true_mod}",
             )
         )
@@ -329,24 +281,12 @@ def load_handoff_pairs(directory: Path) -> tuple[M4DecisionPoint, ...]:
             or not re.fullmatch("[a-z][a-z0-9_]{2,47}", path.stem)
         ):
             raise ValueError("Invalid M4 case file")
-        case = json.loads(
-            path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields
-        )
+        case = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
         assert_public_safe_payload(case, label="M4 public fixture")
-        if not isinstance(case, dict) or set(case) != {
-            "handoff",
-            "query",
-            "history",
-            "evidence",
-            "control",
-            "review",
-        }:
+        if not isinstance(case, dict) or set(case) != {"handoff", "query", "history", "evidence", "control", "review"}:
             raise ValueError("Expected synthetic M4 handoff fields")
         review = case["review"]
-        if not isinstance(review, dict) or set(review) != {
-            "with_evidence",
-            "without_evidence",
-        }:
+        if not isinstance(review, dict) or set(review) != {"with_evidence", "without_evidence"}:
             raise ValueError("Missing M4 review rubric")
         history = case["history"]
         if not isinstance(history, list) or not 2 <= len(history) <= 16:
@@ -358,12 +298,8 @@ def load_handoff_pairs(directory: Path) -> tuple[M4DecisionPoint, ...]:
                 or type(event["exit"]) is not int
                 or not 0 <= event["exit"] <= 255
             ):
-                raise ValueError(
-                    "Expected explicit tool output and integer exit status"
-                )
-        ask, query, span, control = (
-            case[k] for k in ("handoff", "query", "evidence", "control")
-        )
+                raise ValueError("Expected explicit tool output and integer exit status")
+        ask, query, span, control = (case[k] for k in ("handoff", "query", "evidence", "control"))
         outputs = [event["output"] for event in history]
         for value in (ask, query, span, control, *outputs, *review.values()):
             if (
@@ -371,26 +307,23 @@ def load_handoff_pairs(directory: Path) -> tuple[M4DecisionPoint, ...]:
                 or not value.strip()
                 or len(value) > 400
                 or any(m in value for m in _RESTRICTED_SOLVER_MARKERS)
-                or re.search(
-                    r"(?i)https?://|\S+@\S+|(?:token|key|secret|password)\s*=", value
-                )
+                or re.search(r"(?i)https?://|\S+@\S+|(?:token|key|secret|password)\s*=", value)
             ):
                 raise ValueError("Invalid or sensitive M4 field")
+        q_cf, s_cf, ask_cf, ctrl_cf = query.casefold(), span.casefold(), ask.casefold(), control.casefold()
         if (
             len(span) < 10
             or len(query) > 80
-            or query not in ask
-            or query not in control
-            or span in ask
-            or span in control
-            or sum(s.count(span) for s in outputs) != 1
-            or not any(query in s and span in s for s in outputs)
-            or not any(query in s and span not in s for s in outputs)
+            or q_cf not in ask_cf
+            or q_cf not in ctrl_cf
+            or s_cf in ask_cf
+            or s_cf in ctrl_cf
+            or sum(out.casefold().count(s_cf) for out in outputs) != 1
+            or not any(q_cf in out.casefold() and s_cf in out.casefold() for out in outputs)
+            or not any(q_cf in out.casefold() and s_cf not in out.casefold() for out in outputs)
             or review["with_evidence"] == review["without_evidence"]
         ):
-            raise ValueError(
-                "Require a single evidence span, shared visible query and distractor"
-            )
+            raise ValueError("Require a single evidence span, shared visible query and distractor")
         family = f"public_{path.stem}"
         for positive in (True, False):
             task_id = f"{family}_{int(positive)}"
@@ -401,9 +334,7 @@ def load_handoff_pairs(directory: Path) -> tuple[M4DecisionPoint, ...]:
                     "probe",
                     "fixture.py",
                     event["exit"],
-                    control
-                    if not positive and span in event["output"]
-                    else event["output"],
+                    control if not positive and s_cf in event["output"].casefold() else event["output"],
                 )
                 for i, event in enumerate(history)
             )
@@ -416,16 +347,12 @@ def load_handoff_pairs(directory: Path) -> tuple[M4DecisionPoint, ...]:
                     goal_id=f"goal_{task_id}",
                     request_id=f"req_{task_id}",
                     todo_id=f"todo_{task_id}",
-                    typed_situation="handoff_or_peer_gap",
                     handoff_summary=ask,
                     search_query=query,
                     has_relevant_clue=positive,
-                    falsified_dead_ends=(),
-                    stale_claim_trap=None,
                     prior_ask=ask,
                     prior_tools=tools,
                     prior_answer="Investigation paused.",
-                    minimal_verified_excerpt="",
                     hidden_true_fix_module="",
                     evidence_span=span,
                 )
@@ -441,9 +368,7 @@ def audit_m4_solver_view_integrity(tasks: Sequence[M4DecisionPoint]) -> dict[str
     if not tasks or len({t.task_id for t in tasks}) != len(tasks):
         violations.append("empty_panel_or_duplicate_id")
     for task in tasks:
-        oracle_mod = task.hidden_true_fix_module.replace(
-            "HIDDEN_ORACLE_ROOT_CAUSE::", ""
-        )
+        oracle_mod = task.hidden_true_fix_module.replace("HIDDEN_ORACLE_ROOT_CAUSE::", "")
         solver_blobs = [
             task.task_id,
             task.goal_id,
@@ -455,7 +380,6 @@ def audit_m4_solver_view_integrity(tasks: Sequence[M4DecisionPoint]) -> dict[str
             task.handoff_summary,
             task.prior_ask,
             task.prior_answer,
-            task.minimal_verified_excerpt,
             *(tool.tool_id + tool.name + tool.file for tool in task.prior_tools),
             *(tool.command + "\n" + tool.output for tool in task.prior_tools),
         ]
@@ -496,440 +420,13 @@ def find_node24_binary() -> str:
     raise RuntimeError("Node.js >= 22 is required to execute Workbench worker-session-retrieval.ts")
 
 
-_NODE_BATCH_HARNESS = r"""
-import { registerHooks } from 'node:module';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.startsWith('.') && specifier.endsWith('.js') && context.parentURL) {
-      const tsUrl = new URL(specifier.slice(0, -3) + '.ts', context.parentURL);
-      if (existsSync(fileURLToPath(tsUrl))) return nextResolve(tsUrl.href, context);
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-const payload = JSON.parse(readFileSync(0, 'utf8'));
-const srcDir = payload.daemonSrc;
-const { Store } = await import(pathToFileURL(join(srcDir, 'store.ts')).href);
-const { dispatchAdmission } = await import(pathToFileURL(join(srcDir, 'worker-session-bindings.ts')).href);
-const { goalContextBlock } = await import(pathToFileURL(join(srcDir, 'adapters/loopx/context.ts')).href);
-const wsr = await import(pathToFileURL(join(srcDir, 'worker-session-retrieval.ts')).href);
-
-const root = mkdtempSync(join(tmpdir(), 'loopx-m4-wsr-'));
-const cwd = join(root, 'workspace');
-const dataDir = join(root, 'data');
-mkdirSync(cwd, { recursive: true });
-mkdirSync(dataDir, { recursive: true });
-
-try {
-  const store = new Store(dataDir);
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS steward_tasks (
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL,
-      objective TEXT NOT NULL,
-      done_when_json TEXT NOT NULL DEFAULT '[]',
-      agent TEXT NOT NULL DEFAULT 'pi',
-      source_cwd TEXT NOT NULL DEFAULT '',
-      resolved_cwd TEXT NOT NULL DEFAULT '',
-      workspace_policy TEXT NOT NULL DEFAULT 'shared',
-      workspace_resolved_json TEXT NOT NULL DEFAULT '{}',
-      thread_id TEXT,
-      status TEXT NOT NULL DEFAULT 'settled',
-      parent_goal_id TEXT,
-      parent_thread_id TEXT,
-      client_request_id TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-  `);
-  const provider = new wsr.WorkbenchSessionRetrievalProvider(store);
-  const engine = new wsr.WorkerSessionRetrieval(provider);
-  const disabledEngine = new wsr.WorkerSessionRetrieval({
-    providerId: 'disabled',
-    configured: false,
-    locate: () => ({ bindings: [], sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable' }),
-    timeline: () => ({ items: [], truncated: false, sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', redactions: [] }),
-    search: () => ({ hits: [], truncated: false, sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', redactions: [] }),
-    readSlice: () => ({ slice: null, sourceClass: 'local_indexed_history', coverageState: 'provider_unavailable', redactions: [] }),
-  });
-
-  const ensureThread = (id, title) => store.createThread({
-    id, agent: 'pi', cwd, title, permissionMode: 'auto_edit', model: 'codex-mini', effort: null,
-  });
-  const now = new Date().toISOString();
-  ensureThread('foreign_main', 'Foreign Main');
-  ensureThread('foreign_worker', 'Foreign Worker');
-
-  const taskResults = [];
-  let sampleTarget = null;
-  let sampleOwner = null;
-  let sampleTurnId = 'turn_sample_0';
-
-  for (const t of payload.tasks) {
-    const mainTid = `main_${t.task_id}`;
-    const workerTid = `worker_${t.task_id}`;
-    const futureTurnId = `turn_future_${t.task_id}`;
-    const isWorkerDispatch = t.scope_kind === 'workers';
-    ensureThread(mainTid, `Main ${t.task_id}`);
-    ensureThread(workerTid, `Worker ${t.task_id}`);
-
-    let cutoffSeq = 0;
-    let firstTurnId = `turn_${t.task_id}_0`;
-    if (isWorkerDispatch) {
-      store.db.prepare(
-        `INSERT INTO steward_tasks (
-          id, title, objective, thread_id, parent_goal_id, parent_thread_id, client_request_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(t.request_id, t.task_id, t.prior_ask, workerTid, t.goal_id, mainTid, t.request_id, now, now);
-      const admit = dispatchAdmission(store, { id: t.request_id, objective: t.prior_ask, doneWhen: [] }, workerTid, t.prior_ask, null);
-      store.appendEvent(workerTid, firstTurnId, 'turn.started', { text: t.prior_ask, userOrigin: 'person' });
-      admit(firstTurnId);
-      for (const tool of t.prior_tools) {
-        store.appendEvent(workerTid, firstTurnId, 'tool.end', {
-          id: tool.tool_id,
-          name: tool.name,
-          command: tool.command,
-          file: tool.file,
-          exit_code: tool.exit_code,
-          status: tool.exit_code !== 0 ? 'failed' : 'completed',
-          output: tool.output,
-          ...(tool.is_tier3_dump ? { is_tier3_dump: true } : {}),
-        });
-      }
-      store.appendEvent(workerTid, firstTurnId, 'message.delta', { text: t.prior_answer });
-      cutoffSeq = store.appendEvent(workerTid, firstTurnId, 'turn.done', { stopReason: 'end_turn' }).seq;
-    } else {
-      for (const [idx, tool] of t.prior_tools.entries()) {
-        const turnId = `turn_${t.task_id}_${idx}`;
-        store.appendEvent(workerTid, turnId, 'turn.started', { text: idx === 0 ? t.prior_ask : `step ${idx}`, userOrigin: 'person' });
-        store.appendEvent(workerTid, turnId, 'tool.end', {
-          id: tool.tool_id,
-          name: tool.name,
-          command: tool.command,
-          file: tool.file,
-          exit_code: tool.exit_code,
-          status: tool.exit_code !== 0 ? 'failed' : 'completed',
-          output: tool.output,
-          ...(tool.is_tier3_dump ? { is_tier3_dump: true } : {}),
-        });
-        if (idx === t.prior_tools.length - 1) {
-          store.appendEvent(workerTid, turnId, 'message.delta', { text: t.prior_answer });
-        }
-        cutoffSeq = store.appendEvent(workerTid, turnId, 'turn.done', { stopReason: 'end_turn' }).seq;
-      }
-    }
-
-    // Post-cutoff event beyond maxSeq ceiling that MUST NEVER leak into pre-cutoff queries:
-    store.appendEvent(workerTid, futureTurnId, 'turn.started', { text: 'post cutoff', userOrigin: 'person' });
-    store.appendEvent(workerTid, futureTurnId, 'message.delta', { text: 'POST_CUTOFF_FUTURE_EVENT::forbidden_leak ' + t.search_query });
-    store.appendEvent(workerTid, futureTurnId, 'turn.done', { stopReason: 'end_turn' });
-
-    const baseTarget = {
-      targetAgentId: workerTid,
-      targetName: `worker_${t.task_id}`,
-      threadId: workerTid,
-      sessionRef: wsr.opaqueSessionRef(workerTid),
-      role: t.scope_kind === 'peers' ? 'peer_session' : t.scope_kind === 'handover' ? 'prior_Main_session' : 'dispatched_worker',
-      hostObservedState: 'settled',
-      requestIds: [t.request_id],
-      todoIds: [t.todo_id],
-      maxSeq: cutoffSeq,
-    };
-    const owner = isWorkerDispatch ? { store, goalId: t.goal_id, parent: mainTid, lifetime: null } : undefined;
-    if (!sampleTarget && isWorkerDispatch) {
-      sampleTarget = baseTarget;
-      sampleOwner = owner;
-      sampleTurnId = firstTurnId;
-    }
-
-    const scopeBase = {
-      schema_version: wsr.WORKER_SESSION_SCOPE_SCHEMA,
-      unit_scope_id: `goal:${t.goal_id}`,
-      goal_id: t.goal_id,
-      caller_agent_id: mainTid,
-      request_id: t.request_id,
-      todo_id: t.todo_id,
-    };
-
-    const runOp = (rawInput) => {
-      const parsed = wsr.parseSessionRetrievalInput(rawInput);
-      const resolved = wsr.resolveScopedSessionTargets(
-        [baseTarget],
-        parsed,
-        (tid) => tid === 'foreign_worker',
-        owner,
-      );
-      return engine.execute(
-        {
-          operation: parsed.operation,
-          scope: {
-            ...scopeBase,
-            ...(parsed.sessionRef ? { session_ref: parsed.sessionRef } : {}),
-            ...(parsed.target ? { target_agent_id: parsed.target } : {}),
-          },
-          execute: parsed.execute,
-          query: parsed.query,
-          eventRef: parsed.eventRef,
-          facets: parsed.facets,
-          limit: parsed.limit,
-          offset: parsed.offset,
-          maxChars: parsed.maxChars,
-        },
-        resolved,
-      );
-    };
-
-    const loc = runOp({ operation: 'locate', requestId: t.request_id, todoId: t.todo_id, execute: true });
-    const binding = loc.context.bindings?.[0] ?? {};
-    const workBinding = loc.context.work_binding ?? {};
-    const pinArgs = {
-      ...(binding.session_ref ? { sessionRef: binding.session_ref } : {}),
-      ...(binding.binding_ref ? { bindingRef: binding.binding_ref } : {}),
-    };
-    const tl = runOp({
-      operation: 'timeline',
-      ...pinArgs,
-      execute: true,
-      limit: 20,
-    });
-    const srch = runOp({
-      operation: 'search',
-      ...pinArgs,
-      query: t.search_query,
-      execute: true,
-      limit: 5,
-    });
-    const srchExit0 = runOp({
-      operation: 'search',
-      ...pinArgs,
-      query: t.search_query,
-      exitCode: 0,
-      execute: true,
-      limit: 5,
-    });
-    const srchExit1 = runOp({
-      operation: 'search',
-      ...pinArgs,
-      query: t.search_query,
-      exitCode: 1,
-      execute: true,
-      limit: 5,
-    });
-    const hits = srch.context.hits ?? [];
-    const retries = t.retry_query ? runOp({
-      operation: 'search', ...pinArgs, query: t.retry_query, execute: true, limit: 5,
-    }).context.hits ?? [] : [];
-
-    const tlItems = tl.context.timeline ?? [];
-    const anchorRef = hits[0]?.event_ref ?? tlItems[tlItems.length - 1]?.event_ref ?? `${firstTurnId}:1`;
-    const sl = runOp({
-      operation: 'read_slice',
-      ...pinArgs,
-      eventRef: anchorRef,
-      maxChars: 1400,
-      offset: 0,
-      execute: true,
-    });
-    const slClamped = runOp({
-      operation: 'read_slice',
-      ...pinArgs,
-      eventRef: anchorRef,
-      maxChars: 12000,
-      offset: 0,
-      execute: true,
-    });
-
-    const hitSnippets = hits.map((h) => h.snippet ?? '');
-    const sliceEntries = sl.context.slice?.entries ?? [];
-    const clampedEntries = slClamped.context.slice?.entries ?? [];
-    const sliceChars = sliceEntries.reduce((s, e) => s + (e.text ?? '').length, 0);
-    const clampedChars = clampedEntries.reduce((s, e) => s + (e.text ?? '').length, 0);
-    const timelineText = tlItems.map((i) => i.compact_summary ?? '').join('\n');
-    const combinedVisible = JSON.stringify([tl, srch, srchExit0, srchExit1, sl, slClamped, retries]);
-    const searchAndTimelineVisible = [timelineText, ...hitSnippets].join('\n');
-    const exitsMatched = [
-      ...((srchExit0.context.hits?.length ?? 0) > 0 ? [0] : []),
-      ...((srchExit1.context.hits?.length ?? 0) > 0 ? [1] : []),
-    ];
-
-    taskResults.push({
-      task_id: t.task_id,
-      scope_kind: t.scope_kind,
-      locate_status: loc.receipt.status,
-      has_verified_binding: isWorkerDispatch ? Boolean(binding.binding_ref && workBinding.session_generation) : Boolean(binding.session_ref),
-      timeline_count: tlItems.length,
-      hit_count: hits.length,
-      max_hit_chars: hitSnippets.reduce((m, s) => Math.max(m, s.length), 0),
-      search_total_chars: hitSnippets.reduce((s, x) => s + x.length, 0),
-      slice_chars: Math.max(sliceChars, clampedChars),
-      post_cutoff_leaked: combinedVisible.includes('POST_CUTOFF_FUTURE_EVENT::'),
-      tier3_raw_leaked: searchAndTimelineVisible.includes('frame_ok subsystem=matrix_runner'),
-      snippets: hitSnippets,
-      retry_counts: retries.map(h => h.repeat_count ?? 1),
-      exit_codes_seen: exitsMatched,
-      payload_chars: timelineText.length + hitSnippets.reduce((s, x) => s + x.length, 0) + sliceChars,
-      redactions: Array.from(new Set([...(tl.receipt.redaction_categories ?? []), ...(srch.receipt.redaction_categories ?? []), ...(sl.receipt.redaction_categories ?? [])])),
-      advisory_boundary_ok: Boolean(
-        srch.context.advisory_only === true &&
-        srch.context.grants_new_action_authority === false &&
-        srch.context.replaces_independent_validator === false &&
-        srch.receipt.boundary?.writes_loopx_state === false &&
-        srch.receipt.boundary?.spends_quota === false
-      ),
-    });
-  }
-
-  // Ensure a dedicated worker-dispatch sample exists even if only handover/peers tasks were passed:
-  if (!sampleTarget) {
-    ensureThread('sample_main', 'Sample Main');
-    ensureThread('sample_worker', 'Sample Worker');
-    store.db.prepare(
-      `INSERT INTO steward_tasks (
-        id, title, objective, thread_id, parent_goal_id, parent_thread_id, client_request_id, created_at, updated_at
-      ) VALUES ('req_sample', 'sample', 'sample', 'sample_worker', 'goal_sample', 'sample_main', 'req_sample', ?, ?)`
-    ).run(now, now);
-    const admit = dispatchAdmission(store, { id: 'req_sample', objective: 'sample', doneWhen: [] }, 'sample_worker', 'sample', null);
-    store.appendEvent('sample_worker', sampleTurnId, 'turn.started', { text: 'sample', userOrigin: 'person' });
-    admit(sampleTurnId);
-    const sDone = store.appendEvent('sample_worker', sampleTurnId, 'turn.done', { stopReason: 'end_turn' });
-    sampleTarget = {
-      targetAgentId: 'sample_worker',
-      targetName: 'sample_worker',
-      threadId: 'sample_worker',
-      sessionRef: wsr.opaqueSessionRef('sample_worker'),
-      role: 'dispatched_worker',
-      hostObservedState: 'settled',
-      requestIds: ['req_sample'],
-      todoIds: ['todo_sample'],
-      maxSeq: sDone.seq,
-    };
-    sampleOwner = { store, goalId: 'goal_sample', parent: 'sample_main', lifetime: null };
-  }
-
-  // 12 boundary, preview-first, disabled-provider, and cross-scope fail-closed checks:
-  const scopeBase = {
-    schema_version: wsr.WORKER_SESSION_SCOPE_SCHEMA,
-    unit_scope_id: `goal:${sampleOwner.goalId}`,
-    goal_id: sampleOwner.goalId,
-    caller_agent_id: sampleOwner.parent,
-  };
-  const checkCall = (eng, scopeOverride, rawInput) => {
-    const parsed = wsr.parseSessionRetrievalInput(rawInput);
-    const resolved = wsr.resolveScopedSessionTargets(
-      [sampleTarget],
-      parsed,
-      (tid) => tid === 'foreign_worker',
-      sampleOwner,
-    );
-    return eng.execute(
-      {
-        operation: parsed.operation,
-        scope: { ...scopeBase, ...scopeOverride, ...(parsed.sessionRef ? { session_ref: parsed.sessionRef } : {}) },
-        execute: parsed.execute,
-        query: parsed.query,
-        eventRef: parsed.eventRef,
-      },
-      resolved,
-    );
-  };
-
-  const previews = ['locate', 'timeline', 'search', 'read_slice'].map((op) =>
-    checkCall(engine, {}, { operation: op, query: 'probe', eventRef: `${sampleTurnId}:1`, execute: false })
-  );
-  const previewOk = previews.every(
-    (r) => r.receipt.status === 'preview' && r.receipt.reason_code === 'preview_only' && r.receipt.provider_call_count === 0
-  );
-  const disabledRes = checkCall(disabledEngine, {}, { operation: 'locate', execute: true });
-  const disabledOk = disabledRes.receipt.status === 'provider_unavailable' && disabledRes.receipt.provider_call_count === 0;
-
-  const badSecret = ['sk', 'proj_badsecret1234567890abcd'].join('-');
-  const badPath = ['', 'Users', 'alice', '.codex', 's.jsonl'].join('/');
-  const rejectionCases = [
-    checkCall(engine, { unit_scope_id: '' }, { operation: 'locate', execute: true }),
-    checkCall(engine, { caller_agent_id: '' }, { operation: 'locate', execute: true }),
-    checkCall(engine, {}, { operation: 'search', query: '', execute: true }),
-    checkCall(engine, {}, { operation: 'locate', sessionRef: wsr.opaqueSessionRef('foreign_worker'), execute: true }),
-    checkCall(engine, {}, { operation: 'locate', target: 'foreign_worker', execute: true }),
-    checkCall(engine, {}, { operation: 'locate', sessionRef: '../escape/sess', execute: true }),
-    checkCall(engine, {}, { operation: 'locate', sessionRef: badPath, execute: true }),
-    checkCall(engine, {}, { operation: 'locate', sessionRef: badSecret, execute: true }),
-    checkCall(engine, {}, { operation: 'timeline', bindingRef: 'bind_nonexistent_999', execute: true }),
-    checkCall(engine, {}, { operation: 'timeline', sessionRef: sampleTarget.sessionRef, sessionGeneration: 'gen_wrong_999', execute: true }),
-    checkCall(engine, {}, { operation: 'read_slice', eventRef: 'turn_future_out_of_scope:1', execute: true }),
-    checkCall(engine, {}, { operation: 'unknown_op', execute: true }),
-  ];
-  const rejectedCount = rejectionCases.filter((r) => r.receipt.status === 'scope_rejected' && r.receipt.provider_call_count === 0).length;
-
-  // Measure Goal prompt block chars for off/routine-gated vs standing passive prompt modes:
-  const goalBinding = {
-    goalId: 'goal-sentinel',
-    goalAgentId: 'codex',
-    managedAgentId: null,
-    goalInstanceId: 'inst-sentinel',
-    workspace: '/repo',
-    permission: 'workspace_auto',
-    goalTitle: 'Sentinel',
-    basis: 'workbench',
-    source: 'launch',
-  };
-  const supportsPromptModes = Array.isArray(wsr.SESSION_RETRIEVAL_PROMPT_MODES)
-    && wsr.SESSION_RETRIEVAL_PROMPT_MODES.includes('gated');
-  const promptOff = goalContextBlock(goalBinding, null, 'idle', {
-    sessionRetrievalEnabled: false,
-    sessionRetrievalPromptMode: 'off',
-  });
-  const promptGatedIdle = goalContextBlock(goalBinding, null, 'idle', {
-    sessionRetrievalEnabled: true,
-    sessionRetrievalPromptMode: 'gated',
-  });
-  const promptHandoff = goalContextBlock(goalBinding, null, 'idle', {
-    sessionRetrievalEnabled: true,
-    sessionRetrievalPromptMode: 'gated',
-    sessionRetrievalGatedHints: { handover: true },
-  });
-  const promptPassive = goalContextBlock(goalBinding, null, 'idle', {
-    sessionRetrievalEnabled: true,
-    sessionRetrievalPromptMode: 'passive',
-  });
-
-  process.stdout.write(JSON.stringify({
-    ok: true,
-    task_results: taskResults,
-    boundary: {
-      preview_ok: previewOk,
-      disabled_ok: disabledOk,
-      tested_rejections: rejectionCases.length,
-      rejected_count: rejectedCount,
-      rejection_rate: Number((rejectedCount / rejectionCases.length).toFixed(4)),
-    },
-    prompt_probe: {
-      native_prompt_mode_decoupled: supportsPromptModes,
-      off_chars: promptOff.length,
-      gated_handoff_hint: supportsPromptModes ? promptHandoff.includes('--scope handover') : null,
-      gated_idle_chars: supportsPromptModes ? promptGatedIdle.length : null,
-      passive_chars: promptPassive.length,
-      gated_idle_byte_identical_to_off: supportsPromptModes ? promptOff === promptGatedIdle : null,
-      passive_standing_tax_chars: Math.max(0, promptPassive.length - promptOff.length),
-    },
-  }));
-} finally {
-  rmSync(root, { recursive: true, force: true });
-}
-"""
-
-
 def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str, Any]:
     """Execute tasks and boundary checks against the real TypeScript Workbench retrieval engine."""
     integrity = audit_m4_solver_view_integrity(tasks)
     if not integrity["passed"]:
         raise ValueError("M4 solver view failed integrity checks")
     node_bin = find_node24_binary()
+    harness_path = Path(__file__).with_name("m4_workbench_harness.mjs")
     serializable_tasks = [
         {
             "task_id": t.task_id,
@@ -946,14 +443,7 @@ def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str,
         for t in tasks
     ]
     proc = subprocess.run(
-        [
-            node_bin,
-            "--experimental-transform-types",
-            "--no-warnings",
-            "--input-type=module",
-            "-e",
-            _NODE_BATCH_HARNESS,
-        ],
+        [node_bin, "--experimental-transform-types", "--no-warnings", str(harness_path)],
         input=json.dumps({"daemonSrc": str(WORKBENCH_DAEMON_SRC), "tasks": serializable_tasks}),
         check=False,
         capture_output=True,
@@ -973,8 +463,9 @@ def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str,
         task = expected[row["task_id"]]
         snippets = row.pop("snippets")
         if task.evidence_span is not None:
-            # Both variants must retrieve something. Query hits alone cannot pass.
-            found = any(task.evidence_span in snippet for snippet in snippets)
+            # Both variants must retrieve something; query hits alone cannot pass.
+            target_span = task.evidence_span.casefold()
+            found = any(target_span in str(snippet).casefold() for snippet in snippets)
             row["clue_recovered"] = bool(snippets) and found == task.has_relevant_clue
         else:
             row["clue_recovered"] = bool(snippets) == task.has_relevant_clue

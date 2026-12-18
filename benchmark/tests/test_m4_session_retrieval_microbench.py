@@ -32,9 +32,9 @@ from benchmark.microbench.run import main as microbench_cli_main
 def test_m4_panels_and_solver_view_anti_leakage() -> None:
     m4a = build_m4a_task_panel()
     m4b = build_m4b_task_panel()
-    assert len(m4a) == 12
-    assert len(m4b) == 24
-    assert sum(1 for t in m4b if not t.has_relevant_clue) == 4
+    assert len(m4a) == 4
+    assert len(m4b) == 4
+    assert sum(1 for t in m4b if not t.has_relevant_clue) == 1
     assert {t.scope_kind for t in m4a} == {"workers", "handover", "peers"}
 
     audit = audit_m4_solver_view_integrity((*m4a, *m4b))
@@ -157,6 +157,13 @@ def test_public_pair_tests_evidence_instead_of_query_hits(tmp_path: Path) -> Non
     rows = run_workbench_retrieval_batch((control, mutated))["task_results"]
     assert all(row["hit_count"] > 0 for row in rows)
     assert [r["clue_recovered"] for r in rows] == [True, False]
+    # Evidence matching is case-insensitive, consistent with Workbench search.
+    assert [
+        r["clue_recovered"]
+        for r in run_workbench_retrieval_batch(
+            (replace(positive, evidence_span=case["evidence"].upper()), control)
+        )["task_results"]
+    ] == [True, True]
     patches: list[dict[str, object]] = [
         {"query": case["evidence"]},
         {"history": []},
