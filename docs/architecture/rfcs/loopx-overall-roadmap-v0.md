@@ -1195,34 +1195,39 @@ Turn's settlement; it does not assert terminal no-follow-up. File/SQLite CLI
 and local host regressions qualify this boundary, not real-model research,
 requester synthesis or Lark parity. No binding grant or provider is activated.
 
-The [synthetic research example](../../../examples/managed-research-team/README.md)
-uses a local lead, two DSH members and two Ark members. One cloud reviewer adopts
-local analysis; another Ark member delegates to DSH before returning to local
-synthesis. Five stable preauthorized tasks bind exact criteria once. Turn
-validation and ordinary Todo completion independently execute current pinned
-checks; accepted returns read canonical completion and exact artifacts. All
-business questions/order remain model decisions; the Goal stays active.
+Historically, the [synthetic research example](../../../examples/managed-research-team/README.md)
+combined a local lead, two DSH members, and two Ark members (one cloud reviewer
+adopted local analysis while another Ark member delegated to DSH before returning
+to local synthesis; on `main` after archiving Ark Managed Agent to
+`archive/ark-managed-agent-20261218`, the example now routes those cloud slots
+via local `codex` workers under `--team-size LUNA DSH`). Five stable
+preauthorized tasks bind exact criteria once. Turn validation and ordinary Todo
+completion independently execute current pinned checks; accepted returns read
+canonical completion and exact artifacts. All business questions/order remain
+model decisions; the Goal stays active.
 
 Durable operation ids and existing Turn journals recover results after a source
-conversation disappears. A real process-group interruption after Ark input ACK
-has been resumed on the original Session/input to canonical completion; cloud
-waiting for a local tool was observed, and owned resources were cleaned.
-Uncertain creation/input acknowledgements or tool effects remain reconciliation
-cases. The adapter retains the original deadline and does not resend work.
-This is a local trusted-host foundation, not G1/G3 completion: attached persistent
-sessions, generic Agent creation, dynamic governed work derivation, complete
+conversation disappears. Historically on the archived Ark adapter, a real
+process-group interruption after Ark input ACK was resumed on the original
+Session/input to canonical completion; cloud waiting for a local tool was
+observed, and owned resources were cleaned. Uncertain creation/input
+acknowledgements or tool effects remain reconciliation cases. The adapter
+retained the original deadline and did not resend work. This is a local
+trusted-host foundation, not G1/G3 completion: attached persistent sessions,
+generic Agent creation, dynamic governed work derivation, complete
 inbox/queue/steer, authenticated remote authority and packaged frontend/Lark
 companion work remain R2/R3/R4/R6 boundaries. Existing Goals are not promoted.
 
-The disposable example now also accepts `--team-size LUNA DSH ARK`: independent
-Luna max Turns consume the initial filing, DSH consumes accepted analysis and
-the correction, and Ark consumes accepted corrected evidence. Preparation
-reuses machine credentials and creates only Goal-owned bindings; the DSH lead
-uses the same delegation service and must adopt every configured result. This
-removes hand-edited roster setup for the synthetic qualification route. It does
-not close the release frontier: actual public-source research, a visual launch
-control, original-conversation result return and member stop/recovery must be
-qualified together before advertising the one-action research showcase.
+Historically, the disposable example also accepted `--team-size LUNA DSH ARK`
+(now `--team-size LUNA DSH` on `main`): independent Luna max Turns consumed the
+initial filing, DSH consumed accepted analysis and the correction, and Ark
+consumed accepted corrected evidence. Preparation reuses machine credentials
+and creates only Goal-owned bindings; the DSH lead uses the same delegation
+service and must adopt every configured result. This removes hand-edited roster
+setup for the synthetic qualification route. It does not close the release
+frontier: actual public-source research, a visual launch control,
+original-conversation result return and member stop/recovery must be qualified
+together before advertising the one-action research showcase.
 
 An existing shell-capable coordinator uses `delegation list/operations/start/read/wait/resume` without replacing its session. Requester-scoped `operations` recovers durable work after context loss, independently rechecks accepted results and preserves unavailable branches and pagination; enabled MCP and newly tool-equipped Goal Chat use the same read model. Existing native threads retain their tool schema on resume. It starts no work and does not infer overall readiness from a display list. The example's `prepare` still only provisions isolated operator bindings. A Codex binding can now pass an exact model/reasoning effort into an independent resumable Turn Session and expose the same profile through preflight and planning; this remains separate from a native temporary child profile inside the parent execution. Next, feed actual execution/acceptance facts into existing R2 readiness, extend registration/runtime configuration for approved identity provisioning, and qualify original-request return/lead continuation. Unattended wake, full cross-host inbox/queue/steer and Lark parity remain separate requirements; an exact profile parameter does not promote G1/G3.
 

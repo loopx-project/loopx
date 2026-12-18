@@ -845,25 +845,28 @@ Goal active，再仅恢复原 Turn 的结算，不声明 terminal no-follow-up�
 及本地 host 回归只验收该边界，不代表真实模型投研、请求方综合或 Lark 等价；不激活
 任何 binding grant 或 provider。
 
-[合成投研示例](../../../examples/managed-research-team/README.md)由本地主 Agent
-组织两个 DSH 和两个 Ark 成员：云端核验员采用本地分析，另一 Ark 成员继续委派
-DSH 后向本地主 Agent 返回。五个稳定预授权任务一次绑定精确验收；Turn 验证与普通
-Todo 完成入口分别执行当前 pinned 检查，accepted 返回读 canonical 完成状态及精确
-产物。问题与委派顺序由模型决定，总体 Goal 保持 active。
+[合成投研示例](../../../examples/managed-research-team/README.md)在历史上曾由本地主 Agent
+组织两个 DSH 和两个 Ark 成员（云端核验员采用本地分析，另一 Ark 成员继续委派
+DSH 后向本地主 Agent 返回；将 Ark Managed Agent 归档至
+`archive/ark-managed-agent-20261218` 分支后，`main` 上的示例现以 `--team-size LUNA DSH`
+通过本地 `codex` worker 运行云端槽位）。五个稳定预授权任务一次绑定精确验收；Turn
+验证与普通 Todo 完成入口分别执行当前 pinned 检查，accepted 返回读 canonical 完成状态
+及精确产物。问题与委派顺序由模型决定，总体 Goal 保持 active。
 
-持久操作 ID 与既有 Turn journal 支持来源会话消失后的结果接回。实测在 Ark 输入 ACK
-后杀掉本地 worker/Turn/provider 进程组，再以原 Session/输入恢复到 canonical 完成；
-观察到云端等待本地工具，且自有资源清理已确认。不明的创建、输入 ACK 或工具副作用
-仍须核对；重连不重发任务、不重置原执行期限。这是本地可信宿主底座，不代表 G1/G3
-完成。长期 attached 会话、通用 Agent 创建、动态受治理工作派生、完整 inbox/queue/steer、
-认证远端权威与 packaged frontend/Lark 配套仍归 R2/R3/R4/R6；不晋升已有 Goal。
+持久操作 ID 与既有 Turn journal 支持来源会话消失后的结果接回。在历史上已归档的 Ark
+适配器中，曾实测在输入 ACK 后杀掉本地 worker/Turn/provider 进程组，再以原
+Session/输入恢复到 canonical 完成；观察到云端等待本地工具，且自有资源清理已确认。
+不明的创建、输入 ACK 或工具副作用仍须核对；该适配器重连时不重发任务、不重置原执行期限。
+这是本地可信宿主底座，不代表 G1/G3 完成。长期 attached 会话、通用 Agent 创建、动态
+受治理工作派生、完整 inbox/queue/steer、认证远端权威与 packaged frontend/Lark
+配套仍归 R2/R3/R4/R6；不晋升已有 Goal。
 
-隔离示例现在支持 `--team-size LUNA DSH ARK`：独立 Luna max Turn 分析原始财报，
-DSH 采用已验收分析并处理修订，Ark 采用已验收的修订证据。准备阶段复用机器凭证，
-仅生成 Goal 范围的执行绑定；DSH 协调员沿用同一委派服务，最终必须采用每位成员的
-产物。这消除了合成验收场景中手工修改成员配置的步骤，尚未关闭 release 缺口：
-真实公开资料投研、可视化启动、原对话返回和成员停止/恢复，需要一起验证后才能
-宣传一键投研 showcase。
+该隔离示例在历史上也曾支持 `--team-size LUNA DSH ARK`（现 `main` 上为
+`--team-size LUNA DSH`）：独立 Luna max Turn 分析原始财报，DSH 采用已验收分析并
+处理修订，Ark 成员则曾采用已验收的修订证据。准备阶段复用机器凭证，仅生成 Goal 范围的
+执行绑定；DSH 协调员沿用同一委派服务，最终必须采用每位成员的产物。这消除了合成验收场景中
+手工修改成员配置的步骤，尚未关闭 release 缺口：真实公开资料投研、可视化启动、原对话返回和
+成员停止/恢复，需要一起验证后才能宣传一键投研 showcase。
 
 有 shell 能力的原 coordinator 可通过 `delegation list/operations/start/read/wait/resume` 调用已有执行 owner，无需替换会话。`operations` 从自身持久记录找回上下文丢失前的工作，重新核验 accepted，保留不可用分支与分页；已启用的 MCP 和新挂载工具的 Goal Chat 共用该读模型；已有原生线程恢复时保留原工具 schema。读取不启动工作，也不把展示列表当整体 readiness。合成示例 `prepare` 仍只准备隔离绑定。Codex binding 现可将精确 model/reasoning effort 送入独立且可续接的 Turn Session，并由同一 preflight/规划投影读回；这与父执行内部的原生临时 child profile 分开。下一步先将实际执行/验收事实接入已有 R2 readiness，再沿现有注册及 runtime 配置扩展经授权的身份创建，并验证原请求返回与主力继续推进。无人值守唤醒、完整跨宿主 inbox/queue/steer 和 Lark 等价仍分别验收，不因 profile 参数接通而晋升 G1/G3。
 
