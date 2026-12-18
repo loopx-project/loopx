@@ -1026,3 +1026,81 @@ def test_self_hosted_tools_handle_non_utf8_bytes_without_crashing_turn(tmp_path:
     )
     assert grep_err is False
     assert "needle-" in grep_out
+
+
+@pytest.mark.parametrize("order", ["ascending", "descending"])
+@pytest.mark.parametrize("stamp", [None, "2026-12-17T10:00:10Z"])
+def test_resume_keeps_pending_tool_pause_beside_prior_terminal_without_distinct_timestamps(
+    order: str,
+    stamp: str | None,
+) -> None:
+    """Resume must keep the live tool pause when a prior end_turn shares the page.
+
+    Tied or missing timestamps cannot make that older terminal the current
+    turn. The requires_action reference to its tool call is the order signal.
+    """
+    chronological = [
+        {
+            "id": "prev-idle",
+            "type": "session.status_idle",
+            "stop_reason": {"type": "end_turn"},
+        },
+        {
+            "id": "anchor",
+            "type": "user.message",
+            "content": [{"type": "text", "text": "read the file"}],
+        },
+        {
+            "id": "tool-1",
+            "type": "agent.tool_use",
+            "name": "read_file",
+            "input": {"path": "README.md"},
+        },
+        {
+            "id": "ra-1",
+            "type": "session.status_idle",
+            "stop_reason": {"type": "requires_action", "event_ids": ["tool-1"]},
+        },
+    ]
+    if stamp is not None:
+        chronological = [{**item, "created_at": stamp} for item in chronological]
+    page = list(reversed(chronological)) if order == "descending" else list(chronological)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            parts = [part for part in parsed.path.split("/") if part]
+            if parts and parts[-1] == "events":
+                body = json.dumps({"data": page, "has_more": False}).encode("utf-8")
+            else:
+                body = json.dumps({"id": "sesn-tied-pause", "status": "running"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        client = ArkMaHttpClient(
+            base_url=f"http://{host}:{port}/api/v3",
+            api_key_env="ARK_API_KEY",
+            poll_interval_seconds=0.05,
+            environ={"ARK_API_KEY": "test-key"},
+        )
+        resumed = client.resume_turn_events(
+            session_id="sesn-tied-pause",
+            anchor_event_id="anchor",
+            timeout_seconds=5.0,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert [str(item.get("id") or "") for item in resumed] == ["anchor", "tool-1", "ra-1"]

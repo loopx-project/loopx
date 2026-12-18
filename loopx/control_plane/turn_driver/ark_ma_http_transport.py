@@ -469,6 +469,14 @@ def _anchor_page_is_descending(
     after_hint = _segment_order_hint(after)
     if after_hint is not None:
         return after_hint
+    # A requires_action pause is not a turn boundary, so the segment hint
+    # ignores it. Its tool reference still orders a tied or missing timestamp
+    # page, including a pair split by a non-message anchor. Prefer that over
+    # the user-message fallback, matching latest-event selection.
+    for chunk in (before, after, events):
+        pause_hint = _requires_action_order_hint(chunk)
+        if pause_hint is not None:
+            return pause_hint
     after_has_user = any(str(item.get("type") or "") == "user.message" for item in after)
     before_has_user = any(str(item.get("type") or "") == "user.message" for item in before)
     if after_has_user != before_has_user:
