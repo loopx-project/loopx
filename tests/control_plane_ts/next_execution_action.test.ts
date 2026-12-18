@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import {
+  buildTurnEnvelope,
+  evaluateTurnEnvelope,
+  turnEnvelopeRoute,
+} from "../../loopx/control_plane/quota/turn_envelope.ts";
+import type { JsonObject } from "../../loopx/control_plane/runtime_decode.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
 import {
   decideNextExecutionAction,
@@ -11,7 +17,7 @@ import {
 
 const TURN_KEY = "sha256:" + "a".repeat(64);
 
-test("resolveHostExecutionCapabilities distinguishes Codex, Pi/OAR, Ark, and CLI hosts", () => {
+test("resolveHostExecutionCapabilities distinguishes Codex, Pi/OAR, and CLI hosts", () => {
   const codex = resolveHostExecutionCapabilities({
     host: "codex-app-server",
     executor_id: "codex",
@@ -41,14 +47,15 @@ test("resolveHostExecutionCapabilities distinguishes Codex, Pi/OAR, Ark, and CLI
   assert.equal(pi.supports_directory_bound_opening_worktree, true);
   assert.equal(pi.supports_settlement_only_resume, true);
 
-  const ark = resolveHostExecutionCapabilities({
-    executor_id: "ark-managed-agent",
+  const genericCli = resolveHostExecutionCapabilities({
+    host: "generic-cli",
   });
-  assert.equal(ark.host_id, "ark-managed-agent");
-  assert.equal(ark.supports_idle_thread_non_execution_proof, false);
-  assert.equal(ark.supports_native_account_auth_retry, false);
-  assert.equal(ark.supports_registered_watch_lane, true);
-  assert.equal(ark.supports_executor_handoff, false);
+  assert.equal(genericCli.host_id, "generic-cli");
+  assert.equal(genericCli.supports_idle_thread_non_execution_proof, false);
+  assert.equal(genericCli.supports_native_account_auth_retry, false);
+  assert.equal(genericCli.supports_registered_watch_lane, false);
+  assert.equal(genericCli.supports_executor_handoff, false);
+  assert.equal(genericCli.supports_directory_bound_opening_worktree, false);
 });
 
 test("decideNextExecutionAction gates pre-start retries by Codex vs Pi/OAR host capabilities", () => {
@@ -443,4 +450,196 @@ test("controllerRequest next_execution_action covers all 6 actions and boundary 
     }).boundary_kind,
     "stop",
   );
+});
+
+test("pending periodic-report capability intent reuses canonical route and blocks host/spend while ordinary task admits", () => {
+  const makeBaseSource = (): JsonObject => ({
+    ok: true,
+    goal_id: "goal-turn-envelope",
+    agent_id: "agent-ts",
+    agent_identity: { agent_id: "agent-ts" },
+    decision: "run",
+    should_run: true,
+    effective_action: "normal_run",
+    normal_delivery_allowed: true,
+    state: "eligible",
+    reason: "one bounded segment is eligible",
+    action_required: false,
+    open_count: 1,
+    recommended_action: "advance one bounded segment",
+    selected_todo: {
+      todo_id: "todo-1",
+      status: "open",
+      text: "advance one bounded segment",
+      task_repository: "repo",
+    },
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0",
+      mode: "bounded_delivery",
+      user_channel: { action_required: false, notify: "DONT_NOTIFY" },
+      agent_channel: {
+        must_attempt: true,
+        delivery_allowed: true,
+        quiet_noop_allowed: false,
+        primary_action: "advance one bounded segment",
+      },
+      cli_channel: {
+        next_cli_actions: ["loopx refresh-state --goal-id goal-turn-envelope"],
+        spend_allowed_now: false,
+        spend_after_validation: true,
+        spend_policy: "spend once after validated writeback",
+      },
+    },
+    work_lane_contract: {
+      schema_version: "work_lane_contract_v0",
+      must_attempt_work: true,
+    },
+    goal_boundary: { rule: "stay_in_scope_or_stop", write_scope: ["loopx/**"] },
+  });
+
+  const command =
+    "loopx periodic-report consume-pending --goal-id goal-turn-envelope --agent-id agent-ts --execute";
+  const periodicIntent: JsonObject = {
+    schema_version: "pending_capability_intent_projection_v0",
+    capability_id: "periodic-report",
+    intent_kind: "periodic_report.trigger_evaluation",
+    idempotency_key: "periodic-report:fixture",
+    intent_digest: "sha256:" + "a".repeat(64),
+    goal_id: "goal-turn-envelope",
+    agent_id: "agent-ts",
+    state: "pending",
+    action_kind: "consume_periodic_report_intent",
+    action_summary: "Prepare one report",
+    command,
+    generation_authorized: true,
+    external_delivery_authorized: true,
+    agent_read_required: true,
+  };
+
+  const periodicSource = makeBaseSource();
+  periodicSource.effective_action = "governed_capability_intent";
+  periodicSource.normal_delivery_allowed = false;
+  periodicSource.capability_intent_execution_allowed = true;
+  periodicSource.pending_capability_intent = structuredClone(periodicIntent);
+  periodicSource.replan_action_packet = {
+    schema_version: "fixture-replan",
+    obligation_id: "stale-replan-obl",
+    decision: "replan",
+    writeback_contract: {
+      successor_command: "loopx todo add --goal-id goal-turn-envelope",
+    },
+  };
+
+  // Same signed intent asserted on both turnEnvelopeRoute and decideNextExecutionAction.
+  const signedEnvelope = buildTurnEnvelope({
+    payload: periodicSource,
+    scheduler_execution_args: "",
+  });
+  const completeDecision = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: periodicSource,
+    scheduler_execution_args: "",
+  });
+
+  assert.equal(turnEnvelopeRoute(signedEnvelope), "capability_action_required");
+
+  for (const [carrierName, carrier] of [
+    ["signed_envelope_v0", signedEnvelope],
+    ["complete_decision_v1", completeDecision],
+    ["raw_quota_decision", periodicSource],
+  ] as const) {
+    const verdict = decideNextExecutionAction({
+      host: "codex-app-server",
+      executor_id: "codex",
+      decision: carrier,
+      lease_hold: {
+        candidate_todo_ids: ["todo-1"],
+        active_lease_todo_ids: ["todo-1"],
+      },
+    });
+    assert.equal(
+      verdict.action,
+      "capability_action_required",
+      `${carrierName} must route to capability_action_required`,
+    );
+    assert.equal(verdict.reason_code, "governed_capability_intent");
+    assert.equal(verdict.may_invoke_host, false);
+    assert.equal(verdict.reinvoke_host, false);
+    assert.equal(verdict.may_spend_quota, false);
+    assert.equal(verdict.may_write_state, false);
+    assert.equal(verdict.preserves_turn_identity, false);
+    assert.deepEqual(verdict.capability_action, periodicIntent);
+
+    const viaController = controllerRequest({
+      operation: "next_execution_action",
+      host: "oar",
+      executor_id: "pi",
+      decision: carrier,
+    });
+    assert.equal(viaController.ok, true);
+    assert.equal(
+      (viaController.value as JsonObject).action,
+      "capability_action_required",
+    );
+    assert.equal((viaController.value as JsonObject).may_invoke_host, false);
+    assert.equal((viaController.value as JsonObject).reinvoke_host, false);
+    assert.equal((viaController.value as JsonObject).may_spend_quota, false);
+  }
+
+  // Tampered capability intent fails closed on both turnEnvelopeRoute and decideNextExecutionAction.
+  const tamperedEnvelope = structuredClone(signedEnvelope);
+  ((tamperedEnvelope.action as JsonObject).capability_intent as JsonObject).goal_id =
+    "foreign-goal";
+  assert.equal(turnEnvelopeRoute(tamperedEnvelope), "contract_error");
+  const tamperedEnvelopeVerdict = decideNextExecutionAction({
+    host: "codex-app-server",
+    executor_id: "codex",
+    decision: tamperedEnvelope,
+  });
+  assert.equal(tamperedEnvelopeVerdict.action, "hold_boundary");
+  assert.equal(tamperedEnvelopeVerdict.reason_code, "envelope_contract_error");
+  assert.equal(tamperedEnvelopeVerdict.may_invoke_host, false);
+  assert.equal(tamperedEnvelopeVerdict.reinvoke_host, false);
+  assert.equal(tamperedEnvelopeVerdict.may_spend_quota, false);
+
+  const tamperedComplete = structuredClone(completeDecision);
+  (tamperedComplete.pending_capability_intent as JsonObject).command =
+    "loopx turn run-once --execute";
+  const tamperedCompleteVerdict = decideNextExecutionAction({
+    host: "codex-app-server",
+    executor_id: "codex",
+    decision: tamperedComplete,
+  });
+  assert.equal(tamperedCompleteVerdict.action, "hold_boundary");
+  assert.equal(tamperedCompleteVerdict.reason_code, "envelope_contract_error");
+  assert.equal(tamperedCompleteVerdict.may_invoke_host, false);
+  assert.equal(tamperedCompleteVerdict.reinvoke_host, false);
+  assert.equal(tamperedCompleteVerdict.may_spend_quota, false);
+
+  // Paired control: ordinary runnable task on the same base fixture still admits a host Turn.
+  const ordinarySource = makeBaseSource();
+  const ordinaryEnvelope = buildTurnEnvelope({
+    payload: ordinarySource,
+    scheduler_execution_args: "",
+  });
+  const ordinaryComplete = evaluateTurnEnvelope({
+    operation: "compose_complete",
+    payload: ordinarySource,
+    scheduler_execution_args: "",
+  });
+  assert.equal(turnEnvelopeRoute(ordinaryEnvelope), "ready_for_host");
+  for (const carrier of [ordinaryEnvelope, ordinaryComplete, ordinarySource]) {
+    const ordinaryVerdict = decideNextExecutionAction({
+      host: "codex-app-server",
+      executor_id: "codex",
+      decision: carrier,
+    });
+    assert.equal(ordinaryVerdict.action, "admit_new_turn");
+    assert.equal(ordinaryVerdict.reason_code, "normal_run");
+    assert.equal(ordinaryVerdict.may_invoke_host, true);
+    assert.equal(ordinaryVerdict.reinvoke_host, true);
+    assert.equal(ordinaryVerdict.may_spend_quota, true);
+    assert.equal(ordinaryVerdict.may_write_state, true);
+    assert.equal(ordinaryVerdict.selected_todo_id, "todo-1");
+  }
 });

@@ -15,8 +15,16 @@ import {
   type HostIntegrationTier,
 } from "../hosts/host_harness_capabilities.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
+import {
+  buildTurnEnvelope,
+  COMPLETE_TURN_DECISION_VERSION,
+  completePlanningFacts,
+  TURN_ENVELOPE_SCHEMA_VERSION,
+  turnEnvelopeRoute,
+} from "../quota/turn_envelope.ts";
 import { jsonObject, requireJsonObject, type JsonObject } from "../runtime_decode.ts";
 import { parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
+import type { LoopXTurnRouteValue } from "./turn_contract_generated.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
   awaitingScheduler,
@@ -38,6 +46,7 @@ export const NEXT_EXECUTION_ACTIONS = [
   "wait_for_active_lease",
   "retry_original_settlement",
   "replan_on_changed_basis",
+  "capability_action_required",
   "admit_new_turn",
   "hold_unknown_effects",
   "hold_boundary",
@@ -91,17 +100,14 @@ export interface ReplanFollowupEvaluator {
 }
 
 export function managedEndpointForExecutor(agent: unknown): {
-  readonly host: "codex-app-server" | "oar" | "ark-managed-agent";
-  readonly adapter: "codex_app_server" | "oar_runtime" | "ark_managed_agent";
+  readonly host: "codex-app-server" | "oar";
+  readonly adapter: "codex_app_server" | "oar_runtime";
 } | null {
   if (agent === "codex") {
     return { host: "codex-app-server", adapter: "codex_app_server" } as const;
   }
   if (typeof agent === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(agent)) {
     return { host: "oar", adapter: "oar_runtime" } as const;
-  }
-  if (agent === "ark-managed-agent") {
-    return { host: "ark-managed-agent", adapter: "ark_managed_agent" } as const;
   }
   return null;
 }
@@ -142,8 +148,7 @@ export function resolveHostExecutionCapabilities(params: {
     integration_tier: tier,
     supports_idle_thread_non_execution_proof: supportsIdleThreadProof,
     supports_native_account_auth_retry: hostId === "codex-app-server",
-    supports_registered_watch_lane:
-      hostId === "codex-app-server" || hostId === "ark-managed-agent",
+    supports_registered_watch_lane: hostId === "codex-app-server",
     supports_executor_handoff:
       hostId === "codex-app-server" || hostId === "oar",
     supports_directory_bound_opening_worktree: supportsDirectoryBoundOpeningWorktree,
@@ -1048,10 +1053,116 @@ function priorAttemptHasUnknownEffects(
   return false;
 }
 
-function checkLiveDecisionGates(
+interface ResolvedDecisionEnvelopeRoute {
+  route: LoopXTurnRouteValue;
+  capabilityAction: JsonObject | null;
+  userActionRequired: boolean;
+  work: JsonObject | null;
+}
+
+function resolveDecisionEnvelopeRoute(
+  decision: JsonObject,
+  params: JsonObject,
+): ResolvedDecisionEnvelopeRoute | null {
+  const historical = jsonObject(params.historical_route_text) ?? undefined;
+  const isCompleteDecision =
+    decision.schema_version === COMPLETE_TURN_DECISION_VERSION ||
+    Object.hasOwn(decision, "contract_binding");
+  if (isCompleteDecision) {
+    try {
+      const checked = completePlanningFacts({
+        payload: decision,
+        source_number_tokens: params.decision_source_number_tokens,
+      });
+      const work = jsonObject(checked.work);
+      return {
+        route: checked.route as LoopXTurnRouteValue,
+        capabilityAction: jsonObject(jsonObject(work?.action)?.capability_intent),
+        userActionRequired: jsonObject(work?.user)?.action_required === true,
+        work,
+      };
+    } catch {
+      return {
+        route: "contract_error",
+        capabilityAction: null,
+        userActionRequired: false,
+        work: null,
+      };
+    }
+  }
+
+  const isTurnEnvelope =
+    decision.schema_version === TURN_ENVELOPE_SCHEMA_VERSION ||
+    Object.hasOwn(decision, "action_signature");
+  if (isTurnEnvelope) {
+    try {
+      const route = turnEnvelopeRoute(decision, historical);
+      return {
+        route,
+        capabilityAction: jsonObject(jsonObject(decision.action)?.capability_intent),
+        userActionRequired: jsonObject(decision.user)?.action_required === true,
+        work: decision,
+      };
+    } catch {
+      return {
+        route: "contract_error",
+        capabilityAction: null,
+        userActionRequired: false,
+        work: null,
+      };
+    }
+  }
+
+  const hasCapabilityIntent =
+    decision.effective_action === EffectiveAction.GOVERNED_CAPABILITY_INTENT ||
+    decision.pending_capability_intent != null ||
+    decision.capability_intent_execution_allowed === true ||
+    Object.hasOwn(jsonObject(decision.action) ?? {}, "capability_intent");
+  if (hasCapabilityIntent) {
+    try {
+      const envelope = buildTurnEnvelope({
+        payload: decision,
+        scheduler_execution_args: "",
+        source_number_tokens: params.decision_source_number_tokens,
+      });
+      const route = turnEnvelopeRoute(envelope);
+      return {
+        route,
+        capabilityAction: jsonObject(jsonObject(envelope.action)?.capability_intent),
+        userActionRequired: jsonObject(envelope.user)?.action_required === true,
+        work: envelope,
+      };
+    } catch {
+      return {
+        route: "contract_error",
+        capabilityAction: null,
+        userActionRequired: false,
+        work: null,
+      };
+    }
+  }
+
+  return null;
+}
+
+function decisionRequiresUserAction(
+  decision: JsonObject,
+  envelopeRoute: ResolvedDecisionEnvelopeRoute | null,
+): boolean {
+  return (
+    decision.requires_user_action === true ||
+    decision.action_required === true ||
+    jsonObject(decision.user)?.action_required === true ||
+    jsonObject(jsonObject(decision.interaction_contract)?.user_channel)
+      ?.action_required === true ||
+    decision.effective_action === EffectiveAction.OPERATOR_GATE_NOTIFY ||
+    envelopeRoute?.userActionRequired === true
+  );
+}
+
+function checkCadenceCooldownGate(
   decision: JsonObject,
   hostCapabilities: HostExecutionCapabilities,
-  params: JsonObject,
 ): JsonObject | null {
   const cadence = jsonObject(decision.automation_cadence_readback);
   const eligibility = jsonObject(cadence?.eligibility);
@@ -1068,6 +1179,16 @@ function checkLiveDecisionGates(
           : {},
     });
   }
+  return null;
+}
+
+function checkLiveDecisionGates(
+  decision: JsonObject,
+  hostCapabilities: HostExecutionCapabilities,
+  params: JsonObject,
+): JsonObject | null {
+  const cooldown = checkCadenceCooldownGate(decision, hostCapabilities);
+  if (cooldown !== null) return cooldown;
 
   const prep = jsonObject(decision.execution_preparation);
   if (
@@ -1356,6 +1477,16 @@ export function decideNextExecutionAction(
         });
       }
       if (decision !== null) {
+        const liveEnvelope = resolveDecisionEnvelopeRoute(decision, params);
+        if (liveEnvelope?.route === "contract_error") {
+          return makeActionVerdict("hold_boundary", hostCapabilities, {
+            reason_code: "envelope_contract_error",
+            boundary_kind: "stop",
+            may_invoke_host: false,
+            may_write_state: false,
+            may_spend_quota: false,
+          });
+        }
         const blockingGate = checkLiveDecisionGates(
           decision,
           hostCapabilities,
@@ -1467,6 +1598,46 @@ export function decideNextExecutionAction(
     }
   }
 
+  const envelopeRoute = resolveDecisionEnvelopeRoute(decision, params);
+  if (envelopeRoute?.route === "contract_error") {
+    return makeActionVerdict("hold_boundary", hostCapabilities, {
+      reason_code: "envelope_contract_error",
+      boundary_kind: "stop",
+      may_invoke_host: false,
+      may_write_state: false,
+      may_spend_quota: false,
+      reinvoke_host: false,
+      preserves_turn_identity: false,
+    });
+  }
+  if (decisionRequiresUserAction(decision, envelopeRoute)) {
+    return makeActionVerdict("hold_boundary", hostCapabilities, {
+      reason_code: "user_action_required",
+      boundary_kind: "stop",
+      may_invoke_host: false,
+      may_write_state: false,
+      may_spend_quota: false,
+    });
+  }
+  const cooldownGate = checkCadenceCooldownGate(decision, hostCapabilities);
+  if (cooldownGate !== null) return cooldownGate;
+  if (envelopeRoute?.route === "capability_action_required") {
+    return makeActionVerdict("capability_action_required", hostCapabilities, {
+      reason_code: String(
+        decision.effective_action || EffectiveAction.GOVERNED_CAPABILITY_INTENT,
+      ),
+      may_invoke_host: false,
+      may_write_state: false,
+      may_spend_quota: false,
+      reinvoke_host: false,
+      preserves_turn_identity: false,
+      extra:
+        envelopeRoute.capabilityAction !== null
+          ? { capability_action: envelopeRoute.capabilityAction }
+          : {},
+    });
+  }
+
   const gateVerdict = checkLiveDecisionGates(decision, hostCapabilities, params);
   if (gateVerdict !== null) return gateVerdict;
 
@@ -1497,8 +1668,51 @@ export function decideNextExecutionAction(
     });
   }
 
-  if (decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) {
-    const packet = jsonObject(decision.replan_action_packet);
+  const prep = jsonObject(decision.execution_preparation);
+  const readOnlyClaimEligible =
+    envelopeRoute?.route === "blocked" &&
+    decision.effective_action === EffectiveAction.NORMAL_RUN &&
+    prep?.state === "claim_required" &&
+    jsonObject(prep.claim)?.host_execution_allowed === true &&
+    jsonObject(envelopeRoute.work?.writeback)?.selection_required !== true;
+
+  if (
+    envelopeRoute !== null &&
+    !readOnlyClaimEligible &&
+    envelopeRoute.route !== "ready_for_host" &&
+    envelopeRoute.route !== "repair_required" &&
+    envelopeRoute.route !== "replan_required"
+  ) {
+    const turnBindingRequired =
+      jsonObject(envelopeRoute.work?.writeback)?.turn_binding_required === true;
+    return makeActionVerdict("hold_boundary", hostCapabilities, {
+      reason_code:
+        envelopeRoute.route === "user_action_required"
+          ? "user_action_required"
+          : turnBindingRequired
+            ? "turn_binding_required"
+            : String(decision.effective_action || envelopeRoute.route),
+      boundary_kind:
+        envelopeRoute.route === "user_action_required" ||
+        envelopeRoute.route === "wait"
+          ? "stop"
+          : "not_runnable",
+      may_invoke_host: false,
+      may_write_state: false,
+      may_spend_quota: false,
+      reinvoke_host: false,
+      preserves_turn_identity: false,
+    });
+  }
+
+  if (
+    envelopeRoute !== null
+      ? envelopeRoute.route === "replan_required"
+      : decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+  ) {
+    const packet =
+      jsonObject(decision.replan_action_packet) ??
+      jsonObject(envelopeRoute?.work?.replan_action_packet);
     const obligation =
       typeof packet?.obligation_id === "string" && packet.obligation_id.trim()
         ? packet.obligation_id.trim()
@@ -1703,12 +1917,13 @@ export function decideNextExecutionAction(
     });
   }
 
+  const workAction =
+    jsonObject(envelopeRoute?.work?.action) ?? jsonObject(decision.action);
   const selected =
-    jsonObject(decision.selected_todo) ??
-    jsonObject(jsonObject(decision.action)?.selected_todo);
+    jsonObject(decision.selected_todo) ?? jsonObject(workAction?.selected_todo);
   const normalDeliveryAllowed =
     decision.normal_delivery_allowed === true ||
-    jsonObject(decision.action)?.delivery_allowed === true;
+    workAction?.delivery_allowed === true;
   return makeActionVerdict("admit_new_turn", hostCapabilities, {
     reason_code: String(decision.effective_action || "normal_run"),
     may_invoke_host: true,

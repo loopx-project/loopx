@@ -1170,3 +1170,178 @@ def test_hold_unknown_effects_prevents_duplicate_execution_writeback_or_debit(
     assert prompts == []
     assert _quota_spends(root, goal_id) == []
     assert load_turn_journal(jpath) == unknown_journal
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_periodic_report_capability_intent_cli_parity_and_ordinary_task_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    from loopx.control_plane.turn_driver.loop_controller import decide_loop_disposition
+    from tests.capabilities.test_periodic_report_pending_intent import _intent
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_source_fixture,
+    )
+    from tests.control_plane.test_turn_host_decision_capture import _fixture_module
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    f = _fixture_module()
+    project, runtime_dir, workspace, reg_path = f._write_fixture(tmp_path, turn_count=2)
+    state = project / ".codex/goals" / f.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+    initialize_canonical_source_fixture(
+        runtime_dir, f.GOAL_ID, state_path=state, provider=provider
+    )
+    goal_id, agent_id = f.GOAL_ID, f.AGENT_ID
+
+    reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+    reg_data["goals"][0].setdefault("control_plane", {})["periodic_report"] = {
+        "enabled": True,
+        "profile_preset": "weekly-progress",
+        "route_ref": "report-route",
+        "timezone": "Asia/Shanghai",
+    }
+    reg_path.write_text(json.dumps(reg_data), encoding="utf-8")
+
+    intent_payload = _intent()
+    intent_payload["payload"]["stage_completion"]["agent_id"] = agent_id
+    sidecar_dir = runtime_dir / "goals" / goal_id / "post_writeback_hooks"
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+    sidecar = sidecar_dir / ("pwh_" + "a" * 64 + ".json")
+    sidecar.write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_post_writeback_capability_hook_receipt_v0",
+                "dispatch_id": sidecar.stem,
+                "hook_id": "periodic_report.runtime_trigger",
+                "capability_id": "periodic-report",
+                "source_receipt_id": "pwr_example",
+                "status": "intent_recorded",
+                "intent": intent_payload,
+                "error_code": None,
+                "attempt_count": 1,
+                "recorded_at": "2026-08-30T09:00:01Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def run_goal_cli(*cli_args: str) -> tuple[int, dict[str, Any]]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli_main(
+                [
+                    "--registry",
+                    str(reg_path),
+                    "--runtime-root",
+                    str(runtime_dir),
+                    "--format",
+                    "json",
+                    *cli_args,
+                ]
+            )
+        return code, json.loads(out.getvalue())
+
+    # 1. With periodic-report pending, original route, loop disposition, and unified
+    # next_execution_action all preserve the capability adapter entrypoint and forbid
+    # ordinary host invocation, reinvocation, or spend.
+    for plan_flags in (
+        ["--include-transaction-detail", "--include-next-execution-action"],
+        ["--include-next-execution-action"],
+    ):
+        rc, plan = run_goal_cli(
+            "turn",
+            "plan",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--host",
+            "codex-cli",
+            "--execution-mode",
+            "isolated-headless",
+            *plan_flags,
+        )
+        assert rc == 0, plan
+        assert plan["route"]["kind"] == "capability_action_required"
+        assert plan["route"]["would_invoke_host"] is False
+        verdict = plan["next_execution_action"]
+        assert verdict["schema_version"] == NEXT_EXECUTION_ACTION_SCHEMA_VERSION
+        assert verdict["action"] == "capability_action_required"
+        assert verdict["reason_code"] == "governed_capability_intent"
+        assert verdict["may_invoke_host"] is False
+        assert verdict["reinvoke_host"] is False
+        assert verdict["may_spend_quota"] is False
+        assert verdict["may_write_state"] is False
+        assert verdict["preserves_turn_identity"] is False
+        assert verdict["capability_action"]["command"] == plan["capability_action"]["intent"]["command"]
+        if "--include-transaction-detail" in plan_flags:
+            disposition = decide_loop_disposition(
+                turn_receipt=None, quota_decision=plan["work_contract"]
+            )
+            assert disposition["disposition"] == "capability_action_required"
+            assert disposition["launches_host"] is False
+
+    raw_verdict = resolve_native_next_execution_action(
+        registry_path=reg_path,
+        runtime_root=runtime_dir,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        host="oar",
+        executor_id="pi",
+    )
+    assert raw_verdict["action"] == "capability_action_required"
+    assert raw_verdict["may_invoke_host"] is False
+    assert raw_verdict["reinvoke_host"] is False
+    assert raw_verdict["may_spend_quota"] is False
+
+    monkeypatch.setattr(
+        "loopx.cli_commands.turn_run_once.execute_turn_run_once",
+        lambda *_a, **_kw: pytest.fail("capability intent must not invoke normal host transaction"),
+    )
+    rc, run_once = run_goal_cli(
+        "turn",
+        "run-once",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        agent_id,
+        "--host",
+        "codex-cli",
+        "--execution-mode",
+        "isolated-headless",
+        "--project",
+        str(workspace),
+        "--execute",
+    )
+    assert rc == 0, run_once
+    assert run_once["status"] == "capability_action_required"
+    assert run_once["executed"] is False
+    assert run_once["effects"]["host_invoked"] is False
+    assert _quota_spends(runtime_dir, goal_id) == []
+
+    # 2. Control: without the pending periodic-report intent, the ordinary task on the
+    # same Goal still routes to ready_for_host and admits a normal Turn.
+    sidecar.unlink()
+
+    rc, ordinary_plan = run_goal_cli(
+        "turn",
+        "plan",
+        "--goal-id",
+        goal_id,
+        "--agent-id",
+        agent_id,
+        "--host",
+        "codex-cli",
+        "--execution-mode",
+        "isolated-headless",
+        "--include-transaction-detail",
+        "--include-next-execution-action",
+    )
+    assert rc == 0, ordinary_plan
+    assert ordinary_plan["route"]["kind"] == "ready_for_host"
+    assert ordinary_plan["route"]["would_invoke_host"] is True
+    ordinary_verdict = ordinary_plan["next_execution_action"]
+    assert ordinary_verdict["action"] == "admit_new_turn"
+    assert ordinary_verdict["may_invoke_host"] is True
+    assert ordinary_verdict["reinvoke_host"] is True
+    assert ordinary_verdict["may_spend_quota"] is True
+    assert ordinary_verdict["selected_todo_id"] == f.TODO_ID
