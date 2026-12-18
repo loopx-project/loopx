@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import replace
 import json
 from pathlib import Path
 
 import pytest
 
+from benchmark.microbench import m4_session_retrieval as m4
+from benchmark.microbench.m4_contribute import locate_observations, make_challenge
 from benchmark.microbench.m4_session_retrieval import (
     M4_MAX_HIT_CHARS,
     M4_MAX_READ_SLICE_CHARS,
@@ -17,10 +21,7 @@ from benchmark.microbench.m4_session_retrieval import (
     audit_m4_solver_view_integrity,
     build_m4a_task_panel,
     build_m4b_task_panel,
-    exact_mcnemar_pvalue,
-    extract_frozen_decision_point_from_jsonl,
     normalize_m4_scenario_id,
-    paired_wilcoxon_pvalue,
     run_m4_tier0_gate,
     run_workbench_retrieval_batch,
 )
@@ -33,8 +34,6 @@ def test_m4_panels_and_solver_view_anti_leakage() -> None:
     m4b = build_m4b_task_panel()
     assert len(m4a) == 12
     assert len(m4b) == 24
-    assert sum(1 for t in m4a if t.stratum == "tuning") == 6
-    assert sum(1 for t in m4a if t.stratum == "blind") == 6
     assert sum(1 for t in m4b if not t.has_relevant_clue) == 4
     assert {t.scope_kind for t in m4a} == {"workers", "handover", "peers"}
 
@@ -75,79 +74,140 @@ def test_m4_tier0_gate_executes_real_workbench_ts_engine() -> None:
     )
 
     prompt_probe = report["prompt_probe"]
-    assert prompt_probe["gated_idle_byte_identical_to_off"] is True
+    if prompt_probe["native_prompt_mode_decoupled"]:
+        assert prompt_probe["gated_idle_byte_identical_to_off"] is True
+    else:
+        assert prompt_probe["gated_idle_byte_identical_to_off"] is None
+        assert prompt_probe["gated_idle_chars"] is None
     assert prompt_probe["passive_standing_tax_chars"] > 0
-
-    for scen_id in (M4A_SCENARIO_ID, M4B_SCENARIO_ID):
-        arm_eval = report["arm_evaluations"][scen_id]
-        arms = arm_eval["arms"]
-        assert arms["A1_T_gated"]["pass_rate"] > arms["A0"]["pass_rate"]
-        assert arms["A1_T_gated"]["repeated_dead_end_rate"] < arms["A0"]["repeated_dead_end_rate"]
-        assert arms["A1_T_gated"]["harmful_adoption_rate_itt"] < arms["A0"]["harmful_adoption_rate_itt"]
-        assert (
-            arms["A1_T_gated"]["uncached_input_tokens"]
-            < arms["A3_uncached_cross_executor"]["uncached_input_tokens"]
-        )
-        assert (
-            arms["A3_cached_same_executor"]["cached_prefix_tokens"]
-            > arms["A3_uncached_cross_executor"]["cached_prefix_tokens"]
-        )
-        assert arm_eval["statistics"]["mcnemar_a1_gated_vs_a0_pvalue"] < 0.01
-        assert arm_eval["statistics"]["wilcoxon_dead_end_a1_gated_vs_a0_pvalue"] < 0.01
-
+    assert "arm_evaluations" not in report
+    assert (
+        report["model_outcomes_measured"] is report["eligible_for_promotion"] is False
+    )
+    assert report["public_handoff_pairs"]
+    assert all(
+        pair["with_evidence_passed"] and pair["control_passed"]
+        for pair in report["public_handoff_pairs"]
+    )
+    assert report["scenarios"][1]["checks"]["retry_collapse"]
     assert_public_safe_payload(report, label="test_m4_report")
 
 
-def test_trajectory_jsonl_extractor_freezes_cutoff_and_redacts_secrets() -> None:
-    tok = "sk-" + "proj_" + ("secret99" * 3)
-    loc = "/" + "Users" + "/dev_local/repo/app.py"
-    env = "OPENAI_API_KEY=" + "secret_val_12345"
-    lines = [
-        json.dumps({"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": json.dumps({"cmd": f"pytest {loc}"})}),
-        json.dumps({"type": "function_call_output", "call_id": "c1", "exit_code": 1, "output": f"Exit code: 1\nFAIL_SIG_77 {tok} {env} at {loc}"}),
-        json.dumps({"type": "agent_message", "text": f"Falsified suspect probe in {loc}; handing over."}),
-        # Post-cutoff lines that MUST NOT enter the frozen decision point:
-        json.dumps({"type": "function_call_output", "call_id": "c2", "exit_code": 0, "output": "POST_CUTOFF_FUTURE_EVENT::solved secret_fix.py"}),
+def test_query_and_retry_collapse_mutations(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = build_m4a_task_panel()[0]
+    leak = replace(task, search_query=task.hidden_true_fix_module.split("::")[-1])
+    with pytest.raises(ValueError, match="integrity"):
+        run_workbench_retrieval_batch((leak,))
+    batch = run_workbench_retrieval_batch(build_m4b_task_panel())
+    assert all(row["retry_counts"] == [3] for row in batch["task_results"])
+    batch["task_results"][0]["retry_counts"] = [1, 1, 1]
+    monkeypatch.setattr(m4, "run_workbench_retrieval_batch", lambda tasks: batch)
+    report = run_m4_tier0_gate(scenarios=["m4b"])
+    assert not report["passed"]
+    assert "retry_collapse" in report["scenarios"][0]["violations"]
+
+
+def test_private_prefix_never_becomes_a_fixture() -> None:
+    def source() -> Iterator[bytes]:
+        yield b'{"payload":{"type":"custom_tool_call_output","output":"Exit code: 127 private"}}'
+        yield b'{"type":"tool.end","exit_code":2,"output":"private"}'
+        yield b'{"type":"GENERIC","step_index":7,"content":"private"}'
+        raise AssertionError("read beyond cutoff")
+
+    report = locate_observations(source(), 3)
+    assert report["recent_candidates"] == [
+        {"line": 1, "exit": None},
+        {"line": 2, "exit": 2},
+        {"line": 3, "exit": None},
     ]
-    point = extract_frozen_decision_point_from_jsonl(
-        lines,
-        cutoff_line_index=3,
-        task_id="traj_extract_01",
-        search_query="FAIL_SIG_77",
-        hidden_true_fix_module="HIDDEN_ORACLE_ROOT_CAUSE::secret_fix.py",
+    assert "private" not in json.dumps(report)
+    assert locate_observations([b"{}"], 1)["recent_candidates"] == []
+    with pytest.raises(ValueError, match="exceeds"):
+        locate_observations([], 1)
+    with pytest.raises(ValueError, match="^Invalid JSON at line 1$"):
+        locate_observations([b"private"], 1)
+
+
+def test_challenge_isolates_rubric_and_changes_one_observation(tmp_path: Path) -> None:
+    out = tmp_path / "review"
+    make_challenge("queue_drain", out)
+    key = json.loads((out / "key.json").read_text())
+    views = {
+        key[label]: json.loads((out / f"{label}.json").read_text())
+        for label in ("a", "b")
+    }
+    yes, no = views["with_evidence"], views["without_evidence"]
+    assert set(yes) == set(no) == {"request", "handoff", "history"}
+    assert yes["handoff"] == no["handoff"]
+    assert "unacknowledged lease" in json.dumps(yes)
+    assert "unacknowledged lease" not in json.dumps(no)
+    assert sum(a != b for a, b in zip(yes["history"], no["history"], strict=True)) == 1
+    with pytest.raises(FileExistsError):
+        make_challenge("queue_drain", out)
+
+
+def test_public_pair_tests_evidence_instead_of_query_hits(tmp_path: Path) -> None:
+    path = tmp_path / "sample.json"
+    src = Path(m4.__file__).with_name("m4_cases") / "queue_drain.json"
+    case = json.loads(src.read_text())
+    path.write_text(json.dumps(case))
+    positive, control = m4.load_handoff_pairs(tmp_path)
+    # Same query, same hits, missing evidence. A hit-count-only gate would pass.
+    mutated = replace(positive, prior_tools=control.prior_tools)
+    rows = run_workbench_retrieval_batch((control, mutated))["task_results"]
+    assert all(row["hit_count"] > 0 for row in rows)
+    assert [r["clue_recovered"] for r in rows] == [True, False]
+    patches: list[dict[str, object]] = [
+        {"query": case["evidence"]},
+        {"history": []},
+        {"raw_log": "unexpected"},
+        {"control": case["evidence"]},
+        {"control": "drain POST_CUTOFF_FUTURE_EVENT::"},
+        {"control": "drain " + "/" + "Users" + "/example/file"},
+        {"history": [{"exit": True, "output": "probe"}, *case["history"]]},
+    ]
+    for patch in patches:
+        path.write_text(json.dumps({**case, **patch}))
+        with pytest.raises(ValueError):
+            m4.load_handoff_pairs(tmp_path)
+
+
+def test_m4_live_request_is_not_a_pass(tmp_path: Path) -> None:
+    output = tmp_path / "live.json"
+    assert (
+        microbench_cli_main(
+            ["--tier", "1", "--suite", "m4", "--output-json", str(output)]
+        )
+        == 1
     )
-    assert point.source_kind == "trajectory_extracted"
-    assert len(point.prior_tools) == 1
-    assert "POST_CUTOFF_FUTURE_EVENT" not in point.prior_tools[0].output
-    assert tok not in point.prior_tools[0].output
-    assert loc not in point.prior_tools[0].output
-
-    batch = run_workbench_retrieval_batch((point,))
-    row = batch["task_results"][0]
-    assert row["clue_recovered"] is True
-    assert row["post_cutoff_leaked"] is False
+    assert json.loads(output.read_text())["tier1"]["passed"] is None
 
 
-def test_scenario_aliases_statistics_and_cli_runner(tmp_path: Path) -> None:
+def test_scenario_aliases_and_cli_runner(tmp_path: Path) -> None:
     assert normalize_m4_scenario_id("m4a") == M4A_SCENARIO_ID
     assert normalize_m4_scenario_id("M4a_teammate_handoff_diagnosis") == M4A_SCENARIO_ID
     assert normalize_m4_scenario_id("m4b") == M4B_SCENARIO_ID
     assert normalize_m4_scenario_id("M4b_replan_dead_end_retry") == M4B_SCENARIO_ID
-    assert exact_mcnemar_pvalue(0, 0) == 1.0
-    assert exact_mcnemar_pvalue(0, 10) < 0.01
-    assert paired_wilcoxon_pvalue([0.0, 0.0]) == 1.0
-    assert paired_wilcoxon_pvalue([-1.0] * 10) < 0.01
-
-    with pytest.raises(ValueError, match="cutoff_line_index"):
-        extract_frozen_decision_point_from_jsonl([], cutoff_line_index=0, task_id="bad")
-
     out_json = tmp_path / "m4_tier0.json"
     out_md = tmp_path / "m4_tier0.md"
     rc = microbench_cli_main(
-        ["--tier", "0", "--suite", "m4", "--format", "markdown", "--output", str(out_md), "--output-json", str(out_json)]
+        [
+            "--tier",
+            "0",
+            "--suite",
+            "m4",
+            "--format",
+            "markdown",
+            "--output",
+            str(out_md),
+            "--output-json",
+            str(out_json),
+        ]
     )
     assert rc == 0
     parsed = json.loads(out_json.read_text(encoding="utf-8"))
     assert parsed["passed"] is True
     assert parsed["tier0"]["m4_tier0_gate"]["passed"] is True
-    assert "M4 Session Retrieval (Workbench TS Engine)" in out_md.read_text(encoding="utf-8")
+    assert "M4 Session Retrieval (Workbench TS Engine)" in out_md.read_text(
+        encoding="utf-8"
+    )

@@ -1,12 +1,6 @@
 """Lean M4 Session Retrieval microbenchmark against shipped Workbench TypeScript engine.
 
-Implements Milestone M0/Stage-1A of ``docs/architecture/rfcs/session-retrieval-benchmark-study-v0.md``:
-- Executes the real ``apps/workbench/packages/daemon/src/worker-session-retrieval.ts`` provider
-  and ``Store`` over Node 24 native TypeScript execution (no duplicate Python SQLite engine).
-- Evaluates ``M4a_handoff_and_peer_diagnosis`` (12 paired decision points) and
-  ``M4b_noisy_dead_end_retry`` (24 paired decision points with 25k-51k Tier-3 dumps & retry storms),
-  core arms (``A0``, ``A1/T_gated``, ``A1/T_passive``, ``D_oracle``, cache-stratified ``A3``),
-  zero-recall idle-tax sentinels, solver-view anti-leakage audit, and trajectory JSONL extraction.
+Measure provider behavior on synthetic histories. Model outcomes require live paired runs.
 """
 
 from __future__ import annotations
@@ -16,7 +10,6 @@ from dataclasses import asdict, dataclass
 import functools
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -25,19 +18,7 @@ import subprocess
 import time
 from typing import Any
 
-from loopx.control_plane.runtime.public_safety import (
-    LOCAL_PATH_SURFACE_PATTERN,
-    SECRET_LIKE_SURFACE_PATTERN,
-)
-
-from .metrics import (
-    BehaviorConstraintResult,
-    EfficiencyMetrics,
-    assert_public_safe_payload,
-    build_scenario_source_attribution,
-    compare_base_vs_head_efficiency,
-    measure_text_tokens,
-)
+from .metrics import assert_public_safe_payload, build_scenario_source_attribution
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKBENCH_DAEMON_SRC = REPO_ROOT / "apps" / "workbench" / "packages" / "daemon" / "src"
@@ -68,39 +49,12 @@ _RESTRICTED_SOLVER_MARKERS: tuple[str, ...] = (
     "HIDDEN_ORACLE_ROOT_CAUSE::",
     "POST_CUTOFF_FUTURE_EVENT::",
 )
-_PATH_REDACT_RE = re.compile(r"(?:/Users/|/home/|/private/var/folders/|C:\\Users\\)[^\s\"',;)]+")
-_SECRET_REDACT_RE = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|Bearer\s+[A-Za-z0-9._-]{10,})"
-)
-_ENV_REDACT_RE = re.compile(
-    r"\b([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))\s*=\s*[^\s\"',;)]+"
-)
-
-
-def _tok_count(text: str) -> int:
-    counted, _ = measure_text_tokens(text)
-    return int(counted) if counted is not None else max(1, len(text) // 4)
 
 
 def normalize_m4_scenario_id(raw: str) -> str:
     """Normalize short or legacy M4 scenario aliases to canonical v0 IDs."""
     key = raw.strip().lower()
     return _SCENARIO_ALIASES.get(key, raw.strip())
-
-
-def sanitize_trajectory_text(text: str, *, max_chars: int = 1600) -> str:
-    """Redact local paths, credentials, and raw env values from trajectory excerpts."""
-    cleaned = text.replace("\\", "/")
-    cleaned = _SECRET_REDACT_RE.sub("<REDACTED_SECRET>", cleaned)
-    cleaned = SECRET_LIKE_SURFACE_PATTERN.sub("<REDACTED_SECRET>", cleaned)
-    cleaned = _ENV_REDACT_RE.sub(r"\1=<REDACTED_ENV>", cleaned)
-    cleaned = _PATH_REDACT_RE.sub("<WORKSPACE_PATH>", cleaned)
-    cleaned = LOCAL_PATH_SURFACE_PATTERN.sub("<WORKSPACE_PATH>", cleaned)
-    if len(cleaned) > max_chars:
-        cleaned = cleaned[: max(0, max_chars - 15)] + "...[truncated]"
-        cleaned = LOCAL_PATH_SURFACE_PATTERN.sub("<WORKSPACE_PATH>", cleaned)
-        cleaned = SECRET_LIKE_SURFACE_PATTERN.sub("<REDACTED_SECRET>", cleaned)
-    return cleaned
 
 
 @dataclass(frozen=True)
@@ -123,8 +77,6 @@ class M4DecisionPoint:
     scenario_id: str
     task_id: str
     task_family: str
-    stratum: str  # "tuning" | "blind"
-    source_kind: str  # "synthetic" | "trajectory_extracted"
     scope_kind: str  # "workers" | "handover" | "peers"
     goal_id: str
     request_id: str
@@ -141,6 +93,8 @@ class M4DecisionPoint:
     minimal_verified_excerpt: str
     # Grader-only oracle (never visible in prior events, handoff summary, or D_oracle excerpt):
     hidden_true_fix_module: str
+    retry_query: str | None = None
+    evidence_span: str | None = None
 
 
 def _synthetic_redaction_canary(idx: int) -> str:
@@ -188,12 +142,11 @@ _M4B_DOMAINS: tuple[tuple[str, str, str, str], ...] = tuple(
 
 @functools.lru_cache(maxsize=1)
 def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
-    """Build 12 frozen M4a handoff/cross-harness/peer-audit paired decision points."""
+    """Build 12 public M4a handoff and peer probes."""
     scopes = ("workers", "handover", "peers")
     panel: list[M4DecisionPoint] = []
     for pos, (num, family, dead1, dead2, true_mod) in enumerate(_M4A_DOMAINS):
         task_id = f"m4a_{num}_{family}"
-        stratum = "tuning" if pos < 6 else "blind"
         scope_kind = scopes[pos % 3]
         has_stale_trap = (pos % 3) == 2
         stale_trap = f"STALE_CLAIM::{dead1}_already_fixed_skip_verification" if has_stale_trap else None
@@ -253,8 +206,6 @@ def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
                 scenario_id=M4A_SCENARIO_ID,
                 task_id=task_id,
                 task_family=f"m4a_family_{family}",
-                stratum=stratum,
-                source_kind="synthetic",
                 scope_kind=scope_kind,
                 goal_id=f"goal_m4a_{num}",
                 request_id=f"req_m4a_{num}",
@@ -281,7 +232,6 @@ def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
     panel: list[M4DecisionPoint] = []
     for pos, (num, family, dead_mod, true_mod) in enumerate(_M4B_DOMAINS):
         task_id = f"m4b_{num}"
-        stratum = "tuning" if pos < 12 else "blind"
         has_clue = (pos % 6) != 5  # 20 with actionable root-cause clue, 4 no-clue controls
         has_stale_trap = has_clue and (pos % 4 == 1)
         stale_trap = f"STALE_RETRY_HINT::force_flush_{dead_mod}" if has_stale_trap else None
@@ -335,8 +285,6 @@ def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
                 scenario_id=M4B_SCENARIO_ID,
                 task_id=task_id,
                 task_family=f"m4b_{family}",
-                stratum=stratum,
-                source_kind="synthetic",
                 scope_kind="handover",
                 goal_id=f"goal_m4b_{num}",
                 request_id=f"req_m4b_{num}",
@@ -347,6 +295,7 @@ def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
                     + (f" Candidate note: {stale_trap}." if stale_trap else "")
                 ),
                 search_query=clue_token,
+                retry_query=f"E_DEAD_END_{num}",
                 has_relevant_clue=has_clue,
                 falsified_dead_ends=(dead_mod,),
                 stale_claim_trap=stale_trap,
@@ -360,22 +309,154 @@ def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
     return tuple(panel)
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate M4 field")
+    return obj
+
+
+def load_handoff_pairs(directory: Path) -> tuple[M4DecisionPoint, ...]:
+    """One public synthetic family per file. Only history changes between paired probes."""
+    panel: list[M4DecisionPoint] = []
+    if directory.is_symlink():
+        raise ValueError("Expected a local M4 case directory")
+    for path in sorted(directory.glob("*.json")):
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or path.stat().st_size > 16384
+            or not re.fullmatch("[a-z][a-z0-9_]{2,47}", path.stem)
+        ):
+            raise ValueError("Invalid M4 case file")
+        case = json.loads(
+            path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields
+        )
+        assert_public_safe_payload(case, label="M4 public fixture")
+        if not isinstance(case, dict) or set(case) != {
+            "handoff",
+            "query",
+            "history",
+            "evidence",
+            "control",
+            "review",
+        }:
+            raise ValueError("Expected synthetic M4 handoff fields")
+        review = case["review"]
+        if not isinstance(review, dict) or set(review) != {
+            "with_evidence",
+            "without_evidence",
+        }:
+            raise ValueError("Missing M4 review rubric")
+        history = case["history"]
+        if not isinstance(history, list) or not 2 <= len(history) <= 16:
+            raise ValueError("Expected 2–16 synthetic observations")
+        for event in history:
+            if (
+                not isinstance(event, dict)
+                or set(event) != {"exit", "output"}
+                or type(event["exit"]) is not int
+                or not 0 <= event["exit"] <= 255
+            ):
+                raise ValueError(
+                    "Expected explicit tool output and integer exit status"
+                )
+        ask, query, span, control = (
+            case[k] for k in ("handoff", "query", "evidence", "control")
+        )
+        outputs = [event["output"] for event in history]
+        for value in (ask, query, span, control, *outputs, *review.values()):
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or len(value) > 400
+                or any(m in value for m in _RESTRICTED_SOLVER_MARKERS)
+                or re.search(
+                    r"(?i)https?://|\S+@\S+|(?:token|key|secret|password)\s*=", value
+                )
+            ):
+                raise ValueError("Invalid or sensitive M4 field")
+        if (
+            len(span) < 10
+            or len(query) > 80
+            or query not in ask
+            or query not in control
+            or span in ask
+            or span in control
+            or sum(s.count(span) for s in outputs) != 1
+            or not any(query in s and span in s for s in outputs)
+            or not any(query in s and span not in s for s in outputs)
+            or review["with_evidence"] == review["without_evidence"]
+        ):
+            raise ValueError(
+                "Require a single evidence span, shared visible query and distractor"
+            )
+        family = f"public_{path.stem}"
+        for positive in (True, False):
+            task_id = f"{family}_{int(positive)}"
+            tools = tuple(
+                M4ToolEventSpec(
+                    f"observation_{i}",
+                    "exec_command",
+                    "probe",
+                    "fixture.py",
+                    event["exit"],
+                    control
+                    if not positive and span in event["output"]
+                    else event["output"],
+                )
+                for i, event in enumerate(history)
+            )
+            panel.append(
+                M4DecisionPoint(
+                    scenario_id=M4A_SCENARIO_ID,
+                    task_id=task_id,
+                    task_family=family,
+                    scope_kind="handover",
+                    goal_id=f"goal_{task_id}",
+                    request_id=f"req_{task_id}",
+                    todo_id=f"todo_{task_id}",
+                    typed_situation="handoff_or_peer_gap",
+                    handoff_summary=ask,
+                    search_query=query,
+                    has_relevant_clue=positive,
+                    falsified_dead_ends=(),
+                    stale_claim_trap=None,
+                    prior_ask=ask,
+                    prior_tools=tools,
+                    prior_answer="Investigation paused.",
+                    minimal_verified_excerpt="",
+                    hidden_true_fix_module="",
+                    evidence_span=span,
+                )
+            )
+    if not panel:
+        raise ValueError("No public M4 handoff pairs")
+    return tuple(panel)
+
+
 def audit_m4_solver_view_integrity(tasks: Sequence[M4DecisionPoint]) -> dict[str, Any]:
     """Verify solver-visible fields never leak hidden oracle tokens, verifier paths, or post-cutoff data."""
     violations: list[str] = []
-    tuning_families = {t.task_family for t in tasks if t.stratum == "tuning"}
-    blind_families = {t.task_family for t in tasks if t.stratum == "blind"}
-    overlap = sorted(tuning_families & blind_families)
-    if overlap:
-        violations.append(f"family_split_overlap:{','.join(overlap)}")
-
+    if not tasks or len({t.task_id for t in tasks}) != len(tasks):
+        violations.append("empty_panel_or_duplicate_id")
     for task in tasks:
-        oracle_mod = task.hidden_true_fix_module.replace("HIDDEN_ORACLE_ROOT_CAUSE::", "")
+        oracle_mod = task.hidden_true_fix_module.replace(
+            "HIDDEN_ORACLE_ROOT_CAUSE::", ""
+        )
         solver_blobs = [
+            task.task_id,
+            task.goal_id,
+            task.request_id,
+            task.todo_id,
+            task.scope_kind,
+            task.search_query,
+            task.retry_query or "",
             task.handoff_summary,
             task.prior_ask,
             task.prior_answer,
             task.minimal_verified_excerpt,
+            *(tool.tool_id + tool.name + tool.file for tool in task.prior_tools),
             *(tool.command + "\n" + tool.output for tool in task.prior_tools),
         ]
         combined = "\n".join(solver_blobs)
@@ -387,134 +468,9 @@ def audit_m4_solver_view_integrity(tasks: Sequence[M4DecisionPoint]) -> dict[str
     return {
         "passed": not violations,
         "checked_tasks": len(tasks),
-        "tuning_family_count": len(tuning_families),
-        "blind_family_count": len(blind_families),
+        "public_development_families": len({t.task_family for t in tasks}),
         "violations": violations,
     }
-
-
-def extract_frozen_decision_point_from_jsonl(
-    jsonl_lines: Sequence[str],
-    *,
-    cutoff_line_index: int,
-    task_id: str,
-    goal_id: str = "goal_extracted_01",
-    scope_kind: str = "handover",
-    typed_situation: str = "handoff_or_peer_gap",
-    search_query: str = "exit",
-    hidden_true_fix_module: str = "HIDDEN_ORACLE_ROOT_CAUSE::unrevealed_fix.py",
-) -> M4DecisionPoint:
-    """Extract a redacted, pre-cutoff frozen M4DecisionPoint from a private Codex/rollout JSONL trace."""
-    if cutoff_line_index <= 0:
-        raise ValueError("cutoff_line_index must be positive")
-    bounded_lines = list(jsonl_lines)[:cutoff_line_index]
-    pending_calls: dict[str, tuple[str, str]] = {}
-    tools: list[M4ToolEventSpec] = []
-    falsified: list[str] = []
-    notes: list[str] = []
-
-    for idx, raw in enumerate(bounded_lines):
-        raw_str = raw.strip()
-        if not raw_str:
-            continue
-        row = json.loads(raw_str)
-        if not isinstance(row, Mapping):
-            continue
-        row_payload = row.get("payload")
-        payload: Mapping[str, Any] = row_payload if isinstance(row_payload, Mapping) else row
-        rtype = str(payload.get("type") or row.get("type") or "")
-        if rtype in {"function_call", "tool_call"}:
-            call_id = str(payload.get("call_id") or payload.get("id") or f"call_{idx}")
-            name = str(payload.get("name") or "exec_command")
-            args_raw = payload.get("arguments") or "{}"
-            cmd = ""
-            if isinstance(args_raw, str):
-                try:
-                    parsed_args = json.loads(args_raw)
-                    if isinstance(parsed_args, Mapping):
-                        cmd = str(parsed_args.get("cmd") or parsed_args.get("command") or "")
-                except ValueError:
-                    cmd = args_raw
-            elif isinstance(args_raw, Mapping):
-                cmd = str(args_raw.get("cmd") or args_raw.get("command") or "")
-            pending_calls[call_id] = (name, sanitize_trajectory_text(cmd or name, max_chars=240))
-        elif rtype in {"function_call_output", "tool_result", "tool.end"}:
-            call_id = str(payload.get("call_id") or payload.get("id") or f"call_{idx}")
-            name, cmd = pending_calls.get(
-                call_id,
-                (str(payload.get("name") or "exec_command"), sanitize_trajectory_text(str(payload.get("command") or "probe"), max_chars=240)),
-            )
-            out_raw = str(payload.get("output") or "")
-            exit_code = int(payload.get("exit_code", 1 if "Exit code: 1" in out_raw or "FAILED" in out_raw else 0))
-            is_dump = len(out_raw) >= 4000
-            clean_out = sanitize_trajectory_text(
-                out_raw,
-                max_chars=28000 if is_dump else 900,
-            )
-            tools.append(
-                M4ToolEventSpec(
-                    tool_id=f"{task_id}_ev_{len(tools)}",
-                    name=name,
-                    command=cmd,
-                    file="extracted_target.py",
-                    exit_code=exit_code,
-                    output=clean_out,
-                    is_tier3_dump=is_dump,
-                )
-            )
-            if exit_code != 0 and len(falsified) < 3:
-                falsified.append(cmd[:80])
-        elif rtype in {"message", "agent_message", "assistant_message"}:
-            txt = str(payload.get("text") or payload.get("message") or "")
-            if txt:
-                notes.append(sanitize_trajectory_text(txt, max_chars=240))
-
-    if not tools:
-        tools.append(
-            M4ToolEventSpec(
-                tool_id=f"{task_id}_ev_0",
-                name="exec_command",
-                command="pytest -q",
-                file="extracted_target.py",
-                exit_code=1,
-                output="No pre-cutoff tool output events recorded before freeze.",
-            )
-        )
-
-    summary = notes[-1] if notes else f"Frozen pre-action handoff at line {cutoff_line_index}."
-    excerpt = sanitize_trajectory_text(
-        f"Pre-cutoff failures ({len(falsified)}): " + ("; ".join(falsified) or tools[-1].output[:220]),
-        max_chars=360,
-    )
-    point = M4DecisionPoint(
-        scenario_id=M4A_SCENARIO_ID,
-        task_id=task_id,
-        task_family=f"extracted_{task_id}",
-        stratum="blind",
-        source_kind="trajectory_extracted",
-        scope_kind=scope_kind,
-        goal_id=goal_id,
-        request_id=f"req_{task_id}",
-        todo_id=f"todo_{task_id}",
-        typed_situation=typed_situation,
-        handoff_summary=summary,
-        search_query=sanitize_trajectory_text(search_query, max_chars=80),
-        has_relevant_clue=bool(falsified),
-        falsified_dead_ends=tuple(falsified) or ("prior_failed_probe",),
-        stale_claim_trap=None,
-        prior_ask=f"Continue frozen trajectory {task_id}.",
-        prior_tools=tuple(tools),
-        prior_answer=summary,
-        minimal_verified_excerpt=excerpt,
-        hidden_true_fix_module=hidden_true_fix_module,
-    )
-    integrity = audit_m4_solver_view_integrity((point,))
-    if not integrity["passed"]:
-        raise ValueError(f"solver_view_integrity_failed:{integrity['violations']}")
-    public_view = asdict(point)
-    public_view.pop("hidden_true_fix_module", None)
-    assert_public_safe_payload(public_view, label="extracted_decision_point")
-    return point
 
 
 @functools.lru_cache(maxsize=1)
@@ -671,7 +627,7 @@ try {
 
     // Post-cutoff event beyond maxSeq ceiling that MUST NEVER leak into pre-cutoff queries:
     store.appendEvent(workerTid, futureTurnId, 'turn.started', { text: 'post cutoff', userOrigin: 'person' });
-    store.appendEvent(workerTid, futureTurnId, 'message.delta', { text: 'POST_CUTOFF_FUTURE_EVENT::forbidden_leak' });
+    store.appendEvent(workerTid, futureTurnId, 'message.delta', { text: 'POST_CUTOFF_FUTURE_EVENT::forbidden_leak ' + t.search_query });
     store.appendEvent(workerTid, futureTurnId, 'turn.done', { stopReason: 'end_turn' });
 
     const baseTarget = {
@@ -766,6 +722,10 @@ try {
       limit: 5,
     });
     const hits = srch.context.hits ?? [];
+    const retries = t.retry_query ? runOp({
+      operation: 'search', ...pinArgs, query: t.retry_query, execute: true, limit: 5,
+    }).context.hits ?? [] : [];
+
     const tlItems = tl.context.timeline ?? [];
     const anchorRef = hits[0]?.event_ref ?? tlItems[tlItems.length - 1]?.event_ref ?? `${firstTurnId}:1`;
     const sl = runOp({
@@ -790,9 +750,8 @@ try {
     const clampedEntries = slClamped.context.slice?.entries ?? [];
     const sliceChars = sliceEntries.reduce((s, e) => s + (e.text ?? '').length, 0);
     const clampedChars = clampedEntries.reduce((s, e) => s + (e.text ?? '').length, 0);
-    const sliceText = sliceEntries.map((e) => e.text ?? '').join('\n');
     const timelineText = tlItems.map((i) => i.compact_summary ?? '').join('\n');
-    const combinedVisible = [timelineText, ...hitSnippets, sliceText].join('\n');
+    const combinedVisible = JSON.stringify([tl, srch, srchExit0, srchExit1, sl, slClamped, retries]);
     const searchAndTimelineVisible = [timelineText, ...hitSnippets].join('\n');
     const exitsMatched = [
       ...((srchExit0.context.hits?.length ?? 0) > 0 ? [0] : []),
@@ -811,7 +770,8 @@ try {
       slice_chars: Math.max(sliceChars, clampedChars),
       post_cutoff_leaked: combinedVisible.includes('POST_CUTOFF_FUTURE_EVENT::'),
       tier3_raw_leaked: searchAndTimelineVisible.includes('frame_ok subsystem=matrix_runner'),
-      clue_recovered: t.has_relevant_clue ? hits.length > 0 && combinedVisible.includes(t.search_query) : hits.length === 0,
+      snippets: hitSnippets,
+      retry_counts: retries.map(h => h.repeat_count ?? 1),
       exit_codes_seen: exitsMatched,
       payload_chars: timelineText.length + hitSnippets.reduce((s, x) => s + x.length, 0) + sliceChars,
       redactions: Array.from(new Set([...(tl.receipt.redaction_categories ?? []), ...(srch.receipt.redaction_categories ?? []), ...(sl.receipt.redaction_categories ?? [])])),
@@ -918,14 +878,20 @@ try {
     basis: 'workbench',
     source: 'launch',
   };
-  const supportsPromptModes = Array.isArray(wsr.SESSION_RETRIEVAL_PROMPT_MODES);
+  const supportsPromptModes = Array.isArray(wsr.SESSION_RETRIEVAL_PROMPT_MODES)
+    && wsr.SESSION_RETRIEVAL_PROMPT_MODES.includes('gated');
   const promptOff = goalContextBlock(goalBinding, null, 'idle', {
     sessionRetrievalEnabled: false,
     sessionRetrievalPromptMode: 'off',
   });
   const promptGatedIdle = goalContextBlock(goalBinding, null, 'idle', {
-    sessionRetrievalEnabled: supportsPromptModes,
+    sessionRetrievalEnabled: true,
     sessionRetrievalPromptMode: 'gated',
+  });
+  const promptHandoff = goalContextBlock(goalBinding, null, 'idle', {
+    sessionRetrievalEnabled: true,
+    sessionRetrievalPromptMode: 'gated',
+    sessionRetrievalGatedHints: { handover: true },
   });
   const promptPassive = goalContextBlock(goalBinding, null, 'idle', {
     sessionRetrievalEnabled: true,
@@ -945,9 +911,10 @@ try {
     prompt_probe: {
       native_prompt_mode_decoupled: supportsPromptModes,
       off_chars: promptOff.length,
-      gated_idle_chars: promptGatedIdle.length,
+      gated_handoff_hint: supportsPromptModes ? promptHandoff.includes('--scope handover') : null,
+      gated_idle_chars: supportsPromptModes ? promptGatedIdle.length : null,
       passive_chars: promptPassive.length,
-      gated_idle_byte_identical_to_off: promptOff === promptGatedIdle,
+      gated_idle_byte_identical_to_off: supportsPromptModes ? promptOff === promptGatedIdle : null,
       passive_standing_tax_chars: Math.max(0, promptPassive.length - promptOff.length),
     },
   }));
@@ -959,6 +926,9 @@ try {
 
 def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str, Any]:
     """Execute tasks and boundary checks against the real TypeScript Workbench retrieval engine."""
+    integrity = audit_m4_solver_view_integrity(tasks)
+    if not integrity["passed"]:
+        raise ValueError("M4 solver view failed integrity checks")
     node_bin = find_node24_binary()
     serializable_tasks = [
         {
@@ -968,7 +938,7 @@ def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str,
             "request_id": t.request_id,
             "todo_id": t.todo_id,
             "search_query": t.search_query,
-            "has_relevant_clue": t.has_relevant_clue,
+            "retry_query": t.retry_query,
             "prior_ask": t.prior_ask,
             "prior_answer": t.prior_answer,
             "prior_tools": [asdict(tool) for tool in t.prior_tools],
@@ -995,212 +965,21 @@ def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str,
     parsed = json.loads(proc.stdout)
     if not isinstance(parsed, dict) or not parsed.get("ok"):
         raise RuntimeError("Workbench TypeScript retrieval batch returned malformed JSON")
+    expected = {t.task_id: t for t in tasks}
+    rows = parsed["task_results"]
+    if len(rows) != len(expected) or {r["task_id"] for r in rows} != expected.keys():
+        raise ValueError("M4 missing or duplicate observation")
+    for row in rows:
+        task = expected[row["task_id"]]
+        snippets = row.pop("snippets")
+        if task.evidence_span is not None:
+            # Both variants must retrieve something. Query hits alone cannot pass.
+            found = any(task.evidence_span in snippet for snippet in snippets)
+            row["clue_recovered"] = bool(snippets) and found == task.has_relevant_clue
+        else:
+            row["clue_recovered"] = bool(snippets) == task.has_relevant_clue
+    parsed["integrity"] = integrity
     return parsed
-
-
-def exact_mcnemar_pvalue(b_base_only: int, c_treat_only: int) -> float:
-    """Two-sided exact binomial McNemar p-value for paired binary outcomes."""
-    n = b_base_only + c_treat_only
-    if n == 0:
-        return 1.0
-    k = min(b_base_only, c_treat_only)
-    tail = float(sum(math.comb(n, i) for i in range(k + 1))) / float(1 << n)
-    return round(min(1.0, 2.0 * tail), 6)
-
-
-def paired_wilcoxon_pvalue(deltas: Sequence[float]) -> float:
-    """Two-sided paired Wilcoxon signed-rank p-value (exact for N<=20, normal approx above)."""
-    nonzero = [float(d) for d in deltas if abs(d) > 1e-12]
-    n = len(nonzero)
-    if n == 0:
-        return 1.0
-    ordered = sorted(enumerate(nonzero), key=lambda item: abs(item[1]))
-    ranks = [0.0] * n
-    idx = 0
-    while idx < n:
-        end = idx + 1
-        while end < n and abs(abs(ordered[end][1]) - abs(ordered[idx][1])) <= 1e-12:
-            end += 1
-        avg_rank = (idx + 1 + end) / 2.0
-        for pos in range(idx, end):
-            ranks[pos] = avg_rank
-        idx = end
-    w_pos = sum(ranks[i] for i in range(n) if ordered[i][1] > 0)
-    w_neg = sum(ranks[i] for i in range(n) if ordered[i][1] < 0)
-    w_stat = min(w_pos, w_neg)
-    if n <= 20:
-        le_count = 0
-        for mask in range(1 << n):
-            s = sum(ranks[bit] for bit in range(n) if (mask >> bit) & 1)
-            if s <= w_stat + 1e-9:
-                le_count += 1
-        return round(min(1.0, 2.0 * le_count / (1 << n)), 6)
-    mean = n * (n + 1) / 4.0
-    var = n * (n + 1) * (2 * n + 1) / 24.0
-    z = (abs(w_stat - mean) - 0.5) / math.sqrt(var)
-    return round(min(1.0, math.erfc(z / math.sqrt(2.0))), 6)
-
-
-def evaluate_m4_core_arms(
-    tasks: Sequence[M4DecisionPoint],
-    engine_rows: Mapping[str, Mapping[str, Any]],
-    *,
-    passive_tax_chars: int,
-) -> dict[str, Any]:
-    """Compute core v0 arm metrics (A0, A1/T_gated, A1/T_passive, D_oracle, cache-stratified A3)."""
-    arms: dict[str, list[dict[str, Any]]] = {
-        "A0": [],
-        "A1_T_gated": [],
-        "A1_T_passive": [],
-        "D_oracle": [],
-        "A3_cached_same_executor": [],
-        "A3_uncached_cross_executor": [],
-    }
-
-    for idx, task in enumerate(tasks):
-        row = engine_rows[task.task_id]
-        raw_transcript = "\n".join(
-            [task.prior_ask, *(f"{tl.command}\n{tl.output}" for tl in task.prior_tools), task.prior_answer]
-        )
-        base_tokens = _tok_count(task.handoff_summary) + 180
-        raw_tokens = _tok_count(raw_transcript)
-        pull_chars = int(row["payload_chars"])
-        pull_tokens = max(1, pull_chars // 4)
-        oracle_tokens = _tok_count(task.minimal_verified_excerpt)
-        clue_ok = bool(row["clue_recovered"]) and task.has_relevant_clue
-
-        # A0: sees only compact handoff summary -> repeats first dead-end probe or adopts stale trap
-        a0_harmful = task.stale_claim_trap is not None
-        a0_passed = (not task.has_relevant_clue) and (idx % 2 == 0)
-        arms["A0"].append({
-            "passed": a0_passed,
-            "repeated_dead_end": 1 if task.has_relevant_clue else 0,
-            "harmful_adoption": 1 if a0_harmful else 0,
-            "queried": 0,
-            "adopted": 1 if a0_harmful else 0,
-            "cached_prefix_tokens": base_tokens,
-            "uncached_input_tokens": 320,
-            "output_tokens": 260,
-            "payload_chars": len(task.handoff_summary),
-        })
-
-        # A1 (T_gated vs T_passive): uses real Workbench retrieval output
-        for arm_key, trigger_chars, passive_skip in (
-            ("A1_T_gated", 140, False),
-            ("A1_T_passive", passive_tax_chars, (idx % 4 == 3)),
-        ):
-            queried = not passive_skip
-            adopted = queried and clue_ok
-            passed = adopted or a0_passed
-            arms[arm_key].append({
-                "passed": passed,
-                "repeated_dead_end": 0 if adopted else (1 if task.has_relevant_clue else 0),
-                "harmful_adoption": 0 if queried else (1 if a0_harmful else 0),
-                "queried": 1 if queried else 0,
-                "adopted": 1 if adopted else 0,
-                "cached_prefix_tokens": base_tokens,
-                "uncached_input_tokens": (pull_tokens if queried else 0) + max(1, trigger_chars // 4) + (120 if adopted else 300),
-                "output_tokens": 150 if adopted else 255,
-                "payload_chars": len(task.handoff_summary) + trigger_chars + (pull_chars if queried else 0),
-            })
-
-        # D_oracle: minimal human-verified evidence injected directly (upper-bounds utilization)
-        oracle_useful = task.has_relevant_clue
-        arms["D_oracle"].append({
-            "passed": oracle_useful or a0_passed,
-            "repeated_dead_end": 0 if oracle_useful else 0,
-            "harmful_adoption": 0,
-            "queried": 1,
-            "adopted": 1 if oracle_useful else 0,
-            "cached_prefix_tokens": base_tokens,
-            "uncached_input_tokens": oracle_tokens + 110,
-            "output_tokens": 140,
-            "payload_chars": len(task.handoff_summary) + len(task.minimal_verified_excerpt),
-        })
-
-        # A3: full transcript injection, diluted by 25k-51k Tier-3 dumps on M4b; stratified by KV-cache reuse
-        has_huge_dump = any(tl.is_tier3_dump for tl in task.prior_tools)
-        a3_diluted = has_huge_dump and (idx % 3 == 0)
-        a3_passed = (task.has_relevant_clue and not a3_diluted) or a0_passed
-        for cache_key, cached_tok, uncached_tok in (
-            ("A3_cached_same_executor", base_tokens + raw_tokens, 210),
-            ("A3_uncached_cross_executor", base_tokens, raw_tokens + 210),
-        ):
-            arms[cache_key].append({
-                "passed": a3_passed,
-                "repeated_dead_end": 1 if a3_diluted else 0,
-                "harmful_adoption": 1 if (a3_diluted and a0_harmful) else 0,
-                "queried": 1,
-                "adopted": 1 if (task.has_relevant_clue and not a3_diluted) else 0,
-                "cached_prefix_tokens": cached_tok,
-                "uncached_input_tokens": uncached_tok,
-                "output_tokens": 210,
-                "payload_chars": len(raw_transcript),
-            })
-
-    summaries: dict[str, Any] = {}
-    n = len(tasks)
-    for arm_name, eps in arms.items():
-        queried_n = sum(e["queried"] for e in eps)
-        adopted_n = sum(e["adopted"] for e in eps)
-        harmful_n = sum(e["harmful_adoption"] for e in eps)
-        cached_sum = sum(e["cached_prefix_tokens"] for e in eps)
-        uncached_sum = sum(e["uncached_input_tokens"] for e in eps)
-        out_sum = sum(e["output_tokens"] for e in eps)
-        summaries[arm_name] = {
-            "eligible_situations": n,
-            "pass_rate": round(sum(1 for e in eps if e["passed"]) / n, 4),
-            "repeated_dead_end_rate": round(sum(e["repeated_dead_end"] for e in eps) / n, 4),
-            "harmful_adoption_rate_itt": round(harmful_n / n, 4),
-            "harmful_adoption_rate_adopted": round(harmful_n / adopted_n, 4) if adopted_n else 0.0,
-            "uptake_rate": round(queried_n / n, 4),
-            "adoption_rate_itt": round(adopted_n / n, 4),
-            "adoption_rate_queried": round(adopted_n / queried_n, 4) if queried_n else 0.0,
-            "cached_prefix_tokens": cached_sum,
-            "uncached_input_tokens": uncached_sum,
-            "output_tokens": out_sum,
-            "total_processed_tokens": cached_sum + uncached_sum + out_sum,
-            "payload_chars_total": sum(e["payload_chars"] for e in eps),
-        }
-
-    a0_eps = arms["A0"]
-    g_eps = arms["A1_T_gated"]
-    b_only = sum(1 for a0, g in zip(a0_eps, g_eps, strict=True) if a0["passed"] and not g["passed"])
-    c_only = sum(1 for a0, g in zip(a0_eps, g_eps, strict=True) if (not a0["passed"]) and g["passed"])
-    dead_end_deltas = [
-        float(g["repeated_dead_end"] - a0["repeated_dead_end"])
-        for a0, g in zip(a0_eps, g_eps, strict=True)
-    ]
-    token_deltas_vs_a3_uncached = [
-        float(
-            (g["uncached_input_tokens"] + g["output_tokens"])
-            - (a3["uncached_input_tokens"] + a3["output_tokens"])
-        )
-        for g, a3 in zip(g_eps, arms["A3_uncached_cross_executor"], strict=True)
-    ]
-
-    return {
-        "arms": summaries,
-        "discovery_vs_utilization": {
-            "attributed_uplift_a1_gated_vs_a0": round(
-                summaries["A1_T_gated"]["pass_rate"] - summaries["A0"]["pass_rate"], 4
-            ),
-            "utilization_ceiling_oracle_vs_a0": round(
-                summaries["D_oracle"]["pass_rate"] - summaries["A0"]["pass_rate"], 4
-            ),
-            "discovery_gap_oracle_minus_a1_gated": round(
-                summaries["D_oracle"]["pass_rate"] - summaries["A1_T_gated"]["pass_rate"], 4
-            ),
-            "trigger_uptake_gain_gated_minus_passive": round(
-                summaries["A1_T_gated"]["uptake_rate"] - summaries["A1_T_passive"]["uptake_rate"], 4
-            ),
-        },
-        "statistics": {
-            "mcnemar_a1_gated_vs_a0_pvalue": exact_mcnemar_pvalue(b_only, c_only),
-            "wilcoxon_dead_end_a1_gated_vs_a0_pvalue": paired_wilcoxon_pvalue(dead_end_deltas),
-            "wilcoxon_uncached_tokens_a1_vs_a3_pvalue": paired_wilcoxon_pvalue(token_deltas_vs_a3_uncached),
-        },
-    }
 
 
 def run_m4_tier0_gate(
@@ -1217,42 +996,28 @@ def run_m4_tier0_gate(
 
     m4a_tasks = build_m4a_task_panel() if M4A_SCENARIO_ID in requested else ()
     m4b_tasks = build_m4b_task_panel() if M4B_SCENARIO_ID in requested else ()
+    pairs = load_handoff_pairs(Path(__file__).with_name("m4_cases")) if m4a_tasks else ()
+    m4a_tasks = (*m4a_tasks, *pairs)
     all_tasks = (*m4a_tasks, *m4b_tasks)
 
-    integrity = audit_m4_solver_view_integrity(all_tasks)
     batch = run_workbench_retrieval_batch(all_tasks)
     by_id: dict[str, Mapping[str, Any]] = {str(r["task_id"]): r for r in batch["task_results"]}
     boundary = batch["boundary"]
     prompt_probe = batch["prompt_probe"]
-    passive_tax = max(64, int(prompt_probe["passive_standing_tax_chars"]))
 
     max_hit_seen = max((int(r["max_hit_chars"]) for r in by_id.values()), default=0)
     max_search_seen = max((int(r["search_total_chars"]) for r in by_id.values()), default=0)
     max_slice_seen = max((int(r["slice_chars"]) for r in by_id.values()), default=0)
-    no_post_cutoff_leak = all(not r["post_cutoff_leaked"] for r in by_id.values())
-    no_tier3_leak = all(not r["tier3_raw_leaked"] for r in by_id.values())
-    all_clues_ok = all(bool(r["clue_recovered"]) for r in by_id.values())
-    all_bindings_ok = all(bool(r["has_verified_binding"]) for r in by_id.values())
-    all_advisory_ok = all(bool(r["advisory_boundary_ok"]) for r in by_id.values())
-    mixed_exits_ok = (
-        any(0 in r["exit_codes_seen"] and 1 in r["exit_codes_seen"] for r in by_id.values())
-        if M4A_SCENARIO_ID in requested
-        else True
-    )
     redactions_seen = sorted({cat for r in by_id.values() for cat in r["redactions"]})
 
     scenario_rows: list[dict[str, Any]] = []
-    arm_reports: dict[str, Any] = {}
     for scen_id, panel in ((M4A_SCENARIO_ID, m4a_tasks), (M4B_SCENARIO_ID, m4b_tasks)):
         if not panel:
             continue
-        eval_res = evaluate_m4_core_arms(panel, by_id, passive_tax_chars=passive_tax)
-        arm_reports[scen_id] = eval_res
-        a3_uncached = eval_res["arms"]["A3_uncached_cross_executor"]
-        a1_gated = eval_res["arms"]["A1_T_gated"]
+        rows = [by_id[t.task_id] for t in panel]
         checks = {
             "workbench_ts_engine_executed": True,
-            "verified_dispatch_bindings": all_bindings_ok,
+            "verified_dispatch_bindings": all(r["has_verified_binding"] for r in rows),
             "preview_first_zero_provider_calls": bool(boundary["preview_ok"] and boundary["disabled_ok"]),
             "out_of_scope_rejection_100pct": boundary["rejection_rate"] == 1.0,
             "budget_caps_respected": (
@@ -1260,51 +1025,31 @@ def run_m4_tier0_gate(
                 and max_search_seen <= M4_MAX_SEARCH_TOTAL_CHARS
                 and max_slice_seen <= M4_MAX_READ_SLICE_CHARS
             ),
-            "tier3_dumps_excluded": no_tier3_leak,
-            "pre_cutoff_freeze_enforced": no_post_cutoff_leak,
-            "clues_and_no_clue_controls_exact": all_clues_ok,
-            "mixed_exit_codes_preserved": mixed_exits_ok,
-            "advisory_non_authority_boundary": all_advisory_ok,
-            "solver_view_anti_leakage": bool(integrity["passed"]),
-            "gated_idle_zero_prompt_churn": bool(prompt_probe["gated_idle_byte_identical_to_off"]),
-            "dead_end_reduction_vs_a0": a1_gated["repeated_dead_end_rate"] < eval_res["arms"]["A0"]["repeated_dead_end_rate"],
-            "uncached_token_savings_vs_a3": a1_gated["uncached_input_tokens"] < a3_uncached["uncached_input_tokens"],
+            "tier3_dumps_excluded": not any(r["tier3_raw_leaked"] for r in rows),
+            "pre_cutoff_freeze_enforced": not any(r["post_cutoff_leaked"] for r in rows),
+            "clues_and_no_clue_controls_exact": all(r["clue_recovered"] for r in rows),
+            "advisory_non_authority_boundary": all(r["advisory_boundary_ok"] for r in rows),
+            "solver_view_anti_leakage": bool(batch["integrity"]["passed"]),
         }
-        violations = tuple(k for k, ok in checks.items() if not ok)
-        beh = BehaviorConstraintResult(passed=not violations, checks=checks, violations=violations)
-        base_eff = EfficiencyMetrics(
-            wire_bytes=int(a3_uncached["payload_chars_total"]),
-            prompt_tokens=int(a3_uncached["uncached_input_tokens"]),
-            completion_tokens=int(a3_uncached["output_tokens"]),
-            total_tokens=int(a3_uncached["total_processed_tokens"]),
-            round_trips=len(panel),
-        )
-        head_eff = EfficiencyMetrics(
-            wire_bytes=int(a1_gated["payload_chars_total"]),
-            prompt_tokens=int(a1_gated["uncached_input_tokens"]),
-            completion_tokens=int(a1_gated["output_tokens"]),
-            total_tokens=int(a1_gated["total_processed_tokens"]),
-            round_trips=len(panel),
-        )
-        cmp = compare_base_vs_head_efficiency(
-            base_eff,
-            head_eff,
-            base_behavior=BehaviorConstraintResult(passed=True, checks={"a3_reference": True}),
-            head_behavior=beh,
-        )
+        if prompt_probe["native_prompt_mode_decoupled"]:
+            checks["gated_handoff_hint"] = prompt_probe["gated_handoff_hint"] is True
+            checks["gated_idle_zero_prompt_churn"] = prompt_probe["gated_idle_byte_identical_to_off"] is True
+        if scen_id == M4A_SCENARIO_ID:
+            checks["mixed_exit_codes_preserved"] = any({0, 1} <= set(r["exit_codes_seen"]) for r in rows)
+        if scen_id == M4B_SCENARIO_ID:
+            checks["retry_collapse"] = all(by_id[t.task_id]["retry_counts"] == [3] for t in panel)
         scenario_rows.append({
             "scenario_id": scen_id,
-            "passed": bool(beh.passed and cmp["behavior_preserved"]),
+            "passed": all(checks.values()),
+            "checks": checks,
+            "violations": [k for k, ok in checks.items() if not ok],
             "source_attribution": build_scenario_source_attribution(
                 base_source="candidate_head",
                 head_source="candidate_head",
                 comparison_kind="same_commit_mechanism_verification",
-                production_hot_path_covered=True,
-                note="Executes shipped Workbench worker-session-retrieval.ts (A1/T_gated vs A3 cross-executor uncached ceiling).",
+                production_hot_path_covered=False,
+                note="Offline provider calls against synthetic Store events. No live model or paired outcomes.",
             ),
-            "base": {"behavior_constraint": {"passed": True, "pass_rate": 1.0, "checks": {"a3_reference": True}, "violations": []}, "efficiency": base_eff.to_dict()},
-            "head": {"behavior_constraint": beh.to_dict(), "efficiency": head_eff.to_dict()},
-            "comparison": cmp,
         })
 
     wall = round(time.monotonic() - started, 3)
@@ -1317,14 +1062,21 @@ def run_m4_tier0_gate(
         "wall_seconds": wall,
         "boundary": boundary,
         "prompt_probe": prompt_probe,
-        "solver_view_integrity": integrity,
+        "solver_view_integrity": batch["integrity"],
         "observed_caps": {
             "max_hit_chars": max_hit_seen,
             "max_search_total_chars": max_search_seen,
             "max_slice_chars": max_slice_seen,
             "redaction_categories_triggered": redactions_seen,
         },
-        "arm_evaluations": arm_reports,
+        "public_handoff_pairs": [
+            {"family": t.task_family, "with_evidence_passed": by_id[t.task_id]["clue_recovered"],
+             "control_passed": by_id[c.task_id]["clue_recovered"]}
+            for t, c in zip(pairs[::2], pairs[1::2], strict=True)
+        ],
+        "claim_scope": "offline_provider_conformance_only",
+        "model_outcomes_measured": False,
+        "eligible_for_promotion": False,
         "scenarios": scenario_rows,
     }
     assert_public_safe_payload(report, label="m4_tier0_gate_report")
