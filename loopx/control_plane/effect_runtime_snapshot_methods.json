@@ -24,6 +24,7 @@
   "quota.settlement.read",
   "quota.spend.commit",
   "quota.turn_envelope.evaluate",
+  "quota.blocked_transition_notice.project",
   "turn.controller",
   "goal.checkpoint_read_context.resolve",
   "goal.checkpoint_read_context.commit",
