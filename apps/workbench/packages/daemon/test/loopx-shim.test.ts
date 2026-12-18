@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { sessionEnvironment } from '../src/adapters/types.js';
 import { sessionCoreCli } from '../src/adapters/loopx/core.js';
+import { cliFromEnv } from '../src/adapters/loopx/status.js';
 
 // `loopx` first on a hosted session's PATH is the daemon's own `bin/loopx`.
 const shim = fileURLToPath(new URL('../bin/loopx', import.meta.url));
@@ -89,6 +90,57 @@ appendFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
   assert.equal(record.registry, realpathSync(daemonRegistry));
   assert.notEqual(record.registry, realpathSync(sessionRegistry));
 });
+
+for (const interpreterForm of ['relative', 'absolute'] as const) {
+  test(`session shim preserves the ${interpreterForm} virtualenv interpreter entry while the daemon can launch it`, options, () => {
+    const root = mkdtempSync(join(tmpdir(), 'loopx-venv-shim-'));
+    const daemonRoot = join(root, 'daemon');
+    const core = join(daemonRoot, 'core');
+    const sessionRoot = join(root, 'session');
+    const venvBin = join(core, '.venv', 'bin');
+    const systemBin = join(root, 'system');
+    mkdirSync(venvBin, { recursive: true });
+    mkdirSync(systemBin, { recursive: true });
+    mkdirSync(sessionRoot, { recursive: true });
+    writeFileSync(join(core, 'registry.global.json'), JSON.stringify({ goals: [] }));
+    writeFileSync(join(venvBin, 'loopx'), '# synthetic virtualenv entry\n');
+
+    // A real virtualenv interpreter is a symlink to the base Python. Resolving that
+    // entry makes Python drop the virtualenv and fail to import the project.
+    const basePython = join(systemBin, 'python');
+    writeFileSync(basePython, `#!/bin/sh
+case "$0" in
+  .venv/bin/python|*/.venv/bin/python) ;;
+  *) echo "interpreter symlink was resolved: $0" >&2; exit 91 ;;
+esac
+[ "$1" = ".venv/bin/loopx" ] || { echo "unexpected loopx entry: $1" >&2; exit 92; }
+[ -f "$1" ] || { echo "loopx entry is missing from the pinned CWD: $1" >&2; exit 93; }
+exit 0
+`);
+    chmodSync(basePython, 0o755);
+    const venvPython = join(venvBin, 'python');
+    symlinkSync(basePython, venvPython);
+
+    const interpreter = interpreterForm === 'relative' ? '.venv/bin/python' : venvPython;
+    const command = `${interpreter} .venv/bin/loopx`;
+    const configured = {
+      LOOPX_WORKBENCH_LOOPX_CMD: command,
+      LOOPX_WORKBENCH_LOOPX_CWD: 'core',
+      LOOPX_WORKBENCH_LOOPX_REGISTRY: 'registry.global.json',
+    };
+    const env = sessionEnvironment({ PATH: process.env.PATH ?? '/usr/bin:/bin', ...configured }, undefined, daemonRoot);
+    const cli = cliFromEnv(configured);
+    assert.equal(sessionCoreCli(cli, env, daemonRoot), true);
+
+    const daemonRun = spawnSync(cli.command[0]!, [...cli.command.slice(1), '--help'], {
+      cwd: resolve(daemonRoot, cli.cwd ?? '.'), encoding: 'utf8', env: process.env,
+    });
+    assert.equal(daemonRun.status, 0, daemonRun.stderr);
+
+    const sessionRun = spawnSync(shim, ['--help'], { cwd: sessionRoot, env, encoding: 'utf8' });
+    assert.equal(sessionRun.status, 0, sessionRun.stderr);
+  });
+}
 
 test('without a Core, the next `loopx` on PATH answers and this file is not selected again', options, () => {
   const root = sandbox();

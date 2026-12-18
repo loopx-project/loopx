@@ -33,7 +33,10 @@ export function canonicalLoopxSessionEnvironment(
   if (command && cwd) {
     const [executable, ...args] = command.split(/\s+/);
     if (executable && /[\\/]/.test(executable) && !isAbsolute(executable)) {
-      normalizedCommand = [canonicalPath(executable, cwd), ...args].join(' ');
+      // Preserve the entry path: virtualenv interpreters are symlinks, and resolving
+      // them to the base Python drops the environment's site-packages. Registry and
+      // CWD identity above still use physical paths.
+      normalizedCommand = [absolutePath(executable, cwd), ...args].join(' ');
     }
   }
   return {
