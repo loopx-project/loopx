@@ -360,3 +360,17 @@ def test_python_facade_matches_independent_sha256_and_redacts_private_paths() ->
     assert len(notices) == 1
     assert notices[0]["cause"] == "Canonical updated cause"
     assert observed[f"todo:{BLOCKED_TODO_ID}"]["custom_extra"] == "kept-in-observed"
+
+    # Historical custom resume_when tokens accepted by coordination_state_contract stay supported.
+    custom_wait = build_blocked_transition_notice(
+        _advancement_item(
+            BLOCKED_TODO_ID,
+            "Waiting on custom token",
+            status="open",
+            resume_when="other:foo/bar",
+            resume_ready=False,
+        )
+    )
+    assert custom_wait is not None
+    assert custom_wait["recovery_condition"]["kind"] == "other"
+    assert custom_wait["recovery_condition"]["resume_when"] == "other:foo/bar"

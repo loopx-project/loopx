@@ -18,7 +18,7 @@ import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
-import {readResume} from "../todos/read_codec.ts";
+import {normalizePersistedTodoResumeWhen} from "../todos/resume_condition.ts";
 
 export const BLOCKED_TRANSITION_NOTICE_POLICY_REQUEST_SCHEMA =
   "blocked_transition_notice_policy_request_v0";
@@ -186,7 +186,7 @@ export function buildBlockedTransitionNotice(
   if (identity === null) return null;
 
   const status = normalizeStatus(record.status) ?? "open";
-  const resumeWhen = readResume(record.resume_when);
+  const resumeWhen = normalizePersistedTodoResumeWhen(record.resume_when);
   const resumePending = Boolean(resumeWhen && record.resume_ready === false);
   if (status !== "blocked" && !resumePending) {
     return null;

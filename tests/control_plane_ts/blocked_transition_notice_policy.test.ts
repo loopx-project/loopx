@@ -199,6 +199,18 @@ test("buildBlockedTransitionNotice classifies owner gates and all resume_when ki
   assert.ok(blockedWithoutReady);
   assert.ok((blockedWithoutReady.evidence as string[]).includes("resume_ready=none"));
 
+  // Historical custom resume_when tokens accepted by COORDINATION_STATE_CONTRACT retain parity.
+  const customWait = buildBlockedTransitionNotice({
+    todo_id: BLOCKED_TODO_ID,
+    text: "Waiting on custom token",
+    status: "open",
+    resume_when: "other:foo/bar",
+    resume_ready: false,
+  });
+  assert.ok(customWait);
+  assert.equal((customWait.recovery_condition as JsonObject).kind, "other");
+  assert.equal((customWait.recovery_condition as JsonObject).resume_when, "other:foo/bar");
+
   // Unassessed non-owner blocker uses assessment next_action wording.
   const unassessed = buildBlockedTransitionNotice(agentBlocker(), {fallbackAssessed: false});
   assert.ok(unassessed);
