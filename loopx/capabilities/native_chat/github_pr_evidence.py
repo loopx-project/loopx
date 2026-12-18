@@ -448,9 +448,11 @@ def _reviews_coverage_incomplete(
     raw_reviews: Sequence[Mapping[str, Any]],
     head_oid: str,
 ) -> bool:
-    if row.get("latestReviewsHasNextPage") is True:
+    # Direct PR snapshots carry flat lists. GraphQL uses None for an unobserved page.
+    has_previous = row.get("reviewsHasPreviousPage", False)
+    if row.get("latestReviewsHasNextPage", False) is not False or not isinstance(has_previous, bool):
         return True
-    if row.get("reviewsHasPreviousPage") is not True:
+    if not has_previous:
         return False
     raw_page_nodes = row.get("reviewsPageNodes")
     page_reviews = (
@@ -957,33 +959,31 @@ def _merge_unique_reviews(
     return merged
 
 
-def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
-    raw_reviews = node.get("reviews")
-    reviews_page_info: Mapping[str, Any] = {}
-    if isinstance(raw_reviews, Mapping) and isinstance(raw_reviews.get("nodes"), list):
-        page_reviews = [item for item in raw_reviews["nodes"] if isinstance(item, Mapping)]
-        raw_reviews_page_info = raw_reviews.get("pageInfo")
-        if isinstance(raw_reviews_page_info, Mapping):
-            reviews_page_info = raw_reviews_page_info
-    elif isinstance(raw_reviews, list):
-        page_reviews = [item for item in raw_reviews if isinstance(item, Mapping)]
-    else:
-        page_reviews = []
-    reviews_has_previous_page = bool(reviews_page_info.get("hasPreviousPage") is True)
-    reviews_start_cursor = str(reviews_page_info.get("startCursor") or "").strip() or None
+def _graphql_review_page(
+    connection: Any, direction: str,
+) -> tuple[list[Mapping[str, Any]], bool | None, str | None]:
+    """Keep unavailable review coverage distinct from a fully observed empty list."""
+    if not isinstance(connection, Mapping):
+        return [], None, None
+    nodes = connection.get("nodes")
+    page_info = connection.get("pageInfo")
+    if not isinstance(nodes, list) or not isinstance(page_info, Mapping):
+        return [], None, None
+    more = page_info.get(direction)
+    if not isinstance(more, bool) or not all(isinstance(node, Mapping) for node in nodes):
+        return [], None, None
+    cursor = page_info.get("startCursor")
+    start_cursor = cursor.strip() if isinstance(cursor, str) else ""
+    return nodes, more, start_cursor or None
 
-    raw_latest_reviews = node.get("latestReviews")
-    latest_reviews_page_info: Mapping[str, Any] = {}
-    if isinstance(raw_latest_reviews, Mapping) and isinstance(raw_latest_reviews.get("nodes"), list):
-        latest_reviews = [item for item in raw_latest_reviews["nodes"] if isinstance(item, Mapping)]
-        raw_latest_page_info = raw_latest_reviews.get("pageInfo")
-        if isinstance(raw_latest_page_info, Mapping):
-            latest_reviews_page_info = raw_latest_page_info
-    elif isinstance(raw_latest_reviews, list):
-        latest_reviews = [item for item in raw_latest_reviews if isinstance(item, Mapping)]
-    else:
-        latest_reviews = []
-    latest_reviews_has_next_page = bool(latest_reviews_page_info.get("hasNextPage") is True)
+
+def _normalize_graphql_pr_node(node: Mapping[str, Any]) -> dict[str, Any]:
+    page_reviews, reviews_has_previous_page, reviews_start_cursor = _graphql_review_page(
+        node.get("reviews"), "hasPreviousPage",
+    )
+    latest_reviews, latest_reviews_has_next_page, _ = _graphql_review_page(
+        node.get("latestReviews"), "hasNextPage",
+    )
     reviews = _merge_unique_reviews(page_reviews, latest_reviews)
 
     raw_comments = node.get("comments")
@@ -1115,13 +1115,9 @@ def _backfill_pr_reviews_if_needed(
         repo = data.get("repository") if isinstance(data, Mapping) else None
         pr_data = repo.get("pullRequest") if isinstance(repo, Mapping) else None
         reviews_conn = pr_data.get("reviews") if isinstance(pr_data, Mapping) else None
-        older_nodes = reviews_conn.get("nodes") if isinstance(reviews_conn, Mapping) else None
-        page_info = reviews_conn.get("pageInfo") if isinstance(reviews_conn, Mapping) else None
-        if not isinstance(older_nodes, list) or not isinstance(page_info, Mapping):
+        older_reviews, next_has_prev, next_cursor = _graphql_review_page(reviews_conn, "hasPreviousPage")
+        if next_has_prev is None:
             break
-        older_reviews = [item for item in older_nodes if isinstance(item, Mapping)]
-        next_has_prev = page_info.get("hasPreviousPage") is True
-        next_cursor = str(page_info.get("startCursor") or "").strip() or None
         stalled_cursor = next_has_prev and (not next_cursor or next_cursor == review_cursor)
         updated_page_nodes = [*older_reviews, *norm_node.get("reviewsPageNodes", [])]
         norm_node["reviewsPageNodes"] = updated_page_nodes

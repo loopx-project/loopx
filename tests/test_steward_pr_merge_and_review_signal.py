@@ -261,7 +261,8 @@ def _graphql_node(row: dict[str, Any], *, contexts: list[dict[str, Any]] | None 
     copied = dict(row)
     default_contexts = copied.pop("statusCheckRollup", [])
     rollup_contexts = contexts if contexts is not None else default_contexts
-    copied["reviews"] = {"nodes": copied.get("reviews") or []}
+    copied["reviews"] = {"nodes": copied.get("reviews") or [], "pageInfo": {"hasPreviousPage": False}}
+    copied["latestReviews"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
     copied["commits"] = {
         "nodes": [
             {
@@ -1912,6 +1913,59 @@ def test_observe_github_repository_prs_query_expansion_and_contexts_truncation()
     assert checks == {"total": 50, "pass_count": 49, "fail_count": 1, "pending_count": 0, "truncated": True}
 
 
+def test_unknown_review_connections_hold_the_previous_observation_across_pages() -> None:
+    first, second = (_graphql_node(_sample_pr(number=n)) for n in (42, 55))
+    scope = {
+        "schema_version": "steward_signal_monitor_scope_v0",
+        "include_portfolio": False,
+        "include_inbox": False,
+        "pr_filter": {"min_stalled_hours_by_verdict": {"REQUEST_CHANGES": 2, "NONE": 24}},
+    }
+
+    def observe(last=None, previous=None):
+        def runner(cmd, **_kwargs):
+            if "cursor=second" in cmd:
+                page = _graphql_page([last])
+            else:
+                page = _graphql_page([first], has_next_page=last is not None, end_cursor="second")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(page), stderr="")
+
+        snapshot = observe_github_repository_prs("org/repo", runner=runner, backfill_comments=True)
+        assert snapshot["status"] == "ok"
+        assert len(snapshot["items"]) == (1 if last is None else 2)
+        return ChatConversationBindings._core(
+            "collaboration.steward.monitor.signal_observation",
+            {
+                "signal_scope": scope,
+                "repository_snapshot": snapshot,
+                "observed_at": "2030-01-02T09:00:00Z",
+                "previous_hash": previous,
+            },
+        )
+
+    initial = observe()
+    assert [item["number"] for item in initial["scoped_repository_items"]] == [42]
+    previous = initial["result_hash"]
+    for gap in (
+        {"reviews": None, "latestReviews": None},
+        {"reviews": None},
+        {"latestReviews": None},
+        {"reviews": {"nodes": []}},
+        {"reviews": {"nodes": [None], "pageInfo": {"hasPreviousPage": False}}},
+        {"latestReviews": {"nodes": [], "pageInfo": {"hasNextPage": 0}}},
+        {"latestReviews": {"nodes": None, "pageInfo": {"hasNextPage": False}}},
+    ):
+        held = observe({**second, **gap}, previous)
+        assert held["observation_incomplete"] is True, gap
+        assert held["material_change"] is False
+        assert held["result_hash"] == previous
+
+    complete = observe(second, previous)
+    assert complete["observation_incomplete"] is False
+    assert complete["material_change"] is True
+    assert [item["number"] for item in complete["scoped_repository_items"]] == [42, 55]
+
+
 def test_observe_github_repository_prs_merges_latest_reviews_and_backfills_evicted_reviews() -> None:
     head = "head9916"
     comment_reviews = [
@@ -1996,6 +2050,18 @@ def test_observe_github_repository_prs_merges_latest_reviews_and_backfills_evict
     )
     assert failed_observed["items"][0]["reviews_coverage_incomplete"] is True
     assert failed_observed["items"][0]["review_summary"]["reviews_coverage_incomplete"] is True
+
+    # A malformed older page cannot discharge the initial evidence gap.
+    def incomplete_backfill(cmd, **kwargs):
+        completed = backfill_runner(cmd, **kwargs)
+        if "before=rev-cur-20" in cmd:
+            payload = json.loads(completed.stdout)
+            del payload["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"]["hasPreviousPage"]
+            completed.stdout = json.dumps(payload)
+        return completed
+
+    missing_page = observe_github_repository_prs("org/repo", runner=incomplete_backfill)
+    assert missing_page["items"][0]["reviews_coverage_incomplete"] is True
 
     # Overflowing latestReviews (>20 distinct formal reviewers) also marks coverage incomplete.
     overflow_node = json.loads(json.dumps(node))
