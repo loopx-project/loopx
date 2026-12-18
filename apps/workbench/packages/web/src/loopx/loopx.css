@@ -1144,41 +1144,54 @@ button.goal-task-session { padding-inline: 7px; }
 
 .goal-task-dialog-scrim { z-index: 80; padding: 20px; }
 .goal-task-dialog {
-  width: min(720px, 100%); height: min(760px, calc(100dvh - 40px)); min-height: 0;
+  --task-gutter: clamp(20px, 4vw, 34px);
+  width: min(780px, 100%); height: min(780px, calc(100dvh - 40px)); min-height: 0;
   display: flex; flex-direction: column; overflow: hidden;
-  border: 1px solid var(--border); border-radius: 14px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface);
   box-shadow: var(--shadow-pop);
 }
-.goal-task-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 18px 12px; border-bottom: 1px solid var(--border); }
-.goal-task-dialog-heading { min-width: 0; display: grid; gap: 3px; }
-.goal-task-dialog-eyebrow { color: var(--muted); font-size: 12px; font-weight: 550; }
-.goal-task-dialog-heading h2 { margin: 0; color: var(--text); font-size: 16px; line-height: 1.4; font-weight: 600; overflow-wrap: anywhere; }
-.goal-task-dialog-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
-.goal-task-dialog-state.is-running { color: var(--loopx-blue); }
-.goal-task-dialog-head .icon-btn { flex: none; width: 30px; height: 30px; }
-.goal-task-dialog-messages { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+.goal-task-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 18px var(--task-gutter) 8px; }
+.goal-task-dialog-heading { min-width: 0; display: grid; gap: 5px; }
+.goal-task-dialog-heading h2 { margin: 0; color: var(--text); font-size: 16.5px; line-height: 1.45; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.goal-task-dialog-state { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; line-height: 16px; }
+.goal-task-state-separator { color: var(--faint); }
+.goal-task-dialog-state .sidebar-ws-dot { width: 5px; height: 5px; }
+.goal-task-dialog-head .icon-btn { flex: none; width: 32px; height: 32px; margin-top: -3px; margin-right: -7px; color: var(--muted); }
+.goal-task-dialog-messages { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px var(--task-gutter) 8px; display: flex; flex-direction: column; gap: 20px; }
 .goal-task-dialog-empty { margin: auto; color: var(--muted); font-size: 13px; }
-.goal-task-message { min-width: 0; max-width: 100%; font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.goal-task-message { min-width: 0; max-width: 100%; font-size: 14.5px; line-height: 1.7; overflow-wrap: anywhere; }
 .goal-task-message p { margin: 0; }
-.goal-task-message.is-user { align-self: flex-end; max-width: min(82%, 560px); padding: 8px 12px; border-radius: 12px 12px 4px 12px; background: var(--surface-2); color: var(--text); white-space: pre-wrap; }
+.goal-task-message.is-user { align-self: flex-end; max-width: min(78%, 600px); padding: 10px 15px; border-radius: 18px 18px 6px 18px; background: var(--user-bg); color: var(--text); line-height: 1.6; white-space: pre-wrap; }
 .goal-task-message.is-agent { align-self: stretch; color: var(--text); }
-.goal-task-message.is-agent > :first-child { margin-top: 0; }
-.goal-task-message.is-agent > :last-child { margin-bottom: 0; }
-.goal-task-dialog-error { margin: 0; padding: 8px 18px 0; font-size: 12.5px; }
-.goal-task-dialog-composer { flex: none; padding: 10px 18px 16px; border-top: 1px solid var(--border); }
-.goal-task-dialog-queue { display: block; margin: 0 0 6px 2px; color: var(--muted); font-size: 12px; }
-.goal-task-dialog-input { display: flex; align-items: flex-end; gap: 8px; padding: 8px 8px 8px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
-.goal-task-dialog-input:focus-within { border-color: var(--loopx-blue); }
-.goal-task-dialog-input textarea { flex: 1 1 auto; min-width: 0; max-height: 160px; padding: 4px 0; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 14px; line-height: 1.5; }
-.goal-task-dialog-input .send-btn { flex: none; width: 32px; height: 32px; }
+.goal-task-markdown { font-size: 14.5px; line-height: 1.7; }
+.goal-task-markdown > :first-child { margin-top: 0; }
+.goal-task-markdown > :last-child { margin-bottom: 0; }
+.goal-task-message-meta { display: flex; align-items: center; gap: 4px; min-height: 24px; margin: 3px 0 -5px -7px; opacity: 0.72; }
+.goal-task-message-meta:hover, .goal-task-message-meta:focus-within { opacity: 1; }
+.goal-task-copy.quiet-btn { width: 26px; height: 26px; color: var(--muted); }
+.goal-task-message-meta time { color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.goal-task-running { display: flex; align-items: center; gap: 8px; margin: -4px 0 0 2px; color: var(--muted); font-size: 12px; line-height: 18px; }
+.goal-task-running-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: pulse 1.8s ease-in-out infinite; }
+.goal-task-dialog-error { margin: 0; padding: 8px var(--task-gutter) 0; font-size: 12.5px; }
+.goal-task-dialog-composer { flex: none; padding: 10px var(--task-gutter) 18px; }
+.goal-task-dialog-queue { display: block; margin: 0 0 7px 8px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.goal-task-dialog-input { display: flex; align-items: flex-end; gap: 8px; padding: 7px 7px 7px 15px; border: 1px solid var(--border); border-radius: 21px; background: var(--surface-2); transition: border-color 0.14s ease, box-shadow 0.14s ease; }
+.goal-task-dialog-input:focus-within { border-color: var(--border-strong); box-shadow: 0 0 0 3px color-mix(in srgb, var(--text) 5%, transparent); }
+.goal-task-dialog-input textarea { flex: 1 1 auto; min-width: 0; max-height: 160px; padding: 6px 0; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 15px; line-height: 1.5; }
+.goal-task-dialog-input textarea::placeholder { color: var(--faint); }
+.goal-task-dialog-input .send-btn { flex: none; width: 36px; height: 36px; margin-left: 0; }
 @media (max-width: 640px) {
   .goal-task-dialog-scrim { padding: 0; }
-  .goal-task-dialog { width: 100vw; height: 100dvh; max-height: none; border: 0; border-radius: 0; }
-  .goal-task-dialog-head { padding: max(14px, env(safe-area-inset-top)) 16px 10px; }
-  .goal-task-dialog-messages { padding: 14px 16px; }
-  .goal-task-dialog-composer { padding: 8px 16px max(12px, env(safe-area-inset-bottom)); }
-  .goal-task-message.is-user { max-width: 90%; }
+  .goal-task-dialog { --task-gutter: 18px; width: 100vw; height: 100dvh; max-height: none; border: 0; border-radius: 0; }
+  .goal-task-dialog-head { padding: max(14px, env(safe-area-inset-top)) var(--task-gutter) 7px; }
+  .goal-task-dialog-messages { padding: 12px var(--task-gutter) 6px; gap: 18px; }
+  .goal-task-dialog-composer { padding: 8px var(--task-gutter) max(12px, env(safe-area-inset-bottom)); }
+  .goal-task-message.is-user { max-width: 88%; }
+  .goal-task-message-meta { opacity: 1; }
   .goal-task-session { margin-inline-end: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .goal-task-running-dot { animation: none; }
 }
 
 .goal-task-history { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); display: grid; gap: 8px; }

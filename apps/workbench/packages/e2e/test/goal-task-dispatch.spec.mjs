@@ -37,6 +37,30 @@ let sessions = initialSessions();
 let dispatched = false;
 let daemon, browser, core;
 
+function conversationMessages(sessionId) {
+  if (sessionId === 'session-run-1') return [
+    { message_id: 'run-m1', role: 'user', text: 'Please audit the dispatch receipt and keep the next draft safe.', created_at: iso(12), turn_id: 'turn-run-0' },
+    {
+      message_id: 'run-m2', role: 'agent', created_at: iso(10), turn_id: 'turn-run-0',
+      text: 'I checked the typed action flow and confirmed the exact receipt fields.\n\n'
+        + '- Preview and apply stay on the captured host.\n'
+        + '- `task.<todo_id>` reuses one independent conversation.\n'
+        + '- Replaying the proposal does not create a second Todo.\n\n'
+        + '```json\n{ "outcome": "task_execution_started" }\n```\n\n'
+        + 'The remaining recovery states are being checked now.',
+    },
+    { message_id: 'run-m3', role: 'user', text: 'Also make sure a delayed response does not erase the next draft.', created_at: iso(4), turn_id: 'turn-run-1' },
+    {
+      message_id: 'run-m4', role: 'agent', created_at: iso(2), turn_id: 'turn-run-1',
+      text: 'The delayed-ack regression is covered. I am running the final browser check for `GoalTaskConversation` and the narrow-screen layout.',
+    },
+  ];
+  return [
+    { message_id: 'm1', role: 'user', text: 'Please complete this independently and return the evidence.', created_at: iso(8), turn_id: 'turn-initial' },
+    { message_id: 'm2', role: 'agent', text: 'I am checking the Core contract and will report the exact result.', created_at: iso(6), turn_id: 'turn-initial' },
+  ];
+}
+
 function goalPayload(scoped) {
   const items = [...baseTodos, ...(dispatched ? [todo('todo-new', 'Ship the next independent task', { updated_at: iso(0) })] : [])];
   const agent = {
@@ -87,10 +111,7 @@ before(async () => {
       return res.end(JSON.stringify({
         ok: true, schema_version: 'loopx_chat_store_v1', session,
         active_turn: session.active_turn_id ? { turn_id: session.active_turn_id, status: 'running' } : null,
-        messages: [
-          { message_id: 'm1', role: 'user', text: session.channel_id === 'task.todo-done' ? 'Verify Core task receipt readback' : 'Please complete this independently and return the evidence.', created_at: iso(8), turn_id: 'turn-initial' },
-          { message_id: 'm2', role: 'agent', text: session.channel_id === 'task.todo-done' ? 'Todo、session_id 和 turn_id 已读回，负向用例通过。' : 'I am checking the Core contract and will report the exact result.', created_at: iso(6), turn_id: 'turn-initial' },
-        ],
+        messages: conversationMessages(sid),
       }));
     }
     if (url.pathname === '/api/actions/preview' && req.method === 'POST') {
@@ -198,8 +219,15 @@ for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
     await strip.locator('[data-todo-id="todo-run-1"]').first().click();
     const dialog = page.getByRole('dialog');
     await dialog.waitFor();
-    await dialog.getByText('I am checking the Core contract').waitFor();
+    await dialog.getByText(/delayed-ack regression/).waitFor();
+    await dialog.locator('.goal-task-markdown pre code').first().waitFor();
+    await dialog.locator('.goal-task-copy').first().waitFor();
     await shot('task-conversation');
+    if (device === 'desktop' && theme === 'light') {
+      await dialog.locator('.goal-task-dialog-messages').evaluate(box => { box.scrollTop = 0; });
+      await shot('task-conversation-markdown');
+      await dialog.locator('.goal-task-dialog-messages').evaluate(box => { box.scrollTop = box.scrollHeight; });
+    }
     await dialog.getByRole('button', { name: '关闭' }).click();
 
     if (device === 'desktop' && theme === 'light') {

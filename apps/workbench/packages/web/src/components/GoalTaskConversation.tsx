@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { t } from '../i18n';
+import { formatDateTime, t } from '../i18n';
 import { getLoopxHostId } from '../loopx/host-url';
+import { copyText } from '../clipboard';
 import {
   fetchTaskConversation,
   sendTaskConversationFollowUp,
@@ -10,7 +11,7 @@ import {
   type TaskSessionOpenTarget,
 } from '../loopx/tasks';
 import { EntityMarkdown } from './EntityMarkdown';
-import { IconClose, IconSend } from './icons';
+import { IconCheck, IconClose, IconCopy, IconSend } from './icons';
 
 /** A focused read/follow-up surface for one Core-owned `task.<todo_id>` Session. */
 const newClientTurnId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
@@ -28,6 +29,24 @@ export function createFollowUpTurnIds(randomId: () => string = newClientTurnId) 
     },
     accepted(text: string) { pending.delete(text); },
   };
+}
+
+function TaskMessageMeta({ text, createdAt }: { text: string; createdAt: string | null }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const validTime = createdAt && Number.isFinite(Date.parse(createdAt));
+  return <div className="goal-task-message-meta">
+    <button type="button" className="quiet-btn goal-task-copy" aria-label={t('view.copyAnswer')}
+      title={copied ? t('common.copied') : t('view.copyAnswer')}
+      onClick={async () => setCopied(await copyText(text))}>
+      {copied ? <IconCheck size={14} /> : <IconCopy size={14} />}
+    </button>
+    {validTime ? <time dateTime={createdAt}>{formatDateTime(createdAt, { hour: '2-digit', minute: '2-digit' })}</time> : null}
+  </div>;
 }
 
 export function GoalTaskConversation({ token, target, readOnly = false, onClose }: {
@@ -164,12 +183,13 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
     <section ref={boxRef} className="goal-task-dialog" role="dialog" aria-modal="true" aria-labelledby="goal-task-dialog-title">
       <header className="goal-task-dialog-head">
         <div className="goal-task-dialog-heading">
-          <span className="goal-task-dialog-eyebrow">{target.agentId ?? t('loopx.tasks.session.open')}</span>
           <h2 id="goal-task-dialog-title">{target.title || t('loopx.taskConversation.title')}</h2>
-          <span className={`goal-task-dialog-state${activeTurnId && !stale ? ' is-running' : ''}`}>
+          <div className="goal-task-dialog-state">
+            <span>{target.agentId ?? t('loopx.tasks.session.open')}</span>
+            <span className="goal-task-state-separator" aria-hidden="true">·</span>
             <span className={`sidebar-ws-dot ${activeTurnId && !stale ? 'is-running is-live' : 'is-idle'}`} aria-hidden="true" />
-            {stale ? t('loopx.dispatch.staleShort') : activeTurnId ? t('status.running') : t('loopx.tasks.session.open')}
-          </span>
+            <span>{stale ? t('loopx.dispatch.staleShort') : activeTurnId ? t('status.running') : t('loopx.tasks.session.open')}</span>
+          </div>
         </div>
         <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose}><IconClose size={17} /></button>
       </header>
@@ -184,8 +204,15 @@ export function GoalTaskConversation({ token, target, readOnly = false, onClose 
             ? <p>{message.text}</p>
             : message.role === 'error'
               ? <p className="goal-failure">{message.text}</p>
-              : <EntityMarkdown text={message.text} />}
+              : <>
+                  <EntityMarkdown className="markdown goal-task-markdown" text={message.text} />
+                  <TaskMessageMeta text={message.text} createdAt={message.createdAt} />
+                </>}
         </article>)}
+        {activeTurnId && !stale ? <div className="goal-task-running" role="status">
+          <span className="goal-task-running-dot" aria-hidden="true" />
+          {t('status.running')}
+        </div> : null}
       </div>
       {error ? <p role="alert" className="goal-failure goal-task-dialog-error">{error}</p> : null}
       {sendError ? <p role="alert" className="goal-failure goal-task-dialog-error">{sendError}</p> : null}
