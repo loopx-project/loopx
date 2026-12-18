@@ -99,18 +99,31 @@ function pendingKey(hostId: string | null, target: OriginalConversation): string
   ]);
 }
 
-function validPending(value: Partial<PendingAttempt> | undefined | null, text: string): PendingAttempt | null {
-  if (!value || value.text !== text || typeof value.todo !== 'string' || !value.todo
+const MAX_PENDING_PER_CONVERSATION = 8;
+
+function validPending(value: Partial<PendingAttempt> | undefined | null): PendingAttempt | null {
+  if (!value || typeof value.text !== 'string' || !value.text
+    || typeof value.todo !== 'string' || !value.todo
     || typeof value.operation !== 'string' || !/^[\w.:-]{1,100}$/.test(value.operation)) return null;
-  return { text, todo: value.todo, operation: value.operation };
+  return { text: value.text, todo: value.todo, operation: value.operation };
+}
+
+function parsePending(raw: string): PendingAttempt[] {
+  const value: unknown = JSON.parse(raw);
+  // Accept the original single-object record as well as the current per-conversation list.
+  const rows = Array.isArray(value) ? value
+    : value && typeof value === 'object' && Array.isArray((value as { attempts?: unknown }).attempts)
+      ? (value as { attempts: unknown[] }).attempts : [value];
+  return rows.map(row => validPending(row as Partial<PendingAttempt>)).filter((row): row is PendingAttempt => row !== null);
 }
 
 // A blocked or full sessionStorage must not make an uncertain native-turn response create a second
-// Todo when the user retries in this page. Keep the fallback per Storage object so separate test
-// browser contexts do not inherit attempts; reload recovery still depends on sessionStorage.
-const memoryPending = new WeakMap<object, { failed: boolean; attempts: Map<string, PendingAttempt> }>();
-function memoryForCurrentStorage() {
-  const storage = sessionStorage;
+// Todo when the user retries in this page. Keep the fallback per Storage object so separate browser
+// contexts do not inherit attempts; reload recovery still depends on sessionStorage.
+interface PendingMemory { failed: boolean; attempts: Map<string, PendingAttempt[]> }
+const memoryPending = new WeakMap<object, PendingMemory>();
+const unavailableStorageMemory: PendingMemory = { failed: true, attempts: new Map() };
+function memoryForStorage(storage: object): PendingMemory {
   let memory = memoryPending.get(storage);
   if (!memory) {
     memory = { failed: false, attempts: new Map() };
@@ -118,29 +131,64 @@ function memoryForCurrentStorage() {
   }
   return memory;
 }
+function currentMemory(): PendingMemory {
+  // Even reading the global getter can throw SecurityError in hardened browser configurations.
+  try { return memoryForStorage(sessionStorage); } catch { return unavailableStorageMemory; }
+}
 
-function readPending(key: string, text: string): PendingAttempt | null {
-  const memory = memoryForCurrentStorage();
+function findPending(rows: readonly PendingAttempt[] | undefined, text: string): PendingAttempt | null {
+  if (!rows) return null;
+  for (let index = rows.length - 1; index >= 0; index--) {
+    if (rows[index]!.text === text) return rows[index]!;
+  }
+  return null;
+}
+
+function readAllPending(key: string): PendingAttempt[] {
+  const memory = currentMemory();
   try {
     const raw = sessionStorage.getItem(key);
-    if (raw) return validPending(JSON.parse(raw) as Partial<PendingAttempt>, text);
+    if (raw) return parsePending(raw);
+    if (!memory.failed) return [];
+  } catch {
+    memory.failed = true;
+  }
+  return memory.attempts.get(key) ?? [];
+}
+
+function readPending(key: string, text: string): PendingAttempt | null {
+  const memory = currentMemory();
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (raw) return findPending(parsePending(raw), text);
     if (!memory.failed) return null;
   } catch {
     memory.failed = true;
   }
-  return validPending(memory.attempts.get(key), text);
+  return findPending(memory.attempts.get(key), text);
 }
 
-function writePending(key: string, attempt: PendingAttempt | null): void {
-  const memory = memoryForCurrentStorage();
-  if (attempt) memory.attempts.set(key, attempt);
+function persistPending(key: string, rows: PendingAttempt[]): void {
+  const memory = currentMemory();
+  const bounded = rows.slice(-MAX_PENDING_PER_CONVERSATION);
+  if (bounded.length) memory.attempts.set(key, bounded);
   else memory.attempts.delete(key);
   try {
-    if (attempt) sessionStorage.setItem(key, JSON.stringify(attempt));
+    if (bounded.length) sessionStorage.setItem(key, JSON.stringify(bounded));
     else sessionStorage.removeItem(key);
   } catch {
     memory.failed = true;
   }
+}
+
+function savePending(key: string, attempt: PendingAttempt): void {
+  const rows = readAllPending(key).filter(row => row.operation !== attempt.operation);
+  rows.push(attempt);
+  persistPending(key, rows);
+}
+
+function clearPending(key: string, operation: string): void {
+  persistPending(key, readAllPending(key).filter(row => row.operation !== operation));
 }
 
 function newOperationId(): string {
@@ -201,19 +249,19 @@ export async function dispatchInlineTask(input: {
       const todoId = created.todo?.todoId;
       if (!todoId) throw new InlineDispatchError('todo_missing');
       attempt = { text, todo: todoId, operation: newOperationId() };
-      writePending(key, attempt);
+      savePending(key, attempt);
     }
 
     checkHost();
     const receipt = await originalTaskTurn(
       target, token, signal, { todo: attempt.todo, operation: attempt.operation }, true,
-      () => { checkHost(); writePending(key, attempt); },
+      () => { checkHost(); savePending(key, attempt); },
     );
     // The final response may arrive after the user switched machines. Do not clear the recovery
     // record or report success for a dispatch whose initiating host is no longer selected.
     checkHost();
     if (!receipt?.turnId) throw new InlineDispatchError('start_unavailable');
-    writePending(key, null);
+    clearPending(key, attempt.operation);
     return {
       todoId: attempt.todo,
       turnId: receipt.turnId,

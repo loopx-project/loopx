@@ -142,7 +142,7 @@ function fakeCore(t: TestContext, hooks: Partial<Record<Reply, () => void>> = {}
       managed_agent_id: 'member-1', goal_instance_id: 'instance-1', sessions: [row] }),
     dryRun: () => Response.json({ ok: true, dry_run: true, preview_id: 'preview-1' }),
     apply: body => Response.json({ ok: true, applied: true, todo: {
-      todo_id: 'todo-1', text: body?.text, goal_id: 'goal-1', status: 'open', role: 'agent', claimed_by: 'member-1',
+      todo_id: `todo-${nextTodoId++}`, text: body?.text, goal_id: 'goal-1', status: 'open', role: 'agent', claimed_by: 'member-1',
     } }),
     session: () => Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: row, messages: [] }),
     nativeTurn: () => Response.json({ ok: true, session_id: 'core-1', managed_agent_id: 'member-1',
@@ -155,6 +155,7 @@ function fakeCore(t: TestContext, hooks: Partial<Record<Reply, () => void>> = {}
     } }),
   };
   const calls: Call[] = [];
+  let nextTodoId = 1;
   t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
@@ -238,6 +239,68 @@ test('unavailable browser storage still cannot duplicate a Todo on same-page ret
   assert.equal(calls.filter(call => call.url.endsWith('/api/chat/todo/apply')).length, 1);
   assert.equal(calls.filter(call => call.url.includes('/native-turn') && call.method === 'POST').length, 2);
 });
+
+for (const storageMode of ['sessionStorage', 'memory'] as const) {
+  test(`interleaved dispatches retain separate operations in ${storageMode} and clear only the acknowledged one`, async t => {
+    let nativePosts = 0;
+    const { calls } = fakeCore(t, { nativePost: () => {
+      nativePosts += 1;
+      if (nativePosts === 1) throw new Error('connection lost after A was submitted');
+    } });
+    if (storageMode === 'memory') {
+      globalThis.sessionStorage.getItem = () => { throw new Error('storage blocked'); };
+      globalThis.sessionStorage.setItem = () => { throw new Error('storage blocked'); };
+      globalThis.sessionStorage.removeItem = () => { throw new Error('storage blocked'); };
+    }
+    const textA = `interleaved-A-${storageMode}`;
+    const textB = `interleaved-B-${storageMode}`;
+
+    await assert.rejects(dispatch(textA), /connection lost/);
+    const resultB = await dispatch(textB);
+    const resultA = await dispatch(textA);
+    assert.equal(resultA.todoId, 'todo-1');
+    assert.equal(resultB.todoId, 'todo-2');
+
+    const applies = calls.filter(call => call.url.endsWith('/api/chat/todo/apply'));
+    assert.equal(applies.length, 2, 'retrying A never creates a third Todo');
+    assert.deepEqual(applies.map(call => call.body?.text), [textA, textB]);
+
+    const posts = calls.filter(call => call.url.includes('/native-turn') && call.method === 'POST');
+    assert.equal(posts.length, 3, 'A fails once, B acknowledges, then A retries');
+    const [firstA, b, retryA] = posts;
+    assert.equal(firstA?.body?.todo_id, 'todo-1');
+    assert.equal(retryA?.body?.todo_id, 'todo-1');
+    assert.equal(retryA?.body?.operation_id, firstA?.body?.operation_id);
+    assert.equal(b?.body?.todo_id, 'todo-2');
+    assert.notEqual(b?.body?.operation_id, firstA?.body?.operation_id);
+  });
+}
+
+test('a SecurityError from the sessionStorage getter falls back to memory before any request', async t => {
+  const { calls } = fakeCore(t);
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    get() { throw new DOMException('Storage access denied', 'SecurityError'); },
+  });
+  const result = await dispatch('getter-security-error');
+  assert.equal(result.todoId, 'todo-1');
+  assert.equal(calls.filter(call => call.url.endsWith('/api/chat/todo/apply')).length, 1);
+  assert.equal(calls.filter(call => call.url.includes('/native-turn') && call.method === 'POST').length, 1);
+});
+
+test('pending operations per conversation stay bounded without dropping newer attempts', async t => {
+  const { store } = fakeCore(t, { nativePost: () => { throw new Error('still unconfirmed'); } });
+  for (let index = 0; index < 9; index++) {
+    await assert.rejects(dispatch(`bounded-${index}`), /still unconfirmed/);
+  }
+  const raw = [...store.values()][0];
+  const rows = JSON.parse(raw) as PendingAttemptForTest[];
+  assert.equal(rows.length, 8);
+  assert.equal(rows.at(-1)?.text, 'bounded-8');
+  assert.ok(rows.every(row => row.text !== 'bounded-0'));
+});
+
+type PendingAttemptForTest = { text: string; todo: string; operation: string };
 
 test('a retry record stays with its machine, Goal instance and conversation', async t => {
   setLoopxHostId('host-a');
