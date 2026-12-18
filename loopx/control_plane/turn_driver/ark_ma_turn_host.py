@@ -375,6 +375,7 @@ def reduce_ark_ma_turn_events(events: Sequence[Mapping[str, Any]]) -> ArkMaTurnE
     session_thread_id: str | None = None
     upstream_turn_id: str | None = None
     assistant_parts: list[str] = []
+    reset_assistant_on_next_message = False
     input_tokens = 0
     output_tokens = 0
     cache_read_tokens = 0
@@ -400,11 +401,21 @@ def reduce_ark_ma_turn_events(events: Sequence[Mapping[str, Any]]) -> ArkMaTurnE
         turn_id = event.get("turn_id")
         if isinstance(turn_id, str) and turn_id.strip():
             upstream_turn_id = turn_id.strip()
-        if ev_type in {"agent.message", "assistant.message", "agent.message.delta"}:
+        if ev_type == "user.message":
+            # A mid-turn steered user.message injected after an earlier
+            # agent.message triggers a fresh model pass in the same turn;
+            # supersede the pre-steer assistant text once post-steer output
+            # arrives while preserving total span usage across all passes.
+            if assistant_parts:
+                reset_assistant_on_next_message = True
+        elif ev_type in {"agent.message", "assistant.message", "agent.message.delta"}:
             text = _extract_content_text(event.get("content"))
             if not text and isinstance(event.get("text"), str):
                 text = str(event["text"])
             if text:
+                if reset_assistant_on_next_message:
+                    assistant_parts.clear()
+                    reset_assistant_on_next_message = False
                 assistant_parts.append(text)
         elif ev_type == "span.model_request_end":
             model_calls += 1

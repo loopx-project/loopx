@@ -296,7 +296,7 @@ def test_adapter_forwards_notice_only_when_tools_enabled_and_keeps_steering_hone
         self_hosted_tools=True,
     )
     adapter._launch_guard = nullcontext
-    assert adapter.capabilities()["steering"] is False
+    assert adapter.capabilities()["steering"] is True
 
     policy = {
         "type": "remote_managed_sandbox",

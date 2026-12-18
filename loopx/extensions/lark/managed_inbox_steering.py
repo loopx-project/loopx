@@ -648,10 +648,14 @@ def _session_live_steering_unsupported(
         if live_adapter is not None and hasattr(live_adapter, "capabilities")
         else None
     )
-    unsupported = (
-        str(session.get("adapter_kind") or "") == "ark_managed_agent"
-        or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
-    )
+    if isinstance(adapter_caps, Mapping) and "steering" in adapter_caps:
+        unsupported = adapter_caps.get("steering") is False
+    elif str(session.get("adapter_kind") or "") == "ark_managed_agent":
+        # Without a locally attached steering-capable adapter (for example
+        # during a draining-peer rolling handoff), keep queue-only fallback.
+        unsupported = True
+    else:
+        unsupported = False
     return live_adapter, unsupported
 
 

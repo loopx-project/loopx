@@ -176,21 +176,36 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
   const turn = requireJsonObject(input.turn, "original steering Turn");
   const validIds = [native.local_turn_id, native.thread_id, native.turn_id, native.client_message_id]
     .every(value => typeof value === "string" && value.length > 0);
+  const receiptBackedKind =
+    input.session_adapter_kind === "oar_runtime" || native.adapter_kind === "oar_runtime"
+      ? "oar_runtime"
+      : input.session_adapter_kind === "ark_managed_agent" || native.adapter_kind === "ark_managed_agent"
+        ? "ark_managed_agent"
+        : null;
+  const upstreamTurnMatches =
+    turn.upstream_turn_id === native.turn_id ||
+    (receiptBackedKind === "ark_managed_agent" &&
+      typeof turn.upstream_turn_id === "string" &&
+      typeof native.thread_id === "string" &&
+      typeof native.turn_id === "string" &&
+      turn.upstream_turn_id.startsWith(`arkma:${native.thread_id}:`) &&
+      (native.turn_id.startsWith(`arkma:${native.thread_id}:`) ||
+        native.turn_id.startsWith(`${native.thread_id}:`)));
   if (!validIds || receipt.mode !== "live_steering" ||
       !["pending", "failed"].includes(String(receipt.status)) ||
       typeof receipt.message !== "string" || (!receipt.message.trim() && !images.length) ||
-      turn.turn_id !== native.local_turn_id || turn.upstream_turn_id !== native.turn_id ||
+      turn.turn_id !== native.local_turn_id || !upstreamTurnMatches ||
       (receipt.expected_turn_id != null && receipt.expected_turn_id !== native.local_turn_id) ||
       input.session_thread_id !== native.thread_id || input.adapter_thread_id !== native.thread_id) {
     return {action: "unresolved"};
   }
-  if (input.session_adapter_kind === "oar_runtime" || native.adapter_kind === "oar_runtime") {
+  if (receiptBackedKind !== null) {
     const expectedDeliveryMode =
       native.landed === "steered" ? "mid_turn_steer" :
       native.landed === "queued" ? "queued_next_turn" : null;
     if (
-      input.session_adapter_kind !== "oar_runtime" ||
-      native.adapter_kind !== "oar_runtime" ||
+      input.session_adapter_kind !== receiptBackedKind ||
+      native.adapter_kind !== receiptBackedKind ||
       typeof input.session_id !== "string" || !input.session_id ||
       native.session_id !== input.session_id ||
       typeof receipt.client_ingress_id !== "string" || !receipt.client_ingress_id ||

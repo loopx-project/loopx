@@ -8,8 +8,8 @@ and redacted from any surfaced upstream error detail.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import http.client
@@ -59,10 +59,50 @@ class ArkMaClientError(RuntimeError):
         *,
         failure_kind: str = "contract_rejected",
         truncated_response: bool = False,
+        http_status: int | None = None,
     ) -> None:
         super().__init__(message)
         self.failure_kind = failure_kind
         self.truncated_response = bool(truncated_response)
+        self.http_status = http_status
+
+
+def _is_requires_action_rejected(exc: ArkMaClientError) -> bool:
+    """Return True when Ark MA rejects user.message because a tool result is pending."""
+    if exc.http_status is not None and exc.http_status != 400:
+        return False
+    lowered = str(exc).lower()
+    return (
+        "requiresactionrejected" in lowered
+        or "waiting on responses to events" in lowered
+    )
+
+
+@dataclass
+class _ArkMaPendingSteer:
+    """One deferred mid-turn steering message queued across a requires_action round."""
+
+    text: str
+    session_thread_id: str | None = None
+    content_blocks: Sequence[Mapping[str, Any]] | None = None
+    done: threading.Event = field(default_factory=threading.Event)
+    event_id: str | None = None
+    error: Exception | None = None
+    delivery_mode: str = "mid_turn_steer"
+
+
+@dataclass
+class _ArkMaActiveTurnState:
+    """Per-session active turn state coordinating direct vs post-tool_result steering."""
+
+    session_id: str
+    quoted: str
+    session_thread_id: str | None
+    has_tool_executor: bool
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    in_requires_action: bool = False
+    closed: bool = False
+    pending_steers: list[_ArkMaPendingSteer] = field(default_factory=list)
 
 
 class _ArkMaToolReceiptStore:
@@ -526,6 +566,12 @@ class ArkMaHttpClient:
     model_auth_prefix: str = "Bearer "
     poll_interval_seconds: float = 0.75
     environ: Mapping[str, str] | None = None
+    _active_turns_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+    _active_turns: dict[str, _ArkMaActiveTurnState] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def _env_value(self, var_name: str | None) -> str:
         if not var_name or not var_name.strip():
@@ -636,6 +682,7 @@ class ArkMaHttpClient:
                 raise ArkMaClientError(
                     f"Ark MA HTTP {method} {path} returned {exc.code}: {detail}",
                     failure_kind="contract_rejected",
+                    http_status=exc.code,
                 ) from exc
             except TimeoutError as exc:
                 if method.upper() == "GET" and attempt + 1 < max_attempts:
@@ -1013,6 +1060,7 @@ class ArkMaHttpClient:
         tool_receipt_store: _ArkMaToolReceiptStore | None = None,
         pending_queue_notice: Callable[[], str | None] | None = None,
         last_injected_notice: list[str] | None = None,
+        turn_state: _ArkMaActiveTurnState | None = None,
     ) -> tuple[bool, str | None]:
         pending_uses: list[dict[str, Any]] = []
         for tid in requires_action_ids:
@@ -1148,6 +1196,11 @@ class ArkMaHttpClient:
         submitted_tool_use_ids.update(pending_ids)
         if injected_notice and last_injected_notice is not None:
             last_injected_notice[0] = injected_notice
+        if turn_state is not None:
+            self._flush_pending_steers_after_tool_result(
+                turn_state=turn_state,
+                deadline=deadline,
+            )
         tr_data = tr_posted.get("data")
         new_anchor: str | None = None
         if isinstance(tr_data, list) and tr_data and isinstance(tr_data[0], dict):
@@ -1194,6 +1247,175 @@ class ArkMaHttpClient:
             if isinstance(raw_anchor, str) and raw_anchor.strip():
                 return raw_anchor.strip()
         return None
+
+    @contextmanager
+    def _active_turn_scope(
+        self,
+        *,
+        session_id: str,
+        quoted: str,
+        session_thread_id: str | None,
+        has_tool_executor: bool,
+    ):
+        turn_state = _ArkMaActiveTurnState(
+            session_id=session_id,
+            quoted=quoted,
+            session_thread_id=session_thread_id,
+            has_tool_executor=has_tool_executor,
+        )
+        with self._active_turns_lock:
+            self._active_turns[session_id] = turn_state
+        try:
+            yield turn_state
+        finally:
+            with self._active_turns_lock:
+                if self._active_turns.get(session_id) is turn_state:
+                    self._active_turns.pop(session_id, None)
+            with turn_state.lock:
+                turn_state.closed = True
+                turn_state.in_requires_action = False
+                abandoned = list(turn_state.pending_steers)
+                turn_state.pending_steers.clear()
+            for entry in abandoned:
+                entry.error = ArkMaClientError(
+                    "Active Ark MA turn ended before steering input could be delivered",
+                    failure_kind="contract_rejected",
+                )
+                entry.done.set()
+
+    def _flush_pending_steers_after_tool_result(
+        self,
+        *,
+        turn_state: _ArkMaActiveTurnState,
+        deadline: float | None,
+    ) -> None:
+        """Dispatch buffered mid-turn steers right after user.tool_result resumes the turn."""
+        while True:
+            with turn_state.lock:
+                if not turn_state.pending_steers:
+                    turn_state.in_requires_action = False
+                    return
+                batch = list(turn_state.pending_steers)
+                turn_state.pending_steers.clear()
+            for entry in batch:
+                try:
+                    event_id = self._post_user_message(
+                        quoted=turn_state.quoted,
+                        text=entry.text,
+                        session_thread_id=entry.session_thread_id or turn_state.session_thread_id,
+                        deadline=deadline,
+                        content_blocks=entry.content_blocks,
+                    )
+                    entry.event_id = event_id
+                except Exception as exc:  # noqa: BLE001 - isolate steer errors from active turn
+                    entry.error = exc
+                finally:
+                    entry.done.set()
+
+    def steer_active_turn(
+        self,
+        *,
+        session_id: str,
+        text: str,
+        session_thread_id: str | None = None,
+        timeout_seconds: float | None = 30.0,
+        content_blocks: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, str]:
+        """Inject a mid-turn user.message into an active Ark MA turn.
+
+        When the turn is running, sends ``user.message`` directly. When the turn
+        is paused in ``requires_action`` (executing self-hosted tools) or races
+        into ``RequiresActionRejected``, buffers the steer and flushes it
+        immediately after ``user.tool_result`` resumes the session.
+        """
+        clean_session = str(session_id or "").strip()
+        clean_text = str(text or "").strip()
+        if not clean_session or not clean_text:
+            raise ArkMaClientError(
+                "Ark MA steering requires a non-empty session_id and message text",
+                failure_kind="contract_rejected",
+            )
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ArkMaClientError(
+                "Ark MA HTTP steering exceeded timeout_seconds",
+                failure_kind="executor_timeout",
+            )
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        with self._active_turns_lock:
+            turn_state = self._active_turns.get(clean_session)
+        if turn_state is None:
+            raise ArkMaClientError(
+                "No active Ark MA turn is running for this session",
+                failure_kind="contract_rejected",
+            )
+
+        pending: _ArkMaPendingSteer | None = None
+        with turn_state.lock:
+            if turn_state.closed:
+                raise ArkMaClientError(
+                    "Active Ark MA turn already ended before steering input could be delivered",
+                    failure_kind="contract_rejected",
+                )
+            if turn_state.in_requires_action:
+                pending = _ArkMaPendingSteer(
+                    text=clean_text,
+                    session_thread_id=session_thread_id,
+                    content_blocks=content_blocks,
+                )
+                turn_state.pending_steers.append(pending)
+
+        if pending is None:
+            try:
+                event_id = self._post_user_message(
+                    quoted=turn_state.quoted,
+                    text=clean_text,
+                    session_thread_id=session_thread_id or turn_state.session_thread_id,
+                    deadline=deadline,
+                    content_blocks=content_blocks,
+                )
+                return {
+                    "event_id": event_id or "",
+                    "landed": "steered",
+                    "delivery_mode": "mid_turn_steer",
+                }
+            except ArkMaClientError as exc:
+                if not (_is_requires_action_rejected(exc) and turn_state.has_tool_executor):
+                    raise
+                with turn_state.lock:
+                    if turn_state.closed:
+                        raise
+                    pending = _ArkMaPendingSteer(
+                        text=clean_text,
+                        session_thread_id=session_thread_id,
+                        content_blocks=content_blocks,
+                    )
+                    turn_state.pending_steers.append(pending)
+
+        wait_budget = (
+            max(0.0, deadline - time.monotonic())
+            if deadline is not None
+            else None
+        )
+        if not pending.done.wait(timeout=wait_budget):
+            with turn_state.lock:
+                if pending in turn_state.pending_steers:
+                    turn_state.pending_steers.remove(pending)
+                    raise ArkMaClientError(
+                        "Timed out waiting for Ark MA self-hosted tool round to complete before steering",
+                        failure_kind="executor_timeout",
+                    )
+            if not pending.done.wait(timeout=5.0):
+                raise ArkMaClientError(
+                    "Timed out waiting for in-flight Ark MA steering dispatch after tool_result",
+                    failure_kind="executor_timeout",
+                )
+        if pending.error is not None:
+            raise pending.error
+        return {
+            "event_id": pending.event_id or "",
+            "landed": "steered",
+            "delivery_mode": pending.delivery_mode,
+        }
 
     def _consume_polled_events(
         self,
@@ -1318,26 +1540,33 @@ class ArkMaHttpClient:
                 deadline=deadline,
                 content_blocks=content_blocks,
             )
-        if anchor_event_id and on_anchor is not None:
-            on_anchor(anchor_event_id)
-        return self._poll_turn_events(
+        with self._active_turn_scope(
             session_id=session_id,
             quoted=quoted,
             session_thread_id=session_thread_id,
-            anchor_event_id=anchor_event_id,
-            seen_ids=seen_ids,
-            latest_prior_id=latest_prior_id,
-            deadline=deadline,
-            idle_timeout_seconds=idle_timeout_seconds,
-            on_event=on_event,
-            on_anchor=on_anchor,
-            cancel_event=cancel_event,
-            detach_event=detach_event,
-            tool_executor=tool_executor,
-            max_tool_rounds=max_tool_rounds,
-            tool_receipt_store=_ArkMaToolReceiptStore(tool_receipt_dir) if tool_receipt_dir is not None else None,
-            pending_queue_notice=pending_queue_notice,
-        )
+            has_tool_executor=tool_executor is not None,
+        ) as turn_state:
+            if anchor_event_id and on_anchor is not None:
+                on_anchor(anchor_event_id)
+            return self._poll_turn_events(
+                session_id=session_id,
+                quoted=quoted,
+                session_thread_id=session_thread_id,
+                anchor_event_id=anchor_event_id,
+                seen_ids=seen_ids,
+                latest_prior_id=latest_prior_id,
+                deadline=deadline,
+                idle_timeout_seconds=idle_timeout_seconds,
+                on_event=on_event,
+                on_anchor=on_anchor,
+                cancel_event=cancel_event,
+                detach_event=detach_event,
+                tool_executor=tool_executor,
+                max_tool_rounds=max_tool_rounds,
+                tool_receipt_store=_ArkMaToolReceiptStore(tool_receipt_dir) if tool_receipt_dir is not None else None,
+                pending_queue_notice=pending_queue_notice,
+                turn_state=turn_state,
+            )
 
     def resume_turn_events(
         self,
@@ -1415,31 +1644,43 @@ class ArkMaHttpClient:
         tool_receipt_store: _ArkMaToolReceiptStore | None = None,
         pending_queue_notice: Callable[[], str | None] | None = None,
         last_injected_notice: list[str] | None = None,
+        turn_state: _ArkMaActiveTurnState | None = None,
     ) -> tuple[bool, str | None]:
         if max_tool_rounds is not None and tool_rounds >= max(1, max_tool_rounds):
             raise ArkMaClientError(
                 f"Ark MA self-hosted tool continuation exceeded max_tool_rounds ({max_tool_rounds})",
                 failure_kind="contract_rejected",
             )
-        resumed, new_anchor = self._execute_requires_action_round(
-            session_id=session_id,
-            quoted=quoted,
-            session_thread_id=session_thread_id,
-            requires_action_ids=requires_action_ids,
-            tool_use_by_id=tool_use_by_id,
-            submitted_tool_use_ids=submitted_tool_use_ids,
-            collected=collected,
-            seen_ids=seen_ids,
-            tool_executor=tool_executor,
-            cancel_event=cancel_event,
-            detach_event=detach_event,
-            deadline=deadline,
-            remaining_fn=remaining_fn,
-            anchor_event_id=anchor_event_id,
-            tool_receipt_store=tool_receipt_store,
-            pending_queue_notice=pending_queue_notice,
-            last_injected_notice=last_injected_notice,
-        )
+        if turn_state is not None:
+            with turn_state.lock:
+                turn_state.in_requires_action = True
+        resumed = False
+        new_anchor: str | None = None
+        try:
+            resumed, new_anchor = self._execute_requires_action_round(
+                session_id=session_id,
+                quoted=quoted,
+                session_thread_id=session_thread_id,
+                requires_action_ids=requires_action_ids,
+                tool_use_by_id=tool_use_by_id,
+                submitted_tool_use_ids=submitted_tool_use_ids,
+                collected=collected,
+                seen_ids=seen_ids,
+                tool_executor=tool_executor,
+                cancel_event=cancel_event,
+                detach_event=detach_event,
+                deadline=deadline,
+                remaining_fn=remaining_fn,
+                anchor_event_id=anchor_event_id,
+                tool_receipt_store=tool_receipt_store,
+                pending_queue_notice=pending_queue_notice,
+                last_injected_notice=last_injected_notice,
+                turn_state=turn_state,
+            )
+        finally:
+            if turn_state is not None and not resumed:
+                with turn_state.lock:
+                    turn_state.in_requires_action = False
         if resumed and new_anchor and on_anchor is not None:
             on_anchor(new_anchor)
         return resumed, new_anchor
@@ -1463,6 +1704,7 @@ class ArkMaHttpClient:
         max_tool_rounds: int | None,
         tool_receipt_store: _ArkMaToolReceiptStore | None = None,
         pending_queue_notice: Callable[[], str | None] | None = None,
+        turn_state: _ArkMaActiveTurnState | None = None,
     ) -> list[dict[str, Any]]:
         last_activity = time.monotonic()
 
@@ -1512,98 +1754,29 @@ class ArkMaHttpClient:
         terminal_seen = False
         poll_step = max(0.05, self.poll_interval_seconds)
 
-        while True:
-            if self._should_stop_for_cancel_or_detach(
+        scope = (
+            nullcontext(turn_state)
+            if turn_state is not None
+            else self._active_turn_scope(
                 session_id=session_id,
+                quoted=quoted,
                 session_thread_id=session_thread_id,
-                cancel_event=cancel_event,
-                detach_event=detach_event,
-                deadline=deadline,
-                send_interrupt_on_cancel=tool_executor is not None,
-            ):
-                return collected
-            try:
-                recent_events = self._list_session_events(
-                    session_id,
-                    stop_ids=seen_ids,
-                    latest_prior_id=latest_prior_id if anchor_event_id is None else None,
-                    anchor_event_id=anchor_event_id,
-                    limit=50,
-                    deadline=active_deadline(),
-                )
-            except ArkMaClientError as exc:
-                if exc.failure_kind == "executor_timeout":
-                    raise_if_idle_stalled(exc)
-                raise
-            prev_count = len(collected)
-            remaining()
-            anchor_seen, batch_terminal, requires_action_ids, saw_non_action_terminal = (
-                self._consume_polled_events(
-                    recent_events,
-                    seen_ids=seen_ids,
-                    emitted_ids=emitted_ids,
-                    anchor_event_id=anchor_event_id,
-                    anchor_seen=anchor_seen,
-                    collected=collected,
-                    on_event=on_event,
-                    tool_use_by_id=tool_use_by_id,
-                    submitted_tool_use_ids=submitted_tool_use_ids,
-                    has_tool_executor=tool_executor is not None,
-                )
+                has_tool_executor=tool_executor is not None,
             )
-            if len(collected) > prev_count:
-                last_activity = time.monotonic()
-            terminal_seen = terminal_seen or batch_terminal
-            if requires_action_ids and not saw_non_action_terminal and tool_executor is not None:
-                resumed, new_anchor = self._resume_requires_action_round(
+        )
+        with scope as turn_state:
+            while True:
+                if self._should_stop_for_cancel_or_detach(
                     session_id=session_id,
-                    quoted=quoted,
                     session_thread_id=session_thread_id,
-                    requires_action_ids=requires_action_ids,
-                    tool_use_by_id=tool_use_by_id,
-                    submitted_tool_use_ids=submitted_tool_use_ids,
-                    collected=collected,
-                    seen_ids=seen_ids,
-                    tool_executor=tool_executor,
                     cancel_event=cancel_event,
                     detach_event=detach_event,
                     deadline=deadline,
-                    remaining_fn=remaining,
-                    tool_rounds=tool_rounds,
-                    max_tool_rounds=max_tool_rounds,
-                    on_anchor=on_anchor,
-                    anchor_event_id=anchor_event_id,
-                    tool_receipt_store=tool_receipt_store,
-                    pending_queue_notice=pending_queue_notice,
-                    last_injected_notice=last_injected_notice,
-                )
-                if not resumed:
+                    send_interrupt_on_cancel=tool_executor is not None,
+                ):
                     return collected
-                last_activity = time.monotonic()
-                if new_anchor:
-                    anchor_event_id = new_anchor
-                    anchor_seen = False
-                round_start_idx = len(collected)
-                tool_rounds += 1
-                terminal_seen = False
-                continue
-            if terminal_seen:
-                remaining()
-                return collected
-            try:
-                session_state = self._request_json(
-                    "GET",
-                    f"/sessions/{quoted}",
-                    deadline=active_deadline(),
-                )
-            except ArkMaClientError as exc:
-                if exc.failure_kind == "executor_timeout":
-                    raise_if_idle_stalled(exc)
-                raise
-            status = str(session_state.get("status") or "").strip().lower()
-            if status == "idle":
                 try:
-                    catchup_events = self._list_session_events(
+                    recent_events = self._list_session_events(
                         session_id,
                         stop_ids=seen_ids,
                         latest_prior_id=latest_prior_id if anchor_event_id is None else None,
@@ -1615,11 +1788,11 @@ class ArkMaHttpClient:
                     if exc.failure_kind == "executor_timeout":
                         raise_if_idle_stalled(exc)
                     raise
-                prev_catchup = len(collected)
+                prev_count = len(collected)
                 remaining()
-                anchor_seen, catchup_terminal, catchup_requires_action, catchup_non_action_terminal = (
+                anchor_seen, batch_terminal, requires_action_ids, saw_non_action_terminal = (
                     self._consume_polled_events(
-                        catchup_events,
+                        recent_events,
                         seen_ids=seen_ids,
                         emitted_ids=emitted_ids,
                         anchor_event_id=anchor_event_id,
@@ -1631,15 +1804,15 @@ class ArkMaHttpClient:
                         has_tool_executor=tool_executor is not None,
                     )
                 )
-                if len(collected) > prev_catchup:
+                if len(collected) > prev_count:
                     last_activity = time.monotonic()
-                terminal_seen = terminal_seen or catchup_terminal
-                if catchup_requires_action and not catchup_non_action_terminal and tool_executor is not None:
+                terminal_seen = terminal_seen or batch_terminal
+                if requires_action_ids and not saw_non_action_terminal and tool_executor is not None:
                     resumed, new_anchor = self._resume_requires_action_round(
                         session_id=session_id,
                         quoted=quoted,
                         session_thread_id=session_thread_id,
-                        requires_action_ids=catchup_requires_action,
+                        requires_action_ids=requires_action_ids,
                         tool_use_by_id=tool_use_by_id,
                         submitted_tool_use_ids=submitted_tool_use_ids,
                         collected=collected,
@@ -1656,6 +1829,7 @@ class ArkMaHttpClient:
                         tool_receipt_store=tool_receipt_store,
                         pending_queue_notice=pending_queue_notice,
                         last_injected_notice=last_injected_notice,
+                        turn_state=turn_state,
                     )
                     if not resumed:
                         return collected
@@ -1667,29 +1841,110 @@ class ArkMaHttpClient:
                     tool_rounds += 1
                     terminal_seen = False
                     continue
-                if terminal_seen or (
-                    anchor_seen
-                    and any(
-                        str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
-                        for ev in collected[round_start_idx:]
-                    )
-                ):
+                if terminal_seen:
                     remaining()
                     return collected
-            if status in {"failed", "error", "terminated", "deleted"}:
-                raise ArkMaClientError(f"Ark MA session entered terminal status '{status}' during turn")
-            rem = remaining()
-            wait_for = min(poll_step, rem) if rem is not None else poll_step
-            if cancel_event is not None:
-                if cancel_event.wait(timeout=wait_for):
-                    self._should_stop_for_cancel_or_detach(
-                        session_id=session_id,
-                        session_thread_id=session_thread_id,
-                        cancel_event=cancel_event,
-                        detach_event=detach_event,
-                        deadline=deadline,
-                        send_interrupt_on_cancel=tool_executor is not None,
+                try:
+                    session_state = self._request_json(
+                        "GET",
+                        f"/sessions/{quoted}",
+                        deadline=active_deadline(),
                     )
-                    return collected
-            else:
-                time.sleep(wait_for)
+                except ArkMaClientError as exc:
+                    if exc.failure_kind == "executor_timeout":
+                        raise_if_idle_stalled(exc)
+                    raise
+                status = str(session_state.get("status") or "").strip().lower()
+                if status == "idle":
+                    try:
+                        catchup_events = self._list_session_events(
+                            session_id,
+                            stop_ids=seen_ids,
+                            latest_prior_id=latest_prior_id if anchor_event_id is None else None,
+                            anchor_event_id=anchor_event_id,
+                            limit=50,
+                            deadline=active_deadline(),
+                        )
+                    except ArkMaClientError as exc:
+                        if exc.failure_kind == "executor_timeout":
+                            raise_if_idle_stalled(exc)
+                        raise
+                    prev_catchup = len(collected)
+                    remaining()
+                    anchor_seen, catchup_terminal, catchup_requires_action, catchup_non_action_terminal = (
+                        self._consume_polled_events(
+                            catchup_events,
+                            seen_ids=seen_ids,
+                            emitted_ids=emitted_ids,
+                            anchor_event_id=anchor_event_id,
+                            anchor_seen=anchor_seen,
+                            collected=collected,
+                            on_event=on_event,
+                            tool_use_by_id=tool_use_by_id,
+                            submitted_tool_use_ids=submitted_tool_use_ids,
+                            has_tool_executor=tool_executor is not None,
+                        )
+                    )
+                    if len(collected) > prev_catchup:
+                        last_activity = time.monotonic()
+                    terminal_seen = terminal_seen or catchup_terminal
+                    if catchup_requires_action and not catchup_non_action_terminal and tool_executor is not None:
+                        resumed, new_anchor = self._resume_requires_action_round(
+                            session_id=session_id,
+                            quoted=quoted,
+                            session_thread_id=session_thread_id,
+                            requires_action_ids=catchup_requires_action,
+                            tool_use_by_id=tool_use_by_id,
+                            submitted_tool_use_ids=submitted_tool_use_ids,
+                            collected=collected,
+                            seen_ids=seen_ids,
+                            tool_executor=tool_executor,
+                            cancel_event=cancel_event,
+                            detach_event=detach_event,
+                            deadline=deadline,
+                            remaining_fn=remaining,
+                            tool_rounds=tool_rounds,
+                            max_tool_rounds=max_tool_rounds,
+                            on_anchor=on_anchor,
+                            anchor_event_id=anchor_event_id,
+                            tool_receipt_store=tool_receipt_store,
+                            pending_queue_notice=pending_queue_notice,
+                            last_injected_notice=last_injected_notice,
+                            turn_state=turn_state,
+                        )
+                        if not resumed:
+                            return collected
+                        last_activity = time.monotonic()
+                        if new_anchor:
+                            anchor_event_id = new_anchor
+                            anchor_seen = False
+                        round_start_idx = len(collected)
+                        tool_rounds += 1
+                        terminal_seen = False
+                        continue
+                    if terminal_seen or (
+                        anchor_seen
+                        and any(
+                            str(ev.get("type") or "").strip() in {"agent.message", "assistant.message", "session.error"}
+                            for ev in collected[round_start_idx:]
+                        )
+                    ):
+                        remaining()
+                        return collected
+                if status in {"failed", "error", "terminated", "deleted"}:
+                    raise ArkMaClientError(f"Ark MA session entered terminal status '{status}' during turn")
+                rem = remaining()
+                wait_for = min(poll_step, rem) if rem is not None else poll_step
+                if cancel_event is not None:
+                    if cancel_event.wait(timeout=wait_for):
+                        self._should_stop_for_cancel_or_detach(
+                            session_id=session_id,
+                            session_thread_id=session_thread_id,
+                            cancel_event=cancel_event,
+                            detach_event=detach_event,
+                            deadline=deadline,
+                            send_interrupt_on_cancel=tool_executor is not None,
+                        )
+                        return collected
+                else:
+                    time.sleep(wait_for)

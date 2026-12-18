@@ -95,6 +95,66 @@ test("OAR persisted steering confirmation requires exact host, session, turn, in
   }
 });
 
+test("Ark MA persisted steering confirmation binds session, turn, ingress, and same-turn anchor advancement", () => {
+  const native = {
+    adapter_kind: "ark_managed_agent",
+    session_id: "sess-ark-1",
+    client_ingress_id: "ingress-ark-1",
+    local_turn_id: "active",
+    thread_id: "sesn-ark-1",
+    turn_id: "arkma:sesn-ark-1:evt-u-1",
+    client_message_id: "loopx-steer-ark-expected",
+    landed: "steered",
+    delivery_mode: "mid_turn_steer",
+  };
+  const pendingReceipt = {
+    client_ingress_id: "ingress-ark-1",
+    mode: "live_steering",
+    status: "pending",
+    expected_turn_id: "active",
+    error_code: null,
+    message: "Please prioritize the patch.",
+    native_steering: native,
+  };
+  const input = {
+    receipt: pendingReceipt,
+    session_id: "sess-ark-1",
+    session_adapter_kind: "ark_managed_agent",
+    expected_client_message_id: "loopx-steer-ark-expected",
+    session_thread_id: "sesn-ark-1",
+    adapter_thread_id: "sesn-ark-1",
+    turn: {turn_id: "active", upstream_turn_id: "arkma:sesn-ark-1:evt-u-1"},
+  };
+  assert.deepEqual(planChatSteeringReadback(input), {
+    action: "confirmed",
+    landed: "steered",
+    delivery_mode: "mid_turn_steer",
+  });
+  // Self-hosted tool rounds advance upstream_turn_id to the new tool_result anchor on the same local turn.
+  assert.deepEqual(
+    planChatSteeringReadback({
+      ...input,
+      turn: {turn_id: "active", upstream_turn_id: "arkma:sesn-ark-1:evt-tr-2"},
+    }),
+    {action: "confirmed", landed: "steered", delivery_mode: "mid_turn_steer"},
+  );
+
+  for (const change of [
+    {session_adapter_kind: "codex_app_server"},
+    {session_id: "sess-other"},
+    {expected_client_message_id: "loopx-steer-other"},
+    {session_thread_id: "sesn-other"},
+    {adapter_thread_id: "sesn-other"},
+    {turn: {turn_id: "other-turn", upstream_turn_id: "arkma:sesn-ark-1:evt-u-1"}},
+    {turn: {turn_id: "active", upstream_turn_id: "arkma:sesn-other:evt-tr-2"}},
+    {receipt: {...pendingReceipt, status: "failed", error_code: "live_steering_rejected"}},
+    {receipt: {...pendingReceipt, native_steering: {...native, delivery_mode: "queued_next_turn"}}},
+    {receipt: {...pendingReceipt, native_steering: {...native, adapter_kind: "oar_runtime"}}},
+  ]) {
+    assert.equal(planChatSteeringReadback({...input, ...change}).action, "unresolved");
+  }
+});
+
 test("input changes require the exact unclaimed web input revision, without native steering", () => {
   const f = facts();
   const request = {action: "edit", expected_revision: 0, operation_id: "edit-1", message: "Corrected input"};

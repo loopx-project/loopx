@@ -242,6 +242,8 @@ class ArkMaChatAdapter:
     _unhealthy: bool = field(default=False, init=False, repr=False)
     _active_cancel: threading.Event | None = field(default=None, init=False, repr=False)
     _active_detach: threading.Event | None = field(default=None, init=False, repr=False)
+    _active_turn_ids: set[str] = field(default_factory=set, init=False, repr=False)
+    _active_turn_ready: threading.Event | None = field(default=None, init=False, repr=False)
     _launch_guard: Callable[[], AbstractContextManager[None]] | None = field(default=None, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -350,7 +352,7 @@ class ArkMaChatAdapter:
             "streaming": True,
             "resume": True,
             "interrupt": True,
-            "steering": False,
+            "steering": isinstance(self.client, ArkMaHttpClient),
             "tool_calls": True,
             "self_hosted_tools": self.self_hosted_tools,
             "image_attachments": not isinstance(self.client, ArkMaSubprocessClient),
@@ -444,16 +446,20 @@ class ArkMaChatAdapter:
         )
         cancel_event = threading.Event()
         detach_event = threading.Event()
+        turn_ready = threading.Event()
+        initial_turn_id = f"{session_id}:{uuid.uuid4().hex[:8]}"
         with self.lock:
             self._active_cancel = cancel_event
             self._active_detach = detach_event
+            self._active_turn_ids = {initial_turn_id}
+            self._active_turn_ready = turn_ready
 
         def emit(kind: str, payload: dict[str, Any]) -> None:
             if event_sink is not None and not cancel_event.is_set():
                 event_sink(kind, payload)
 
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
-        emit("turn.started", {"upstream_turn_id": f"{session_id}:{uuid.uuid4().hex[:8]}"})
+        emit("turn.started", {"upstream_turn_id": initial_turn_id})
         emit("agent.phase", {"phase": "ark_managed_agent", "label": "正在 Ark Managed Agent 上执行"})
 
         def on_stream_event(ev: dict[str, Any]) -> None:
@@ -465,10 +471,12 @@ class ArkMaChatAdapter:
                 emit("agent.phase", {"phase": "reasoning", "label": "正在推理"})
 
         def on_anchor(anchor_event_id: str) -> None:
-            emit(
-                "turn.started",
-                {"upstream_turn_id": format_ark_ma_upstream_turn_id(session_id, anchor_event_id)},
-            )
+            formatted = format_ark_ma_upstream_turn_id(session_id, anchor_event_id)
+            with self.lock:
+                if self._active_cancel is cancel_event:
+                    self._active_turn_ids.add(formatted)
+            turn_ready.set()
+            emit("turn.started", {"upstream_turn_id": formatted})
 
         effective_read_only = bool(read_only_tools or self.default_read_only_tools)
         executor_kwargs: dict[str, Any] = {
@@ -541,9 +549,12 @@ class ArkMaChatAdapter:
                 failure_kind=exc.failure_kind,
             ) from exc
         finally:
+            turn_ready.set()
             with self.lock:
                 if self._active_cancel is cancel_event:
                     self._active_cancel = None
+                    self._active_turn_ids.clear()
+                    self._active_turn_ready = None
                 if self._active_detach is detach_event:
                     self._active_detach = None
 
@@ -577,19 +588,21 @@ class ArkMaChatAdapter:
             )
         cancel_event = threading.Event()
         detach_event = threading.Event()
+        turn_ready = threading.Event()
+        turn_ready.set()
+        initial_reattach_id = format_ark_ma_upstream_turn_id(session_id, anchor_event_id)
         with self.lock:
             self._active_cancel = cancel_event
             self._active_detach = detach_event
+            self._active_turn_ids = {initial_reattach_id}
+            self._active_turn_ready = turn_ready
 
         def emit(kind: str, payload: dict[str, Any]) -> None:
             if event_sink is not None and not cancel_event.is_set():
                 event_sink(kind, payload)
 
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
-        emit(
-            "turn.started",
-            {"upstream_turn_id": format_ark_ma_upstream_turn_id(session_id, anchor_event_id)},
-        )
+        emit("turn.started", {"upstream_turn_id": initial_reattach_id})
         emit("agent.phase", {"phase": "ark_managed_agent", "label": "正在重连 Ark Managed Agent 活跃执行"})
 
         def on_stream_event(ev: dict[str, Any]) -> None:
@@ -601,10 +614,11 @@ class ArkMaChatAdapter:
                 emit("agent.phase", {"phase": "reasoning", "label": "正在推理"})
 
         def on_anchor(next_anchor: str) -> None:
-            emit(
-                "turn.started",
-                {"upstream_turn_id": format_ark_ma_upstream_turn_id(session_id, next_anchor)},
-            )
+            formatted = format_ark_ma_upstream_turn_id(session_id, next_anchor)
+            with self.lock:
+                if self._active_cancel is cancel_event:
+                    self._active_turn_ids.add(formatted)
+            emit("turn.started", {"upstream_turn_id": formatted})
 
         effective_read_only = bool(read_only_tools or self.default_read_only_tools)
         executor_kwargs: dict[str, Any] = {
@@ -637,9 +651,12 @@ class ArkMaChatAdapter:
                 raise CodexChatTimeoutError(str(exc), gate=None) from exc
             raise _ark_ma_chat_error(f"Ark Managed Agent turn reattach failed: {exc}") from exc
         finally:
+            turn_ready.set()
             with self.lock:
                 if self._active_cancel is cancel_event:
                     self._active_cancel = None
+                    self._active_turn_ids.clear()
+                    self._active_turn_ready = None
                 if self._active_detach is detach_event:
                     self._active_detach = None
 
@@ -776,6 +793,78 @@ class ArkMaChatAdapter:
             pending_queue_notice=pending_queue_notice,
             on_usage=on_usage or on_usage_observed,
         )
+
+    def steer_turn(
+        self,
+        message: str,
+        expected_turn_id: str,
+        client_message_id: str | None = None,
+    ) -> dict[str, str]:
+        """Inject live mid-turn steering into the currently active Ark MA turn."""
+        del client_message_id  # Ark MA server assigns event IDs; LoopX tracks client_ingress_id.
+        text = str(message or "").strip()
+        selected = str(expected_turn_id or "").strip()
+        if not text or not selected:
+            raise ValueError("steering requires a message and expected active turn id")
+        if not isinstance(self.client, ArkMaHttpClient):
+            raise _ark_ma_chat_error(
+                "Ark Managed Agent live steering requires the HTTP transport.",
+                error_code="steer_unsupported",
+            )
+        with self.lock:
+            closed = self._closed
+            unhealthy = self._unhealthy
+            session_id = self.session_id
+            session_thread_id = self._session_thread_id
+            active_match = selected in self._active_turn_ids
+            turn_ready = self._active_turn_ready
+        if closed or unhealthy or not session_id:
+            raise _ark_ma_chat_error(
+                "Ark Managed Agent session is unavailable for steering.",
+                error_code="steer_session_unavailable",
+            )
+        if not active_match:
+            raise _ark_ma_chat_error(
+                f"Ark Managed Agent steering target '{selected}' is not the active turn.",
+                error_code="steer_turn_mismatch",
+            )
+        steer_timeout = min(30.0, self.timeout_sec) if self.timeout_sec is not None else 30.0
+        if turn_ready is not None and not turn_ready.is_set():
+            turn_ready.wait(timeout=min(5.0, max(0.1, steer_timeout)))
+            with self.lock:
+                if self._closed or self._unhealthy or selected not in self._active_turn_ids:
+                    raise _ark_ma_chat_error(
+                        f"Ark Managed Agent steering target '{selected}' is no longer active.",
+                        error_code="steer_turn_mismatch",
+                    )
+        try:
+            result = self.client.steer_active_turn(
+                session_id=session_id,
+                text=text,
+                session_thread_id=session_thread_id,
+                timeout_seconds=steer_timeout,
+            )
+        except ArkMaClientError as exc:
+            lowered = str(exc).lower()
+            is_mismatch = (
+                "no active ark ma turn" in lowered
+                or "already ended" in lowered
+                or "ended before" in lowered
+            )
+            raise _ark_ma_chat_error(
+                f"Ark Managed Agent steering was not delivered to turn '{selected}': {exc}",
+                error_code="steer_turn_mismatch" if is_mismatch else "steer_rejected",
+                failure_kind=exc.failure_kind,
+            ) from exc
+        response: dict[str, str] = {
+            "turn_id": selected,
+            "landed": str(result.get("landed") or "steered"),
+            "delivery_mode": str(result.get("delivery_mode") or "mid_turn_steer"),
+        }
+        event_id = str(result.get("event_id") or "").strip()
+        if event_id:
+            response["event_id"] = event_id
+        return response
 
     def interrupt_turn(self, turn_id: str | None = None) -> None:
         with self.lock:

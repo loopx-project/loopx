@@ -650,10 +650,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Snapshot one adapter without taking the controller lock while a
         # binding or queue fence is held. The native call still checks health
         # and binds to the current upstream Turn.
+        from .chat.ark_ma_chat_adapter import ArkMaChatAdapter
         from .chat.oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
-        if (not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+        if (not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter))
+                or (isinstance(adapter, ArkMaChatAdapter) and not adapter.capabilities().get("steering"))
                 or (images and not isinstance(adapter, CodexAppServerAdapter)) or not adapter.healthcheck()):
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
