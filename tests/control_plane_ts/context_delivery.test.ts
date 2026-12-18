@@ -1278,3 +1278,70 @@ test("managed file delta restores exactly and keeps unchanged execution controls
   const forged = {...delta, changes: {}};
   assert.equal(restoreContextDelivery({delivery: forged, baseline, current: full}).mode, "full");
 });
+
+test("oversized managed model opening offloads heavy replan and candidate subtrees losslessly until under budget", () => {
+  const surface = "managed_model_input";
+  const replanContext = {
+    schema_version: "replan_context_v0",
+    obligation_id: "replan-fixture",
+    evidence_count: 18,
+    evidence: [{id: "ev-1", summary: "证".repeat(8_000)}],
+    coverage_ledger: [{id: "cov-1", detail: "覆".repeat(4_500)}],
+    decision_followthrough: {notes: "跟".repeat(3_500)},
+  };
+  const capabilityGate = {
+    schema_version: "capability_gate_v0",
+    runnable_count: 2,
+    runnable_candidates: [
+      {todo_id: "todo_alpha", summary: "候".repeat(6_000)},
+      {todo_id: "todo_beta", summary: "选".repeat(6_000)},
+    ],
+  };
+  const blockedFallback = {
+    schema_version: "blocked_fallback_v0",
+    severity: "high",
+    blocked_items: [{todo_id: "todo_blocked", reason: "阻".repeat(5_500)}],
+  };
+  const sources = [
+    {source: "turn_start_capability_hook", ordering: "before_work", content: {status: "ok", detail: "钩".repeat(8_000)}},
+    {source: "goal_state", ordering: "before_work", content: {status: "loaded", text: "态".repeat(12_000)}},
+  ];
+  const task = {
+    autonomous_replan_obligation: {required: true, obligation_id: "replan-fixture", replan_context: replanContext},
+    capability_gate: capabilityGate,
+    blocked_priority_fallback: blockedFallback,
+    interaction_contract: {agent_channel: {work_context: {sources}}},
+    todo_backlog_hygiene: {schema_version: "backlog_hygiene_v0", findings: ["积".repeat(6_000)]},
+  };
+  const context = {instructions: "Replan before work.\n", request: {turn_key: "replan-turn", task_context: task}};
+  assert.ok(Buffer.byteLength(JSON.stringify(context), "utf8") > 160_000);
+
+  const req = {scope, context, surface, capture_id: "replan-open"};
+  const prior = structuredClone(req);
+  const {initial_read_plan, ...wire} = prepareContextDelivery({...req, include_initial_read_plan: true});
+  assert.deepEqual(req, prior);
+  assert.deepEqual(wire, prepareContextDelivery(req));
+  const budgeted = (initial_read_plan as JsonObject)?.budgeted_sections as JsonObject[];
+  assert.ok(Array.isArray(budgeted) && budgeted.length >= 2);
+  assert.deepEqual(budgeted[0], {
+    kind: "object_fields",
+    path: ["autonomous_replan_obligation", "replan_context"],
+    fields: ["evidence", "coverage_ledger", "decision_followthrough"],
+    selector: "/request/task_context/autonomous_replan_obligation/replan_context",
+  });
+  assert.deepEqual(budgeted[1], {
+    kind: "object_fields",
+    path: ["capability_gate"],
+    fields: ["runnable_candidates"],
+    selector: "/request/task_context/capability_gate",
+  });
+
+  // Under-budget packets emit no budgeted_sections.
+  const smallReq = {
+    scope,
+    surface,
+    capture_id: "small-open",
+    context: {instructions: "Small.\n", request: {task_context: {autonomous_replan_obligation: {required: true, replan_context: {evidence: ["short"]}}}}},
+  };
+  assert.equal(prepareContextDelivery({...smallReq, include_initial_read_plan: true}).initial_read_plan, undefined);
+});
