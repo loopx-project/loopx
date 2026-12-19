@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { AttachmentStore } from '../src/attachments.js';
+import { createOwnerCardUrlSigner } from '../src/card-auth.js';
 import {
   FeishuChat,
   cardActionOf,
@@ -201,7 +202,7 @@ test('quoted message lookup and prompt composition retain message identity, send
 
 type Call = { args: string[]; input: string };
 
-async function setup(settings: Record<string, unknown> = {}) {
+async function setup(settings: Record<string, unknown> = {}, chatOptions: Partial<FeishuChatOptions> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'loopx-feishu-triggers-'));
   const log = join(dir, 'calls.ndjson');
   const config = join(dir, 'config.json');
@@ -221,6 +222,7 @@ async function setup(settings: Record<string, unknown> = {}) {
     timeoutMs: 1500,
     retryMs: 20,
     lookupTimeoutMs: 1000,
+    ...chatOptions,
     env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, FAKE_LARK_EVENTS: events },
   };
   const chat = new FeishuChat(store, manager, options);
@@ -345,6 +347,43 @@ test('opted-in group is owner-only, maps a topic to one thread, replies in-threa
     (h.manager as any).emitThreadEvent(thread.id, webStart.turnId, 'turn.done', { ...webDone.data });
     await pause(250);
     assert.equal(h.replies().length, repliesAfterWeb, 'replayed web result is not mirrored twice');
+  } finally {
+    await h.close();
+  }
+});
+
+test('topic-group card links stay strictly unsigned while owner DM links receive ct1 tickets', async () => {
+  const secret = 'topic-vs-dm-card-signing-secret';
+  const h = await setup(
+    { topicChats: [{ chatId: 'oc_group' }] },
+    { signOwnerUrl: createOwnerCardUrlSigner(secret) },
+  );
+  try {
+    h.store.saveHubSetting('push', { baseUrl: 'https://example.invalid' });
+
+    await h.receiveGroup(groupEvent('om_signed_topic_msg', '话题里的任务', { root_id: 'om_signed_topic_root' }));
+    await waitFor(() => h.store.listThreads().length === 1, 'topic thread');
+    const groupThread = h.store.listThreads()[0];
+    await waitFor(() => h.doneCount(groupThread.id) >= 1, 'topic turn completion');
+    await waitFor(
+      () => h.calls().some(call => call.input.includes(`https://example.invalid/#/thread/${groupThread.id}`)),
+      'an unsigned topic thread link',
+    );
+    const groupTraffic = h.calls().map(call => call.input).join('\n');
+    assert.match(groupTraffic, new RegExp(`https://example\\.invalid/#/thread/${groupThread.id}`));
+    assert.doesNotMatch(groupTraffic, /auth=ct1\./, 'owner topic-group cards never receive temporary tickets');
+
+    const groupCallCount = h.calls().length;
+    await h.receiveDm(dmEvent('om_signed_owner_dm', '私聊里的任务'));
+    await waitFor(() => h.store.listThreads().length === 2, 'owner DM thread');
+    const dmThread = h.store.listThreads().find(thread => thread.id !== groupThread.id)!;
+    await waitFor(() => h.doneCount(dmThread.id) >= 1, 'owner DM turn completion');
+    await waitFor(
+      () => h.calls().slice(groupCallCount).some(call => call.input.includes('auth=ct1.')),
+      'a signed owner DM thread link',
+    );
+    const dmTraffic = h.calls().slice(groupCallCount).map(call => call.input).join('\n');
+    assert.match(dmTraffic, new RegExp(`https://example\\.invalid/#/thread/${dmThread.id}\\?auth=ct1\\.`));
   } finally {
     await h.close();
   }

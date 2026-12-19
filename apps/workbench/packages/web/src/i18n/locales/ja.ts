@@ -4908,6 +4908,8 @@ export const ja: Messages = {
   'auth.linkNotice': (d: string) => `リンクの有効期限 ${d} · ログイン方法の変更`,
   'auth.linkNoticeSoon': (d: string) => `リンクの期限間近（${d}）· ログイン方法の変更`,
   'auth.linkExpired': 'ログインリンクの有効期限が切れました。',
+  'auth.cardTicketExpired': 'このカードの安全なリンクは期限切れです。最新のカードを開くか、ハブに再接続してください。',
+  'auth.cardTicketUnavailable': 'このカードの安全なリンクを開けませんでした。再試行するか、ハブに接続してください。',
   'auth.linkRevoked': 'ログインリンクは失効しました。',
   'access.title': 'アクセス',
   'access.hint': 'この端末のログイン方法と、この Workbench への鍵。',

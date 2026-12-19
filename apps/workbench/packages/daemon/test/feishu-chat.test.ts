@@ -24,6 +24,7 @@ import {
 } from '../src/feishu-chat.js';
 import { FEISHU_CARD_MAX_BYTES, cardByteLength, type FeishuCardPayload } from '../src/feishu-chat-cards.js';
 import { createHttpServer } from '../src/http.js';
+import { createOwnerCardUrlSigner } from '../src/card-auth.js';
 import { PushService } from '../src/push.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
@@ -2328,4 +2329,42 @@ test('a turn is told once in the chat; a later question of the same turn is the 
     await pause(150);
     assert.equal(h.replies().filter(call => /等你批准|等你回答/.test(replyText(call))).length, 1, 'the chat does not announce a wait after the turn ended');
   } finally { await h.close(); }
+});
+
+test('owner p2p cards are signed; group and unknown callback chats stay strictly unsigned', async () => {
+  const secret = 'feishu-card-signing-secret';
+  const h = await setup({}, { signOwnerUrl: createOwnerCardUrlSigner(secret) });
+  try {
+    h.settings();
+    h.store.saveHubSetting('push', { baseUrl: 'https://example.invalid' });
+    h.deliver(event('om_signed_dm', 'hello'));
+    await h.sent(1);
+    const thread = h.store.listThreads()[0];
+    assert.ok(sentOf(h.replies()[0])!.content.includes(`https://example.invalid/#/thread/${thread.id}?auth=ct1.`));
+
+    const rendered: FeishuCardPayload[] = [];
+    (h.chat as any).updateCard = async (_messageId: string, card: FeishuCardPayload) => {
+      rendered.push(card);
+      return true;
+    };
+    const click = async (id: string, chatId: string, chatType?: string) => {
+      const action = cardActionOf(cardAction(id, { a: 'use_thread', tid: thread.id }, {
+        chat_id: chatId, ...(chatType ? { chat_type: chatType } : {}),
+      }))!;
+      await (h.chat as any).settleCardAction(action);
+      return JSON.stringify(rendered.at(-1));
+    };
+
+    assert.ok((await click('om_signed_p2p', 'oc_other', 'p2p')).includes('auth=ct1.'));
+    assert.ok((await click('om_signed_known_dm', 'oc_private')).includes('auth=ct1.'));
+    const group = await click('om_unsigned_group', 'oc_private', 'group');
+    assert.ok(group.includes(`https://example.invalid/#/thread/${thread.id}`));
+    assert.ok(!group.includes('auth=ct1.'));
+    const unknown = await click('om_unsigned_unknown', 'oc_unknown');
+    assert.ok(unknown.includes(`https://example.invalid/#/thread/${thread.id}`));
+    assert.ok(!unknown.includes('auth=ct1.'));
+    assert.equal((h.chat as any).threadUrl(thread.id), `https://example.invalid/#/thread/${thread.id}`);
+  } finally {
+    await h.close();
+  }
 });

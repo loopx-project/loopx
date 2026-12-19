@@ -4910,6 +4910,8 @@ export const zh = {
   'auth.linkNotice': (d: string) => `链接登录 · ${d} 到期 · 切换登录方式`,
   'auth.linkNoticeSoon': (d: string) => `链接即将到期（${d}）· 切换登录方式`,
   'auth.linkExpired': '登录链接已过期。',
+  'auth.cardTicketExpired': '这张卡片的安全链接已过期，请打开最新卡片或重新连接 LoopX。',
+  'auth.cardTicketUnavailable': '无法打开这张卡片的安全链接，请重试或重新连接 LoopX。',
   'auth.linkRevoked': '登录链接已被撤销。',
   'access.title': '访问',
   'access.hint': '这台设备的登录方式，和进入这个工作台的钥匙。',

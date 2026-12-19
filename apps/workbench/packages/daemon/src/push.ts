@@ -3,6 +3,7 @@ import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { buildPushCard, digestColor, oneLine, redactEmails, type PushCardInput } from './feishu-card.js';
 import { LarkCliTransport, normalizeLarkProfile } from './lark/cli-transport.js';
+import type { OwnerCardUrlSigner } from './card-auth.js';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
 import { LAST_BRIEF_KEY, type BriefKind, type PersonalBrief, type LastPersonalBrief } from './personal-brief.js';
 import { DEFAULT_QUIET_HOURS, KeyedCoalescer, isClock, isQuietAt, isTimeZone, quietEndsAt, tierOf, type CoalesceFlush, type QuietHours } from './push-coalescer.js';
@@ -75,6 +76,8 @@ function digestKey(keys: string[]): string {
 }
 interface Options {
   executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; now?: () => number; chatRecipient?: ChatRecipient;
+  /** Signs links for the owner-only direct-message recipient. */
+  signOwnerUrl?: OwnerCardUrlSigner;
   /** Calls `fire` after `ms` and returns what cancels it; the daemon's timer unless a test brings its own. */
   timer?: (fire: () => void, ms: number) => () => void;
 }
@@ -467,8 +470,11 @@ export class PushService {
     this.routingChecks.set(item.record.key, check);
   }
   private payload(record: PushRecord, kind: PushKind, threadId: string | null, notice: string | undefined, brief: PersonalBrief | undefined, settings: Resolved, time: string): Payload {
-    const link = brief ? (settings.baseUrl ? `${settings.baseUrl}/#/desk` : '')
+    const unsignedLink = brief ? (settings.baseUrl ? `${settings.baseUrl}/#/desk` : '')
       : settings.baseUrl && threadId ? `${settings.baseUrl}/#/thread/${encodeURIComponent(threadId)}` : '';
+    const link = unsignedLink && settings.baseUrl
+      ? this.options.signOwnerUrl?.(unsignedLink, settings.baseUrl) ?? unsignedLink
+      : '';
     const open = (url: string) => url ? `打开：${url}` : '';
     const who = threadId ? this.store.getThread(threadId)?.agent ?? 'LoopX' : 'LoopX';
     const markdown = brief
@@ -506,7 +512,10 @@ export class PushService {
     this.hourly.push(now);
     const threadId = items[0].threadId;
     const oneThread = items.every(item => item.threadId === threadId);
-    const link = !settings.baseUrl ? '' : oneThread && threadId ? `${settings.baseUrl}/#/thread/${encodeURIComponent(threadId)}` : `${settings.baseUrl}/#/desk`;
+    const unsignedLink = !settings.baseUrl ? '' : oneThread && threadId ? `${settings.baseUrl}/#/thread/${encodeURIComponent(threadId)}` : `${settings.baseUrl}/#/desk`;
+    const link = unsignedLink && settings.baseUrl
+      ? this.options.signOwnerUrl?.(unsignedLink, settings.baseUrl) ?? unsignedLink
+      : '';
     const left = total - items.length;
     const title = source === 'held' ? '免打扰期间暂存' : '通知汇总';
     const bare = [`[LoopX] ${title} · ${total} 条`, link ? `打开：${link}` : '请打开 LoopX 查看。'].join('\n');

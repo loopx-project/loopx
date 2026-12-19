@@ -61,6 +61,7 @@ import {
   type ThreadListItem,
 } from './feishu-chat-cards.js';
 import { turnOrigin, turnOutcome } from './lifecycle.js';
+import type { OwnerCardUrlSigner } from './card-auth.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 
@@ -117,6 +118,8 @@ export interface FeishuChatOptions {
   progressThrottleMs?: number;
   lookupTimeoutMs?: number;
   now?: () => number;
+  /** Signs thread links only after the target has been confirmed as the owner's p2p DM. */
+  signOwnerUrl?: OwnerCardUrlSigner;
   /** A waiting or failure notice this chat was to deliver, but could not: another channel may say it. */
   onCarryFailed?: (ev: StoredEvent) => void;
 }
@@ -139,6 +142,7 @@ export interface CardActionEvent {
   operatorId: string;
   messageId: string;
   chatId: string;
+  /** Present when the callback envelope supplies a recognized chat type; absent on older flat CLI events. */
   chatType?: 'p2p' | 'group';
   token: string;
   actionTag: string;
@@ -173,6 +177,7 @@ interface TurnProgress {
   throttleTimer: NodeJS.Timeout | null;
   lastUpdateAt: number;
   dirty: boolean;
+  ownerDm: boolean;
   ended: boolean;
   sending: Promise<void>;
 }
@@ -186,6 +191,8 @@ interface TrackedApprovalCard {
   options: PermissionOption[];
   cardMessageId: string | null;
   sending: Promise<void>;
+  /** The card was created for a confirmed owner p2p target. */
+  ownerDm: boolean;
   resolvedLocally: boolean;
   closed: boolean;
   at: number;
@@ -202,6 +209,8 @@ interface TrackedInputCard {
   questions: UserQuestion[];
   cardMessageId: string | null;
   sending: Promise<void>;
+  /** The card was created for a confirmed owner p2p target. */
+  ownerDm: boolean;
   resolvedLocally: boolean;
   closed: boolean;
   at: number;
@@ -451,13 +460,15 @@ export function cardActionOf(line: unknown): CardActionEvent | null {
   const messageId = hasRaw
     ? String(object(ev.context).open_message_id ?? '')
     : String(row.message_id ?? '');
+  const context = hasRaw ? object(ev.context) : {};
   const chatId = hasRaw
-    ? String(object(ev.context).open_chat_id ?? '')
+    ? String(context.open_chat_id ?? '')
     : String(row.chat_id ?? '');
-  const chatTypeRaw = hasRaw
-    ? String(object(ev.context).chat_type ?? ev.chat_type ?? '')
-    : String(row.chat_type ?? '');
-  const chatType = chatTypeRaw === 'p2p' || chatTypeRaw === 'group' ? chatTypeRaw : undefined;
+  const rawChatType = hasRaw
+    ? (context.chat_type ?? ev.chat_type)
+    : (row.chat_type ?? row.chatType);
+  const chatTypeValue = typeof rawChatType === 'string' ? rawChatType.toLowerCase() : '';
+  const chatType = chatTypeValue === 'p2p' || chatTypeValue === 'group' ? chatTypeValue : undefined;
   if (!MESSAGE_ID_RE.test(messageId) || !operatorId) return null;
 
   const rawAction = hasRaw ? object(ev.action) : row;
@@ -796,6 +807,9 @@ export class FeishuChat {
   private stopped = false;
   private readonly abort = new AbortController();
   private signature = '';
+  /** Chat/message ids observed on accepted owner p2p inbound events during this process. */
+  private readonly ownerDmChats = new Set<string>();
+  private readonly ownerDmMessages = new Set<string>();
 
   constructor(private readonly store: Store, private readonly manager: ThreadManager, private readonly options: FeishuChatOptions = {}) {
     this.parity = new FeishuParityLedger(store);
@@ -951,9 +965,22 @@ export class FeishuChat {
     trimBoundedMap(this.groupReplyContext, 2_000);
   }
 
-  private rememberSentMessage(to: string, sentId: string | null): void {
-    const chatId = this.groupReplyContext.get(to);
-    if (sentId && chatId) this.markGroupReply(sentId, chatId);
+  /**
+   * Propagates topic reply context, persists the sent-message/thread link, and remembers owner DM
+   * replies so later cards can be signed. `to` is the inbound message being answered.
+   */
+  private rememberSentMessage(to: string, sentId: string | null, threadId: string | null = null): void {
+    if (!sentId) return;
+    const groupChatId = this.groupReplyContext.get(to);
+    if (groupChatId) this.markGroupReply(sentId, groupChatId);
+    const ownerDm = this.isOwnerDmTarget(to);
+    if (threadId) {
+      this.store.feishuLink(sentId, this.linkChatIdOf(to), threadId, this.store.feishuRecipientOf(to));
+    }
+    if (ownerDm) {
+      this.ownerDmMessages.add(sentId);
+      trimBoundedSet(this.ownerDmMessages);
+    }
   }
 
   private prepareReplyContext(to: string, threadId: string | null): void {
@@ -1337,6 +1364,9 @@ export class FeishuChat {
       await this.refuseGoneQuote(message, true);
       return { handled: true, dropped: 'quoted_thread_gone' };
     }
+    // Group commands must never inherit the DM-only ticket opt-in, even when they name a thread
+    // that also has private history.
+    const ownerDm = this.isOwnerDmTarget(message.messageId);
     const scopedActiveId = groupScope ? groupScope.threadId : this.getActiveThreadId();
     const targetThreadId = quoted.kind === 'bound' ? quoted.threadId : scopedActiveId;
 
@@ -1392,7 +1422,7 @@ export class FeishuChat {
               title: view.title,
               running: view.status === 'running' || view.waiting,
               queued: view.queued.length,
-              threadUrl: this.threadUrl(targetThreadId) ?? undefined,
+              threadUrl: this.threadUrl(targetThreadId, ownerDm) ?? undefined,
             }),
             `${message.messageId}:cmd:stop:confirm`,
             targetThreadId,
@@ -1416,7 +1446,7 @@ export class FeishuChat {
       if (!isBusy) {
         await this.replyCard(
           message.messageId,
-          buildNoticeCard({ title: '当前未在运行', body: `会话「${view.title}」当前处于空闲状态，无需停止。`, level: 'info', threadUrl: this.threadUrl(targetThreadId) ?? undefined }),
+          buildNoticeCard({ title: '当前未在运行', body: `会话「${view.title}」当前处于空闲状态，无需停止。`, level: 'info', threadUrl: this.threadUrl(targetThreadId, ownerDm) ?? undefined }),
           `${message.messageId}:cmd:stop`,
           targetThreadId,
           view.title,
@@ -1436,7 +1466,7 @@ export class FeishuChat {
           body: `已中止「${view.title}」的当前轮次${cleared}。`,
           level: 'neutral',
           tag: '已停止',
-          threadUrl: this.threadUrl(targetThreadId) ?? undefined,
+          threadUrl: this.threadUrl(targetThreadId, ownerDm) ?? undefined,
         }),
         `${message.messageId}:cmd:stop`,
         targetThreadId,
@@ -1537,7 +1567,7 @@ export class FeishuChat {
           body: `后续消息将发往：**${displayTitle}**（\`${chosen.id.slice(0, 8)}\` · ${chosen.agent}）。${goalNote ? `\n${goalNote}` : ''}`,
           level: 'done',
           tag: '已切换',
-          threadUrl: this.threadUrl(chosen.id) ?? undefined,
+          threadUrl: this.threadUrl(chosen.id, ownerDm) ?? undefined,
         }),
         `${message.messageId}:cmd:use`,
         chosen.id,
@@ -1572,7 +1602,7 @@ export class FeishuChat {
             queuedCount: view.queued.length,
             pendingApprovals,
             pendingInputs,
-            threadUrl: this.threadUrl(view.id) ?? undefined,
+            threadUrl: this.threadUrl(view.id, ownerDm) ?? undefined,
           },
           defaultAgent: settings.agent,
         }),
@@ -1614,6 +1644,7 @@ export class FeishuChat {
   ): Promise<{ handled: true; dropped?: string } | null> {
     const text = message.text.trim();
     if (!text) return null;
+    const ownerDm = this.isOwnerDmTarget(message.messageId);
     this.pruneRecentlyClosed();
 
     // 1. Direct quote reply to a tracked or recently closed approval/input card.
@@ -1655,7 +1686,7 @@ export class FeishuChat {
           );
           return { handled: true };
         }
-        await this.completeApproval(tracked, matched.decision, matched.outcome, matched.label, message.messageId);
+        await this.completeApproval(tracked, matched.decision, matched.outcome, matched.label, message.messageId, undefined, ownerDm);
         return { handled: true };
       }
 
@@ -1689,6 +1720,8 @@ export class FeishuChat {
           'cancelled' in parsed ? 'cancelled' : 'answered',
           'cancelled' in parsed ? undefined : parsed.summary,
           message.messageId,
+          undefined,
+          ownerDm,
         );
         return { handled: true };
       }
@@ -1717,7 +1750,7 @@ export class FeishuChat {
           await this.holdUnverifiedQuote(message, 'approval');
           return { handled: true, dropped: 'quote_target_unknown' };
         }
-        await this.completeApproval(pendingApproval, matched.decision, matched.outcome, matched.label, message.messageId);
+        await this.completeApproval(pendingApproval, matched.decision, matched.outcome, matched.label, message.messageId, undefined, ownerDm);
         return { handled: true };
       }
     }
@@ -1762,6 +1795,8 @@ export class FeishuChat {
             'cancelled' in parsed ? 'cancelled' : 'answered',
             'cancelled' in parsed ? undefined : parsed.summary,
             message.messageId,
+            undefined,
+            ownerDm,
           );
           return { handled: true };
         }
@@ -1777,6 +1812,7 @@ export class FeishuChat {
     label: string,
     replyMessageId?: string,
     callbackToken?: string,
+    ownerDm = false,
   ): Promise<void> {
     tracked.resolvedLocally = true;
     const ok = this.resolveApproval(tracked.approvalId, decision);
@@ -1803,7 +1839,7 @@ export class FeishuChat {
         title: tracked.title,
         outcome: resolvedOutcome,
         chosenLabel: ok ? label : undefined,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
+        threadUrl: this.threadUrl(tracked.threadId, ownerDm) ?? undefined,
       });
       await this.updateCard(tracked.cardMessageId, updated, callbackToken);
     }
@@ -1832,6 +1868,7 @@ export class FeishuChat {
     summary?: string,
     replyMessageId?: string,
     callbackToken?: string,
+    ownerDm = false,
   ): Promise<boolean> {
     // Marked first: accepting the answer announces `input.resolved` at once, and that must not read as the web.
     tracked.resolvedLocally = true;
@@ -1840,7 +1877,7 @@ export class FeishuChat {
       ok = this.manager.inputs.answer(tracked.inputId, body, true);
     } catch (e) {
       tracked.resolvedLocally = false;
-      await this.rejectInput(tracked, e instanceof HttpError ? e.message : '提交回答失败', replyMessageId, callbackToken);
+      await this.rejectInput(tracked, e instanceof HttpError ? e.message : '提交回答失败', replyMessageId, callbackToken, ownerDm);
       return false;
     }
     tracked.closed = true;
@@ -1866,7 +1903,7 @@ export class FeishuChat {
         title: tracked.title || tracked.questions[0]?.question || '待回答问题',
         outcome: resolvedOutcome,
         answerSummary: ok ? summary : undefined,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
+        threadUrl: this.threadUrl(tracked.threadId, ownerDm) ?? undefined,
       });
       await this.updateCard(tracked.cardMessageId, updated, callbackToken);
     }
@@ -1889,7 +1926,7 @@ export class FeishuChat {
    * A rejected answer leaves its question pending. A text reply is answered with the reason; a card
    * submission returns to the same card, which stays answerable and carries the reason.
    */
-  private async rejectInput(tracked: TrackedInputCard, reason: string, replyMessageId?: string, callbackToken?: string): Promise<void> {
+  private async rejectInput(tracked: TrackedInputCard, reason: string, replyMessageId?: string, callbackToken?: string, ownerDm = false): Promise<void> {
     if (replyMessageId) {
       await this.replyCard(
         replyMessageId,
@@ -1911,8 +1948,8 @@ export class FeishuChat {
         kind: tracked.kind,
         plan: tracked.plan,
         questions: tracked.questions,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
         error: reason,
+        threadUrl: this.threadUrl(tracked.threadId, ownerDm) ?? undefined,
       }),
       callbackToken,
     );
@@ -1948,8 +1985,11 @@ export class FeishuChat {
     });
   }
 
-  private async settleCardAction(action: CardActionEvent, scope: 'dm' | 'topic_group'): Promise<void> {
+  private async settleCardAction(action: CardActionEvent, scope?: 'dm' | 'topic_group'): Promise<void> {
     if (this.stopped) return;
+    // Direct callers from older tests may omit scope; explicit group callbacks can never degrade to DM.
+    const effectiveScope = scope ?? (action.chatType === 'group' ? 'topic_group' : 'dm');
+    const ownerDm = effectiveScope === 'dm' && this.isOwnerDmAction(action);
     const value = action.actionValue;
     let kind = typeof value.a === 'string' ? value.a : '';
     let targetId = typeof value.id === 'string' ? value.id : '';
@@ -2013,7 +2053,7 @@ export class FeishuChat {
             title: live.title,
             outcome,
             chosenLabel: opt ? approvalOptionLabel(opt) : undefined,
-            threadUrl: this.threadUrl(live.threadId) ?? undefined,
+            threadUrl: this.threadUrl(live.threadId, ownerDm) ?? undefined,
           }),
           action.token,
         );
@@ -2022,14 +2062,14 @@ export class FeishuChat {
       const opt = tracked.options.find(o => o.optionId === optId);
       const decision: ApprovalDecision = optId === '__cancel__' ? { cancelled: true } : { optionId: optId };
       const outcome = optId === '__cancel__' ? 'cancelled' : (opt?.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
-      await this.completeApproval(tracked, decision, outcome, opt ? approvalOptionLabel(opt) : optId, undefined, action.token);
+      await this.completeApproval(tracked, decision, outcome, opt ? approvalOptionLabel(opt) : optId, undefined, action.token, ownerDm);
       return;
     }
 
     // From here on a question is only settled by an answer the manager accepts. Each click is
     // remembered once it settled, so a rejected one can be corrected and sent again.
     const settledInput = async (tracked: TrackedInputCard, answer: { answers: Record<string, string[]> } | { cancelled: true }, outcome: 'answered' | 'cancelled', summary?: string) => {
-      if (await this.completeInput(tracked, answer, outcome, summary, undefined, action.token)) this.markCardActionHandled(dedupKey, action, parityKind, targetId);
+      if (await this.completeInput(tracked, answer, outcome, summary, undefined, action.token, ownerDm)) this.markCardActionHandled(dedupKey, action, parityKind, targetId);
     };
     const goneInput = async () => {
       this.markCardActionHandled(dedupKey, action, parityKind, targetId);
@@ -2162,7 +2202,7 @@ export class FeishuChat {
               body: `当前飞书聊天已切换到：**${displayTitle}**（\`${thread.id.slice(0, 8)}\`）。`,
               level: 'done',
               tag: '已切换',
-              threadUrl: this.threadUrl(thread.id) ?? undefined,
+              threadUrl: this.threadUrl(thread.id, ownerDm) ?? undefined,
             }),
             action.token,
           );
@@ -2380,7 +2420,11 @@ export class FeishuChat {
       this.record(inbound.messageId, 'in', null, '', 'dropped', 'not_owner');
       return;
     }
-    if (!group) this.dmChats.record(inbound.chatId);
+    if (!group) {
+      this.dmChats.record(inbound.chatId);
+      // Only an accepted owner p2p inbound may make later cards eligible for ct1. tickets.
+      this.rememberOwnerDmInbound(inbound);
+    }
 
     const acceptedTopic = decision?.action === 'accept' ? decision : null;
     if (group && !acceptedTopic) return;
@@ -2612,9 +2656,63 @@ export class FeishuChat {
   // --- answering & live progress ---
 
   private baseUrl(): string { return this.store.hubSetting<{ baseUrl?: string }>('push', {}).baseUrl ?? ''; }
-  private threadUrl(threadId: string): string | null {
+
+  private rememberOwnerDmInbound(message: Inbound): void {
+    if (message.chatId) { this.ownerDmChats.add(message.chatId); trimBoundedSet(this.ownerDmChats); }
+    this.ownerDmMessages.add(message.messageId);
+    trimBoundedSet(this.ownerDmMessages);
+  }
+
+  /** True when this chat has positive evidence of being an owner topic-group route. */
+  private isKnownGroupChat(chatId: string): boolean {
+    if (!chatId) return false;
+    if (resolveTopicChats(this.getSettings()).some(chat => chat.chatId === chatId)) return true;
+    if (this.topicThreads.list().some(binding => binding.chatId === chatId)) return true;
+    for (const context of this.topicCardContexts.values()) {
+      if (context.chatId === chatId) return true;
+    }
+    for (const knownChatId of this.groupReplyContext.values()) {
+      if (knownChatId === chatId) return true;
+    }
+    return false;
+  }
+
+  private isOwnerDmTarget(messageId: string | null): boolean {
+    if (!messageId) return false;
+    // Group evidence wins over any recipient/owner fallback. This also covers a thread with both
+    // DM and topic history and a daemon restart whose in-memory caches are gone.
+    if (this.groupReplyContext.has(messageId)) return false;
+    if (this.ownerDmMessages.has(messageId)) return true;
+    const owner = this.getSettings().owner;
+    if (!owner || this.store.feishuRecipientOf(messageId) !== owner) return false;
+    const chatId = this.store.feishuChatOf(messageId);
+    if (chatId) {
+      if (this.isKnownGroupChat(chatId)) return false;
+      // Topic groups persist the same owner recipient as DMs, so recipient alone is not proof.
+      // New DM inbounds are recorded before any card is sent; unknown chat ids fail closed.
+      return this.ownerDmChats.has(chatId) || this.dmChats.load().has(chatId);
+    }
+    // Legacy pre-topic DM rows may have no chat id but were still owner-addressed.
+    return true;
+  }
+
+  private isOwnerDmAction(action: CardActionEvent): boolean {
+    if (action.chatType === 'p2p') return true;
+    // Never infer DM from a missing or explicitly non-p2p type once a group is indicated.
+    if (action.chatType) return false;
+    if (!action.chatId) return false;
+    if (this.isKnownGroupChat(action.chatId)) return false;
+    if (this.ownerDmChats.has(action.chatId) || this.dmChats.load().has(action.chatId)) return true;
+    // After a restart the original card row still carries its verified p2p chat and recipient.
+    const originalChat = this.store.feishuChatOf(action.messageId);
+    return originalChat === action.chatId && this.isOwnerDmTarget(action.messageId);
+  }
+
+  private threadUrl(threadId: string, ownerDm = false): string | null {
     const base = this.baseUrl().trim();
-    return base ? `${base}/#/thread/${encodeURIComponent(threadId)}` : null;
+    if (!base) return null;
+    const openUrl = `${base}/#/thread/${encodeURIComponent(threadId)}`;
+    return ownerDm ? this.options.signOwnerUrl?.(openUrl, base) ?? openUrl : openUrl;
   }
 
   private unawait(threadId: string, id: string): void {
@@ -2645,6 +2743,7 @@ export class FeishuChat {
       throttleTimer: null,
       lastUpdateAt: 0,
       dirty: false,
+      ownerDm: this.isOwnerDmTarget(targetMessageId),
       ended: false,
       sending: Promise.resolve(),
     };
@@ -2698,7 +2797,7 @@ export class FeishuChat {
         recentSteps: state.recentSteps,
         elapsedMs: Math.max(0, this.now() - state.startedAt),
         threadId: state.threadId,
-        threadUrl: this.threadUrl(state.threadId) ?? undefined,
+        threadUrl: this.threadUrl(state.threadId, state.ownerDm) ?? undefined,
       });
       if (!state.progressMessageId) {
         if (!createIfMissing) return;
@@ -2764,7 +2863,7 @@ export class FeishuChat {
         title: tracked.title,
         outcome,
         chosenLabel,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
+        threadUrl: this.threadUrl(tracked.threadId, tracked.ownerDm) ?? undefined,
       });
       await this.updateCard(tracked.cardMessageId, rendered);
     });
@@ -2796,7 +2895,7 @@ export class FeishuChat {
         title: tracked.title,
         outcome,
         answerSummary,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
+        threadUrl: this.threadUrl(tracked.threadId, tracked.ownerDm) ?? undefined,
       });
       await this.updateCard(tracked.cardMessageId, rendered);
     });
@@ -2904,6 +3003,7 @@ export class FeishuChat {
 
     const thread = this.store.getThread(threadId);
     const title = thread?.title ?? '';
+    const ownerDm = this.isOwnerDmTarget(target);
 
     if (ev.type === 'approval.request') {
       const approvalId = String(ev.data.approvalId ?? '');
@@ -2933,7 +3033,7 @@ export class FeishuChat {
         title: reqTitle,
         toolCall,
         options,
-        threadUrl: this.threadUrl(threadId) ?? undefined,
+        threadUrl: this.threadUrl(threadId, ownerDm) ?? undefined,
       });
 
       const tracked: TrackedApprovalCard = {
@@ -2945,6 +3045,7 @@ export class FeishuChat {
         options,
         cardMessageId: null,
         sending: Promise.resolve(),
+        ownerDm,
         resolvedLocally: false,
         closed: false,
         at: this.now(),
@@ -2991,7 +3092,7 @@ export class FeishuChat {
         kind,
         plan,
         questions,
-        threadUrl: this.threadUrl(threadId) ?? undefined,
+        threadUrl: this.threadUrl(threadId, ownerDm) ?? undefined,
       });
 
       const tracked: TrackedInputCard = {
@@ -3005,6 +3106,7 @@ export class FeishuChat {
         questions,
         cardMessageId: null,
         sending: Promise.resolve(),
+        ownerDm,
         resolvedLocally: false,
         closed: false,
         at: this.now(),
@@ -3047,7 +3149,7 @@ export class FeishuChat {
       answer,
       outcome: end.outcome,
       errorMessage: (end.outcome === 'error' || end.outcome === 'interrupted') && end.message ? String(end.message) : undefined,
-      threadUrl: this.threadUrl(threadId) ?? undefined,
+      threadUrl: this.threadUrl(threadId, ownerDm) ?? undefined,
       durationMs: prog ? Math.max(0, this.now() - prog.startedAt) : undefined,
       agentLabel: thread?.agent,
       toolCount: prog?.toolCount,
@@ -3081,7 +3183,7 @@ export class FeishuChat {
           await this.updateCard(prog.progressMessageId, buildProgressSettledCard({
             title: prog.title,
             answered: sent !== null,
-            threadUrl: this.threadUrl(threadId) ?? undefined,
+            threadUrl: this.threadUrl(threadId, ownerDm) ?? undefined,
           }));
         }
         if (!sent) this.options.onCarryFailed?.(ev);
@@ -3131,7 +3233,7 @@ export class FeishuChat {
     const idempotency = createHash('sha1').update(key).digest('hex').slice(0, 40);
     try {
       const sent = sentMessageId(await this.reply(to, 'interactive', rendered.cardJson, idempotency));
-      if (sent && threadId) this.store.feishuLink(sent, this.linkChatIdOf(to), threadId, this.store.feishuRecipientOf(to)); this.rememberSentMessage(to, sent);
+      if (sent) this.rememberSentMessage(to, sent, threadId);
       return sent;
     } catch {
       return null;
@@ -3176,7 +3278,7 @@ export class FeishuChat {
     for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
       try {
         const sent = sentMessageId(await this.reply(to, 'interactive', rendered.cardJson, idempotency));
-        if (sent && threadId) this.store.feishuLink(sent, this.linkChatIdOf(to), threadId, this.store.feishuRecipientOf(to)); this.rememberSentMessage(to, sent);
+        if (sent) this.rememberSentMessage(to, sent, threadId);
         record.result = 'sent';
         record.reason = null;
         return sent;
@@ -3185,11 +3287,11 @@ export class FeishuChat {
         lastKind = err.kind;
         record.reason = err.message;
         if (err.kind === 'sensitive_rejected') {
-          const safe = buildSensitiveFallbackCard(threadId ? (this.threadUrl(threadId) ?? undefined) : undefined);
+          const safe = buildSensitiveFallbackCard(threadId ? (this.threadUrl(threadId, this.isOwnerDmTarget(to)) ?? undefined) : undefined);
           const safeKey = createHash('sha1').update(`${key}:safe`).digest('hex').slice(0, 40);
           try {
             const sent = sentMessageId(await this.reply(to, 'interactive', safe.cardJson, safeKey));
-            if (sent && threadId) this.store.feishuLink(sent, this.linkChatIdOf(to), threadId, this.store.feishuRecipientOf(to)); this.rememberSentMessage(to, sent);
+            if (sent) this.rememberSentMessage(to, sent, threadId);
             record.result = 'sent';
             record.reason = null;
             return sent;
@@ -3210,7 +3312,7 @@ export class FeishuChat {
       const mdKey = createHash('sha1').update(`${key}:md`).digest('hex').slice(0, 40);
       try {
         const sent = sentMessageId(await this.reply(to, 'post', this.markdownPost(maskFeishuEmails(rendered.fallbackMarkdown)), mdKey));
-        if (sent && threadId) this.store.feishuLink(sent, this.linkChatIdOf(to), threadId, this.store.feishuRecipientOf(to)); this.rememberSentMessage(to, sent);
+        if (sent) this.rememberSentMessage(to, sent, threadId);
         record.result = 'sent';
         record.reason = null;
         return sent;
@@ -3230,7 +3332,7 @@ export class FeishuChat {
     for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
       try {
         const sent = sentMessageId(await this.reply(to, 'post', content, idempotency));
-        if (sent && threadId) this.store.feishuLink(sent, this.linkChatIdOf(to), threadId, this.store.feishuRecipientOf(to)); this.rememberSentMessage(to, sent);
+        if (sent) this.rememberSentMessage(to, sent, threadId);
         record.result = 'sent'; record.reason = null;
         return sent;
       } catch (e) {
@@ -3256,7 +3358,7 @@ export class FeishuChat {
       title: title || 'LoopX',
       answer,
       outcome: 'ok',
-      threadUrl: this.threadUrl(threadId) ?? undefined,
+      threadUrl: this.threadUrl(threadId, this.isOwnerDmTarget(messageId)) ?? undefined,
       agentLabel: thread?.agent,
     });
     await this.replyCard(messageId, rendered, key, threadId, title);

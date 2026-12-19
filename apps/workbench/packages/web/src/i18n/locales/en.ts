@@ -4912,6 +4912,8 @@ export const en: Messages = {
   'auth.linkNotice': (d: string) => `Link expires ${d} · Change sign-in method`,
   'auth.linkNoticeSoon': (d: string) => `Link expires soon (${d}) · Change sign-in method`,
   'auth.linkExpired': 'Your sign-in link has expired.',
+  'auth.cardTicketExpired': 'This secure card link has expired. Open the latest card or connect to the hub again.',
+  'auth.cardTicketUnavailable': 'This secure card link could not be opened. Try again or connect to the hub.',
   'auth.linkRevoked': 'Your sign-in link was revoked.',
   'access.title': 'Access',
   'access.hint': 'How this device signed in, and the keys to this Workbench.',

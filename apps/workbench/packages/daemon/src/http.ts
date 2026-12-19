@@ -2,7 +2,7 @@ import type { PushService } from './push.js';
 import { FEISHU_PROFILE, type FeishuChat } from './feishu-chat.js';
 import type { LarkAppLeaseRegistry } from './lark/event-bus.js';
 import { DEFAULT_RULES } from './autotitle.js';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
@@ -47,6 +47,12 @@ import { attachedHandoff, corePath, coreUrl, isManagedHandoff, proxyToCore } fro
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
+import {
+  checkShortSessionToken,
+  makeShortSessionToken,
+  tokenMatches,
+  verifyCardLinkTicket,
+} from './card-auth.js';
 import { todoStages } from './todo-stage.js';
 import { teamMessage } from './teams.js';
 import type { LoopDiscovery } from './loop-discovery.js';
@@ -55,6 +61,9 @@ import type { ProductLoopsService } from './product-loops.js';
 import type { SurfaceListener } from './a2ui-goal-surface.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
+
+// Preserve the existing helper's import path for API consumers and tests.
+export { tokenMatches } from './card-auth.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
@@ -154,14 +163,6 @@ const MIME: Record<string, string> = {
   '.woff': 'font/woff',
   '.ttf': 'font/ttf',
 };
-
-/** Constant-time check of a bearer token. Hashing first makes the length comparison safe. */
-export function tokenMatches(given: string | undefined, expected: string): boolean {
-  if (!given) return false;
-  const a = createHash('sha256').update(given).digest();
-  const b = createHash('sha256').update(expected).digest();
-  return timingSafeEqual(a, b);
-}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -448,10 +449,44 @@ function serveDownload(
 // The network server and private socket share one loop service. Preview has none.
 const streamClients = new WeakMap<ProductLoopsService, Map<string, number>>();
 
+/** Bounded sliding-window guard for unauthenticated card-ticket exchanges. */
+export class TicketExchangeRateLimit {
+  private readonly hits = new Map<string, number[]>();
+  constructor(
+    private readonly limit = 30,
+    private readonly windowMs = 60_000,
+    private readonly maxKeys = 1000,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  get size(): number { return this.hits.size; }
+  has(key: string): boolean { return this.hits.has(key); }
+
+  allow(key: string): boolean {
+    const at = this.now();
+    const cutoff = at - this.windowMs;
+    for (const [existing, times] of this.hits) {
+      const kept = times.filter(time => time > cutoff);
+      if (kept.length) this.hits.set(existing, kept);
+      else this.hits.delete(existing);
+    }
+    const recent = this.hits.get(key) ?? [];
+    if (recent.length >= this.limit) return false;
+    if (!this.hits.has(key) && this.hits.size >= this.maxKeys) {
+      const oldest = this.hits.keys().next().value;
+      if (oldest !== undefined) this.hits.delete(oldest);
+    }
+    recent.push(at);
+    this.hits.set(key, recent);
+    return true;
+  }
+}
+
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const previewAllowedOrigins = normalizePreviewOrigins(deps.previewAllowedOrigins);
   const pets = deps.pets ?? new PetService();
+  const ticketRate = new TicketExchangeRateLimit();
   // Per daemon, permanent owner only. No completed responses or action reads.
   type DirectoryRead = { endpoint: string; deliver?: (value?: unknown) => void };
   const directoryReads = new Map<string, DirectoryRead>();
@@ -508,6 +543,25 @@ export function createHttpServer(deps: HttpDeps): Server {
     // A machine that connects out to this hub, with its own join token rather than the hub's.
     if (path.startsWith('/api/relay/') && hosts && !trusted) return hosts.relay.handle(req, res, path);
 
+    // A card ticket is exchanged without an Authorization header. It is unavailable on the local
+    // trusted socket and on tokenless hubs, and bounded per socket address before signature work.
+    if (path === '/api/auth/ticket') {
+      res.setHeader('Cache-Control', 'no-store');
+      if (method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return sendJson(res, 405, { error: 'method not allowed' });
+      }
+      if (trusted || !token) return sendJson(res, 404, { error: 'ticket_unavailable' });
+      const ip = req.socket.remoteAddress ?? 'unknown';
+      if (!ticketRate.allow(ip)) return sendJson(res, 429, { error: 'rate_limited' });
+      const body = await readJson(req).catch(() => ({})) as { ticket?: unknown };
+      const ticket = typeof body?.ticket === 'string' ? body.ticket : '';
+      const checked = verifyCardLinkTicket(token, ticket);
+      if (!checked.ok) return sendJson(res, 401, { error: checked.reason });
+      const session = makeShortSessionToken(token);
+      return sendJson(res, 200, { token: session.token, expiresAt: session.expiresAt });
+    }
+
     const auth = req.headers.authorization ?? '';
     const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
     // One route carries its own auth instead: preview files are fetched by an iframe, which cannot
@@ -522,11 +576,17 @@ export function createHttpServer(deps: HttpDeps): Server {
     // says which, so the page can tell an expired link from a mistyped token.
     const isPermanentToken = tokenMatches(bearer, token);
     const link = !isPermanentToken ? (deps.linkTokens?.check(bearer) ?? null) : null;
-    const activeLink = link?.ok ? link : null;
+    const cardSession = token && !isPermanentToken && !link ? checkShortSessionToken(token, bearer) : null;
+    const activeLink = link?.ok
+      ? link
+      : cardSession?.ok
+        ? { id: 'card-session', scope: 'operator' as const, expiresAt: cardSession.expiresAt }
+        : null;
     const authed = isPermanentToken || activeLink !== null;
     if (!trusted && !signedFileRoute && !signedReportPreviewRoute && !signedDownloadRoute && !authed) {
       const body: Record<string, string> = { error: 'unauthorized' };
       if (link !== null && !link.ok) body.auth_error = `link_${link.reason}`;
+      else if (cardSession && !cardSession.ok) body.auth_error = 'link_expired';
       return sendJson(res, 401, body);
     }
 
@@ -2436,9 +2496,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       // otherwise a type the browser knows (video, PDF) opens inline.
       if (method === 'GET' && sub === 'download') {
         const path = url.searchParams.get('path');
-        // Without the permanent Bearer token (a <video> tag, a save link, or a link token) the
-        // request must carry its own signed grant.
-        if (!authCtx.isPermanentToken) {
+        // A bearer-authenticated temporary session already passed the route boundary. Without it,
+        // a <video> tag or save link must carry its own path-scoped signed grant.
+        if (!authCtx.isPermanentToken && !authCtx.isLinkToken) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
         const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path, browseOptions));

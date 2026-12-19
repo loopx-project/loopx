@@ -18,6 +18,7 @@ import { loadSupportedExternalCatalog } from './external-extensions.js';
 import { Desktop, parseDesktopSetting } from './desktop.js';
 import { createHttpServer, listenPrivate, normalizePreviewOrigins, socketHeld } from './http.js';
 import { LinkTokens } from './link-tokens.js';
+import { createOwnerCardUrlSigner } from './card-auth.js';
 import { HostRegistry } from './hosts.js';
 import { RelayClient } from './relay-client.js';
 import { AgentRegistry, defaultInstances } from './agents.js';
@@ -178,8 +179,17 @@ async function main(): Promise<void> {
     timeoutMs: 1_500,
     resolveProfileAppId: async profile => (await readLarkIdentity({ profile, timeoutMs: 2_000 })).appId,
   }));
-  const push = new PushService(store, manager, { chatRecipient: event => feishu.coveringRecipient(event) });
-  const feishu = new FeishuChat(store, manager, { onCarryFailed: event => push.coverFailed(event) });
+  // Both delivery channels address the owner directly; their links can carry a ticket scoped to
+  // ordinary Workbench routes. Feishu chat still opts in only for a confirmed owner p2p target.
+  const signOwnerCardUrl = config.token ? createOwnerCardUrlSigner(config.token) : undefined;
+  const push = new PushService(store, manager, {
+    chatRecipient: event => feishu.coveringRecipient(event),
+    signOwnerUrl: signOwnerCardUrl,
+  });
+  const feishu = new FeishuChat(store, manager, {
+    onCarryFailed: event => push.coverFailed(event),
+    signOwnerUrl: signOwnerCardUrl,
+  });
   larkLeases.registerProvider('workbench-feishu-chat', async () => {
     if (!feishu.getSettings().enabled) return [];
     const identity = await readLarkIdentity({ profile: FEISHU_PROFILE, timeoutMs: 2_000 });
