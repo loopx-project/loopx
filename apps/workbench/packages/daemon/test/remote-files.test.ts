@@ -222,7 +222,7 @@ test('GNU fast-path tooling remains compatible alongside BSD fallback', async ()
     );
     writeShim(
       'sha256sum',
-      `exec "${nodeBin}" -e 'const fs=require("fs"),c=require("crypto");const f=process.argv[1]==="--"?process.argv[2]:process.argv[1];console.log(c.createHash("sha256").update(fs.readFileSync(f)).digest("hex")+"  "+f);' "$@"`,
+      `exec "${nodeBin}" -e 'const fs=require("fs"),c=require("crypto");const arg=process.argv[1]==="--"?process.argv[2]:process.argv[1];const fromStdin=!arg||arg==="-";const buf=fs.readFileSync(fromStdin?0:arg);const hex=c.createHash("sha256").update(buf).digest("hex");const esc=!fromStdin&&/[\\\\\\n]/.test(arg);console.log((esc?"\\\\":"")+hex+"  "+(fromStdin?"-":arg));' -- "$@"`,
     );
     writeShim(
       'stat',
@@ -280,8 +280,10 @@ test('GNU fast-path tooling remains compatible alongside BSD fallback', async ()
     assert.equal(read.text, 'gnu ok\n');
     assert.equal(read.hash, written.hash);
     await writeRemoteText(gnuExec, w.root, 'gnu.txt', 'gnu v2\n', { expectHash: written.hash });
+    const gnuBackslash = await writeRemoteText(gnuExec, w.root, 'gnu\\back.txt', 'bs v1\n');
+    await writeRemoteText(gnuExec, w.root, 'gnu\\back.txt', 'bs v2\n', { expectHash: gnuBackslash.hash });
     const listed = await listRemoteDir(gnuExec, w.root, '.');
-    assert.deepEqual(listed.entries.map((e) => e.name), ['sub', 'gnu.txt']);
+    assert.deepEqual(listed.entries.map((e) => e.name), ['sub', 'gnu.txt', 'gnu\\back.txt']);
     assert.equal(listed.truncated, false);
   } finally { w.done(); }
 });
@@ -376,5 +378,120 @@ test('the glob listing fallback keeps real sizes when only stat is GNU', async (
     assert.deepEqual(listed.entries.map((e) => e.name), ['a-dir', 'sized.txt']);
     assert.equal(listed.entries.find((e) => e.name === 'sized.txt')?.size, 6);
     assert.equal(Number.isInteger(listed.entries.find((e) => e.name === 'a-dir')?.size), true);
+  } finally { w.done(); }
+});
+
+test('filenames containing literal backslashes save with matching expectHash across shasum, sha256sum, sha256, and openssl while preserving mode and stale-hash 409', async () => {
+  const w = workspace();
+  try {
+    const nodeBin = process.execPath;
+    const backslashName = 'back\\slash\\note.txt';
+
+    // 1. Default host toolchain (macOS/BSD shasum or Linux sha256sum)
+    const created = await writeRemoteText(local, w.root, backslashName, 'line one\n');
+    chmodSync(join(w.root, backslashName), 0o640);
+    const readBack = await readRemoteText(local, w.root, backslashName);
+    assert.equal(readBack.text, 'line one\n');
+    assert.equal(readBack.hash, created.hash);
+
+    const saved = await writeRemoteText(local, w.root, backslashName, 'line two\n', {
+      expectHash: readBack.hash,
+    });
+    assert.equal(readFileSync(join(w.root, backslashName), 'utf8'), 'line two\n');
+    assert.equal(statSync(join(w.root, backslashName)).mode & 0o777, 0o640, '0640 mode must be preserved');
+
+    // Genuine stale expectHash must still reject with 409 and a canonical 64-hex actualHash (no leading backslash)
+    await assert.rejects(
+      writeRemoteText(local, w.root, backslashName, 'stale overwrite\n', { expectHash: readBack.hash }),
+      (err: any) => err.status === 409 && err.details?.actualHash === saved.hash && /^[0-9a-f]{64}$/.test(err.details?.actualHash),
+    );
+    assert.equal(readFileSync(join(w.root, backslashName), 'utf8'), 'line two\n');
+    assert.equal(statSync(join(w.root, backslashName)).mode & 0o777, 0o640);
+
+    const listed = await listRemoteDir(local, w.root, '.');
+    assert.deepEqual(listed.entries.map((e) => e.name), [backslashName]);
+
+    // 2. Explicitly exercise isolated shasum-only, BSD sha256-only, openssl-only (with malformed prior tool fallback), and total failure (502)
+    const makeIsolatedExec = (setupBins: (binDir: string) => void): RemoteExec => {
+      const binDir = mkdtempSync(join(w.dir, 'iso-bin-'));
+      // Symlink only core POSIX utilities (excluding sha256sum/shasum/sha256/openssl) so we control exact checksum tool selection.
+      for (const util of ['awk', 'cat', 'chmod', 'dirname', 'head', 'mkdir', 'mv', 'pwd', 'readlink', 'rm', 'sh', 'stat', 'tail', 'tr', 'wc']) {
+        for (const sysDir of ['/bin', '/usr/bin']) {
+          try {
+            if (statSync(join(sysDir, util)).isFile()) {
+              symlinkSync(join(sysDir, util), join(binDir, util));
+              break;
+            }
+          } catch { /* try next sysDir */ }
+        }
+      }
+      setupBins(binDir);
+      return (command, opts = {}) =>
+        new Promise((resolve, reject) => {
+          const child = spawn('/bin/sh', ['-c', command], {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: { ...process.env, PATH: binDir },
+          });
+          const out: Buffer[] = [];
+          let stderr = '';
+          child.stdout.on('data', (chunk: Buffer) => out.push(chunk));
+          child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+          child.on('error', reject);
+          child.on('exit', (code) => resolve({ stdout: Buffer.concat(out), stderr, code: code ?? 255 }));
+          child.stdin.end(opts.input ?? '');
+        });
+    };
+
+    // 2a. shasum-only shim that faithfully prepends `\` whenever a backslash filename argument is passed
+    const shasumExec = makeIsolatedExec((binDir) => {
+      writeFileSync(
+        join(binDir, 'shasum'),
+        `#!/bin/sh\nexec "${nodeBin}" -e 'const fs=require("fs"),c=require("crypto");const args=process.argv.slice(1).filter(a=>a!=="-a"&&a!=="256");const arg=args[0];const fromStdin=!arg||arg==="-";const buf=fs.readFileSync(fromStdin?0:arg);const hex=c.createHash("sha256").update(buf).digest("hex");const esc=!fromStdin&&/[\\\\\\n]/.test(arg);console.log((esc?"\\\\":"")+hex+"  "+(fromStdin?"-":arg));' -- "$@"\n`,
+        { mode: 0o755 },
+      );
+    });
+    const afterShasum = await writeRemoteText(shasumExec, w.root, backslashName, 'via shasum\n', {
+      expectHash: saved.hash,
+    });
+    assert.equal(readFileSync(join(w.root, backslashName), 'utf8'), 'via shasum\n');
+    assert.equal(statSync(join(w.root, backslashName)).mode & 0o777, 0o640);
+
+    // 2b. FreeBSD/OpenBSD `sha256 -q` stdin mode (rejecting filename args to prove stdin is used, plus uppercase hex normalization)
+    const bsdSha256Exec = makeIsolatedExec((binDir) => {
+      writeFileSync(
+        join(binDir, 'sha256'),
+        `#!/bin/sh\nif [ "$1" != "-q" ] || [ $# -gt 1 ]; then exit 2; fi\nexec "${nodeBin}" -e 'const fs=require("fs"),c=require("crypto");console.log(c.createHash("sha256").update(fs.readFileSync(0)).digest("hex").toUpperCase());'\n`,
+        { mode: 0o755 },
+      );
+    });
+    const afterBsdSha = await writeRemoteText(bsdSha256Exec, w.root, backslashName, 'via bsd sha256\n', {
+      expectHash: afterShasum.hash,
+    });
+    assert.equal(readFileSync(join(w.root, backslashName), 'utf8'), 'via bsd sha256\n');
+
+    // 2c. Malformed non-hex output from `sha256` falls back cleanly to `openssl dgst -sha256` stdin
+    const opensslFallbackExec = makeIsolatedExec((binDir) => {
+      writeFileSync(join(binDir, 'sha256'), '#!/bin/sh\necho "not-a-valid-64-char-hex-digest"\n', { mode: 0o755 });
+      writeFileSync(
+        join(binDir, 'openssl'),
+        `#!/bin/sh\nif [ "$1" != "dgst" ] || [ "$2" != "-sha256" ] || [ $# -gt 2 ]; then exit 2; fi\nexec "${nodeBin}" -e 'const fs=require("fs"),c=require("crypto");console.log("SHA2-256(stdin)= "+c.createHash("sha256").update(fs.readFileSync(0)).digest("hex"));'\n`,
+        { mode: 0o755 },
+      );
+    });
+    const afterOpenssl = await writeRemoteText(opensslFallbackExec, w.root, backslashName, 'via openssl\n', {
+      expectHash: afterBsdSha.hash,
+    });
+    assert.equal(readFileSync(join(w.root, backslashName), 'utf8'), 'via openssl\n');
+    assert.equal(statSync(join(w.root, backslashName)).mode & 0o777, 0o640);
+
+    // 2d. If every checksum utility is missing or emits invalid output, fail closed with 502 without mutating file
+    const brokenChecksumExec = makeIsolatedExec((binDir) => {
+      writeFileSync(join(binDir, 'shasum'), '#!/bin/sh\necho "\\\\bad"\n', { mode: 0o755 });
+    });
+    await assert.rejects(
+      writeRemoteText(brokenChecksumExec, w.root, backslashName, 'must not write\n', { expectHash: afterOpenssl.hash }),
+      (err: any) => err.status === 502,
+    );
+    assert.equal(readFileSync(join(w.root, backslashName), 'utf8'), 'via openssl\n');
   } finally { w.done(); }
 });

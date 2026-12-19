@@ -142,16 +142,27 @@ tail -c "+$((offset + 1))" "$target" | head -c "$limit"
 const WRITE_SCRIPT = `set -eu
 umask 077
 ${CANON_PATH_HELPER}
+sha256_digest() {
+  case "\${#1}:$1" in
+    64:*[!0-9a-f]*) return 1 ;;
+    64:*) printf '%s\\n' "$1" ;;
+    *) return 1 ;;
+  esac
+}
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
-  elif command -v sha256 >/dev/null 2>&1; then
-    sha256 -q "$1"
-  else
-    openssl dgst -sha256 "$1" | awk '{print $NF}'
+    if _d=$(sha256sum < "$1" 2>/dev/null | awk '{print tolower($1)}') && sha256_digest "$_d"; then return 0; fi
   fi
+  if command -v shasum >/dev/null 2>&1; then
+    if _d=$(shasum -a 256 < "$1" 2>/dev/null | awk '{print tolower($1)}') && sha256_digest "$_d"; then return 0; fi
+  fi
+  if command -v sha256 >/dev/null 2>&1; then
+    if _d=$(sha256 -q < "$1" 2>/dev/null | awk '{print tolower($1)}') && sha256_digest "$_d"; then return 0; fi
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    if _d=$(openssl dgst -sha256 < "$1" 2>/dev/null | awk '{print tolower($NF)}') && sha256_digest "$_d"; then return 0; fi
+  fi
+  return 1
 }
 file_mode() {
   stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
@@ -170,7 +181,7 @@ case "$target" in
   *) printf 'CALLI outside\\n'; exit 3 ;;
 esac
 refuse_loop "$root" "$target" || { printf 'CALLI outside\\n'; exit 3; }
-if [ -d "$target" ]; then printf 'CALLI not_file\\n'; exit 8; fi
+if [ -d "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then printf 'CALLI not_file\\n'; exit 8; fi
 parent=$(dirname "$target")
 if [ ! -d "$parent" ]; then printf 'CALLI no_parent\\n'; exit 7; fi
 if [ -f "$target" ]; then
