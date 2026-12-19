@@ -161,7 +161,7 @@ def test_exact_byte_for_byte_parity_against_origin_main(
                     resumed_codex_session=True,
                 )
 
-    # Test visible goal / traex / ark / internal goal renderer.
+    # Test visible goal / traex / internal goal renderer.
     for captured_context in (False, True):
         assert current_task_body.render_visible_goal_task_body(
             **base_kwargs, captured_context=captured_context,
@@ -171,9 +171,6 @@ def test_exact_byte_for_byte_parity_against_origin_main(
     assert current_task_body.render_traex_visible_goal_task_body(
         **base_kwargs
     ) == baseline.render_traex_visible_goal_task_body(**base_kwargs)
-    assert current_task_body.render_ark_managed_agent_goal_task_body(
-        **base_kwargs
-    ) == baseline.render_ark_managed_agent_goal_task_body(**base_kwargs)
 
     # Test exact turn settlement binding on POSIX and Windows PowerShell.
     for windows_mode in (False, True):

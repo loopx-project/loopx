@@ -936,8 +936,8 @@ def test_installed_core_agent_onboard_lists_types_and_previews_setup(core_python
 
 def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):
     from loopx.skill_install_readback import (
-        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
         PACKAGED_HOST_SKILL_IDS,
+        REQUIRED_HOST_SKILL_IDS,
         SKILL_INSTALL_READBACK_FILENAME,
     )
 
@@ -969,7 +969,7 @@ def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_p
     assert repeated["entry"]["status"] == "unchanged"
 
     removed = workflow("--uninstall")
-    assert set(removed["result"]["removed"]) == set(ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS)
+    assert set(removed["result"]["removed"]) == set(REQUIRED_HOST_SKILL_IDS)
     assert not (skills / SKILL_INSTALL_READBACK_FILENAME).exists()
     assert not registry.exists() and not runtime.exists()
 

@@ -695,8 +695,6 @@ def test_choice_keeps_full_view_when_transport_is_unavailable_or_unnecessary(tmp
     assert _choice_payload(tmp_path, small)["planning_horizon"] == small["planning_horizon"]
     large = _choice_fixture()
     assert _choice_payload(tmp_path, large, "oar")["planning_horizon"] == large["planning_horizon"]
-    assert _choice_payload(tmp_path, large, "ark-managed-agent", local_member=True)["planning_horizon"] == {
-        "objective": "Complete the repairs.", "work_items": None}
     assert not (tmp_path / "context-delivery").exists()
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
     inline = _choice_payload(tmp_path, large)

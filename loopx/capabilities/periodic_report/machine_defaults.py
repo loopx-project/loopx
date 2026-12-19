@@ -304,6 +304,12 @@ def _normalized_goal_subscription(
             raise ValueError("session tasks require an explicit Goal override")
         normalized = normalize_configuration(config)
         subscription["task"] = normalized["task"]
+    if profile_preset == "blocker-digest" or "blocker_digest" in config:
+        if source != "goal_override":
+            raise ValueError("blocker digests require an explicit Goal override")
+        normalized = normalize_configuration(config)
+        if "blocker_digest" in normalized:
+            subscription["blocker_digest"] = normalized["blocker_digest"]
     if "review_required" in config:
         subscription["review_required"] = normalize_configuration(config)["review_required"]
     schedule = normalize_report_cadence(config.get("schedule"))

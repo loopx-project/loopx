@@ -147,7 +147,6 @@ def test_codex_ide_plugin_is_an_exact_host_type_with_visible_goal_activation() -
     assert agent_type_for_host_surface("opencode") == "opencode"
     assert normalize_agent_type("Kunlun Code") == "kunluncode"
     assert agent_type_for_host_surface("kunlun") == "kunluncode"
-    assert agent_type_for_host_surface("ark-managed-agent") == "ark-managed-agent"
 
     packet = build_host_loop_activation_packet(
         agent_type="codex-ide-plugin",
@@ -173,7 +172,6 @@ def test_codex_ide_plugin_is_an_exact_host_type_with_visible_goal_activation() -
 @pytest.mark.parametrize(
     ("agent_type", "runtime_profile"),
     (
-        ("ark-managed-agent", "ark_managed_agent_goal"),
         ("codex-app", "codex_app_heartbeat"),
         ("trae_app", "trae_app"),
         ("codex-app-ssh", "codex_app_ssh_goal"),
@@ -199,7 +197,6 @@ def test_first_class_hosts_bind_one_runtime_profile(
 @pytest.mark.parametrize(
     ("runtime_profile", "expected"),
     (
-        ("ark_managed_agent_goal", True),
         ("codex_app_ssh_goal", True),
         ("codex_cli", True),
         ("codex_app_heartbeat", False),
@@ -328,7 +325,7 @@ def _thin_heartbeat_prompt(*, goal_id, runtime_profile):
 
 @pytest.mark.parametrize(
     "runtime_profile",
-    ("ark_managed_agent_goal", "codex_app_ssh_goal"),
+    ("codex_cli", "codex_app_ssh_goal"),
 )
 def test_goal_hosts_delegate_spend_to_live_settlement_not_static_templates(
     runtime_profile: str,
@@ -389,7 +386,7 @@ def test_heartbeat_prompt_commands_keep_explicit_runtime_root() -> None:
 
 @pytest.mark.parametrize(
     "runtime_profile",
-    ("ark_managed_agent_goal", "codex_app_ssh_goal"),
+    ("codex_cli", "codex_app_ssh_goal"),
 )
 def test_goal_hosts_enter_live_contract_without_a_mandatory_skill_detour(
     runtime_profile: str,
@@ -423,7 +420,6 @@ def test_goal_hosts_reuse_thin_dispatch_and_stay_compact() -> None:
     goal_hosts = [
         build_heartbeat_prompt(**common, runtime_profile="codex_app_ssh_goal"),
         build_heartbeat_prompt(**common, runtime_profile="codex_cli"),
-        build_heartbeat_prompt(**common, runtime_profile="ark_managed_agent_goal"),
         build_heartbeat_prompt(
             **common,
             runtime_profile="generic_cli",
@@ -454,19 +450,16 @@ def test_goal_hosts_reuse_thin_dispatch_and_stay_compact() -> None:
 def test_native_codex_goal_wait_rule_matches_blocked_resume_contract() -> None:
     ssh_body = _thin_heartbeat_prompt(goal_id="ssh-wait-fixture", runtime_profile="codex_app_ssh_goal")["task_body"]
     cli_body = _thin_heartbeat_prompt(goal_id="cli-wait-fixture", runtime_profile="codex_cli")["task_body"]
-    managed_body = _thin_heartbeat_prompt(goal_id="managed-wait-fixture", runtime_profile="ark_managed_agent_goal")["task_body"]
 
     for body in (ssh_body, cli_body):
         assert "call `update_goal` with `status=blocked`" in body
         assert "Only user `/goal resume`" in body
         assert "reactivates it; rerun quota after resume" in body
-    assert "call `update_goal` with `status=blocked`" not in managed_body
 
 
 @pytest.mark.parametrize(
     ("runtime_profile", "expected_host"),
     (
-        ("ark_managed_agent_goal", "Ark Managed Agent goal prompt"),
         ("codex_app_ssh_goal", "visible Codex /goal task body"),
         ("codex_cli", "visible Codex /goal task body"),
     ),
@@ -591,7 +584,6 @@ def test_new_agent_onboarding_defaults_to_fresh_identity() -> None:
 @pytest.mark.parametrize(
     "agent_type",
     (
-        "ark-managed-agent",
         "codex-app",
         "codex-app-ssh",
         "codex-ide-plugin",

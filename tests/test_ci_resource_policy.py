@@ -69,7 +69,7 @@ def expression(value: str | bool, context: dict) -> str | bool:
     return re.sub(r"\$\{\{(.*?)\}\}", lambda item: str(evaluate(item[1])), value)
 
 
-@pytest.mark.parametrize("name", ["dco", "ark-turn", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
+@pytest.mark.parametrize("name", ["dco", "release-artifacts", "desktop-release-artifacts", "desktop-updater"])
 def test_pr_supersession_is_scoped_to_one_pr_and_never_cancels_publication(name: str) -> None:
     concurrency = workflow(name)["concurrency"]
     first, second = event("pull_request", pr=101), event("pull_request", pr=102)
@@ -332,9 +332,6 @@ def test_required_merge_gate_workflow_is_not_suppressed_by_path_filters() -> Non
     ("desktop-release-artifacts", ["deprecated/dashboard/src/App.tsx"], True),
     ("desktop-updater", ["apps/presentation/dashboard/src/App.tsx"], False),
     ("desktop-updater", ["apps/desktop/loopx-control-plane/src-tauri/src/main.rs"], True),
-    ("ark-turn", ["packages/loopx-ark-turn/src/loopx_ark_turn/adapter.py"], True),
-    ("ark-turn", ["apps/presentation/dashboard/src/App.tsx", "docs/guide.md"], False),
-    ("ark-turn", ["loopx/control_plane/turn_driver/runtime.py", "apps/presentation/dashboard/src/App.tsx"], True),
     ("frontstage-pages", ["docs/guide.md"], True),
     ("frontstage-pages", ["deprecated/dashboard/src/App.tsx"], True),
     ("frontstage-pages", ["loopx/cli.py"], False),
