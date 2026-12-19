@@ -1,3 +1,5 @@
+import { errorHttpStatus } from './errors.js';
+
 /** Pure, conservative interpretation of an ended work turn. */
 export interface AdvanceDecision {
   phase: 'done' | 'blocked' | 'unsure';
@@ -9,8 +11,12 @@ export interface AdvanceDecision {
 }
 const clip = (text: string, length: number) => [...text].slice(0, length).join('');
 export function transientError(code: string | null, text: string): boolean {
-  if (/auth|unauthorized|forbidden|401|403|quota|credit|billing|exhaust|context|token.limit|insufficient|余额|额度|认证|上下文/i.test(`${code ?? ''} ${text}`)) return false;
-  return /\b(?:408|429|5\d\d)\b|overloaded|rate.?limit|Connection error|timed out|ECONNRESET|fetch failed|socket hang up/i.test(text);
+  const status = errorHttpStatus(text, code);
+  if (status !== undefined && status < 500 && status !== 408 && status !== 429) return false;
+  const detail = [code, text].join(' ').replace(/[_-]/g, ' ');
+  if (/\b(?:invalid api key|invalid grant|login required|permission denied|unauthori[sz]ed|forbidden|auth|authentication|authorization|oauth)\b|认证/i.test(detail)) return false;
+  if (/\b(?:quota|credits?|billing|(?:plan|resource) exhausted|(?:usage|weekly|daily) limit|insufficient|token limit|context (?:window|length|limit|too long|exceeded))\b|余额|额度|上下文(?:过长|超限|长度|窗口)/i.test(detail)) return false;
+  return status !== undefined || /overloaded|rate.?limit|Connection error|timed out|ECONNRESET|fetch failed|socket hang up/i.test(text);
 }
 export function parseAdvance(text: string, answer: string): AdvanceDecision {
   const unsure: AdvanceDecision = { phase: 'unsure', line: '' };
