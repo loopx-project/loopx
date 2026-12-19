@@ -1026,6 +1026,10 @@ export const en: Messages = {
   'time.minutesAgo': (n: number) => `${plural(n, 'minute', 'minutes')} ago`,
   'time.hoursAgo': (n: number) => `${plural(n, 'hour', 'hours')} ago`,
   'time.daysAgo': (n: number) => `${plural(n, 'day', 'days')} ago`,
+  'time.soon': 'soon',
+  'time.inMinutes': (n: number) => `in ${plural(n, 'minute', 'minutes')}`,
+  'time.inHours': (n: number) => `in ${plural(n, 'hour', 'hours')}`,
+  'time.inDays': (n: number) => `in ${plural(n, 'day', 'days')}`,
 
   // Terminal sessions to import
   'sessions.untitled': (folder: string) => `Untitled session in ${folder}`,
@@ -3118,11 +3122,12 @@ export const en: Messages = {
   'loopx.vitalAgentTodos': 'Agent tasks',
   'loopx.vitalDone': 'Done',
   'loopx.vitalWaitingOn': 'Waiting on',
-  'loopx.sinceLine': (done: number, decisions: number, blocked: number) => {
+  'loopx.sinceLine': (done: number, decisions: number, blocked: number, results: number) => {
     const parts: string[] = [];
     if (done) parts.push(`${done} newly done`);
     if (decisions) parts.push(`${decisions} new decision${decisions === 1 ? '' : 's'}`);
     if (blocked) parts.push(`${blocked} newly blocked`);
+    if (results) parts.push(`${results} result${results === 1 ? '' : 's'} returned`);
     return `Since you looked: ${parts.join(', ')}`;
   },
   'loopx.objective': 'Objective',
@@ -3699,6 +3704,23 @@ export const en: Messages = {
   'loopx.home.live': 'Default A2UI · Live data',
   'loopx.home.redraw': 'Update view',
   'loopx.home.refresh': 'Refresh',
+  'loopx.pulse.label': 'Long-horizon activity',
+  'loopx.pulse.autoRunning': 'Auto-advance running',
+  'loopx.pulse.autoQueued': 'Auto turn queued',
+  'loopx.pulse.autoTurns': (n: number) => `${n} automatic ${n === 1 ? 'turn' : 'turns'}`,
+  'loopx.pulse.autoTurnsAtLeast': (n: number) => `At least ${n} automatic ${n === 1 ? 'turn' : 'turns'}`,
+  'loopx.pulse.autoIdle': 'No automatic turns yet',
+  'loopx.pulse.noMonitors': 'No scheduled patrols',
+  'loopx.pulse.monitorsUnscheduled': 'Patrol unscheduled',
+  'loopx.pulse.monitorsDue': (n: number) => n === 1 ? 'Patrol due now' : `${n} patrols due`,
+  'loopx.pulse.monitorsDuePartial': (n: number) => n === 1 ? 'At least 1 patrol due' : `At least ${n} patrols due`,
+  'loopx.pulse.monitorsPartial': 'Patrol list incomplete',
+  'loopx.pulse.monitorsPartialHelp': 'Core did not list every patrol in this read; only observed rows are shown here.',
+  'loopx.pulse.openTasks': 'View the full list in Tasks',
+  'loopx.pulse.nextMonitor': (when: string) => `Next patrol ${when}`,
+  'loopx.pulse.allMonitors': (n: number) => `View all ${n} patrols`,
+  'loopx.pulse.addMonitor': 'Add a scheduled patrol',
+  'loopx.pulse.addMonitorPrompt': 'Add a scheduled patrol to this Goal. Check key progress and blockers on a cadence, and stay quiet when nothing material changes.',
   'loopx.home.turn': (n: number) => `Turn ${n}`,
   'loopx.home.remaining': (n: number) => `${n}% budget left`,
   'loopx.home.monitoring': 'Telemetry and surface actions',
@@ -3937,6 +3959,8 @@ export const en: Messages = {
   'loopx.original.autoContinue': 'Auto-continue',
   'loopx.original.autoContinueOn': 'Auto continue on',
   'loopx.original.autoContinueOff': 'Auto continue off',
+  'loopx.original.autoContinueOnShort': 'Auto-continue',
+  'loopx.original.autoContinueOffShort': 'Continuation off',
   'loopx.original.steer': 'Steer turn',
   'loopx.original.waitForImages': 'Send your images when this turn finishes.',
   'loopx.original.pasteUnavailable': 'This conversation only accepts text.',
@@ -4565,6 +4589,7 @@ export const en: Messages = {
   'loopx.handoff.adaptive': 'Use the Goal schedule',
   'loopx.handoff.minimum': (duration: string) => 'Minimum interval of ' + duration,
   'loopx.handoff.earliest': (time: string) => 'Eligible from ' + time,
+  'loopx.handoff.nextWakePrefix': 'Next',
   'loopx.handoff.cadenceError': 'Unable to verify the Goal schedule. Try again.',
   'loopx.handoff.activationError': 'The source is off. Resume the handoff to verify managed continuation.',
   'loopx.handoff.preparationError': 'Could not prepare the managed workspace or verify continuation. Check the Goal repository and retry.',
@@ -5596,6 +5621,11 @@ export const en: Messages = {
   'a2ui.synth.openWorkPartial': (shown: number, total: number) => `Open work · ${shown} of ${total} listed`,
   'a2ui.synth.monitors': 'Monitors',
   'loopx.cadence.title': 'Automatic execution interval',
+  'loopx.cadence.presets': 'Quick intervals',
+  'loopx.cadence.presetMinutes': (n: number) => `${n} min`,
+  'loopx.cadence.presetHours': (n: number) => `${n} hr`,
+  'loopx.cadence.unlimited': 'No limit',
+  'loopx.cadence.about': 'About this interval',
   'loopx.cadence.boundary': 'Applies separately to each agent. Managed Turns check before starting; other hosts receive scheduling recommendations only. Creates no schedule or next-run promise; manual runs and stricter agent rules remain unchanged.',
   'loopx.cadence.absent': 'No Goal interval is configured.',
   'loopx.cadence.zero': 'The Goal interval is explicitly 0 (no limit).',

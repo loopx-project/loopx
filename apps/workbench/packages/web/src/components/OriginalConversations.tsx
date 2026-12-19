@@ -44,6 +44,7 @@ import {
   type ManagerTurn,
 } from '../loopx/manager';
 import { getLoopxHostId } from '../loopx/host-url';
+import { formatWakeLabel } from '../loopx/next-wake';
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
@@ -120,6 +121,13 @@ type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps
   steered: SteeringUpdate[];
 };
 
+export function ContinuationStateLabel({ on }: { on: boolean }) {
+  return <>
+    <span className="original-managed-state-long">{t(on ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')}</span>
+    <span className="original-managed-state-short">{t(on ? 'loopx.original.autoContinueOnShort' : 'loopx.original.autoContinueOffShort')}</span>
+  </>;
+}
+
 export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff, compact }: {
   checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean; compact?: boolean;
 }) {
@@ -180,7 +188,8 @@ export function continuationNotice(
   if (!check) return null;
   const note = (text: string, retry = false) => ({ text, retry });
   if (check.state === 'scheduled' && check.nextAt && check.nextAt > now) {
-    return note(t('loopx.handoff.earliest', formatDateTime(new Date(check.nextAt).toISOString())));
+    const wake = formatWakeLabel(check.nextAt, now) ?? formatDateTime(new Date(check.nextAt).toISOString());
+    return note(wake);
   }
   const age = check.checkedAt ? now - check.checkedAt : 0;
   if (check.state === 'workspace_required') return age < 120_000
@@ -1037,6 +1046,8 @@ function AgentConversations({
   const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId);
   const notice = !activeTurn && control?.continueGoal
     ? continuationNotice(control.continuation, Date.now(), history) : null;
+  const nextWakeCompact = !!notice && control?.continuation?.state === 'scheduled'
+    && !!control.continuation.nextAt && control.continuation.nextAt > Date.now();
   const lastMessageAt = history?.at(-1)?.createdAt;
   const latestError = history?.reduce<ManagerMessage | undefined>((latest, message) =>
     message.role === 'error' ? message : latest, undefined);
@@ -1055,7 +1066,7 @@ function AgentConversations({
   ) : (
     <button
       type="button"
-      className="primary original-managed-advance"
+      className="ghost original-managed-advance"
       data-managed-advance="true"
       disabled={controlBusy || !control.available}
       onClick={() => void handleAdvanceTurn()}
@@ -1069,8 +1080,9 @@ function AgentConversations({
   );
   // The live continuation owns its next eligible time. Older Cores may only report a cadence.
   const showCadenceTime = !activeTurn && (!control || (control.continueGoal && !control.continuation));
-  const statusNote = notice && <div className="original-continuation-note" role="status">
-    <span>{notice.text}</span>
+  const statusNote = notice && <div className="original-continuation-note" role="status"
+    aria-label={nextWakeCompact ? `${t('loopx.handoff.nextWakePrefix')} ${notice.text}` : undefined}>
+    <span data-next-prefix={nextWakeCompact ? t('loopx.handoff.nextWakePrefix') : undefined}>{notice.text}</span>
     {canManage && notice.retry && <button type="button" className="ghost" disabled={controlBusy}
       onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
@@ -1094,11 +1106,14 @@ function AgentConversations({
     <div className="original-managed-bar">
       <div className="original-managed-summary">
         <span className="wb-managed-chip" aria-hidden="true">∞</span>
-        <div className="original-managed-copy">
-          <strong>{activeTurn ? t('status.running') : control
-            ? t(control.continueGoal ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')
-            : t('loopx.handoff.managed')}</strong>
-          {statusNote}
+        <div className={'original-managed-copy' + (nextWakeCompact ? ' has-next-wake' : '')}>
+          <div className="original-managed-headline">
+            <strong>{activeTurn ? t('status.running') : control
+              ? <ContinuationStateLabel on={control.continueGoal} />
+              : t('loopx.handoff.managed')}</strong>
+            {nextWakeCompact && statusNote}
+          </div>
+          {!nextWakeCompact && statusNote}
           {sourceTools}
         </div>
       </div>
@@ -1107,15 +1122,18 @@ function AgentConversations({
     <div className="original-managed-bar" data-managed-controls="true">
       <div className="original-managed-summary">
         <span className="wb-managed-chip" aria-hidden="true">∞</span>
-        <div className="original-managed-copy">
-          <strong>{activeTurn ? t('status.running')
-            : t(control.continueGoal ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')}</strong>
-          {statusNote ?? (control.replyRoutes.length > 0 ? <span className="original-route-tags" data-managed-routes="true">
+        <div className={'original-managed-copy' + (nextWakeCompact ? ' has-next-wake' : '')}>
+          <div className="original-managed-headline">
+            <strong>{activeTurn ? t('status.running')
+              : <ContinuationStateLabel on={control.continueGoal} />}</strong>
+            {nextWakeCompact && statusNote}
+          </div>
+          {!nextWakeCompact && (statusNote ?? (control.replyRoutes.length > 0 ? <span className="original-route-tags" data-managed-routes="true">
             {control.replyRoutes.map(route => (
               <span key={route} className="original-route-tag">{route}</span>
             ))}
           </span> : !activeTurn && !control.available && control.reason
-            ? <span className="original-control-reason">{control.reason}</span> : null)}
+            ? <span className="original-control-reason">{control.reason}</span> : null))}
           {sourceTools}
         </div>
       </div>
