@@ -80,6 +80,7 @@ import { AppearancePanel } from './components/AppearancePanel';
 import { ActionSheet, type SheetTarget } from './components/ActionSheet';
 import { ArchivePanel } from './components/ArchivePanel';
 import { Composer, prefillComposerDraft, replaceAutomaticComposerReference, useDraftKeys, type DraftNote } from './components/Composer';
+import type { DraftSendIdentity } from './drafts';
 import { quoteMarkdown } from './clipboard';
 import { HandToAssistant, type MessageSnapshot } from './components/MessageActions';
 import { pendingThreadReference, type ContextReference } from './context-references';
@@ -1020,7 +1021,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // The passage a side chat was opened for, if one is open.
   const [sideAsk, setSideAsk] = useState<{ text: string; nonce: number; source?: Thread } | null>(null);
   // A message waiting for the user to confirm sending into a session the terminal also used.
-  const [pendingSend, setPendingSend] = useState<{ text: string; images: PreparedImage[]; videos?: PreparedVideo[]; mentions?: AgentMention[]; references: string[]; resolve: () => void; reject: (e: unknown) => void } | null>(null);
+  const [pendingSend, setPendingSend] = useState<{ text: string; images: PreparedImage[]; videos?: PreparedVideo[]; mentions?: AgentMention[]; references: string[]; mode?: 'send' | 'queue' | 'steer'; resolve: () => void; reject: (e: unknown) => void } | null>(null);
   const [pageHidden, setPageHidden] = useState(() => document.hidden);
   const baseTitle = useRef(document.title);
 
@@ -2830,7 +2831,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     }
   };
   const loopComposer = selected ? isLoopxRow(selected) : draftMain && !draftTeam;
-  const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
+  const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = [], mode?: 'send' | 'queue' | 'steer') => {
     setError(null);
     const id = selectedId;
     const created = (threadId: string) => {
@@ -2858,7 +2859,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         api, selectedId, selected, running, events, draftTeam, draftAgent, draftCwd, draftScratch, draftPermission, draftWorkMode,
         draftModel, draftEffort, draftSpeed, draftSectionId, draftWorktree, draftWriting, hasWorktreeOffer: Boolean(offer),
         draftCollaboration: !loopComposer && draftCollaboration, collaborationDirectories, startingDefaults, memberPermission,
-        text, images, isNewThread, mentions, videos, references, teamAttachmentsError: t('teams.attachments'),
+        text, images, isNewThread, mentions, videos, references, mode, teamAttachmentsError: t('teams.attachments'),
         setThreads, setSelectedId, setView, setDraftWriting, setDraftSectionId, setDraftWorktree, setDraftTeam,
         pinnedThreadIds, shownThread, stickToBottom, optimistic, pendingCreations, refreshThreads: () => { void refreshThreads(); },
         onCreated: created,
@@ -2875,14 +2876,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     }
   };
 
-  const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = []) => {
+  const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = [], _identity?: DraftSendIdentity, mode?: 'send' | 'queue' | 'steer') => {
     // The terminal wrote to this session after the hub last did. Both sides writing the same session
     // interleaves turns, so ask before joining in again.
     // The composer keeps the draft and its pictures until this settles, so backing out loses nothing.
     if (selectedId && selected?.terminalActivity) {
-      return new Promise<void>((resolve, reject) => setPendingSend({ text, images, videos, mentions, references, resolve, reject }));
+      return new Promise<void>((resolve, reject) => setPendingSend({ text, images, videos, mentions, references, mode, resolve, reject }));
     }
-    await performSend(text, images, true, mentions, videos, onCreated, references);
+    await performSend(text, images, true, mentions, videos, onCreated, references, mode);
   };
 
   // Stopping means stopping: messages that were waiting are not sent. Their text goes back in the box.
@@ -5880,7 +5881,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           onConfirm={() => {
             const p = pendingSend;
             setPendingSend(null);
-            performSend(p.text, p.images, false, p.mentions, p.videos, undefined, p.references).then(p.resolve, p.reject);
+            performSend(p.text, p.images, false, p.mentions, p.videos, undefined, p.references, p.mode).then(p.resolve, p.reject);
           }}
         />
       )}

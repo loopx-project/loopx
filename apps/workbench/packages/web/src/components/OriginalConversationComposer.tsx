@@ -20,7 +20,7 @@ import {
 import { loopxApiPath } from '../loopx/host-url';
 
 export const SWAP_QUEUE_STEER_KEY = 'loopx.original.swapQueueSteer';
-const SWAP_QUEUE_STEER_EVENT = 'loopx:original-swap-queue-steer';
+export const SWAP_QUEUE_STEER_EVENT = 'loopx:original-swap-queue-steer';
 
 export type ComposerSubmitMode = 'send' | 'queue' | 'steer';
 type Attempt = {
@@ -74,7 +74,7 @@ export function clipboardImageFiles(
   }
 }
 
-function readSwapQueueSteer(): boolean {
+export function readSwapQueueSteer(): boolean {
   try {
     return typeof localStorage !== 'undefined' && localStorage.getItem(SWAP_QUEUE_STEER_KEY) === '1';
   } catch {
@@ -82,7 +82,7 @@ function readSwapQueueSteer(): boolean {
   }
 }
 
-function writeSwapQueueSteer(swapped: boolean): void {
+export function writeSwapQueueSteer(swapped: boolean): void {
   try {
     if (typeof localStorage !== 'undefined') {
       if (swapped) localStorage.setItem(SWAP_QUEUE_STEER_KEY, '1');
