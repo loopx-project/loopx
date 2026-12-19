@@ -7,7 +7,7 @@ import {compactPythonWhitespace, stripPythonWhitespace, normalizeTodoAgent} from
 import {legacyTodoPriority} from "./priority.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {normalizeTodoNoFollowup} from "./completion_state.ts";
-import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "./resume_condition.ts";
+import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, todoResumeWhenMatchesWireGrammar} from "./resume_condition.ts";
 import {normalizeTodoDecisionScope} from "./decision_metadata.ts";
 import {normalizeTodoCapabilities, normalizeTodoRepository} from "./work_requirements.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
@@ -95,9 +95,6 @@ export function readExcludedAgents(value: unknown): string[] {
   return [...new Set(values.map(readAgent).filter((v): v is string => v !== null))].sort(authorityUnicodeCompare);
 }
 export const readNoFollowup = (value: unknown): boolean | null => normalizeTodoNoFollowup(typeof value === "boolean" ? value : text(value || ""));
-const RESUME_WHEN_WIRE_PATTERN = new RegExp(
-  COORDINATION_STATE_CONTRACT.todo_resume_grammar.resume_when_pattern,
-);
 export function readResume(value: unknown): string | null {
   const candidate = compactPythonWhitespace(scalarText(value));
   const known = normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, resume_when: candidate});
@@ -106,7 +103,7 @@ export function readResume(value: unknown): string | null {
   // Quota and status treat any persisted wire resume_when as a gate until
   // resume_ready. Keep historical tokens that match the contract grammar,
   // including `#`, `/`, and targets longer than the old 96-character fallback.
-  return !lowered.startsWith("resume_at:") && RESUME_WHEN_WIRE_PATTERN.test(lowered) ? lowered : null;
+  return todoResumeWhenMatchesWireGrammar(lowered) ? lowered : null;
 }
 
 export function readScope(value: unknown): JsonObject | null {
