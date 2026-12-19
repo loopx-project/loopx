@@ -88,7 +88,14 @@ new="$(git rev-parse --short "$revision")"
 app_path=''
 if git cat-file -e "$revision:apps/workbench/package.json" 2>/dev/null; then
   if git cat-file -e "$revision:loopx/control_plane" 2>/dev/null; then
-    set -- "$revision" -- apps/workbench loopx/control_plane
+    if git cat-file -e "$revision:packages/loopx-lark" 2>/dev/null; then
+      set -- "$revision" -- apps/workbench loopx/control_plane packages/loopx-lark
+    else
+      set -- "$revision" -- apps/workbench loopx/control_plane
+    fi
+    app_path=/apps/workbench
+  elif git cat-file -e "$revision:packages/loopx-lark" 2>/dev/null; then
+    set -- "$revision" -- apps/workbench packages/loopx-lark
     app_path=/apps/workbench
   else
     set -- "$revision:apps/workbench"
