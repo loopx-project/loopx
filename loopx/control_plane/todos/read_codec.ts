@@ -95,12 +95,18 @@ export function readExcludedAgents(value: unknown): string[] {
   return [...new Set(values.map(readAgent).filter((v): v is string => v !== null))].sort(authorityUnicodeCompare);
 }
 export const readNoFollowup = (value: unknown): boolean | null => normalizeTodoNoFollowup(typeof value === "boolean" ? value : text(value || ""));
+const RESUME_WHEN_WIRE_PATTERN = new RegExp(
+  COORDINATION_STATE_CONTRACT.todo_resume_grammar.resume_when_pattern,
+);
 export function readResume(value: unknown): string | null {
   const candidate = compactPythonWhitespace(scalarText(value));
   const known = normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, resume_when: candidate});
   if (known) return known;
   const lowered = candidate.toLowerCase();
-  return !lowered.startsWith("resume_at:") && /^[a-z][a-z0-9_-]{0,31}(?::[a-z0-9_.:@-]{1,96})?$/.test(lowered) ? lowered : null;
+  // Quota and status treat any persisted wire resume_when as a gate until
+  // resume_ready. Keep historical tokens that match the contract grammar,
+  // including `#`, `/`, and targets longer than the old 96-character fallback.
+  return !lowered.startsWith("resume_at:") && RESUME_WHEN_WIRE_PATTERN.test(lowered) ? lowered : null;
 }
 
 export function readScope(value: unknown): JsonObject | null {
