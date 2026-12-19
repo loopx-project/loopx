@@ -19,9 +19,9 @@ from .support_control_registry import (
     resolve_heartbeat_active_state,
 )
 from .support_control_supervisor_registration import (
-    AddFormat,
-    SUPERVISOR_CONTROL_COMMANDS,
-    register_supervisor_control_commands,
+    AddFormat as AddFormat,
+    SUPERVISOR_CONTROL_COMMANDS as SUPERVISOR_CONTROL_COMMANDS,
+    register_supervisor_control_commands as register_supervisor_control_commands,
 )
 
 
