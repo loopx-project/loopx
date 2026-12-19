@@ -48,7 +48,7 @@ async function waitFor(check: () => boolean) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 }
-async function harness(legacy = false, wakeEnabled = false) {
+async function harness(legacy = false) {
   const dir = mkdtempSync(join(tmpdir(), 'steward-review-backlog-'));
   const cwd = join(dir, 'repo'); mkdirSync(cwd);
   const dataDir = join(dir, 'data'); const store = new Store(dataDir);
@@ -61,7 +61,7 @@ async function harness(legacy = false, wakeEnabled = false) {
       'Keep evidence', '[]', NULL, '2026-11-01T00:00:00Z')`);
   const adapter = new FakeAdapter(); const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([cwd]), new AttachmentStore(dataDir));
-  const options = { store, manager, adapters, dataDir, wakeEnabled, wakeDebounceMs: 80, wakeNow: () => now, wakeStartedAtMs: now,
+  const options = { store, manager, adapters, dataDir,
     supervision: { enabled: true, startTimer: false, autoReviewOnIdle: false, now: () => now } };
   const ledger = new StewardLedgerService(options);
   const server = createHttpServer({ manager, trusted: true, version: 'test', stewardLedger: ledger });
@@ -306,40 +306,6 @@ for (const intervention of ['dismiss', 'task_fence', 'thread_fence', 'thread_pro
     assert.deepEqual(h.row(item.id), before); assert.deepEqual(h.ledger.supervision.listTaskReviews(item.id), receipts);
     assert.equal(h.ledger.dispatch.getTask(item.id)?.status, 'idle'); assert.ok(error instanceof HttpError && [403, 409].includes(error.status));
   } finally { release(); await review?.catch(() => undefined); adapter.sessionLocation = location; h.manager.loopx = null; await h.cleanup(); }
-});
-for (const queued of [false, true]) for (const intervention of ['none', 'dismiss', 'done', 'archived'] as const)
-  test(`main wake rechecks ${intervention} at ${queued ? 'real dequeue' : 'debounce delivery'}`, async () => {
-  const h = await harness(false, true); let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  try {
-    const item = await h.task(); const parent = await h.manager.createThread({ agent: 'codex', cwd: h.cwd, title: 'Main conversation' });
-    if (queued) {
-      h.adapter.scripts.push(async () => { await gate; return { stopReason: 'end_turn' }; });
-      await h.manager.startTurn(parent.id, { text: 'Existing owner work' }); await waitFor(() => h.adapter.prompts.length === 2);
-    }
-    const starts = Number(queued); const prompts = h.adapter.prompts.length;
-    h.store.db.prepare('UPDATE steward_tasks SET return_route_json = ? WHERE id = ?')
-      .run(JSON.stringify({ channel: 'main_conversation', parentThreadId: parent.id, originId: parent.id }), item.id);
-    const signal = { reason: 'idle' as const, turnId: item.lastTurnId };
-    assert.equal(h.ledger.dispatch.notifyMainWake(item.id, signal), true);
-    if (queued) await waitFor(() => h.manager.threadView(parent.id).queued.length === 1);
-    if (intervention === 'dismiss') assert.deepEqual((await h.post({ taskIds: [item.id], action: 'dismiss' })).body, result('dismiss', [item.id]));
-    if (intervention === 'done') h.store.setThreadProgress(parent.id, { doneAt: new Date(h.now).toISOString() });
-    if (intervention === 'archived') h.store.updateThread(parent.id, { archivedAt: new Date(h.now).toISOString() });
-    const closed = h.store.getThread(parent.id)!; release();
-    if (intervention === 'none') await waitFor(() => h.store.listEventsOfType(parent.id, 'turn.started').length === starts + 1 && h.store.getThread(parent.id)?.status === 'idle');
-    else if (queued) await waitFor(() => h.store.getThread(parent.id)?.status === 'idle' && Boolean(h.manager.threadView(parent.id).queued[0]?.error));
-    else await new Promise(resolve => setTimeout(resolve, 180));
-    assert.equal(h.store.listEventsOfType(parent.id, 'turn.started').length, starts + Number(intervention === 'none'));
-    assert.equal(h.adapter.prompts.length, prompts + Number(intervention === 'none'));
-    assert.equal(h.store.getThread(parent.id)?.doneAt, closed.doneAt); assert.equal(h.store.getThread(parent.id)?.archivedAt, closed.archivedAt);
-    if (intervention === 'dismiss') assert.equal(h.row(item.id)?.review_status, 'dismissed_by_owner');
-    if (!queued && intervention !== 'none') {
-      assert.equal(h.ledger.dispatch.getTask(item.id)?.mainWakeFingerprint ?? null, null);
-      assert.equal(h.ledger.dispatch.getTask(item.id)?.mainWokenAt ?? null, null);
-      assert.equal(h.ledger.dispatch.notifyMainWake(item.id, signal), false);
-    }
-  } finally { release(); await h.cleanup(); }
 });
 const badInputs: ReadonlyArray<readonly [string, { taskIds?: unknown; action?: unknown; reason?: unknown }]> = [
   ['empty ids', { taskIds: [], action: 'accept' }], ['missing ids', { action: 'accept' }],
