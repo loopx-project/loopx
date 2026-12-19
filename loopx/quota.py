@@ -1383,7 +1383,7 @@ def spend_quota_slot(
         )
     except StaleCanonicalQuotaSourceError:
         # Preview has not entered the debit writer. A later exception cannot make that claim.
-        return _spend_slot_reply(
+        reply = _spend_slot_reply(
             ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref, identity=identity,
             error_code=StaleCanonicalQuotaSourceError.code,
             reason="The canonical source changed during the spend preview.",
@@ -1393,8 +1393,10 @@ def spend_quota_slot(
                 if identity is not None and execute
                 else "Repeat the preview with fresh status and the original request parameters."
             ),
-            **({"effect_ref": normalized_effect_ref} if normalized_effect_ref else {}),
         )
+        if normalized_effect_ref:
+            reply["effect_ref"] = normalized_effect_ref
+        return reply
     from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
     from .control_plane.quota.spend_commit import (
         verify_committed_quota_spend_from_preview,
