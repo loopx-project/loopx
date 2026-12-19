@@ -8,10 +8,12 @@ import logging
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import stat
 
+from .context_delivery_continuity_refs import (
+    extract_continuity_cross_refs as _extract_continuity_cross_refs,
+)
 from .context_delivery_retention_checkpoint import (
     RETENTION_PROTECTED_CACHE_NAME as RETENTION_PROTECTED_CACHE_NAME,
     _ProtectedWitnessEntry as _ProtectedWitnessEntry,
@@ -434,80 +436,6 @@ class _PrecollectedContinuity:
     per_session_refs: Mapping[Path, tuple[frozenset[str], frozenset[str]]]
 
 
-def _extract_continuity_cross_refs(
-    value: object,
-    *,
-    abs_root: Path,
-    resolved_root: Path,
-    own_session: Path | None,
-) -> tuple[set[str], set[str], dict[str, set[str]]]:
-    """Extract top-level/manager names, global digests, and cross-session child names from continuity JSON."""
-    top_names: set[str] = set()
-    digests: set[str] = set()
-    by_session: dict[str, set[str]] = {}
-    own_bases = _resolved_variants(own_session) if own_session is not None else ()
-    stack: list[object] = [value]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, Mapping):
-            stack.extend(current.values())
-        elif isinstance(current, (list, tuple)):
-            stack.extend(current)
-        elif isinstance(current, str):
-            text = current.strip()
-            if not text:
-                continue
-            if (m_direct := _SESSION_HEX64_TOKEN_RE.search(text)) is not None:
-                digests.add(m_direct.group(1).lower())
-                continue
-            tokens = [text]
-            if any(sep in text for sep in (" ", "\t", "\n")):
-                try:
-                    tokens = shlex.split(text)
-                except ValueError:
-                    tokens = text.split()
-            for tok in tokens:
-                if (m_tok := _SESSION_HEX64_TOKEN_RE.search(tok)) is not None:
-                    digests.add(m_tok.group(1).lower())
-                    continue
-                expanded = _expand_user_safe(tok)
-                if expanded is None:
-                    continue
-                candidates = [expanded]
-                try:
-                    candidates.append(expanded.resolve(strict=False))
-                except (OSError, RuntimeError, ValueError):
-                    pass
-                for cand in candidates:
-                    if own_session is not None:
-                        for base in own_bases:
-                            try:
-                                rel_own = cand.relative_to(base)
-                            except ValueError:
-                                continue
-                            if rel_own.parts and _matching_session_child_prefix(rel_own.parts[0]) is not None:
-                                by_session.setdefault(own_session.name, set()).add(rel_own.parts[0])
-                    for root_base in (resolved_root, abs_root):
-                        try:
-                            rel_root = cand.relative_to(root_base)
-                        except ValueError:
-                            continue
-                        if not rel_root.parts:
-                            continue
-                        head = rel_root.parts[0]
-                        if _matching_ephemeral_prefix(head) is not None or any(
-                            head.startswith(p) for p in AUXILIARY_TOP_LEVEL_PREFIXES
-                        ):
-                            top_names.add(head)
-                        elif (
-                            len(rel_root.parts) >= 2
-                            and _is_bare_sha256(head)
-                            and _matching_session_child_prefix(rel_root.parts[1]) is not None
-                        ):
-                            by_session.setdefault(head, set()).add(rel_root.parts[1])
-    return top_names, digests, by_session
-
-
 def collect_sweep_continuity_state(
     non_ephemeral_dirs: list[Path], *, uid: int | None, abs_root: Path, resolved_root: Path,
     max_scan_bytes: int, read_json: _JsonObjectReader = _read_regular_json_object,
@@ -517,11 +445,13 @@ def collect_sweep_continuity_state(
     extra_top_refs: set[str] = set()
     extra_digests: set[str] = set()
     dir_by_name = {d.name: d for d in non_ephemeral_dirs}
+    shared_token_cache: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {}
 
     def _on_dir_json(subdir: Path, parsed: dict[str, object]) -> None:
         own_sess = subdir if _is_bare_sha256(subdir.name) else None
         t_names, c_digests, by_sess = _extract_continuity_cross_refs(
             parsed, abs_root=abs_root, resolved_root=resolved_root, own_session=own_sess,
+            token_cache=shared_token_cache,
         )
         extra_top_refs.update(t_names)
         extra_digests.update(c_digests)
