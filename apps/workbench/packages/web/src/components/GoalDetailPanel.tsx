@@ -5,10 +5,11 @@ import { createPortal } from 'react-dom';
 import type { GoalSurfaceChangedEvent } from '../a2ui/goal-surface';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
-import type { GoalSection } from '../loopx/goal-navigation';
+import { goalConversations, type GoalSection } from '../loopx/goal-navigation';
 import { goalDisplayTitle, goalStatusInfo, goalTodoProgress, hasMeaningfulGoalProgress, isPlaceholderGoalText } from '../loopx/goal-summary';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import { DockPanel } from './DockPanel';
+import { GoalAcceptCloseButton, reviewGoalThreadIds } from './GoalAcceptClose';
 import type { GoalConversationActions } from './GoalConversationsList';
 import { GoalDetails } from './GoalDetails';
 import { GoalLifecycle } from './GoalLifecycle';
@@ -43,6 +44,7 @@ export interface GoalDetailPanelProps extends GoalConversationActions, GoalDispa
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
   onOpenManagedSession?: () => void;
+  onMarkThreadsDone?: (threadIds: readonly string[]) => Promise<void>;
   onChanged: () => void;
 }
 
@@ -81,6 +83,7 @@ export function GoalDetailPanel({
   onBrowseFiles,
   onOpenConversation,
   onOpenManagedSession,
+  onMarkThreadsDone,
   onChanged,
 }: GoalDetailPanelProps) {
   const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
@@ -132,6 +135,7 @@ export function GoalDetailPanel({
 
   const statusBadge = goalStatusInfo({ missing, goal, attention });
   const progress = goalTodoProgress(null, attention);
+  const reviewThreadIds = reviewGoalThreadIds(goalConversations(goalId, threads));
   const handleChanged = () => {
     setLocalRevision((value) => value + 1);
     onChanged();
@@ -181,8 +185,24 @@ export function GoalDetailPanel({
                 {t('loopx.original.openManaged')}
               </button>
             ) : null}
+            {goal && goal.activationState === 'active' && !missing && (
+              <GoalAcceptCloseButton
+                token={token}
+                goal={goal}
+                reviewThreadIds={reviewThreadIds}
+                onMarkThreadsDone={onMarkThreadsDone}
+                onChanged={handleChanged}
+              />
+            )}
             {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
-              <GoalLifecycle token={token} goal={goal} onChanged={handleChanged} placement="below" />
+              <GoalLifecycle
+                token={token}
+                goal={goal}
+                reviewThreadIds={reviewThreadIds}
+                onMarkThreadsDone={onMarkThreadsDone}
+                onChanged={handleChanged}
+                placement="below"
+              />
             )}
             <button
               type="button"
@@ -251,6 +271,8 @@ export function GoalDetailPanel({
                 goalTurns={goalTurns}
                 section={section ?? (!missing && !reportId ? 'overview' : null)}
                 reportId={reportId}
+                hideAcceptClose={Boolean(goal && goal.activationState === 'active' && !missing)}
+                onMarkThreadsDone={onMarkThreadsDone}
                 onChanged={handleChanged}
                 compactOverview={{
                   hideStatus: Boolean(statusBadge),

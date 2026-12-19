@@ -3227,6 +3227,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     const machine = threadMachine(machineSources, id);
     updateMachineThread(machine, await threadApi(id).updateThread(id, patch));
   };
+  const markGoalThreadsDone = async (threadIds: readonly string[]) => {
+    const failures: string[] = [];
+    for (const id of threadIds) {
+      try {
+        await patchBoardThread(id, { done: true });
+      } catch (cause) {
+        failures.push(cause instanceof Error && cause.message.trim() ? cause.message : String(cause));
+      }
+    }
+    if (failures.length > 0) throw new Error(failures[0]);
+  };
   const openBoardThread = (id: string) => {
     const machine = threadMachine(machineSources, id);
     if (machine === hostId) pick(id);
@@ -4461,7 +4472,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       onViewAll={(section, returnToPreview = true) => setOverviewDetail({ api, threadId: selected.id, section, returnToPreview })}
       api={api} threadId={selected.id} updatedAt={selected.updatedAt} active={selected.status === 'running'}
       team={overviewTeam} agents={agents} plan={topPlan} roots={threadRoots}
-      goal={selected.loopxInfo && !api.demo ? <LoopxGoalGroup token={token} thread={selected} goal={loopxStatus?.goals.find(goal => goal.goalId === selected.loopxInfo?.goalId)} attention={loopxStatus?.attention.find(item => item.goalId === selected.loopxInfo?.goalId)} onChanged={goalsChanged} ownerView={ownerView} goalCaps={goalCaps} onActivateUncertain={text => setErrorState({ text, thread: selected.id })} detailOpen={activeGoalPanel?.threadId === selected.id && activeGoalPanel.goalId === selected.loopxInfo.goalId} onOpenDetail={() => {
+      goal={selected.loopxInfo && !api.demo ? <LoopxGoalGroup token={token} thread={selected} goal={loopxStatus?.goals.find(goal => goal.goalId === selected.loopxInfo?.goalId)} attention={loopxStatus?.attention.find(item => item.goalId === selected.loopxInfo?.goalId)} onChanged={goalsChanged} onMarkThreadsDone={readOnlySession ? undefined : markGoalThreadsDone} ownerView={ownerView} goalCaps={goalCaps} onActivateUncertain={text => setErrorState({ text, thread: selected.id })} detailOpen={activeGoalPanel?.threadId === selected.id && activeGoalPanel.goalId === selected.loopxInfo.goalId} onOpenDetail={() => {
         if (!persistent) close();
         toggleGoalPanel({ threadId: selected.id, goalId: selected.loopxInfo!.goalId });
       }} /> : undefined}
@@ -5185,7 +5196,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                     section={goalRequest?.section ?? null}
                     agents={sidebarAgents} onNewConversation={newConversation(readerGoal)}
                     onSelectConversation={thread => openGoalBoundThread(readerGoalId, thread)}
-                    directReader readOnlySession={readOnlySession} headerSlot={goalTools} onRenameGoal={openRenameGoal} onChanged={goalsChanged} goalTurns={goalTurns}
+                    directReader readOnlySession={readOnlySession} headerSlot={goalTools} onRenameGoal={openRenameGoal} onChanged={goalsChanged} onMarkThreadsDone={readOnlySession ? undefined : markGoalThreadsDone} goalTurns={goalTurns}
                     onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}
@@ -5445,6 +5456,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             onOpenSubagent={openSubagentPeek}
             onFocusCurrentThread={focusCurrentThread}
             onOpenGoal={(gid) => openGoal(gid)}
+            readOnlySession={readOnlySession}
+            onMarkThreadsDone={readOnlySession ? undefined : markGoalThreadsDone}
             onChanged={goalsChanged}
           />
           </>
@@ -5908,6 +5921,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   }
                 : undefined
             }
+            onMarkThreadsDone={readOnlySession ? undefined : markGoalThreadsDone}
             onChanged={goalsChanged}
           />
           </GoalItemActions.Provider>

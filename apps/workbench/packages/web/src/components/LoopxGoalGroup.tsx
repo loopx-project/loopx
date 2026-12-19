@@ -13,6 +13,7 @@ import type { LoopxAttention, LoopxGoal } from '../loopx/status';
 import type { Thread } from '../api';
 import { t } from '../i18n';
 import { Dialog } from './Dialog';
+import { reviewGoalThreadIds } from './GoalAcceptClose';
 import { GoalLifecycle } from './GoalLifecycle';
 import { IconCrab, IconPanelRight } from './icons';
 
@@ -33,6 +34,7 @@ export function LoopxGoalGroup({
   ownerView = false,
   goalCaps,
   onActivateUncertain,
+  onMarkThreadsDone,
 }: {
   token: string | undefined;
   thread: Thread;
@@ -49,6 +51,7 @@ export function LoopxGoalGroup({
   goalCaps?: readonly GoalAgentCapability[];
   /** Optional hook to surface uncertain managed launch activation in the conversation banner. */
   onActivateUncertain?: (message: string) => void;
+  onMarkThreadsDone?: (threadIds: readonly string[]) => Promise<void>;
 }) {
   const info = thread.loopxInfo;
   const binding = goalOf(thread);
@@ -192,7 +195,13 @@ export function LoopxGoalGroup({
             {activateError && !confirmReviewed && <p className="loopx-group-note goal-failure" role="alert">{activateError}</p>}
             <div className="overview-goal-actions loopx-card-actions">
               {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
-                <GoalLifecycle token={token} goal={goal} onChanged={changed} />
+                <GoalLifecycle
+                  token={token}
+                  goal={goal}
+                  reviewThreadIds={reviewGoalThreadIds([thread])}
+                  onMarkThreadsDone={onMarkThreadsDone}
+                  onChanged={changed}
+                />
               )}
               {upgrade && (
                 <button

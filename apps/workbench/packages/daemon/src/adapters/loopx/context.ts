@@ -45,6 +45,9 @@ export function goalContextBlock(
   ];
   if (state) {
     lines.push(`状态：${state.status}${state.waitingOn ? `，等待 ${state.waitingOn}` : ''}`);
+    if (state.activation === 'stopped') {
+      lines.push('激活状态：已停止/结项');
+    }
     if (state.summary) lines.push(`下一步建议：${state.summary}`);
     lines.push(...todoLines('Agent 待办', state.agentTodos), ...todoLines('用户待办', state.userTodos));
   } else {
@@ -74,7 +77,9 @@ export function goalContextBlock(
     }
   }
   lines.push(
-    'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',
+    state?.activation === 'stopped'
+      ? 'Goal 当前已停止。除非用户明确要求恢复，否则不要继续推进、不要重复催用户验收或输出 [进度] 待验收。'
+      : 'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。用户已确认验收时，不要重复催验或重复输出 [进度] 待验收，提示用户在 Goal 页或对话底部点击「验收结项」即可。',
     '</loopx-context>',
     '',
   );

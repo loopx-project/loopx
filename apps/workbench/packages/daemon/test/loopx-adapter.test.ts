@@ -128,6 +128,13 @@ test('the Goal context names the boundary and says so when the state could not b
     if (permission === 'full_access') assert.match(context, /完全访问（无沙箱）/);
   }
   assert.match(withState, /- first/);
+  assert.match(withState, /不要重复催验或重复输出 \[进度\] 待验收/);
+  assert.match(withState, /验收结项/);
+  const stoppedState = { ...projectGoalState(payload(), 'g1'), activation: 'stopped' };
+  const withStopped = goalContextBlock(binding, stoppedState);
+  assert.match(withStopped, /激活状态：已停止\/结项/);
+  assert.match(withStopped, /除非用户明确要求恢复/);
+  assert.doesNotMatch(withStopped, /验收结项/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
   assert.match(without, /读不到（loopx_unavailable）/);
   assert.doesNotMatch(without, /Agent 待办/);

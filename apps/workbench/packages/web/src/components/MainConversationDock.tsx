@@ -31,6 +31,7 @@ import {
   type EscalationApprovalCardData,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
+import { GoalAcceptCloseButton } from './GoalAcceptClose';
 import { AgentMark, IconChevron, IconClose } from './icons';
 import { clockLabel } from '../timeline';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
@@ -67,6 +68,8 @@ export interface MainConversationDockProps {
   onOpenSubagent?: (entry: import('../loopx/goal-dispatch-activity').DispatchedAgentEntry) => void;
   onFocusCurrentThread?: (turnId?: string | null) => void;
   onOpenGoal?: (goalId: string) => void;
+  readOnlySession?: boolean;
+  onMarkThreadsDone?: (threadIds: readonly string[]) => Promise<void>;
   onChanged: () => void;
 }
 
@@ -133,6 +136,8 @@ export function MainConversationDock({
   onOpenSubagent,
   onFocusCurrentThread,
   onOpenGoal,
+  readOnlySession = false,
+  onMarkThreadsDone,
   onChanged,
 }: MainConversationDockProps) {
   const { scopeKey } = state;
@@ -765,8 +770,16 @@ export function MainConversationDock({
     [scopeKey],
   );
 
+  const showReviewCloseout = Boolean(
+    !readOnlySession
+    && goal?.goalId === goalId
+    && goal.activationState === 'active'
+    && !thread.archivedAt
+    && !thread.doneAt
+    && thread.report?.stage === 'review',
+  );
   const hasTaskPanel = approvalCards.length > 0 || retainedEscalationReceipts.length > 0 || activeCount > 0
-    || canRevoke || unseenDoneTasks.length > 0 || settledCount > 0 || openTab === 'approvals';
+    || canRevoke || unseenDoneTasks.length > 0 || settledCount > 0 || openTab === 'approvals' || showReviewCloseout;
 
   const showAllApprovals = Boolean(showAllByScope[scopeKey]);
   const doneExpanded = Boolean(doneOpenByScope[scopeKey]);
@@ -1308,6 +1321,28 @@ export function MainConversationDock({
         </article>
       )}
 
+      {showReviewCloseout && goal && (
+        <div className="wb-review-closeout" data-testid="wb-review-closeout-bar" role="status">
+          <span className="wb-review-closeout-dot" aria-hidden="true" />
+          <span className="wb-review-closeout-text">
+            <strong>{t('actions.board.review')}</strong>
+            {thread.report?.note ? (
+              <span className="wb-review-closeout-note" title={thread.report.note}>{thread.report.note}</span>
+            ) : null}
+          </span>
+          <GoalAcceptCloseButton
+            token={token}
+            goal={goal}
+            reviewThreadIds={[thread.id]}
+            onMarkThreadsDone={onMarkThreadsDone}
+            onChanged={onChanged}
+            className="wb-review-closeout-btn"
+            testId="wb-review-accept-close-btn"
+          />
+        </div>
+      )}
+
+      {(approvalCards.length > 0 || showProgress || unseenDoneTasks.length > 0 || settledCount > 0) && (
       <div className="wb-sup-pills" data-testid="wb-sup-pills" role="tablist" aria-label={t('mainConv.dock.label')}>
         {approvalCards.length > 0 && (
           <button
@@ -1362,6 +1397,7 @@ export function MainConversationDock({
           </button>
         )}
       </div>
+      )}
     </section>
   );
 }

@@ -766,8 +766,9 @@ export async function previewLifecycle(
   token: string | undefined,
   goalId: string,
   operation: LifecycleOperation,
-  options: { summary: string; signal?: AbortSignal; sourceFingerprint?: string },
+  options: { summary: string; reason?: string; signal?: AbortSignal; sourceFingerprint?: string },
 ): Promise<LifecycleProposal> {
+  const reason = options.reason?.trim().slice(0, 600);
   const envelope = await call<{ proposal?: unknown }>(token, '/api/loopx/api/actions/preview', {
     method: 'POST',
     signal: options.signal,
@@ -778,6 +779,7 @@ export async function previewLifecycle(
       normalized_parameters: {
         goal_id: goalId,
         operation,
+        ...(reason ? { reason } : {}),
         ...(options.sourceFingerprint ? { expected_state_fingerprint: options.sourceFingerprint } : {}),
       },
       idempotency_key: makeIdempotencyKey(),

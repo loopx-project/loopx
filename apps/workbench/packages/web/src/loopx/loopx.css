@@ -4540,6 +4540,18 @@ button.goal-distance-chip:hover {
 .managed-goal-sections .managed-goal-more-btn.is-active,
 .managed-goal-sections .managed-goal-more-btn[aria-expanded='true'] { background: var(--hover); color: var(--text); font-weight: 600; }
 .managed-goal-sections > .pop { display: inline-flex; align-items: center; flex: none; margin-inline-start: auto; }
+.managed-goal-sections > .managed-goal-accept-close { display: inline-flex; align-items: center; flex: none; margin-inline-start: auto; }
+.managed-goal-sections > .managed-goal-accept-close + .pop { margin-inline-start: 0; }
+.managed-goal-accept-close .goal-accept-close,
+.goal-accept-close { display: inline-flex; align-items: center; gap: 4px; height: 28px; min-height: 28px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.goal-accept-close:hover { background: var(--hover); }
+.goal-accept-close-body { display: flex; flex-direction: column; gap: 8px; }
+.goal-accept-close-todos { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.goal-accept-close-list { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; }
+.goal-accept-close-more { list-style: none; margin-left: -18px; color: var(--faint); }
+.goal-accept-close-note { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.goal-accept-close-error { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.goal-accept-close-error .goal-failure { margin: 0; }
 .managed-goal-more-label { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pop-panel.anchored-pop.managed-goal-more-menu { min-width: 176px; width: max-content; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-sm); display: flex; flex-direction: column; gap: 2px; }
 .managed-goal-more-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 7px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; white-space: nowrap; }
