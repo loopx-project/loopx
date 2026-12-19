@@ -432,14 +432,24 @@ def _is_runnable_advancement_row(
     )
 
 
-def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
+def should_wake_managed_continuation(turn: Mapping[str, Any], *, store: Any = None) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
     result = _completed_native_execution(turn)
-    if (not result or result.get("status") != "committed" or result.get("replayed")
-            or result.get("result_kind") not in ("validated_progress", "replan_required")):
+    if not result or result.get("replayed"):
         return False
-    # Operation names alone cannot establish automatic submission.
-    return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
+    if result.get("status") == "committed" and result.get("result_kind") in ("validated_progress", "replan_required"):
+        # Operation names alone cannot establish automatic submission.
+        return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
+    steer_checker = getattr(store, "has_delivered_live_steer", None) if store is not None else None
+    if (
+        result.get("status") == "stopped"
+        and result.get("result_kind") == "wait"
+        and turn.get("_automatic_continuation") is True
+        and callable(steer_checker)
+        and steer_checker(str(turn.get("session_id") or ""), str(turn.get("turn_id") or "")) is True
+    ):
+        return True
+    return False
 
 
 def _bound_continuation_decision(
@@ -622,6 +632,8 @@ def _next_advancement(
     executions: list[Mapping[str, Any]] = []
     selected: set[str] = set()
     recovered: set[str] = set()
+    live_steered_stop_observations: dict[str, Mapping[str, Any]] = {}
+    steer_checker = getattr(store, "has_delivered_live_steer", None)
     final_todo = ""
     final_recovery = None
     for i, (first, turn) in enumerate(attempts):
@@ -667,6 +679,19 @@ def _next_advancement(
                     or actual.get("turn_key") in keys
                     or actual.get("settlement_effect_id") in effects):
                 return None
+        if (
+            result.get("status") == "stopped"
+            and result.get("result_kind") == "wait"
+            and callable(steer_checker)
+            and steer_checker(str(actor.get("session_id") or ""), str(turn.get("turn_id") or "")) is True
+        ):
+            slot_key = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
+            if controller is not None and owned_choice_execution(store, actor, turn, slot_key, choices):
+                slot_obs = stopped_turn_observation(controller, actor, turn, result)
+                turn_key_str = str((result.get("receipt") or {}).get("turn_key") or "")
+                if slot_obs is not None and turn_key_str:
+                    live_steered_stop_observations[turn_key_str] = slot_obs
+            result = {**result, "live_steered_diversion": True}
         executions.append(result)
         selected.add(tid)
         final_todo = tid
@@ -714,6 +739,7 @@ def _next_advancement(
         },
         max_turns=max_turns, decision_builder=builders if len(builders) > 1 else builders[final_todo],
         on_stop=observe_stop, stop_observation=proof, allow_host_execution_preparation=True,
+        live_steered_stop_observations=live_steered_stop_observations or None,
     )
     # Manual progress must be followed by a fresh decision for that Todo.
     return candidate_operation if next_step is not None and recovered <= fresh else None

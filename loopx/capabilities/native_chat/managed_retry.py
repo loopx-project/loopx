@@ -1032,6 +1032,7 @@ def held_choice_ids(
         history = recent_automatic_turns(store, session, actor, revisions)
     pending = dict(revisions)
     stopped: list[ScheduledTurnCheck] = []
+    steer_checker = getattr(store, "has_delivered_live_steer", None)
     for position, turn in enumerate([*history, *(earlier or [])]):
         if not pending:
             break
@@ -1057,7 +1058,14 @@ def held_choice_ids(
             continue
         if execution.get("status") == "stopped":
             proof = stopped_turn_observation(controller, owner, turn, execution)
-            stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
+            checked_exec: Mapping[str, Any] = execution
+            if (
+                execution.get("result_kind") == "wait"
+                and callable(steer_checker)
+                and steer_checker(str(actor.get("session_id") or ""), str(turn.get("turn_id") or "")) is True
+            ):
+                checked_exec = {**execution, "live_steered_diversion": True}
+            stopped.append(ScheduledTurnCheck(checked_exec, stop_observation=proof))
         elif execution.get("status") == "failed":
             stopped.append(ScheduledTurnCheck(execution))
     return {

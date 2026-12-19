@@ -212,6 +212,75 @@ test("selection bookkeeping is distinct from a task effect only with the origina
   for (const patch of [{state_written: null}, {quota_spent: true}, {scheduler_acknowledged: true}]) {
     assert.equal(observe(proof, {...run, effects: {...effects, ...patch}}).ok, false);
   }
+  // A verified unspent wait diverted by a delivered live steer is resumable while budget remains,
+  // stays legal as an earlier slot after a subsequent committed step, and fails closed once budget is exhausted.
+  const steeredRun = {...run, live_steered_diversion: true};
+  const steeredRes = controllerRequest({
+    operation: "progress_history",
+    executions: [steeredRun],
+    stop_observation: proof,
+    budget: {lineage: identity, max_turns: "2", completed_turns: "1"},
+  });
+  assert.equal(steeredRes.ok, true);
+  assert.equal((steeredRes.value as JsonObject).resumable_live_steered_wait, true);
+  assert.equal((steeredRes.value as JsonObject).exhausted, false);
+  const steeredExhausted = controllerRequest({
+    operation: "progress_history",
+    executions: [steeredRun],
+    stop_observation: proof,
+    budget: {lineage: identity, max_turns: "1", completed_turns: "1"},
+  });
+  assert.equal(steeredExhausted.ok, true);
+  assert.equal((steeredExhausted.value as JsonObject).resumable_live_steered_wait, true);
+  assert.equal((steeredExhausted.value as JsonObject).exhausted, true);
+  const nextBinding = settlementIdentityPayload({...identity, turn_instance_id: request_instance + ".next"});
+  const committedNext = {
+    schema_version: "loopx_turn_execution_v0", result_kind: "validated_progress", status: "committed",
+    receipt: {
+      schema_version: "loopx_turn_receipt_validation_v0", result_kind: "validated_progress",
+      status: "committed", ok: true, turn_key: "fixture-committed-next",
+      settlement_effect_id: nextBinding.effect_id, lineage: identity,
+    },
+    effects: {state_written: true, quota_spent: true},
+    scheduler: {completed: true},
+    settlement_result: {
+      ok: true,
+      receipts: ["validation", "durable_writeback", "quota_spend"].map(
+        step_kind => ({step_kind, status: "committed", effect_id: nextBinding.effect_id}),
+      ),
+    },
+  };
+  const chainAfterSteer = controllerRequest({
+    operation: "progress_history",
+    executions: [steeredRun, committedNext],
+    live_steered_stop_observations: {[receipt.turn_key]: proof},
+    budget: {lineage: identity, max_turns: "3", completed_turns: "2"},
+  });
+  assert.equal(chainAfterSteer.ok, true);
+  assert.equal((chainAfterSteer.value as JsonObject).resumable_live_steered_wait, undefined);
+  assert.equal((chainAfterSteer.value as JsonObject).exhausted, false);
+  // Ordinary non-steered wait in an earlier slot remains strictly rejected.
+  const ordinaryChain = controllerRequest({
+    operation: "progress_history",
+    executions: [run, committedNext],
+    live_steered_stop_observations: {[receipt.turn_key]: proof},
+    budget: {lineage: identity, max_turns: "3", completed_turns: "2"},
+  });
+  assert.equal(ordinaryChain.ok, false);
+  // user_action_required is never resumable even if live_steered_diversion is set.
+  const userGateSteered = {
+    ...steeredRun,
+    result_kind: "user_action_required",
+    receipt: {...receipt, result_kind: "user_action_required"},
+  };
+  const gateRes = controllerRequest({
+    operation: "progress_history",
+    executions: [userGateSteered],
+    stop_observation: {...proof, receipt: userGateSteered.receipt},
+    budget: {lineage: identity, max_turns: "2", completed_turns: "1"},
+  });
+  assert.equal(gateRes.ok, true);
+  assert.equal((gateRes.value as JsonObject).resumable_live_steered_wait, undefined);
 });
 
 test("scheduled_followup backs off zero-write quota_exhausted replans and excludes quota_exhausted choices", () => {
