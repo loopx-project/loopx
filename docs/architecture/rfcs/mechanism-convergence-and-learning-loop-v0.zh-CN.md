@@ -286,7 +286,7 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 | 已落地的职责 | 仍需保留或验证的边界 |
 | --- | --- |
 | 范围变更、派发和启动补查共用 `applyStandingGrant`。[Web 端](../../../apps/workbench/packages/web/src/loopx/supervision.ts)不再批量授权，也不从浏览器存储推断权限。 | 保留逐任务授权和跳过原因。再次启用范围可以恢复因范围关闭而撤销的授权，不能覆盖用户对单项任务的撤销。 |
-| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)调用 `queueRecovery`。[主会话唤醒](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts)按任务和 Turn 核对待处理状态，不再预测是否自动重试或评审。 | 待处理状态在进程内。执行前重查授权，撤销或耗尽时重新检查原通知。重启后保留去重与过期检查，不能把内存记录当作持久投递回执。 |
+| [派发](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts)通过 `StewardDispatchSupervisionHooks`（`onTaskDispatched`、`isTransientRetryEligible`）绑定常驻授权与瞬态重试计划止损保护。主会话自动唤醒中继 `MainConversationWakeRelay`（`steward-main-wake.ts`）已彻底退役；子任务进展静默落盘至 SQLite、`StewardInbox` 与 `loopx-context main-tasks`（仅保留前端对历史存量 `child-task-report` 记录的只读时间线渲染兼容）。 | 自动重试、评审或返工执行前均重查实时宿主授权与父会话原 Goal 实例。本机 30 秒督办定时器在 SQLite 状态与到期重试无变化时以 O(1) 静默短路。 |
 | 按父会话定时汇总的路径已移除。普通会话仍用 `inspectTurn`、`detectNoProgressLoop` 和 `parseWorkerCloseout` 检查运行状态。 | 两种管家触发方式仍需在同一批已核实委派上对照[委派观察](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts)的 `evaluateDelegationObservation`，核对遗漏、重复提醒和额外调用。 |
 | Goal 接管的线程不进入外层自动重试和返工。普通任务的 `reviewTask` 仍能读取证据并派发返工。[收件箱](../../../apps/workbench/packages/daemon/src/steward-inbox.ts)展示问题、告警和评审结果。 | 将证据读取与返工派发分开，跨触发方式复用同一轮评审结论。保留限次重试与人工验收，自报完成仍待核验。 |
 
@@ -333,7 +333,7 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 
 **验收示例。** 在没有子任务时开启督办并明确授权后续任务，关闭页面后派发任务，再重启后台并重开页面。
 任务只能获得一次有效授权。随后撤销该授权，重开页面或后台补查均不得恢复它。
-另用一项已获重试授权的任务模拟临时失败、重试成功、交付待核验。主会话只收到一次待核验提醒。
+另用一项已获重试授权的任务模拟临时失败、重试成功、交付待核验。`StewardInbox` 与 `loopx-context main-tasks` 只记录一条待核验状态，不再向主会话主动注入隐藏唤醒 Turn。
 在重试前关闭督办时，旧重试不得执行，原失败仍应可见。
 
 先对同一批授权记录只读比较新旧判断，核对遗漏、误报和额外调用。
@@ -342,8 +342,8 @@ Complete Turn 来源。已保存的执行尝试和受支持的回滚继续使用
 只有最后一个消费者迁出后，才删除对应的定时器、存储读写和兼容分支。
 用 [Web 主会话](../../../apps/workbench/packages/web/test/main-conversations.test.ts)、
 [后台督办](../../../apps/workbench/packages/daemon/test/steward-supervision.test.ts)和
-[唤醒](../../../apps/workbench/packages/daemon/test/steward-main-wake.test.ts)测试验证上述场景，
-包括越权读取、只读任务返工和跨范围通知均被拒绝。
+[派工与实例隔离](../../../apps/workbench/packages/daemon/test/steward-handoff-instance-isolation.test.ts)测试验证上述场景，
+包括越权读取、只读任务返工和跨实例越界操作均被拒绝。
 
 ## 6. 备选方案、参照与主要代价
 
