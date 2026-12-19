@@ -23,6 +23,7 @@ import {
   maskFeishuEmails,
   maskFeishuSecrets,
   redactToolParams,
+  renderMarkdownElements,
   splitMarkdownSafe,
 } from '../src/feishu-chat-cards.js';
 
@@ -434,4 +435,671 @@ test('buildAnswerCard handles pathological multi-byte payloads through higher de
   assert.equal(fitsFeishuCardBudget(rendered.card), true);
   assert.ok(rendered.tier >= 1);
   assert.ok(rendered.cardJson.includes('https://example.invalid/#/thread/extreme'));
+});
+
+test('renderMarkdownElements follows minimal adaptation: native table / kv_cards / wide_fallback, native hr, and untouched code fences', () => {
+  // Plain markdown with no table or hr stays a single Card 2.0 markdown element.
+  const plain = renderMarkdownElements('第一段说明。\n\n- 要点一\n- 要点二');
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0].tag, 'markdown');
+
+  // Compact GFM table (<= 5 cols, short cells) -> native Card 2.0 table + email masking.
+  const compactMd = [
+    '结果汇总：',
+    '',
+    '| 模块 | 状态 | 负责人 |',
+    '| --- | :---: | ---: |',
+    '| Daemon | 通过 | dev@example.com |',
+    '| Web | 进行中 | ops |',
+    '',
+    '---',
+    '',
+    '后续待办。',
+  ].join('\n');
+  const compactEls = renderMarkdownElements(compactMd);
+  assert.equal(compactEls.filter(el => el.tag === 'table').length, 1);
+  assert.equal(compactEls.filter(el => el.tag === 'hr').length, 1);
+  const tableEl = compactEls.find(el => el.tag === 'table') as Record<string, unknown>;
+  assert.equal((tableEl.columns as unknown[]).length, 3);
+  assert.equal((tableEl.rows as unknown[]).length, 2);
+  assert.ok(!JSON.stringify(tableEl).includes('dev@example.com'));
+  assert.ok(JSON.stringify(tableEl).includes('[email]'));
+
+  // Long cell -> mobile-friendly kv_cards (no native table, hr between rows).
+  const longCellMd = [
+    '| 项目 | 详细说明 |',
+    '| --- | --- |',
+    '| 渲染层 | 这是一段超过三十二个视觉宽度单位的较长说明文字用于验证移动端自动降级为分条摘要 |',
+    '| 协议层 | 保持现有回调协议不变 |',
+  ].join('\n');
+  const kvEls = renderMarkdownElements(longCellMd);
+  assert.equal(kvEls.filter(el => el.tag === 'table').length, 0);
+  assert.ok(kvEls.some(el => el.tag === 'hr'));
+
+  // Wide table (> 5 cols) -> wide_fallback notice + kv_cards.
+  const wideMd = [
+    '| C1 | C2 | C3 | C4 | C5 | C6 |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| 1 | 2 | 3 | 4 | 5 | 6 |',
+  ].join('\n');
+  const wideEls = renderMarkdownElements(wideMd);
+  assert.equal(wideEls.filter(el => el.tag === 'table').length, 0);
+  assert.ok(JSON.stringify(wideEls).includes('超过飞书原生表格建议列数'));
+
+  // Table and hr inside fenced code blocks must NEVER be converted.
+  const fencedMd = [
+    '```markdown',
+    '| A | B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '---',
+    '```',
+  ].join('\n');
+  const fencedEls = renderMarkdownElements(fencedMd);
+  assert.equal(fencedEls.length, 1);
+  assert.equal(fencedEls[0].tag, 'markdown');
+});
+
+test('buildApprovalCard and buildInputCard use 3-tier adaptive buttons with native LoopX callbacks and preserve descriptions', () => {
+  // 2 short options -> horizontal flow column_set.
+  const twoOpt = buildApprovalCard({
+    approvalId: 'appr-h',
+    threadId: 't-1',
+    threadTitle: '发布',
+    title: 'Run tests',
+    toolCall: { rawInput: { command: 'npm test' } },
+    options: [
+      { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.ok(twoOpt.card.body.elements.some(el => el.tag === 'column_set' && el.flex_mode === 'flow'));
+  assert.ok(!twoOpt.cardJson.includes('agent_hitl_v1'), 'must emit native LoopX callbacks directly');
+  assert.ok(twoOpt.cardJson.includes('"a":"approval"'));
+
+  // 3 short options -> vertical width: fill buttons.
+  const threeOpt = buildApprovalCard({
+    approvalId: 'appr-v',
+    threadId: 't-1',
+    threadTitle: '发布',
+    title: 'Run tests',
+    toolCall: { rawInput: { command: 'Run tests' } },
+    options: [
+      { optionId: 'o1', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'o2', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'o3', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  const fillButtons = threeOpt.card.body.elements.filter(el => el.tag === 'button' && el.width === 'fill');
+  assert.equal(fillButtons.length, 3);
+  // Command identical to actionTitle must not be duplicated into a second code block.
+  assert.ok(!threeOpt.cardJson.includes('```\\nRun tests'));
+
+  // Long tool summary (> 400 chars) folds into collapsible_panel so buttons stay above the fold.
+  const longCmd = buildApprovalCard({
+    approvalId: 'appr-long',
+    threadId: 't-1',
+    threadTitle: '发布',
+    title: 'Run long script',
+    toolCall: { rawInput: { command: 'echo ' + 'x'.repeat(500) } },
+    options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }],
+  });
+  assert.ok(longCmd.card.body.elements.some(el => el.tag === 'collapsible_panel'));
+
+  // Single-choice input with option descriptions -> Pattern A1 row_split preserving descriptions.
+  const withDesc = buildInputCard({
+    inputId: 'inp-desc',
+    threadId: 't-1',
+    threadTitle: '方案选择',
+    title: '选择渲染策略',
+    questions: [{
+      id: 'q1',
+      question: '选择渲染策略',
+      required: true,
+      options: [
+        { value: 'native', label: '原生组件', description: '优先使用 Card 2.0 表格与多列布局' },
+        { value: 'plain', label: '纯文本', description: '仅使用基础 Markdown 块' },
+      ],
+    }],
+  });
+  const rowSplits = withDesc.card.body.elements.filter(el => el.tag === 'column_set' && el.flex_mode === 'none');
+  assert.equal(rowSplits.length, 2);
+  assert.ok(withDesc.cardJson.includes('优先使用 Card 2.0 表格与多列布局'));
+  assert.ok(withDesc.cardJson.includes('"a":"input_opt"'));
+  assert.ok(!withDesc.cardJson.includes('agent_hitl_v1'));
+});
+
+test('structured cards (thread list, status, progress, help) use native Card 2.0 layout primitives', () => {
+  const listCard = buildThreadListCard([
+    { index: 1, id: '11111111-aaaa', title: '当前任务', agent: 'claude', status: 'running', waitingReason: null, queuedCount: 1, active: true },
+    { index: 2, id: '22222222-bbbb', title: '审批任务', agent: 'codex', status: 'running', waitingReason: 'approval', queuedCount: 0, active: false },
+  ]);
+  const listRows = listCard.card.body.elements.filter(el => el.tag === 'column_set' && el.flex_mode === 'none');
+  assert.equal(listRows.length, 2);
+  assert.ok(listCard.card.body.elements.some(el => el.tag === 'hr'));
+
+  const statusCard = buildStatusCard({
+    activeThread: { id: '11111111-aaaa', title: '当前任务', agent: 'claude', status: 'running', waitingReason: null, queuedCount: 1, pendingApprovals: 1, pendingInputs: 0 },
+    defaultAgent: 'claude',
+  });
+  assert.ok(statusCard.card.body.elements.some(el => el.tag === 'column_set' && el.flex_mode === 'trisect'));
+
+  const progressCard = buildProgressCard({
+    title: '排查',
+    phase: 'tool',
+    toolCount: 2,
+    recentSteps: ['读取文件'],
+    elapsedMs: 5_000,
+    threadId: 't-1',
+  });
+  assert.ok(progressCard.card.body.elements.some(el => el.tag === 'column_set' && el.flex_mode === 'trisect'));
+
+  const helpCard = buildHelpCard();
+  const helpTable = helpCard.card.body.elements.find(el => el.tag === 'table') as Record<string, unknown> | undefined;
+  assert.ok(helpTable, 'help card should render commands via native Card 2.0 table');
+  assert.equal((helpTable.columns as unknown[]).length, 2);
+  assert.equal((helpTable.rows as unknown[]).length, 7);
+});
+
+/** Collects every callback button payload ({a, id, ...}) recursively through the card body. */
+function collectCallbackValues(elements: readonly Record<string, unknown>[]): Array<Record<string, unknown>> {
+  const values: Array<Record<string, unknown>> = [];
+  const walk = (els: readonly Record<string, unknown>[]): void => {
+    for (const el of els) {
+      if (!el || typeof el !== 'object') continue;
+      if (Array.isArray(el.elements)) walk(el.elements as Record<string, unknown>[]);
+      if (Array.isArray(el.columns)) walk(el.columns as Record<string, unknown>[]);
+      const behaviors = el.behaviors;
+      if (Array.isArray(behaviors)) {
+        for (const behavior of behaviors as Array<Record<string, unknown>>) {
+          if (behavior?.type === 'callback' && behavior.value && typeof behavior.value === 'object') {
+            values.push(behavior.value as Record<string, unknown>);
+          }
+        }
+      }
+      // Form submit buttons carry their payload directly on `value` (no `behaviors` array).
+      if (el.tag === 'button' && el.form_action_type === 'submit' && el.value && typeof el.value === 'object') {
+        values.push(el.value as Record<string, unknown>);
+      }
+    }
+  };
+  walk(elements);
+  return values;
+}
+
+/** The reviewer's exact failing case: a 6-column (a..f), 101-row short plan with no jump link. */
+function reviewerPlanMarkdown(): string {
+  const header = '| a | b | c | d | e | f |';
+  const delimiter = '| --- | --- | --- | --- | --- | --- |';
+  const rows = Array.from({ length: 101 }, (_, i) => `| ${i + 1} | ${(i % 6) + 1} | ${(i % 6) + 1} | ${(i % 6) + 1} | ${(i % 6) + 1} | ${(i % 6) + 1} |`).join('\n');
+  return [header, delimiter, rows].join('\n');
+}
+
+test('plan card whose expanded kv_cards table exceeds the component budget keeps the 开始执行 action button (reviewer case)', () => {
+  const plan = reviewerPlanMarkdown();
+  assert.ok(plan.length < 3_000, 'the plan itself fits inside the pre-clip budget; the native expansion is what overflows');
+
+  const card = buildInputCard({
+    inputId: 'inp-plan',
+    threadId: 't-1',
+    threadTitle: '迁移方案',
+    title: '请确认迁移计划',
+    kind: 'plan',
+    plan,
+    questions: [{
+      id: 'q0',
+      question: '是否开始执行？',
+      required: true,
+      options: [{ value: 'go', label: '开始执行' }, { value: 'wait', label: '再等等' }],
+    }],
+    // No threadUrl: the reviewer case has no jump link, so the only way forward is the buttons.
+  });
+
+  // The expanded 6-column table alone is 201 elements (101 markdown + 100 hr), over the 200 cap.
+  const expandedTableOnly = renderMarkdownElements(plan);
+  assert.ok(countCardComponents(expandedTableOnly) > FEISHU_CARD_MAX_COMPONENTS,
+    'fixture must genuinely overflow the component budget before buttons are added');
+
+  assert.equal(fitsFeishuCardBudget(card.card), true, `card must fit: ${cardByteLength(card.card)} bytes, ${countCardComponents(card.card.body.elements)} components`);
+  assert.ok(cardByteLength(card.card) <= FEISHU_CARD_MAX_BYTES);
+
+  const callbacks = collectCallbackValues(card.card.body.elements);
+  const inputOpt = callbacks.filter(value => value.a === 'input_opt');
+  assert.deepEqual(
+    inputOpt.map(value => value.v).sort(),
+    ['go', 'wait'],
+    'the original option values must survive every budget fallback',
+  );
+  const planText = collectMarkdownText(card.card.body.elements);
+  assert.ok(planText.includes('开始执行') || card.cardJson.includes('开始执行'), 'the 开始执行 choice stays visible');
+  assert.ok(card.cardJson.includes('"q":"q0"') || card.cardJson.includes('"inputId"') || card.cardJson.includes('"id":"inp-plan"'),
+    'the callback must still address the original input/question');
+});
+
+test('extreme oversized single-Markdown plan, approval, and single-choice cards keep every decision button within budget', () => {
+  // A single unbreakable wall of CJK far beyond any tier can hold as one markdown block.
+  const wall = '步骤说明：' + '这是一个非常长的单行计划内容，'.repeat(400);
+  const planCard = buildInputCard({
+    inputId: 'inp-wall',
+    threadId: 't-1',
+    threadTitle: '极限计划',
+    title: '极限计划',
+    kind: 'plan',
+    plan: wall,
+    questions: [{
+      id: 'qw',
+      question: '是否执行？',
+      required: true,
+      options: [{ value: 'yes', label: '执行' }, { value: 'no', label: '放弃' }],
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(planCard.card), true);
+  assert.deepEqual(
+    collectCallbackValues(planCard.card.body.elements).filter(v => v.a === 'input_opt').map(v => v.v).sort(),
+    ['no', 'yes'],
+  );
+
+  const approvalCard = buildApprovalCard({
+    approvalId: 'appr-wall',
+    threadId: 't-1',
+    threadTitle: '极限审批',
+    title: 'Run ' + 'echo '.repeat(200) + 'x',
+    toolCall: { rawInput: { command: 'echo ' + 'y'.repeat(20_000) } },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(approvalCard.card), true);
+  assert.deepEqual(
+    collectCallbackValues(approvalCard.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
+    ['allow', 'reject'],
+  );
+
+  const choiceCard = buildInputCard({
+    inputId: 'inp-choice',
+    threadId: 't-1',
+    threadTitle: '极限提问',
+    title: '选一个',
+    questions: [{
+      id: 'qc',
+      question: '选哪个方案？',
+      required: true,
+      options: [{ value: 'a', label: '方案甲' }, { value: 'b', label: '方案乙' }],
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(choiceCard.card), true);
+  assert.deepEqual(
+    collectCallbackValues(choiceCard.card.body.elements).filter(v => v.a === 'input_opt').map(v => v.v).sort(),
+    ['a', 'b'],
+  );
+});
+
+test('a 1-row control plan card still renders the compact table and keeps its buttons', () => {
+  const plan = [
+    '| 模块 | 状态 |',
+    '| --- | --- |',
+    '| Daemon | 通过 |',
+  ].join('\n');
+  const card = buildInputCard({
+    inputId: 'inp-1row',
+    threadId: 't-1',
+    threadTitle: '小计划',
+    title: '小计划',
+    kind: 'plan',
+    plan,
+    questions: [{
+      id: 'q1',
+      question: '是否继续？',
+      required: true,
+      options: [{ value: 'go', label: '继续' }],
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  assert.ok(card.card.body.elements.some(el => el.tag === 'table'), 'compact table still renders natively');
+  // P2-3: the question prompt must be visible even in the compact plan card (P1-1).
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('是否继续？'), 'compact plan card shows the question prompt alongside the plan table');
+  assert.deepEqual(
+    collectCallbackValues(card.card.body.elements).filter(v => v.a === 'input_opt').map(v => v.v),
+    ['go'],
+  );
+});
+
+test('a plan with more than 6 questions shows the web-completion notice alongside the plan', () => {
+  const plan = '## 迁移计划\n\n- 步骤一\n- 步骤二';
+  const questions = Array.from({ length: 9 }, (_, i) => ({
+    id: `q${i}`,
+    question: `第 ${i + 1} 题内容`,
+    options: [{ value: `v${i}`, label: `选项${i}` }],
+  }));
+  const card = buildInputCard({
+    inputId: 'inp-many',
+    threadId: 't-1',
+    threadTitle: '多问题计划',
+    title: '多问题计划',
+    kind: 'plan',
+    plan,
+    questions,
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('共有 9 个待回答问题'), '>6-question web notice must survive budget fallbacks');
+  assert.ok(text.includes('迁移计划'), 'the plan body must survive alongside the notice');
+  assert.ok(text.includes('第 1 题内容'), 'question prompts are preserved');
+});
+
+test('form-branch cards with many long options fit the budget while keeping submit + cancel buttons', () => {
+  const longLabel = '这是一个超过三十个字符的非常长的选项标签';
+  const descriptions = [
+    '选项甲的详细说明文字，用于验证表单分支在预算超限时的降级路径仍然保留全部选择控件与提交按钮',
+    '选项乙的详细说明文字，同样用于验证表单分支预算降级时控件与回调值的完整性',
+  ];
+
+  // (a) 6 questions x 20 options with long labels and descriptions.
+  const manyForm = buildInputCard({
+    inputId: 'inp-many-form',
+    threadId: 't-1',
+    threadTitle: '长表单',
+    title: '长表单',
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `mq${qi}`,
+      question: `第 ${qi + 1} 题：请选择`,
+      multiple: false,
+      options: Array.from({ length: 20 }, (_, oi) => ({
+        value: `mq${qi}-o${oi}`,
+        label: `${longLabel}${qi}-${oi}`,
+        description: descriptions[oi % 2],
+      })),
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(manyForm.card), true, `6x20 form must fit: ${cardByteLength(manyForm.card)} bytes, ${countCardComponents(manyForm.card.body.elements)} components`);
+  const formSubmit = collectCallbackValues(manyForm.card.body.elements).filter(v => v.a === 'input_form');
+  assert.equal(formSubmit.length, 1, 'form submit button survives');
+  assert.ok(formSubmit[0]?.id === 'inp-many-form', 'form submit callback keeps the exact input id');
+  assert.ok(collectCallbackValues(manyForm.card.body.elements).some(v => v.a === 'input_cancel'), 'cancel button survives');
+
+  // (b) 1 question x 100 options with descriptions.
+  const hugeOptions = buildInputCard({
+    inputId: 'inp-huge-options',
+    threadId: 't-1',
+    threadTitle: '海量选项',
+    title: '海量选项',
+    questions: [{
+      id: 'hq',
+      question: '请从海量选项中选择',
+      options: Array.from({ length: 100 }, (_, oi) => ({
+        value: `ho-${oi}`,
+        label: `${longLabel}-${oi}`,
+        description: descriptions[oi % 2],
+      })),
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(hugeOptions.card), true, `1x100 form must fit: ${cardByteLength(hugeOptions.card)} bytes`);
+  assert.equal(collectCallbackValues(hugeOptions.card.body.elements).filter(v => v.a === 'input_form').length, 1);
+
+  // (c) error-update path on a 6x20 form.
+  const errorForm = buildInputCard({
+    inputId: 'inp-err-form',
+    threadId: 't-1',
+    threadTitle: '带错误的表单',
+    title: '带错误的表单',
+    error: '请回答所有问题后再提交',
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `eq${qi}`,
+      question: `第 ${qi + 1} 题`,
+      options: Array.from({ length: 20 }, (_, oi) => ({
+        value: `eq${qi}-o${oi}`,
+        label: `${longLabel}${qi}-${oi}`,
+        description: descriptions[oi % 2],
+      })),
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(errorForm.card), true, `error-update form must fit: ${cardByteLength(errorForm.card)} bytes`);
+  assert.ok(errorForm.cardJson.includes('提交未成功'), 'the error banner stays');
+  assert.equal(collectCallbackValues(errorForm.card.body.elements).filter(v => v.a === 'input_form').length, 1, 'form submit survives the error path');
+  assert.ok(collectCallbackValues(errorForm.card.body.elements).some(v => v.a === 'input_cancel'), 'cancel survives the error path');
+});
+
+test('approval-card degradation never duplicates the command summary', () => {
+  // A unique long command so the summary is traceable through the rendered body.
+  const longCommand = 'echo ' + 'q'.repeat(900);
+  const card = buildApprovalCard({
+    approvalId: 'appr-dup',
+    threadId: 't-1',
+    threadTitle: '重复检查',
+    title: 'Run long script',
+    toolCall: { rawInput: { command: longCommand } },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  // P2-1: the summary appears exactly once in the rendered body (no lead+body duplication).
+  const text = collectMarkdownText(card.card.body.elements);
+  const occurrences = text.split(longCommand.slice(0, 200)).length - 1;
+  assert.equal(occurrences, 1, `the command summary must appear exactly once, found ${occurrences}`);
+  assert.deepEqual(
+    collectCallbackValues(card.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
+    ['allow', 'reject'],
+  );
+});
+
+test('plan + form card does not echo the question/option list twice', () => {
+  const plan = reviewerPlanMarkdown();
+  // Two questions => form branch (single question with <=4 options uses adaptive buttons instead).
+  const card = buildInputCard({
+    inputId: 'inp-plan-form',
+    threadId: 't-1',
+    threadTitle: '计划加表单',
+    title: '计划加表单',
+    kind: 'plan',
+    plan,
+    questions: [
+      { id: 'qf1', question: '第一题：选择一项', options: [{ value: 'one', label: '选项一' }, { value: 'two', label: '选项二' }] },
+      { id: 'qf2', question: '第二题：再选一项', options: [{ value: 'three', label: '选项三' }] },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const text = collectMarkdownText(card.card.body.elements);
+  // P2-2: the option list lives in the form controls; the fallback body must not repeat it as bullet echoes.
+  const echoCount = text.split('1) 选项一').length - 1;
+  assert.equal(echoCount, 0, `option list must not be echoed as markdown bullets, found ${echoCount} echoes`);
+  assert.ok(text.includes('第一题：选择一项'), 'the question prompts stay once');
+  assert.ok(card.card.body.elements.some(el => el.tag === 'form'), 'the form control stays');
+  assert.deepEqual(
+    collectCallbackValues(card.card.body.elements).filter(v => v.a === 'input_form').map(v => v.id),
+    ['inp-plan-form'],
+  );
+  assert.ok(collectCallbackValues(card.card.body.elements).some(v => v.a === 'input_cancel'), 'cancel button stays');
+});
+
+test('Codex probe: 6x20 60-CJK option labels (with and without descriptions) fit with submit + cancel + exact values', () => {
+  const mk = (withDesc: boolean, error?: string) => buildInputCard({
+    inputId: 'inp-probe-6x20',
+    threadId: 't-1',
+    threadTitle: '探针表单',
+    title: '探针表单',
+    ...(error ? { error } : {}),
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `pq${qi}`,
+      question: `第 ${qi + 1} 题：请选择`,
+      options: Array.from({ length: 20 }, (_, oi) => ({
+        value: `pq${qi}-o${oi}`,
+        label: `选项标签第${qi}题第${oi}项这是一个六十个字符的非常长的标签`,
+        ...(withDesc ? { description: `选项${oi}的详细说明文字内容，用于验证表单降级路径` } : {}),
+      })),
+    })),
+  });
+  for (const withDesc of [false, true]) {
+    const card = mk(withDesc);
+    assert.equal(fitsFeishuCardBudget(card.card), true, `6x20 desc=${withDesc} must fit: ${cardByteLength(card.card)} bytes`);
+    assert.ok(card.cardJson.includes('input_form'), 'submit_form survives');
+    assert.ok(card.cardJson.includes('input_cancel'), 'cancel survives');
+    const formValues = collectCallbackValues(card.card.body.elements).filter(v => v.a === 'input_form');
+    assert.equal(formValues.length, 1);
+    assert.equal(formValues[0]?.id, 'inp-probe-6x20');
+    // Exact option values survive unmutated in the select controls.
+    const selects = (card.cardJson.match(/"tag":"select_static"/g) || []).length;
+    assert.equal(selects, 6, 'all six select controls survive');
+    for (let qi = 0; qi < 6; qi += 1) {
+      for (let oi = 0; oi < 20; oi += 1) {
+        assert.ok(card.cardJson.includes(`"value":"pq${qi}-o${oi}"`), `option value pq${qi}-o${oi} unmutated`);
+      }
+    }
+  }
+  // Error-update path on the same 6x20.
+  const errCard = mk(true, '请回答所有问题后再提交');
+  assert.equal(fitsFeishuCardBudget(errCard.card), true, `error 6x20 must fit: ${cardByteLength(errCard.card)} bytes`);
+  assert.ok(errCard.cardJson.includes('提交未成功'), 'error banner survives');
+  assert.ok(errCard.cardJson.includes('input_form') && errCard.cardJson.includes('input_cancel'), 'buttons survive error path');
+});
+
+test('Codex probe: 1x100 60-emoji option labels fit with submit + cancel + exact values', () => {
+  const card = buildInputCard({
+    inputId: 'inp-probe-1x100',
+    threadId: 't-1',
+    threadTitle: '海量emoji',
+    title: '海量emoji',
+    questions: [{
+      id: 'hq',
+      question: '请从海量选项中选择',
+      options: Array.from({ length: 100 }, (_, oi) => ({
+        value: `ho-${oi}`,
+        label: `🎯选项标签第${oi}项📌这是一个很长很长的标签🚀`,
+      })),
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true, `1x100 emoji must fit: ${cardByteLength(card.card)} bytes`);
+  assert.ok(card.cardJson.includes('input_form') && card.cardJson.includes('input_cancel'), 'buttons survive');
+  for (let oi = 0; oi < 100; oi += 1) {
+    assert.ok(card.cardJson.includes(`"value":"ho-${oi}"`), `option value ho-${oi} unmutated`);
+  }
+});
+
+test('Codex probe: plan + 6x40 form over budget keeps a visible plan snippet + form + buttons', () => {
+  // A 6-column x 101-row plan table (expands past the component budget) plus a
+  // 6x40 long-option form: the full card genuinely overflows 28 KB, so the
+  // degradation ladder runs and PLANMARK must stay visible.
+  const rows = Array.from({ length: 101 }, (_, i) => `| ${i + 1} | 值${i} | 备注${i} | 数据${i} | 说明${i} | 其他${i} |`).join('\n');
+  const plan = 'PLANMARK 迁移计划：\n\n| a | b | c | d | e | f |\n| --- | --- | --- | --- | --- | --- |\n' + rows;
+  const card = buildInputCard({
+    inputId: 'inp-plan-over',
+    threadId: 't-1',
+    threadTitle: '计划加表单',
+    title: '计划加表单',
+    kind: 'plan',
+    plan,
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `pq${qi}`,
+      question: `第 ${qi + 1} 题：请选择`,
+      options: Array.from({ length: 40 }, (_, oi) => ({
+        value: `pq${qi}-o${oi}`,
+        label: `选项标签第${qi}题第${oi}项这是一个六十个字符的非常长的标签`,
+        description: `选项${oi}的详细说明文字内容`,
+      })),
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true, `plan+form must fit: ${cardByteLength(card.card)} bytes`);
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('PLANMARK'), 'the plan subject never vanishes');
+  assert.ok(card.card.body.elements.some(el => el.tag === 'form'), 'the form stays');
+  assert.ok(card.cardJson.includes('input_form') && card.cardJson.includes('input_cancel'), 'buttons stay');
+});
+
+test('Codex probe: single-question form (multiple / >4 options / free-text) keeps its form controls', () => {
+  // P1-1/P2-4: isForm must match every card entering the form branch, not just multi-question ones.
+  const multi = buildInputCard({
+    inputId: 'inp-single-multi',
+    threadId: 't-1',
+    threadTitle: '单题多选',
+    title: '单题多选',
+    questions: [{
+      id: 'sm', question: '可多选吗？', multiple: true,
+      options: Array.from({ length: 8 }, (_, i) => ({ value: `sm-${i}`, label: `选项${i}`, description: `说明${i}` })),
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(multi.card), true);
+  assert.ok(multi.cardJson.includes('multi_select_static'), 'multiple-select control survives');
+  assert.ok(multi.cardJson.includes('input_form') && multi.cardJson.includes('input_cancel'), 'buttons survive');
+  assert.ok(multi.cardJson.includes('说明0'), 'option description renders in the full form card');
+
+  const free = buildInputCard({
+    inputId: 'inp-single-free',
+    threadId: 't-1',
+    threadTitle: '单题自由输入',
+    title: '单题自由输入',
+    questions: [{ id: 'sf', question: '请输入回答', options: [] }],
+  });
+  assert.equal(fitsFeishuCardBudget(free.card), true);
+  assert.ok(free.cardJson.includes('input_form') && free.cardJson.includes('input_cancel'), 'free-text form keeps its buttons');
+});
+
+test('a normal form card renders option descriptions', () => {
+  const card = buildInputCard({
+    inputId: 'inp-desc-form',
+    threadId: 't-1',
+    threadTitle: '带描述表单',
+    title: '带描述表单',
+    questions: [
+      { id: 'dq1', question: '第一题', options: [{ value: 'a', label: '选项甲', description: '这是选项甲的详细说明' }, { value: 'b', label: '选项乙' }] },
+      { id: 'dq2', question: '第二题', multiple: true, options: [{ value: 'c', label: '选项丙', description: '这是选项丙的详细说明' }] },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  assert.ok(card.cardJson.includes('这是选项甲的详细说明'), 'single-select option description renders');
+  assert.ok(card.cardJson.includes('这是选项丙的详细说明'), 'multi-select option description renders');
+});
+
+test('approval degradation keeps the command summary visible exactly once with all buttons', () => {
+  // Codex Round 3 fixtures: a large approvalId pushes the card past 28 KB even with a
+  // short summary, forcing tier > 0. The degraded summary must show the actual
+  // command/marker text (never an empty or wrapper-only code fence) exactly once.
+  const uniqueMarker = 'UNIQUE_MARKER_' + 'x'.repeat(100);
+  const shortSummary = { command: uniqueMarker + ' deploy --prod' };
+  // One marker-valued field plus padding so exactly one marker survives the clip.
+  const longSummary: Record<string, unknown> = { only_field: uniqueMarker + ' deploy --prod' };
+  for (let i = 0; i < 40; i += 1) longSummary[`pad_${i}`] = 'p'.repeat(100);
+  const fixtures: Array<{ approvalId: string; toolCall: Record<string, unknown>; label: string }> = [
+    { approvalId: 'a'.repeat(13_670), toolCall: shortSummary, label: 'short summary, id 13,670' },
+    { approvalId: 'a'.repeat(13_740), toolCall: shortSummary, label: 'short summary, id 13,740' },
+    { approvalId: 'a'.repeat(13_200), toolCall: longSummary, label: 'long summary, id 13,200' },
+  ];
+  for (const fixture of fixtures) {
+    const card = buildApprovalCard({
+      approvalId: fixture.approvalId,
+      threadId: 't-1',
+      threadTitle: '大审批',
+      title: 'Run long script',
+      toolCall: fixture.toolCall,
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    });
+    assert.ok(card.tier > 0, `${fixture.label}: degradation must run (tier ${card.tier})`);
+    assert.equal(fitsFeishuCardBudget(card.card), true, `${fixture.label}: ${cardByteLength(card.card)} bytes must fit`);
+    const text = collectMarkdownText(card.card.body.elements);
+    // The 13,740-id fixture leaves under 90 bytes beside the approval buttons, so no
+    // body can physically fit — assert buttons only there. Where a body fits, the
+    // command/marker must appear exactly once and never as an empty code fence.
+    if (fixture.approvalId.length < 13_700) {
+      const occurrences = text.split(uniqueMarker).length - 1;
+      assert.equal(occurrences, 1, `${fixture.label}: the command/marker must appear exactly once, found ${occurrences}`);
+      assert.ok(
+        !text.replace(/\s+/g, ' ').includes('``` ```') && !/```\n\s*\n```/.test(text),
+        `${fixture.label}: never an empty closed code fence`,
+      );
+    }
+    assert.deepEqual(
+      collectCallbackValues(card.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
+      ['allow', 'reject'],
+      `${fixture.label}: approval buttons with exact optionIds survive`,
+    );
+    assert.ok(
+      collectCallbackValues(card.card.body.elements).every(v => typeof v.id === 'string' && v.id.length === fixture.approvalId.length),
+      `${fixture.label}: callback ids keep the exact approvalId`,
+    );
+  }
 });
