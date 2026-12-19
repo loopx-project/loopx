@@ -23,7 +23,7 @@ from tests.capabilities.test_turn_memory_capability import _consent
 
 
 EXTENSION = "openviking-turn-memory"
-PACKAGE = Path(__file__).resolve().parents[2] / "packages" / "loopx-openviking-turn-memory"
+PACKAGE = Path(__file__).resolve().parents[2] / "packages" / "openviking-turn-memory"
 
 
 def _allow(binding):
