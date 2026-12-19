@@ -585,8 +585,15 @@ def _recorded_sources_match(installed: Distribution, root: Path, sources: tuple[
     expected = {root / source for source in sources}
     seen: set[Path] = set()
     try:
+        # RECORD may use the virtualenv's launch path while the package root is
+        # canonical. Accept only an alias of that root, keeping the file checks below.
+        prefix = Path(installed.locate_file(""))
+        aliases = {}
+        if prefix != root and prefix.resolve() == root:
+            aliases = {prefix / source: root / source for source in sources}
         for item in installed.files or ():
             path = distribution_record_path(item)
+            path = aliases.get(path, path)
             if path not in expected:
                 continue
             if path in seen or path.is_symlink() or not path.is_file() or path.stat().st_size != item.size:
@@ -596,7 +603,7 @@ def _recorded_sources_match(installed: Distribution, root: Path, sources: tuple[
             if _record_digest(path.read_bytes(), item.hash.mode) != item.hash.value:
                 return False
             seen.add(path)
-    except (OSError, TypeError, ValueError, csv.Error):
+    except (OSError, RuntimeError, TypeError, ValueError, csv.Error):
         return False
     return seen == expected
 
