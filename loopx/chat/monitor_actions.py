@@ -84,6 +84,8 @@ class ChatMonitorActionMixin:
             elif operation == "resume":
                 kwargs.update(status="open")
             else:
+                if "claim_operation_id" in parameters:
+                    kwargs["claim_operation_id"] = parameters["claim_operation_id"]
                 stop_condition_raw = parameters.get("stop_condition")
                 if parameters.get("task_repository"):
                     kwargs["task_repository"] = parameters["task_repository"]

@@ -1008,6 +1008,7 @@ class ChatActionNormalizationMixin:
                     "session_id",
                     "endpoint_id",
                     "signal_scope",
+                    "claim_operation_id",
                 },
             )
             goal_id = _opaque(values.get("goal_id"), field="goal_id")
@@ -1058,6 +1059,11 @@ class ChatActionNormalizationMixin:
                 raise ValueError(
                     "monitor edit requires target, target_key, cadence, stop_condition, or signal_scope"
                 )
+            if "claim_operation_id" in values:
+                claim = values["claim_operation_id"]
+                if operation != "edit" or not isinstance(claim, str):
+                    raise ValueError("claim_operation_id requires a monitor edit and an opaque claim reference")
+                result["claim_operation_id"] = _opaque(claim, field="claim_operation_id")
             return result
         if action_kind == "pr.merge":
             values = self._allowed_parameters(

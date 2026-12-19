@@ -112,6 +112,8 @@ class PrivateConversationRequestMixin:
             return
 
         def diagnostics(row: dict[str, Any]) -> dict[str, Any]:
+            from .private_voice import steward_voice_health
+
             transport = self.server.lark_private_conversations
             binding_id = row["binding_id"]
             owner = row.get("audience", "owner") == "owner"
@@ -123,6 +125,7 @@ class PrivateConversationRequestMixin:
                     **({"ingress": transport.ingress.health(binding_id)}
                        if owner and row["transport_ref"] in lark_profiles and hasattr(transport, "ingress") else {}),
                     **({"owner_attention": transport.owner_attention.health(binding_id)} if steward else {}),
+                    **({"steward_voice": steward_voice_health(row["transport_ref"])} if steward else {}),
                     **({"managed_steward": transport.managed_steward.health(binding_id)}
                        if steward and (row["executor_endpoint_id"] == "codex" or row.get("managed_actor"))
                        and hasattr(transport, "managed_steward") else {}),

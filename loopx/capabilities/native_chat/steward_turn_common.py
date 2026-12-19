@@ -400,8 +400,8 @@ class StewardTurnHostProtocol(Protocol):
         normalized_candidate: Mapping[str, object],
     ) -> Callable[[Mapping[str, object], object], dict[str, object]]: ...
 
-    @staticmethod
     def _normalize_steward_actions(
+        self,
         candidate: Mapping[str, object],
         context: Mapping[str, object],
     ) -> dict[str, object]: ...

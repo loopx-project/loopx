@@ -25,8 +25,9 @@ from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
     _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, recent_automatic_turns, recovery_probe, retained_choice_owner,
-    retry_candidate, scheduled_followup, stopped_turn_observation, owned_choice_execution,
+    progress_after_failed_choice, quota_cooldown_due_ms, recent_automatic_turns, recovery_probe,
+    retained_choice_owner, retry_candidate, scheduled_followup, stopped_turn_observation,
+    owned_choice_execution,
 )
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
@@ -1071,6 +1072,10 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         earlier=index.earlier_choices(service.store, session, revisions, history), index=index,
     )
     if held:
+        latest_due = quota_cooldown_due_ms(history[0]) if history else None
+        if latest_due is not None and latest_due > time.time_ns() // 1_000_000:
+            record_check(service.controller, session, "scheduled", next_eligible_at_ms=latest_due, **drift_facts)
+            return None
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
     # Recover original settlements first. A lease on any remaining task

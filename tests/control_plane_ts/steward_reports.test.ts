@@ -1012,6 +1012,12 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
     }).retry_allowed;
     assert.equal(retry(), true);
     assert.equal(retry(lock), true);
+    const plannedKey = "sha256:" + "9".repeat(64);
+    assert.equal(retry({...lock, resume_turn_key: plannedKey}), true);
+    assert.equal(retry({...lock, resume_turn_key: plannedKey}, {}, {journal: "zero_write"}), false);
+    assert.equal(retry({...lock, resume_turn_key: plannedKey}, {}, {journal: "unknown"}), false);
+    assert.equal(retry({...lock, resume_turn_key: "recorded"}), false);
+    assert.equal(retry({resume_turn_key: plannedKey}), false);
     for (const patch of [
       {error_code: "other"}, {effects_scope: "replayed"}, {receipt: {}}, {resume_turn_key: "recorded"},
       {quota_slot_spend_count: 1}, {replayed: 1}, {agent_selection: {host_invoked: true}}, {agent_selection: {todo_id: "todo_a"}},

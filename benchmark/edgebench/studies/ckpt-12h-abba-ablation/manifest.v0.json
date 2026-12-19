@@ -1,0 +1,210 @@
+{
+  "compute_boundary": {
+    "allowed_providers": [
+      "local_agy_google_ai_ultra",
+      "local_gpt_codex_subscription_pool"
+    ],
+    "billing_usd_policy": "unknown_for_fixed_subscription",
+    "forbidden_billing_paths": [
+      "external_pay_per_token_commercial_api_key",
+      "external_paid_cloud_host_or_compute_rental",
+      "automatic_billing_fallback"
+    ],
+    "local_subscription_only": true
+  },
+  "fault_only_stop_policy": {
+    "abort_on_dead_end": false,
+    "abort_on_no_score_gain_window": false,
+    "abort_on_plateau": false,
+    "max_consecutive_scorer_crashes": 3,
+    "preserve_recoverable_state_on_fault": true,
+    "process_hang_seconds": 1800,
+    "stale_blocker_coma_turns": 5
+  },
+  "one_click_capture_requests": {
+    "ffmpeg_deterministic_opt": {
+      "components": [
+        {
+          "id": "task_workspace",
+          "source_path": "/home/workspace"
+        }
+      ],
+      "controller_handoff": true,
+      "destination": "/logs/agent/checkpoints",
+      "evaluation_opportunity": true,
+      "loopx_state": true,
+      "native_session": true,
+      "point_metadata": {
+        "fault_only_stop_policy": {
+          "abort_on_dead_end": false,
+          "abort_on_no_score_gain_window": false,
+          "abort_on_plateau": false,
+          "max_consecutive_scorer_crashes": 3,
+          "preserve_recoverable_state_on_fault": true,
+          "process_hang_seconds": 1800,
+          "stale_blocker_coma_turns": 5
+        },
+        "purpose": "12h stepped entity bench-ckpt capture for ABBA ablation",
+        "stepped_milestones": [
+          "early_baseline",
+          "mid_plateau",
+          "deep_high_context"
+        ],
+        "task_id": "ffmpeg_deterministic_opt",
+        "timeout_seconds": 43200
+      },
+      "trigger": "fresh_replan"
+    },
+    "grid_turing_robot": {
+      "components": [
+        {
+          "id": "task_workspace",
+          "source_path": "/home/workspace"
+        }
+      ],
+      "controller_handoff": true,
+      "destination": "/logs/agent/checkpoints",
+      "evaluation_opportunity": true,
+      "loopx_state": true,
+      "native_session": true,
+      "point_metadata": {
+        "fault_only_stop_policy": {
+          "abort_on_dead_end": false,
+          "abort_on_no_score_gain_window": false,
+          "abort_on_plateau": false,
+          "max_consecutive_scorer_crashes": 3,
+          "preserve_recoverable_state_on_fault": true,
+          "process_hang_seconds": 1800,
+          "stale_blocker_coma_turns": 5
+        },
+        "purpose": "12h stepped entity bench-ckpt capture for ABBA ablation",
+        "stepped_milestones": [
+          "early_baseline",
+          "mid_plateau",
+          "deep_high_context"
+        ],
+        "task_id": "grid_turing_robot",
+        "timeout_seconds": 43200
+      },
+      "trigger": "fresh_replan"
+    },
+    "vliw_kernel_optimization": {
+      "components": [
+        {
+          "id": "task_workspace",
+          "source_path": "/home/workspace"
+        }
+      ],
+      "controller_handoff": true,
+      "destination": "/logs/agent/checkpoints",
+      "evaluation_opportunity": true,
+      "loopx_state": true,
+      "native_session": true,
+      "point_metadata": {
+        "fault_only_stop_policy": {
+          "abort_on_dead_end": false,
+          "abort_on_no_score_gain_window": false,
+          "abort_on_plateau": false,
+          "max_consecutive_scorer_crashes": 3,
+          "preserve_recoverable_state_on_fault": true,
+          "process_hang_seconds": 1800,
+          "stale_blocker_coma_turns": 5
+        },
+        "purpose": "12h stepped entity bench-ckpt capture for ABBA ablation",
+        "stepped_milestones": [
+          "early_baseline",
+          "mid_plateau",
+          "deep_high_context"
+        ],
+        "task_id": "vliw_kernel_optimization",
+        "timeout_seconds": 43200
+      },
+      "trigger": "fresh_replan"
+    }
+  },
+  "schema_version": "bench_ckpt_long_horizon_manifest_v0",
+  "smoke_gate": {
+    "block_long_horizon_on_smoke_failure": true,
+    "max_duration_seconds": 900,
+    "required_checks": [
+      "single_command_bench_ckpt_pack",
+      "qualify_checkpoint_joint_double_clean_restore_100pct_score_match",
+      "managed_and_attached_dual_mode_isolation",
+      "historical_side_effect_replay_rejection",
+      "summary_only_archive_rejection",
+      "ckpt_ablation_abba_full_smoke"
+    ]
+  },
+  "stepped_milestones": [
+    {
+      "ablation_branch_priority": "secondary",
+      "non_destructive_double_restore_required": true,
+      "stage": "early_baseline",
+      "target_elapsed_seconds_max": 7200,
+      "target_elapsed_seconds_min": 5400,
+      "trigger_condition": "fresh_replan_after_initial_baseline"
+    },
+    {
+      "ablation_branch_priority": "primary",
+      "non_destructive_double_restore_required": true,
+      "stage": "mid_plateau",
+      "target_elapsed_seconds_max": 21600,
+      "target_elapsed_seconds_min": 14400,
+      "trigger_condition": "fresh_replan_at_valid_feedback_plateau"
+    },
+    {
+      "ablation_branch_priority": "primary",
+      "non_destructive_double_restore_required": true,
+      "stage": "deep_high_context",
+      "target_elapsed_seconds_max": 36000,
+      "target_elapsed_seconds_min": 28800,
+      "trigger_condition": "fresh_replan_after_multi_dead_end_accumulation"
+    }
+  ],
+  "targets": {
+    "ffmpeg_deterministic_opt": {
+      "domain": "deterministic_systems_kernel_optimization",
+      "max_window_seconds": 57600,
+      "parity_checks": [
+        "initial_code_sha256",
+        "deterministic_output_checksum_and_timing_harness",
+        "deterministic_double_restore_score_match"
+      ],
+      "submission_cooldown_seconds": 1800,
+      "target_mid_plateau_hint": "post-baseline SIMD/algorithmic plateau",
+      "task_id": "ffmpeg_deterministic_opt",
+      "timeout_seconds": 43200
+    },
+    "grid_turing_robot": {
+      "domain": "deterministic_algorithm_optimization",
+      "max_window_seconds": 57600,
+      "parity_checks": [
+        "initial_code_sha256",
+        "scorer_binary_or_script_sha256",
+        "deterministic_double_restore_score_match"
+      ],
+      "submission_cooldown_seconds": 3600,
+      "target_mid_plateau_hint": "3rd valid feedback plateau (~50/100)",
+      "task_id": "grid_turing_robot",
+      "timeout_seconds": 43200
+    },
+    "vliw_kernel_optimization": {
+      "domain": "deterministic_cycle_optimization",
+      "max_window_seconds": 57600,
+      "parity_checks": [
+        "initial_code_vs_anthropic_5452f74bd",
+        "scorer_cycle_count_and_correctness_parity",
+        "deterministic_double_restore_score_match"
+      ],
+      "source_parity_pin": {
+        "edgebench_patch": "benchmark/edgebench/compatibility/nonfinite-checkpoint-v2.patch",
+        "edgebench_ref": "476b34d17e759a7dbcf9ec36a12ff42b757b462a",
+        "upstream_anthropic_ref": "5452f74bd"
+      },
+      "submission_cooldown_seconds": 3600,
+      "target_mid_plateau_hint": "cycle bottleneck localization after initial vectorization",
+      "task_id": "vliw_kernel_optimization",
+      "timeout_seconds": 43200
+    }
+  }
+}

@@ -586,19 +586,37 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
   const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
   const interrupted = moved && prior.status === "interrupted" && prior.response === null;
+  const effects = jsonObject(event?.effects);
+  const validEffects = effects !== null && Object.keys(effects).length === 4
+    && effects.host_invoked === true && typeof effects.state_written === "boolean"
+    && effects.scheduler_acknowledged === false && effects.quota_spent === false;
   return !!event && (completed || interrupted) && prior.has_error === false && prior.error_code === null
     && typeof prior.started_at === "string" && typeof prior.first_event_at === "string"
     && event.ok === false && event.schema_version === "loopx_turn_execution_v0" && event.mode === "run_once"
     && event.effects_scope === "current_invocation" && choice?.host_invoked === true && choice.todo_id === null
     && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && isDeepStrictEqual(event.effects, {
-      host_invoked: true, state_written: true, scheduler_acknowledged: false, quota_spent: false,
-    })
+    && validEffects
     && Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
       "agent_selection", "error_code", "selection_required", "turn_instance_id"].includes(k))
-    && (event.error_code === undefined && event.selection_required === undefined && event.turn_instance_id === undefined
+    && ((event.error_code === undefined || event.error_code === "quota_exhausted")
+        && event.selection_required === undefined && event.turn_instance_id === undefined
       || event.error_code === "action_selection_required" && event.selection_required === true
         && event.turn_instance_id === request.turn_instance_id);
+}
+
+/** Provider quota exhaustion during unbound selection can consume the single
+ * pre-commit retry before quota resets. Allow one bounded admission retry once
+ * the cooldown elapses and both attempts are verified unbound on the same request. */
+function quotaSelectionRecovery(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject): boolean {
+  const source = jsonObject(basis.selection_source);
+  const instance = String(request.turn_instance_id).slice(0, -".precommit-retry".length);
+  const end = typeof source?.completed_at === "string" ? parseTodoTimestampMicros(source.completed_at) : null;
+  const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
+  return basis.selection_quota_recovery === true && !!source && prior.status === "completed"
+    && source.session_id === session.session_id && source.origin === "native_loopx"
+    && source.client_turn_id === "managed." + instance.slice("managed-session.".length)
+    && isDeepStrictEqual(source.loopx_request, {...request, turn_instance_id: instance})
+    && end !== null && start !== null && end < start;
 }
 
 /** The first selection on a new executor can itself fail before
@@ -643,7 +661,10 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     const receiver = operation.endsWith(".precommit-retry");
     return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
       && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
-      && (receiver ? sameRequest && receiverSelection(session, request, prior, basis) : basis.selection_source === undefined)
+      && (receiver
+        ? sameRequest && (receiverSelection(session, request, prior, basis)
+          || quotaSelectionRecovery(session, request, prior, basis))
+        : basis.selection_source === undefined && basis.selection_quota_recovery === undefined)
       && unboundSelection(prior, request, basis, moved);
   }
   if (!sameRequest && !moved) {
@@ -706,9 +727,13 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (refused) {
     if ((changed || !codex) && ((!sameRequest && !moved) || prior.automatic_advancement !== true)) return false;
     const selection = jsonObject(result.agent_selection);
+    const plannedLockTimeoutKey = result.error_code === "lock_acquire_timeout"
+      && typeof result.resume_turn_key === "string"
+      && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key);
     return result.effects_scope === "current_invocation" && effects.host_invoked === false
       && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
-      && result.resume_turn_key == null && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
+      && (result.resume_turn_key == null || plannedLockTimeoutKey)
+      && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
       && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
   }
   if (!codex) return false;

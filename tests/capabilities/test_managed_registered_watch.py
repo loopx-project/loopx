@@ -78,6 +78,7 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
             print_payload({
                 "schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
                 "error_code": "lock_acquire_timeout", "effects_scope": "current_invocation",
+                "resume_turn_key": "sha256:" + "9" * 64, "journal_ref": "turn:" + "9" * 16,
                 "effects": {"host_invoked": False, "state_written": False, "quota_spent": False,
                             "scheduler_acknowledged": False},
             })
