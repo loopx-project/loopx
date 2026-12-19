@@ -12,15 +12,10 @@ from ..capabilities.catalog import (
     render_capability_catalog_markdown,
     render_capability_detail_markdown,
 )
-from ..extensions.capability_admission import (
-    bind_external_capability_to_goal,
-    invoke_external_capability,
-)
 from ..extensions.runtime import (
     MAX_EXTENSION_REQUEST_BYTES,
     default_extension_state_file,
 )
-from ..history import load_registry
 from ..paths import resolve_runtime_root
 
 PrintPayload = Callable[
@@ -233,6 +228,9 @@ def handle_capability_command(
             getattr(args, "goal_id", None)
         )
         scoped_catalog = registry_was_configured and args.capability_command in {"list", "show"}
+        if uses_durable_goal or scoped_catalog or args.capability_command == "inspect":
+            from ..history import load_registry
+
         if (
             explicit_state_file is None
             and (uses_durable_goal or scoped_catalog)
@@ -278,6 +276,8 @@ def handle_capability_command(
             )
             renderer = render_capability_detail_markdown
         elif args.capability_command == "bind":
+            from ..extensions.capability_admission import bind_external_capability_to_goal
+
             payload = bind_external_capability_to_goal(
                 registry_path=registry_path,
                 state_file=state_file,
@@ -288,6 +288,8 @@ def handle_capability_command(
             )
             renderer = _render_external_binding
         elif args.capability_command == "invoke":
+            from ..extensions.capability_admission import invoke_external_capability
+
             if args.goal_binding_json == "-" and args.input_json == "-":
                 raise ValueError(
                     "Goal binding and provider input cannot both read from stdin"
