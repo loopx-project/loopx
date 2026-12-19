@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shlex
+from collections.abc import Sequence
 from pathlib import Path
 
 from ...command_invocation import (
@@ -231,3 +232,32 @@ def bind_action_selection_cli_routes(
                 resolved_runtime,
             ]
         selection_command["route_prefix"] = shlex.join(tokens)
+
+
+def _project_unbound_work_fields(payload: dict[str, object]) -> None:
+    interaction = payload.get("interaction_contract")
+    cli = interaction.get("cli_channel") if isinstance(interaction, dict) else None
+    if not isinstance(cli, dict) or cli.get("turn_binding_required") is not True:
+        return
+    reason = cli["spend_policy"]
+    next_actions = cli["next_cli_actions"]
+    if not isinstance(next_actions, Sequence) or isinstance(
+        next_actions, (str, bytes, bytearray)
+    ):
+        raise TypeError(
+            "Expected sequence for cli_channel.next_cli_actions, "
+            f"got {type(next_actions).__name__}"
+        )
+    recommended = next_actions[0]
+    payload["normal_delivery_allowed"] = False
+    payload["recommended_action"] = recommended
+    payload.pop("agent_lane_next_action", None)
+    obligation = payload.get("execution_obligation")
+    if isinstance(obligation, dict):
+        obligation.update(must_attempt_work=False, delivery_allowed=False, reason=reason)
+    lane = payload.get("work_lane_contract")
+    if isinstance(lane, dict):
+        lane.update(must_attempt_work=False, action=recommended)
+    recommendation = payload.get("heartbeat_recommendation")
+    if isinstance(recommendation, dict):
+        recommendation["spend_policy"] = reason
