@@ -61,7 +61,11 @@ export function selectQueuedChatTurns(input: JsonObject): JsonObject {
 export function planNativeMentionIngress(input: JsonObject): JsonObject {
   if (input.mentioned !== true) return {action: "configured"};
   if (input.binding_matches !== true) return {action: "reject", error_code: "live_steering_session_not_attached"};
-  if (input.text_only !== true) return {action: "reject", error_code: "queue_steering_attachments_unavailable"};
+  const liveSteeringSupported = input.live_steering_supported !== false;
+  const queueAttachmentsSupported = input.queue_attachments_supported !== false;
+  if (input.text_only !== true && (liveSteeringSupported || !queueAttachmentsSupported)) {
+    return {action: "reject", error_code: "queue_steering_attachments_unavailable"};
+  }
 
   if (input.receipt != null) {
     const receipt = requireJsonObject(input.receipt, "mention ingress receipt");
@@ -82,7 +86,7 @@ export function planNativeMentionIngress(input: JsonObject): JsonObject {
   // A recovered source event without a Chat receipt cannot bind to a newer
   // active Turn. Keep the original message available for explicit recovery.
   if (input.may_deliver_new !== true) return {action: "unresolved"};
-  if (input.target_turn_id === null) return {action: "enqueue"};
+  if (!liveSteeringSupported || input.target_turn_id === null) return {action: "enqueue"};
   return {action: "steer", target_turn_id: requireNonEmptyString(input.target_turn_id, "target_turn_id")};
 }
 
