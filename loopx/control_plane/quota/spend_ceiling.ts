@@ -32,7 +32,12 @@ export type SpendReason =
   | "spend_measurement_unreadable"
   | "spend_measurement_incomplete"
   | "spend_price_unknown"
+  | "spend_launch_bound_unit_mismatch"
   | "spend_launch_bound_unavailable"
+  | "spend_launch_bound_replay_mismatch"
+  | "spend_launch_already_issued"
+  | "spend_launch_policy_changed"
+  | "spend_reservation_terminal"
   | "unconfigured";
 
 type Rule = {
@@ -68,6 +73,18 @@ type Reservation = {
   /** The typed decision that admitted this request. A replay of the same
    * request returns it unchanged instead of reconstructing a weaker answer. */
   decision: SpendDecision | null;
+  /** The executable binding the first admission reserved this request
+   * against. A replay must repeat it, not restate a larger launch budget. */
+  launch_binding: SpendLaunchBound | null;
+  /** Whether this hold's one launch permit has been handed out. Only a
+   * `pending` hold may dispatch; once issued, another process cannot reuse
+   * the same reservation for a second Host start even if the readback was
+   * lost. Unknown historical records decode as `issued` (fail closed). */
+  launch_dispatch: "pending" | "issued";
+  /** The exact ceiling rule set the admission was evaluated against. A pending
+   * permit is only valid while this snapshot still matches the current rules;
+   * a policy change between admit and launch requires a fresh admission. */
+  launch_policy: Record<string, RuleBinding> | null;
 };
 type Store = {
   schema_version: typeof SPEND_CEILING_SCHEMA;
@@ -139,7 +156,12 @@ const SPEND_REASONS = [
   "spend_measurement_unreadable",
   "spend_measurement_incomplete",
   "spend_price_unknown",
+  "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
+  "spend_launch_bound_replay_mismatch",
+  "spend_launch_already_issued",
+  "spend_launch_policy_changed",
+  "spend_reservation_terminal",
   "unconfigured",
 ] as const;
 
@@ -308,6 +330,39 @@ function ruleBindings(value: unknown): Record<string, RuleBinding> | null {
   return out;
 }
 
+function snapshotRuleBindings(rules: Rule[]): Record<string, RuleBinding> {
+  const out: Record<string, RuleBinding> = {};
+  for (const rule of rules) {
+    out[rule.agent_id ?? ""] = {
+      revision: rule.revision,
+      window: rule.window,
+      unit: rule.unit,
+      amount: rule.amount,
+      mode: rule.mode,
+    };
+  }
+  return out;
+}
+
+function sameRuleBindings(
+  left: Record<string, RuleBinding>,
+  right: Record<string, RuleBinding>,
+): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(key => {
+    const a = left[key];
+    const b = right[key];
+    return b !== undefined
+      && a.revision === b.revision
+      && a.window === b.window
+      && a.unit === b.unit
+      && a.amount === b.amount
+      && a.mode === b.mode;
+  });
+}
+
 function assertRuleBindings(
   bindings: Record<string, RuleBinding> | null,
   rules: Rule[],
@@ -391,6 +446,19 @@ function decode(value: unknown, goal: string): Store {
         ? true : requireBoolean(r.usage_visible, "usage_visible"),
       // Older reservations predate the record; they keep the legacy replay.
       decision: r.decision == null ? null : storedDecision(r.decision, goal, agentId),
+      // A record written before this field still checks unit and amount
+      // below; a current record also proves the readback it was admitted with.
+      launch_binding: r.launch_binding == null
+        ? null : launchBound(r.launch_binding),
+      // A reservation written before dispatch tracking may already have sent
+      // its one launch, so history decodes as consumed.
+      launch_dispatch: r.launch_dispatch === undefined ? "issued"
+        : requireStringLiteral(r.launch_dispatch, ["pending", "issued"] as const,
+          "launch_dispatch"),
+      // A reservation written before this snapshot cannot prove which policy
+      // it was admitted against, so begin_launch refuses it (fail closed).
+      launch_policy: r.launch_policy == null
+        ? null : ruleBindings(r.launch_policy),
     };
   });
   return {schema_version: SPEND_CEILING_SCHEMA, goal_id: goal, revision, rules, reservations,
@@ -463,6 +531,8 @@ export type SpendLaunchBound = {
   amount: number;
   source: string;
   readback_id: string;
+  /** An operator-declared estimate, not an applied executable bound. */
+  advisory: boolean;
 };
 
 export type SpendDecision = {
@@ -504,6 +574,13 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
       : null,
     warning: null,
   };
+  // A declared bound must be expressed in the same unit the rule measures,
+  // whatever the mode: soft rules still hold the bound at admission, so a
+  // cross-unit amount would settle against a mismatch. Surface it as a typed
+  // decision instead of rejecting the whole request.
+  if (launchBound && launchBound.unit !== rule.unit) {
+    return {...base, decision: "deny", reason_code: "spend_launch_bound_unit_mismatch"};
+  }
   if (!observation || observation.coverage === "unreadable") {
     // A hard ceiling never admits on unprovable spend; only soft mode may warn.
     if (rule.mode === "soft" && rule.unknown_spend === "admit_with_warning") {
@@ -529,8 +606,13 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded",
       headroom_before: 0};
   }
-  if (rule.mode === "soft") return base;
-  if (!launchBound || launchBound.unit !== rule.unit) {
+  if (rule.mode === "soft") {
+    // The estimate stays advisory: soft ceilings stop the next launch but
+    // cannot stop the current one, so the estimate is reported without
+    // becoming a bounded hold.
+    return {...base, launch_bound: launchBound?.advisory ? launchBound.amount : null};
+  }
+  if (!launchBound || launchBound.advisory || launchBound.unit !== rule.unit) {
     return {...base, decision: "deny", reason_code: "spend_launch_bound_unavailable"};
   }
   if (observation.observed + held + launchBound.amount > rule.amount) {
@@ -543,7 +625,12 @@ const REASON_PRECEDENCE: SpendReason[] = [
   "spend_measurement_unreadable",
   "spend_measurement_incomplete",
   "spend_price_unknown",
+  "spend_launch_bound_unit_mismatch",
   "spend_launch_bound_unavailable",
+  "spend_launch_bound_replay_mismatch",
+  "spend_launch_already_issued",
+  "spend_launch_policy_changed",
+  "spend_reservation_terminal",
   "spend_ceiling_exceeded",
 ];
 
@@ -624,17 +711,31 @@ function observation(value: unknown, ruleUnit: SpendUnit | null): SpendObservati
   return {unit: u, observed, coverage};
 }
 
-function launchBound(value: unknown, ruleUnit: SpendUnit | null): SpendLaunchBound | null {
+function launchBound(value: unknown): SpendLaunchBound | null {
   if (value == null) return null;
   const p = requireJsonObject(value, "launch bound");
   const u = unit(p.unit);
-  if (ruleUnit && u !== ruleUnit) fail("launch bound unit does not match the ceiling unit");
   const amount = positiveAmount(p.amount, u);
+  if (p.advisory != null && typeof p.advisory !== "boolean") {
+    fail("launch bound advisory must be a boolean");
+  }
+  const advisory = p.advisory === true;
+  // An executable bound must name the readback that proves the Host applied
+  // it. An advisory estimate was never applied, so it carries no readback.
+  let readbackId: string;
+  if (p.readback_id == null || (advisory && p.readback_id === "")) {
+    // `text` intentionally rejects an empty id; only an advisory estimate is
+    // allowed to carry no readback, while an executable bound must fail closed.
+    readbackId = advisory ? "" : text(p.readback_id, "launch bound readback_id");
+  } else {
+    readbackId = text(p.readback_id, "launch bound readback_id");
+  }
   return {
     unit: u,
     amount,
     source: text(p.source, "launch bound source"),
-    readback_id: text(p.readback_id, "launch bound readback_id"),
+    readback_id: readbackId,
+    advisory,
   };
 }
 
@@ -650,6 +751,7 @@ function reservationView(r: Reservation): JsonObject {
     state: r.state, bounded: r.bounded, actual: r.actual,
     run_id: r.run_id, usage_visible: r.usage_visible,
     terminal_evidence: r.terminal_evidence, created_at: r.created_at,
+    launch_dispatch: r.launch_dispatch,
   };
 }
 
@@ -677,6 +779,38 @@ function replayDecision(r: Reservation): SpendDecision {
     headroom_before: null,
     warning: breached && r.bounded ? "settled_above_bound" : null,
   };
+}
+
+/** Tell whether a replay would launch under a different binding than the one
+ * the first admission reserved. A soft pair keeps the legacy replay; a hard
+ * launch must repeat the same unit, amount and the readback it was admitted
+ * with. */
+function replayLaunchMismatch(replay: Reservation,
+  requested: SpendLaunchBound | null): boolean {
+  const requestedBounded = requested !== null && !requested.advisory;
+  if (!replay.bounded && !requestedBounded) return false;
+  if (replay.bounded !== requestedBounded) return true;
+  if (!replay.bounded) return true;
+  if (!requested) return true;
+  if (requested.unit !== replay.unit || requested.amount !== replay.amount) return true;
+  const stored = replay.launch_binding;
+  // A reservation written before the field still checks the amount above.
+  if (stored && (requested.unit !== stored.unit || requested.amount !== stored.amount
+    || requested.readback_id !== stored.readback_id)) return true;
+  return false;
+}
+
+/** A replay that restates a larger budget is denied, keeping the first hold. */
+function replayMismatchDecision(replay: Reservation): SpendDecision {
+  return {...replayDecision(replay), decision: "deny",
+    reason_code: "spend_launch_bound_replay_mismatch", warning: null};
+}
+
+/** A replay of a settled, released or breached hold reads back the first
+ * receipt but grants no permission to launch a second time. */
+function replayTerminalDecision(replay: Reservation): SpendDecision {
+  return {...replayDecision(replay), decision: "deny",
+    reason_code: "spend_reservation_terminal", warning: null};
 }
 
 const ruleView = (rule: Rule): JsonObject => ({
@@ -713,7 +847,8 @@ function projection(store: Store, s: {goal_id: string; agent_id: string | null})
 /** Read, configure (exact-revision CAS), preview, admit or settle. */
 export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
   const operation = requireStringLiteral(p.operation,
-    ["read", "configure", "preview", "admit", "settle", "release"] as const, "operation");
+    ["read", "configure", "preview", "admit", "settle", "release",
+      "begin_launch"] as const, "operation");
   const goal = text(p.goal_id, "goal_id");
   const root = requireNonEmptyString(p.runtime_root, "runtime_root");
   const s = scope(p, goal);
@@ -729,7 +864,22 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         if (replay.goal_id !== goal || replay.agent_id !== s.agent_id) {
           conflict("request_id already belongs to a different scope");
         }
-        return {...projection(store, s), decision: replayDecision(replay), replay: true};
+        // The first admission's binding is the one the hold was graded
+        // against; a replay repeating the request_id with another budget
+        // must not hand the Host a larger launch than the reservation covers.
+        if (replayLaunchMismatch(replay, launchBound(p.launch_bound))) {
+          return {...projection(store, s), decision: replayMismatchDecision(replay),
+            replay: true, reservation: reservationView(replay)};
+        }
+        // A replay is idempotent only while the hold is still reserved. A
+        // settled, released or breached receipt is history: read it back, but
+        // never send another launch under a hold that no longer exists.
+        if (replay.state !== "reserved") {
+          return {...projection(store, s), decision: replayTerminalDecision(replay),
+            replay: true, reservation: reservationView(replay)};
+        }
+        return {...projection(store, s), decision: replayDecision(replay),
+          replay: true, reservation: reservationView(replay)};
       }
     }
     const current = applicableSpendRule(store.rules, s.agent_id);
@@ -749,8 +899,7 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       }
       const observed = observations(p.observations, rules);
       confirmSettlements(store, visibleRunUsage(p.visible_run_usage), observed, store.rules);
-      const units = new Set(rules.map(r => r.unit));
-      const bound = launchBound(p.launch_bound, units.size === 1 ? [...units][0] : null);
+      const bound = launchBound(p.launch_bound);
       const decision = evaluateSpendDecision({
         goalId: goal, agentId: s.agent_id, rules,
         observations: observed, launchBound: bound,
@@ -762,17 +911,58 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       // Hold the bound against the unit it was measured in; a soft admission
       // reserves a placeholder with nothing to breach.
       const heldUnit = bound ? bound.unit : rules[0].unit;
+      const bounded = bound !== null && !bound.advisory;
       const reservation: Reservation = {
         request_id: requestId as string, goal_id: goal, agent_id: s.agent_id,
-        unit: heldUnit, amount: bound ? bound.amount : 0,
-        bounded: bound !== null, state: "reserved",
+        unit: heldUnit, amount: bounded ? bound.amount : 0,
+        bounded, state: "reserved",
         created_at: new Date().toISOString(), terminal_evidence: null, actual: null,
         run_id: null, usage_visible: false,
         decision,
+        launch_binding: bounded && bound ? {...bound, advisory: false} : null,
+        launch_dispatch: "pending",
+        launch_policy: snapshotRuleBindings(rules),
       };
       store.reservations = [...store.reservations, reservation];
       await atomicWriteJson(path, store);
       return {...projection(store, s), decision, reservation: reservationView(reservation)};
+    }
+    if (operation === "begin_launch") {
+      const heldId = text(p.request_id, "request_id");
+      const reservation = store.reservations.find(r => r.request_id === heldId);
+      if (!reservation) fail("reservation not found for request_id");
+      if (reservation.goal_id !== goal || reservation.agent_id !== s.agent_id) {
+        conflict("request_id belongs to a different scope");
+      }
+      if (reservation.state !== "reserved") {
+        return {...projection(store, s), launch_allowed: false,
+          reason_code: "spend_reservation_terminal",
+          reservation: reservationView(reservation)};
+      }
+      if (reservation.launch_dispatch !== "pending") {
+        // The hold may already have sent a launch whose readback never
+        // arrived. Refusing here keeps the one-launch-per-hold invariant.
+        return {...projection(store, s), launch_allowed: false,
+          reason_code: "spend_launch_already_issued",
+          reservation: reservationView(reservation)};
+      }
+      const currentPolicy = snapshotRuleBindings(
+        applicableSpendRules(store.rules, reservation.agent_id));
+      if (reservation.launch_policy === null
+        || Object.keys(reservation.launch_policy).length === 0
+        || !sameRuleBindings(reservation.launch_policy, currentPolicy)) {
+        // A replay keeps the original admission receipt, but the policy that
+        // admission was graded against no longer holds. Especially, a soft
+        // admission made while rules were soft must not launch after they
+        // become hard with no executable bound. The caller must re-admit.
+        return {...projection(store, s), launch_allowed: false,
+          reason_code: "spend_launch_policy_changed",
+          reservation: reservationView(reservation)};
+      }
+      reservation.launch_dispatch = "issued";
+      await atomicWriteJson(path, store);
+      return {...projection(store, s), launch_allowed: true,
+        reservation: reservationView(reservation)};
     }
     if (operation === "settle" || operation === "release") {
       const requestId = text(p.request_id, "request_id");
@@ -868,7 +1058,10 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
     return {...projection(store, s), written: p.execute === true, preview: p.execute !== true};
   };
   const mutating = (operation === "configure" && p.execute === true)
-    || operation === "admit" || operation === "settle" || operation === "release";
+    || operation === "admit" || operation === "settle" || operation === "release"
+    // A launch permit is handed out under the same store lock as the hold it
+    // consumes; two racers must never both observe the same `pending` record.
+    || operation === "begin_launch";
   return mutating ? withFileMutationLock(path, act) : act();
 }
 

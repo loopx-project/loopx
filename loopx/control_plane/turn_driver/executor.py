@@ -72,6 +72,8 @@ from .host_candidate import (
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
+    spend_launch_bound_result_fields,
+    spend_launch_bound_readback_errors,
     validate_turn_preview_request,
 )
 from .host_binding import (
@@ -464,6 +466,7 @@ def validate_loopx_turn_host_result(
             "type": "string", "maxLength": HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS,
         }
     allowed_fields = HOST_RESULT_FIELDS | subagent.subagent_host_result_fields(plan) | set(optional_fields)
+    allowed_fields = allowed_fields | spend_launch_bound_result_fields(plan)
     if from_journal:
         allowed_fields = allowed_fields | {"agent_vision", "progress_observation", "replan_successor"}
     unknown = sorted(set(result) - allowed_fields)
@@ -471,6 +474,7 @@ def validate_loopx_turn_host_result(
         errors.append("unsupported host result fields: " + ", ".join(unknown))
     if result.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION:
         errors.append("unsupported host result schema_version")
+    errors.extend(spend_launch_bound_readback_errors(plan, result))
 
     transaction = (
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
@@ -1124,6 +1128,14 @@ def _host_result_stage(
                 if revalidated.get("ok"):
                     result = dict(remediated)
                     validation = revalidated
+    # Keep the bound readback as its own typed fact: the caller that settles
+    # the hold needs to know whether this launch proved it applied the bound,
+    # separately from whether the Host started and what usage it reported.
+    if isinstance(validation_plan.get("spend_launch_bound"), Mapping):
+        journal["spend_launch_bound_readback"] = (
+            "rejected" if spend_launch_bound_readback_errors(validation_plan, result or {})
+            else "accepted"
+        )
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
