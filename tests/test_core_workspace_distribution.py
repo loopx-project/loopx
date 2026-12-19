@@ -93,6 +93,8 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat_store.py" not in core_zip.namelist()
         assert "loopx/chat_action_store.py" in core_zip.namelist()
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
+        assert "loopx/cli_commands/support_control.py" in workspace_zip.namelist()
+        assert "loopx/cli_commands/registry_inspection.py" in core_zip.namelist()
         assert {
             "loopx/capabilities/native_chat/codex_task_fold.py",
             "loopx/capabilities/native_chat/managed_goal_continuation.py",
@@ -379,6 +381,14 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
             "goal-portfolio", "--goal-id", GOAL, "--manager-view", view,
         ], workspace, expected=expected).stdout)
 
+    def registry_goals():
+        report = json.loads(_run(core_python, [
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "registry", "--goal-id", GOAL,
+        ], workspace).stdout)
+        return [row["id"] for row in report["goals"]]
+
+    assert registry_goals() == [GOAL]
     agents = manager_view("agents")
     assert [(row["goal_id"], row["agent_id"]) for row in agents["rows"]] == [(GOAL, AGENT)]
     workspace_views = ("portfolio", "todos", "deliveries")
@@ -402,6 +412,7 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
 
     subprocess.run(["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
                    check=True, timeout=45)
+    assert registry_goals() == [GOAL]
     assert manager_view("agents") == agents
     for view in workspace_views:
         assert manager_view(view)["ok"]
@@ -456,6 +467,7 @@ print(json.dumps({
     "chat_store": str(Path(owner.locate_file("loopx/chat_store.py"))),
     "loopx_mode": str(Path(owner.locate_file("loopx/chat/loopx_mode.py"))),
     "bundle_manifest": str(Path(owner.locate_file("loopx/web/chat/bundle-manifest.json"))),
+    "support_control": str(Path(owner.locate_file("loopx/cli_commands/support_control.py"))),
     "has_analysis": any(p.as_posix() == analysis for p in core.files),
 }))
 """)
@@ -467,6 +479,7 @@ print(json.dumps({
     assert "chat-endpoint" in endpoint_help
 
     for label, suffix in (
+        ("support_control", ".py.missing"),
         ("chat_store", ".py.missing"),
         ("loopx_mode", ".py.missing"),
         ("bundle_manifest", ".json.missing"),
@@ -486,6 +499,7 @@ print(json.dumps({
             assert not (listed_names & {"chat", "chat-endpoint", "dashboard", "serve-status"})
             partial_identity = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
             assert "package_fingerprint" not in partial_identity
+            assert registry_goals() == [GOAL]
             assert manager_view("agents") == agents
             assert manager_view("portfolio", expected=1)["reason"] == "missing_files"
             for blocked in (
@@ -595,6 +609,7 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
 
     subprocess.run(["uv", "pip", "uninstall", "--python", core_python, "loopx-workspace"],
                    check=True, timeout=45)
+    assert registry_goals() == [GOAL]
     assert manager_view("agents") == agents
     for view in workspace_views:
         assert manager_view(view, expected=1)["error"] == "workspace_unavailable"

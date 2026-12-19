@@ -1471,6 +1471,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
             "loopx.chat_server",
             "loopx.chat_store",
             "loopx.dashboard_launcher",
+            "loopx.cli_commands.support_control",
             "loopx.cli_commands.support_control_chat",
             "loopx.cli_commands.support_control_chat_endpoint",
             "loopx.attached_session",
