@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from ...thread_agent_binding import summarize_agent_binding_routes
+from ..collaboration.managed_peer_sessions import observe_managed_peer_sessions
 from ..effect_runtime import effect_runtime_result
 from ..runtime.public_safety import public_safe_compact_text, validate_public_safe_value
 from ..runtime.time import now_utc_iso
@@ -84,6 +86,7 @@ def _sanitize_row(
     *,
     binding_goals: list[Any],
     include_route: bool,
+    managed_bindings: Iterable[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     agent_id = _compact(row.get("agent_id"), limit=120)
     todo = _as_mapping(row.get("current_todo"))
@@ -94,7 +97,11 @@ def _sanitize_row(
     withheld_candidates = 0
     if include_route and agent_id:
         peer_route, withheld_candidates = _publishable_route(
-            summarize_agent_binding_routes(binding_goals, agent_id=agent_id)
+            summarize_agent_binding_routes(
+                binding_goals,
+                agent_id=agent_id,
+                managed_bindings=managed_bindings,
+            )
         )
     return {
         "raw_agent_id": str(row.get("agent_id") or "").strip(),
@@ -130,6 +137,9 @@ def build_peer_agent_directory(
     available_capabilities: Any = None,
     execution_facts: Any = None,
     cursor: str | None = None,
+    registry_path: Path | str | None = None,
+    runtime_root: Path | str | None = None,
+    chat_runtime_roots: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Return a bounded `peer_agent_directory_v0` packet for one Goal."""
     payload = status_payload if isinstance(status_payload, Mapping) else {}
@@ -159,6 +169,34 @@ def build_peer_agent_directory(
     registered_ids = registered_agent_ids(status)
     caller_unauthorized = bool(caller and caller not in registered_ids)
     binding_goals = _as_list(_as_mapping(payload.get("run_history")).get("goals"))
+    raw_registry = registry_path if registry_path is not None else payload.get("registry")
+    resolved_registry = (
+        Path(raw_registry).expanduser()
+        if isinstance(raw_registry, (str, Path)) and str(raw_registry).strip()
+        else None
+    )
+    if resolved_registry is not None and not resolved_registry.is_file():
+        resolved_registry = None
+    raw_runtime = runtime_root if runtime_root is not None else payload.get("runtime_root")
+    resolved_runtime = (
+        Path(raw_runtime).expanduser()
+        if isinstance(raw_runtime, (str, Path)) and str(raw_runtime).strip()
+        else None
+    )
+    managed_bindings: tuple[dict[str, str], ...] | None = None
+    if not caller_unauthorized and (
+        resolved_registry is not None
+        or resolved_runtime is not None
+        or bool(chat_runtime_roots)
+    ):
+        managed_snapshot = observe_managed_peer_sessions(
+            goals=binding_goals,
+            registry_path=resolved_registry,
+            runtime_root=resolved_runtime,
+            chat_runtime_roots=chat_runtime_roots,
+        )
+        if managed_snapshot.roots_scanned:
+            managed_bindings = managed_snapshot.active_bindings
 
     sanitized_rows: list[dict[str, Any]] = []
     included_count = 0
@@ -170,7 +208,12 @@ def build_peer_agent_directory(
         if include_route:
             included_count += 1
         sanitized_rows.append(
-            _sanitize_row(row, binding_goals=binding_goals, include_route=include_route)
+            _sanitize_row(
+                row,
+                binding_goals=binding_goals,
+                include_route=include_route,
+                managed_bindings=managed_bindings,
+            )
         )
 
     return dict(

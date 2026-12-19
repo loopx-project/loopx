@@ -44,7 +44,10 @@ from .goal_instance_scope import (
     retry_mailbox_operation,
 )
 from ...agent_registry import registered_agent_ids_for_goal
-from ...thread_agent_binding import resolve_thread_agent_binding
+from ...thread_agent_binding import (
+    ThreadBindingRequestError,
+    resolve_registry_thread_agent_binding,
+)
 from ..projects.registry_codec import load_project_registry
 from ..runtime.file_paths import windows_extended_path
 from ..content_digest import BARE_SHA256_PATTERN
@@ -269,15 +272,21 @@ def request(
                 or set(host_route) != {"host_surface", "thread_id"}
             ):
                 raise ValueError("peer host route must contain one exact host task")
-            binding = resolve_thread_agent_binding(
-                goal_scope.goal,
-                host_surface=host_route["host_surface"],
-                thread_id=host_route["thread_id"],
-            )
-            if (
-                binding["status"] != "bound"
-                or binding["agent_id"] != target_agent_id
-            ):
+            try:
+                binding = resolve_registry_thread_agent_binding(
+                    registry_path=goal_scope.registry_path,
+                    host_surface=host_route["host_surface"],
+                    thread_id=host_route["thread_id"],
+                    runtime_root=root,
+                )
+            except ThreadBindingRequestError as exc:
+                raise ValueError(
+                    "peer host route is not bound to the receiving Agent"
+                ) from exc
+            if binding["status"] != "bound" or (
+                binding["goal_id"],
+                binding["agent_id"],
+            ) != (goal_id, target_agent_id):
                 raise ValueError(
                     "peer host route is not bound to the receiving Agent"
                 )

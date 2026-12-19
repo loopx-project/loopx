@@ -332,3 +332,55 @@ def test_unconfigured_remote_route_cannot_fall_back_to_local_host(tmp_path):
         "goal_id": "research", "agent_id": "worker-34"})
     assert result["error"] == "source_outside_available_scope"
     assert records == [result]
+
+
+def test_manager_views_discover_and_resolve_in_process_managed_runtime_peer(tmp_path, monkeypatch):
+    from loopx.chat_store import ChatSessionStore
+
+    chat_root = tmp_path / "live-chat-runtime"
+    monkeypatch.setenv("LOOPX_CHAT_RUNTIME_ROOTS", "")
+    registry, reader, records = setup(tmp_path, owner=False)
+    store = ChatSessionStore(chat_root)
+    reader.source_store = store
+    active = store.create_session(
+        goal_id="research",
+        agent_id="agy-cli",
+        adapter_kind="oar_runtime",
+        upstream_thread_id="upstream-worker-34",
+        managed_agent_id="worker-34",
+        managed_workspace_path=str(tmp_path),
+        channel_id="agent.worker-34",
+    )
+    store.update_session(
+        active["session_id"],
+        status="busy",
+        continue_goal=True,
+        agent_model_id="gemini-4-carbon",
+        agent_reasoning_effort="high",
+    )
+    before_registry = registry.read_bytes()
+
+    agents = reader.read(TOOL_NAME, {"view": "agents", "query": "PR REVIEW"})
+    assert agents["ok"] is True and agents["matched"] == 1
+    assert agents["rows"][0]["host_surfaces"] == ["managed_runtime"]
+    assert agents["rows"][0]["registered_host_binding"] == {
+        "outcome": "single_candidate",
+        "candidate_count": 1,
+        "address_shared": False,
+        "scope": "goals_supplied",
+    }
+
+    route = reader.read(
+        TOOL_NAME,
+        {"view": "agent_route", "goal_id": "research", "agent_id": "worker-34"},
+    )
+    assert route["status"] == "resolved"
+    assert route["selected_route"] == {
+        "host_surface": "managed_runtime",
+        "thread_id": active["session_id"],
+    }
+    assert route["host_observation"]["state"] == "turn_open"
+    assert route["managed_runtime"]["continue_goal"] is True
+    assert route["managed_runtime"]["active_turn_open"] is True
+    assert registry.read_bytes() == before_registry
+    validate_public_safe_value(route, path="agent_route")
