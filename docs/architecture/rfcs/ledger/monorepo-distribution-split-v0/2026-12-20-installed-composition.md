@@ -364,6 +364,78 @@ This supports the optional-package boundary; it does not qualify every feature
 path, public package resolution, rendered workflows, real-provider behavior,
 whole-task performance or full D2/D5 acceptance.
 
+## Installed Todo mutation preparation
+
+The nine-PR candidate is extended with [#11666](https://github.com/loopx-project/loopx/pull/11666)
+at `2c76687b474be6e1b29daa41cfabb201be9d786a` and the naming correction in
+[#11653](https://github.com/loopx-project/loopx/pull/11653) at
+`af956c96d4fc6486e2bcd5e960d234f1669e3154`. Other product heads and main remain
+as pinned above. The final local combination is
+`bb6824afc3840cb5cf9661b83df7fa1d30a286e7`, tree
+`14bf1440dc88296c9039340a7f4a522e01829814`.
+
+The default premerge gate initially rejected a schema-name collision in #11653:
+Python's native read request retained the standalone reducer constant name.
+Its name and reference now match the existing TS read-request constant. The
+wire value, RPC, public response and persisted state are unchanged; no alias,
+new owner or budget exception was added. The owning PR passes 19 focused
+Python cases and default premerge; the corrected combination also passes
+strict TS typecheck and all 19 selected premerge checks. The initial collision
+failure remains recorded.
+
+The final combination's rebuilt standalone Core 2.4.3 wheel is installed offline
+in a fresh environment containing only Core and packaging 26.4. Dependency
+check, deep installation Doctor and comparison of all 6,201 runtime payloads
+pass before test dependencies are added.
+
+The final wheel passes all **58** File/SQLite mutation cases in one run: first
+validator binding and revision, target-only reads during update/create replay/
+complete/supersede, large-target delivery, provider-offline refusal, exact
+creation receipts, publication loss, corruption and process-exit recovery.
+Assertions are unchanged; the installed adaptation selects the public Core
+entrypoint, isolated Python, the installed TS provider and a disposable fixture
+working directory. All 291 loaded product modules and 46 observed Effect
+server launches resolve from the installation. Payloads match before and after.
+
+Nine unchanged installed Core cases separately pass first checked-task
+execution, File/SQLite confirmed-result recovery after process loss (including
+renewed/released-lease refusal), and saved-first-Turn retry. The 71 observed
+installed CLI calls check loaded-module origin. Original task identity,
+independent artifact validation, one host invocation, single quota settlement
+and effect-free replay remain enforced; all 6,201 payloads still match.
+
+These checks retain the target-only mutation-preparation transport boundary,
+including the 16 KiB response oracle with unrelated large records and private
+snapshot delivery for a target larger than the ordinary 8 MiB response limit.
+They do not establish indexed provider reads or end-to-end latency gains.
+Markdown delivery and archive-revision reads retain their full-source needs;
+Python remains the transport and I/O adapter to the existing TS authority.
+
+Historical attempts are preserved separately: isolated HOME initially hid the
+existing offline build cache; build attempts also stopped at the unchanged
+2 GiB disk floor. After verified retirement of reproducible old test artifacts,
+only unfinished build stages were retried. On the initial combination, 56
+mutation cases passed and two process-exit cases were rejected by the added
+process observer. Correcting that observer first passed their assertions but
+failed its nonzero-launch requirement; the final targeted rerun passed both.
+Those observer failures are not product failures or an uninterrupted 58-case
+pass. The final rebuilt wheel's 58-case run and nine-case recovery run pass without
+interruption; the successful build/install/test stages maintain at least
+2,414,030,848 bytes free. Documentation premerge separately reached the disk
+floor during concurrent installation smokes; its retry uses the same checks
+serially after archiving the interrupted fixtures. That aggregate retry reached
+its 240-second outer limit after all ten catalog checks and five risk checks
+passed. The remaining three risk checks pass in targeted runs; final bilingual,
+diff and public-boundary checks cover the delivered docs. These are checks
+completed across runs, not a passing aggregate premerge receipt.
+
+This is local installed-composition evidence. Actual Python, Node, File/SQLite
+stores, process termination and independent validators are exercised; host
+output and injected faults are synthetic. No real model, rendered App/IM
+journey, public package publication, merge or complete RFC acceptance is
+claimed. The earlier optional-package and ordinary-installation results retain
+their original revisions and scopes.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
