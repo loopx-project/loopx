@@ -104,7 +104,7 @@ def test_public_cli_accepts_direct_fine_start_and_bootstrap_flags(
             "--goal-id",
             GOAL_ID,
             "--host-surface",
-            "ark-managed-agent",
+            "codex-ide-plugin",
             "--fine-grained",
             "--goal-text",
             "Deliver one checkpoint.",
@@ -201,7 +201,7 @@ def test_fine_packet_plans_one_checkpoint_but_budgets_a_coherent_slice(
         goal_id=GOAL_ID,
         agent_id=None,
         cli_bin="loopx",
-        host_surface="ark-managed-agent",
+        host_surface="codex-ide-plugin",
         goal_text="Explore a branching integration safely.",
         fine_grained=True,
         include_command_pack_detail=True,
@@ -242,7 +242,7 @@ def test_fine_packet_plans_one_checkpoint_but_budgets_a_coherent_slice(
         goal_id=GOAL_ID,
         agent_id=None,
         cli_bin="loopx",
-        host_surface="ark-managed-agent",
+        host_surface="codex-ide-plugin",
         goal_text="Explore a branching integration safely.",
         include_command_pack_detail=True,
     )
@@ -484,7 +484,6 @@ REALISTIC_ROUTE = {
 NATIVE_GOAL_HOSTS = {
     "codex_cli": {"runtime_profile": "codex_cli"},
     "codex_app_ssh_goal": {"runtime_profile": "codex_app_ssh_goal"},
-    "ark_managed_agent_goal": {"runtime_profile": "ark_managed_agent_goal"},
     "traex-cli": {"runtime_profile": "generic_cli", "visible_goal_host": "traex-cli"},
 }
 

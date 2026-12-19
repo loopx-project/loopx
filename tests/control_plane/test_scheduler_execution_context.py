@@ -40,7 +40,6 @@ from loopx.quota import build_quota_should_run
 
 VALID_COMBINATIONS = {
     ("codex_app_server", "outer_controller", "isolated_headless"),
-    ("ark_managed_agent", "goal_runtime", "interactive"),
     ("codex_app", "host_automation", "hosted_automation"),
     ("trae_app", "host_automation", "hosted_automation"),
     ("antigravity_app", "host_automation", "hosted_automation"),
@@ -52,6 +51,7 @@ VALID_COMBINATIONS = {
             "codex_cli", "generic_cli", "claude_code", "kunluncode", "kiro_cli"
         )
         for owner, mode in (
+            ("goal_runtime", "interactive"),
             ("agent_cli_loop", "interactive"),
             ("agent_cli_loop", "isolated_headless"),
             ("outer_controller", "isolated_headless"),
@@ -65,11 +65,6 @@ FIRST_CLASS_RUNTIME_PROFILES = (
         SchedulerRuntimeProfile.CODEX_APP_SERVER,
         ("codex_app_server", "outer_controller", "isolated_headless"),
         " --runtime-profile codex_app_server",
-    ),
-    (
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL,
-        ("ark_managed_agent", "goal_runtime", "interactive"),
-        " --runtime-profile ark_managed_agent_goal",
     ),
     (
         SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT,
@@ -450,8 +445,8 @@ def test_peer_coordination_block_keeps_recoverable_heartbeat_active() -> None:
 
 
 def test_goal_runtime_projects_typed_immediate_continuation() -> None:
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
 
     hint = build_scheduler_hint(
@@ -466,8 +461,8 @@ def test_goal_runtime_projects_typed_immediate_continuation() -> None:
 
 
 def test_goal_runtime_projects_typed_defer_with_recheck_delay() -> None:
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
 
     hint = build_scheduler_hint(
@@ -514,8 +509,8 @@ def test_goal_runtime_identity_rotates_on_selected_todo_contract_change(
     changed_value: str,
     waiting: bool,
 ) -> None:
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     first_payload = _monitor_wait_payload() if waiting else _active_payload()
     first_payload["selected_todo"] = {
@@ -549,8 +544,8 @@ def test_goal_runtime_identity_rotates_on_selected_todo_contract_change(
 
 
 def test_goal_runtime_identity_ignores_non_contract_selected_todo_detail() -> None:
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     first_payload = _active_payload()
     first_payload["selected_todo"] = {
@@ -582,8 +577,8 @@ def test_goal_runtime_identity_ignores_non_contract_selected_todo_detail() -> No
 
 
 def test_goal_runtime_mixed_frontier_continues_runnable_advancement() -> None:
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     status = quota_status_payload(
         goal_id="mixed-frontier-fixture",
@@ -627,8 +622,8 @@ def test_goal_runtime_defer_uses_earliest_frontier_transition() -> None:
 
     from loopx.control_plane.scheduler import scheduler_hint as scheduler_hint_mod
 
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     now = datetime(2026, 8, 2, 6, 0, 0, tzinfo=UTC)
     payload = _monitor_wait_payload()
@@ -676,8 +671,8 @@ def test_goal_runtime_defer_uses_earliest_frontier_transition() -> None:
 def test_goal_runtime_defer_uses_user_gate_deadline_before_monitors() -> None:
     from loopx.control_plane.scheduler import scheduler_hint as scheduler_hint_mod
 
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     now = datetime(2026, 8, 2, 6, 0, 0, tzinfo=UTC)
     payload = _monitor_wait_payload()
@@ -730,8 +725,12 @@ def test_goal_runtime_recheck_uses_utc_instant_of_projected_deadlines(monkeypatc
     ]:
         payload[key] = {"frontier_deadline": {"schema_version": "todo_frontier_deadline_v0",
             "identity": identity, "source": "user_gate", "next_due_at": due, "candidate_count": 1}}
-    hint = build_scheduler_hint(payload, scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL))
+    hint = build_scheduler_hint(
+        payload,
+        scheduler_execution_context=resolve_scheduler_execution_context(
+            {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
+        ),
+    )
     continuation = hint["goal_runtime_continuation"]
     assert continuation["disposition"] == "defer"
     assert continuation["recheck_after_seconds"] == 60
@@ -743,8 +742,8 @@ def test_quota_human_gate_uses_future_user_gate_deadline_before_monitor() -> Non
     from loopx.control_plane.scheduler import scheduler_hint as scheduler_hint_mod
     from loopx.control_plane.todos import quota_summary as quota_summary_mod
 
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     now = datetime(2026, 8, 2, 6, 0, 0, tzinfo=UTC)
     agent_id = "human-gate-frontier-agent"
@@ -826,8 +825,8 @@ def test_quota_payload_compaction_preserves_earliest_frontier_deadline() -> None
     from loopx.control_plane.scheduler import scheduler_hint as scheduler_hint_mod
     from loopx.control_plane.todos import quota_summary as quota_summary_mod
 
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     now = datetime(2026, 8, 2, 6, 0, 0, tzinfo=UTC)
     agent_id = "frontier-deadline-agent"
@@ -1004,8 +1003,8 @@ def test_frontier_deadline_projection_does_not_reorder_selection_lane(
 def test_goal_runtime_quiet_wait_uses_non_monitor_frontier_deadline() -> None:
     from loopx.control_plane.scheduler import scheduler_hint as scheduler_hint_mod
 
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     now = datetime(2026, 8, 2, 6, 0, 0, tzinfo=UTC)
     payload = _monitor_wait_payload()
@@ -1051,8 +1050,8 @@ def test_goal_runtime_quiet_wait_uses_non_monitor_frontier_deadline() -> None:
 def test_goal_runtime_defer_uses_exact_due_inside_host_floor() -> None:
     from loopx.control_plane.scheduler import scheduler_hint as scheduler_hint_mod
 
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     now = datetime(2026, 8, 2, 6, 0, 0, tzinfo=UTC)
     payload = _monitor_wait_payload()
@@ -1083,8 +1082,8 @@ def test_goal_runtime_defer_uses_exact_due_inside_host_floor() -> None:
 
 
 def test_goal_runtime_defer_falls_back_to_codex_interval_without_frontier() -> None:
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
 
     hint = build_scheduler_hint(
@@ -1114,8 +1113,8 @@ def test_non_goal_runtime_does_not_receive_goal_continuation() -> None:
 
 
 def test_goal_runtime_terminal_stop_projects_complete() -> None:
-    context = scheduler_execution_context_for_runtime_profile(
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL
+    context = resolve_scheduler_execution_context(
+        {"host_surface": "generic_cli", "scheduler_owner": "goal_runtime", "execution_mode": "interactive"}
     )
     payload = _monitor_wait_payload()
     payload["effective_action"] = "terminal_no_followup"

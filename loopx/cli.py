@@ -528,6 +528,7 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
         args,
         registry_path=registry_path,
         runtime_root_arg=args.runtime_root,
+        registry_was_supplied=user_supplied_registry(raw_argv),
         print_payload=print_payload,
         output_format=output_format,
     )
