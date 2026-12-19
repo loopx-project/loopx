@@ -1196,6 +1196,16 @@ def test_installed_core_ordinary_turn_defers_explore_evaluation(core_python, tas
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     workspace, runtime, _registry, arguments = task
+    original_command = _command
+
+    def command(python, arguments):
+        argv = original_command(python, arguments)
+        if "run-once" in arguments:
+            argv[3] = argv[3].replace("raise SystemExit(code)",
+                "assert 'loopx.capabilities.context_strategy.turn_hooks' not in sys.modules;raise SystemExit(code)")
+        return argv
+
+    monkeypatch.setitem(globals(), "_command", command)
     isolated = tmp_path / "loads"
     isolated.mkdir()
     isolate_sqlite_runtime(isolated, monkeypatch)
