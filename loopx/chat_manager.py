@@ -267,6 +267,41 @@ def is_manager_channel(value: Any) -> bool:
     return value == "manager" or str(value or "").startswith("manager.external.")
 
 
+def is_steward_coupled_project_context(project_context: Any) -> bool:
+    """Return True iff `project_context` identifies an owner-private writable bound project assistant."""
+    return (
+        isinstance(project_context, Mapping)
+        and project_context.get("kind") == "project_workspace"
+        and project_context.get("audience") == "bound_owner"
+        and project_context.get("grant") == "workspace_write"
+        and project_context.get("filesystem_scope") != "workspace_only"
+    )
+
+
+def is_steward_coupled_project_session(session: Mapping[str, Any]) -> bool:
+    """Return True iff `session` is an owner-private writable bound project assistant Session."""
+    return (
+        session.get("goal_id") is None
+        and session.get("managed_agent_id") is None
+        and session.get("session_mode") == "managed_runtime"
+        and session.get("agent_id") in {"antigravity", "codex"}
+        and is_steward_coupled_project_context(session.get("project_context"))
+    )
+
+
+def is_steward_coupled_binding(row: Mapping[str, Any]) -> bool:
+    """Return True iff `row` is an owner-private Steward or writable project assistant binding."""
+    return (
+        row.get("enabled") is True
+        and row.get("audience", "owner") == "owner"
+        and row.get("executor_endpoint_id") in {"antigravity", "codex"}
+        and (
+            row.get("context_kind") == "steward"
+            or (row.get("context_kind") == "project" and row.get("grant") == "workspace_write")
+        )
+    )
+
+
 # The steward channel resolves its executor, its model and its reasoning effort
 # from one machine-configured default, then one service-environment override,
 # then one shipped product default. The shipped default is the interactive CLI
@@ -1138,12 +1173,15 @@ def manager_session_quota_route(controller: Any, session: Mapping[str, Any]) -> 
     defaults = steward_machine_defaults(controller)
     previous = session.get("manager_executor_allocation") or {}
     primary = _machine_default_text(defaults, "executor_endpoint")
+    coupled_project = is_steward_coupled_project_session(session)
     if (not defaults or defaults.get("status") != "ready"
             or _manager_selection_policy(defaults) != FLEXIBLE_SELECTION_POLICY
             or primary not in {"antigravity", "codex"}
             or set(_manager_eligible_endpoints(defaults)) != {"antigravity", "codex"}
             or previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT
-            or session.get("requested_agent_model_id") or session.get("requested_agent_reasoning_effort")
+            or (not coupled_project and (
+                session.get("requested_agent_model_id") or session.get("requested_agent_reasoning_effort")
+            ))
             or session.get("codex_home") not in (None, str(controller.codex_home))):
         return None
     native = session if session.get("agent_id") == "antigravity" else next((row for row in
@@ -1230,7 +1268,8 @@ def manager_session_model_allocation(
         # belong to machine settings. Adopt concrete choices at the same idle
         # boundary, preserving unset fields and the existing endpoint/history.
         endpoint = session.get("agent_id")
-        if (session.get("goal_id") != MANAGER_AGENT_GOAL_ID or defaults is None
+        if ((session.get("goal_id") != MANAGER_AGENT_GOAL_ID and not is_steward_coupled_project_session(session))
+                or defaults is None
                 or defaults.get("status") != "ready"
                 or _machine_default_text(defaults, "executor_endpoint") != endpoint
                 or not any(_machine_default_endpoint_text(defaults, str(endpoint), name) for name in

@@ -528,6 +528,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                        expected_updated_at: str | None = None,
                        quota_recovery: bool = False, preparation_recovery_attempt: int | None = None,
                        answer_review_admission: bool = False,
+                       steward_reconciliation: bool = False,
                        **changes: Any) -> dict[str, Any]:
         with self._locked_session_path(session_id, "update_chat_session") as path:
             payload = self.load_session(session_id)
@@ -575,37 +576,22 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             if "manager_quota_block" in changes and "agent_id" not in changes:
                 raise ValueError("quota observation belongs to an executor transition")
             if any(key in changes for key in ("agent_id", "executor_endpoint_id", "adapter_kind")):
-                allocation = normalize_manager_executor_allocation(changes.get("manager_executor_allocation", {}))
-                active = self.load_turn(session_id, payload["active_turn_id"]) if payload.get("active_turn_id") else None
-                endpoint = changes.get("agent_id")
-                history = changes.get("upstream_context_history") or []
-                preparation_route = (
-                    type(preparation_recovery_attempt) is int and 1 <= preparation_recovery_attempt <= 3
-                    and payload.get("steward_context") is not None and active is not None
-                    and str(active.get("client_turn_id")).endswith(f"-preparation-{preparation_recovery_attempt}")
+                from .chat.steward_coupled_reconciliation import validate_coupled_executor_transition
+
+                validate_coupled_executor_transition(
+                    self,
+                    session_id,
+                    payload,
+                    changes,
+                    session_channel=_session_channel(payload),
+                    managed_mode=CHAT_SESSION_MODE_MANAGED,
+                    expected_upstream_thread_id=expected_upstream_thread_id,
+                    metadata_review=metadata_review,
+                    quota_recovery=quota_recovery,
+                    preparation_recovery_attempt=preparation_recovery_attempt,
+                    answer_review_admission=answer_review_admission,
+                    steward_reconciliation=steward_reconciliation,
                 )
-                if (expected_upstream_thread_id is None or not _session_channel(payload).startswith("manager")
-                        or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED or payload.get("managed_agent_id")
-                        or payload.get("upstream_mode") not in {"default", "chat"}
-                        or not active or active.get("status") != "queued" or active.get("upstream_turn_id")
-                        or active.get("origin") == "native_loopx"
-                        or answer_review_admission and changes.get("answer_review") is not True
-                        or ("-recovery-" in str(active.get("client_turn_id")) and not preparation_route and not ((metadata_review or quota_recovery or answer_review_admission)
-                            and payload.get("steward_context") is not None and endpoint == "codex"
-                            and str(active.get("client_turn_id")).endswith(
-                                "-metadata-1" if metadata_review else "-review-1" if answer_review_admission else ("-quota-1", "-quota-2"))))
-                        or allocation["selection_policy"] != "flexible"
-                        or allocation["configured_endpoint"] not in {"antigravity", "codex"}
-                        or set(allocation["eligible_endpoints"]) != {"antigravity", "codex"}
-                        or endpoint not in {"antigravity", "codex"} or endpoint == payload.get("agent_id")
-                        or changes.get("executor_endpoint_id") != endpoint or allocation["executor_endpoint"] != endpoint
-                        or changes.get("adapter_kind") != ("codex_app_server" if endpoint == "codex" else "antigravity_ls")
-                        or changes.get("upstream_mode") != ("chat" if endpoint == "codex" else "default")
-                        or not history or history[-1] != {"thread_id": payload["upstream_thread_id"],
-                            "manager_context_version": payload.get("manager_context_version"),
-                            "agent_id": payload["agent_id"], "agent_model_id": payload.get("agent_model_id")}
-                        or changes.get("upstream_thread_id") in {None, payload["upstream_thread_id"]}):
-                    raise ValueError("executor transition requires one unstarted steward Turn and preserved native provenance")
             if "upstream_context_history" in changes:
                 history = changes["upstream_context_history"]
                 previous = payload.get("upstream_context_history") or []
@@ -621,8 +607,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                                 type(item["manager_context_version"]) is not int or item["manager_context_version"] < 0)):
                         raise ValueError("invalid native context provenance")
                     _opaque_id(item["thread_id"], field="upstream_thread_id")
-                    if "agent_id" in item and (not isinstance(item["agent_model_id"], str)
-                            or item["agent_id"] not in {"codex", "antigravity"}):
+                    if "agent_id" in item and (
+                        not (item["agent_model_id"] is None or isinstance(item["agent_model_id"], str))
+                        or item["agent_id"] not in {"codex", "antigravity"}
+                    ):
                         raise ValueError("invalid historical executor provenance")
             if "external_conversation_binding_id" in changes:
                 identity = _opaque_id(changes["external_conversation_binding_id"], field="external_conversation_binding_id")

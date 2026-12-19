@@ -64,27 +64,62 @@ class CommandRunner(Protocol):
 ANTIGRAVITY_DEFAULT_MODEL = "gemini-4-argon-high"
 ANTIGRAVITY_DEFAULT_REASONING_EFFORT = "high"
 
-_ANTIGRAVITY_MODEL_SPECS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+_ANTIGRAVITY_GEMINI_MODEL_SPECS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     ("argon", (("high", "MODEL_PLACEHOLDER_M417"), ("medium", "MODEL_PLACEHOLDER_M418"), ("low", "MODEL_PLACEHOLDER_M419"))),
     ("carbon", (("high", "MODEL_PLACEHOLDER_M427"), ("medium", "MODEL_PLACEHOLDER_M437"), ("low", "MODEL_PLACEHOLDER_M438"))),
     ("neon", (("xhigh", "MODEL_PLACEHOLDER_M535"), ("high", "MODEL_PLACEHOLDER_M532"), ("medium", "MODEL_PLACEHOLDER_M533"), ("low", "MODEL_PLACEHOLDER_M534"))),
     ("hydrogen", (("xhigh", "MODEL_PLACEHOLDER_M528"), ("high", "MODEL_PLACEHOLDER_M525"), ("medium", "MODEL_PLACEHOLDER_M526"), ("low", "MODEL_PLACEHOLDER_M527"))),
 )
+_ANTIGRAVITY_CLAUDE_MODEL_SPECS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "claude-sonnet-5-5",
+        "Claude Sonnet 5.5",
+        (("high", "MODEL_PLACEHOLDER_M405"), ("medium", "MODEL_PLACEHOLDER_M404"), ("low", "MODEL_PLACEHOLDER_M403")),
+    ),
+    (
+        "claude-opus-5-5",
+        "Claude Opus 5.5",
+        (("high", "MODEL_PLACEHOLDER_M402"), ("medium", "MODEL_PLACEHOLDER_M401"), ("low", "MODEL_PLACEHOLDER_M400")),
+    ),
+)
 ANTIGRAVITY_MODEL_PLACEHOLDERS: dict[str, str] = {
-    f"gemini-4-{family}-{effort}": placeholder
-    for family, efforts in _ANTIGRAVITY_MODEL_SPECS
-    for effort, placeholder in efforts
+    **{
+        f"gemini-4-{family}-{effort}": placeholder
+        for family, efforts in _ANTIGRAVITY_GEMINI_MODEL_SPECS
+        for effort, placeholder in efforts
+    },
+    **{
+        f"{family_prefix}-{effort}": placeholder
+        for family_prefix, _, efforts in _ANTIGRAVITY_CLAUDE_MODEL_SPECS
+        for effort, placeholder in efforts
+    },
 }
-ANTIGRAVITY_MODEL_OPTIONS: tuple[AntigravityModelOptionDict, ...] = tuple(
-    {
-        "id": f"gemini-4-{family}-{effort}",
-        "display_name": f"Gemini 4 {family.title()} ({'XHigh' if effort == 'xhigh' else effort.title()})",
-        "is_default": family == "argon" and effort == "high",
-        "default_reasoning_effort": effort,
-        "supported_reasoning_efforts": [{"reasoning_effort": effort}],
-    }
-    for family, efforts in _ANTIGRAVITY_MODEL_SPECS
-    for effort, _ in efforts
+ANTIGRAVITY_PLACEHOLDER_MODELS: dict[str, str] = {
+    placeholder: model_id for model_id, placeholder in ANTIGRAVITY_MODEL_PLACEHOLDERS.items()
+}
+ANTIGRAVITY_MODEL_OPTIONS: tuple[AntigravityModelOptionDict, ...] = (
+    *tuple(
+        AntigravityModelOptionDict(
+            id=f"gemini-4-{family}-{effort}",
+            display_name=f"Gemini 4 {family.title()} ({'XHigh' if effort == 'xhigh' else effort.title()})",
+            is_default=family == "argon" and effort == "high",
+            default_reasoning_effort=effort,
+            supported_reasoning_efforts=[{"reasoning_effort": effort}],
+        )
+        for family, efforts in _ANTIGRAVITY_GEMINI_MODEL_SPECS
+        for effort, _ in efforts
+    ),
+    *tuple(
+        AntigravityModelOptionDict(
+            id=f"{family_prefix}-{effort}",
+            display_name=f"{display_prefix} ({effort.title()})",
+            is_default=False,
+            default_reasoning_effort=effort,
+            supported_reasoning_efforts=[{"reasoning_effort": effort}],
+        )
+        for family_prefix, display_prefix, efforts in _ANTIGRAVITY_CLAUDE_MODEL_SPECS
+        for effort, _ in efforts
+    ),
 )
 
 
@@ -671,13 +706,22 @@ def resolve_antigravity_model_placeholder(
             gate=None,
             error_code="unsupported_configuration",
         )
-    family_alias = {
-        "": "argon", "argon": "argon", "gemini-4-argon": "argon",
-        "carbon": "carbon", "gemini-4-carbon": "carbon",
-        "neon": "neon", "gemini-4-neon": "neon",
-        "hydrogen": "hydrogen", "gemini-4-hydrogen": "hydrogen",
+    family_prefix = {
+        "": "gemini-4-argon",
+        "argon": "gemini-4-argon",
+        "gemini-4-argon": "gemini-4-argon",
+        "carbon": "gemini-4-carbon",
+        "gemini-4-carbon": "gemini-4-carbon",
+        "neon": "gemini-4-neon",
+        "gemini-4-neon": "gemini-4-neon",
+        "hydrogen": "gemini-4-hydrogen",
+        "gemini-4-hydrogen": "gemini-4-hydrogen",
+        "claude-sonnet-5-5": "claude-sonnet-5-5",
+        "sonnet-5-5": "claude-sonnet-5-5",
+        "claude-opus-5-5": "claude-opus-5-5",
+        "opus-5-5": "claude-opus-5-5",
     }.get(raw_model)
-    canonical = f"gemini-4-{family_alias}-{effort or 'high'}" if family_alias else raw_model
+    canonical = f"{family_prefix}-{effort or 'high'}" if family_prefix else raw_model
     if (
         canonical not in ANTIGRAVITY_MODEL_PLACEHOLDERS
         or effort and canonical.rsplit("-", 1)[-1] != effort
@@ -790,6 +834,72 @@ def _extract_user_model_quota(
         float(fraction) if isinstance(fraction, int) else fraction,
         reset,
     )
+
+
+def select_antigravity_quota_fallback_model(
+    user: object,
+    *,
+    current_model_id: str,
+    attempted_models: set[str],
+    requires_images: bool = False,
+    fallback_rows: JsonSeq | None = None,
+) -> tuple[str, str] | None:
+    """Select an offered alternate-family Antigravity model with verified positive quota."""
+    rows: object = None
+    if isinstance(user, Mapping):
+        rows = _subdict(user, "cascadeModelConfigData").get("clientModelConfigs")
+    if not isinstance(rows, list):
+        rows = list(fallback_rows) if fallback_rows is not None else None
+    if not isinstance(rows, list) or not rows:
+        return None
+    current_vendor = "claude" if current_model_id.startswith("claude-") else "gemini"
+    raw_effort = current_model_id.rsplit("-", 1)[-1] if "-" in current_model_id else "high"
+    effort_order_map: dict[str, tuple[str, ...]] = {
+        "xhigh": ("xhigh", "high", "medium", "low"),
+        "high": ("high", "xhigh", "medium", "low"),
+        "medium": ("medium", "high", "low", "xhigh"),
+        "low": ("low", "medium", "high", "xhigh"),
+    }
+    preferred_efforts = effort_order_map.get(raw_effort, ("high", "medium", "low", "xhigh"))
+    vendor_families: dict[str, tuple[str, ...]] = {
+        "claude": ("claude-sonnet-5-5", "claude-opus-5-5"),
+        "gemini": ("gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen"),
+    }
+    vendor_order = ("claude", "gemini") if current_vendor == "gemini" else ("gemini", "claude")
+    for vendor in vendor_order:
+        for effort in preferred_efforts:
+            for family in vendor_families[vendor]:
+                candidate_id = f"{family}-{effort}"
+                if (
+                    candidate_id not in ANTIGRAVITY_MODEL_PLACEHOLDERS
+                    or candidate_id in attempted_models
+                ):
+                    continue
+                matches = _matching_antigravity_model_config(
+                    rows, candidate_id, require_dict_alias=True,
+                )
+                if not matches:
+                    continue
+                row = matches[0]
+                if requires_images and row.get("supportsImages") is False:
+                    continue
+                quota = row.get("quotaInfo")
+                if not _is_dict(quota):
+                    continue
+                fraction = quota.get("remainingFraction", 0)
+                if (
+                    not _is_real_number(fraction)
+                    or not math.isfinite(fraction)
+                    or fraction <= 0
+                    or fraction > 1
+                ):
+                    continue
+                placeholder = str(
+                    _subdict(row, "modelOrAlias").get("model")
+                    or ANTIGRAVITY_MODEL_PLACEHOLDERS[candidate_id]
+                )
+                return candidate_id, placeholder
+    return None
 
 
 def is_endpoint_refreshable_error(exc: CodexChatAgentError) -> bool:

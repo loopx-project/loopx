@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from .event_inbox import (
@@ -34,6 +35,72 @@ MANAGER_CONTEXT_RETENTION_SCHEMA_VERSION = "lark_manager_context_retention_v0"
 def opaque_digest(*values: Any) -> str:
     joined = "\0".join(str(value or "") for value in values)
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:32]
+
+
+_SAFE_QUOTA_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SAFE_QUOTA_DELAY_RE = re.compile(r"^(?:[0-9]{1,3}h)?(?:[0-9]{1,3}m)?(?:[0-9]{1,4}s)?$")
+
+
+def _validated_native_quota_notice(events: list[dict[str, Any]]) -> str | None:
+    raw_quota = next(
+        (
+            event.get("payload", {}).get("quota")
+            for event in reversed(events)
+            if event.get("kind") == "agent.phase"
+            and isinstance(event.get("payload"), Mapping)
+            and event["payload"].get("method") == "native/quota_exhausted"
+        ),
+        None,
+    )
+    if not isinstance(raw_quota, Mapping):
+        return None
+    scope = raw_quota.get("scope")
+    if scope == "account_credits":
+        return (
+            "已收到你的消息，但本次未能完成：当前 Antigravity 账户积分额度已用尽。"
+            "可在设置中切换可用执行器或补充额度后重试；没有生成完整答复，本次请求不会自动重放。"
+        )
+    if scope != "model_quota":
+        return None
+    raw_model = raw_quota.get("model_id")
+    model_id = (
+        raw_model
+        if isinstance(raw_model, str) and _SAFE_QUOTA_MODEL_RE.fullmatch(raw_model) is not None
+        else None
+    )
+    raw_delay = raw_quota.get("reset_delay")
+    reset_delay = (
+        raw_delay
+        if isinstance(raw_delay, str)
+        and bool(raw_delay)
+        and _SAFE_QUOTA_DELAY_RE.fullmatch(raw_delay) is not None
+        else None
+    )
+    raw_reset_at = raw_quota.get("reset_at")
+    reset_at: str | None = None
+    if isinstance(raw_reset_at, str) and 0 < len(raw_reset_at) <= 40:
+        try:
+            if datetime.fromisoformat(raw_reset_at).tzinfo is not None:
+                reset_at = raw_reset_at
+        except ValueError:
+            reset_at = None
+    model_clause = (
+        f"当前 Antigravity 模型（{model_id}）额度已用尽"
+        if model_id is not None
+        else "当前 Antigravity 模型额度已用尽"
+    )
+    if reset_delay and reset_at:
+        reset_clause = f"（预计 {reset_delay} 后、即 {reset_at} 重置）"
+    elif reset_delay:
+        reset_clause = f"（预计 {reset_delay} 后重置）"
+    elif reset_at:
+        reset_clause = f"（预计 {reset_at} 重置）"
+    else:
+        reset_clause = ""
+    return (
+        f"已收到你的消息，但本次未能完成：{model_clause}{reset_clause}。"
+        "可在设置中切换可用模型/执行器，或等待额度重置后重试；没有生成完整答复，本次请求不会自动重放。"
+    )
 
 
 def manager_failure_reply(
@@ -98,6 +165,10 @@ def manager_failure_reply(
             observed = "期间原生助手记录了调用错误。" if type(count) is int and count > 0 else ""
             return code, (f"本次未能完成：{label}。{observed}"
                           "没有生成完整答复，本次请求不会自动重放。")
+    if source_code == "antigravity_step_error":
+        quota_notice = _validated_native_quota_notice(events)
+        if quota_notice is not None:
+            return code, quota_notice
     native_active = any(
         event.get("kind") == "agent.phase"
         and (

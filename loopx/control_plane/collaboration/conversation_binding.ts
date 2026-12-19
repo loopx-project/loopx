@@ -5,7 +5,7 @@ import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.t
 import {EffectRuntimeConflictError, EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {requireAgentCadenceReadback} from "../quota/automation_cadence.ts";
-import {boundConversationExecutorMatches, normalizeProjectContext, normalizeStewardContext, normalizeStewardGoalScope} from "./conversation_scope.ts";
+import {boundConversationExecutorMatches, isStewardCoupledBinding, normalizeProjectContext, normalizeStewardContext, normalizeStewardGoalScope} from "./conversation_scope.ts";
 import {bindStewardManagedActor, normalizeStewardManagedActor} from "./steward_managed_mode.ts";
 
 /** Core owns the context and audience grant. A provider supplies verified,
@@ -272,7 +272,8 @@ export function planConversationBinding(params: JsonObject): JsonObject {
     const allocation = requireJsonObject(session.manager_executor_allocation, "steward executor allocation");
     const defaults = requireJsonObject(params.machine_defaults, "steward machine defaults");
     const endpoint = defaults.executor_endpoint;
-    ensure(previous && previous.context_kind === "steward" && previous.audience !== "group"
+    const steward = previous?.context_kind === "steward";
+    ensure(previous && isStewardCoupledBinding(previous)
       && isStewardEndpoint(previous.executor_endpoint_id) && isStewardEndpoint(endpoint)
       && defaults.status === "ready" && defaults.source === "machine_configuration"
       && ["preferred", "pinned", "flexible"].includes(String(defaults.selection_policy))
@@ -283,15 +284,26 @@ export function planConversationBinding(params: JsonObject): JsonObject {
       && allocation.model === session.agent_model_id && allocation.reasoning_effort === session.agent_reasoning_effort
       && (defaults.executor_model == null || defaults.executor_model === allocation.model)
       && (defaults.executor_reasoning_effort == null || defaults.executor_reasoning_effort === allocation.reasoning_effort)
+      && session.goal_id === (steward ? "loopx-manager" : null)
       && session.agent_id === endpoint && session.executor_endpoint_id === endpoint
       && session.status === "ready" && session.active_turn_id === null && params.queue_empty === true,
       "reconciliation requires the idle original steward and its adopted machine executor");
-    const saved = requireJsonObject(session.steward_context, "original steward context");
-    const rows = replaceBinding(id, {executor_endpoint_id: endpoint});
+    const saved = requireJsonObject(
+      steward ? session.steward_context : session.project_context,
+      steward ? "original steward context" : "original project context",
+    );
+    const patch: JsonObject = steward ? {executor_endpoint_id: endpoint} : {
+      executor_endpoint_id: endpoint,
+      ...(previous.executor_model !== undefined || allocation.configured_model != null ? {executor_model: allocation.model} : {}),
+      ...(previous.executor_reasoning_effort !== undefined || allocation.configured_reasoning_effort != null
+        ? {executor_reasoning_effort: allocation.reasoning_effort} : {}),
+    };
+    const rows = replaceBinding(id, patch);
     resolveBoundConversation({current: {...current, bindings: rows}, binding_id: id, observation: params.observation,
       available_projects: params.available_projects, available_goal_ids: params.available_goal_ids, source_ref: saved.source_ref,
+      ...(steward && saved.topic_ref !== undefined ? {topic_ref: saved.topic_ref} : {}),
       sender_ref: previous.operator_ref, private_human_message: false, origin: "web", session_context: saved, session});
-    return previous.executor_endpoint_id === endpoint ? unchanged : commit(rows);
+    return isDeepStrictEqual(rows, current.bindings) ? unchanged : commit(rows);
   }
   if (params.operation === "configure") {
     const candidate = binding(params.binding);
@@ -669,21 +681,28 @@ function planStewardBindingAdoptionHold(params: JsonObject, request: JsonObject)
       || request.command !== null || params.agent_target != null) return null;
   const original = requireJsonObject(params.steward_adoption_session, "original steward Session");
   const row = binding(params.binding);
+  const steward = row.context_kind === "steward";
   const allocation = original.manager_executor_allocation as JsonObject | undefined;
   const endpoint = original.executor_endpoint_id;
-  if (row.context_kind !== "steward" || row.audience === "group"
+  if (!isStewardCoupledBinding(row)
       || !isStewardEndpoint(row.executor_endpoint_id) || !isStewardEndpoint(endpoint)
       || original.agent_id !== endpoint || endpoint === row.executor_endpoint_id
       || !["preferred", "pinned"].includes(String(allocation?.selection_policy))
       || !["ready", "busy", "stale", "resuming"].includes(String(original.status))) return null;
   const source = requireJsonObject(request.source, "original owner source");
   const context = requireJsonObject(params.context, "verified steward context");
-  const saved = requireJsonObject(original.steward_context, "saved steward context");
+  const saved = requireJsonObject(
+    steward ? original.steward_context : original.project_context,
+    steward ? "saved steward context" : "saved project context",
+  );
   ensure(matchesPrivateOwnerSource(row, request, source, context)
-    && context.audience === "bound_owner" && context.grant === "portfolio_read"
-    && original.goal_id === "loopx-manager" && original.session_mode === "managed_runtime"
-    && original.project_context == null && original.channel_id === boundChannelId(true, row.binding_id, source.source_ref, context.topic_ref)
-    && matchesStewardContext(saved, context, row), "the original steward Session belongs to another source");
+    && context.audience === "bound_owner"
+    && context.grant === (steward ? "portfolio_read" : "workspace_write")
+    && original.goal_id === (steward ? "loopx-manager" : null) && original.session_mode === "managed_runtime"
+    && (steward ? original.project_context : original.steward_context) == null
+    && original.channel_id === boundChannelId(steward, row.binding_id, source.source_ref, steward ? context.topic_ref : undefined)
+    && (steward ? matchesStewardContext(saved, context, row) : isDeepStrictEqual(saved, context)),
+    "the original steward Session belongs to another source");
   return {operation: "hold_steward_binding", session_id: sessionIdentity(original.session_id, "original steward Session")};
 }
 

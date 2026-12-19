@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 import hashlib
@@ -41,6 +42,7 @@ from .antigravity_cascade import (
     ANTIGRAVITY_MAX_CASCADE_STEPS,
     ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES,
     ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES,
+    ANTIGRAVITY_QUOTA_FALLBACK_CONTINUE_PROMPT,
     ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
     _MISSING_STEPS,
     _check_hard_timeout,
@@ -49,6 +51,7 @@ from .antigravity_cascade import (
     _native_completion_facts,
     _read_trajectory_steps as _read_trajectory_steps,
     _running_snapshot_steps,
+    _trailing_effective_step,
     _turn_progress_snapshot as _turn_progress_snapshot,
     _validate_review_envelope,
 )
@@ -72,6 +75,7 @@ from .antigravity_discovery import (
     _cascade_summary_entry,
     _local_url as _local_url,
     _rpc_post as _rpc_post,
+    _subdict,
     can_retry_start_cascade as _can_retry_start_cascade,
     is_endpoint_refreshable_error as _is_endpoint_refreshable_error,
     resolve_antigravity_model_placeholder,
@@ -87,6 +91,7 @@ __all__ = [
     "ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES",
     "ANTIGRAVITY_MODEL_OPTIONS",
     "ANTIGRAVITY_MODEL_PLACEHOLDERS",
+    "ANTIGRAVITY_QUOTA_FALLBACK_CONTINUE_PROMPT",
     "ANTIGRAVITY_ROLLOVER_MAX_ITEM_CHARS",
     "ANTIGRAVITY_ROLLOVER_MAX_MESSAGES",
     "ANTIGRAVITY_ROLLOVER_MAX_TOTAL_CHARS",
@@ -273,6 +278,7 @@ class AntigravityAdapter:
         hard_timeout_sec: float | None = None, max_cascade_steps: int | None = None,
         env: Mapping[str, str] | None = None,
         workspace_instructions_loaded: bool = False,
+        allow_quota_model_fallback: bool = False,
     ) -> None:
         self.work_dir = work_dir.resolve()
         _check_positive_timeout(idle_timeout_sec, "idle")
@@ -314,6 +320,8 @@ class AntigravityAdapter:
         self._cancel_acknowledged = False
         self._launch_guard: Callable[[], AbstractContextManager[None]] | None = None
         self._steward_report_reader: Callable[[str, object], JsonDict] | None = None
+        self._allow_quota_model_fallback = bool(allow_quota_model_fallback)
+        self._quota_fallback_state: tuple[str, str, float] | None = None
 
     @property
     def current_model_id(self) -> str:
@@ -416,6 +424,9 @@ class AntigravityAdapter:
             idle_timeout_sec=idle_timeout_sec, hard_timeout_sec=hard_timeout_sec,
             max_cascade_steps=max_steps, env=env,
             workspace_instructions_loaded=workspace_instructions_loaded,
+            allow_quota_model_fallback=(
+                str((executor_model or {}).get("selection_policy") or "").strip() == "flexible"
+            ),
         )
 
     def _build_turn_prompt(self, message: str, *, isolated_cascade: bool = False, raw_prompt: bool = False) -> str:
@@ -450,9 +461,60 @@ class AntigravityAdapter:
         )
         return "\n\n".join(parts)
 
-    def _build_cascade_config(self) -> JsonDict:
+    def _effective_turn_model(self) -> tuple[str, str]:
+        state = self._quota_fallback_state
+        if state is not None and not self._read_only_review:
+            fb_model, fb_placeholder, expires_at = state
+            if time.time() < expires_at:
+                return fb_model, fb_placeholder
+            self._quota_fallback_state = None
+        return self.model_id, self.model_placeholder
+
+    def _remember_quota_fallback(
+        self, fallback_model_id: str, fallback_placeholder: str, quota_info: JsonMap,
+    ) -> None:
+        now = time.time()
+        expires_at = now + 300.0
+        raw_reset_at = quota_info.get("reset_at")
+        if isinstance(raw_reset_at, str) and raw_reset_at:
+            try:
+                parsed_epoch = datetime.fromisoformat(raw_reset_at).timestamp()
+                if parsed_epoch > now:
+                    expires_at = min(parsed_epoch, now + 900.0)
+            except ValueError:
+                pass
+        self._quota_fallback_state = (fallback_model_id, fallback_placeholder, expires_at)
+
+    def _select_quota_fallback_model(
+        self, current_model_id: str, attempted_models: set[str], requires_images: bool,
+    ) -> tuple[str, str] | None:
+        try:
+            status_resp = self._post_idempotent("GetUserStatus", {}, timeout=5.0)
+        except Exception:
+            return None
+        fallback_rows: list[JsonDict] | None = None
+        user_status = status_resp.get("userStatus")
+        if not isinstance(user_status, Mapping) or not isinstance(
+            _subdict(user_status, "cascadeModelConfigData").get("clientModelConfigs"), list
+        ):
+            try:
+                cfg_resp = self._post_idempotent("GetCascadeModelConfigData", {}, timeout=3.0)
+                raw_rows = cfg_resp.get("clientModelConfigs")
+                if isinstance(raw_rows, list):
+                    fallback_rows = [row for row in raw_rows if isinstance(row, dict)]
+            except Exception:
+                fallback_rows = None
+        return _discovery.select_antigravity_quota_fallback_model(
+            user_status,
+            current_model_id=current_model_id,
+            attempted_models=attempted_models,
+            requires_images=requires_images,
+            fallback_rows=fallback_rows,
+        )
+
+    def _build_cascade_config(self, model_placeholder: str | None = None) -> JsonDict:
         return _cascade.build_cascade_config(
-            self.model_placeholder,
+            model_placeholder or self.model_placeholder,
             restricted=self.runtime_profile == "restricted" or self._read_only_review,
         )
 
@@ -584,10 +646,17 @@ class AntigravityAdapter:
         full_prompt = self._build_turn_prompt(
             message, isolated_cascade=isolated_cascade, raw_prompt=raw_prompt,
         )
+        active_model_id, active_model_placeholder = (
+            (self.model_id, self.model_placeholder)
+            if isolated_cascade
+            else self._effective_turn_model()
+        )
+        attempted_quota_models: set[str] = {active_model_id}
+        emitted_quota_exhausted_steps: set[int] = set()
         send_payload: JsonDict = {
             "cascadeId": target_cascade_id,
             "items": [{"text": full_prompt}],
-            "cascadeConfig": self._build_cascade_config(),
+            "cascadeConfig": self._build_cascade_config(active_model_placeholder),
             **({"media": media} if media else {}),
         }
         with self._send_lock:
@@ -884,7 +953,8 @@ class AntigravityAdapter:
                     full_prompt=full_prompt, read_only_review=self._read_only_review, raw_prompt=raw_prompt,
                     idle_expired=idle_expired, deadline=deadline, retry_state=retry_state,
                     send_lock=self._send_lock, post_fn=self._post,
-                    cascade_config_fn=self._build_cascade_config, wait_fn=self._interrupted.wait,
+                    cascade_config_fn=lambda: self._build_cascade_config(active_model_placeholder),
+                    wait_fn=self._interrupted.wait,
                     check_interrupted_fn=self._check_interrupted, monotonic_fn=lambda: time.monotonic(),
                     timeout_fn=timeout, event_sink=event_sink,
                 ):
@@ -893,6 +963,74 @@ class AntigravityAdapter:
                         emitted_text_by_step.clear()
                     idle_status_since, last_summary_key, last_progress_at = None, None, time.monotonic()
                     continue
+                effective_tail = _trailing_effective_step(current_steps)
+                tail_idx = effective_tail[0] if effective_tail is not None else None
+                tail_step = effective_tail[1] if effective_tail is not None else {}
+                tail_error_msg = (
+                    _subdict(tail_step, "errorMessage")
+                    if tail_step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+                    and tail_step.get("status") != "CORTEX_STEP_STATUS_CLEARED"
+                    else {}
+                )
+                quota_info = (
+                    _obs._classify_quota_step_error(tail_error_msg, default_model_id=active_model_id)
+                    if tail_error_msg
+                    else None
+                )
+                if quota_info is not None:
+                    fallback_selected = _obs._try_fallback_quota_step_error(
+                        current_steps,
+                        cascade_id=target_cascade_id,
+                        total_steps=total_steps,
+                        full_prompt=full_prompt,
+                        active_model_id=active_model_id,
+                        attempted_models=attempted_quota_models,
+                        allow_quota_model_fallback=self._allow_quota_model_fallback,
+                        emitted_visible_delta=emitted_visible_delta,
+                        has_media=bool(media),
+                        read_only_review=self._read_only_review,
+                        raw_prompt=raw_prompt,
+                        idle_expired=idle_expired,
+                        deadline=deadline,
+                        retry_state=retry_state,
+                        quota_info=quota_info,
+                        select_fallback_fn=self._select_quota_fallback_model,
+                        send_lock=self._send_lock,
+                        post_fn=self._post,
+                        cascade_config_fn=self._build_cascade_config,
+                        check_interrupted_fn=self._check_interrupted,
+                        monotonic_fn=lambda: time.monotonic(),
+                        timeout_fn=timeout,
+                        event_sink=event_sink,
+                    )
+                    if fallback_selected is not None:
+                        active_model_id, active_model_placeholder = fallback_selected
+                        if not isolated_cascade and not self._read_only_review:
+                            self._remember_quota_fallback(
+                                active_model_id, active_model_placeholder, quota_info,
+                            )
+                        stream_filter, latest_response_text = VisibleResponseStreamFilter(), ""
+                        emitted_text_by_step.clear()
+                        idle_status_since, last_summary_key, last_progress_at = None, None, time.monotonic()
+                        continue
+                    if (
+                        event_sink is not None
+                        and tail_idx is not None
+                        and tail_idx not in emitted_quota_exhausted_steps
+                        and not (
+                            tail_step.get("status") == "CORTEX_STEP_STATUS_CLEARED"
+                            and tail_error_msg.get("shouldShowUser") is not True
+                        )
+                    ):
+                        emitted_quota_exhausted_steps.add(tail_idx)
+                        event_sink(
+                            "agent.phase",
+                            {
+                                "method": "native/quota_exhausted",
+                                "quota": quota_info,
+                                "label": "当前模型额度已用尽",
+                            },
+                        )
                 if _cascade._verify_idle_terminal(
                     current_steps, full_prompt=full_prompt, read_only_review=self._read_only_review,
                     idle_expired=idle_expired, timeout_fn=timeout, on_retire_active_turn=self._retire_active_turn,

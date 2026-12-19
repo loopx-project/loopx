@@ -256,6 +256,14 @@ class MachineConfigurationRequestMixin:
                 error_code="machine_configuration_apply_failed",
             )
             return
+        if execute and "steward_executor" in (result.get("changed_namespaces") or ()):
+            controller = getattr(self.server, "runtime_controller", None)
+            reconcile = getattr(controller, "reconcile_steward_coupled_executors", None)
+            if callable(reconcile):
+                try:
+                    reconcile()
+                except Exception:  # noqa: BLE001 - durable config write already verified; live session sync is best-effort.
+                    pass
         self._send_json(
             _public_payload(result, registry=registry),
             status=200 if execute else 201,
@@ -302,6 +310,14 @@ class MachineConfigurationRequestMixin:
                 error_code="machine_configuration_rollback_failed",
             )
             return
+        if execute and "steward_executor" in (result.get("changed_namespaces") or ()):
+            controller = getattr(self.server, "runtime_controller", None)
+            reconcile = getattr(controller, "reconcile_steward_coupled_executors", None)
+            if callable(reconcile):
+                try:
+                    reconcile()
+                except Exception:  # noqa: BLE001 - durable config write already verified; live session sync is best-effort.
+                    pass
         self._send_json(
             _public_payload(result, registry=registry),
             status=200 if execute else 201,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {boundConversationExecutorMatches, resolveConversationScope, projectConversationIdentity, stewardConversationIdentity} from "../../loopx/control_plane/collaboration/conversation_scope.ts";
+import {boundConversationExecutorMatches, isStewardCoupledBinding, resolveConversationScope, projectConversationIdentity, stewardConversationIdentity} from "../../loopx/control_plane/collaboration/conversation_scope.ts";
 
 test("result review narrows runtime effects without rewriting the original grant or native store", () => {
   const context = {kind: "project_workspace", project_ref: "a".repeat(24), workspace_path: "/synthetic/project",
@@ -181,5 +181,17 @@ test("boundConversationExecutorMatches validates bidirectional flexible fallback
       },
     }), false);
     assert.equal(boundConversationExecutorMatches({...primaryRow, audience: "group"}, directFresh), false);
+
+    const coupledProjectRow = {
+      context_kind: "project",
+      audience: "owner",
+      grant: "workspace_write",
+      executor_endpoint_id: configured,
+    };
+    assert.equal(isStewardCoupledBinding(coupledProjectRow), true);
+    assert.equal(boundConversationExecutorMatches(coupledProjectRow, primaryMigrated), true);
+    assert.equal(boundConversationExecutorMatches(coupledProjectRow, directFresh), true);
+    assert.equal(boundConversationExecutorMatches({...coupledProjectRow, audience: "group"}, primaryMigrated), false);
+    assert.equal(boundConversationExecutorMatches({...coupledProjectRow, grant: "workspace_read"}, primaryMigrated), false);
   }
 });

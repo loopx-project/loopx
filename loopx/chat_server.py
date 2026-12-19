@@ -1967,6 +1967,7 @@ def serve_chat(
         ).start()
         # Resume confirmed creation requests via Session queue (rechecking gates).
         server.runtime_controller.resume_creation_requests()
+        server.runtime_controller.reconcile_steward_coupled_executors()
         bindings = server.runtime_controller.project_contexts.conversation_bindings
         if bindings is not None:
             bindings.reconcile_steward_executors()

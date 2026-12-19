@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Callable, Mapping, Sequence
@@ -16,6 +18,7 @@ from ...chat_agent import CodexChatAgentError
 from . import antigravity_cascade as _cascade
 from .antigravity_cascade import (
     ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES,
+    ANTIGRAVITY_QUOTA_FALLBACK_CONTINUE_PROMPT,
     ANTIGRAVITY_TRANSIENT_CONTINUE_PROMPT,
     ManagerInputMatcher,
     _SETTLED_STEP_STATUSES,
@@ -49,6 +52,8 @@ from .antigravity_contracts import (
 )
 from .antigravity_discovery import (
     ANTIGRAVITY_DEFAULT_MODEL,
+    ANTIGRAVITY_MODEL_PLACEHOLDERS,
+    ANTIGRAVITY_PLACEHOLDER_MODELS,
     DiscoverFn,
     EventSink,
     RpcPostFn,
@@ -87,6 +92,18 @@ _NON_TRANSIENT_ERROR_MARKERS = (
 _NON_TRANSIENT_GRPC_CODES = frozenset({3, 7, 8, 16})
 _TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
 _INTERRUPTED_ALLOWED_EXTRA_KEYS = frozenset({"customExtensions", "taskDetails"})
+_QUOTA_ERROR_MARKERS = (
+    "quota_exhausted",
+    "individual quota reached",
+    "usage limit reached",
+    "quota exceeded",
+)
+_QUOTA_DELAY_PROSE_RE = re.compile(
+    r"Resets in\s+([0-9]{1,3}h(?:[0-9]{1,2}m)?(?:[0-9]{1,2}s)?|[0-9]{1,3}m(?:[0-9]{1,2}s)?|[0-9]{1,4}s)\b",
+    re.IGNORECASE,
+)
+_QUOTA_DELAY_TOKEN_RE = re.compile(r"^(?:[0-9]{1,3}h)?(?:[0-9]{1,3}m)?(?:[0-9]{1,4}s)?$")
+ANTIGRAVITY_MAX_QUOTA_FALLBACK_ATTEMPTS = 2
 
 
 def _turn_opening_inputs(indexed: Sequence[IndexedStep]) -> list[IndexedStep]:
@@ -549,6 +566,230 @@ def _try_continue_transient_step_error(
     return True
 
 
+def _sanitize_quota_delay(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r"\.[0-9]+s$", "s", raw.strip())
+    if not cleaned or _QUOTA_DELAY_TOKEN_RE.fullmatch(cleaned) is None:
+        return None
+    return cleaned
+
+
+def _sanitize_quota_reset_at(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    candidate = raw.strip()
+    if not candidate or len(candidate) > 40:
+        return None
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return candidate
+
+
+def _classify_quota_step_error(
+    error_message: JsonMap,
+    *,
+    default_model_id: str | None = None,
+) -> JsonDict | None:
+    """Classify a non-cleared Antigravity quota step failure into strictly validated facts."""
+    if not _is_dict(error_message) or error_message.get("shouldShowUser") is False:
+        return None
+    error = error_message.get("error")
+    if not _is_dict(error):
+        return None
+    if _account_credit_failure(error):
+        return {
+            "scope": "account_credits",
+            "model_id": None,
+            "reset_delay": None,
+            "reset_at": None,
+        }
+    raw_model: str | None = None
+    raw_delay: str | None = None
+    raw_reset_at: str | None = None
+    saw_quota_reason = False
+    raw_details = error.get("rpcErrorDetails")
+    detail_texts: list[str] = []
+    if isinstance(raw_details, list):
+        for item in raw_details:
+            if not isinstance(item, str):
+                continue
+            detail_texts.append(item)
+            try:
+                parsed = json.loads(item)
+            except ValueError:
+                continue
+            if not _is_dict(parsed):
+                continue
+            if (
+                parsed.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"
+                and parsed.get("reason") in {"QUOTA_EXHAUSTED", "RATE_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED"}
+            ):
+                saw_quota_reason = True
+                meta = _subdict(parsed, "metadata")
+                meta_model = meta.get("model")
+                if isinstance(meta_model, str) and meta_model.strip():
+                    raw_model = meta_model.strip()
+                meta_delay = meta.get("quotaResetDelay")
+                if isinstance(meta_delay, str) and meta_delay.strip():
+                    raw_delay = meta_delay.strip()
+                meta_reset = meta.get("quotaResetTimeStamp")
+                if isinstance(meta_reset, str) and meta_reset.strip():
+                    raw_reset_at = meta_reset.strip()
+    user_msg = str(error.get("userErrorMessage") or "")
+    model_msg = str(error.get("modelErrorMessage") or "")
+    short_msg = str(error.get("shortError") or "")
+    combined_lower = "\n".join((user_msg, model_msg, short_msg, *detail_texts)).lower()
+    code = error.get("errorCode")
+    is_quota = (
+        saw_quota_reason
+        or any(marker in combined_lower for marker in _QUOTA_ERROR_MARKERS)
+        or (code in {429, 8} and "resource_exhausted" in combined_lower)
+    )
+    if not is_quota:
+        return None
+    if raw_delay is None:
+        prose_match = _QUOTA_DELAY_PROSE_RE.search(user_msg) or _QUOTA_DELAY_PROSE_RE.search(short_msg)
+        if prose_match is not None:
+            raw_delay = prose_match.group(1)
+    mapped_model = ANTIGRAVITY_PLACEHOLDER_MODELS.get(raw_model or "", raw_model or "")
+    resolved_model = (
+        mapped_model
+        if mapped_model in ANTIGRAVITY_MODEL_PLACEHOLDERS
+        else (
+            default_model_id
+            if isinstance(default_model_id, str) and default_model_id in ANTIGRAVITY_MODEL_PLACEHOLDERS
+            else None
+        )
+    )
+    return {
+        "scope": "model_quota",
+        "model_id": resolved_model,
+        "reset_delay": _sanitize_quota_delay(raw_delay),
+        "reset_at": _sanitize_quota_reset_at(raw_reset_at),
+    }
+
+
+def _try_fallback_quota_step_error(
+    current_steps: Sequence[IndexedStep],
+    *,
+    cascade_id: str,
+    total_steps: int,
+    full_prompt: str,
+    active_model_id: str,
+    attempted_models: set[str],
+    allow_quota_model_fallback: bool,
+    emitted_visible_delta: bool,
+    has_media: bool,
+    read_only_review: bool,
+    raw_prompt: bool,
+    idle_expired: bool,
+    deadline: float | None,
+    retry_state: dict[str, int | None],
+    quota_info: JsonDict,
+    select_fallback_fn: Callable[[str, set[str], bool], tuple[str, str] | None],
+    send_lock: threading.Lock,
+    post_fn: Callable[..., AntigravityRpcResponseDict],
+    cascade_config_fn: Callable[[str], JsonDict],
+    check_interrupted_fn: Callable[[], None],
+    monotonic_fn: Callable[[], float],
+    timeout_fn: Callable[[str], None],
+    event_sink: EventSink | None,
+) -> tuple[str, str] | None:
+    """Switch to an offered alternate-family model in the same cascade on zero-delta model quota failure."""
+    segments = _split_turn_segments(current_steps) if len(current_steps) >= 2 else None
+    if (
+        not allow_quota_model_fallback
+        or emitted_visible_delta
+        or read_only_review
+        or raw_prompt
+        or idle_expired
+        or quota_info.get("scope") != "model_quota"
+        or len(attempted_models) > ANTIGRAVITY_MAX_QUOTA_FALLBACK_ATTEMPTS
+        or segments is None
+        or not segments
+        or _transient_continuation_budget_exhausted(segments)
+    ):
+        return None
+    first_step = current_steps[0][1]
+    effective = _trailing_effective_step(current_steps)
+    if effective is None:
+        return None
+    final_idx, final_step = effective
+    if (
+        first_step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+        or first_step.get("status") != "CORTEX_STEP_STATUS_DONE"
+        or _native_user_input_text(first_step) != full_prompt
+        or final_idx == retry_state.get("last_error_idx")
+        or final_step.get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+        or final_step.get("status") != "CORTEX_STEP_STATUS_DONE"
+        or not all(
+            step.get("status") in _SETTLED_STEP_STATUSES
+            or (
+                idx < final_idx
+                and (
+                    _is_detached_background_task_step(step)
+                    or (
+                        step.get("status") == "CORTEX_STEP_STATUS_PENDING"
+                        and step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+                    )
+                )
+            )
+            for idx, step in current_steps
+        )
+    ):
+        return None
+    check_interrupted_fn()
+    if deadline is not None and monotonic_fn() >= deadline:
+        timeout_fn("hard")
+    selected = select_fallback_fn(active_model_id, attempted_models, has_media)
+    if selected is None:
+        return None
+    fallback_model_id, fallback_placeholder = selected
+    check_interrupted_fn()
+    if deadline is not None and monotonic_fn() >= deadline:
+        timeout_fn("hard")
+    with send_lock:
+        check_interrupted_fn()
+        recheck = post_fn("GetCascadeTrajectory", {"cascadeId": cascade_id}, timeout=10.0)
+        if (
+            recheck.get("status") != "CASCADE_RUN_STATUS_IDLE"
+            or _as_int(recheck.get("numTotalSteps")) != total_steps
+        ):
+            return None
+        attempt = (retry_state.get("count") or 0) + 1
+        retry_state["count"] = attempt
+        retry_state["last_error_idx"] = final_idx
+        retry_state["await_total"] = total_steps
+        retry_state["idle_polls"] = 0
+        attempted_models.add(fallback_model_id)
+        if event_sink is not None:
+            event_sink(
+                "agent.phase",
+                {
+                    "method": "native/quota_fallback",
+                    "from_model_id": quota_info.get("model_id") or active_model_id,
+                    "to_model_id": fallback_model_id,
+                    "attempt": len(attempted_models) - 1,
+                    "label": f"当前模型额度已用尽，已在原会话自动切换至 {fallback_model_id} 继续处理",
+                },
+            )
+        post_fn(
+            "SendUserCascadeMessage",
+            {
+                "cascadeId": cascade_id,
+                "items": [{"text": ANTIGRAVITY_QUOTA_FALLBACK_CONTINUE_PROMPT}],
+                "cascadeConfig": cascade_config_fn(fallback_placeholder),
+            },
+            timeout=15.0,
+        )
+    return fallback_model_id, fallback_placeholder
+
+
 def observe_quota_failure(
     *,
     cascade_id: str,
@@ -624,7 +865,12 @@ def observe_quota_failure(
             and v.get("domain") == "cloudcode-pa.googleapis.com"
             and v.get("reason") == "QUOTA_EXHAUSTED"
         ]
-        quota_model = _subdict(quota[0], "metadata").get("model") if len(quota) == 1 else None
+        raw_quota_model = _subdict(quota[0], "metadata").get("model") if len(quota) == 1 else None
+        quota_model = (
+            ANTIGRAVITY_PLACEHOLDER_MODELS.get(raw_quota_model, raw_quota_model)
+            if isinstance(raw_quota_model, str) and raw_quota_model
+            else None
+        )
         account_credit = _account_credit_failure(error)
         if not account_credit and (error.get("errorCode") != 429 or not isinstance(quota_model, str) or not quota_model):
             return None
