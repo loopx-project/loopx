@@ -798,3 +798,99 @@ def test_sqlite_project_markdown_zero_archive_active_field_omission_and_cold_rea
     assert item["note"] == full_note
     if "required_write_scopes" in todo_payload:
         assert item["required_write_scopes"] == todo_payload["required_write_scopes"]
+
+
+def test_global_registry_health_supports_over_8mib_local_snapshot_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.goals.global_registry_health import merge_goal_entries
+
+    snapshot_tmp = tmp_path / "snapshot_tmp"
+    snapshot_tmp.mkdir()
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(snapshot_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(snapshot_tmp))
+
+    source_a = str((tmp_path / "source_a" / "registry.json").resolve())
+    source_b = str((tmp_path / "source_b" / "registry.json").resolve())
+    large_notes = "x" * (effect_runtime.MAX_REQUEST_BYTES + 1_000_000)
+    existing = [
+        {
+            "id": "goal-large-existing",
+            "status": "active",
+            "repo": str(tmp_path / "repo-a"),
+            "state_file": ".codex/goals/goal-large-existing/ACTIVE_GOAL_STATE.md",
+            "source_registry": source_a,
+            "notes": large_notes,
+        },
+        {
+            "id": "goal-updated",
+            "status": "active",
+            "repo": str(tmp_path / "repo-b"),
+            "state_file": ".codex/goals/goal-updated/ACTIVE_GOAL_STATE.md",
+            "source_registry": source_a,
+            "recommended_action": "Preserve attention override across snapshot.",
+            "synced_at": "2026-01-01T00:00:00+00:00",
+        },
+    ]
+    incoming = [
+        {
+            "id": "goal-updated",
+            "status": "active",
+            "repo": str(tmp_path / "repo-b"),
+            "state_file": ".codex/goals/goal-updated/ACTIVE_GOAL_STATE.md",
+            "source_registry": source_b,
+            "synced_at": "2026-01-02T00:00:00+00:00",
+        },
+        {
+            "id": "goal-added",
+            "status": "active",
+            "repo": str(tmp_path / "repo-c"),
+            "state_file": ".codex/goals/goal-added/ACTIVE_GOAL_STATE.md",
+            "source_registry": source_b,
+            "synced_at": "2026-01-02T00:00:00+00:00",
+        },
+    ]
+    payload_bytes = len(
+        json.dumps(
+            {
+                "action": "merge_goal_entries",
+                "existing": existing,
+                "incoming": incoming,
+                "allow_route_replacement": False,
+                "unchanged_siblings": [],
+                "resolved_sources": {source_a: source_a, source_b: source_b},
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    assert (
+        effect_runtime.MAX_REQUEST_BYTES
+        < payload_bytes
+        < effect_runtime.MAX_LOCAL_SNAPSHOT_BYTES
+    )
+
+    merged, actions, synced_ids, collisions = merge_goal_entries(
+        existing,
+        incoming,
+        allow_route_replacement=True,
+    )
+
+    assert actions == ["goal-updated:replaced-route", "goal-added:added"]
+    assert synced_ids == ["goal-updated", "goal-added"]
+    assert len(collisions) == 1
+    assert collisions[0]["goal_id"] == "goal-updated"
+    assert len(merged) == 3
+    merged_by_id = {entry["id"]: entry for entry in merged}
+    assert merged_by_id["goal-large-existing"]["notes"] == large_notes
+    assert (
+        merged_by_id["goal-updated"]["recommended_action"]
+        == "Preserve attention override across snapshot."
+    )
+    assert merged_by_id["goal-added"]["source_registry"] == source_b
+    assert list(snapshot_tmp.glob("loopx-effect-*/params.json")) == []
+    assert list(snapshot_tmp.glob("loopx-effect-*/response.json")) == []

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Mapping, Sequence
 import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
+
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
 
 
 ATTENTION_OVERRIDE_FIELDS = (
@@ -17,6 +18,8 @@ ATTENTION_OVERRIDE_FIELDS = (
 )
 
 ROUTE_FIELDS = ("source_registry", "repo", "state_file")
+
+_HEALTH_EFFECT = "goal.global_registry_health.evaluate"
 
 
 def _list_items(value: object) -> list[object]:
@@ -47,6 +50,39 @@ def _resolve_source_text(value: object) -> str:
         return str(Path(text).expanduser().resolve())
     except OSError:
         return text
+
+
+def _json_value(value: object) -> object:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(k): _json_value(v) for k, v in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def _collect_resolved_sources(*collections: Sequence[object]) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for items in collections:
+        for item in items:
+            if isinstance(item, Mapping):
+                source = item.get("source_registry")
+                if source is not None:
+                    text = str(source)
+                    if text not in resolved:
+                        resolved[text] = _resolve_source_text(source)
+    return resolved
+
+
+def _eval_policy(action: str, **payload: object) -> dict[str, Any]:
+    try:
+        return cast(
+            dict[str, Any],
+            effect_runtime_projection_result(_HEALTH_EFFECT, {"action": action, **payload}),
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _registry_projects(registry: Mapping[str, object], *, source: str) -> list[object]:
@@ -112,54 +148,31 @@ def route_snapshot(goal: Mapping[str, object] | None) -> dict[str, str | None]:
 def route_collision(
     existing: Mapping[str, object], incoming: Mapping[str, object]
 ) -> dict[str, object] | None:
-    existing_route, incoming_route = route_snapshot(existing), route_snapshot(incoming)
-    changed = [
-        field
-        for field in ROUTE_FIELDS
-        if existing_route.get(field)
-        and incoming_route.get(field)
-        and existing_route.get(field) != incoming_route.get(field)
-    ]
-    if not changed:
-        return None
-    return {
-        "goal_id": str(incoming.get("id") or existing.get("id") or ""),
-        "changed_fields": changed,
-        "existing_route": existing_route,
-        "incoming_route": incoming_route,
-    }
+    result = _eval_policy(
+        "route_collision",
+        existing=_json_value(existing),
+        incoming=_json_value(incoming),
+        resolved_sources=_collect_resolved_sources((existing, incoming)),
+    )
+    collision = result.get("collision")
+    return cast(dict[str, object], collision) if isinstance(collision, dict) else None
 
 
 def collision_message(collision: Mapping[str, object]) -> str:
-    goal_id = collision.get("goal_id") or "<unknown>"
-    fields = ", ".join(_str_items(collision.get("changed_fields")))
-    return (
-        f"global route collision for goal_id {goal_id}: {fields} would change. "
-        "Use the existing source_registry to register agents, choose a new --fork-goal id, "
-        "or rerun with --replace-state to write a global registry backup and replace the route."
-    )
+    result = _eval_policy("collision_message", collision=_json_value(collision))
+    return str(result["message"])
 
 
 def preserve_attention_override(
     existing: Mapping[str, object], incoming: Mapping[str, object]
 ) -> dict[str, object]:
-    merged = {
-        key: value for key, value in incoming.items() if key != "clear_attention_override"
-    }
-    if incoming.get("clear_attention_override") or same_source_registry(existing, incoming):
-        return merged
-
-    preserved = False
-    for field in ATTENTION_OVERRIDE_FIELDS:
-        if merged.get(field) or not existing.get(field):
-            continue
-        merged[field] = existing[field]
-        preserved = True
-    if preserved and existing.get("attention_override_synced_from"):
-        merged["attention_override_synced_from"] = existing.get(
-            "attention_override_synced_from"
-        )
-    return merged
+    result = _eval_policy(
+        "preserve_attention_override",
+        existing=_json_value(existing),
+        incoming=_json_value(incoming),
+        resolved_sources=_collect_resolved_sources((existing, incoming)),
+    )
+    return cast(dict[str, object], result["merged"])
 
 
 def merge_goal_entries(
@@ -169,94 +182,35 @@ def merge_goal_entries(
     allow_route_replacement: bool = False,
     unchanged_siblings: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[list[object], list[str], list[str], list[dict[str, object]]]:
-    merged: list[object] = []
-    seen_incoming = {str(goal.get("id")) for goal in incoming if goal.get("id")}
-    sibling_by_id = _goals_by_id(unchanged_siblings or ())
-    existing_by_id = _goals_by_id(existing)
-    actions: list[str] = []
-    synced_ids: list[str] = []
-    collisions: list[dict[str, object]] = []
-    resolved_incoming: dict[str, dict[str, object]] = {}
-    added_goals: list[dict[str, object]] = []
-    incoming_changed = False
-
-    for goal in incoming:
-        goal_id = str(goal.get("id") or "")
-        if not goal_id:
-            continue
-        existing_goal = existing_by_id.get(goal_id)
-        action = "updated" if existing_goal else "added"
-        if existing_goal:
-            collision = route_collision(existing_goal, goal)
-            if collision:
-                collisions.append(collision)
-                if not allow_route_replacement:
-                    raise ValueError(collision_message(collision))
-                action = "replaced-route"
-            merged_goal = preserve_attention_override(existing_goal, goal)
-            if "synced_at" in existing_goal and _equal_except_key(
-                existing_goal, merged_goal, "synced_at"
-            ):
-                merged_goal["synced_at"] = existing_goal["synced_at"]
-            else:
-                incoming_changed = True
-            resolved_incoming[goal_id] = merged_goal
-        else:
-            incoming_changed = True
-            added_goals.append(goal if isinstance(goal, dict) else dict(goal))
-        actions.append(f"{goal_id}:{action}")
-        synced_ids.append(goal_id)
-
-    for item in existing:
-        if isinstance(item, dict):
-            goal_id = str(item.get("id") or "")
-            if str(item.get("id")) in seen_incoming:
-                if goal_id in resolved_incoming:
-                    merged.append(resolved_incoming.pop(goal_id))
-                continue
-            sibling = sibling_by_id.get(goal_id)
-            if (
-                sibling is not None
-                and (incoming_changed or not item.get("synced_at"))
-                and same_source_registry(item, sibling)
-                and preserve_attention_override({}, {**item, "synced_at": ""})
-                == preserve_attention_override(item, {**sibling, "synced_at": ""})
-            ):
-                item = {**item, "synced_at": sibling["synced_at"]}
-        merged.append(item)
-
-    merged.extend(added_goals)
-    return merged, actions, synced_ids, collisions
+    siblings = list(unchanged_siblings or ())
+    result = _eval_policy(
+        "merge_goal_entries",
+        existing=_json_value(list(existing)),
+        incoming=_json_value(list(incoming)),
+        allow_route_replacement=allow_route_replacement,
+        unchanged_siblings=_json_value(siblings),
+        resolved_sources=_collect_resolved_sources(existing, incoming, siblings),
+    )
+    return (
+        cast(list[object], result["merged"]),
+        cast(list[str], result["actions"]),
+        cast(list[str], result["synced_ids"]),
+        cast(list[dict[str, object]], result["collisions"]),
+    )
 
 
 def merge_project_entries(
     existing: Sequence[object],
     incoming: Sequence[Mapping[str, object]],
 ) -> list[object]:
-    incoming_by_id = _project_entries_by_id(incoming, source="source registry")
-    existing_by_id = _project_entries_by_id(existing, source="global registry")
-    for project_id, project in incoming_by_id.items():
-        existing_project = existing_by_id.get(project_id)
-        if existing_project is not None and existing_project != project:
-            raise ValueError(
-                f"global ProjectRecord conflicts with source registry: {project_id}"
-            )
-    merged: list[object] = []
-    seen_existing: set[str] = set()
-    for item in existing:
-        if isinstance(item, dict):
-            project_id = str(item.get("project_id") or "")
-            if project_id in incoming_by_id:
-                merged.append(incoming_by_id[project_id])
-                seen_existing.add(project_id)
-                continue
-        merged.append(item)
-    merged.extend(
-        project
-        for project_id, project in incoming_by_id.items()
-        if project_id not in seen_existing
+    _project_entries_by_id(incoming, source="source registry")
+    _project_entries_by_id(existing, source="global registry")
+    result = _eval_policy(
+        "merge_project_entries",
+        existing=_json_value(list(existing)),
+        incoming=_json_value(list(incoming)),
     )
-    return merged
+    return cast(list[object], result["merged"])
 
 
 def _project_entries_by_id(
@@ -279,55 +233,13 @@ def _project_entries_by_id(
 
 
 def render_global_goal_retirement_markdown(payload: Mapping[str, object]) -> str:
-    lines = [
-        "# LoopX Global Goal Retirement",
-        "",
-        *[
-            f"- {key}: `{payload.get(key)}`"
-            for key in ("ok", "dry_run", "global_registry", "wrote", "backup_path")
-        ],
-    ]
-    if payload.get("error"):
-        lines.append(f"- error: {payload.get('error')}")
-        return "\n".join(lines)
-    if planned := _str_items(payload.get("planned_retired_goal_ids")):
-        lines.extend(["", "## Explicit Goals", *(f"- `{goal_id}`" for goal_id in planned)])
-    return "\n".join(lines)
+    result = _eval_policy("render_retirement_markdown", payload=_json_value(payload))
+    return str(result["markdown"])
 
 
 def render_global_sync_markdown(payload: Mapping[str, object]) -> str:
-    lines = [
-        "# LoopX Global Registry Sync",
-        "",
-        *[
-            f"- {key}: `{payload.get(key)}`"
-            for key in (
-                "ok", "dry_run", "skipped", "registry", "global_registry",
-                "runtime_root", "source_goal_count", "global_goal_count",
-            )
-        ],
-    ]
-    if payload.get("error"):
-        lines.append(f"- error: {payload.get('error')}")
-        if payload.get("write_denied"):
-            lines.extend(
-                f"- {key}: `{payload.get(key)}`"
-                for key in ("error_kind", "fallback_registry", "project_registry_usable")
-            )
-            if payload.get("recommended_action"):
-                lines.append(f"- recommended_action: {payload.get('recommended_action')}")
-        return "\n".join(lines)
-    if payload.get("reason"):
-        lines.append(f"- reason: {payload.get('reason')}")
-    if payload.get("backup_path"):
-        lines.append(f"- backup_path: `{payload.get('backup_path')}`")
-    if collisions := _dict_items(payload.get("route_collisions")):
-        lines.extend(["", "## Route Replacements", *(f"- {collision_message(c)}" for c in collisions)])
-    if synced := _str_items(payload.get("synced_goal_ids")):
-        lines.extend(["", "## Synced Goals", *(f"- `{goal_id}`" for goal_id in synced)])
-    if actions := _str_items(payload.get("actions")):
-        lines.extend(["", "## Actions", *(f"- {action}" for action in actions)])
-    return "\n".join(lines)
+    result = _eval_policy("render_sync_markdown", payload=_json_value(payload))
+    return str(result["markdown"])
 
 
 def global_registry_finding(
@@ -373,29 +285,16 @@ def _multi_goal_source_entry_unchanged(
     source_goals = source_goals_cache[cache_key]
     if not source_goals:
         return False
-    candidates = [
-        row for row in source_goals if str(row.get("id") or "") == goal_id
-    ]
-    if len(candidates) != 1:
-        return False
-    source_goal = candidates[0]
-    if source_goal.get("source_registry"):
+    candidates = [row for row in source_goals if str(row.get("id") or "") == goal_id]
+    if len(candidates) != 1 or candidates[0].get("source_registry"):
         return False
     try:
         resolved_source = source_path.expanduser().resolve()
         expected = preserve_attention_override(
-            {},
-            sanitize_goal_for_global(
-                source_goal, source_registry=resolved_source, synced_at=""
-            ),
+            {}, sanitize_goal_for_global(candidates[0], source_registry=resolved_source, synced_at="")
         )
         observed = preserve_attention_override(
-            {},
-            {
-                **goal,
-                "source_registry": str(resolved_source),
-                "synced_at": "",
-            },
+            {}, {**goal, "source_registry": str(resolved_source), "synced_at": ""}
         )
         return observed == expected
     except Exception:  # noqa: BLE001
@@ -417,224 +316,99 @@ def collect_global_registry_health(
 ) -> dict[str, Any]:
     global_path = global_registry_path(runtime_root)
     current_goals = registry_goals(current_registry)
-    current_state_findings: list[dict[str, Any]] = []
-    declared_state_count = 0
+    current_state_rows: list[tuple[str, Path, bool]] = []
     for goal in current_goals:
         state_path = resolve_goal_local_path(
-            goal.get("state_file"), goal, fallback_base=registry_path.parent,
+            goal.get("state_file"), goal, fallback_base=registry_path.parent
         )
-        if state_path is None:
-            # Initial setup without a declared state has no missing-state fact.
-            continue
-        declared_state_count += 1
-        if not state_path.exists():
-            goal_id = str(goal.get("id") or "unknown-goal")
-            current_state_findings.append(global_registry_finding(
-                kind="state_file_missing", severity="action", goal_id=goal_id,
-                path=state_path, message=f"`{goal_id}` active state file is missing",
-                recommended_action=f"repair `{goal_id}` state_file or reconnect the project",
-            ))
-    current_checks = (
-        [f"current registry active state files checked: {declared_state_count}"]
-        if declared_state_count else []
-    )
+        if state_path is not None:
+            current_state_rows.append(
+                (str(goal.get("id") or "unknown-goal"), state_path, state_path.exists())
+            )
+
+    read_status = "ok"
+    current_is_global = False
+    global_goal_probes: list[dict[str, Any]] = []
+    global_missing_states: list[tuple[str, Path]] = []
+
     if not global_path.exists():
-        return {
-            "available": False,
-            "read_status": "missing",
-            "ok": True,
-            "registry": str(global_path),
-            "current_registry": str(registry_path),
-            "current_registry_is_global": False,
-            "summary": {"high": 0, "action": len(current_state_findings), "info": 0,
-                        "checks": len(current_checks), "findings": len(current_state_findings)},
-            "findings": current_state_findings,
-            "checks": current_checks,
-        }
-
-    try:
-        global_registry = load_registry(global_path)
-    except (OSError, ValueError):
-        return {
-            "available": False,
-            "read_status": "unreadable",
-            "ok": False,
-            "registry": str(global_path),
-            "current_registry": str(registry_path),
-            "current_registry_is_global": False,
-            "summary": {"high": 1, "action": len(current_state_findings), "info": 0,
-                        "checks": len(current_checks) + 1, "findings": len(current_state_findings) + 1},
-            "findings": [global_registry_finding(
-                kind="global_registry_unreadable", severity="high",
-                message="global membership could not be read",
-                recommended_action="repair the global registry source and retry the projection",
-            ), *current_state_findings],
-            "checks": ["global registry readability", *current_checks],
-        }
-    global_goals = registry_goals(global_registry)
-    current_ids = {str(goal.get("id")) for goal in current_goals if goal.get("id")}
-    global_ids = [str(goal.get("id")) for goal in global_goals if goal.get("id")]
-    global_id_set = set(global_ids)
-    source_registries: set[str] = set()
-    source_goals_cache: dict[str, list[dict[str, Any]] | None] = {}
-    findings: list[dict[str, Any]] = []
-    checks: list[str] = list(current_checks)
-
-    current_is_global = same_path(registry_path, global_path)
-    id_counts = Counter(global_ids)
-    for goal_id, count in sorted(id_counts.items()):
-        if count <= 1:
-            continue
-        findings.append(
-            global_registry_finding(
-                kind="duplicate_goal_id",
-                severity="high",
-                goal_id=goal_id,
-                message=f"global registry contains {count} entries for `{goal_id}`",
-                recommended_action="deduplicate the global registry before trusting multi-project routing",
-            )
-        )
-
-    for goal in global_goals:
-        goal_id = str(goal.get("id") or "unknown-goal")
-        source_path = resolve_goal_local_path(
-            goal.get("source_registry"),
-            goal,
-            fallback_base=global_path.parent,
-        )
-        state_path = resolve_goal_local_path(
-            goal.get("state_file"),
-            goal,
-            fallback_base=global_path.parent,
-        )
-        source_missing = source_path is None or not source_path.exists()
-        state_missing = state_path is None or not state_path.exists()
-        orphan_retirement_action = (
-            f"preview `loopx retire-global-goal --goal-id {goal_id}`; execute only "
-            "after confirming both the source registry and active state are obsolete"
-        )
-        if source_path:
-            source_registries.add(str(source_path))
-            if not source_path.exists():
-                findings.append(
-                    global_registry_finding(
-                        kind="source_registry_missing",
-                        severity="action",
-                        goal_id=goal_id,
-                        path=source_path,
-                        message=f"`{goal_id}` source registry is missing",
-                        recommended_action=(
-                            orphan_retirement_action
-                            if state_missing
-                            else f"reconnect `{goal_id}` from its project"
-                        ),
-                    )
+        read_status = "missing"
+    else:
+        try:
+            global_registry = load_registry(global_path)
+        except (OSError, ValueError):
+            read_status = "unreadable"
+        else:
+            current_is_global = same_path(registry_path, global_path)
+            source_goals_cache: dict[str, list[dict[str, Any]] | None] = {}
+            for goal in registry_goals(global_registry):
+                raw_id = str(goal.get("id")) if goal.get("id") else None
+                goal_id = raw_id or "unknown-goal"
+                source_path = resolve_goal_local_path(
+                    goal.get("source_registry"), goal, fallback_base=global_path.parent
                 )
-            else:
-                synced_at = parse_timestamp(goal.get("synced_at"))
-                if synced_at:
-                    source_mtime = datetime.fromtimestamp(source_path.stat().st_mtime, tz=timezone.utc)
-                    if (
-                        source_mtime > synced_at.astimezone(timezone.utc) + timedelta(seconds=5)
-                        and not _multi_goal_source_entry_unchanged(
-                            goal,
-                            goal_id=goal_id,
-                            source_path=source_path,
-                            source_goals_cache=source_goals_cache,
-                            load_registry=load_registry,
-                            registry_goals=registry_goals,
+                state_path = resolve_goal_local_path(
+                    goal.get("state_file"), goal, fallback_base=global_path.parent
+                )
+                source_exists = bool(source_path and source_path.exists())
+                state_exists = bool(state_path and state_path.exists())
+                if state_path is not None and not state_exists:
+                    global_missing_states.append((goal_id, state_path))
+                stale_source = False
+                if source_path is not None and source_exists:
+                    synced_at = parse_timestamp(goal.get("synced_at"))
+                    if synced_at:
+                        source_mtime = datetime.fromtimestamp(
+                            source_path.stat().st_mtime, tz=timezone.utc
                         )
-                    ):
-                        findings.append(
-                            global_registry_finding(
-                                kind="stale_source_registry",
-                                severity="action",
+                        if (
+                            source_mtime > synced_at.astimezone(timezone.utc) + timedelta(seconds=5)
+                            and not _multi_goal_source_entry_unchanged(
+                                goal,
                                 goal_id=goal_id,
-                                path=source_path,
-                                message=f"`{goal_id}` source registry changed after its last global sync",
-                                recommended_action=(
-                                    f"run `loopx sync-global --goal-id {goal_id}` from the source project"
-                                ),
+                                source_path=source_path,
+                                source_goals_cache=source_goals_cache,
+                                load_registry=load_registry,
+                                registry_goals=registry_goals,
                             )
-                        )
-        if state_path and not state_path.exists():
-            findings.append(
-                global_registry_finding(
-                    kind="state_file_missing",
-                    severity="action",
-                    goal_id=goal_id,
-                    path=state_path,
-                    message=f"`{goal_id}` active state file is missing",
-                    recommended_action=(
-                        orphan_retirement_action
-                        if source_missing
-                        else f"repair `{goal_id}` state_file or reconnect the project"
-                    ),
+                        ):
+                            stale_source = True
+                global_goal_probes.append(
+                    {
+                        "raw_id": raw_id,
+                        "goal_id": goal_id,
+                        "source_path": str(source_path) if source_path is not None else None,
+                        "source_exists": source_exists,
+                        "state_path": str(state_path) if state_path is not None else None,
+                        "state_exists": state_exists,
+                        "stale_source": stale_source,
+                    }
                 )
-            )
-        if not state_path:
-            findings.append(
-                global_registry_finding(
-                    kind="state_file_not_declared",
-                    severity="action",
-                    goal_id=goal_id,
-                    message=f"`{goal_id}` does not declare a state_file",
-                    recommended_action=f"reconnect `{goal_id}` with a durable active goal state file",
+
+    current_state_probes = [
+        {
+            "goal_id": goal_id,
+            "state_path": str(state_path),
+            "state_exists": state_exists,
+            "covered_by_global_missing": (
+                not state_exists
+                and any(
+                    global_goal_id == goal_id and same_path(global_state_path, state_path)
+                    for global_goal_id, global_state_path in global_missing_states
                 )
-            )
-
-    # Keep global diagnostics (including orphan guidance) when the same state
-    # is represented in both views. A current-only or changed path is still a
-    # local health fact, independent of global membership or sync freshness.
-    for finding in current_state_findings:
-        if not any(
-            existing.get("kind") == "state_file_missing"
-            and existing.get("goal_id") == finding["goal_id"]
-            and same_path(Path(existing["path"]), Path(finding["path"]))
-            for existing in findings
-        ):
-            findings.append(finding)
-
-    missing_from_current = sorted(global_id_set - current_ids)
-    if not current_is_global and missing_from_current:
-        shown = missing_from_current[:8]
-        findings.append(
-            global_registry_finding(
-                kind="current_registry_scope_excludes_global_goals",
-                severity="info",
-                message=f"current registry excludes {len(missing_from_current)} global goal(s)",
-                recommended_action=(
-                    "for multi-project dashboard/controller status, run `loopx status` "
-                    "without `--registry`, pass the global registry, or start `serve-status --global-registry`"
-                ),
-                goal_ids=shown,
-            )
-        )
-
-    checks.append(f"global registry goals checked: {len(global_goals)}")
-    checks.append(f"global source registries checked: {len(source_registries)}")
-    severity_counts = Counter(str(finding.get("severity") or "info") for finding in findings)
-    return {
-        "available": True,
-        "ok": severity_counts.get("high", 0) == 0,
-        "registry": str(global_path),
-        "current_registry": str(registry_path),
-        "current_registry_is_global": current_is_global,
-        "global_goal_count": len(global_goals),
-        # Opt-in only: the cross-Goal lifecycle board binds its rows to this
-        # complete membership, while ordinary status keeps its bounded output.
-        **({"global_goal_ids": sorted(global_id_set)} if include_member_ids else {}),
-        "current_goal_count": len(current_goals),
-        "current_registry_excluded_goal_count": 0 if current_is_global else len(missing_from_current),
-        "current_registry_excluded_goal_ids": [] if current_is_global else missing_from_current[:8],
-        "source_registry_count": len(source_registries),
-        "summary": {
-            "high": severity_counts.get("high", 0),
-            "action": severity_counts.get("action", 0),
-            "info": severity_counts.get("info", 0),
-            "checks": len(checks),
-            "findings": len(findings),
-        },
-        "findings": findings,
-        "checks": checks,
-    }
+            ),
+        }
+        for goal_id, state_path, state_exists in current_state_rows
+    ]
+    return _eval_policy(
+        "evaluate_health_report",
+        read_status=read_status,
+        global_path=str(global_path),
+        registry_path=str(registry_path),
+        current_is_global=current_is_global,
+        include_member_ids=include_member_ids,
+        current_goal_count=len(current_goals),
+        current_ids=sorted({str(goal.get("id")) for goal in current_goals if goal.get("id")}),
+        current_state_probes=current_state_probes,
+        global_goal_probes=global_goal_probes,
+    )
