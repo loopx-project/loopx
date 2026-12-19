@@ -688,9 +688,16 @@ def test_turn_history_matches_full_history_collaboration_and_returns(flow):  # n
         cursor = page["message_page"]["next_cursor"]
         if cursor is None:
             break
-    assert rows == expected
-    assert sum(bool(row.get("collaboration")) for row in rows) == 1
-    assert rows[-1].get("return_delivery"), "Scoped history retains actual return delivery readback"
+    # A one-message page cannot show the original card alongside its reply.
+    # Only the public status and purpose may follow the reply onto that page.
+    card, = [row["collaboration"] for row in expected if row.get("collaboration")]
+    delivery = expected[-1]["return_delivery"]
+    assert "collaboration" not in delivery
+    relay = {key: card[key] for key in (
+        "schema_version", "goal_id", "request_id", "agent_id", "decision", "read_status", "returns",
+    )}
+    relay["brief"] = {"purpose": _history_page_brief()["purpose"]}
+    assert rows == [*expected[:-1], {**expected[-1], "return_delivery": {**delivery, "collaboration": relay}}]
 
 
 def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordinary, monkeypatch):  # noqa: F811

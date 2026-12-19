@@ -153,7 +153,7 @@ def _handle_turn_command_scoped(
 
             args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
-            args.host not in {"codex-app-server", "oar", "ark-managed-agent"}
+            args.host not in {"codex-app-server", "oar"}
             or native_host_runner is None
             or native_session_binding_resolver is None
         ):
@@ -608,7 +608,7 @@ def _handle_turn_command_scoped(
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
             native_in_process_oar = bool(
-                args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+                args.host == "oar" and native_host_runner is not None
             )
             session_scope = resolve_turn_session_scope(
                 host=args.host,
@@ -693,22 +693,6 @@ def _handle_turn_command_scoped(
                     resolved_binding = oar_turn_session_binding(
                         runtime_root, runtime_id=args.oar_runtime, work_contract=decision,
                         goal_admission=strict_goal_admission, session_scope=session_scope,
-                        read_only=args.turn_command == "plan",
-                    )
-                if (args.host == "ark-managed-agent" and native_session_binding_resolver is None
-                        and not resume_requested and not getattr(args, "resume_turn_key", None)
-                        and iter_ctx != "fresh" and getattr(args, "ark_ma_agent_id", None)
-                        and (decision.get("selected_todo") or session_scope == "agent")
-                        and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
-                    from ..control_plane.turn_driver.ark_ma_turn_host import ark_ma_turn_session_binding
-
-                    resolved_binding = ark_ma_turn_session_binding(
-                        runtime_root,
-                        env=getattr(args, "ark_ma_env", None),
-                        ark_agent_id=str(args.ark_ma_agent_id),
-                        work_contract=decision,
-                        goal_admission=strict_goal_admission,
-                        session_scope=session_scope,
                         read_only=args.turn_command == "plan",
                     )
                 if (

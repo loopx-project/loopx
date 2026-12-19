@@ -64,6 +64,7 @@ export interface MainConversationDockProps {
   inlineGateIds?: readonly string[];
   onOpenOverview?: () => void;
   onOpenThread: (threadId: string) => void;
+  onOpenSubagent?: (entry: import('../loopx/goal-dispatch-activity').DispatchedAgentEntry) => void;
   onFocusCurrentThread?: (turnId?: string | null) => void;
   onOpenGoal?: (goalId: string) => void;
   onChanged: () => void;
@@ -129,6 +130,7 @@ export function MainConversationDock({
   inlineGateIds,
   onOpenOverview,
   onOpenThread,
+  onOpenSubagent,
   onFocusCurrentThread,
   onOpenGoal,
   onChanged,
@@ -307,6 +309,7 @@ export function MainConversationDock({
   const openDispatchedEntry = (entry: (typeof dockDispatched.entries)[number]) => {
     const { target } = entry;
     if (target.kind === 'thread') return () => onOpenThread(target.threadId);
+    if (target.kind === 'subagent') return onOpenSubagent ? () => onOpenSubagent(entry) : undefined;
     if (target.kind === 'steward') return openSteward ? () => openSteward(target.goalId) : undefined;
     if (target.kind === 'overview') return onOpenOverview ?? (onOpenGoal ? () => onOpenGoal(target.goalId) : undefined);
     return undefined;
@@ -318,8 +321,9 @@ export function MainConversationDock({
     const icon = !host && agents.find(agent => agent.id === entry.agentId)?.icon;
     const note = entry.summary || entry.hostSurface;
     const failed = entry.state === 'failed';
-    return <div key={entry.id} className={`wb-dispatch-row wb-dock-item${entry.active ? '' : ' is-settled'}`} role="listitem"
-      data-testid="wb-sup-dispatched-row" data-dispatch-source={entry.source} data-dispatch-state={entry.state}>
+    return <div key={entry.id} className={`wb-dispatch-row wb-dock-item${entry.active ? '' : ' is-settled'}${open ? ' is-clickable' : ''}`} role="listitem"
+      data-testid="wb-sup-dispatched-row" data-dispatch-source={entry.source} data-dispatch-state={entry.state}
+      onClick={open ? () => { closeSupPanel(); open(); } : undefined}>
       <span className={`wb-managed-chip${host ? ' is-sub' : ''}${entry.live ? ' is-live' : failed ? ' is-error' : ''}`} aria-hidden="true">
         {icon ? <AgentMark path={icon} size={12} /> : host ? (entry.active ? '⚡' : '✓') : '∞'}
       </span>
@@ -333,7 +337,7 @@ export function MainConversationDock({
       <span className={`sidebar-ws-dot ${entry.live ? 'is-running is-live' : entry.active ? 'is-waiting' : 'is-idle'}`} aria-hidden="true" />
       <span className={`wb-dispatch-state${entry.live ? ' is-live' : failed ? ' is-error' : ''}`}>{dispatchLabel(entry.state)}</span>
       {open && <button type="button" className="wb-dock-item-action" aria-label={t('loopx.dispatch.open', entry.displayName)}
-        onClick={() => { closeSupPanel(); open(); }}><IconChevron size={14} /></button>}
+        onClick={(e) => { e?.stopPropagation(); closeSupPanel(); open(); }}><IconChevron size={14} /></button>}
     </div>;
   };
 

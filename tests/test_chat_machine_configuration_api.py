@@ -437,7 +437,6 @@ def test_inspection_lists_registered_namespaces_without_local_refs(
     response = handler.responses[0]
     assert response["status"] == "absent"
     assert response["available_namespaces"] == [
-        "ark_managed_agent",
         "change_quality_qualification",
         "codex_chat",
         "context_delivery",
@@ -558,7 +557,6 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
     # Machine-only capabilities are the ones a Goal cannot override: the
     # manager profile, native host defaults, steward executor and storage target.
     machine_only = {
-        "ark_managed_agent",
         "manager_runtime",
         "steward_executor",
         "steward_memory",
@@ -590,7 +588,7 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
             assert item["machine_namespace"] == capability_id
             expected_writable = (
                 []
-                if capability_id in {"ark_managed_agent", "turn_memory", "verify_tree_packs"}
+                if capability_id in {"turn_memory", "verify_tree_packs"}
                 else ["machine"]
             )
             assert item["configuration_editor"]["writable_scopes"] == expected_writable
