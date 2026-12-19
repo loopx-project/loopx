@@ -36,6 +36,25 @@ owner 或状态机。本记录提供集成证据，不代表新增完整事务�
 复用 Chat bundle 的完整源码输入合同与候选一致。本地 CLI、存储、校验器及
 Node 运行时均为真实执行，模型响应为合成数据；这些检查未验证渲染后的 App 旅程。
 
+## Workspace 请求与结果边界
+
+相同固定 wheel 还通过了 `tests/test_core_workspace_distribution.py` 中的
+四项 File/SQLite 安装用例：附加会话 broker 的绑定、认领和完成，以及原任务
+读回、移除和重放。用例运行真实 loopback Chat/status 服务，获取打包的 HTML
+与 JavaScript，读回原 done Todo 和证据，拒绝缺失或不兼容的 Workspace 文件；
+移除 Workspace 并无副作用重放后，Core registry/journal 字节保持不变。
+重复 broker 完成复用原结果。本轮未选择另六项无关用例。
+
+完整拆分元包中的原 `tests/control_plane/test_chat_request_control.py` 三项
+用例在 File/SQLite 下均通过，共六项。真实 HTTP handler 和 typed owner 保持
+预览、revision fencing、重复操作重放、源会话权限、取消与修正请求的结果返回。
+旧阶段结果不会替代新 revision 的结论；最终结果在原对话中只出现一次。
+已核对 1,306 个加载产品模块和六次 Effect 启动均来自安装，仅测试辅助代码来自源码。
+
+这些检查验证后端请求修正、取消与结果返回，不验证运行中模型的暂停或恢复。
+浏览器连接与发现均未找到可用浏览器，因此渲染交互和视觉验收仍未验证；获取
+HTML/JavaScript 不等于渲染证据。未使用真实模型、用户 runtime 或外部投递。
+
 ## 剩余验收
 
 R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript

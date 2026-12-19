@@ -40,6 +40,32 @@ The reused Chat bundle's complete source-input contract matched the candidate.
 Local CLI, storage, validators and Node runtimes were real; model responses
 were synthetic. No rendered App journey was qualified by these checks.
 
+## Workspace request and result boundary
+
+The same fixed wheels additionally passed four installed File/SQLite cases
+from `tests/test_core_workspace_distribution.py`: attached-session broker
+binding/claim/completion and original-task readback/removal/replay. These use
+real loopback Chat and status services, fetch the packaged HTML and JavaScript,
+read the original done Todo and its evidence, reject missing or incompatible
+Workspace files, and preserve Core registry/journal bytes after Workspace
+removal and effect-free replay. Duplicate broker completion reuses its result.
+The six unrelated cases were not selected for this run.
+
+In the complete split metapackage, the unchanged three cases in
+`tests/control_plane/test_chat_request_control.py` passed for both File and
+SQLite (six cases). The real HTTP handlers and typed owners preserve preview,
+revision fencing, duplicate-operation replay, source-session authority,
+cancellation and revised-request return. Old interim results do not replace a
+new revision's conclusion; its final return appears once in the original
+conversation. All 1,306 loaded product modules and six Effect launches resolved
+from the verified installation; only test helpers came from the checkout.
+
+These checks qualify backend request correction/cancellation and result return.
+They do not qualify pausing or resuming a running model. Browser connection and
+discovery returned no available browser, so rendered interaction and visual
+acceptance remain unverified; fetching HTML/JavaScript is not rendered evidence.
+No real model, user runtime or external delivery was used.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
