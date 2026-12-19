@@ -52,7 +52,8 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, tod
     evidence, report = index.parent / "source.json", index.parent / "source.md"
     evidence.write_text(json.dumps({"ok": True, "fixture": "public-safe-native-replan"}))
     report.write_text("# Synthetic source audit\n")
-    runs = history()
+    # Keep the owned chain below periodic review cadence so it requires a planning-only Turn.
+    runs = history()[:1] if todo_bound else history()
     for row in runs:
         row.update(agent_id=AGENT, json_path=str(evidence), markdown_path=str(report))
     runs[0]["agent_vision"] = compact_goal_vision_packet(normalize_goal_vision_packet({
@@ -105,6 +106,7 @@ def _admitted_guard(call, todo_bound: bool) -> dict:
             "--entrypoint-id", "generic_host", "--execute", expected_code=1)
         assert "admitted" in rejected["error"]
         guard = call(*guard_args, "--todo-id", TODO)
+        assert "long_todo_chain" in {row["kind"] for row in guard["autonomous_replan_obligation"]["triggers"]}
         assert guard["normal_delivery_allowed"] is False
         assert guard["heartbeat_receipt"]["settlement_identity"]["todo_id"] == TODO
         assert guard["heartbeat_receipt"]["pending_action_selection"]["settlement_bound"] is True

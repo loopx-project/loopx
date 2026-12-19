@@ -76,10 +76,9 @@ class TestAgentTypeCatalog:
         assert "pi" in types
         assert "gemini-cli" in types
         assert "cursor-agent" in types
-        assert "ark-managed-agent" in types
         assert "other-agent" in types
         assert "manual" in types
-        assert len(types) >= 13
+        assert len(types) >= 12
 
         ambiguous = {item["input"]: item["use_one_of"]
                      for item in catalog["ambiguous_inputs"]}
@@ -113,7 +112,6 @@ class TestAgentTypeCatalog:
 
     def test_host_managed_skill_types(self):
         host = {
-            "ark-managed-agent",
             "deepseek-harness-native",
             "trae_app",
             "traex-cli",
@@ -130,7 +128,6 @@ class TestAgentTypeCatalog:
 class TestSchedulerBindings:
     def test_runtime_profiles(self):
         expected = {
-            "ark-managed-agent": "ark_managed_agent_goal",
             "codex-app": "codex_app_heartbeat",
             "trae_app": "trae_app",
             "codex-app-ssh": "codex_app_ssh_goal",
@@ -163,7 +160,6 @@ class TestSchedulerBindings:
 class TestTurnHostIdentities:
     def test_supported_hosts(self):
         assert SUPPORTED_HOSTS == {
-            "ark-managed-agent",
             "codex-cli",
             "codex-app-server",
             "claude-code",

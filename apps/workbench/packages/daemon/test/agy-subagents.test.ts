@@ -263,6 +263,61 @@ test('thread subagent HTTP reads accept hub and read-link tokens and return prom
     }
     const unknown = await get('/api/threads/subagents?ids=unknown-thread', token);
     assert.deepEqual(unknown.json(), { byThread: {}, observedThreadIds: [] });
+
+    // Write a subagent transcript initialized via SYSTEM_MESSAGE (async subagent / swarm assignment)
+    // followed by tool execution and markdown output, and verify authorized read-only history readback.
+    const childLogsDir = join(f.storeDir, 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(childLogsDir, { recursive: true });
+    writeRecords(join(childLogsDir, 'transcript_full.jsonl'), [
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: stamp(2),
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${stamp(2)} sender=system priority=HIGH content=[swarm] new board message #1\n</SYSTEM_MESSAGE>` },
+      { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: stamp(2),
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${stamp(2)} sender=${parentId} priority=HIGH content=Review exact PR head and check tests\n</SYSTEM_MESSAGE>` },
+      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: stamp(3),
+        thinking: 'Checking the diff and unit test coverage.',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test', toolSummary: 'Run unit tests' } }] },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: stamp(4),
+        content: `Created At: ${stamp(3)}\nCompleted At: ${stamp(4)}\nAll tests passed.` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: stamp(5),
+        content: 'Exact head verified with passing unit tests.' },
+    ]);
+
+    for (const bearer of [token, link.token]) {
+      const historyRes = await get(`/api/threads/${threadId}/subagents/history?callId=agy-step-1-0&conversationId=${childId}`, bearer);
+      assert.equal(historyRes.status, 200);
+      const historyBody = historyRes.json() as {
+        threadId: string;
+        parentTitle: string;
+        subagent: { callId: string; conversationId: string; role: string; status: string };
+        events: Array<{ type: string; data: Record<string, unknown> }>;
+      };
+      assert.equal(historyBody.threadId, threadId);
+      assert.equal(historyBody.parentTitle, 'Synthetic parent');
+      assert.equal(historyBody.subagent.conversationId, childId);
+      assert.equal(historyBody.subagent.role, 'P1/P2 Fixer');
+      assert.equal(historyBody.subagent.status, 'running');
+      assert.equal(historyBody.events[0]?.type, 'turn.started');
+      assert.equal(historyBody.events[0]?.data.text, 'Review exact PR head and check tests');
+      assert.ok(historyBody.events.some(ev => ev.type === 'reasoning.delta' && ev.data.text === 'Checking the diff and unit test coverage.'));
+      assert.ok(historyBody.events.some(ev => ev.type === 'tool.start' && ev.data.tool === 'run_command'));
+      assert.ok(historyBody.events.some(ev => ev.type === 'tool.end' && ev.data.output === 'All tests passed.'));
+      assert.ok(historyBody.events.some(ev => ev.type === 'message.delta' && ev.data.text === 'Exact head verified with passing unit tests.'));
+      assert.equal(historyBody.events.some(ev => ev.type === 'turn.done'), false, 'active tail turn stays open while subagent is running');
+    }
+
+    // Foreign or unowned conversationId must fail closed with 404 even if a transcript exists on disk.
+    const foreignLogsDir = join(f.storeDir, 'brain', childId2, '.system_generated', 'logs');
+    mkdirSync(foreignLogsDir, { recursive: true });
+    writeRecords(join(foreignLogsDir, 'transcript_full.jsonl'), [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'UNOWNED_SUBAGENT_SECRET' },
+    ]);
+    const forbidden = await get(`/api/threads/${threadId}/subagents/history?conversationId=${childId2}`, token);
+    assert.equal(forbidden.status, 404);
+    assert.doesNotMatch(JSON.stringify(forbidden.json()), /UNOWNED_SUBAGENT_SECRET/);
+    const mismatched = await get(`/api/threads/${threadId}/subagents/history?callId=agy-step-1-0&conversationId=${childId2}`, token);
+    assert.equal(mismatched.status, 404);
+    const missingQuery = await get(`/api/threads/${threadId}/subagents/history`, token);
+    assert.equal(missingQuery.status, 400);
   } finally {
     if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
     await manager.shutdown();

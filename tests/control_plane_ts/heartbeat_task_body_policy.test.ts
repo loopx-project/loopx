@@ -10,7 +10,6 @@ import {
   evaluateHeartbeatTaskBody,
   fineGrainedTurnRulePointer,
   pythonSplitLines,
-  renderArkManagedAgentGoalTaskBody,
   renderBriefHeartbeatTaskBody,
   renderCompactHeartbeatTaskBody,
   renderCompactPolicyTail,
@@ -100,10 +99,6 @@ test("renders all heartbeat and visible-goal modes cleanly", () => {
   assert.ok(traex.includes("in this visible\nTraeX `/goal` task"));
   assert.ok(traex.includes("Scheduled/quotes/tools/peers"));
   assert.ok(!traex.includes("Heartbeat/quotes/tools/peers"));
-
-  const ark = renderArkManagedAgentGoalTaskBody(baseRenderParams);
-  assert.ok(ark.includes("in one Goal activation."));
-  assert.ok(ark.includes("Complete Goal only on"));
   assert.ok(fineGrainedTurnRulePointer.includes("Fine-grained mode:"));
 });
 
