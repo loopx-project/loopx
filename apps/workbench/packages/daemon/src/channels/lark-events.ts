@@ -1,6 +1,9 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { createInterface } from 'node:readline';
-import { larkProcess, messageCandidates, source, summary, timestamp, withSender, type LarkChannel, type LarkChannelSettings, type LarkRealtimeStatus, type LarkSignal } from './lark.js';
+import {
+  LarkEventConsumer,
+  type LarkAppLeaseRegistry,
+  type LarkConsumerStatus,
+} from '../lark/event-bus.js';
+import { DEFAULT_LARK_EVENTS, messageCandidates, source, summary, timestamp, withSender, type LarkChannel, type LarkChannelSettings, type LarkRealtimeStatus, type LarkSignal } from './lark.js';
 import { resourceId, type MeetingReference } from './lark-material.js';
 
 type ObjectValue = Record<string, any>;
@@ -49,13 +52,22 @@ export function eventSignals(input: unknown, key: string, settings: LarkChannelS
 }
 
 interface Consumer {
-  key: string; status: LarkRealtimeStatus; child?: ChildProcess;
-  cancelRetry?: () => void; attempts: number; stopped: boolean; closed?: Promise<void>;
+  key: string;
+  status: LarkRealtimeStatus;
+  conflictWith: string | null;
+  stopped: boolean;
+  client: LarkEventConsumer;
 }
 export interface LarkEventsOptions {
   executable?: string; env?: NodeJS.ProcessEnv;
   /** Tests can advance retry deadlines without waiting ten real minutes. */
   schedule?: (callback: () => void, delayMs: number) => () => void;
+  /** Override the channel's managed profile (tests and embedded callers). */
+  profile?: string;
+  /** Shared same-App bot lease guard. */
+  leaseRegistry?: LarkAppLeaseRegistry;
+  /** Optional App ID override when the channel has not completed an auth probe. */
+  appId?: string;
 }
 
 /** One CLI consumer per event key shares the CLI's local bus. No live connection during preflight. */
@@ -73,104 +85,76 @@ export class LarkEvents {
   }
   private configure(): void {
     const settings = this.channel.settings();
-    const keys = settings.enabled ? settings.events ?? ['im.message.receive_v1'] : [];
-    const signature = JSON.stringify(keys);
+    const keys = settings.enabled ? settings.events ?? [...DEFAULT_LARK_EVENTS] : [];
+    const profile = this.options.profile ?? this.channel.profile();
+    const signature = JSON.stringify([profile, keys]);
     if (signature === this.signature) return;
     this.signature = signature;
     for (const consumer of this.consumers) this.stop(consumer);
-    this.consumers = keys.map(key => ({ key, status: 'connecting', attempts: 0, stopped: false }));
+    this.consumers = keys.map(key => {
+      const consumer: Consumer = {
+        key,
+        status: 'connecting',
+        conflictWith: null,
+        stopped: false,
+        client: undefined as unknown as LarkEventConsumer,
+      };
+      const identity = key.startsWith('im.') ? 'bot' as const : 'user' as const;
+      consumer.client = new LarkEventConsumer({
+        eventKey: key,
+        identity,
+        profile,
+        executable: this.options.executable,
+        env: this.options.env,
+        schedule: this.options.schedule,
+        leaseRegistry: this.options.leaseRegistry,
+        // One LarkEvents instance is one logical consumer; the registry aggregates its event keys.
+        owner: 'workbench-lark-events',
+        prepare: async () => {
+          const ready = await this.channel.ready();
+          return { ready, appId: this.options.appId ?? this.channel.larkAppId() };
+        },
+        onStatus: (status: LarkConsumerStatus, conflictWith) => {
+          if (consumer.stopped) return;
+          consumer.status = status;
+          consumer.conflictWith = conflictWith;
+          this.publish();
+        },
+        onEvent: async payload => {
+          if (consumer.stopped) return false;
+          const signals = eventSignals(payload, key, this.channel.settings());
+          if (!signals.length) return false;
+          // Preserve the old cross-key serialization: router receipts and dedupe stay ordered.
+          const receive = this.processing.catch(() => undefined).then(async () => {
+            if (!consumer.stopped) await this.channel.receive(signals);
+          });
+          this.processing = receive.catch(() => undefined);
+          await receive;
+          return true;
+        },
+      });
+      return consumer;
+    });
     this.publish();
-    for (const consumer of this.consumers) void this.connect(consumer);
+    for (const consumer of this.consumers) consumer.client.start();
   }
   private publish(): void {
     const priority: LarkRealtimeStatus[] = ['busy-elsewhere', 'console-off', 'unavailable', 'error', 'connecting', 'live'];
-    this.channel.setRealtime(priority.find(s => this.consumers.some(c => c.status === s)) ?? 'off');
+    const status = priority.find(s => this.consumers.some(c => c.status === s)) ?? 'off';
+    const conflictWith = status === 'busy-elsewhere'
+      ? this.consumers.find(c => c.status === 'busy-elsewhere')?.conflictWith ?? null
+      : null;
+    this.channel.setRealtime(status, conflictWith);
   }
-  private set(consumer: Consumer, status: LarkRealtimeStatus): void {
-    if (consumer.stopped) return;
-    consumer.status = status;
-    this.publish();
-  }
-  private retry(consumer: Consumer): void {
-    if (consumer.stopped || consumer.cancelRetry) return;
-    const delay = consumer.status === 'busy-elsewhere' || consumer.status === 'console-off' ? 600_000
-      : consumer.status === 'unavailable' ? 300_000 : Math.min(300_000, 5000 * 2 ** Math.min(consumer.attempts++, 6));
-    const schedule = this.options.schedule ?? ((callback, ms) => { const timer = setTimeout(callback, ms); timer.unref(); return () => clearTimeout(timer); });
-    consumer.cancelRetry = schedule(() => { consumer.cancelRetry = undefined; void this.connect(consumer); }, delay);
-  }
-  private async connect(consumer: Consumer): Promise<void> {
-    if (consumer.stopped) return;
-    this.set(consumer, 'connecting');
-    if (!await this.channel.ready()) {
-      this.set(consumer, 'unavailable'); this.retry(consumer); return;
-    }
-    if (!consumer.stopped) this.launch(consumer, true);
-  }
-  private launch(consumer: Consumer, preflight: boolean): void {
-    const { executable, env } = larkProcess(this.options);
-    const identity = consumer.key.startsWith('im.') ? 'bot' : 'user';
-    const child = spawn(executable, ['event', 'consume', consumer.key, '--as', identity, ...(preflight ? ['--dry-run'] : [])],
-      { env, stdio: ['pipe', 'pipe', 'pipe'], ...(preflight ? { timeout: 20_000 } : {}) });
-    consumer.child = child;
-    let output = '', diagnostics = '', malformed = false;
-    let finish!: () => void;
-    consumer.closed = new Promise(resolve => { finish = resolve; });
-    const diagnose = (text: string) => {
-      if (/another event bus is already connected/i.test(text)) { this.set(consumer, 'busy-elsewhere'); child.kill('SIGTERM'); }
-      else if (/console_event_published[^\n]*(?:blocked|missing|not.ok)|event types not subscribed|subscribe.*event.*console/i.test(text)) this.set(consumer, 'console-off');
-      else if (/not logged in|credentials.*(?:missing|unavailable)|login required/i.test(text)) this.set(consumer, 'unavailable');
-      else if (!preflight && /\bready\b/i.test(text) && consumer.status === 'connecting') this.set(consumer, 'live');
-    };
-    child.stderr!.on('data', chunk => {
-      diagnostics = (diagnostics + String(chunk)).slice(-16_000); diagnose(diagnostics);
-    });
-    if (preflight) child.stdout!.on('data', chunk => { output = (output + String(chunk)).slice(-128_000); diagnose(output); });
-    else {
-      const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-      lines.on('line', line => {
-        if (consumer.stopped) return;
-        if (!line.trimStart().startsWith('{')) { diagnose(line); return; }
-        let signals: LarkSignal[];
-        try {
-          const value = JSON.parse(line);
-          signals = eventSignals(value, consumer.key, this.channel.settings());
-          // External message text must not be interpreted as a consumer diagnostic.
-          if (!signals.length && value.error) diagnose(JSON.stringify(value.error));
-        } catch { malformed = true; this.set(consumer, 'error'); return; }
-        if (!signals.length) return;
-        this.set(consumer, 'live'); consumer.attempts = 0;
-        this.processing = this.processing.catch(() => undefined).then(async () => {
-          if (!consumer.stopped) await this.channel.receive(signals);
-        }).catch(() => this.set(consumer, 'error'));
-      });
-    }
-    child.on('error', error => this.set(consumer, (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'error'));
-    child.on('close', code => {
-      consumer.child = undefined; finish();
-      if (consumer.stopped) return;
-      if (preflight && output.trimStart().startsWith('{')) {
-        try {
-          const decision = object(object(JSON.parse(output).data).decision);
-          const conditions = Array.isArray(decision.preconditions) ? decision.preconditions : [];
-          if (conditions.some(c => c.name === 'console_event_published' && c.status !== 'ok')) this.set(consumer, 'console-off');
-          else if (conditions.some(c => c.name === 'credentials_available' && c.status !== 'ok')) this.set(consumer, 'unavailable');
-          else if (code === 0 && decision.status === 'ready') { this.launch(consumer, false); return; }
-          else this.set(consumer, 'error');
-        } catch { this.set(consumer, 'error'); }
-      } else if (!['busy-elsewhere', 'console-off', 'unavailable'].includes(consumer.status)) this.set(consumer, 'error');
-      if (malformed && consumer.status === 'live') this.set(consumer, 'error');
-      this.retry(consumer);
-    });
+  /** Sanitized per-key conflict state for diagnostics and tests; no payloads or credentials. */
+  diagnostics(): Array<{ eventKey: string; identity: 'bot' | 'user'; status: LarkRealtimeStatus; conflictWith: string | null }> {
+    return this.consumers.map(c => ({ eventKey: c.key, identity: c.key.startsWith('im.') ? 'bot' : 'user', status: c.status, conflictWith: c.conflictWith }));
   }
   private stop(consumer: Consumer): void {
-    consumer.stopped = true; consumer.cancelRetry?.(); consumer.cancelRetry = undefined;
-    if (consumer.child) {
-      const child = consumer.child;
-      child.kill('SIGTERM');
-      const timer = setTimeout(() => child.kill('SIGKILL'), 2000); timer.unref();
-      const closed = consumer.closed!.finally(() => { clearTimeout(timer); this.retiring.delete(closed); });
-      this.retiring.add(closed);
-    }
+    consumer.stopped = true;
+    const stopping = consumer.client.stop();
+    this.retiring.add(stopping);
+    void stopping.finally(() => this.retiring.delete(stopping));
   }
   async dispose(): Promise<void> {
     this.unsubscribe?.(); this.unsubscribe = undefined; this.signature = '';

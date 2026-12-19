@@ -5,17 +5,19 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Store } from '../src/store.js';
-import { LarkChannel, type LarkChannelSettings } from '../src/channels/lark.js';
+import { LarkChannel, DEFAULT_LARK_EVENTS, type LarkChannelSettings } from '../src/channels/lark.js';
 import { LarkEvents, eventSignals } from '../src/channels/lark-events.js';
+import { LarkAppLeaseRegistry } from '../src/lark/event-bus.js';
 import type { PersonalService } from '../src/personal.js';
 
-const settings: LarkChannelSettings = { enabled: true, people: [{ id: 'ou_watch', name: '同事' }], chats: [], intervalMin: 120, workHours: { start: 9, end: 21, timeZone: 'UTC' } };
+// Message-consumer tests opt in explicitly: an omitted `events` list now means the safe user-scoped defaults.
+const settings: LarkChannelSettings = { enabled: true, events: ['im.message.receive_v1'], people: [{ id: 'ou_watch', name: '同事' }], chats: [], intervalMin: 120, workHours: { start: 9, end: 21, timeZone: 'UTC' } };
 const message = { type: 'im.message.receive_v1', message_id: 'om_live', event_id: 'event_live', thread_id: 'omt_live', sender_id: 'ou_watch', content: '请检查材料' };
 const waitFor = async (condition: () => boolean) => {
   const end = Date.now() + 5000;
   while (!condition()) { assert.ok(Date.now() < end, 'fixture did not reach expected state'); await new Promise(resolve => setTimeout(resolve, 10)); }
 };
-function setup(initial: object, missing = false) {
+function setup(initial: object, missing = false, eventOptions: { appId?: string; profile?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'loochat-lark-events-'));
   const data = join(dir, 'data.json'), log = join(dir, 'log.jsonl');
   const config = (v: object) => writeFileSync(data, JSON.stringify({ tasks: [], ...v })); config(initial);
@@ -24,11 +26,12 @@ function setup(initial: object, missing = false) {
   const options = { executable: missing ? join(dir, 'missing') : resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, LOOCHAT_TEST_SECRET: 'must-be-stripped', FAKE_LARK_DATA: data, FAKE_LARK_LOG: log } };
   const channel = new LarkChannel(store, personal, options); channel.save(settings);
   const retries: Array<{ callback: () => void; ms: number; due: number; cancelled: boolean }> = []; let clock = 0;
-  const events = new LarkEvents(channel, { ...options, schedule: (callback, ms) => { const retry = { callback, ms, due: clock + ms, cancelled: false }; retries.push(retry); return () => { retry.cancelled = true; }; } });
+  const leases = new LarkAppLeaseRegistry();
+  const events = new LarkEvents(channel, { ...options, ...eventOptions, leaseRegistry: leases, schedule: (callback, ms) => { const retry = { callback, ms, due: clock + ms, cancelled: false }; retries.push(retry); return () => { retry.cancelled = true; }; } });
   const calls = () => { try { return readFileSync(log, 'utf8').trim().split('\n').map(s => JSON.parse(s) as string[]); } catch { return []; } };
   const consumeCalls = () => calls().filter(args => args[0] === 'event' && !args.includes('--dry-run'));
   const advance = (ms: number) => { clock += ms; for (const retry of [...retries]) if (!retry.cancelled && retry.due <= clock) { retry.cancelled = true; retry.callback(); } };
-  return { channel, events, store, sent, config, calls, consumeCalls, retries, advance, async close() { await events.dispose(); await channel.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { channel, events, leases, store, sent, config, calls, consumeCalls, retries, advance, async close() { await events.dispose(); await channel.dispose(); store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 test('live NDJSON reaches Router immediately outside work hours, and polling duplicates are ignored', async () => {
@@ -146,5 +149,58 @@ test('message bodies cannot spoof consumer errors or terminate the connection', 
   try {
     h.events.start(); await waitFor(() => h.sent.length === 1);
     assert.equal((await h.channel.status()).realtime, 'live'); assert.equal(h.retries.length, 0);
+  } finally { await h.close(); }
+});
+
+test('omitted events default to the four user-scoped keys and never start a bot message socket', async () => {
+  const h = setup({});
+  try {
+    h.channel.save({ events: undefined });
+    h.events.start();
+    await waitFor(() => h.consumeCalls().length === DEFAULT_LARK_EVENTS.length);
+    const keys = h.consumeCalls().map(args => args[2]);
+    assert.deepEqual(new Set(keys), new Set(DEFAULT_LARK_EVENTS));
+    assert.ok(h.consumeCalls().every(args => args.includes('user') && !args.includes('im.message.receive_v1')));
+    await waitFor(() => h.events.diagnostics().every(consumer => consumer.status === 'live'));
+    assert.equal((await h.channel.status()).realtime, 'live');
+  } finally { await h.close(); }
+});
+
+test('same-App Core/Feishu lease conflict sets structured busy state without spawning an event child', async () => {
+  const h = setup({}, false, { appId: 'app_shared' });
+  try {
+    h.leases.setExternalSnapshot('core', [{
+      owner: 'core-lark-bridge', profile: 'core-profile', appId: 'app_shared', identity: 'bot', eventKeys: ['im.message.receive_v1'],
+    }]);
+    h.events.start();
+    await waitFor(() => h.retries.length === 1);
+    const status = await h.channel.status();
+    assert.equal(status.realtime, 'busy-elsewhere');
+    assert.equal(status.conflictWith, 'core-lark-bridge');
+    assert.equal(h.consumeCalls().length, 0);
+    assert.deepEqual(h.events.diagnostics()[0], {
+      eventKey: 'im.message.receive_v1', identity: 'bot', status: 'busy-elsewhere', conflictWith: 'core-lark-bridge',
+    });
+    const diagnostics = h.leases.diagnosticsSync();
+    assert.equal(diagnostics.conflicts[0]?.owner, 'workbench-lark-events');
+    assert.equal(diagnostics.conflicts[0]?.conflictWith, 'core-lark-bridge');
+  } finally { await h.close(); }
+});
+
+test('multiple im.* bot keys in one LarkEvents instance share an owner and do not self-conflict', async () => {
+  const h = setup({});
+  try {
+    const keys = ['im.message.receive_v1', 'im.card.action.trigger'];
+    h.channel.save({ events: keys });
+    h.events.start();
+    await waitFor(() => h.events.diagnostics().length === 2 && h.events.diagnostics().every(consumer => consumer.status === 'live'));
+    assert.equal(h.consumeCalls().length, 2);
+    assert.deepEqual(new Set(h.consumeCalls().map(args => args[2])), new Set(keys));
+    assert.equal((await h.channel.status()).realtime, 'live');
+
+    const botLeases = h.leases.diagnosticsSync().leases.filter(lease => lease.owner === 'workbench-lark-events' && lease.identity === 'bot');
+    assert.equal(botLeases.length, 1);
+    assert.deepEqual(new Set(botLeases[0].eventKeys), new Set(keys));
+    assert.equal(botLeases[0].conflictWith, null);
   } finally { await h.close(); }
 });

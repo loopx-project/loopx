@@ -1032,3 +1032,47 @@ test('a digest too long for one card goes out as a card Feishu takes, cut to fit
     assert.ok((await records(h)).every(record => record.result === 'sent'), 'sent, and no failure recorded');
   } finally { await h.close(); }
 });
+
+test('PushService validates, persists and sends an explicit profile on every CLI call, and reports app binding', async () => {
+  const wrapperDir = mkdtempSync(join(tmpdir(), 'loopx-push-profile-cli-'));
+  const executable = join(wrapperDir, 'lark-cli');
+  writeFileSync(executable, `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const original = process.argv.slice(2);
+const input = readFileSync(0, 'utf8');
+appendFileSync(process.env.FAKE_LARK_LOG, JSON.stringify({ args: original, input, credentials: [] }) + '\\n');
+const args = original[0] === '--profile' ? original.slice(2) : original;
+if (args[0] === 'auth') console.log(JSON.stringify({ appId: 'app_push', identities: { bot: { available: true }, user: { available: true, openId: 'test-recipient' } } }));
+else if (args[0] === 'help') console.log('markdown only');
+else console.log('{}');
+`, { mode: 0o755 });
+  const h = await setup({ executable });
+  try {
+    for (const profile of ['--help', 'a/b', 'two words', 7]) {
+      assert.throws(() => h.push.putSettings({ profile }), /invalid profile/);
+    }
+    h.push.putSettings({ enabled: true, recipient: 'test-recipient', profile: 'managed-push' });
+    assert.equal(h.store.hubSetting<any>('push', {}).profile, 'managed-push');
+    h.push.test();
+    await wait(() => h.calls().some(call => call.args.includes('--markdown') || call.args.includes('--content')));
+    assert.ok(h.calls().length >= 3, `auth, help and send all ran: ${JSON.stringify(h.calls())}`);
+    for (const call of h.calls()) {
+      assert.deepEqual(call.args.slice(0, 2), ['--profile', 'managed-push'], JSON.stringify(call.args));
+    }
+    const status = await h.push.status();
+    assert.equal(status.profile, 'managed-push');
+    assert.equal(status.appId, 'app_push');
+    assert.equal(status.botReady, true);
+
+    const response = await fetch(h.base + '/api/lark/diagnostics', { headers: { Authorization: 'Bearer test' } });
+    assert.equal(response.status, 200);
+    const diagnostics = await response.json() as { profiles: Array<{ owner: string; profile: string }>; leases: unknown[]; conflicts: unknown[] };
+    assert.equal(diagnostics.profiles.find(profile => profile.owner === 'workbench-push')?.profile, 'managed-push');
+    assert.deepEqual(diagnostics.leases, []);
+    assert.deepEqual(diagnostics.conflicts, []);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /test-recipient|token|secret/i);
+  } finally {
+    await h.close();
+    rmSync(wrapperDir, { recursive: true, force: true });
+  }
+});

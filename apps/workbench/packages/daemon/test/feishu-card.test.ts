@@ -245,3 +245,18 @@ test('an address in the link or the tag is replaced before the card is built, an
   assert.equal((card.config as { summary: { content: string } }).summary.content, `${tag} · 修复登录`);
   assert.equal(body(card)[0].columns[0].elements[0].behaviors[0].default_url, 'https://example.invalid/#/thread/[email]');
 });
+
+test('shared card safety closes fences through nested blockquote prefixes and enforces the component cap', async () => {
+  const { countCardComponents, cardFitsBudget, maskFeishuEmails } = await import('../src/lark/card-safety.js');
+  const quoted = '> > ```ts\n> > const value = 1;';
+  assert.equal(leadOf(quoted), '> > ```ts\n> > const value = 1;\n> > ```\n');
+  assert.equal(clipDetail(quoted), '> > ```ts\n> > const value = 1;\n> > ```\n');
+
+  const elements = Array.from({ length: 201 }, () => ({ tag: 'markdown', content: 'x' }));
+  assert.equal(countCardComponents({ body: { elements } }), 201);
+  assert.equal(cardFitsBudget({ schema: '2.0', body: { elements } }), false);
+  assert.equal(cardFitsBudget({ schema: '2.0', body: { elements: elements.slice(0, 200) } }), true);
+
+  const incomplete = `${'a'.repeat(20_000)}@${'b'.repeat(20_000)}`;
+  assert.equal(maskFeishuEmails(incomplete), incomplete, 'an invalid address-like run is untouched without catastrophic backtracking');
+});

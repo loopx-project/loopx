@@ -1,11 +1,19 @@
 import type { PushKind } from './push.js';
+import {
+  FEISHU_CARD_MAX_BYTES,
+  FEISHU_CARD_MAX_COMPONENTS,
+  cardFitsBudget,
+  clipDetail as clipCardDetail,
+  leadOf as leadOfCard,
+  maskFeishuEmails,
+} from './lark/card-safety.js';
 
 /**
  * The Feishu card for one push, as plain data. Pure: the sender decides whether and how to send it.
  */
 
 /** What one message may hold; past this Feishu refuses the card. */
-export const CARD_BUDGET = 28 * 1024;
+export const CARD_BUDGET = FEISHU_CARD_MAX_BYTES;
 /** The opening paragraph stops here; the whole text waits folded below it. */
 export const LEAD_CHARS = 300;
 /** How much of the folded text is tried, from the whole of it down to a few lines. */
@@ -30,9 +38,8 @@ export function digestColor(kinds: readonly PushKind[]): CardColor {
   return kinds.length > 0 && kinds.every(kind => colors[kind] === 'green') ? 'green' : 'blue';
 }
 
-const EMAIL = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/g;
 /** Feishu refuses a message that carries an email address (error 230028). */
-export const redactEmails = (text: string): string => text.includes('@') ? text.replace(EMAIL, '[email]') : text;
+export const redactEmails = maskFeishuEmails;
 
 /** One line, no stray space. A long one ends with an ellipsis in place of its last character. */
 export function oneLine(text: string, max = LINE_CHARS): string {
@@ -40,34 +47,7 @@ export function oneLine(text: string, max = LINE_CHARS): string {
   return chars.length <= max ? chars.join('') : `${chars.slice(0, max - 1).join('').trimEnd()}…`;
 }
 
-// --- text that holds fenced code blocks ---
-
-const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-
-/** The fenced block still open at `cut`, or null when `cut` falls outside every block. `mark` is its bare fence, to close with. */
-function openFence(text: string, cut: number): { at: number; mark: string } | null {
-  let open: { at: number; mark: string } | null = null;
-  let at = 0;
-  for (const line of text.split('\n')) {
-    if (at >= cut) break;
-    const fence = FENCE.exec(line);
-    if (fence) {
-      const [run, rest] = [fence[1], fence[2]];
-      if (open) {
-        // Closed by the same character, at as many of them, and nothing after but space.
-        if (run[0] === open.mark[0] && run.length >= open.mark.length && !rest.trim()) open = null;
-      }
-      // Opened by any line of tildes. Of backticks only by one with no backtick after it: ```code``` at the start of a line is code inside it.
-      else if (run[0] === '~' || !rest.includes('`')) open = { at, mark: run[0].repeat(run.length) };
-    }
-    at += line.length + 1;
-  }
-  return open;
-}
-function closeFences(text: string): string {
-  const open = openFence(text, text.length);
-  return open ? `${text}\n${open.mark}\n` : text;
-}
+// Quote-aware fence scanning and closing live in the shared, zero-I/O card safety core.
 
 /**
  * The opening of `text` for the top of the card: at most `max` characters, ending where a line
@@ -75,16 +55,7 @@ function closeFences(text: string): string {
  * A block still open where the opening ends is closed.
  */
 export function leadOf(text: string, max = LEAD_CHARS): string {
-  const value = text.replace(/\r\n?/g, '\n').trim();
-  const chars = [...value];
-  if (chars.length <= max) return closeFences(value);
-  const fits = chars.slice(0, max).join('');
-  const lineEnd = fits.lastIndexOf('\n');
-  let whole = lineEnd > 0, cut = whole ? lineEnd : chars.slice(0, max - 1).join('').length;
-  const open = openFence(value, cut);
-  if (open) { cut = open.at; whole = true; }
-  if (cut <= 0) return '';
-  return closeFences(value.slice(0, cut).trimEnd() + (whole ? '' : '…'));
+  return leadOfCard(text, max);
 }
 
 /**
@@ -93,17 +64,7 @@ export function leadOf(text: string, max = LEAD_CHARS): string {
  * with it, which is then cut short and closed.
  */
 export function clipDetail(text: string, max = Number.POSITIVE_INFINITY): string {
-  const value = text.replace(/\r\n?/g, '\n').trim();
-  const chars = [...value];
-  if (chars.length <= max) return closeFences(value);
-  const fits = chars.slice(0, max).join('');
-  const lineEnd = fits.lastIndexOf('\n');
-  let cut = lineEnd > 0 ? lineEnd : fits.length;
-  const open = openFence(value, cut);
-  if (open && open.at === 0) return `${value.slice(0, cut).trimEnd()}\n${open.mark}\n\n${CUT}`;
-  if (open) cut = open.at;
-  if (cut <= 0) return CUT;
-  return `${value.slice(0, cut).trimEnd()}\n\n${CUT}`;
+  return clipCardDetail(text, max, CUT);
 }
 
 // --- the card ---
@@ -207,7 +168,7 @@ export function buildPushCard(input: PushCardInput, budget = CARD_BUDGET): Built
   };
   for (const shape of SHAPES) {
     const card = layout(shape), bytes = Buffer.byteLength(JSON.stringify(card));
-    if (bytes <= budget) return { card, stage: shape.stage, bytes };
+    if (cardFitsBudget(card, budget, FEISHU_CARD_MAX_COMPONENTS)) return { card, stage: shape.stage, bytes };
   }
   // A budget under every card of the ladder: the header alone, and of its title as much as is left.
   const header = (name: string): Record<string, unknown> => ({ schema: '2.0', header: { title: plain(name), template: color },

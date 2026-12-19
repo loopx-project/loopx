@@ -1,5 +1,6 @@
 import type { PushService } from './push.js';
-import type { FeishuChat } from './feishu-chat.js';
+import { FEISHU_PROFILE, type FeishuChat } from './feishu-chat.js';
+import type { LarkAppLeaseRegistry } from './lark/event-bus.js';
 import { DEFAULT_RULES } from './autotitle.js';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
@@ -68,6 +69,8 @@ export interface HttpDeps {
   coreUrl?: URL;
   push?: PushService;
   feishu?: FeishuChat;
+  /** Shared cross-Workbench/Core event-bus lease view for read-only diagnostics and preflight. */
+  larkLeases?: LarkAppLeaseRegistry;
   manager: ThreadManager;
   /** Link tokens for opening a login link (`wl_…`); absent in tests that only exercise the hub token. */
   linkTokens?: LinkTokens;
@@ -844,6 +847,15 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'PUT') return sendJson(res, 200, manager.lark.save(await readJson(req)));
     }
     if (path === '/api/personal/channels/lark/status' && method === 'GET') return sendJson(res, 200, await manager.lark.status());
+    if (path === '/api/lark/diagnostics' && method === 'GET') {
+      const snapshot = await deps.larkLeases?.diagnostics() ?? { leases: [], conflicts: [] };
+      const profiles = [
+        ...(deps.push ? [{ owner: 'workbench-push', profile: deps.push.profile() }] : []),
+        { owner: 'workbench-lark-events', profile: manager.lark.profile() },
+        ...(deps.feishu ? [{ owner: 'workbench-feishu-chat', profile: FEISHU_PROFILE }] : []),
+      ];
+      return sendJson(res, 200, { profiles, leases: snapshot.leases, conflicts: snapshot.conflicts });
+    }
     // What has reached a matter: the archive the channel keeps of every signal and where it went.
     if (path === '/api/personal/signals' && method === 'GET') {
       const matterId = url.searchParams.get('matterId') ?? undefined;
