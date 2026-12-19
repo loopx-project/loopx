@@ -677,18 +677,14 @@ _FAST_NEEDLE_PREFIXES: tuple[bytes, ...] = (
     b"manager-context-",
 )
 _HEX_LOWER_BYTES: frozenset[int] = frozenset(b"0123456789abcdef")
-_HEX64_RUN_RE = re.compile(rb"[0-9a-fA-F]{64,}")
+_HEX_MASK_TABLE: bytes = bytes(104 if c in b"0123456789abcdefABCDEF" else 32 for c in range(256))
+_HEX64_MASK: bytes = b"h" * 64
 
 
 @lru_cache(maxsize=16)
 def _compile_needle_groups(
     needles: tuple[bytes, ...],
-) -> tuple[
-    tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...],
-    frozenset[bytes],
-    tuple[tuple[bytes, tuple[bytes, ...]], ...],
-    tuple[bytes, ...],
-]:
+) -> tuple[tuple[tuple[bytes, tuple[int, ...], frozenset[bytes]], ...], frozenset[bytes], tuple[tuple[bytes, tuple[bytes, ...]], ...], tuple[bytes, ...]]:
     groups: list[tuple[bytes, tuple[int, ...], frozenset[bytes]]] = []
     covered: set[bytes] = set()
     for pfx in _FAST_NEEDLE_PREFIXES:
@@ -732,9 +728,13 @@ def _scan_window_needles(
                     found = True
             pos = window.find(pfx, pos + step)
     if hex_set:
-        for m in _HEX64_RUN_RE.finditer(window):
-            lrun = m.group(0).lower()
-            if len(lrun) == 64:
+        mask = window.translate(_HEX_MASK_TABLE)
+        pos = mask.find(_HEX64_MASK)
+        while pos != -1:
+            end = mask.find(b" ", pos + 64)
+            end = len(window) if end == -1 else end
+            lrun = window[pos:end].lower()
+            if end - pos == 64:
                 if lrun in hex_set:
                     if matched_out is None:
                         return True
@@ -749,6 +749,7 @@ def _scan_window_needles(
                                     return True
                                 matched_out.add(dig)
                                 found = True
+            pos = mask.find(_HEX64_MASK, end + 1)
     for needle in other:
         if needle in window:
             if matched_out is None:
