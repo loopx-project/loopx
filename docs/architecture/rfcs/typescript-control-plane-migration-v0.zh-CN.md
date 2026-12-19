@@ -36,7 +36,10 @@ merge_gate_passed: `true`、manual_holds: `0`，失败数为 0；八条 benchmar
 
 既有 `todo.context.page` 统一负责独立摘要／规划来源选择、展示规范化及 handoff
 组合。Quota planning 在进程内组合展示；Python 保留 JSON／Python 值兼容、
-有界传输、可变行 attachment 及文本 revision codec。Completion 和展示共享已注册的
+有界传输、可变行 attachment 及文本 revision codec。通知 freshness 复用同一有界批量接口，
+投影预期／当前 Todo 对：continuation 展示部分从每条关联 Todo 两次请求，降为每个字节
+有界批次一次。保留 canonical 读取、受众校验和过期事实拒绝；这不代表已验证真实模型
+执行或整条通知的延迟。Completion 和展示共享已注册的
 scoped-decision 回执版本，不改变持久化格式或 authority 边界，两次规划决策保留。
 [原始源码 checkpoint](ledger/typescript-control-plane-migration-v0/2026-10-26-todo-summary-display-projection.zh-CN.md)
 保留当时的计数与未验证边界；[后续资格记录](ledger/typescript-control-plane-migration-v0/2026-10-27-todo-summary-qualification.zh-CN.md)

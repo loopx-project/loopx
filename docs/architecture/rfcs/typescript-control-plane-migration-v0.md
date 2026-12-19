@@ -41,6 +41,10 @@ The existing `todo.context.page` owns standalone summary/planning source
 selection, display normalization and handoff composition. Quota planning
 composes display in process; Python retains JSON/Python-value compatibility,
 bounded transport, mutable-row attachment and the text-revision codec.
+Notification freshness uses that same bounded batch for expected/current Todo
+pairs: the continuation display portion takes one request per byte-bounded batch
+instead of two per related Todo. Canonical reads, audience checks and stale-fact
+rejection remain; this does not qualify model execution or whole-notice latency.
 Completion and display share the registered scoped-decision receipt version;
 no persisted format or authority boundary changes. Both planning decisions
 remain. The [original source checkpoint](ledger/typescript-control-plane-migration-v0/2026-10-26-todo-summary-display-projection.md)
