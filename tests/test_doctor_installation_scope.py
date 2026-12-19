@@ -1144,6 +1144,7 @@ def test_cli_install_mode_follows_the_loaded_core(
         ("truncated-description", "release_dependency_unavailable"),
         ("different-version", "release_dependency_unavailable"),
         ("unowned-handler", "unowned_files"),
+        ("aliased-prefix", None),
         ("missing-helper", "missing_files"),
         ("missing-catalog", "missing_files"),
     ],
@@ -1190,6 +1191,14 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
           if name != "loopx.capabilities.benchmark_toolkit"),
     )
 
+    install_prefix = tmp_path
+    if assembly == "aliased-prefix":
+        install_prefix = tmp_path / "prefix-alias"
+        try:
+            install_prefix.symlink_to(tmp_path, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlink unavailable: {exc}")
+
     def write_distribution(name: str, release: str, *, pins=(), assets=()) -> PathDistribution:
         info = tmp_path / f"{name.replace('-', '_')}-{release}.dist-info"
         info.mkdir()
@@ -1206,7 +1215,7 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
             path = tmp_path / asset
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"\n")
-        return PathDistribution(info)
+        return PathDistribution(install_prefix / info.name)
 
     installed = {}
     for name in packages:

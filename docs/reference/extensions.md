@@ -244,6 +244,14 @@ revision for an installed id is rejected rather than silently replaced.
 Internal registrations remain available to the registry but are omitted from
 the public catalog.
 
+A built-in provider can be ready for use inside Core even when its example
+command needs the full CLI. For those entries, `loopx capability list` and
+`loopx capability show` include `entry_command_unavailable_reason` when the
+full parser is unavailable. Check `next_real_step` for installation or repair
+guidance. For example, standalone Core can expose the material lifecycle
+provider while `loopx material-lifecycle architecture` requires the ordinary
+LoopX installation. This diagnostic does not grant permission to run a command.
+
 Catalog discovery does not scan arbitrary directories or import extension
 Python code. A caller can add a declaration-only manifest to a catalog read:
 
