@@ -135,8 +135,8 @@ export class ManagedGoals {
       && ['tokens_used', 'token_budget', 'allowed_slots'].some(key => (value as Row)[key] !== undefined));
     const quotaRow = projectedQuota ? undefined : await this.quota(goalId);
     // An attached conversation has no managed transcript or Core approvals.
-    if (parent && !receiver) return { goal, attention, quotaRow, auto: [], sessionsInspected: 0,
-      sessionsTotal: 0, truncated: false };
+    if (parent && !receiver) return { goal, attention, quotaRow, auto: [], managedOperators: undefined,
+      sessionsInspected: 0, sessionsTotal: 0, truncated: false };
     const agent = parent?.managedAgentId ?? parent?.goalAgentId;
     const preferred = this.bindings.only(goalId)?.binding;
     const fallback = preferred?.managedAgentId ?? preferred?.goalAgentId;
@@ -193,7 +193,9 @@ export class ManagedGoals {
       snapshots.push(snapshot);
     }
     const auto = coreTurns(parent ? { ...goal, latest_runs: [] } : goal, attention, snapshots, proposals);
-    return { goal, attention, quotaRow, auto, sessionsInspected: sessions.length, sessionsTotal,
+    const primaryOperatorSummary = snapshots.length === 1 ? snapshots[0]?.session?.managed_operators : undefined;
+    return { goal, attention, quotaRow, auto, managedOperators: primaryOperatorSummary,
+      sessionsInspected: sessions.length, sessionsTotal,
       truncated: sessionsTotal > sessions.length || receiptsTruncated };
   }
 
@@ -231,7 +233,7 @@ export class ManagedGoals {
     opts: { parentThreadId: string | null; effectiveLimit: number }) {
     const parentId = opts.parentThreadId;
     const parent = parentId ? this.parent(goalId, parentId, manager) : undefined;
-    const { goal, attention, quotaRow, auto, sessionsInspected, sessionsTotal, truncated } = await this.inline(goalId, parent);
+    const { goal, attention, quotaRow, auto, managedOperators, sessionsInspected, sessionsTotal, truncated } = await this.inline(goalId, parent);
     if (parentId && this.parent(goalId, parentId, manager) !== parent) throw invalid();
     const dispatch = this.dispatch;
     const only = parentId ? undefined : this.bindings.only(goalId);
@@ -253,8 +255,8 @@ export class ManagedGoals {
     const turnTruncated = turns.length < merged.turns.length;
     const coverage: GoalInlineTurnsCoverage = { scope: opts.parentThreadId ? 'conversation' : 'goal', bounded: true,
       sessionsInspected, sessionsTotal, turnsReturned: turns.length, truncated: truncated || turnTruncated };
-    return { ok: true, goalId, parentThreadId: parentId, permissions, ...merged, turns,
-      coverage };
+    return { ok: true, goalId, parentThreadId: parentId, permissions,
+      ...(managedOperators ? { managedOperators } : {}), ...merged, turns, coverage };
   }
 
   async resolve(id: string, gateId: string, input: Row, manager: ThreadManager) {

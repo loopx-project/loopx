@@ -138,10 +138,20 @@ def derive_open_replan_obligation_inventory(
         "replan_after_completed_todos" not in profile
         and "replan_after_effective_turns" not in profile
     ):
-        profile["replan_after_effective_turns"] = (
-            DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
-        )
-        goal_payload["execution_profile"] = profile
+        from ..turn_driver.managed_operator_policy import resolve_goal_managed_stride_override
+
+        has_managed_stride, managed_cadence, managed_yardstick = resolve_goal_managed_stride_override(goal_payload)
+        if has_managed_stride:
+            if managed_cadence is not None:
+                profile["replan_after_effective_turns"] = managed_cadence
+                if "yardstick_enabled" not in profile and managed_yardstick is True:
+                    profile["yardstick_enabled"] = True
+                goal_payload["execution_profile"] = profile
+        else:
+            profile["replan_after_effective_turns"] = (
+                DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
+            )
+            goal_payload["execution_profile"] = profile
     effective_turn_cadence = (
         effective_turn_cadence_context(
             goal_payload,

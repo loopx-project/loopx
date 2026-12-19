@@ -10,6 +10,10 @@ import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {normalizeExploreMetricProfile} from "../capabilities/explore_measurements.ts";
 import {jsonObject, optionalNonEmptyString} from "../runtime_decode.ts";
+import {
+  defaultManagedRatchetMetricProfile,
+  resolveManagedOperatorConfig,
+} from "./managed_operator_config.ts";
 import {decodeSemanticUnitFoldOption} from "./semantic_unit_fold_settlement.ts";
 
 export const TURN_EXECUTION_CONFIG_SCHEMA = "loopx_turn_execution_config_v0";
@@ -174,11 +178,41 @@ function resolveEffectiveFold(params: JsonObject): {
   const cliExplicitOn =
     cliFoldMode === "high_watermark" || cliJsonMode === "high_watermark" || cliJsonEnabled === true;
 
+  const hasSessionManaged = params.managed_operators !== undefined && params.managed_operators !== null;
+  const hasGoalManaged =
+    goalPolicy.managed_operators !== undefined && goalPolicy.managed_operators !== null;
+  const managedResolved =
+    !cliExplicitOn && (hasSessionManaged || hasGoalManaged)
+      ? resolveManagedOperatorConfig({
+          goal_policy: goalPolicy,
+          ...(hasSessionManaged ? {session_override: params.managed_operators} : {}),
+        })
+      : null;
+  const managedFoldJson = managedResolved ? jsonObject(managedResolved.semantic_unit_fold) : null;
+
+  if (!cliExplicitOn && hasSessionManaged && managedResolved && managedResolved.autoFold === "off") {
+    return {
+      enabled: false,
+      mode: "off",
+      source: "cli",
+      high_watermark_ratio: null,
+      high_watermark_tokens: null,
+      semantic_unit_fold: null,
+    };
+  }
+
   const goalExplicitOff =
-    goalFoldMode === "off" || goalJsonMode === "off" || goalJsonEnabled === false;
+    goalFoldMode === "off"
+    || goalJsonMode === "off"
+    || goalJsonEnabled === false
+    || (hasGoalManaged && !hasSessionManaged && managedResolved?.autoFold === "off"
+      && goalFoldMode === null && goalJsonMode === null && goalJsonEnabled === null);
   const goalExplicitOn =
     !goalExplicitOff &&
-    (goalFoldMode === "high_watermark" || goalJsonMode === "high_watermark" || goalJsonEnabled === true);
+    (goalFoldMode === "high_watermark"
+      || goalJsonMode === "high_watermark"
+      || goalJsonEnabled === true
+      || managedFoldJson !== null);
 
   if (!cliExplicitOn && !goalExplicitOn) {
     return {
@@ -191,9 +225,11 @@ function resolveEffectiveFold(params: JsonObject): {
     };
   }
 
-  const source: "cli" | "goal_policy" = cliExplicitOn ? "cli" : "goal_policy";
+  const source: "cli" | "goal_policy" = cliExplicitOn || hasSessionManaged ? "cli" : "goal_policy";
   const mergedRaw: JsonObject = {
+    ...(managedFoldJson ?? {}),
     ...(goalFoldJson ?? {}),
+    ...(hasSessionManaged && managedFoldJson ? managedFoldJson : {}),
     ...(cliFoldJson ?? {}),
     enabled: true,
     mode: "high_watermark",
@@ -276,16 +312,51 @@ function resolveEffectiveResearchMode(params: JsonObject): {
 
   const cliHasObjectConfig = cliJson !== null && Object.keys(cliJson).length > 0;
   const cliExplicitOn = cliFlag === true || cliJsonEnabled === true || cliHasObjectConfig;
-  const goalExplicitOff = goalBool === false || goalJsonEnabled === false;
-  const goalExplicitOn = !goalExplicitOff && (goalBool === true || goalJsonEnabled === true);
+
+  const hasSessionManaged = params.managed_operators !== undefined && params.managed_operators !== null;
+  const hasGoalManaged =
+    goalPolicy.managed_operators !== undefined && goalPolicy.managed_operators !== null;
+  const managedResolved =
+    !cliExplicitOn && (hasSessionManaged || hasGoalManaged)
+      ? resolveManagedOperatorConfig({
+          goal_policy: goalPolicy,
+          ...(hasSessionManaged ? {session_override: params.managed_operators} : {}),
+        })
+      : null;
+  const managedOps = managedResolved ? jsonObject(managedResolved.metaDecisionOperators) : null;
+  const managedRatchetAllowed = params.ratchet_allowed !== false;
+  const managedRatchetOn = managedOps?.ratchetGate === true && managedRatchetAllowed;
+
+  if (!cliExplicitOn && hasSessionManaged && managedOps && !managedRatchetOn) {
+    return {enabled: false, source: "cli", config: null, projection: disabledProjection("cli")};
+  }
+
+  const goalExplicitOff =
+    goalBool === false
+    || goalJsonEnabled === false
+    || (hasGoalManaged && !hasSessionManaged && (!managedRatchetOn)
+      && goalBool === null && goalJsonEnabled === null);
+  const goalExplicitOn =
+    !goalExplicitOff && (goalBool === true || goalJsonEnabled === true || managedRatchetOn);
 
   if (!cliExplicitOn && !goalExplicitOn) {
     const src = goalExplicitOff ? "goal_policy" : "default";
     return {enabled: false, source: src, config: null, projection: disabledProjection(src)};
   }
 
-  const source: "cli" | "goal_policy" = cliExplicitOn ? "cli" : "goal_policy";
+  const source: "cli" | "goal_policy" = cliExplicitOn || hasSessionManaged ? "cli" : "goal_policy";
+  const managedDefaultResearch: JsonObject = managedRatchetOn
+    ? {
+        settle_trigger: "validated_progress_or_completion",
+        fork_on_verification_failure: true,
+        fork_on_incumbent_regression: true,
+        ...(goalJson?.profiles_path || goalJson?.authoritative || cliJson?.profiles_path || cliJson?.authoritative
+          ? {}
+          : {authoritative: defaultManagedRatchetMetricProfile()}),
+      }
+    : {};
   const merged: JsonObject = {
+    ...managedDefaultResearch,
     ...(goalJson ?? {}),
     ...(cliJson ?? {}),
     enabled: true,

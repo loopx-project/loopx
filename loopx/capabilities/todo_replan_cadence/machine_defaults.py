@@ -198,6 +198,10 @@ def _machine_default(
     return cadence_configuration_value(raw)
 
 
+def raw_profile_keys(raw_profile: Any) -> set[str]:
+    return {str(k) for k in raw_profile} if isinstance(raw_profile, Mapping) else set()
+
+
 def apply_todo_replan_cadence_machine_default(
     goal: Mapping[str, Any],
     machine_configuration: Mapping[str, Any] | None,
@@ -217,6 +221,20 @@ def apply_todo_replan_cadence_machine_default(
         profile["yardstick_enabled"] = True
     if "replan_after_completed_todos" in profile or "replan_after_effective_turns" in profile:
         if profile != raw_profile:
+            projected["execution_profile"] = profile
+        return projected
+    from ..managed_operator_config import resolve_goal_managed_stride_override
+
+    has_managed_stride, managed_cadence, managed_yardstick = resolve_goal_managed_stride_override(goal)
+    if has_managed_stride:
+        if managed_cadence is not None:
+            profile["replan_after_effective_turns"] = managed_cadence
+        if "yardstick_enabled" not in raw_profile_keys(raw_profile) and managed_yardstick is not None:
+            if managed_yardstick is True:
+                profile["yardstick_enabled"] = True
+            else:
+                profile.pop("yardstick_enabled", None)
+        if profile:
             projected["execution_profile"] = profile
         return projected
     field = (

@@ -16,6 +16,7 @@ import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.j
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
 import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
+import { ManagedOperatorService } from './managed-operators.js';
 import { attachedHandoff, coreUrl } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
@@ -164,6 +165,7 @@ export type PendingGoalCreateReconcileResult =
 
 export class LoopxService implements LoopxHooks {
   readonly inlineTurns: ManagedGoals;
+  readonly operators: ManagedOperatorService;
   readonly bindings: LoopxBindings;
   private readonly states: GoalStateCache;
   readonly handoffs: AgentHandoff;
@@ -192,6 +194,13 @@ export class LoopxService implements LoopxHooks {
       return matches.length === 1 ? matches[0].agent : undefined;
     });
     this.inlineTurns = new ManagedGoals(this.core, cli, this.bindings);
+    this.operators = new ManagedOperatorService(
+      this.core,
+      this.bindings,
+      deps.dirs,
+      () => this.manager,
+      (goalId) => this.inlineTurns.changed(goalId),
+    );
   }
 
   attach(manager: ThreadManager): void { this.manager = manager; }
@@ -1702,6 +1711,48 @@ export class LoopxService implements LoopxHooks {
         }
       } catch (err) { this.fail(err); }
       return true;
+    }
+    if (path === '/api/loopx/managed-operators/catalog' && method === 'GET') {
+      send(res, 200, await this.operators.readCatalog());
+      return true;
+    }
+    const goalOperators = /^\/api\/loopx\/goals\/([^/]+)\/managed-operators$/.exec(path);
+    if (goalOperators) {
+      const decode = (value: string) => {
+        try { return decodeURIComponent(value); } catch { throw new HttpError(400, 'Invalid identifier'); }
+      };
+      const goalId = decode(goalOperators[1]);
+      if (method === 'GET') {
+        send(res, 200, await this.operators.readGoal(goalId));
+        return true;
+      }
+      if (method === 'POST' || method === 'PUT') {
+        send(res, 200, await this.operators.configureGoal(goalId, await body(req, 16 * 1024)));
+        return true;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    const sessionOperators = /^\/api\/loopx\/managed-sessions\/([^/]+)\/(operators|launch-fingerprint)$/.exec(path);
+    if (sessionOperators) {
+      const decode = (value: string) => {
+        try { return decodeURIComponent(value); } catch { throw new HttpError(400, 'Invalid identifier'); }
+      };
+      const sessionId = decode(sessionOperators[1]);
+      const action = sessionOperators[2];
+      if (action === 'launch-fingerprint') {
+        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+        send(res, 200, await this.operators.readLaunchFingerprint(sessionId));
+        return true;
+      }
+      if (method === 'GET') {
+        send(res, 200, await this.operators.readSession(sessionId));
+        return true;
+      }
+      if (method === 'POST' || method === 'PUT') {
+        send(res, 200, await this.operators.configureSession(sessionId, await body(req, 16 * 1024)));
+        return true;
+      }
+      throw new HttpError(405, 'Method not allowed');
     }
     const goal = /^\/api\/loopx\/goal\/([^/]+)$/.exec(path);
     if (goal && method === 'GET') { send(res, 200, await this.goal(decodeURIComponent(goal[1]), url.searchParams.get('refresh') === '1')); return true; }
