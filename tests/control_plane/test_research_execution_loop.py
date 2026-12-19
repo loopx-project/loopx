@@ -452,7 +452,8 @@ def test_requested_followup_uses_ordinary_todos_and_execution_reaches_next_repla
             "changed": ["Vary the search cap before attributing gain to a scheduler."],
             "evidence_refs": [finding["finding_id"]]},
         "stride_decision": decision, "todo_delta": ["create:" + next_work["todo_id"]]}))
-    replan_binding = (*binding, "--replan-obligation-id", review["autonomous_replan_obligation"]["obligation_id"],
+    assert review["heartbeat_receipt"]["settlement_identity"]["todo_id"] == next_work["todo_id"]
+    replan_binding = (*binding, "--todo-id", next_work["todo_id"],
                       "--turn-instance-id", "review-resource-evidence")
     accepted = call("refresh-state", *replan_binding, "--classification", "resource_probe_replan",
         "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",

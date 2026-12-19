@@ -22,19 +22,20 @@ from ...control_plane.work_items.action_selection_contract import action_portfol
 from ...control_plane.work_items.planning_inventory import actionable_advancement
 from .codex_context import cold_writer_busy
 from .managed_retry import (
-    ADVANCEMENT_PROGRESS_STEP_PREFIX, Recover, automatic_advancement, choice_operation,
+    ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
     _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, recent_automatic_turns, recovery_probe, retained_choice_owner,
-    retry_candidate, scheduled_followup, stopped_turn_observation, owned_choice_execution,
+    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, quota_retry_candidate,
+    recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
+    stopped_turn_observation, owned_choice_execution,
 )
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
-    ADVANCEMENT_ATTEMPT_SUFFIXES,
     FOLLOWUP_TARGET_PREFIX,
     _past_precommit_cooldown,
     advancement_turn_id,
+    latest_advancement_attempt,
     resolve_advancement_attempt_id,
 )
 
@@ -513,6 +514,7 @@ def _resolve_managed_advancement_operation_id(
     on_wait: Callable[[bool], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
+    quota_recover: QuotaRecover | None = None,
     max_turns: int | None = None,
     controller: Any = None, index: ManagedHistory | None = None,
 ) -> str | None:
@@ -522,7 +524,7 @@ def _resolve_managed_advancement_operation_id(
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
         ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit, recover=recover,
-        controller=controller, index=index,
+        quota_recover=quota_recover, controller=controller, index=index,
     )
 
 
@@ -556,6 +558,7 @@ def _next_advancement(
     on_wait: Callable[[bool], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
+    quota_recover: QuotaRecover | None = None,
     max_turns: int | None = None,
     drift_facts: Mapping[str, Any] | None = None,
 ) -> str | None:
@@ -593,19 +596,39 @@ def _next_advancement(
                 return candidate_operation
             break
         # Include the same bounded retries on later steps as on the first.
-        latest = next((cache[operation + suffix] for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES)
-                       if cache.get(operation + suffix) is not None), None)
-        if latest is not None and latest is cache.get(operation) and recover is not None:
-            # Re-read an existing retry even in the prefix, but never probe
-            # already advanced slots for a fresh dispatch or current failure.
+        latest_entry = latest_advancement_attempt(store, actor, operation, cache)
+        latest_op, latest = latest_entry if latest_entry is not None else (operation, None)
+        if latest is not None and latest is cache.get(operation):
+            if recover is not None:
+                # Re-read an existing retry even in the prefix, but never probe
+                # already advanced slots for a fresh dispatch or current failure.
+                past = index is not None and index.has_later_attempt(base, step)
+                retry, latest = retry_candidate(store, actor, operation, latest, None if past else recover)
+                if retry is not None:
+                    if index is not None and index.missing_attempt_is_gap(base, step, retry):
+                        return None
+                    candidate_operation = retry
+                    if not attempts:
+                        return retry
+                    break
+                client_id = latest.get("client_turn_id")
+                if isinstance(client_id, str) and client_id.startswith("managed."):
+                    latest_op = client_id.removeprefix("managed.")
+            if latest_op == operation:
+                due_ms = quota_cooldown_due_ms(latest)
+                if controller is not None and due_ms is not None and due_ms > time.time_ns() // 1_000_000:
+                    record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
+        if latest is not None and latest_op != operation and quota_recover is not None:
             past = index is not None and index.has_later_attempt(base, step)
-            retry, latest = retry_candidate(store, actor, operation, latest, None if past else recover)
-            if retry is not None:
-                if index is not None and index.missing_attempt_is_gap(base, step, retry):
+            quota_retry = None if past else quota_retry_candidate(
+                store, actor, operation, latest_op, latest, quota_recover,
+            )
+            if quota_retry is not None:
+                if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
                     return None
-                candidate_operation = retry
+                candidate_operation = quota_retry
                 if not attempts:
-                    return retry
+                    return quota_retry
                 break
         if latest is None:
             return None
@@ -1044,6 +1067,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         return _resolve_managed_advancement_operation_id(
             service.store, actor, row, revision=revisions[tid], on_wait=retained_wait,
             recover=recovery_probe(service, actor, todo_id=tid) if allow_retry else None,
+            quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
             decision_builder=lambda turn_id: decision_for(tid, turn_id), controller=service.controller, index=index,
         )
 
@@ -1071,6 +1095,10 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         earlier=index.earlier_choices(service.store, session, revisions, history), index=index,
     )
     if held:
+        latest_due = quota_cooldown_due_ms(history[0]) if history else None
+        if latest_due is not None and latest_due > time.time_ns() // 1_000_000:
+            record_check(service.controller, session, "scheduled", next_eligible_at_ms=latest_due, **drift_facts)
+            return None
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
     # Recover original settlements first. A lease on any remaining task
@@ -1101,6 +1129,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 service.store, actor, base=base, todo_ids=set(revisions),
                 decision_for=decision_for, on_wait=retained_wait,
                 recover=recovery_probe(service, actor, choices=revisions),
+                quota_recover=quota_recovery_probe(service, actor, choices=revisions),
                 on_retained=retain, controller=service.controller, choices=revisions, index=index,
                 drift_facts=drift_facts,
             )

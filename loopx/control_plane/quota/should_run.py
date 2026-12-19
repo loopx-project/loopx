@@ -797,10 +797,9 @@ def build_quota_should_run(
     )
     if receipt_bound_replay_phase is None:
         receipt_bound_replay_phase = receipt_bound_terminal_phase
-    registry_goal = _registry_goal_by_id(status_payload).get(safe_goal_id) or {}
+    registry_goals = _registry_goal_by_id(status_payload)
     plan, goal_health_ok = _build_quota_plan_for_goal(
-        status_payload,
-        goal_id=safe_goal_id,
+        status_payload, goal_id=safe_goal_id, registry_goals=registry_goals,
     )
     item = next(
         (
@@ -877,7 +876,7 @@ def build_quota_should_run(
             codex_app_automation_id=codex_app_automation_id,
             resolved_scheduler_context=resolved_scheduler_context,
             operator_inbox_urgency_projector=tracked_operator_inbox_reader,
-            registry_goal=registry_goal,
+            registry_goal=registry_goals.get(safe_goal_id) or {},
             plan=plan,
             goal_health_ok=goal_health_ok,
             item=item,

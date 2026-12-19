@@ -1,6 +1,6 @@
 import type { MemoryDocument, MemoryIndex } from '@calli/extension-api';
 import type { ImageInput } from '../attachments.js';
-import type { EmittedEvent } from '../events.js';
+import type { EmittedEvent, StoredEvent } from '../events.js';
 import type { GoalControl, GoalSnapshot } from './native-goal.js';
 import type { VoiceContext, VoiceTransport } from '../voice-sessions.js';
 import type { ObservedHostSubagent } from '../subagent-tool.js';
@@ -399,6 +399,13 @@ export interface SubagentObservation {
   complete: boolean;
 }
 
+/** Bounded, read-only transcript preview of one observed host subagent. */
+export interface SubagentHistory {
+  events: StoredEvent[];
+  truncated: boolean;
+  unavailable?: string;
+}
+
 export interface AgentAdapter {
   /** Why a discovered runtime cannot run in this host, distinct from a missing CLI. */
   readonly unavailableReason?: string;
@@ -562,6 +569,12 @@ export interface AgentAdapter {
   loadHistory?(agentSessionId: string, cwd: string): Promise<HistoryTurn[]>;
   /** Read a native host's subagent lifecycle without starting or changing its session. */
   observeSubagents?(agentSessionId: string, cwd: string): Promise<SubagentObservation>;
+  /** Read a bounded, read-only transcript of an observed host subagent without mutating or starting anything. */
+  readSubagentHistory?(
+    conversationId: string,
+    cwd: string,
+    opts?: { threadId?: string; maxEvents?: number; running?: boolean },
+  ): Promise<SubagentHistory>;
   /**
    * Folders outside the thread's directory where the agent keeps files it made for this session.
    * Images in them may be shown in the thread, like images in the thread's own directory.
