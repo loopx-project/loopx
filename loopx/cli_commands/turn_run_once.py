@@ -164,64 +164,40 @@ def execute_turn_run_once(
             goal_admission=goal_admission if args.execute else None,
             terminal_role_replay=terminal_role_replay)
         selected_todo = execution_context["selected_todo"]
-        if (
-            task_validator is None
-            and getattr(args, "role_task_validation", None) is None
-            and native_host_runner is None
-            and args.agent_id
-        ):
+        if task_validator is None and getattr(args, "role_task_validation", None) is None and native_host_runner is None and args.agent_id:
             from ..control_plane.coordination.local_authority import local_authority_is_promoted
-            from ..control_plane.turn_driver.command_validation import (
-                CanonicalTaskValidationUnavailable,
-                CanonicalTurnTaskValidation,
-            )
+            from ..control_plane.turn_driver.command_validation import CanonicalTaskValidationUnavailable, CanonicalTurnTaskValidation
             from ..control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
             from .lark_inbox import capture_material_review_work_lane, verify_material_review_work_lane
 
             planned_route = payload.get("route") if isinstance(payload.get("route"), Mapping) else {}
+            tracker = CanonicalTurnTaskValidation(
+                registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, workspace=project,
+            )
             if planned_route.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value:
                 page_ref, limit = operator_inbox_material_review_lane_fields(payload)
                 captured_mat = capture_material_review_work_lane(
-                    registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id,
-                    page_ref=page_ref, limit=limit,
-                )
-                tracker = CanonicalTurnTaskValidation(
-                    registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id,
-                    agent_id=args.agent_id, workspace=project,
+                    registry_path=registry_path, goal_id=args.goal_id, agent_id=args.agent_id, page_ref=page_ref, limit=limit,
                 )
                 task_validator = tracker.build_validator(
                     captured_material_page_state=captured_mat, verify_work_lane=verify_material_review_work_lane,
                 )
-            elif (
-                isinstance(selected_todo, Mapping)
-                and selected_todo.get("todo_id")
-                and local_authority_is_promoted(runtime_root=runtime_root, goal_id=args.goal_id)
-            ):
-                read_only_host = (
-                    (args.host == "codex-cli" and getattr(args, "codex_sandbox", None) == "read-only")
-                    or (args.host == "oar" and getattr(args, "oar_sandbox", None) == "read-only")
-                )
-                tracker = CanonicalTurnTaskValidation(
-                    registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id,
-                    agent_id=args.agent_id, workspace=project,
+            elif isinstance(selected_todo, Mapping) and selected_todo.get("todo_id") and local_authority_is_promoted(runtime_root=runtime_root, goal_id=args.goal_id):
+                read_only_host = (args.host == "codex-cli" and getattr(args, "codex_sandbox", None) == "read-only") or (
+                    args.host == "oar" and getattr(args, "oar_sandbox", None) == "read-only"
                 )
                 try:
                     tracker.prepare(payload, allow_observation=True)
                 except CanonicalTaskValidationUnavailable:
-                    tracker = None
-                if tracker is not None:
+                    pass
+                else:
                     tracker.allow_undeclared_progress = not read_only_host
-                    if tracker.task_validator is not None or (
-                        tracker.observing_undeclared_task and tracker.allow_undeclared_progress
-                    ):
+                    if tracker.task_validator is not None or (tracker.observing_undeclared_task and tracker.allow_undeclared_progress):
                         task_validator = tracker.build_validator()
         if native_host_runner is None and args.agent_id and "executor_handoff_orientation" not in payload:
             from ..control_plane.turn_driver.session_recovery import render_executor_handoff_orientation
 
-            orientation = render_executor_handoff_orientation(
-                runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
-            )
-            if orientation:
+            if orientation := render_executor_handoff_orientation(runtime_root, goal_id=args.goal_id, agent_id=args.agent_id):
                 payload = {**payload, "executor_handoff_orientation": orientation}
         owned_validation = getattr(args, "role_task_validation", None)
         if owned_validation is not None:
@@ -1059,21 +1035,13 @@ def execute_turn_run_once(
             from ..control_plane.turn_driver.session_recovery import observe_turn_executor_activity
 
             effects = finalized.get("effects")
-            host_invoked = isinstance(effects, Mapping) and effects.get("host_invoked") is True
             committed = finalized.get("status") == "committed"
-            replan_settled = committed and (
-                bool(settlement_identity.replan_obligation_id)
-                or finalized.get("result_kind") == "replan_required"
-            )
             observe_turn_executor_activity(
-                runtime_root,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                host=args.host,
+                runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, host=args.host,
                 runtime_id=getattr(args, "oar_runtime", None),
-                work_attempted=bool(host_invoked and selected_todo.get("todo_id")),
+                work_attempted=bool(isinstance(effects, Mapping) and effects.get("host_invoked") is True and selected_todo.get("todo_id")),
                 turn_committed=committed,
-                replan_committed=replan_settled,
+                replan_committed=committed and (bool(settlement_identity.replan_obligation_id) or finalized.get("result_kind") == "replan_required"),
             )
         return finalized
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure

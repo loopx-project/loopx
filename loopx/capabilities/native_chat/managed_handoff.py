@@ -194,9 +194,7 @@ def _session_has_prior_native_work(store: Any, session: Mapping[str, Any]) -> bo
             break
         seen.add(tid)
         turn = store.load_turn(sid, tid)
-        if not isinstance(turn, Mapping) or turn.get("origin") != "native_loopx":
-            continue
-        native = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
+        native = (turn.get("response") or {}).get("native_loopx") if isinstance(turn, Mapping) and turn.get("origin") == "native_loopx" and isinstance(turn.get("response"), Mapping) else None
         if isinstance(native, Mapping) and (
             native.get("ok") is True
             or (native.get("result_kind") in {"host_failure", "validation_failed", "writeback_failed"}
@@ -220,17 +218,13 @@ def _record_core_executor_cutover(
     try:
         _, runtime_root = native_goal_source(controller, goal_id)
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
-        runtime_root = getattr(controller, "coordination_runtime_root", None)
-    if not isinstance(runtime_root, Path):
-        store_root = getattr(getattr(controller, "store", None), "root", None)
-        runtime_root = store_root.parent if isinstance(store_root, Path) else None
+        runtime_root = getattr(controller, "coordination_runtime_root", None) or getattr(getattr(controller, "store", None), "root", Path(".")).parent
     if not isinstance(runtime_root, Path):
         return
     transcript = controller.store._session_dir(sid) / "messages.jsonl"
     record_executor_cutover(
         runtime_root, goal_id=goal_id, agent_id=agent_id, from_executor=from_executor, to_executor=to_executor,
-        host=managed_session_host_for_session(published),
-        native_session_id=str(published.get("upstream_thread_id") or "") or None,
+        host=managed_session_host_for_session(published), native_session_id=str(published.get("upstream_thread_id") or "") or None,
         prior_transcript_path=transcript if transcript.is_file() and not transcript.is_symlink() else None,
         has_prior_work=_session_has_prior_native_work(controller.store, source), explicit_replan=explicit_replan,
     )
@@ -246,31 +240,27 @@ def previous_context(
     thread = getattr(adapter, "upstream_thread_id", None)
     if not session.get("managed_agent_id") or not isinstance(thread, str) or not thread or session.get("upstream_thread_id") != thread:
         return message
-    generation = (thread, getattr(adapter, "context_generation", None))
-    received = getattr(adapter, "_handoff_received_lanes", None)
-    if (isinstance(received, dict) and received.get(lane) == generation) or (
-        lane == "chat" and getattr(adapter, "_handoff_received", None) == generation
-    ):
+    gen, received = (thread, getattr(adapter, "context_generation", None)), getattr(adapter, "_handoff_received_lanes", None)
+    if (isinstance(received, dict) and received.get(lane) == gen) or (lane == "chat" and getattr(adapter, "_handoff_received", None) == gen):
         return message
     sid = session["session_id"]
     require_regular_session_paths(store, sid)
     path = store._session_dir(sid) / "messages.jsonl"
-    transcript = path if not path.is_symlink() and path.is_file() else None
     orientation = render_executor_handoff_orientation(
         runtime_root if isinstance(runtime_root, Path) else store.root.parent,
         goal_id=str(session.get("goal_id") or ""), agent_id=str(session.get("managed_agent_id") or ""),
-        transcript_fallback_path=transcript, legacy_history=bool(session.get("upstream_context_history")),
+        transcript_fallback_path=path if not path.is_symlink() and path.is_file() else None,
+        legacy_history=bool(session.get("upstream_context_history")),
     )
     return f"{orientation}\n\n{message}" if orientation else message
 
 
 def delivered_context(adapter: Any, *, lane: str = "chat") -> None:
-    generation = (adapter.upstream_thread_id, getattr(adapter, "context_generation", None))
+    gen = (adapter.upstream_thread_id, getattr(adapter, "context_generation", None))
     received = getattr(adapter, "_handoff_received_lanes", None)
     if not isinstance(received, dict):
-        received = {}
-        adapter._handoff_received_lanes = received
-    received[lane] = generation
+        received = adapter._handoff_received_lanes = {}
+    received[lane] = gen
     if lane == "native_loopx":
-        received["chat"] = generation
-    adapter._handoff_received = generation
+        received["chat"] = gen
+    adapter._handoff_received = gen

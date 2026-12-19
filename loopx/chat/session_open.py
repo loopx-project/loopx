@@ -242,20 +242,32 @@ class ManagedSessionConflict(ValueError):
 
 
 def rotated_thread_history_changes(session: Mapping[str, Any], new_thread: str) -> dict[str, Any]:
-    old_thread = str(session.get("upstream_thread_id") or "")
-    if not old_thread or not new_thread or new_thread == old_thread:
+    old = str(session.get("upstream_thread_id") or "")
+    if not old or not new_thread or new_thread == old:
         return {}
     return {
         "upstream_thread_id": new_thread,
-        "upstream_context_history": [
-            *(session.get("upstream_context_history") or []),
-            {"thread_id": old_thread, "manager_context_version": session.get("manager_context_version")},
-        ],
+        "upstream_context_history": [*(session.get("upstream_context_history") or []),
+                                     {"thread_id": old, "manager_context_version": session.get("manager_context_version")}],
     }
 
 
-def _has_unprompted_oar_thread(store: ChatSessionStore, session: Mapping[str, Any]) -> bool:
-    """Return true when the current OAR thread has never executed a model turn."""
+def _should_rotate_oar_resume_thread(
+    exc: BaseException, *, store: ChatSessionStore, session: Mapping[str, Any], work_dir: Path,
+) -> bool:
+    """Return true when typed OAR resume refusal requires rotating to a fresh directory-bound thread."""
+    from ..hosts.oar_client import OarHostError
+
+    if not isinstance(cause := exc.__cause__, OarHostError):
+        return False
+    if cause.code == "oar_resume_cwd_mismatch":
+        reg = session.get("managed_workspace_path")
+        try:
+            return bool(session.get("managed_worktree") and isinstance(reg, str) and reg and Path(reg).resolve() != work_dir.resolve())
+        except OSError:
+            return False
+    if cause.code != "oar_resume_cwd_unlisted":
+        return False
     sid, current_thread = session.get("session_id"), session.get("upstream_thread_id")
     if not (isinstance(sid, str) and sid and isinstance(current_thread, str) and current_thread):
         return False
@@ -266,43 +278,17 @@ def _has_unprompted_oar_thread(store: ChatSessionStore, session: Mapping[str, An
         turn_files = list(turns_dir.glob("*.json")) if turns_dir.is_dir() else []
     except OSError:
         return False
-    for turn_file in turn_files:
-        turn = store.load_turn(sid, turn_file.stem)
+    for tf in turn_files:
+        turn = store.load_turn(sid, tf.stem)
         if not isinstance(turn, Mapping):
             continue
         created_at = turn.get("created_at")
         if isinstance(cutover_at, str) and cutover_at and isinstance(created_at, str) and created_at < cutover_at:
             continue
         native = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
-        if (
-            int(turn.get("delta_count") or 0) > 0
-            or (turn.get("origin") != "native_loopx" and turn.get("status") == "completed")
-            or (isinstance(native, Mapping) and native.get("status") == "committed")
-        ):
+        if int(turn.get("delta_count") or 0) > 0 or (turn.get("origin") != "native_loopx" and turn.get("status") == "completed") or (isinstance(native, Mapping) and native.get("status") == "committed"):
             return False
     return True
-
-
-def _should_rotate_oar_resume_thread(
-    exc: BaseException, *, store: ChatSessionStore, session: Mapping[str, Any], work_dir: Path,
-) -> bool:
-    """Return true when typed OAR resume refusal requires rotating to a fresh directory-bound thread."""
-    from ..hosts.oar_client import OarHostError
-
-    cause = exc.__cause__
-    if not isinstance(cause, OarHostError):
-        return False
-    if cause.code == "oar_resume_cwd_mismatch":
-        registered = session.get("managed_workspace_path")
-        if not session.get("managed_worktree") or not isinstance(registered, str) or not registered:
-            return False
-        try:
-            return Path(registered).resolve() != work_dir.resolve()
-        except OSError:
-            return False
-    if cause.code == "oar_resume_cwd_unlisted":
-        return _has_unprompted_oar_thread(store, session)
-    return False
 
 
 def _unreadable_receiver(_path: Path, error: Exception) -> None:
