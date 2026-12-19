@@ -67,7 +67,7 @@ In the PR, give a short synthetic rationale, the removal control, a plausible sh
 
 | Evidence | Supported conclusion |
 | --- | --- |
-| Built-in 12 handoff and 24 retry fixtures | Deterministic scope, budget, binding and retry checks on the Workbench provider |
+| Built-in 4 handoff and 4 retry fixtures | Deterministic scope, budget, binding and retry checks on the Workbench provider |
 | Public pairs and isolated readers | Evidence reachability and qualitative case discrimination |
 | Future private paired runs | Whether retrieval changes actions and independently validated outcomes at equal budget |
 
