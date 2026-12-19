@@ -573,16 +573,23 @@ def _captured_source_event(config: Mapping[str, Any], source_message_id: str) ->
     if not source_message_id:
         return None
     inbox = config["inbox_path"]
-    return next(
-        (
-            event
-            for path in (inbox.glob("*.json") if isinstance(inbox, Path) and inbox.is_dir() else [])
-            if path.name != "processed.json"
-            if (event := _event_from_file(path)) is not None
-            if event.get("message_id") == source_message_id
-        ),
-        None,
-    )
+    if not isinstance(inbox, Path) or not inbox.is_dir():
+        return None
+    direct_name: str | None = None
+    if MESSAGE_ID_PATTERN.fullmatch(source_message_id):
+        direct_name = f"{source_message_id}.json"
+        direct = inbox / direct_name
+        if direct.is_file():
+            event = _event_from_file(direct)
+            if event is not None and event.get("message_id") == source_message_id:
+                return event
+    for path in inbox.glob("*.json"):
+        if path.name == "processed.json" or path.name == direct_name:
+            continue
+        event = _event_from_file(path)
+        if event is not None and event.get("message_id") == source_message_id:
+            return event
+    return None
 
 
 def _read_placement_message(
