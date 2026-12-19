@@ -478,7 +478,13 @@ def send_oar_codex_chat_turn(
             if isinstance(delta, str) and delta:
                 parts.append(delta)
                 emit_visible(display_filter.feed(delta))
-        elif kind in {"reasoning", "tool_call_started", "tool_call_input", "tool_call_ended"}:
+        elif kind in {
+            "reasoning",
+            "tool_call_started",
+            "tool_call_input",
+            "tool_call_progress",
+            "tool_call_ended",
+        }:
             steps = activity_steps.consume(dict(event))
             if steps:
                 emit_activity(steps)

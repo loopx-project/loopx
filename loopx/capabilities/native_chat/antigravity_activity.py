@@ -6,20 +6,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from ...presentation.codex_activity import CodexActivitySteps
-
-_BOILERPLATE_THINKING_PREFIXES = (
-    "i'm thinking through how to approach this.",
-    "thinking through how to approach this.",
-)
+from ...presentation.codex_activity import CodexActivitySteps, strip_thinking_boilerplate
 
 
 def _clean_thinking_summary(value: Any) -> str:
     if not isinstance(value, str):
         return ""
-    lines = [line.strip() for line in value.splitlines() if line.strip()]
-    while lines and lines[0].lower() in _BOILERPLATE_THINKING_PREFIXES:
-        lines.pop(0)
+    cleaned = strip_thinking_boilerplate(value)
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
     return "\n\n".join(lines).strip()
 
 
