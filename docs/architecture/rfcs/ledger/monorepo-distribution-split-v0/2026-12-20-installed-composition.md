@@ -471,6 +471,39 @@ available without Node while effectful execution fails before writes. It uses
 local synthetic hosts and real installed Python/Node, and does not qualify
 real-model execution, all CLI paths, rendered workflows or full RFC acceptance.
 
+## Core first-use and generated-command continuity
+
+The same production-only Core environment additionally passes **15 unchanged
+installed cases** for guided startup, generated commands, configuration,
+onboarding and first-task recovery. Shell and Trae CLI fixtures retain the
+quoted/Unicode objective, new-agent collision refusal and original thread
+binding. The complete generated activation and Doctor commands use their
+original installation despite a foreign package on `PYTHONPATH`; an explicitly
+selected CLI route still honors the caller's override.
+
+Configuration preview is inert, apply verifies readback, and a stale plan
+cannot change the stored configuration. Agent onboarding remains a preview.
+Workflow skills install, repeat unchanged and uninstall without Node or Goal
+creation. Missing validation, invalid adapters and outer-controller ownership
+refuse before creating a Goal. Missing task/checker executables can be corrected
+and retried; after successful validation, removing project-local executables
+does not prevent effect-free replay of the original Turn.
+
+File and SQLite role-task fixtures reject an unbounded timeout and a checker
+inside the worker's writable directory. The fake Codex Controller and Worker
+then produce an independently checked file; journal addressing preserves the
+original Controller, rejects a Worker-session match, and retains one settlement
+through replay. Changing the original start request is refused. These are
+synthetic role sessions, not real-model continuity evidence.
+
+All 6,201 installed payload hashes match before and after; 61 observed installed
+CLI calls check loaded-module origin. The environment still contains only Core
+and packaging. External pytest supplies test helpers.
+The run keeps at least 3,098,402,816 bytes free under the 2 GiB floor. No product
+source or original assertions change. This extends selected V2/V3 first-use
+and recovery evidence; complete host adoption, V4/V6 and RFC acceptance remain
+separate.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
