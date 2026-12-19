@@ -469,3 +469,27 @@ test('a summary beyond an exact page of actions is reachable and does not alter 
   await press(ui.root.findByProps({ className: 'text-btn history-more' }));
   assert.match(JSON.stringify(ui.toJSON()), /80 步.*已运行 80 条命令.*Last note/);
 });
+
+test('phase-only historical OAR and evidence-read turns synthesize readable steps without hiding genuinely empty turns', async t => {
+  localSession(t);
+  const legacyEvents: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    { id: '2', kind: 'agent.phase', payload: { label: '正在连接 Antigravity CLI' } },
+    { id: '3', kind: 'agent.phase', payload: { label: 'Agent 已收到消息' } },
+    { id: '4', kind: 'agent.phase', payload: { label: 'Antigravity CLI 正在思考' } },
+    { id: '5', kind: 'agent.phase', payload: { label: 'Antigravity CLI 正在调用工具' } },
+    { id: '6', kind: 'agent.phase', payload: { label: 'Antigravity CLI 正在调用工具' } },
+    { id: '7', kind: 'manager.evidence_read', payload: { view: 'goal_status' } },
+  ];
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    legacyEvents.map((e, i) => frame(e, i === 0 ? { created_at: '2026-12-18T10:00:00Z' } : {})).join('')
+    + terminal({ created_at: '2026-12-18T10:00:05Z' }),
+  ));
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(stored()); });
+  t.after(() => act(async () => ui.unmount()));
+  await press(ui.root.findByType('button'));
+  const rendered = JSON.stringify(ui.toJSON());
+  assert.doesNotMatch(rendered, /没有可查看的步骤|已收到消息/);
+  assert.match(rendered, /用时 5 秒.*4 步/);
+});

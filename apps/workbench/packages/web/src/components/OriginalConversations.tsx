@@ -1177,6 +1177,12 @@ function AgentConversations({
             ? prev : { ...prev, messages: [...prev.messages, input] });
           attachTurn(turn);
         }}
+        onTurnQueued={(turnId, input) => {
+          setRefreshError(false);
+          setControlError(null);
+          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turnId || item.id === input.id)
+            ? prev : { ...prev, messages: [...prev.messages, input] });
+        }}
         onSteered={(turnId, update) => {
           setLiveTurn(prev => prev?.turnId === turnId ? {
             ...prev, steered: [...prev.steered.filter(item => item.id !== update.id), update],
@@ -1448,7 +1454,8 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
   const registerCtrlRef = useRef<AbortController | null>(null);
 
   const canRegister = Boolean(
-    agents && !goalStopped && (directReader || (binding?.permission === 'workspace_auto' && binding.goalId === goalId)),
+    agents && !goalStopped && (directReader
+      || ((binding?.permission === 'workspace_auto' || binding?.permission === 'full_access') && binding.goalId === goalId)),
   );
 
   // Invalidate the next write before a late response can start a session or arm continuation.

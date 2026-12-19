@@ -663,6 +663,7 @@ def _quota_plan_goal_quota(
 
 def build_quota_plan(
     status_payload: Mapping[str, object], *, mode: str = "status",
+    registry_goals: Mapping[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     queue_items = _dict_items(_as_dict(status_payload.get("attention_queue")).get("items"))
     queue_by_goal: dict[str, dict[str, object]] = {}
@@ -679,7 +680,8 @@ def build_quota_plan(
     status_goal_by_id = {
         str(goal.get("id") or ""): goal for goal in _dict_items(status_payload.get("goals")) if goal.get("id")
     }
-    registry_goal_by_id = _registry_goal_by_id(status_payload)
+    if registry_goals is None:
+        registry_goals = _registry_goal_by_id(status_payload)
     groups: dict[str, list[dict[str, object]]] = {state: [] for state in QUOTA_STATE_ORDER}
     groups["unknown"] = []
 
@@ -687,7 +689,7 @@ def build_quota_plan(
         if not goal.get("registry_member"):
             continue
         goal_id = str(goal.get("id") or "")
-        status_goal = status_goal_by_id.get(goal_id) or registry_goal_by_id.get(goal_id) or {}
+        status_goal = status_goal_by_id.get(goal_id) or registry_goals.get(goal_id) or {}
         attention = queue_by_goal.get(goal_id, {})
         project_asset = _as_dict(attention.get("project_asset"))
         latest = _goal_latest_run(goal)
@@ -751,16 +753,12 @@ def build_quota_plan(
     for state_items in groups.values():
         state_items.sort(key=_quota_sort_key)
 
-    ordered_items = [
-        item for state in QUOTA_STATE_ORDER for item in groups.get(state, [])
-    ] + groups.get("unknown", [])
-    eligible = groups.get("eligible") or []
-    next_automatic_turn = eligible[0] if eligible else None
-    states: dict[str, int] = {state: len(groups.get(state, [])) for state in QUOTA_STATE_ORDER}
+    next_automatic_turn = next(iter(groups["eligible"]), None)
+    states: dict[str, int] = {state: len(groups[state]) for state in QUOTA_STATE_ORDER}
     if groups.get("unknown"):
         states["unknown"] = len(groups["unknown"])
     summary: _QuotaPlanSummary = {
-        "registered_goals": len(ordered_items), "health_blockers": len(health_items),
+        "registered_goals": sum(states.values()), "health_blockers": len(health_items),
         "next_automatic_turn": next_automatic_turn.get("goal_id") if next_automatic_turn else None,
         "states": states,
     }
@@ -802,8 +800,9 @@ def _describe_quota_observation(
 
 def _build_quota_plan_for_goal(
     status_payload: dict[str, object], *, goal_id: str,
+    registry_goals: Mapping[str, dict[str, object]] | None = None,
 ) -> tuple[dict[str, object], bool]:
-    plan = build_quota_plan(status_payload, mode="should-run")
+    plan = build_quota_plan(status_payload, mode="should-run", registry_goals=registry_goals)
     return plan, _goal_status_health_ok(status_payload, goal_id=goal_id, fallback=bool(plan.get("ok")))
 
 

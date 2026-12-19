@@ -1299,7 +1299,7 @@ if (failure === "checkout") {
             str(repository), commit, failure or "",
         ],
         cwd=REPO_ROOT,
-        env={**os.environ, "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
+        env={**os.environ, "LC_ALL": "C", "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
              "GIT_INDEX_FILE": str(tmp_path / "other-index")},
         capture_output=True,
         text=True,

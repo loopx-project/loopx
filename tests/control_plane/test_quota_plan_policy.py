@@ -190,6 +190,40 @@ def test_quota_status_fallback_runs_when_no_quota_projection_exists() -> None:
     )
 
 
+def test_quota_decision_reads_one_registry_revision_and_refreshes_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    goal_id = "policy-revision"
+    registry = tmp_path / "registry.json"
+    payload = _status_payload(goal=_goal(goal_id), attention={
+        "goal_id": goal_id, "waiting_on": "codex", "quota": {"state": "eligible"},
+    })
+    payload.update(registry=str(registry), runtime_root=str(tmp_path / "runtime"))
+
+    def publish(scope: str) -> None:
+        goal = {"id": goal_id, "repo": str(tmp_path), "coordination": {"write_scope": [scope]}}
+        registry.write_text(json.dumps({"goals": [goal]}), encoding="utf-8")
+
+    publish("docs")
+    original_read = Path.read_bytes
+    reads = 0
+
+    def rotate(path: Path) -> bytes:
+        nonlocal reads
+        data = original_read(path)
+        if path == registry:
+            reads += 1
+            publish("tests")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", rotate)
+    first = build_quota_should_run(payload, goal_id=goal_id)
+    second = build_quota_should_run(payload, goal_id=goal_id)
+    assert first["goal_boundary"]["write_scope"] == ["docs"]
+    assert second["goal_boundary"]["write_scope"] == ["tests"]
+    assert reads == 2
+
+
 def test_quota_plan_preserves_explicit_empty_workspace_guard_policy_precedence() -> None:
     goal_id = "explicit-empty-workspace-policy"
     payload = _status_payload(

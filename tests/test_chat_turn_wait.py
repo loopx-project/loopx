@@ -58,3 +58,25 @@ def test_wait_for_turn_refuses_unfinished_initial_read_at_deadline(monkeypatch) 
 
     assert runtime.store.load_turn.call_count == 1
     sleep.assert_not_called()
+
+
+def test_wait_for_turn_defaults_to_unbounded_wait_until_terminal(monkeypatch) -> None:
+    runtime = _runtime()
+    runtime.store.load_turn.side_effect = [
+        {"status": "running"},
+        {"status": "running"},
+        {"status": "completed"},
+    ]
+    completion = Mock()
+    completion.is_set.return_value = True
+    runtime.turn_done_events[("session", "turn")] = completion  # type: ignore[assignment]
+    monkeypatch.setattr(
+        "loopx.chat_runtime.time",
+        SimpleNamespace(monotonic=Mock(side_effect=[0.0, 3600.0, 7200.0]), sleep=Mock()),
+    )
+
+    turn = runtime.wait_for_turn(session_id="session", turn_id="turn")
+
+    assert turn["status"] == "completed"
+    assert completion.wait.call_count == 2
+    assert runtime.store.load_turn.call_count == 3

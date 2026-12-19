@@ -19,7 +19,7 @@ from .managed_retry import (
     replan_operation,
 )
 from .steward_commands import native_goal_source
-from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
+from .steward_monitor_turns import is_advancement_attempt_suffix
 
 # Historical sessions wrote .progress.7 followed by a hashed revision.
 # This is a decoder for those receipts, not a limit on current work.
@@ -140,7 +140,9 @@ def _legacy_successor(revision: str) -> str:
 
 
 def _last_slot(ref: Mapping[str, Any]) -> bool:
-    return any(ref["client"].endswith(_LAST + suffix) for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES)
+    client = str(ref["client"])
+    _, marker, suffix = client.partition(_LAST)
+    return bool(marker) and is_advancement_attempt_suffix(suffix)
 
 
 def persisted_revisions(

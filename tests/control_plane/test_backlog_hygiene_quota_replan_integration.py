@@ -5,6 +5,7 @@ into `replan_context`, `replan_action_packet`, and `quota should-run`.
 from __future__ import annotations
 
 from copy import deepcopy
+import importlib.util
 import subprocess
 from typing import Any, cast
 
@@ -97,10 +98,11 @@ def _status_payload(
 
 
 def _forbid_node_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail immediately if the hot path ever cold-starts a Node subprocess via backlog_hygiene_adapter."""
-
-    def _fail_adapter(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("backlog_hygiene_adapter.triage_todo_backlog_hygiene must not run on hot paths")
+    """Fail immediately if the hot path ever cold-starts a Node subprocess for backlog_hygiene.ts."""
+    assert (
+        importlib.util.find_spec("loopx.control_plane.todos.backlog_hygiene_adapter")
+        is None
+    ), "superseded cold-subprocess backlog_hygiene_adapter must remain retired"
 
     real_run = subprocess.run
 
@@ -110,10 +112,6 @@ def _forbid_node_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
             raise AssertionError(f"Hot path must not cold-start node subprocess for backlog_hygiene.ts: {joined}")
         return real_run(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(
-        "loopx.control_plane.todos.backlog_hygiene_adapter.triage_todo_backlog_hygiene",
-        _fail_adapter,
-    )
     monkeypatch.setattr(subprocess, "run", _guarded_run)
 
 

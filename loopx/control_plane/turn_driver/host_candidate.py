@@ -51,6 +51,7 @@ HOST_RESULT_EVIDENCE_LIMITS = {
     "work_evidence": (8, 240, 1_200),
     "validation_evidence": (8, 240, 1_200),
 }
+REQUIRED_HOST_RESULT_EVIDENCE_FIELDS = ("work_evidence",)
 
 ACCEPTED_RESULT_KINDS = {
     "validated_progress",
@@ -776,7 +777,7 @@ def build_result(
         }
     if kind in material_kinds and execution_profile_present(request):
         missing_evidence = [
-            field for field in HOST_RESULT_EVIDENCE_LIMITS
+            field for field in REQUIRED_HOST_RESULT_EVIDENCE_FIELDS
             if field not in candidate
         ]
         if missing_evidence:
@@ -789,7 +790,7 @@ def build_result(
                 "next_action": _bounded(
                     f"{host_name} returned a material result without required "
                     + " and ".join(missing_evidence)
-                    + "; rerun with typed public-safe work and validation evidence.",
+                    + "; rerun with typed public-safe work evidence.",
                     limit=TEXT_LIMITS["next_action"],
                 ),
                 "vision_unchanged_reason": _bounded(

@@ -4,7 +4,7 @@ Exercises external caller-visible CLI entrypoint contracts ONLY via subprocess
 invocations of `LOOPX_VERIFY_BIN` (defaulting to `[sys.executable, "-m", "loopx.entrypoint"]`),
 inspecting public stdout/stderr envelopes, exit codes, and durable filesystem effects.
 
-Covers the five core CLI entrypoint invariants:
+Covers the core CLI entrypoint invariants:
 - VT-CLI-ENTRY-01: CLI version, help discovery, subcommand routing, and strict
   JSON/markdown output envelope invariants.
 - VT-CLI-ENTRY-02: `--registry` / `--runtime-root` / dual-default registry conflict
@@ -13,7 +13,7 @@ Covers the five core CLI entrypoint invariants:
   environment boundary reporting (including BYOC zero-egress fail-closed mode).
 - VT-CLI-ENTRY-04: `check` public-boundary fail-closed scanning (clean vs
   credential / local-private-path / private-state / missing-root rejection) and
-  safe non-mutating error paths.
+  exact registry tracking and safe non-mutating error paths.
 - VT-CLI-ENTRY-05: Malformed CLI flags, missing/invalid config/registry fail-closed
   exit codes, UTF-8 round-trip preservation, and outer-controller write fencing.
 - VT-CLI-ENTRY-06: Quiescent File/SQLite authority migration (`authority-archive
@@ -60,6 +60,8 @@ def _isolated_env(
     env.pop("LOOPX_KUNLUNCODE_OUTER_GOAL_ID", None)
     env.pop("CODEX_THREAD_ID", None)
     env.pop("TRAECLI_THREAD_ID", None)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        env.pop(key, None)
     if extra:
         env.update(extra)
     return env
@@ -527,6 +529,46 @@ def test_vt_cli_entry_04_check_public_boundary_fail_closed_and_non_mutating(tmp_
     # Every clean and failing check must be strictly non-mutating.
     assert not runtime_root.exists()
     assert _snapshot_tree(tmp_path) == before
+
+
+def test_vt_cli_entry_04_registry_boundary_follows_exact_index_entry(tmp_path: Path) -> None:
+    """VT-CLI-ENTRY-04: Recheck the exact private registry after each index change."""
+    home = tmp_path / "home"
+    home.mkdir()
+    runtime = tmp_path / "runtime"
+    project = tmp_path / "project"
+    registry = project / ".loopx" / "regi[s]try.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text('{"goals":[]}\n', encoding="utf-8")
+    sibling = registry.with_name("registry.json")
+    sibling.write_text('{"goals":[]}\n', encoding="utf-8")
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=project, env=_isolated_env(home), check=True)
+
+    def check(*, ignored: bool, tracked: bool) -> None:
+        before = _snapshot_tree(project)
+        result = _run_cli(
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "registry-boundary", "--require-not-tracked", "--require-gitignored",
+            cwd=project, home_dir=home,
+        )
+        payload = _parse_single_line_json(result.stdout)
+        assert payload["git"]["tracked"] is tracked
+        assert payload["git"]["ignored"] is ignored
+        assert payload["ok"] is (ignored and not tracked)
+        assert result.returncode == (0 if payload["ok"] else 1)
+        assert json.dumps(str(project))[1:-1] not in result.stdout
+        assert _snapshot_tree(project) == before
+
+    git("init", "--quiet")
+    git("add", "--force", "--", ".loopx/registry.json")
+    check(ignored=False, tracked=False)
+    (project / ".gitignore").write_text(".loopx/\n", encoding="utf-8")
+    check(ignored=True, tracked=False)
+    git("--literal-pathspecs", "add", "--force", "--", ".loopx/regi[s]try.json")
+    check(ignored=False, tracked=True)
+    assert not runtime.exists()
 
 
 def test_vt_cli_entry_05_malformed_flags_invalid_config_and_utf8_safety(tmp_path: Path) -> None:

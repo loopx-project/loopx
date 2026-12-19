@@ -40,7 +40,9 @@ function destination(entry: DispatchedAgentEntry, props: GoalDispatchProps) {
   const { onOpenThread, onOpenSubagent } = props;
   switch (target.kind) {
     case 'thread': return onOpenThread && (() => onOpenThread(target.threadId));
-    case 'subagent': return onOpenSubagent && (() => onOpenSubagent(entry));
+    case 'host_subagent':
+      if (target.conversationId) return onOpenSubagent && (() => onOpenSubagent(entry));
+      return onOpenThread && (() => onOpenThread(target.threadId));
     case 'steward': return props.onOpenSteward;
     case 'overview': return props.onOpenExternalRuns ?? props.onOpenConversation;
     case 'none': return undefined;

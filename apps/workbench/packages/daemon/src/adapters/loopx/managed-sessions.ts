@@ -83,6 +83,11 @@ export class ManagedSessions {
     return sessions;
   }
 
+  /** Reads the authoritative goal_instance_id from Core without mutating anything. */
+  async goalInstanceId(goalId: string, agentId: string): Promise<string | null> {
+    return (await this.sessions(goalId, agentId)).goal_instance_id;
+  }
+
   /** Refresh a pointer with outline metadata only. A replacement session never inherits the row. */
   async activity({ source, sessionId }: Pointer, duringScan: boolean) {
     if (!sessionId) return;

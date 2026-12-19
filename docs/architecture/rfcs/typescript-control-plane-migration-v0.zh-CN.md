@@ -4,7 +4,7 @@
 - 替代 / 关闭：无
 - Proposed by：LoopX maintainers
 - Date：2026-08-15
-- Last revised：2026-10-21
+- Last revised：2026-12-19
 - Scope：LoopX 控制面核心从 Python 到 TypeScript 的增量、replacement-first
   迁移；不长期维护两份语义实现
 - Tracking issue：[#3225](https://github.com/loopx-project/loopx/issues/3225)
@@ -1887,6 +1887,9 @@ LOC 以最终 merge-base diff 为准，并把 production code 与 test、fixture
 file、docs 分开分类。搬移代码按删除加新增计算；bridge LOC 必须列出那些唯一职责是
 跨 runtime transport 或 compatibility 的函数。Round trip 要在一条具名 public
 happy path 及其 retry/recovery path 上实测，不能由 handler 数量推断。
+对于集合投影，在同一页内分别用一条和多条记录执行调用方，统计两次执行向迁移投影发出的请求数。
+如果每增加一条记录，同一项判断或格式化就多一次跨运行时往返，切换前将该循环移入 TypeScript owner。
+分页请求和外部 provider 调用分别计数。
 
 只搬动代码、只新增 handler，或扩大 bridge 却不删除 authority 的 PR 不能通过这一
 阶段。一笔 cohesive transaction 可以暂时净增代码，但 receipt 必须说明 bridge
