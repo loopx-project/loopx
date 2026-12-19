@@ -1108,6 +1108,16 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         if not rows:
             record_check(service.controller, session, "waiting", **drift_facts)
             return None
+    def idle_delegation_replan(*, require_pending: bool = False) -> dict[str, Any] | None:
+        from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
+
+        revision = pending_delegation_revision(guard, agent) if has_wait else None
+        if require_pending and not revision:
+            return None
+        digest = advancement_snapshot_digest(all_todos, agent) if revision else None
+        evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
+        return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
+
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
         # Existing retained attempts stay retained. With a single remaining
         # candidate preserve the original bound continuation and retry identity.
@@ -1136,7 +1146,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             if operation is None:
                 retained = followup.get("exclude_todo_id")
                 if retained not in revisions:
-                    return None
+                    return idle_delegation_replan(require_pending=True)
                 # Do not reset the exhausted Todo's budget. Only independent
                 # siblings enter the next agent-owned selection.
                 rows = [row for row in rows if row["todo_id"] != retained]
@@ -1157,12 +1167,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 rows = [todo]
                 break
         else:
-            from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
-
-            revision = pending_delegation_revision(guard, agent) if has_wait else None
-            digest = advancement_snapshot_digest(all_todos, agent) if revision else None
-            evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
-            return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
+            return idle_delegation_replan()
 
     if operation is None:
         return None
