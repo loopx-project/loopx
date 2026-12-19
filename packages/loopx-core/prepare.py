@@ -37,6 +37,7 @@ WORKSPACE_MODULES = {
     "loopx/chat.py",
     *(module.replace(".", "/") + ".py" for module in WORKSPACE_NATIVE_CHAT_MODULES),
     "loopx/dashboard_launcher.py",
+    "loopx/cli_commands/support_control.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
     "loopx/attached_session.py",
