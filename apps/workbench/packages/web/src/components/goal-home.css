@@ -25,10 +25,6 @@
 .topbar:has(.goal-reader-tools) .goal-reader-back span { display: none; }
 .topbar [data-goal-title] { display: flex; min-width: 0; overflow: hidden; }
 .topbar [data-goal-title] .topbar-title { font-size: 15px; letter-spacing: -.3px; color: var(--goal-text); }
-/* A member's conversation: the member is the title and the Goal is where it runs, under the title on a phone. */
-.topbar [data-goal-title] .topbar-title-place { display: grid; min-width: 0; }
-.topbar [data-goal-title] .topbar-title-place > * { min-width: 0; }
-.topbar [data-goal-title] .topbar-sub { font-size: 12px; line-height: 1.25; }
 .goal-reader-tools { flex: none; display: flex; }
 .goal-reader-tools:empty { display: none; }
 .goal-reader-tools .icon-btn { width: 34px; height: 36px; color: var(--goal-dim); }
