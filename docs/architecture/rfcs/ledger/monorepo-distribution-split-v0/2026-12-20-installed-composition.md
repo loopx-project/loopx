@@ -66,6 +66,26 @@ discovery returned no available browser, so rendered interaction and visual
 acceptance remain unverified; fetching HTML/JavaScript is not rendered evidence.
 No real model, user runtime or external delivery was used.
 
+## Passive discovery follow-up
+
+[#11646](https://github.com/loopx-project/loopx/pull/11646), head
+`73cec64fc107a8bd867291801851fb4e90749e54`, independently starts from the same
+base and defers bind/invoke admission and Goal history imports in the CLI adapter.
+It is not part of the three-PR combination above. Separate baseline/candidate
+Core wheels preserve list/show/missing-capability output and exit codes while
+reducing loaded LoopX modules from 256 to 157. Installed list wall-time median
+falls from 684 to 503 ms (p95 715 to 522 ms); show falls from 688 to 505 ms.
+These are 12 alternating samples per version/entry after one warmup, fresh
+Python processes, warm filesystem cache, no installed bytecode and no Node,
+on macOS arm64/Python 3.13.5. Separate audit runs detect no process launch,
+network access or writes; loaded modules resolve from the verified wheels.
+The exact head passes 45 focused source checks and local premerge (6 direct,
+5 selected); the discovery import guards fail on the original implementation.
+Bind/invoke behavior is source-tested. This reduces default entry loading,
+not complete-distribution or whole-task cost, and is not a TS transaction
+cutover. The next acceptance work remains installation and code gaps;
+real-model execution is deferred at the user's request.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
