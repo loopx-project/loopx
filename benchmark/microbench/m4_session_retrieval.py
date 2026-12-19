@@ -412,12 +412,15 @@ def find_node24_binary() -> str:
         if not cand or cand in seen or not Path(cand).is_file():
             continue
         seen.add(cand)
-        proc = subprocess.run([cand, "-p", "process.versions.node"], check=False, capture_output=True, text=True, timeout=5)
+        proc = subprocess.run(
+            [cand, "--experimental-transform-types", "-p", "process.versions.node"],
+            check=False, capture_output=True, text=True, timeout=5,
+        )
         if proc.returncode == 0:
             parts = proc.stdout.strip().split(".")
             if parts and parts[0].isdigit() and int(parts[0]) >= 22:
                 return cand
-    raise RuntimeError("Node.js >= 22 is required to execute Workbench worker-session-retrieval.ts")
+    raise RuntimeError("Workbench retrieval requires Node with --experimental-transform-types; set LOOPX_NODE_BIN to a compatible Node 24 binary")
 
 
 def run_workbench_retrieval_batch(tasks: Sequence[M4DecisionPoint]) -> dict[str, Any]:
