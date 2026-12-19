@@ -1650,60 +1650,111 @@ export class ThreadManager {
     return [...calls.values()];
   }
 
-  async threadSubagentHistory(
-    id: string,
-    query: { callId?: string | null; conversationId?: string | null },
-  ): Promise<{
+  /**
+   * Read-only, fail-closed transcript preview for an observed subagent of `id`.
+   * Rejects malformed/traversal ids (400) and any conversationId not observed on `id` (404).
+   */
+  async threadSubagentHistory(id: string, conversationId: string): Promise<{
     threadId: string;
     parentTitle: string;
-    agent: string;
-    cwd: string;
-    subagent: {
-      callId: string;
-      conversationId: string | null;
-      role: string | null;
-      typeName: string | null;
-      status: ObservedHostSubagentStatus;
-      startedAt: string | null;
-      updatedAt: string | null;
-    };
+    conversationId: string;
+    subagent: ObservedHostSubagent;
     events: StoredEvent[];
+    truncated: boolean;
+    unavailable?: string;
   }> {
+    if (
+      typeof conversationId !== 'string'
+      || !conversationId
+      || conversationId === '.'
+      || conversationId === '..'
+      || conversationId.includes('..')
+      || /[\\/\0]/.test(conversationId)
+      || !/^[A-Za-z0-9._:-]{6,128}$/.test(conversationId)
+    ) {
+      throw new HttpError(400, 'invalid subagent conversation id');
+    }
     const thread = this.getThread(id);
+    const observed = await this.threadSubagents(id);
+    let subagent = observed.find(row => row.conversationId === conversationId);
+    if (!subagent) {
+      const projected = this.storedThreadSubagents(id).find(row => conversationIdOf(row) === conversationId);
+      if (projected) {
+        const status: ObservedHostSubagentStatus =
+          projected.status === 'failed' || projected.status === 'cancelled'
+            ? projected.status
+            : projected.status === 'completed' && !isAsyncSubagentHost(thread.agent)
+              ? 'completed'
+              : 'running';
+        const role = sanitizeSubagentLabel(projected.role, 80);
+        const typeName = sanitizeSubagentLabel(projected.typeName, 40);
+        subagent = {
+          callId: projected.callId,
+          conversationId,
+          ...(role ? { role } : {}),
+          ...(typeName ? { typeName } : {}),
+          status,
+          ...(projected.startedAt ? { startedAt: projected.startedAt } : {}),
+          ...(projected.updatedAt ? { updatedAt: projected.updatedAt } : {}),
+        };
+      }
+    }
+    if (!subagent) {
+      throw new HttpError(404, 'subagent not found for thread');
+    }
+    const adapter = this.adapters.get(thread.agent);
+    if (!adapter?.readSubagentHistory) {
+      return {
+        threadId: id,
+        parentTitle: thread.title,
+        conversationId,
+        subagent,
+        events: [],
+        truncated: false,
+        unavailable: 'unsupported_host',
+      };
+    }
+    const history = await adapter.readSubagentHistory(conversationId, thread.cwd, {
+      threadId: id,
+      running: subagent.status === 'running',
+    });
+    return {
+      threadId: id,
+      parentTitle: thread.title,
+      conversationId,
+      subagent,
+      events: history.events,
+      truncated: history.truncated,
+      ...(history.unavailable ? { unavailable: history.unavailable } : {}),
+    };
+  }
+
+  async threadSubagentHistoryQuery(
+    id: string,
+    query: { callId?: string | null; conversationId?: string | null },
+  ) {
     const reqCallId = typeof query.callId === 'string' && query.callId.trim() ? query.callId.trim() : null;
-    const reqConversationId = typeof query.conversationId === 'string' && query.conversationId.trim()
-      ? (conversationIdOf({ conversationId: query.conversationId.trim() }) ?? null)
-      : null;
-    if (!reqCallId && !reqConversationId) {
+    const rawConvId = typeof query.conversationId === 'string' && query.conversationId.trim() ? query.conversationId.trim() : null;
+    if (!reqCallId && !rawConvId) {
       throw new HttpError(400, 'callId or conversationId is required');
     }
-    const [observed, projected] = await Promise.all([
-      this.threadSubagents(id),
-      Promise.resolve(this.storedThreadSubagents(id)),
-    ]);
-    const matchedObserved =
-      (reqConversationId ? observed.find((row) => row.conversationId === reqConversationId) : undefined) ??
-      (reqCallId ? observed.find((row) => row.callId === reqCallId) : undefined);
-    const matchedProjected =
-      (reqConversationId ? projected.find((row) => conversationIdOf(row) === reqConversationId) : undefined) ??
-      (reqCallId ? projected.find((row) => row.callId === reqCallId) : undefined) ??
-      (matchedObserved?.conversationId
-        ? projected.find((row) => conversationIdOf(row) === matchedObserved.conversationId)
-        : undefined);
+    if (rawConvId) {
+      const result = await this.threadSubagentHistory(id, rawConvId);
+      if (reqCallId && result.subagent.callId && result.subagent.callId !== reqCallId) {
+        throw new HttpError(404, 'subagent not found for thread');
+      }
+      return result;
+    }
+    const thread = this.getThread(id);
+    const observed = await this.threadSubagents(id);
+    const matchedObserved = observed.find(row => row.callId === reqCallId);
+    const matchedProjected = this.storedThreadSubagents(id).find(row => row.callId === reqCallId);
     if (!matchedObserved && !matchedProjected) {
-      throw new HttpError(404, 'subagent not found');
+      throw new HttpError(404, 'subagent not found for thread');
     }
-    if (
-      reqConversationId &&
-      matchedObserved?.conversationId &&
-      matchedObserved.conversationId !== reqConversationId
-    ) {
-      throw new HttpError(404, 'subagent not found');
-    }
-    const resolvedConversationId =
-      matchedObserved?.conversationId ?? (matchedProjected ? conversationIdOf(matchedProjected) ?? null : null);
-    if (reqConversationId && resolvedConversationId !== reqConversationId) {
-      throw new HttpError(404, 'subagent not found');
+    const resolvedConvId = matchedObserved?.conversationId ?? (matchedProjected ? conversationIdOf(matchedProjected) ?? null : null);
+    if (resolvedConvId) {
+      return this.threadSubagentHistory(id, resolvedConvId);
     }
     const projectedStatus: ObservedHostSubagentStatus =
       matchedProjected?.status === 'failed' || matchedProjected?.status === 'cancelled'
@@ -1711,78 +1762,27 @@ export class ThreadManager {
         : matchedProjected?.status === 'completed' && !isAsyncSubagentHost(thread.agent)
           ? 'completed'
           : 'running';
-    const status: ObservedHostSubagentStatus = matchedObserved?.status ?? projectedStatus;
-    const role = sanitizeSubagentLabel(matchedObserved?.role ?? matchedProjected?.role, 80) ?? null;
-    const typeName = sanitizeSubagentLabel(matchedObserved?.typeName ?? matchedProjected?.typeName, 40) ?? null;
-    const startedAt = matchedObserved?.startedAt ?? matchedProjected?.startedAt ?? null;
-    const updatedAt = matchedObserved?.updatedAt ?? matchedProjected?.updatedAt ?? startedAt;
-    const adapter = this.adapters.get(thread.agent);
-    let turns: HistoryTurn[] = [];
-    if (resolvedConversationId && adapter) {
-      if (adapter.loadSubagentHistory) {
-        turns = await adapter.loadSubagentHistory(resolvedConversationId, thread.cwd);
-      } else if (adapter.loadHistory) {
-        try {
-          turns = await adapter.loadHistory(resolvedConversationId, thread.cwd);
-        } catch (err) {
-          if (!(err instanceof RpcError && (err.code === -32602 || err.code === -32002))) throw err;
-        }
-      }
-    }
-    const tsBase = Date.parse(startedAt ?? updatedAt ?? thread.updatedAt) || Date.now();
-    const events: StoredEvent[] = [];
-    let seq = 0;
-    const subThreadId = resolvedConversationId ? `subagent:${thread.id}:${resolvedConversationId}` : `subagent:${thread.id}:${reqCallId}`;
-    turns.forEach((turn, turnIndex) => {
-      const turnId = `subagent-turn-${turnIndex + 1}`;
-      const ts = new Date(tsBase + turnIndex * 1000).toISOString();
-      events.push({
-        seq: ++seq,
-        threadId: subThreadId,
-        turnId,
-        ts,
-        type: 'turn.started',
-        data: { text: turn.text, imported: true },
-      });
-      for (const ev of turn.events) {
-        events.push({
-          seq: ++seq,
-          threadId: subThreadId,
-          turnId,
-          ts,
-          type: ev.type,
-          data: ev.data,
-        });
-      }
-      const isActiveTail = status === 'running' && turnIndex === turns.length - 1;
-      if (!isActiveTail) {
-        events.push({
-          seq: ++seq,
-          threadId: subThreadId,
-          turnId,
-          ts: updatedAt ?? ts,
-          type: status === 'failed' && turnIndex === turns.length - 1 ? 'turn.error' : 'turn.done',
-          data: status === 'failed' && turnIndex === turns.length - 1
-            ? { message: 'subagent failed', imported: true }
-            : { stopReason: status === 'cancelled' ? 'cancelled' : 'end_turn', imported: true },
-        });
-      }
-    });
+    const role = sanitizeSubagentLabel(matchedObserved?.role ?? matchedProjected?.role, 80);
+    const typeName = sanitizeSubagentLabel(matchedObserved?.typeName ?? matchedProjected?.typeName, 40);
     return {
-      threadId: thread.id,
+      threadId: id,
       parentTitle: thread.title,
-      agent: thread.agent,
-      cwd: thread.cwd,
+      conversationId: null,
       subagent: {
-        callId: matchedObserved?.callId ?? matchedProjected?.callId ?? reqCallId ?? resolvedConversationId ?? '',
-        conversationId: resolvedConversationId,
-        role,
-        typeName,
-        status,
-        startedAt,
-        updatedAt,
+        callId: matchedObserved?.callId ?? matchedProjected?.callId ?? reqCallId!,
+        ...(role ? { role } : {}),
+        ...(typeName ? { typeName } : {}),
+        status: matchedObserved?.status ?? projectedStatus,
+        ...(matchedObserved?.startedAt ?? matchedProjected?.startedAt
+          ? { startedAt: matchedObserved?.startedAt ?? matchedProjected?.startedAt }
+          : {}),
+        ...(matchedObserved?.updatedAt ?? matchedProjected?.updatedAt
+          ? { updatedAt: matchedObserved?.updatedAt ?? matchedProjected?.updatedAt }
+          : {}),
       },
-      events,
+      events: [],
+      truncated: false,
+      unavailable: 'transcript_not_found',
     };
   }
 
