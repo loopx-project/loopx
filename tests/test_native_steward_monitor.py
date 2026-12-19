@@ -7,11 +7,18 @@ import pytest
 
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
 from loopx.chat.loopx_mode import DelegationWakeService
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-steward-monitor-runtime"):
+        yield
 
 
 def local_watch(steward, tmp_path, monkeypatch, provider="sqlite"):
@@ -276,7 +283,6 @@ def test_local_watch_rechecks_native_authority_after_collection_before_poll(stew
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(steward, tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)
@@ -345,7 +351,6 @@ def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(stewa
 
 
 def prepared(steward, tmp_path, monkeypatch, provider="sqlite"):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, _, _, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)

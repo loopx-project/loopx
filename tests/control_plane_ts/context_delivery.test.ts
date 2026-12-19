@@ -1239,6 +1239,16 @@ test("oversized acceptance is a required read, including when relevance is unkno
   }
   assert.deepEqual(plan(source), {required_outcomes: [{index: 0, selector:
     "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"}]});
+  const moderateOutcomes = [{id: "required", objective: "核".repeat(5_000)}];
+  const combinedRequirements = {schema_version: "loopx_goal_outcomes_v0",
+    outcomes: moderateOutcomes, acceptance_gaps: ["未完成项".repeat(5_000)]};
+  assert.deepEqual(plan({...source, content: {...source.content, goal_acceptance_contract: {
+    outcome_requirements: combinedRequirements,
+  }}}), {required_outcomes: [{index: 0, selector:
+    "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"}]});
+  assert.equal(plan({...source, content: {...source.content, goal_acceptance_contract: {
+    outcome_requirements: {...combinedRequirements, outcomes: [{id: "small", objective: "核".repeat(500)}]},
+  }}}), undefined);
   assert.equal(plan(source, false), undefined);
   for (const overrides of [{source: "selected_todo"}, {ordering: "optional"},
     {content: {...source.content, read_complete: false}}]) assert.equal(plan({...source, ...overrides}), undefined);

@@ -93,6 +93,7 @@ def _check_long_lease(tmp_path, execution, *, revoke: bool, barrier: threading.B
             "original-execution", "--expected-version", "1", "--ttl-seconds", "2700")
     context["lease"] = command("task-lease", "inspect", *selected)["lease"]
     context["ttl_seconds"] = 2700
+    context["max_proof_interval_ms"] = 400
     version = context["lease"]["version"]
     trace = tmp_path / "commands"
     relay = """import os,sys
@@ -108,15 +109,15 @@ os.execv(sys.argv[3], sys.argv[3:])
         nonlocal synced
         if barrier is not None and not synced:
             synced = True
-            barrier.wait(timeout=30)
+            barrier.wait(timeout=15)
         if revoke and not released:
             released.append(command("task-lease", "release", *selected, "--owner", "worker",
                 "--idempotency-key", "original-execution", "--expected-version", str(version)))
 
     started = time.monotonic()
     observed = run_host_process([sys.executable, "-c",
-        "import time;print('ready',flush=True);time.sleep(33);print('finished')"],
-        project=tmp_path, input_text="", timeout_seconds=50, delegated_lease=context, on_stdout=ready)
+        "import time;print('ready',flush=True);time.sleep(1.5);print('finished')"],
+        project=tmp_path, input_text="", timeout_seconds=15, delegated_lease=context, on_stdout=ready)
     phases = trace.read_text().splitlines()
     current = command("task-lease", "inspect", *selected)["lease"]
     assert "renew" not in phases, "periodic proof must not rewrite a healthy long-lived lease"
@@ -127,7 +128,7 @@ os.execv(sys.argv[3], sys.argv[3:])
         assert released[0]["ok"] is True and current["status"] == "released"
         assert observed["outcome"] == "cancelled" and observed["output_complete"] is False
         assert observed["lease_failure"] == {"reason": "lease_inactive", "boundary": "renewal"}
-        assert time.monotonic() - started < 45, "revocation must retain the existing proof cadence"
+        assert time.monotonic() - started < 12, "revocation must retain the configured proof cadence"
     else:
         assert observed["outcome"] == "exited" and observed["output_complete"] is True
         assert "lease_failure" not in observed

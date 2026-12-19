@@ -11,15 +11,10 @@ import type { LoopxGoal } from './status';
 export type DispatchedAgentSource = 'core_turn' | 'core_delegation' | 'core_subagent' | 'core_worker_observation' | 'host_subagent';
 export type DispatchedAgentState = 'running' | 'dispatched' | 'delivered' | 'read' | 'adopted' | 'returning' | 'returned'
   | 'deferred' | 'rejected' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'unknown';
-export interface HostSubagentTarget {
-  kind: 'subagent';
-  goalId: string;
-  parentThreadId: string;
-  callId: string;
-  conversationId: string | null;
-}
-export type DispatchedAgentTarget = { kind: 'thread'; threadId: string } | HostSubagentTarget
-  | { kind: 'steward'; goalId: string } | { kind: 'overview'; goalId: string } | { kind: 'none' };
+export type DispatchedAgentTarget = { kind: 'thread'; threadId: string }
+  | { kind: 'host_subagent'; threadId: string; conversationId: string | null }
+  | { kind: 'steward'; goalId: string }
+  | { kind: 'overview'; goalId: string } | { kind: 'none' };
 
 export interface DispatchedAgentEntry {
   id: string;
@@ -36,6 +31,9 @@ export interface DispatchedAgentEntry {
   updatedAt: string | null;
   conversationId: string | null;
   requestId: string | null;
+  parentThreadId?: string | null;
+  parentSessionId?: string | null;
+  parentAgentId?: string | null;
   target: DispatchedAgentTarget;
 }
 
@@ -186,14 +184,22 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
     const conversationId = conversationIdOf(call) ?? null;
     const thread = conversationId && localThreads.find(th => threadMatches(th, goalId) && th.agentSessionId === conversationId);
     const parentThread = localThreads.find(th => th.id === threadId && threadMatches(th, goalId));
+    const resolvedParentThreadId = parentThread?.id ?? (threadId || null);
+    const parentSessionId = parentThread?.agentSessionId ?? null;
+    const parentAgentId = parentThread?.loopx?.managedAgentId
+      ?? parentThread?.loopx?.attachedAgentId
+      ?? parentThread?.loopx?.goalAgentId
+      ?? null;
     return { id, goalId, agentId: call.callId, displayName: role || typeName || 'Subagent',
       role, conversationId, hostSurface: null, source: 'host_subagent', ...activity(state),
       summary: null, updatedAt: call.updatedAt ?? call.startedAt ?? null, requestId: null,
-      target: thread
-        ? { kind: 'thread', threadId: thread.id }
-        : parentThread
-          ? { kind: 'subagent', goalId, parentThreadId: parentThread.id, callId: call.callId, conversationId }
-          : { kind: 'none' } };
+      parentThreadId: resolvedParentThreadId,
+      parentSessionId,
+      parentAgentId,
+      target: thread ? { kind: 'thread', threadId: thread.id }
+        : conversationId ? { kind: 'host_subagent', threadId: parentThread?.id ?? threadId, conversationId }
+        : parentThread ? { kind: 'host_subagent', threadId: parentThread.id, conversationId: null }
+        : { kind: 'none' } };
   };
   const entries: DispatchedAgentEntry[] = [];
   for (const [id, { threadId, turn, call }] of calls) {
@@ -322,7 +328,10 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
       const coreEntry = matchedId ? coreSubagentsByRunId.get(matchedId) : undefined;
       if (coreEntry) {
         coreEntry.conversationId = host.conversationId ?? host.agentId;
-        if (host.target.kind === 'thread' || host.target.kind === 'subagent') coreEntry.target = host.target;
+        if (host.parentThreadId !== undefined) coreEntry.parentThreadId = host.parentThreadId;
+        if (host.parentSessionId !== undefined) coreEntry.parentSessionId = host.parentSessionId;
+        if (host.parentAgentId !== undefined) coreEntry.parentAgentId = host.parentAgentId;
+        if (host.target.kind === 'thread' || host.target.kind === 'host_subagent') coreEntry.target = host.target;
       } else entries.push(host);
     }
   } else {

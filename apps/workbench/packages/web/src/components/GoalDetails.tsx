@@ -22,7 +22,16 @@ import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalProgressHero } from './GoalProgressHero';
 import { ExplorationDraft, GoalHome, type HomeDraft } from './GoalHome';
-import { createAcceptanceTreeReadArbiter, readAcceptance, resolveAcceptanceTreeView, resolveTreeOwnerGate, runGoalAcceptanceTree, type AcceptanceTreeView } from '../loopx/acceptance';
+import {
+  createAcceptanceTreeReadArbiter,
+  readAcceptance,
+  resolveAcceptanceTreeView,
+  resolveTreeOwnerGate,
+  runGoalAcceptanceTree,
+  type AcceptanceTreeReadArbiter,
+  type AcceptanceTreeReadAttempt,
+  type AcceptanceTreeView,
+} from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalEvidenceCard } from './GoalEvidenceCard';
@@ -117,6 +126,7 @@ function GoalOverviewRead({
   children,
   dispatch,
   token,
+  machineAvailable = true,
   goalId,
   refreshKey,
   goal,
@@ -134,6 +144,7 @@ function GoalOverviewRead({
   children?: ReactNode;
   dispatch: GoalDispatchProps & { threads: readonly Thread[] };
   token?: string;
+  machineAvailable?: boolean;
   goalId: string;
   refreshKey: number;
   goal?: LoopxGoal;
@@ -158,9 +169,13 @@ function GoalOverviewRead({
   const gateFlight = useRef(false);
   const treeReadArbiter = useRef(createAcceptanceTreeReadArbiter());
   const goalIdRef = useRef(goalId);
+  goalIdRef.current = goalId;
   const scope = `${token ?? ''}\0${goalId}`;
   const scopeRef = useRef(scope);
-  scopeRef.current = scope;
+  if (scopeRef.current !== scope) {
+    scopeRef.current = scope;
+    treeReadArbiter.current = createAcceptanceTreeReadArbiter();
+  }
   const canWrite = useRef(writable ? refreshKey : null);
   canWrite.current = writable ? refreshKey : null;
   const host = getLoopxHostId();
@@ -173,14 +188,35 @@ function GoalOverviewRead({
   const parentNativeRevisionRef = useRef<number | null>(parentNativeRevision);
   parentNativeRevisionRef.current = parentNativeRevision;
   const parentTree = parentContract ? resolveAcceptanceTreeView(parentContract) : null;
+  const applyOverviewRead = (
+    targetGoalId: string,
+    targetScope: string,
+    readArbiter: AcceptanceTreeReadArbiter,
+    attempt: AcceptanceTreeReadAttempt,
+    incoming: AcceptanceTreeView | null,
+  ) => {
+    if (!inScope(targetGoalId, targetScope)) return;
+    if (!incoming) {
+      if (!readArbiter.canClear(attempt)) return;
+      readArbiter.recordClear(attempt);
+    } else if (readArbiter.isSupersededByClear(attempt)) {
+      return;
+    }
+    setLiveTree(prev =>
+      mergeOverviewLiveTreeSnapshot(prev, targetGoalId, incoming, {
+        allowClear: true,
+        floorRevision: parentNativeRevisionRef.current,
+      }),
+    );
+  };
   useEffect(() => {
-    goalIdRef.current = goalId;
-    treeReadArbiter.current = createAcceptanceTreeReadArbiter();
     gateFlight.current = false;
     setGateBusy(false);
     setTreeRunning(false);
-    return () => { goalIdRef.current = ''; };
   }, [goalId, token]);
+  useEffect(() => () => {
+    goalIdRef.current = '';
+  }, []);
   useEffect(() => {
     if (!liveTree) return;
     if (liveTree.goalId !== goalId || (parentNativeRevision !== null && parentNativeRevision >= liveTree.tree.revision)) {
@@ -197,6 +233,26 @@ function GoalOverviewRead({
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision, refreshKey]);
+  useEffect(() => {
+    if (!token || !machineAvailable || parentContract !== null) return;
+    let active = true;
+    const controller = new AbortController();
+    const targetGoalId = goalId;
+    const targetScope = scope;
+    const readArbiter = treeReadArbiter.current;
+    const attempt = readArbiter.beginRead();
+    void readAcceptance(token, targetGoalId, controller.signal)
+      .then(readback => {
+        if (!active || controller.signal.aborted) return;
+        const fallbackView = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
+        applyOverviewRead(targetGoalId, targetScope, readArbiter, attempt, fallbackView);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [token, machineAvailable, goalId, scope, parentContract]);
   const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   const { detail = null, error } = read?.refreshKey === refreshKey ? read : {};
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
@@ -297,7 +353,7 @@ function GoalOverviewRead({
   const handleManualRefresh = () => {
     setRevision(value => value + 1);
     onRefresh?.();
-    if ((liveTree && liveTree.goalId === goalId) || overviewTree) {
+    if ((liveTree && liveTree.goalId === goalId) || overviewTree || (Boolean(token) && machineAvailable)) {
       const targetGoalId = goalId;
       const targetScope = scope;
       const readArbiter = treeReadArbiter.current;
@@ -305,17 +361,8 @@ function GoalOverviewRead({
       setGateError('');
       void readAcceptance(token, targetGoalId)
         .then(readback => {
-          if (!inScope(targetGoalId, targetScope)) return;
-          const fresh = readback.contract?.acceptanceTree ?? null;
-          // A slow empty refresh from before a run/decision must never erase the valid tree
-          // that the mutation just returned. Non-empty revisions still merge monotonically.
-          if (!fresh && !readArbiter.canClear(attempt)) return;
-          setLiveTree(prev =>
-            mergeOverviewLiveTreeSnapshot(prev, targetGoalId, fresh, {
-              allowClear: true,
-              floorRevision: parentNativeRevisionRef.current,
-            }),
-          );
+          const fresh = readback.contract ? resolveAcceptanceTreeView(readback.contract) : null;
+          applyOverviewRead(targetGoalId, targetScope, readArbiter, attempt, fresh);
         })
         .catch(() => {
           if (inScope(targetGoalId, targetScope)) setGateError(t('loopx.accept.unavailable'));
@@ -565,6 +612,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     ? (startupEvidenceAttach ? <div ref={startupEvidenceAttach} />
       : <GoalEvidenceCard key={goalId} goalId={goalId} token={token} refreshKey={evidenceRevision} />)
     : null;
+  const localOwnerAuthenticated = Boolean(token) && machineAvailable;
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (<>
@@ -574,9 +622,10 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         key={JSON.stringify([hostId, goalId])}
         refreshKey={snapshot.version}
         token={token}
+        machineAvailable={machineAvailable}
         goalId={goalId}
         goal={goal}
-        writable={Boolean(bound) && goal?.activationState === 'active'}
+        writable={(Boolean(bound) || localOwnerAuthenticated) && goal?.activationState === 'active'}
         compactOverview={compactOverview}
         onAskSteward={goalStopped ? undefined : onAskSteward}
         choice={choice} draftEdits={draftEdits}
@@ -609,7 +658,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
     ) },
     { id: 'acceptance', label: t('loopx.accept.title'), open: section === 'acceptance', body: (
-      goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
+      goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
       <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />

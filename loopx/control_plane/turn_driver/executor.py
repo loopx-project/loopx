@@ -82,6 +82,7 @@ from .host_binding import (
 from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
+    chat_agent_error_host_observation,
     classify_host_runner_exception,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
@@ -851,7 +852,7 @@ def _run_host_runner(
     except FirstPartyHostRuntimeRejected:
         raise
     except CodexChatAgentError as exc:  # typed by the adapter; its text stays behind this boundary
-        return {"ok": False, "reason": "CodexChatAgentError:" + exc.error_code, "returncode": None, "error_code": exc.error_code}
+        return chat_agent_error_host_observation(exc, exc.error_code)
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
         reason, failure_kind = classify_host_runner_exception(exc)
         return {
@@ -1078,6 +1079,9 @@ def _host_result_stage(
                 terminal["error_code"] = rejected_launch
             elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
                 terminal["error_code"] = host_observation["error_code"]
+            reset_seconds = host_observation.get("quota_reset_seconds")
+            if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
+                terminal["quota_reset_seconds"] = reset_seconds
             return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):

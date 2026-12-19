@@ -1478,7 +1478,9 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     route = ["--registry", str(registry), "--runtime-root", str(runtime)]
     goal_id = "loopx-turn-fixture"
-    bloat = "verbose exploratory native resume payload " * 260
+    # Give the positive case room for variable Turn metadata and cold prefill.
+    # The same span must still fail the 10,000-token gate below.
+    bloat = "verbose exploratory native resume payload " * 360
     turn1_exp = [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat}]
 
     # 1. Settlement probe under bound codex-cli resume with surface_op=replace (and spoofed config overrides):
@@ -1643,6 +1645,7 @@ def test_bound_codex_cli_resume_cannot_spoof_surface_replace_or_phantom_savings(
     assert int(fold_inline["rendered_prompt_delivered_bytes"]) < int(fold_inline["rendered_prompt_baseline_bytes"])
     assert int(fold_inline["rendered_prompt_delta_bytes"]) < 0
     assert int(fold_inline["net_savings_tokens"]) > 0
+    assert 64 <= int(fold_inline["amortized_net_savings_tokens"]) < 10_000
     delivered_inline_exp = delivered_inline["exploratory_context"]
     assert isinstance(delivered_inline_exp, list)
     assert all(not (isinstance(row, Mapping) and row.get("output") == bloat) for row in delivered_inline_exp)

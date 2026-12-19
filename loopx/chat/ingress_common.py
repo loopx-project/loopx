@@ -18,6 +18,48 @@ NONTERMINAL_TURN_STATES: frozenset[str] = frozenset(
     {"queued", "starting", "running", "completing", "interrupting"}
 )
 
+LIVE_STEERING_MANAGED_ADAPTER_KINDS: frozenset[str] = frozenset(
+    {"codex_app_server", "oar_runtime"}
+)
+
+
+def attached_live_steering_unavailable(session: Mapping[str, object]) -> bool:
+    """Attached hosts must explicitly advertise active-Turn delivery."""
+    capabilities = session.get("attached_capabilities")
+    return session.get("session_mode") == "attached_host" and (
+        not isinstance(capabilities, Mapping) or capabilities.get("live_steering") is not True
+    )
+
+
+def session_live_steering_supported(
+    session: Mapping[str, object] | None,
+    *,
+    live_adapter: object | None = None,
+    controller: object | None = None,
+) -> bool:
+    """Return True only when the Session's mode and adapter support mid-turn live steering."""
+    if not isinstance(session, Mapping) or session.get("status") == "closed":
+        return False
+    if session.get("session_mode") == "attached_host":
+        return not attached_live_steering_unavailable(session)
+    if live_adapter is None and controller is not None:
+        adapter_map = getattr(controller, "adapters", None)
+        sid = str(session.get("session_id") or "")
+        if isinstance(adapter_map, Mapping) and sid:
+            live_adapter = adapter_map.get(sid)
+    caps_fn = getattr(live_adapter, "capabilities", None)
+    if callable(caps_fn):
+        caps = caps_fn()
+        if isinstance(caps, Mapping) and "steering" in caps:
+            return caps.get("steering") is True
+    adapter_kind = str(session.get("adapter_kind") or "").strip()
+    if adapter_kind:
+        return adapter_kind in LIVE_STEERING_MANAGED_ADAPTER_KINDS
+    agent_id = str(session.get("agent_id") or "").strip()
+    if agent_id:
+        return agent_id in {"codex", "oar"}
+    return True
+
 
 QUEUED_TURN_ATTACHMENTS_INVALID_CODE = "queued_turn_attachments_invalid"
 QUEUED_TURN_ATTACHMENTS_INVALID_ERROR = (

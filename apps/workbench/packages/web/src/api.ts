@@ -10,26 +10,19 @@ import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '.
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
 import type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
-
-export interface ThreadSubagentHistory {
-  threadId: string;
-  parentTitle: string;
-  agent: string;
-  cwd: string;
-  subagent: {
-    callId: string;
-    conversationId: string | null;
-    role: string | null;
-    typeName: string | null;
-    status: ObservedHostSubagentStatus;
-    startedAt: string | null;
-    updatedAt: string | null;
-  };
-  events: import('./timeline').StoredEvent[];
-}
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
+export interface SubagentHistoryResponse {
+  threadId: string;
+  parentTitle?: string;
+  conversationId: string;
+  subagent: ObservedHostSubagent;
+  events: StoredEvent[];
+  truncated: boolean;
+  unavailable?: string;
+}
+
 export interface GeneralSettings {
   /** Shared startup preference stored by the daemon. */
   startupPage: 'new-thread' | 'recent-thread';
@@ -2087,16 +2080,13 @@ export class Api {
     }
   }
 
-  async threadSubagentHistory(
-    threadId: string,
-    query: { callId?: string | null; conversationId?: string | null },
-    signal?: AbortSignal,
-  ): Promise<ThreadSubagentHistory> {
-    const params = new URLSearchParams();
-    if (query.callId) params.set('callId', query.callId);
-    if (query.conversationId) params.set('conversationId', query.conversationId);
-    const qs = params.toString();
-    return this.request('GET', `/api/threads/${encodeURIComponent(threadId)}/subagents/history${qs ? `?${qs}` : ''}`, undefined, { signal });
+  async subagentHistory(threadId: string, conversationId: string, signal?: AbortSignal): Promise<SubagentHistoryResponse> {
+    return this.request(
+      'GET',
+      `/api/threads/${encodeURIComponent(threadId)}/subagents/${encodeURIComponent(conversationId)}/history`,
+      undefined,
+      { signal },
+    );
   }
 
   sections(): Promise<Section[]> {

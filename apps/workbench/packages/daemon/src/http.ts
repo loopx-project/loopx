@@ -2123,10 +2123,19 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, { threadId, subagents: await manager.threadSubagents(threadId) });
       }
       if (method === 'GET' && sub === 'subagents' && parts[4] === 'history' && parts.length === 5) {
-        return sendJson(res, 200, await manager.threadSubagentHistory(threadId, {
+        return sendJson(res, 200, await manager.threadSubagentHistoryQuery(threadId, {
           callId: url.searchParams.get('callId'),
           conversationId: url.searchParams.get('conversationId'),
         }));
+      }
+      if (method === 'GET' && sub === 'subagents' && parts[4] && parts[5] === 'history' && parts.length === 6) {
+        let conversationId: string;
+        try {
+          conversationId = decodeURIComponent(parts[4]);
+        } catch {
+          throw new HttpError(400, 'invalid subagent conversation id');
+        }
+        return sendJson(res, 200, await manager.threadSubagentHistory(threadId, conversationId));
       }
 
       if (sub === 'preview-notes') {
