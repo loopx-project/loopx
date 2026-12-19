@@ -447,7 +447,6 @@ function managedEndpoint(agent: unknown) {
   if (typeof agent === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(agent)) {
     return {host: "oar", adapter: "oar_runtime"} as const;
   }
-  if (agent === "ark-managed-agent") return {host: agent, adapter: "ark_managed_agent"} as const;
   return null;
 }
 
@@ -816,7 +815,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     const source = requireJsonObject(params.registered_watch, "current watch source");
     const watch = requireJsonObject(request.registered_watch, "original watch source");
     if (request.work_kind !== "native_turn"
-        || (expectedHost !== "codex-app-server" && expectedHost !== "ark-managed-agent")
+        || expectedHost !== "codex-app-server"
         || actor.agent_id === AGENT_ID
         || request.creation_request !== undefined || request.advancement_choices !== undefined
         || !request.todo_id || source.todo_id !== request.todo_id || (!turn && session.continue_goal !== true)
@@ -2246,8 +2245,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     && Array.isArray(validation.effects) && validation.effects.length === 0;
   const hostSupported =
     params.host === "codex-app-server"
-    || params.host === "oar"
-    || params.host === "ark-managed-agent";
+    || params.host === "oar";
   if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
     && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
     && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
@@ -2259,23 +2257,9 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   }
   const readonly = {type: "readOnly", networkAccess: false};
   const codex = params.host === "codex-app-server";
-  const arkMa = params.host === "ark-managed-agent";
   if (params.registered_watch !== undefined) {
-    if ((!codex && !arkMa) || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
+    if (!codex || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
       throw new EffectRuntimeRequestError("the managed watch no longer owns this observation");
-    }
-    if (arkMa) {
-      const paths = actor.workspace_path.startsWith("/") ? posix : win32;
-      if (!paths.isAbsolute(actor.workspace_path)) {
-        throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
-      }
-      return {
-        type: "remote_managed_sandbox",
-        sandboxEnforced: true,
-        readOnlyEnforced: false,
-        workspacePath: paths.resolve(actor.workspace_path),
-        admittedWriteScope: "read_only_advisory",
-      };
     }
     return readonly;
   }
@@ -2312,10 +2296,8 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     const writable = wholeLease && !(Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0);
     const access = {workspacePath: workspace, readOnlyEnforced: false,
       admittedWriteScope: writable ? "workspace_write" : "read_only_advisory"};
-    return params.host === "oar"
-      ? {...access, type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
-        oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false}
-      : {...access, type: "remote_managed_sandbox", sandboxEnforced: true};
+    return {...access, type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
+      oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false};
   }
 
   // Match absolute scopes only at the registered root from admission.

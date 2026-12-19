@@ -1026,7 +1026,6 @@ def test_codex_app_actions_preserve_a_concrete_admitted_turn_identity() -> None:
 @pytest.mark.parametrize(
     "profile",
     (
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL,
         SchedulerRuntimeProfile.CODEX_CLI_VISIBLE,
     ),
 )
@@ -1081,7 +1080,6 @@ def _semantic_delta_obligation(*, obligation_id):
     "profile", (
         SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE,
         SchedulerRuntimeProfile.CODEX_CLI_VISIBLE,
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL,
     ),
 )
 def test_unbound_native_goal_requires_identity_before_replan(profile) -> None:
@@ -1118,7 +1116,6 @@ def test_unbound_native_goal_requires_identity_before_replan(profile) -> None:
     "profile", (
         SchedulerRuntimeProfile.CODEX_APP_SSH_VISIBLE,
         SchedulerRuntimeProfile.CODEX_CLI_VISIBLE,
-        SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL,
     ),
 )
 def test_turn_bound_native_goal_preserves_visible_goal_settlement(profile) -> None:

@@ -14,6 +14,12 @@ import {
   readReceiptLogSnapshotWithStat as readWithStat,
 } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
 async function fixture(run: (path: string) => Promise<void>): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "loopx-receipt-history-"));
   try { await run(join(root, "history.jsonl")); }
@@ -28,8 +34,8 @@ test("overlapping reads share only identical bytes and decoding rules", { timeou
       const prefix = JSON.stringify({ schema_version: "v0", pad: "x".repeat(1024 * 1024) }) + "\n";
       const tail = (id: string) => JSON.stringify({ schema_version: "v0", id });
       await writeFile(path, prefix + tail("a"));
-      const firstRead = Promise.withResolvers<void>();
-      const bothRead = Promise.withResolvers<void>();
+      const firstRead = deferred();
+      const bothRead = deferred();
       let reads = 0;
       // Real file reads, released together so both snapshots have captured
       // their own bytes before either decode can install a completed prefix.

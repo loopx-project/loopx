@@ -16,10 +16,10 @@ from .hosts.agy import antigravity_config_home
 from .file_lock import exclusive_file_lock
 from .python_install_owner import installed_loopx_distribution, interpreter_invocation
 from .skill_install_readback import (
-    ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
     PACKAGED_HOST_SKILL_IDS,
     PYTHON_DISTRIBUTION_SKILL_INSTALL_MODE,
     PYTHON_DISTRIBUTION_SKILL_INSTALL_OWNER,
+    REQUIRED_HOST_SKILL_IDS,
     SKILL_INSTALL_OWNERS,
     SKILL_INSTALL_READBACK_FILENAME,
     SKILL_VERSION_MARKER_FILENAME,
@@ -379,7 +379,7 @@ def workflow_skill_install(
     )
     before = inspect_skill_install_readback(
         skills_dir=target_root,
-        required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        required_skill_ids=REQUIRED_HOST_SKILL_IDS,
         source_root=source_root,
         expected_source_revision_override=frozen_source_revision,
         expected_loopx_version_override=__version__,
@@ -569,7 +569,7 @@ def workflow_skill_install(
         if not preserved_any:
             write_skill_install_readback(
                 skills_dir=target_root,
-                skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+                skill_ids=REQUIRED_HOST_SKILL_IDS,
                 source_root=source_root,
                 source_kind_override=(
                     "frozen_bundle" if frozen_source_revision else None
@@ -614,7 +614,7 @@ def workflow_skill_install(
     ego = reconcile_ego_browser_skill(skills_dir=target_root, execute=True)
     after = inspect_skill_install_readback(
         skills_dir=target_root,
-        required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        required_skill_ids=REQUIRED_HOST_SKILL_IDS,
         source_root=source_root,
         expected_source_revision_override=frozen_source_revision,
         expected_loopx_version_override=__version__,
@@ -698,7 +698,7 @@ def ensure_turn_codex_workflow_skills(codex_home: Path) -> dict[str, Any]:
         return {"ok": False, "status": "skipped_symlink_skills_dir", "installed_skill_ids": []}
     # Use the same complete set as workflow_skill_install's readback. The
     # generated entry lives alongside the seven source-backed skill directories.
-    required = ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS
+    required = REQUIRED_HOST_SKILL_IDS
 
     def present(skill_id: str) -> bool:
         directory = skills_dir / skill_id
