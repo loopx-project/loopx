@@ -2020,6 +2020,8 @@ transaction 只能靠削弱既有行为才能通过 invariant/recovery/performan
 
 ## 附录 A：执行记录
 
+- [Core、Standard 与完整拆分安装组合（2026-12-20）](ledger/monorepo-distribution-split-v0/2026-12-20-installed-composition.zh-CN.md).
+
 实测交付记录存于[逐条 ledger](ledger/typescript-control-plane-migration-v0/)。
 每条记录说明已交付边界及剩余验收缺口；上方 T1–T4 检查点仍是当前迁移计划。
 

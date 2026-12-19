@@ -1,0 +1,48 @@
+# 安装组合检查点 — 2026-12-20
+
+本非规范记录同时支持[发行拆分 RFC](../../monorepo-distribution-split-v0.zh-CN.md)
+和[TypeScript 迁移 RFC](../../typescript-control-plane-migration-v0.zh-CN.md)。
+它验证的是本地候选组合，不代表主干已采用、公开交付或任一 RFC 完成。
+
+## 固定候选与职责
+
+基线为 `284e96a43aad294b61703c4fa1439f113074c2a6`，组合以下候选：
+
+| 候选 | 精确 head | 职责边界 |
+| --- | --- | --- |
+| [#11637](https://github.com/loopx-project/loopx/pull/11637) | `dab065db84f258aedd70800badd614f3530b5e21` | 既有 Python 证据适配器与 TS admission owner 仅在执行器交接已验证时接受中断的选择操作。 |
+| [#11643](https://github.com/loopx-project/loopx/pull/11643) | `14ba9c6f4d7b8895002463dcc694e355d880e2d9` | 独立 Core 选择既有公开 cadence CLI 注册器和处理器。 |
+| [#11644](https://github.com/loopx-project/loopx/pull/11644) | `a88c82941535e836d0525471cfda2cb57bd45b90` | 既有 TS 扩展 host 遵循探针明确失败的返回值；既有 readiness owner 拒绝安装并撤销就绪状态。 |
+
+本地组合为 `96ad4e5eed84dc67a2f1adbf99118274ef799c24`，tree 为
+`1068b7585f45c0b8f7a2363ccd57f8a188049315`。这些修复均未新增平行策略
+owner 或状态机。本记录提供集成证据，不代表新增完整事务切换或已测得运行开销下降。
+
+## 安装证据
+
+在 macOS arm64、Python 3.13.5 和 Node 24.24.0 上，使用隔离本地状态与
+离线 wheel 安装，验证了源码构建的 2.4.3 发行包。
+
+| 安装组合 | 已执行证据 | 结果 |
+| --- | --- | --- |
+| 仅 Core | `tests/extensions/test_ts_extension_runtime.py`，包含四个探针出口 × 三种明确拒绝形式、成功生命周期和源码失效 | 15 项通过；6,201 个 wheel 文件、24 个已加载产品模块及两次真实 Node host 启动均已核对来自安装。 |
+| Core + Workspace | 原 `tests/capabilities/test_managed_executor_handoff.py` 用例，采用公开 cadence CLI 准备步骤与隔离 File/SQLite 状态 | 两轮覆盖全部 14 项并通过，未替换为内部 cadence 准备调用。6,349 个安装文件与 wheel 一致；产品模块及 Effect 启动均使用安装。 |
+| Core + Standard | 未修改的 `tests/test_core_standard_distribution.py` | 3 项通过：两个存储后端在能力包安装、移除和重放后保留原任务；doctor、命令发现、指纹及包损坏拒绝一致。 |
+| 完整拆分 `loopx` 元包 | `.github/workflows/package-smoke.yml` 的干净拆分发行安装断言 | 九个 LoopX 发行包均为 2.4.3；依赖检查、深度安装 doctor、preset 列表和 CLI-compat 文件归属通过。无法读取的发布清单被拒绝，未调用发布变更。6,564 个安装运行时文件均与 wheel 一致。 |
+
+交接套件首次通过 10 项，另 4 项在准备阶段触发原 2 GiB 磁盘余量门槛。
+清理已验证、可重建的旧构建产物后，仅补跑该 4 项：4 passed、10 deselected。
+保留首次错误记录；这不是单轮无中断的 14 项通过。
+复用 Chat bundle 的完整源码输入合同与候选一致。本地 CLI、存储、校验器及
+Node 运行时均为真实执行，模型响应为合成数据；这些检查未验证渲染后的 App 旅程。
+
+## 剩余验收
+
+R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript
+事务迁移收益仍须分别验证。真实模型 Session 连续性、完整 App/IM 纠正、暂停、
+恢复与结果返回，以及公开拆分预发行安装仍未完成。此前冷源码安装探针在下载平台
+依赖时超过原预算，不能算作冷安装成功；本次离线安装不替代该证据。本记录不宣称
+合并、发布、新默认值或规范性验收变更。
+
+继续沿匹配产物与既有 owner 验证剩余安装及产品旅程，将真实模型和发布门槛与
+本地确定性恢复区分。历史各 PR 独立 head 的结果保留原范围，本候选不回溯改变它们。

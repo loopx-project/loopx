@@ -2723,6 +2723,8 @@ behavior.
 
 ## Appendix A: Execution ledger
 
+- [Installed Core, Standard and full split composition (2026-12-20)](ledger/monorepo-distribution-split-v0/2026-12-20-installed-composition.md).
+
 Measured delivery records live in the [per-entry ledger](ledger/typescript-control-plane-migration-v0/).
 Each entry names its delivered boundary and remaining acceptance gaps; the T1–T4
 checkpoints above remain the current migration plan.

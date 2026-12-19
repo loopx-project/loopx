@@ -1173,6 +1173,8 @@ Approval needs a reviewed decision, not implementation progress or silence.
 
 ## Appendix A: Execution ledger (non-normative)
 
+- [Installed Core, Standard and full split composition (2026-12-20)](ledger/monorepo-distribution-split-v0/2026-12-20-installed-composition.md).
+
 ### 2026-09-26 — RFC opened
 
 - **Baseline:** `3e443ad7c`

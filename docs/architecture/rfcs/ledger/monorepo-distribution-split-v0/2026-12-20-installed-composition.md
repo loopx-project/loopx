@@ -1,0 +1,57 @@
+# Installed composition checkpoint — 2026-12-20
+
+This non-normative record supports the [distribution RFC](../../monorepo-distribution-split-v0.md)
+and [TypeScript migration RFC](../../typescript-control-plane-migration-v0.md).
+It qualifies a local candidate combination; it does not establish main adoption,
+public delivery or completion of either RFC.
+
+## Fixed candidate and ownership
+
+Base: `284e96a43aad294b61703c4fa1439f113074c2a6`, combined with:
+
+| Candidate | Exact head | Owning boundary |
+| --- | --- | --- |
+| [#11637](https://github.com/loopx-project/loopx/pull/11637) | `dab065db84f258aedd70800badd614f3530b5e21` | Existing Python evidence adapter and TS admission owner allow an interrupted selection only after verified executor handoff. |
+| [#11643](https://github.com/loopx-project/loopx/pull/11643) | `14ba9c6f4d7b8895002463dcc694e355d880e2d9` | Standalone Core selects the existing public cadence CLI registrar and handler. |
+| [#11644](https://github.com/loopx-project/loopx/pull/11644) | `a88c82941535e836d0525471cfda2cb57bd45b90` | The existing TS extension host honors explicit probe failure; the existing readiness owner refuses installation and revokes readiness. |
+
+The local combination is `96ad4e5eed84dc67a2f1adbf99118274ef799c24`, tree
+`1068b7585f45c0b8f7a2363ccd57f8a188049315`. None of these repairs adds a
+parallel policy owner or state machine. This is integration evidence, not an
+additional transaction cutover or a measured reduction in runtime overhead.
+
+## Installed evidence
+
+Source-built 2.4.3 wheels were qualified on macOS arm64, Python 3.13.5 and
+Node 24.24.0, using isolated local state and offline wheel installation.
+
+| Installation | Executed evidence | Result |
+| --- | --- | --- |
+| Core only | `tests/extensions/test_ts_extension_runtime.py`, including four probe exports × three explicit refusal forms, successful lifecycle and source invalidation | 15 passed; 6,201 wheel payloads, 24 loaded product modules and both real Node host launches verified from installation. |
+| Core + Workspace | Original `tests/capabilities/test_managed_executor_handoff.py` cases with public cadence CLI setup and isolated File/SQLite state | All 14 cases passed across two runs; no internal cadence setup substitution. All 6,349 installed payloads matched the wheels; product modules and Effect launches used the installation. |
+| Core + Standard | Unmodified `tests/test_core_standard_distribution.py` | 3 passed: both storage backends retain the original task through capability installation/removal and replay; doctor, command discovery, fingerprint and damaged-package refusal remain consistent. |
+| Complete split `loopx` metapackage | The clean split-release assertions from `.github/workflows/package-smoke.yml` | All nine LoopX distributions match 2.4.3; dependency check, deep installation doctor, preset listing and CLI-compat file ownership pass. An unreadable release manifest is rejected without release mutation. All 6,564 installed runtime payloads match their wheels. |
+
+The handoff suite initially passed 10 cases; four stopped during setup at the
+unchanged 2 GiB free-space gate. After removing verified, reproducible old build
+artifacts, only those four were rerun: 4 passed, 10 deselected. Preserve the
+initial errors; this was not a single uninterrupted 14-case pass.
+The reused Chat bundle's complete source-input contract matched the candidate.
+Local CLI, storage, validators and Node runtimes were real; model responses
+were synthetic. No rendered App journey was qualified by these checks.
+
+## Remaining acceptance
+
+R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
+and TypeScript transaction payoff remain separately qualified. Real-model
+Session continuity, full App/IM correction/pause/resume/return journeys and
+public split prerelease installation remain open. A prior cold source-install
+probe exceeded its unchanged budget while fetching a platform dependency;
+it is not a successful cold-install result. These offline installations do not
+replace that evidence. No merge, release, new default or normative acceptance
+change is claimed.
+
+Continue from the matching artifacts and existing owners: qualify the remaining
+installation and product journeys, and keep real-model and release gates
+separate from local deterministic recovery. Historical per-PR standalone-head
+results retain their own scope; this candidate does not retroactively change them.

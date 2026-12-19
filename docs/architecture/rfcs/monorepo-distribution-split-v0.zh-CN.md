@@ -844,6 +844,8 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
 
 ## 附录 A：执行台账（非规范）
 
+- [Core、Standard 与完整拆分安装组合（2026-12-20）](ledger/monorepo-distribution-split-v0/2026-12-20-installed-composition.zh-CN.md).
+
 ### 2026-09-26 — RFC 开启
 
 - **基线：** `3e443ad7c`
