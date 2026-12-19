@@ -10,6 +10,7 @@ import uuid
 
 
 _WAKE_WRITER_VERSIONS = ("0.162.0-alpha.2", "0.171.0-alpha.13.2")
+_TURN_END_EVENTS = ("task_complete", "task_completed", "turn_aborted")
 _WAKE_PROOF_BYTES = 128 * 1024
 _MAX_WAKE_OBSERVATION_BYTES = 128 * 1024
 
@@ -37,7 +38,7 @@ def observed_root_turn_workdir(
         if kind == "event_msg" and payload.get("type") == "task_started":
             root_started = payload.get("turn_id") == payload.get("root_turn_id") == turn
             matching_workdir = False
-        elif kind == "event_msg" and payload.get("type") in ("task_complete", "turn_aborted"):
+        elif kind == "event_msg" and payload.get("type") in _TURN_END_EVENTS:
             root_started = matching_workdir = False
         elif root_started and kind == "turn_context":
             if (payload.get("turn_id") != turn or payload.get("root_turn_id") != turn
@@ -92,7 +93,8 @@ def _presented(state: dict[str, Any], anchor: dict[str, Any]) -> bool:
             payload = record.get("payload")
             if not isinstance(payload, dict):
                 return False
-            if record.get("type") == "event_msg" and payload.get("type") == "task_started":
+            # A late tool result can follow the end of this Turn before the next starts.
+            if record.get("type") == "event_msg" and payload.get("type") in ("task_started", *_TURN_END_EVENTS):
                 break
             if record.get("type") != "response_item" or payload.get("type") not in (
                 "function_call_output", "custom_tool_call_output",
