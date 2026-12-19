@@ -41,7 +41,6 @@ from .context_delivery_retention_scan import (
     _inspect_owned_capture_dir,
     _is_bare_sha256,
     _is_reader_filename,
-    _matching_ephemeral_prefix,
     _measure_candidate_dir,
     _read_regular_json_object,
     _reader_reference_is_valid,
