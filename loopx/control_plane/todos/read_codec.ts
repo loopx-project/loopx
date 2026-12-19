@@ -15,9 +15,28 @@ import codec from "./read_legacy_codec.json" with {type: "json"};
 
 export const recordFields = COORDINATION_STATE_CONTRACT.todo_read_record.fields;
 const classes = ["advancement_task", "continuous_monitor", "user_gate", "user_action", "blocker"];
+const TODO_ID_RE = /^todo_[a-z0-9_-]{3,64}$/;
+const NON_ASCII_RE = /[\u007f-\uffff]/;
+const NON_ASCII_GLOBAL_RE = /[\u007f-\uffff]/g;
+const ACTION_KIND_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const TASK_DOMAIN_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
+const CAPABILITY_BINDING_RE = /^[a-z][a-z0-9_.-]{0,31}:[a-z][a-z0-9_.:-]{2,95}$/u;
+const SIGNED_INT_RE = /^[+-]?\d+$/;
+const UNSIGNED_INT_RE = /^\d+$/;
+const LIST_SPLIT_RE = /[,;|]/u;
+const DECLARATION_KEYS = ["validation_command", "validation_command_argv", "validation_label", "validation_timeout_seconds"] as const;
+const AGENT_KEYS = ["created_by", "claimed_by", "bound_agent", "blocks_agent"] as const;
+const BOOLEAN_GATE_KEYS = ["global_gate", "goal_bound"] as const;
+const CAPABILITY_KEYS = ["required_capabilities", "target_capabilities"] as const;
+const GENERATION_KEYS = ["resume_monitor_generation", "material_change_generation"] as const;
+const CONTINUATION_POLICIES = [
+  ["continuation_policy", ["independent_handoff", "same_agent_non_delivery"]],
+  ["removed_continuation_policy", ["primary_review", "review_handoff"]],
+] as const;
 export const id = (value: unknown): string | null => {
-  const candidate = typeof value === "string" ? stripPythonWhitespace(value).toLowerCase() : "";
-  return /^todo_[a-z0-9_-]{3,64}$/.test(candidate) ? candidate : null;
+  if (typeof value !== "string" || value.length < 8) return null;
+  const candidate = stripPythonWhitespace(value).toLowerCase();
+  return TODO_ID_RE.test(candidate) ? candidate : null;
 };
 export const object = (value: unknown): JsonObject => value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
 export const text = (value: unknown): string => value == null ? "" : String(value);
@@ -43,7 +62,14 @@ export function ids(value: unknown): string[] {
   return [...seen];
 }
 const hash = (value: string): string => createHash("sha256").update(value).digest("hex");
-export const withoutNull = (value: JsonObject): JsonObject => Object.fromEntries(Object.entries(value).filter(([, v]) => v != null));
+export function withoutNull(value: JsonObject): JsonObject {
+  const out: JsonObject = {};
+  for (const key of Object.keys(value)) {
+    const entry = value[key];
+    if (entry != null) out[key] = entry;
+  }
+  return out;
+}
 
 function truncateCompactedText(full: string, limit: number | null): string {
   if (limit === null || full.length <= limit) return full;
@@ -62,8 +88,8 @@ export function compactTodoReadText(value: string, limit: number | null = 500): 
 }
 export function pythonJson(value: unknown): string {
   const serialized = JSON.stringify(canonicalAuthorityJson(value));
-  return /[\u007f-\uffff]/.test(serialized)
-    ? serialized.replace(/[\u007f-\uffff]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"))
+  return NON_ASCII_RE.test(serialized)
+    ? serialized.replace(NON_ASCII_GLOBAL_RE, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"))
     : serialized;
 }
 const patterns = (values: string[]) => values.map(pattern => new RegExp(pattern.replace("(?i)", "").replaceAll("\\b", boundary).replaceAll("\\s", " "), "iu"));
@@ -91,12 +117,17 @@ export function readAgent(value: unknown): string | null {
   catch (error) {if (error instanceof AuthorityStoreProtocolError) return null; throw error;}
 }
 export function readExcludedAgents(value: unknown): string[] {
+  if (value == null || value === "" || value === false) return [];
+  if (Array.isArray(value) && value.length === 0) return [];
   const values = typeof value === "string" ? value.split(",") : Array.isArray(value) ? value : [value];
   return [...new Set(values.map(readAgent).filter((v): v is string => v !== null))].sort(authorityUnicodeCompare);
 }
-export const readNoFollowup = (value: unknown): boolean | null => normalizeTodoNoFollowup(typeof value === "boolean" ? value : text(value || ""));
+export const readNoFollowup = (value: unknown): boolean | null =>
+  value == null || value === "" ? null : normalizeTodoNoFollowup(typeof value === "boolean" ? value : text(value));
 export function readResume(value: unknown): string | null {
+  if (value == null || value === "" || value === false) return null;
   const candidate = compactPythonWhitespace(scalarText(value));
+  if (!candidate) return null;
   const known = normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, resume_when: candidate});
   if (known) return known;
   const lowered = candidate.toLowerCase();
@@ -115,6 +146,7 @@ export function readScope(value: unknown): JsonObject | null {
   catch (error) {if (error instanceof EffectRuntimeRequestError) return null; throw error;}
 }
 export function readScopes(value: unknown): JsonObject[] {
+  if (value == null || value === "" || (Array.isArray(value) && value.length === 0)) return [];
   const values = listValues(value), result: JsonObject[] = [];
   for (const raw of values) {
     const scope = readScope(raw);
@@ -124,9 +156,11 @@ export function readScopes(value: unknown): JsonObject[] {
 }
 
 function listValues(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : text(value || "").split(/[,;|]/u).filter(Boolean);
+  if (value == null || value === "") return [];
+  return Array.isArray(value) ? value : text(value).split(LIST_SPLIT_RE).filter(Boolean);
 }
 export function readCapabilities(value: unknown): string[] {
+  if (value == null || value === "" || (Array.isArray(value) && value.length === 0)) return [];
   const result: string[] = [];
   for (const raw of listValues(value)) {
     try {
@@ -136,6 +170,7 @@ export function readCapabilities(value: unknown): string[] {
   return result;
 }
 export function writeScopes(value: unknown): string[] {
+  if (value == null || value === "" || (Array.isArray(value) && value.length === 0)) return [];
   const scopes = listValues(value).map((raw, i) => compactPythonWhitespace(Array.isArray(value) ? pythonFieldText(value, i) : scalarText(raw))).filter(scope => scope &&
     Array.from(scope).length <= 160 && !scope.startsWith("/") && !scope.startsWith("~") && !scope.split("/").includes("..") && !/[ <>]/u.test(scope));
   return [...new Set(scopes)];
@@ -291,11 +326,22 @@ function creationPositions(values: JsonObject[]): number[] {
 export function canonicalTodoReadItems(values: JsonObject[]): JsonObject[] {
   const positions = creationPositions(values);
   return values.map((value, offset) => {
-    const archived = value.archive_state === "archive", native = value.schema_version === "todo_domain_record_v0";
+    const archived = value.archive_state === "archive";
+    const native = value.schema_version === "todo_domain_record_v0";
+    if (!archived && !native) return {...value};
     const index = positions[offset]!;
-    const row = {...value, ...(archived ? {source_section: "Completed Work Archive", index} : {}),
-      ...(native ? {schema_version: "todo_item_v0", source_section: archived ? "Completed Work Archive" :
-        value.role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue", index} : {})};
+    const row: JsonObject = {...value};
+    if (archived) {
+      row.source_section = "Completed Work Archive";
+      row.index = index;
+    }
+    if (native) {
+      row.schema_version = "todo_item_v0";
+      row.source_section = archived
+        ? "Completed Work Archive"
+        : value.role === "agent" ? "Agent Todo" : "User Todo / Owner Review Reading Queue";
+      row.index = index;
+    }
     return row;
   });
 }
@@ -310,22 +356,36 @@ export function structureCanonicalTodo(item: JsonObject, role: unknown, section:
   const normalizedStatus = stripPythonWhitespace(text(item.status)).toLowerCase();
   const status = ["open", "blocked", "done", "deferred"].includes(normalizedStatus) ? normalizedStatus : item.done ? "done" : "open";
   const parsed = legacyTodoPriority(body);
-  return {...readMetadata(item), schema_version: "todo_item_v0", role, source_section: section,
-    archive_state: item.archive_state ?? "active", status, done: status === "done" || status === "deferred",
-    text: body, task_class: taskClass({...item, text: body}),
-    ...(revision && full ? {content_revision: normalizedTodoTextRevision(full)} : {}),
-    ...(parsed.priority ? {priority: parsed.priority, title: compactTodoReadText(parsed.title, limit)} : {})};
+  const result = readMetadata(item);
+  result.schema_version = "todo_item_v0";
+  result.role = role;
+  result.source_section = section;
+  result.archive_state = item.archive_state ?? "active";
+  result.status = status;
+  result.done = status === "done" || status === "deferred";
+  result.text = body;
+  result.task_class = taskClass(item.text === body ? item : {...item, text: body});
+  if (revision && full) {
+    result.content_revision = normalizedTodoTextRevision(full);
+  }
+  if (parsed.priority) {
+    result.priority = parsed.priority;
+    result.title = compactTodoReadText(parsed.title, limit);
+  }
+  return result;
 }
 
 function readMetadata(item: JsonObject): JsonObject {
   const result = {...item};
-  for (const key of ["created_by", "claimed_by", "bound_agent", "blocks_agent"]) {
-    const normalized = readAgent(item[key]);
+  for (const key of AGENT_KEYS) {
+    const raw = item[key];
+    if (raw == null || raw === "" || raw === false) continue;
+    const normalized = readAgent(raw);
     if (normalized !== null) result[key] = normalized;
   }
-  for (const key of ["global_gate", "goal_bound"]) {
+  for (const key of BOOLEAN_GATE_KEYS) {
     const value = item[key];
-    if (typeof value === "boolean") continue;
+    if (value == null || value === "" || typeof value === "boolean") continue;
     const token = compactPythonWhitespace(text(value || "")).toLowerCase();
     if (["1", "true", "yes", "y", "global_gate", "global-gate"].includes(token)) result[key] = true;
     else if (["0", "false", "no", "n"].includes(token)) result[key] = false;
@@ -334,7 +394,7 @@ function readMetadata(item: JsonObject): JsonObject {
   if (excluded.length) result.excluded_agents = excluded;
   const resume = readResume(item.resume_when);
   if (resume !== null) result.resume_when = resume;
-  for (const key of ["required_capabilities", "target_capabilities"]) {
+  for (const key of CAPABILITY_KEYS) {
     const values = readCapabilities(item[key]);
     if (values.length) result[key] = values;
   }
@@ -343,34 +403,42 @@ function readMetadata(item: JsonObject): JsonObject {
   const decision = readScope(item.decision_scope), required = readScopes(item.required_decision_scopes);
   if (decision) result.decision_scope = decision;
   if (required.length) result.required_decision_scopes = required;
-  const outcome = compactPythonWhitespace(scalarText(item.decision_outcome)).toLowerCase();
-  if (["approve", "reject", "cancel"].includes(outcome)) result.decision_outcome = outcome;
-  const binding = stripPythonWhitespace(scalarText(item.capability_binding_ref)).toLowerCase();
-  if (/^[a-z][a-z0-9_.-]{0,31}:[a-z][a-z0-9_.:-]{2,95}$/u.test(binding)) result.capability_binding_ref = binding;
+  if (item.decision_outcome != null && item.decision_outcome !== "") {
+    const outcome = compactPythonWhitespace(scalarText(item.decision_outcome)).toLowerCase();
+    if (outcome === "approve" || outcome === "reject" || outcome === "cancel") result.decision_outcome = outcome;
+  }
+  if (item.capability_binding_ref != null && item.capability_binding_ref !== "") {
+    const binding = stripPythonWhitespace(scalarText(item.capability_binding_ref)).toLowerCase();
+    if (CAPABILITY_BINDING_RE.test(binding)) result.capability_binding_ref = binding;
+  }
   if (item.task_repository) {
     try {const repository = normalizeTodoRepository(item.task_repository); if (repository) result.task_repository = repository;}
     catch (error) {if (!(error instanceof EffectRuntimeRequestError)) throw error;}
   }
-  for (const [key, values] of [["continuation_policy", ["independent_handoff", "same_agent_non_delivery"]],
-    ["removed_continuation_policy", ["primary_review", "review_handoff"]]] as const) {
-    const value = stripPythonWhitespace(scalarText(item[key])).toLowerCase();
+  for (const [key, values] of CONTINUATION_POLICIES) {
+    const raw = item[key];
+    if (raw == null || raw === "") continue;
+    const value = stripPythonWhitespace(scalarText(raw)).toLowerCase();
     if ((values as readonly string[]).includes(value)) result[key] = value;
   }
-  for (const key of ["resume_monitor_generation", "material_change_generation"]) {
+  for (const key of GENERATION_KEYS) {
     const value = item[key];
-    if (value != null && value !== "" && (typeof value === "number" || typeof value === "boolean" || typeof value === "string" && /^[+-]?\d+$/.test(value.trim()))) {
+    if (value != null && value !== "" && (typeof value === "number" || typeof value === "boolean" || typeof value === "string" && SIGNED_INT_RE.test(value.trim()))) {
       const number = Math.trunc(Number(value));
       if (Number.isSafeInteger(number) && number >= 0) result[key] = number;
     }
   }
-  for (const key of ["action_kind", "task_domain"]) {
-    const value = compactPythonWhitespace(text(item[key])).toLowerCase();
-    if (new RegExp(key === "action_kind" ? "^[a-z][a-z0-9_-]{0,63}$" : "^[a-z][a-z0-9_.-]{0,63}$").test(value)) result[key] = value;
+  if (item.action_kind != null && item.action_kind !== "") {
+    const value = compactPythonWhitespace(text(item.action_kind)).toLowerCase();
+    if (ACTION_KIND_RE.test(value)) result.action_kind = value;
+  }
+  if (item.task_domain != null && item.task_domain !== "") {
+    const value = compactPythonWhitespace(text(item.task_domain)).toLowerCase();
+    if (TASK_DOMAIN_RE.test(value)) result.task_domain = value;
   }
   const noFollowup = readNoFollowup(item.no_followup);
   if (noFollowup !== null) result.no_followup = noFollowup;
-  const declarationKeys = ["validation_command", "validation_command_argv", "validation_label", "validation_timeout_seconds"];
-  if (declarationKeys.some(key => item[key] != null && item[key] !== "")) {
+  if (DECLARATION_KEYS.some(key => item[key] != null && item[key] !== "")) {
     const command = typeof item.validation_command === "string" ? stripPythonWhitespace(item.validation_command) : item.validation_command;
     let argv = item.validation_command_argv ?? null;
     if (typeof argv === "string") {
@@ -378,7 +446,7 @@ function readMetadata(item: JsonObject): JsonObject {
       if (!argv) argv = null;
       else {try {argv = JSON.parse(argv as string);} catch (error) {if (!(error instanceof SyntaxError)) throw error;}}
     }
-    const timeout = typeof item.validation_timeout_seconds === "string" && /^\d+$/.test(item.validation_timeout_seconds.trim())
+    const timeout = typeof item.validation_timeout_seconds === "string" && UNSIGNED_INT_RE.test(item.validation_timeout_seconds.trim())
       ? Number(item.validation_timeout_seconds.trim()) : item.validation_timeout_seconds === "" ? null : item.validation_timeout_seconds ?? null;
     result.completion_validation_required = true;
     result.completion_validation_sha256 = canonicalAuthoritySha256({validation_command: command === "" ? null : command ?? null,
@@ -387,6 +455,6 @@ function readMetadata(item: JsonObject): JsonObject {
     if (!Object.hasOwn(result, "completion_validation_revision")) result.completion_validation_revision = 0;
     if (!Object.hasOwn(result, "completion_validation_revision_history")) result.completion_validation_revision_history = [];
   }
-  for (const key of declarationKeys) delete result[key];
+  for (const key of DECLARATION_KEYS) delete result[key];
   return result;
 }
