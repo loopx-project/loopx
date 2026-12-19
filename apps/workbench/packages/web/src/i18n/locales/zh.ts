@@ -5636,6 +5636,31 @@ export const zh = {
   'loopx.usageCompare.controlShare': "控制文本占输入",
   'loopx.usageCompare.commandShare': "命令请求占输入",
 
+  'loopx.caseStudy.modeCase': "案例深度解读",
+  'loopx.caseStudy.modeRecords': "研究记录与对比",
+  'loopx.caseStudy.versionLabel': "解读版本",
+  'loopx.caseStudy.chooseVersion': "选择已保存的解读",
+  'loopx.caseStudy.noStudyInPack': "当前所选证据包未附带案例解读，可切换其他已保存版本或查看研究记录。",
+  'loopx.caseStudy.unreadablePacks': "部分已注册案例包暂不可读；其余已保存版本仍可正常查阅。",
+  'loopx.caseStudy.historicalNotice': "只读历史快照：来源已变化或离线封存，下文保留注册时的解读与证据范围，不冒充当前实时运行。",
+  'loopx.caseStudy.originalEnNotice': "显示已保存的英文原文（不自动改写或机器翻译）。",
+  'loopx.caseStudy.originalZhNotice': "显示已保存的中文原文（不自动改写或机器翻译）。",
+  'loopx.caseStudy.readOnlyBoundary': "只读结构化承载 · 零模型执行 / 零可执行脚本",
+  'loopx.caseStudy.parentGoalBadge': (parentId: string) => `所属父 Goal · ${parentId}`,
+  'loopx.caseStudy.provenanceToggle': "结论依据与观测范围",
+  'loopx.caseStudy.provenanceDisclaimer': "已保存的作者分析；来源行号绑定经校验，不代表因果收益已获独立科学认证。",
+  'loopx.caseStudy.windowLabel': "观测窗口",
+  'loopx.caseStudy.runLabel': "原实验运行",
+  'loopx.caseStudy.revisionLabel': "证据版本",
+  'loopx.caseStudy.solverGoalLabel': "原实验 Goal",
+  'loopx.caseStudy.contentsLabel': "解读目录",
+  'loopx.caseStudy.sourcesToggle': "依据与原文行号",
+  'loopx.caseStudy.citationRange': (sourceId: string, first: number, last: number) => `${sourceId} · 行 ${first}–${last}`,
+  'loopx.caseStudy.unrecordedPoint': "未记录",
+  'loopx.caseStudy.limitationsTitle': "这份解读还缺什么（已知边界与未证实项）",
+  'loopx.caseStudy.citationDialogTitle': (sourceId: string, first: number, last: number) => `原文引用 · ${sourceId}（行 ${first}–${last}）`,
+  'loopx.caseStudy.citationHistorical': "该引用来自注册时的历史快照版本。",
+
 };
 
 export type Messages = typeof zh;
