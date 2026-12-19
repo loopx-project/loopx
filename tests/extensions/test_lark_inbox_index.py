@@ -179,3 +179,48 @@ def test_material_only_honors_legacy_text_mention_without_mentions_field(
     )
     assert result["pending_count"] == 2
     assert [item["message_id"] for item in result["items"]] == ["om_000002"]
+
+
+def test_recover_history_parent_ingest_reads_only_matching_ids_and_updates_sidecar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_inbox_index_memory_cache()
+    config_path = _write_config(
+        tmp_path,
+        inbox_dir=".loopx/inbox/history",
+        config_rel=".loopx/inbox/history/inbox.json",
+    )
+    initial = [_event_payload(index) for index in range(80)]
+    first = event_inbox.ingest_lark_event_inbox(
+        project=tmp_path,
+        config_path=config_path,
+        events=initial,
+        execute=True,
+        recover_history_parent=True,
+    )
+    assert first["accepted_count"] == 80
+    sidecar_file = tmp_path / ".loopx/inbox/history/.state" / INBOX_INDEX_FILENAME
+    assert sidecar_file.is_file()
+
+    # Simulate a cold CLI turn_start_sync with 1 duplicate + 1 new event.
+    clear_inbox_index_memory_cache()
+    read_paths: list[str] = []
+    original_loader = event_inbox._event_from_file
+
+    def _counting_loader(path: Path, *, include_thread_context: bool = True):
+        read_paths.append(path.name)
+        return original_loader(path, include_thread_context=include_thread_context)
+
+    monkeypatch.setattr(event_inbox, "_event_from_file", _counting_loader)
+    second = event_inbox.ingest_lark_event_inbox(
+        project=tmp_path,
+        config_path=config_path,
+        events=[_event_payload(0), _event_payload(80)],
+        execute=True,
+        recover_history_parent=True,
+    )
+    assert second["duplicate_count"] == 1
+    assert second["accepted_count"] == 1
+    # Only the matching duplicate + newly written event are read from disk, not all 80 historical files.
+    assert len(read_paths) <= 4

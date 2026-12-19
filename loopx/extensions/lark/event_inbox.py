@@ -969,13 +969,20 @@ def ingest_lark_event_inbox(
         }
         existing_events: dict[str, dict[str, Any]] = {}
         if inbox.is_dir() and incoming_ids:
-            for path in inbox.glob("*.json"):
-                if path.name == "processed.json":
+            existing_summaries, _existing_invalid = scan_inbox_summaries(
+                inbox,
+                ignored_names=_ignored_inbox_json_names(config),
+                event_loader=lambda path: _event_from_file(path, include_thread_context=False),
+                write_sidecar=False,
+            )
+            for message_id in sorted(incoming_ids):
+                matched = existing_summaries.get(message_id)
+                if matched is None:
                     continue
-                existing = _event_from_file(path)
-                if existing is not None and existing["message_id"] in incoming_ids:
+                existing = _event_from_file(matched[1], include_thread_context=True)
+                if existing is not None and existing["message_id"] == message_id:
                     existing_events.setdefault(
-                        existing["message_id"], _compact_reconcile_view(existing)
+                        message_id, _compact_reconcile_view(existing)
                     )
         raw_disk_events = dict(existing_events)
         for mid, existing in list(existing_events.items()):
@@ -1108,13 +1115,6 @@ def ingest_lark_event_inbox(
                         duplicate_count += 1
                         continue
                     write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
-            if accepted:
-                scan_inbox_summaries(
-                    inbox,
-                    ignored_names=_ignored_inbox_json_names(config),
-                    event_loader=lambda path: _event_from_file(path, include_thread_context=False),
-                    write_sidecar=True,
-                )
         else:
             # Reconcile with the actual capture under the same lock used by
             # realtime delivery and settlement. Release it between messages.
@@ -1162,6 +1162,13 @@ def ingest_lark_event_inbox(
                             allow_content_drift=allow_drift,
                             prior_verified_time=prior_verified.get(message_id),
                         )
+        if accepted or recovered:
+            scan_inbox_summaries(
+                inbox,
+                ignored_names=_ignored_inbox_json_names(config),
+                event_loader=lambda path: _event_from_file(path, include_thread_context=False),
+                write_sidecar=True,
+            )
 
     if recover_history_parent:
         for mid, item in seen_in_batch.items():
