@@ -114,7 +114,7 @@ class ChatEventStreamMixin:
         def locked_session_maintenance(self, session_id: str, operation: str) -> Any: ...
 
     def _event_rows_locked(self, session_id: str, turn_id: str) -> EventRows:
-        from .. import chat_store as _store
+        from . import store as _store
 
         key = (session_id, turn_id)
         path = self._event_path(session_id, turn_id)
@@ -172,7 +172,7 @@ class ChatEventStreamMixin:
         payload: dict[str, Any],
         buffered: bool = False,
     ) -> dict[str, Any]:
-        from .. import chat_store as _store
+        from . import store as _store
 
         key = (session_id, turn_id)
         event = {
@@ -188,7 +188,7 @@ class ChatEventStreamMixin:
         return event
 
     def _flush_pending_events_under_lock(self, session_id: str, turn_id: str) -> int:
-        from .. import chat_store as _store
+        from . import store as _store
 
         key = (session_id, turn_id)
         path = self._event_path(session_id, turn_id)
@@ -288,7 +288,7 @@ class ChatEventStreamMixin:
         awaiting_terminal: bool = False,
     ) -> EventRows:
         """Read the suffix; a pending reader may recover the verified terminal covered by its cursor."""
-        from .. import chat_store as _store
+        from . import store as _store
 
         try:
             after = int(event_id or 0)
@@ -330,7 +330,7 @@ class ChatEventStreamMixin:
         self, session_id: str, turn_id: str, *, compaction_revision: object = None,
     ) -> EventRows:
         """Read complete evidence. A tolerant replay snapshot cannot authorize recovery."""
-        from .. import chat_store as _store
+        from . import store as _store
 
         try:
             with self.locked_turn_events(session_id, turn_id) as path:
@@ -343,7 +343,7 @@ class ChatEventStreamMixin:
 
     def compact_completed_events(self, *, older_than_hours: float = 24.0) -> int:
         """Drop replay-only deltas after the durable final message is old enough."""
-        from .. import chat_store as _store
+        from . import store as _store
 
         cutoff = datetime.now(timezone.utc) - timedelta(hours=max(0.0, older_than_hours))
         compacted = 0
@@ -453,7 +453,7 @@ class _RecoverableTurnStore(Protocol):
 
 def recover_completing_turns(store: _RecoverableTurnStore) -> None:
     """Finalize interrupted ``completing`` turns while skipping terminal payloads."""
-    from .. import chat_store as _store
+    from . import store as _store
 
     try:
         session_entries = list(os.scandir(store.sessions_root))

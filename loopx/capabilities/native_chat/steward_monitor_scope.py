@@ -8,9 +8,8 @@ import json
 from pathlib import Path
 import re
 
-from ...chat_store import _atomic_write_json
 from ...control_plane.effect_runtime import effect_runtime_result
-from ...file_lock import exclusive_file_lock
+from ...file_lock import exclusive_file_lock, write_json_atomic
 
 _MONITOR_TARGET_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$")
 
@@ -72,7 +71,7 @@ def _write_steward_monitor_scope_file(
     path: Path, normalized: dict[str, object]
 ) -> dict[str, object]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(path, normalized)
+    write_json_atomic(path, normalized, mode=0o600, directory_mode=0o700, indent=None, separators=(",", ":"))
     return normalized
 
 

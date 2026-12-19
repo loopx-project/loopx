@@ -7,30 +7,30 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, cast
 
-from .control_plane.operator_credential import (
+from ..control_plane.operator_credential import (
     env_text,
     operator_credential_configured,
 )
-from .control_plane.operator_provider import (
+from ..control_plane.operator_provider import (
     operator_credential_source,
     operator_provider_environ,
     operator_provider_host_credential,
 )
-from .control_plane.turn_driver.execution_profile import managed_execution_profile
-from .reasoning_effort import REASONING_EFFORTS
+from ..control_plane.turn_driver.execution_profile import managed_execution_profile
+from ..reasoning_effort import REASONING_EFFORTS
 # Every name stays importable from this module, which tests and smokes use.
-from .capabilities.steward_executor.machine_defaults import (  # noqa: F401
+from ..capabilities.steward_executor.machine_defaults import (  # noqa: F401
     MANAGER_ENDPOINT_INDIVIDUAL,
     MANAGER_ENDPOINT_KINDS,
     MANAGER_ENDPOINT_MANAGED,
     MANAGER_EXECUTOR_KIND_INDIVIDUAL,
     MANAGER_EXECUTOR_KIND_MANAGED,
 )
-from .capabilities.manager_context.answer_contract import (
+from ..capabilities.manager_context.answer_contract import (
     classify_manager_answer_shape,
     manager_answer_contract_instruction,
 )
-from .capabilities.steward_executor import (
+from ..capabilities.steward_executor import (
     FLEXIBLE_SELECTION_POLICY,
     MANAGER_ALLOCATION_REASON_CONFIGURED_PREFERENCE,
     MANAGER_ALLOCATION_REASON_FLEXIBLE_FALLBACK,
@@ -46,13 +46,13 @@ from .capabilities.steward_executor import (
     load_effective_steward_executor_defaults,
     normalize_manager_executor_allocation,
 )
-from .chat import (
+from . import (
     CONVERSATION_INTENT_RESOLUTION_INSTRUCTION,
     TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION,
     WORK_RESULT_VERIFICATION_INSTRUCTION,
 )
-from .chat_agent import CodexChatAgentError
-from .chat_store import (
+from ..hosts.errors import CodexChatAgentError
+from .store import (
     CHAT_SESSION_MODES,
     RESUMABLE_SESSION_STATES,
 )
@@ -173,7 +173,7 @@ def manager_conversation_scope(
     session_mode: str | None = None,
 ) -> dict[str, Any]:
     """Project Core's canonical conversation scope for manager capability gating."""
-    from .control_plane.collaboration import conversation_scope
+    from ..control_plane.collaboration import conversation_scope
 
     session: dict[str, Any] = {
         "channel_id": channel_id,
@@ -391,7 +391,7 @@ def manager_capabilities_projection(
     which credential they describe.
     """
 
-    from .capabilities.manager_runtime import manager_runtime_capability_projection
+    from ..capabilities.manager_runtime import manager_runtime_capability_projection
 
     machine_defaults = steward_machine_defaults(controller)
     credential = operator_credential_resolution(controller)
@@ -875,7 +875,7 @@ def manager_channel_binding(
     output_token_budget: dict[str, Any] | None = None
     runtime_probe: dict[str, Any] | None = None
     if executor_kind == MANAGER_EXECUTOR_KIND_MANAGED:
-        from .chat.dsh import managed_dsh_chat_binding
+        from .dsh import managed_dsh_chat_binding
 
         managed = managed_dsh_chat_binding(environ, verify_installation=True, module_probe=module_probe)
         credential_env = str(managed.get("credential_env") or "")
@@ -1059,7 +1059,7 @@ def _resolve_antigravity_canonical_model(
     model_id: Any, reasoning_effort: Any = None,
 ) -> str | None:
     """Resolve an Antigravity alias/model pair to a normalized canonical model id."""
-    from .capabilities.native_chat.antigravity_adapter import (
+    from ..capabilities.native_chat.antigravity_adapter import (
         resolve_antigravity_model_placeholder,
     )
 
@@ -1095,7 +1095,7 @@ def _observe_antigravity_pool_capacity(
     defaults: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     """Observe the configured Antigravity model capacity uniformly across primary and fallback roles."""
-    from .capabilities.native_chat.antigravity_adapter import (
+    from ..capabilities.native_chat.antigravity_adapter import (
         ANTIGRAVITY_DEFAULT_MODEL,
         AntigravityAdapter,
     )
@@ -1399,19 +1399,19 @@ def has_managed_manager_workspace(work_dir: Path) -> bool:
 
 
 def manager_skill_text() -> str:
-    return (Path(__file__).parent / "capabilities/manager_context/skills/loopx-manager/SKILL.md").read_text(encoding="utf-8")
+    return (Path(__file__).parents[1] / "capabilities/manager_context/skills/loopx-manager/SKILL.md").read_text(encoding="utf-8")
 
 
 def manager_reporting_text() -> str:
-    return (Path(__file__).parent / "capabilities/manager_context/templates/REPORTING.md").read_text(encoding="utf-8")
+    return (Path(__file__).parents[1] / "capabilities/manager_context/templates/REPORTING.md").read_text(encoding="utf-8")
 
 
 def session_reporting_text() -> str:
-    return (Path(__file__).parent / "capabilities/manager_context/templates/SESSION_REPORTING.md").read_text(encoding="utf-8")
+    return (Path(__file__).parents[1] / "capabilities/manager_context/templates/SESSION_REPORTING.md").read_text(encoding="utf-8")
 
 
 def manager_followthrough_text() -> str:
-    return (Path(__file__).parent / "capabilities/manager_context/templates/FOLLOWTHROUGH.md").read_text(encoding="utf-8")
+    return (Path(__file__).parents[1] / "capabilities/manager_context/templates/FOLLOWTHROUGH.md").read_text(encoding="utf-8")
 
 
 def _ensure_non_symlink_directory(directory: Path, *, mode: int | None = None) -> None:

@@ -25,7 +25,7 @@ from ...chat.ingress import (
     resolve_external_admission_source,
 )
 from ...chat.ingress_common import as_mapping as _as_mapping, session_live_steering_supported
-from ...chat_store import (
+from ...chat.store import (
     CHAT_SESSION_MODE_ATTACHED, ChatSessionStore, RESUMABLE_SESSION_STATES,
     _atomic_write_json as _atomic_write_json, _read_json as _read_json, public_chat_turn,
 )
@@ -120,7 +120,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                                metadata_capacity: dict[str, Any] | None = None,
                                failure_notice_receipt_unknown: bool = False,
                                discovery_reads: _RecoveryDiscoveryReads | None = None) -> dict[str, Any]:
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         if discovery_reads is not None and not discovery_only:
             raise ValueError("discovery observations cannot authorize recovery")
@@ -209,7 +209,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             # Native history cannot see a newer request that is still in the FIFO.
             # Read the Core receipt when the source journal has not settled yet.
             later_equivalent = later_equivalent_source_input(row, read_source_controls, store.turn_for_client)
-        from ...chat_manager import steward_machine_defaults
+        from ...chat.manager import steward_machine_defaults
         recovery_row = {key: value for key, value in row.items() if key != "attachments"}
         review_preparation = None
         if reservation.get("legacy_result_review"):
@@ -339,7 +339,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         return rows
 
     def _codex_quota_route_capacity(self, session: dict[str, Any]) -> dict[str, Any] | None:
-        from ...chat_manager import manager_session_quota_route
+        from ...chat.manager import manager_session_quota_route
         route = manager_session_quota_route(self.controller, session)
         return route if route and route["allocation"]["executor_endpoint"] == "codex" else None
 
@@ -505,7 +505,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         failed Turn or fabricates successful execution.
         """
         from .codex_adapter import CodexAppServerAdapter, completed_result_review_readback
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         path = self.root / f"{request_ref}.json"
         with exclusive_file_lock(path, operation="admit_external_chat_request"):
@@ -736,13 +736,13 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 model = session.get("requested_agent_model_id") or session.get("agent_model_id")
                 route = None
                 if session.get("steward_context") is not None:
-                    from ...chat_manager import manager_session_quota_route
+                    from ...chat.manager import manager_session_quota_route
                     route = manager_session_quota_route(self.controller, session)
                     if route:
                         endpoint = route["allocation"]["executor_endpoint"]
                         model = route["allocation"]["model"]
                 if endpoint == "antigravity":
-                    from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
+                    from ...chat.manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
                     from ..steward_executor import allocation as alloc
                     from .antigravity_adapter import (
                         discover_antigravity_language_server,
@@ -934,7 +934,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         The provider retains history provenance; Core retains the answer-only
         reservation before the same canonical queue can dispatch it.
         """
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         if (not all(_REQUEST_JOURNAL_STEM.fullmatch(v) for v in (request_ref, binding_id, str(source.get("source_ref"))))
                 or not callable(source_preflight)):
@@ -1064,7 +1064,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         error_message: str, historical: bool = False, allowed_row_turns: set[str | None] | None = None,
         require_project_context: bool = False, require_empty_queue: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         store = self.controller.store
         sid = session["session_id"]
@@ -1095,7 +1095,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def _checked_metadata_review(self, session: dict[str, Any], turn: dict[str, Any], *,
                                  observe_native: bool = False) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         continuation = self.recovery_context(session, turn)
         if not continuation or continuation.get("metadata_review") is not True:
@@ -1141,7 +1141,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 "context_handoff": continuation["metadata_handoffs"]}, ensure_ascii=False))
 
     def _checked_answer_review(self, session: dict[str, Any], turn: dict[str, Any], *, observe_native: bool = False) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .antigravity_adapter import AntigravityAdapter
 
         continuation = self.recovery_context(session, turn)
@@ -1309,7 +1309,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def validate_metadata_review_response(self, session: dict[str, Any], turn: dict[str, Any],
                                          response: dict[str, Any]) -> dict[str, Any]:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         continuation = self._checked_metadata_review(session, turn)
         if continuation is None:
@@ -1340,7 +1340,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def _checked_completed_result_review(self, session: dict[str, Any], turn: dict[str, Any], *,
                                          native: Any = None) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .codex_adapter import completed_result_review_readback
 
         review = self.recovery_context(session, turn)
@@ -1372,7 +1372,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
     def prepare_continuation_input(self, session: dict[str, Any], turn: dict[str, Any],
                                    native: Any, message: str) -> str:
         """Recheck reserved unfinished work at dispatch; keep the stored input intact."""
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .codex_adapter import completed_work_readback
 
         result_review = self._checked_completed_result_review(session, turn, native=native)

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from ..chat_runtime import ChatRuntimeController
+    from .runtime import ChatRuntimeController
 
 
 CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController, ChatRuntimeAdapter
+    from ...chat.runtime import ChatRuntimeController, ChatRuntimeAdapter
 
 
 _AGENT_MODEL_ID_MAX_LENGTH = 160
@@ -20,7 +20,7 @@ def native_adapter_configuration(controller: ChatRuntimeController, *, agent_id:
         executor_model: Mapping[str, Any] | None, agent_config: Mapping[str, str] | None,
         execution_mode: bool) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
     """Share native-provider selection; the existing manager owner decides policy."""
-    from ...chat_manager import (
+    from ...chat.manager import (
         MANAGER_AGENT_GOAL_ID,
         MANAGER_MODEL_SOURCE_VENDOR_DEFAULT,
         is_private_global_manager_scope,
@@ -88,8 +88,8 @@ def resolve_antigravity_configured_model(
     dynamic_configs: Sequence[object] | None,
 ) -> tuple[str, str]:
     """Resolve one configured or vendor-default Antigravity model against live configs."""
-    from ...chat_agent import CodexChatAgentError
-    from ...chat_manager import MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
+    from ...hosts.errors import CodexChatAgentError
+    from ...chat.manager import MANAGER_MODEL_SOURCE_VENDOR_DEFAULT
     from .antigravity_discovery import (
         ANTIGRAVITY_MODEL_PLACEHOLDERS,
         resolve_antigravity_model_placeholder,
@@ -126,8 +126,8 @@ def session_model_settings_supported(session: dict[str, Any]) -> bool:
     Imports are local because the Session store also uses these normalizers.
     """
     from ...chat.coordination import PROJECT_CONTEXT_VERSION
-    from ...chat_manager import is_manager_channel
-    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+    from ...chat.manager import is_manager_channel
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
 
     return bool(
         session.get("agent_id") == "codex"
@@ -190,7 +190,7 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
     endpoint already present in the built-in catalog or owner-local registry.
     The temporary upstream session is closed before returning.
     """
-    from ...chat_agent import CodexChatAgentError, agent_endpoint_error
+    from ...chat.agent import CodexChatAgentError, agent_endpoint_error
     from ...chat import providers
     from .machine_defaults import codex_profile_home, load_codex_chat_defaults
     capability = next((row for row in controller.capabilities() if row["agent_id"] == agent_id), None)
@@ -272,7 +272,7 @@ def configure_session_model(controller: ChatRuntimeController, session_id: str, 
     The active Turn keeps its adapter. Between Turns the existing resume
     owner confirms the requested settings on the same upstream thread.
     """
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
     from ...chat import providers
     from . import codex_context
     model = normalize_agent_model_id(model)
@@ -311,7 +311,7 @@ def observed_model_settings(adapter: ChatRuntimeAdapter, requested_effort: str |
     from ...chat.acp import ACPStdioAdapter
     from .antigravity_adapter import AntigravityAdapter
     from .codex_adapter import CodexAppServerAdapter
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
     from ...chat.oar_chat_adapter import OarChatAdapter
 
     settings = (

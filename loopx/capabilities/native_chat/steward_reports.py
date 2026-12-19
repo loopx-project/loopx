@@ -15,7 +15,7 @@ import sys
 from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 from ...agent_registry import load_goal_from_registry
 from ...file_lock import exclusive_file_lock, try_exclusive_file_lock
@@ -170,7 +170,7 @@ class _StewardReportsBase:
         self, actor: dict[str, object], window: dict[str, object], turn: dict[str, object] | None,
     ) -> dict[str, str] | None:
         """Verify a failed report Turn that crashed locally before reaching any upstream model."""
-        from ...chat_store import _read_jsonl
+        from ...chat.store import _read_jsonl
 
         if not turn:
             return None
@@ -305,7 +305,7 @@ class _StewardReportsBase:
         the old window has no report to return, with no claim about model/tool
         effects and no authorization to retry the old Turn.
         """
-        from ...chat_store import _read_jsonl
+        from ...chat.store import _read_jsonl
         from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
         from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
         from .steward_turn import StewardTurnHost, report_turn
@@ -754,7 +754,7 @@ class StewardReports(_StewardReportsBase):
             ) != authorization_scope_id
         ):
             raise ValueError("the original report authorization changed before collection")
-        from ...chat_manager import manager_reporting_text
+        from ...chat.manager import manager_reporting_text
 
         reporting = self._read_reporting_rules(Path(self.managed._workspace(session)) / "REPORTING.md", manager_reporting_text)
         frozen = prepare_private_report(
@@ -1051,7 +1051,7 @@ class ManagedSessionReports(_StewardReportsBase):
             }
             return {**source, "source_revision": _canonical_digest(source)}
 
-        from ...chat_manager import session_reporting_text
+        from ...chat.manager import session_reporting_text
 
         reporting = self._read_reporting_rules(Path(str(actor["workspace_path"])) / "REPORTING.md", session_reporting_text)
         with exclusive_file_lock(cadence_journal_path(root, actor_goal_id), operation="freeze_session_report_source"):

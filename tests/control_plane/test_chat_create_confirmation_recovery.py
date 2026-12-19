@@ -14,8 +14,8 @@ from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_
 from loopx.capabilities.native_chat import steward_monitor, steward_monitor_scope
 from loopx.chat import apply_todo_review_preview, build_todo_review_preview, todo_action_create, todo_creation
 from loopx.chat.todo_source import ChatTodoSourceChanged
-from loopx.chat_action_store import ActionConflictError, ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
@@ -84,7 +84,7 @@ def test_lost_chat_confirmation_recovers_original_create(confirmation, monkeypat
     proposal_id = _preview(service, kind, "original-confirmation")
     lost = _interrupt_after_create(service, monkeypatch, kind)
     confirmed_at = datetime.now(timezone.utc)
-    monkeypatch.setattr("loopx.chat_actions.now_utc", lambda: confirmed_at)
+    monkeypatch.setattr("loopx.chat.actions.now_utc", lambda: confirmed_at)
     with pytest.raises(OSError, match="after provider commit"):
         service.apply(proposal_id)
     after_commit = _snapshot(runtime)
@@ -95,7 +95,7 @@ def test_lost_chat_confirmation_recovers_original_create(confirmation, monkeypat
 
     # Advance the time and registration revision without changing the source.
     registry.write_text(registry.read_text() + "\n")
-    monkeypatch.setattr("loopx.chat_actions.now_utc", lambda: confirmed_at + timedelta(minutes=5))
+    monkeypatch.setattr("loopx.chat.actions.now_utc", lambda: confirmed_at + timedelta(minutes=5))
     reopened = ChatActionService(store=ChatActionStore(runtime / "chat" / "actions"),
                                  registry_path=registry)
     recovered = reopened.apply(proposal_id)["proposal"]
@@ -497,7 +497,7 @@ def test_monitor_replay_preserves_scope_only_edit_at_same_revision(confirmation,
 
 @contextmanager
 def _chat_http_server(service: ChatActionService):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False

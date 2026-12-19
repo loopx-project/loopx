@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 import threading
 
-from ...chat_store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES, scheduled_task_completion_request
+from ...chat.store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES, scheduled_task_completion_request
 
 STEWARD_MAX_CONCURRENT_LANES_DEFAULT = 12
 STEWARD_FAST_LANE_RESERVED_DEFAULT = 4

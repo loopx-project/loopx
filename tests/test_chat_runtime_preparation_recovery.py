@@ -10,8 +10,8 @@ from test_lark_private_conversations import connect
 from test_manager_preparation_recovery import advance_recovery_clock
 from test_native_steward_private import steward, finish  # noqa: F401
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_store import _read_json
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.store import _read_json
 
 
 @pytest.mark.parametrize("prior_dispatch", [None, "native-id", "started"])
@@ -19,9 +19,9 @@ def test_restart_adopts_claimed_unstarted_queue_without_duplicate_dispatch(tmp_p
     import queue
     import threading
     from types import SimpleNamespace
-    from loopx.chat_agent import CodexChatAgentSession
-    from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.agent import CodexChatAgentSession
+    from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
+    from loopx.chat.store import ChatSessionStore
 
     store, sid, original_runtime = session_runtime(tmp_path)
     original_runtime.close()
@@ -316,7 +316,7 @@ def test_antigravity_preparation_waits_while_model_catalog_unready_without_spend
 def test_pending_delivery_paths_orders_deferred_recovery_chronologically(
     steward, monkeypatch,  # noqa: F811
 ):
-    from loopx.chat_store import _atomic_write_json
+    from loopx.chat.store import _atomic_write_json
 
     _store, _runtime, _provider, transport, binding, _capture, _workspace = steward
     transport.bindings.configure(
@@ -360,7 +360,7 @@ def test_pending_delivery_paths_orders_deferred_recovery_chronologically(
 def test_pending_delivery_paths_orders_mixed_clocks_fallback_and_untimed(
     steward, monkeypatch,  # noqa: F811
 ):
-    from loopx.chat_store import _atomic_write_json
+    from loopx.chat.store import _atomic_write_json
 
     _store, _runtime, _provider, transport, binding, _capture, _workspace = steward
     transport.bindings.configure(

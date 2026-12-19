@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 ROOT = Path(__file__).resolve().parents[5]
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT)]

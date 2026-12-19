@@ -15,7 +15,7 @@ from loopx.capabilities.native_chat import (
     steward_turn_common,
 )
 from loopx.chat.monitor_actions import ChatMonitorActionMixin
-from loopx.chat_actions import ProtectedActionGate
+from loopx.chat.actions import ProtectedActionGate
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected
 
 
@@ -1746,10 +1746,10 @@ def test_http_run_now_scoped_compensation_for_file_and_sqlite(
     from threading import Thread
 
     from canonical_authority_fixture import isolate_sqlite_runtime
-    from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
+    from loopx.chat.actions import ChatActionService
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.runtime.time import now_utc, parse_timestamp
     from loopx.control_plane.todos.list_readback import list_goal_todos
     from loopx.control_plane.todos.mutation_api import update_goal_todo

@@ -13,7 +13,6 @@ from typing import Any
 
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_file_lock
-from ...hosts.errors import CodexChatAgentError
 from ..effect_runtime import EffectRuntimeConflict
 from ..quota.spend_commit import QuotaRunIndexConflict
 from ..effect_program import (
@@ -86,8 +85,7 @@ from .host_binding import (
 from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
-    chat_agent_error_host_observation,
-    classify_host_runner_exception,
+    host_runner_exception_observation,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
 )
@@ -702,16 +700,8 @@ def _run_host_runner(
         }
     except FirstPartyHostRuntimeRejected:
         raise
-    except CodexChatAgentError as exc:  # typed by the adapter; its text stays behind this boundary
-        return chat_agent_error_host_observation(exc, exc.error_code)
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
-        reason, failure_kind = classify_host_runner_exception(exc)
-        return {
-            "ok": False,
-            "reason": reason,
-            "returncode": None,
-            "failure_kind": failure_kind,
-        }
+        return host_runner_exception_observation(exc)
     if not isinstance(value, dict):
         return {"ok": False, "reason": "built-in host result must be one JSON object"}
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(

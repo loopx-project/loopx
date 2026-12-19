@@ -1466,10 +1466,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         WORKSPACE_DISTRIBUTION,
         (
             "loopx.chat",
-            "loopx.chat_manager",
-            "loopx.chat_runtime",
             "loopx.chat_server",
-            "loopx.chat_store",
             "loopx.dashboard_launcher",
             "loopx.cli_commands.support_control",
             "loopx.cli_commands.support_control_chat",
@@ -1490,9 +1487,16 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         ),
         builtin_cli_present=builtin_cli_present,
         resources=(
+            "loopx/chat/actions.py",
+            "loopx/chat/agent.py",
             "loopx/chat/endpoints.py",
             "loopx/chat/lark_api.py",
             "loopx/chat/loopx_mode.py",
+            "loopx/chat/manager.py",
+            "loopx/chat/runtime.py",
+            "loopx/chat/server.py",
+            "loopx/chat/session_open.py",
+            "loopx/chat/store.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
         ),
     )

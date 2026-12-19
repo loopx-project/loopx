@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import (
     EffectRuntimePermanentIOError,
     EffectRuntimeStartupError,
@@ -156,7 +156,7 @@ def test_chat_readiness_reports_bound_scan_roots_file_and_discovers_added_projec
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from loopx.chat_server import serve_chat
+    from loopx.chat.server import serve_chat
 
     assets_dir = tmp_path / "assets"
     assets_dir.mkdir()
@@ -238,7 +238,7 @@ def test_macos_launchagent_scan_roots_file_recovery_and_real_chat_preview(
         pytest.skip("macOS LaunchAgent script test requires POSIX shell")
 
     from loopx.chat.action_normalization import WorkspaceNotGranted
-    from loopx.chat_server import serve_chat
+    from loopx.chat.server import serve_chat
 
     repo_root = Path(__file__).resolve().parents[1]
     script = repo_root / "scripts" / "macos-dashboard-launchagent.sh"
@@ -457,7 +457,7 @@ def test_macos_launchagent_scan_roots_file_recovery_and_real_chat_preview(
 
 def test_chat_keeps_its_startup_identity_after_package_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
     current = {"schema_version": "loopx_runtime_identity_v1", "package_fingerprint": "sha256:original"}
-    monkeypatch.setattr("loopx.chat_server.release_runtime_identity", lambda: dict(current))
+    monkeypatch.setattr("loopx.chat.server.release_runtime_identity", lambda: dict(current))
     server, thread = _start_server()
     try:
         current["package_fingerprint"] = "sha256:replacement"
