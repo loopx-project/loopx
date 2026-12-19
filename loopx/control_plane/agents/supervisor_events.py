@@ -41,7 +41,7 @@ def supervisor_event_log_path(runtime_root: Path, goal_id: str) -> Path:
     # Supervisor events share the same goal-scoped storage boundary as rollout
     # events; validate before constructing a path so CLI reads and writes cannot
     # escape the runtime goals directory.
-    from ...history import validate_goal_id_path_segment
+    from ...paths import validate_goal_id_path_segment
 
     safe_goal_id = validate_goal_id_path_segment(goal_id)
     return runtime_root.expanduser() / "goals" / safe_goal_id / SUPERVISOR_EVENT_LOG_NAME

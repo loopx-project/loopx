@@ -6,8 +6,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..agent_registry import load_goal_from_registry, require_registered_agent_id
-from ..control_plane.agents.execution_facts import collect_agent_execution_facts
-from ..control_plane.agents.management_projection import build_agent_management_projection
 from ..control_plane.agents.supervisor import (
     build_supervisor_observation_packet,
     build_supervisor_prompt,
@@ -15,24 +13,15 @@ from ..control_plane.agents.supervisor import (
     render_supervisor_observation_markdown,
     render_supervisor_prompt_markdown,
 )
-from ..control_plane.agents.supervisor_events import (
-    load_supervisor_event_projection,
-    record_supervisor_proposal,
-    record_supervisor_receipt,
-    render_supervisor_event_markdown,
-    supervisor_event_log_path,
-)
-from ..control_plane.runtime.agent_evidence_history import (
-    build_agent_scoped_evidence_log,
-    goal_history_runs,
-)
-from ..history import collect_history, load_registry
 from ..paths import resolve_runtime_root, validate_goal_id_path_segment
-from ..rollout_event_log import load_rollout_events, rollout_event_log_path
-from ..status import collect_status
 from .support_control_registry import (
     fallback_global_registry,
     resolve_heartbeat_active_state,
+)
+from .support_control_supervisor_registration import (
+    AddFormat,
+    SUPERVISOR_CONTROL_COMMANDS,
+    register_supervisor_control_commands,
 )
 
 
@@ -41,14 +30,22 @@ PrintPayload = Callable[
     None,
 ]
 FormatSelector = Callable[..., str]
-AddFormat = Callable[[argparse.ArgumentParser], None]
-
-SUPERVISOR_CONTROL_COMMANDS = {
-    "supervisor-event",
-    "supervisor-observe",
-    "supervisor-prompt",
-}
 MAX_SUPERVISOR_PROJECTION_PAGES = 64
+
+
+def collect_agent_execution_facts(
+    *,
+    runtime_root: Path,
+    status_payload: dict[str, object],
+) -> dict[str, object] | None:
+    from ..control_plane.agents.execution_facts import (
+        collect_agent_execution_facts as _collect_agent_execution_facts,
+    )
+
+    return _collect_agent_execution_facts(
+        runtime_root=runtime_root,
+        status_payload=status_payload,
+    )
 
 
 def _hydrate_supervised_agent_projection(
@@ -85,6 +82,10 @@ def _hydrate_supervised_agent_projection(
     }
     if target_ids.issubset(initial_seen):
         return status_payload
+    from ..control_plane.agents.management_projection import (
+        build_agent_management_projection,
+    )
+
     execution_facts = collect_agent_execution_facts(
         runtime_root=runtime_root,
         status_payload=status_payload,
@@ -126,84 +127,6 @@ def _hydrate_supervised_agent_projection(
     updated_status = dict(status_payload)
     updated_status["agent_management_projection"] = updated_projection
     return updated_status
-
-
-def register_supervisor_control_commands(
-    subparsers: argparse._SubParsersAction,
-    add_subcommand_format: AddFormat,
-) -> None:
-    prompt_parser = subparsers.add_parser(
-        "supervisor-prompt",
-        help="Generate the dedicated prompt for an opt-in proposal-only peer supervisor.",
-    )
-    add_subcommand_format(prompt_parser)
-    prompt_parser.add_argument("--goal-id", required=True, help="Stable LoopX goal id.")
-    prompt_parser.add_argument(
-        "--agent-id",
-        required=True,
-        help="Registered peer configured as coordination.supervisor.agent_id.",
-    )
-    prompt_parser.add_argument(
-        "--active-state",
-        help="Active goal state file. Defaults to the registry goal state_file.",
-    )
-    prompt_parser.add_argument(
-        "--cli-bin",
-        default="loopx",
-        help="Command name embedded in generated observation commands.",
-    )
-
-    observe_parser = subparsers.add_parser(
-        "supervisor-observe",
-        help="Build one read-only supervisor packet over peer status and evidence.",
-    )
-    add_subcommand_format(observe_parser)
-    observe_parser.add_argument("--goal-id", required=True, help="Stable LoopX goal id.")
-    observe_parser.add_argument(
-        "--agent-id",
-        required=True,
-        help="Registered peer configured as coordination.supervisor.agent_id.",
-    )
-    observe_parser.add_argument(
-        "--peer-offset",
-        type=int,
-        default=0,
-        help="Zero-based offset into the ranked supervised peer list for bounded pagination.",
-    )
-    observe_parser.add_argument(
-        "--peer-order-digest",
-        default=None,
-        help="Ranked peer-order digest from page 0 required when paginating with --peer-offset > 0.",
-    )
-
-    event_parser = subparsers.add_parser(
-        "supervisor-event",
-        help="Preview, append, or read durable supervisor proposals and host receipts.",
-    )
-    add_subcommand_format(event_parser)
-    event_parser.add_argument(
-        "supervisor_event_action",
-        choices=("propose", "receipt", "list"),
-    )
-    event_parser.add_argument("--goal-id", required=True)
-    event_parser.add_argument(
-        "--agent-id",
-        required=True,
-        help="Registered peer configured as coordination.supervisor.agent_id.",
-    )
-    event_parser.add_argument(
-        "--decision-json",
-        help="Local JSON object for `propose`; its path is never recorded.",
-    )
-    event_parser.add_argument(
-        "--receipt-json",
-        help="Local JSON object for `receipt`; its path is never recorded.",
-    )
-    event_parser.add_argument(
-        "--execute",
-        action="store_true",
-        help="Append the validated event. Omit for a no-write preview.",
-    )
 
 
 def _configured_supervisor(
@@ -295,6 +218,8 @@ def handle_supervisor_control_command(
             goal_id=goal_id,
             agent_id=args.agent_id,
         )
+        from ..control_plane.projects.registry_codec import load_registry
+
         registry = load_registry(agent_registry_path)
         runtime_root = resolve_runtime_root(
             registry,
@@ -302,6 +227,14 @@ def handle_supervisor_control_command(
             registry_path=agent_registry_path,
         )
         if args.command == "supervisor-observe":
+            from ..control_plane.runtime.agent_evidence_history import (
+                build_agent_scoped_evidence_log,
+                goal_history_runs,
+            )
+            from ..history import collect_history
+            from ..rollout_event_log import load_rollout_events, rollout_event_log_path
+            from ..status import collect_status
+
             status_payload = collect_status(
                 registry_path=agent_registry_path,
                 runtime_root_override=str(runtime_root),
@@ -367,6 +300,14 @@ def handle_supervisor_control_command(
                 payload["warnings"] = warnings
             renderer = render_supervisor_observation_markdown
         else:
+            from ..control_plane.agents.supervisor_events import (
+                load_supervisor_event_projection,
+                record_supervisor_proposal,
+                record_supervisor_receipt,
+                render_supervisor_event_markdown,
+                supervisor_event_log_path,
+            )
+
             log_path = supervisor_event_log_path(runtime_root, goal_id)
             if args.supervisor_event_action == "list":
                 if args.execute or args.decision_json or args.receipt_json:
@@ -405,10 +346,12 @@ def handle_supervisor_control_command(
         }
         if args.command == "supervisor-observe":
             payload["schema_version"] = "supervisor_observation_v0"
-        renderer = (
-            render_supervisor_observation_markdown
-            if args.command == "supervisor-observe"
-            else render_supervisor_event_markdown
-        )
+            renderer = render_supervisor_observation_markdown
+        else:
+            from ..control_plane.agents.supervisor_events import (
+                render_supervisor_event_markdown,
+            )
+
+            renderer = render_supervisor_event_markdown
     print_payload(payload, output_format(args), renderer)
     return 0 if payload.get("ok") else 1

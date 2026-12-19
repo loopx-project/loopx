@@ -51,9 +51,8 @@ from .support_control_promotion import (
     register_promotion_control_commands,
 )
 from .support_control_registry import explicit_global_registry
-from .support_control_supervisor import (
+from .support_control_supervisor_registration import (
     SUPERVISOR_CONTROL_COMMANDS,
-    handle_supervisor_control_command,
     register_supervisor_control_commands,
 )
 from .support_control_update import (
@@ -549,15 +548,18 @@ def handle_support_control_command(
             global_registry_resolver=explicit_global_registry,
         )
 
-    supervisor_result = handle_supervisor_control_command(
-        args,
-        registry_path=registry_path,
-        registry_was_supplied=registry_was_supplied,
-        print_payload=print_payload,
-        output_format=output_format,
-    )
-    if supervisor_result is not None:
-        return supervisor_result
+    if args.command in SUPERVISOR_CONTROL_COMMANDS:
+        from .support_control_supervisor import handle_supervisor_control_command
+
+        supervisor_result = handle_supervisor_control_command(
+            args,
+            registry_path=registry_path,
+            registry_was_supplied=registry_was_supplied,
+            print_payload=print_payload,
+            output_format=output_format,
+        )
+        if supervisor_result is not None:
+            return supervisor_result
 
     promotion_result = handle_promotion_control_command(
         args,

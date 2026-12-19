@@ -73,6 +73,9 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
     "performance-diagnosis",
     "heartbeat-prompt",
     "heartbeat-prequota",
+    "supervisor-event",
+    "supervisor-observe",
+    "supervisor-prompt",
     "goal-acceptance",
     "goal-lifecycle",
     "host-mode-plan",
@@ -714,6 +717,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .cli_commands.support_control_heartbeat_registration import register_heartbeat_control_commands
 
         register_heartbeat_control_commands(subparsers, add_subcommand_format)
+    elif command in {"supervisor-event", "supervisor-observe", "supervisor-prompt"}:
+        from .cli_commands.support_control_supervisor_registration import register_supervisor_control_commands
+
+        register_supervisor_control_commands(subparsers, add_subcommand_format)
     elif command == "goal-acceptance":
         from .cli_commands.goal_acceptance import register_goal_acceptance_command
 
@@ -1289,6 +1296,16 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             args, registry_path=registry_path,
             registry_was_supplied=user_supplied_registry(raw_argv),
             output_format=output_format, print_payload=print_payload,
+        )
+    elif args.command in {"supervisor-event", "supervisor-observe", "supervisor-prompt"}:
+        from .cli_commands.support_control_supervisor import handle_supervisor_control_command
+
+        result = handle_supervisor_control_command(
+            args,
+            registry_path=registry_path,
+            registry_was_supplied=user_supplied_registry(raw_argv),
+            print_payload=print_payload,
+            output_format=output_format,
         )
     elif args.command == "machine-config":
         from .capabilities.machine_configuration.cli import handle_machine_configuration_command
