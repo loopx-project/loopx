@@ -206,6 +206,7 @@ export function OriginalConversationComposer({
   }, []);
 
   useEffect(() => {
+    preparedImageKey.current = null;
     try {
       const raw = sessionStorage.getItem(storageKey);
       if (raw) {

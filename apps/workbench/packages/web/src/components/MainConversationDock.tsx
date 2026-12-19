@@ -311,9 +311,7 @@ export function MainConversationDock({
     if (target.kind === 'thread') return () => onOpenThread(target.threadId);
     if (target.kind === 'host_subagent') {
       if (target.conversationId) return onOpenSubagent ? () => onOpenSubagent(entry) : () => handleOpenCardThread(target.threadId);
-      // Peek-enabled surfaces can still follow the parent while the child conversation is pending.
-      // Legacy surfaces without subagent navigation keep an unresolved row static.
-      return onOpenSubagent ? () => handleOpenCardThread(target.threadId) : undefined;
+      return () => handleOpenCardThread(target.threadId);
     }
     if (target.kind === 'steward') return openSteward ? () => openSteward(target.goalId) : undefined;
     if (target.kind === 'overview') return onOpenOverview ?? (onOpenGoal ? () => onOpenGoal(target.goalId) : undefined);
