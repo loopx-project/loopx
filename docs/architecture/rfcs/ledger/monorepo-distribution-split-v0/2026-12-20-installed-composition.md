@@ -58,6 +58,21 @@ The reused Chat bundle's complete source-input contract matched the candidate.
 Local CLI, storage, validators and Node runtimes were real; model responses
 were synthetic. No rendered App journey was qualified by these checks.
 
+The documented separate-environment switch additionally passes four File/SQLite
+cases. The ordinary 2.4.3 wheel at `dab065db84f258aedd70800badd614f3530b5e21`
+authors the task; either that environment or the fixed split combination executes
+and independently validates it. After quiescing each execution owner, split
+adoption, rollback to the original environment and split readoption retain the
+same done Todo and Turn, one host invocation and one quota settlement. Registry,
+journal, result, invocation record and run-index bytes remain unchanged on replay.
+Both installations pass deep installation Doctor; all 6,561 ordinary and 6,564
+split runtime payloads match their wheels. This covers same-release local
+installation switching, not cross-version schemas, in-place replacement or public
+release upgrades. The first case passed before the unchanged 2 GiB preparation
+gate stopped continuation; after verified archival and cleanup, only the three
+outstanding cases ran and passed. Preserve the initial interruptions. Hosts are
+deterministic fixtures, with no model service or active user state involved.
+
 ## Workspace request and result boundary
 
 The same fixed wheels additionally passed four installed File/SQLite cases

@@ -49,6 +49,16 @@ registry/runtime 覆盖，保留隔离 HOME 和项目状态后，剩余六项通
 复用 Chat bundle 的完整源码输入合同与候选一致。本地 CLI、存储、校验器及
 Node 运行时均为真实执行，模型响应为合成数据；这些检查未验证渲染后的 App 旅程。
 
+按文档使用独立环境切换，另通过四项 File/SQLite 用例。普通 2.4.3 wheel
+（`dab065db84f258aedd70800badd614f3530b5e21`）创建任务，再由原环境或固定拆分
+组合执行并独立校验。每次切换前停止原执行 owner；拆分包接管、回滚原环境、再次
+接管后，均保留同一 done Todo 与 Turn，host 仅执行一次、额度仅结算一次。重放后
+registry、journal、产物、调用记录与 run index 字节不变。两套安装均通过深度安装
+Doctor；普通包的 6,561 个与拆分包的 6,564 个运行时文件均匹配各自 wheel。
+本项只验证同一发行版本的本地安装切换，不代表跨版本 schema、原地替换或公开发行
+升级。首项通过后，原 2 GiB 准备门槛阻止继续；经核验归档和清理后，只运行剩余
+三项并通过，首次中断保留。Host 为确定性夹具，未调用模型服务或访问用户活跃状态。
+
 ## Workspace 请求与结果边界
 
 相同固定 wheel 还通过了 `tests/test_core_workspace_distribution.py` 中的
