@@ -1052,6 +1052,9 @@ assert main([
 assert "loopx.cli" not in sys.modules
 assert "loopx.extensions.capability_admission" not in sys.modules
 assert "loopx.history" not in sys.modules
+assert "loopx.capabilities.repository_change_window.git_hook" not in sys.modules
+assert "loopx.capabilities.repository_change_window.interaction_hook" not in sys.modules
+assert "loopx.control_plane.capability_hooks" not in sys.modules
 """
     before = {str(p): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     result = run_isolated_script(script, environment={"PATH": str(tmp_path / "no-node")})
