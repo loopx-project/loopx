@@ -201,15 +201,34 @@ These deterministic CLI cases use no model. They qualify this bounded Core
 entry on three Python versions, not every supported platform, native host,
 in-place upgrade, cold source build or complete R1/M3 installation.
 
+## Cold source-archive installation retry
+
+On `main@fb630e2b91820b86a717e36ad848a4975fa5278b`, the unchanged
+`codex-cli-packaged-install-smoke.py` passes through Canary in 109.407 seconds
+with the original 120-second per-check budget, isolated HOME and empty npm
+caches. The 2 GiB disk guard remains in place; minimum free space was
+2,642,276,352 bytes. The installer, Chat builder, smoke and dashboard manifests
+are byte-identical to the six corresponding inputs at the recorded failed
+`2f1bd6dc43` revision. No product fix or timeout increase was made.
+
+The smoke builds Chat from a local source archive, installs it and checks
+Doctor, release identity, workflow skills and executable readback. A separate
+empty-cache dashboard dependency preparation passed in 44.859 seconds; its
+slowest package was the platform-specific Lightning CSS binary. These are
+single-run observations, not a latency guarantee or a retrospective cause for
+every timeout. The archive is local, Desktop installation is disabled and the
+fixture omits Workbench: public source downloads, the full desktop build and
+cross-version upgrades retain their separate acceptance.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
 and TypeScript transaction payoff remain separately qualified. Real-model
 Session continuity, full App/IM correction/pause/resume/return journeys and
-public split prerelease installation remain open. A prior cold source-install
-probe exceeded its unchanged budget while fetching a platform dependency;
-it is not a successful cold-install result. The bounded Core dependency install
-above and the earlier offline installations do not replace that evidence.
+public split prerelease installation remain open. The prior cold source-install
+timeout remains a failed historical result; the later source-archive retry
+qualifies only its explicitly named installation path. The bounded Core
+dependency install and earlier offline installations retain their own scopes.
 No merge, release, new default or normative acceptance
 change is claimed.
 
