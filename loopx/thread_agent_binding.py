@@ -24,6 +24,7 @@ HOST_THREAD_ID_ENV: dict[str, str] = {
     "antigravity-app": "ANTIGRAVITY_CONVERSATION_ID",
     "agy": "ANTIGRAVITY_CONVERSATION_ID",
     "kiro-cli": "KIRO_SESSION_ID",
+    "pi": "PI_SESSION_ID",
 }
 
 
