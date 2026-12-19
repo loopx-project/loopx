@@ -6,6 +6,7 @@ import argparse
 import logging
 import sys
 from collections.abc import Callable, Mapping
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +27,6 @@ from ..control_plane.turn_driver.native_context_profile import (
     ANTIGRAVITY_CONTEXT_PAGE_OUTPUT_BYTES,
     native_context_page_budget,
 )
-from .context_delivery_retention import maybe_prune_context_delivery_root
 from .quota_capture import (
     bind_capture_selection_transport,
     budgeted_settlement_result,
@@ -55,6 +55,25 @@ PrintPayload = Callable[
 ]
 
 _LOG = logging.getLogger(__name__)
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "maybe_prune_context_delivery_root": (
+        "loopx.cli_commands.context_delivery_retention",
+        "maybe_prune_context_delivery_root",
+    ),
+}
+
+
+def __getattr__(name: str) -> Any:
+    owner = _LAZY_EXPORTS.get(name)
+    if owner is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(owner[0]), owner[1])
+    globals()[name] = value
+    return value
+
+
+def _export(name: str) -> Any:
+    return getattr(sys.modules[__name__], name)
 
 
 def _prune_ephemeral_context_delivery(
@@ -86,7 +105,9 @@ def _prune_ephemeral_context_delivery(
             if capture_directory is not None and capture_parent == managed_root
             else frozenset()
         )
-        maybe_prune_context_delivery_root(
+        if "maybe_prune_context_delivery_root" not in globals() and not managed_root.is_dir():
+            return
+        _export("maybe_prune_context_delivery_root")(
             managed_root,
             runtime_root=resolved_runtime,
             protected_names=protected,

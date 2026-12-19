@@ -8,8 +8,10 @@ import logging
 import os
 import socket
 import stat
+import sys
 import tempfile
 from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +37,6 @@ from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES, NATIVE_CONTEXT_PAGE_BYTES, context_delivery_for_arguments,
     native_context_page_budget as native_context_page_budget,
 )
-from .context_delivery_retention import (
-    maybe_prune_context_delivery_root,
-    protected_context_delivery_names,
-)
 from .quota_context_reader import (
     budgeted_ready_opening,
     _capture_selection_transport_template,
@@ -53,6 +51,49 @@ from .quota_context_reader import (
 
 MAX_INLINE_WORK_RESPONSE_BYTES = 9000
 _LOG = logging.getLogger(__name__)
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "maybe_prune_context_delivery_root": (
+        "loopx.cli_commands.context_delivery_retention",
+        "maybe_prune_context_delivery_root",
+    ),
+    "protected_context_delivery_names": (
+        "loopx.cli_commands.context_delivery_retention",
+        "protected_context_delivery_names",
+    ),
+    "handle_native_context_command": (
+        "loopx.cli_commands.quota_native_context",
+        "handle_native_context_command",
+    ),
+    "handle_replan_view": (
+        "loopx.cli_commands.quota_native_context",
+        "handle_replan_view",
+    ),
+    "project_saved_context_capture": (
+        "loopx.cli_commands.quota_native_context",
+        "project_saved_context_capture",
+    ),
+    "read_replan_view": (
+        "loopx.cli_commands.quota_native_context",
+        "read_replan_view",
+    ),
+}
+
+
+def __getattr__(name: str) -> Any:
+    owner = _LAZY_EXPORTS.get(name)
+    if owner is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(owner[0]), owner[1])
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
+
+def _export(name: str) -> Any:
+    return getattr(sys.modules[__name__], name)
 
 
 def native_context_activation(args: argparse.Namespace) -> dict[str, Any]:
@@ -538,10 +579,10 @@ def _progressive_context_capture_view_with_initial_reference(
     if directory is None:
         root = Path(_private_transport_root(runtime_root))
         try:
-            maybe_prune_context_delivery_root(
+            _export("maybe_prune_context_delivery_root")(
                 root,
                 runtime_root=runtime_root.expanduser().resolve(),
-                protected_names=lambda: protected_context_delivery_names(
+                protected_names=lambda: _export("protected_context_delivery_names")(
                     root,
                     captured_decision,
                     getattr(args, "capture_file", None),
@@ -820,10 +861,10 @@ def budgeted_settlement_result(
                 or metadata.st_mode & 0o077):
             raise ValueError("result capture requires a private physical directory owned by this user")
         try:
-            maybe_prune_context_delivery_root(
+            _export("maybe_prune_context_delivery_root")(
                 root,
                 runtime_root=resolved_runtime,
-                protected_names=lambda: protected_context_delivery_names(root, payload),
+                protected_names=lambda: _export("protected_context_delivery_names")(root, payload),
             )
         except Exception as exc:  # noqa: BLE001 - best-effort pre-allocation pruning is non-blocking.
             _LOG.debug(
@@ -943,9 +984,3 @@ def handoff_decision(directory: Path | None, socket_path: str | None,
         return {}, capture_sha256
 
 
-from .quota_native_context import (  # noqa: E402
-    handle_native_context_command as handle_native_context_command,
-    handle_replan_view as handle_replan_view,
-    project_saved_context_capture as project_saved_context_capture,
-    read_replan_view as read_replan_view,
-)

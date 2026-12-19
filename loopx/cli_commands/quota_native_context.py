@@ -11,6 +11,7 @@ import tempfile
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +23,6 @@ from ..control_plane.effect_runtime import (
 from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
     QuotaDecisionTransportError,
-)
-from ..control_plane.turn_driver.codex_execution_preparation import (
-    NativeRecoveryLeaseUnavailable,
-    guard_native_recovery_publication,
-    require_native_recovery_lease,
 )
 from ..control_plane.turn_driver.decision_capture import (
     CONTEXT_CAPTURE_NAVIGATION_GUIDANCE,
@@ -54,6 +50,22 @@ from .quota_context_reader import (
 )
 
 _LOG = logging.getLogger(__name__)
+_LAZY_RECOVERY_EXPORTS = frozenset({
+    "NativeRecoveryLeaseUnavailable",
+    "guard_native_recovery_publication",
+    "require_native_recovery_lease",
+})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_RECOVERY_EXPORTS:
+        value = getattr(
+            import_module("loopx.control_plane.turn_driver.codex_execution_preparation"),
+            name,
+        )
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _saved_context_transport_failure(
@@ -160,6 +172,7 @@ def project_saved_context_capture(
     version = payload.get("schema_version")
     complete = version == COMPLETE_TURN_DECISION_VERSION
     publication_guard: Callable[[], AbstractContextManager[None]] = nullcontext
+    recovery_lease_unavailable: tuple[type[BaseException], ...] = ()
 
     def authority_refusal(error: Exception) -> dict[str, Any]:
         return _saved_context_transport_failure(error, args=args, receipt=receipt,
@@ -181,9 +194,15 @@ def project_saved_context_capture(
             recovery=full_reference, reader_argv=reader_argv, source_unverified=True)
 
     if prepared_claim is not None:
+        from ..control_plane.turn_driver.codex_execution_preparation import (
+            NativeRecoveryLeaseUnavailable,
+            guard_native_recovery_publication,
+            require_native_recovery_lease,
+        )
         from ..history import load_registry
         from ..paths import resolve_runtime_root
 
+        recovery_lease_unavailable = (NativeRecoveryLeaseUnavailable,)
         try:
             if not complete or registry_path is None:
                 raise ValueError("Native readiness recovery requires a bound complete Turn.")
@@ -241,7 +260,7 @@ def project_saved_context_capture(
                 if delivery_proof is not None and isinstance(navigation, dict):
                     delivery_proof["captured_payload"] = payload
                 return navigation
-        except NativeRecoveryLeaseUnavailable as exc:
+        except recovery_lease_unavailable as exc:
             return authority_refusal(exc)
         except (QuotaDecisionTransportError, OSError, ValueError, EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
             if complete:
@@ -368,7 +387,7 @@ def project_saved_context_capture(
         mode, target = native_view["mode"], native_view.get("target")
         initial_reference = native_view.get("first_read_reference")
         native_view = model_context_reference(native_view, reader_argv=reader_argv)
-    except NativeRecoveryLeaseUnavailable as exc:
+    except recovery_lease_unavailable as exc:
         return authority_refusal(exc)
     except (EffectRuntimeRemoteError, EffectRuntimeStartupError) as exc:
         if not complete:
@@ -404,7 +423,7 @@ def project_saved_context_capture(
             if delivery_proof is not None and isinstance(navigation, dict):
                 delivery_proof["captured_payload"] = payload
             return navigation
-    except NativeRecoveryLeaseUnavailable as exc:
+    except recovery_lease_unavailable as exc:
         return authority_refusal(exc)
 
 

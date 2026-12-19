@@ -18,7 +18,6 @@ from ..control_plane.quota.error_codes import (
     QuotaCommandValidationError,
 )
 from ..usage_goal import observe_quota_result as observe_quota_result  # noqa: PLC0414
-from .quota_capture import handle_native_context_command, prepare_quota_capture
 from .quota_presentation import (
     _project_quota_cli_payload as _project_quota_cli_payload,
     _quota_renderer as _quota_renderer,
@@ -79,6 +78,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
             "load_requested_quota_action_selection",
             "inline_action_selection_reentry_args",
             "reconcile_requested_quota_action_selection",
+        ),
+        "loopx.cli_commands.quota_capture": ("prepare_quota_capture",),
+        "loopx.cli_commands.quota_native_context": (
+            "handle_native_context_command",
         ),
         "loopx.cli_commands.quota_context": (
             "prepare_quota_command_context",
@@ -456,7 +459,7 @@ def handle_quota_command(
             runtime_root_arg=runtime_root_arg,
             print_payload=print_payload,
         )
-    native_result = handle_native_context_command(
+    native_result = _export("handle_native_context_command")(
         args,
         print_payload=print_payload,
         registry_path=registry_path,
@@ -547,7 +550,7 @@ def _execute_quota_command(
     reentry: tuple[argparse.Namespace, str | None] | None = None
     should_run_state: ShouldRunExecutionState | None = None
     try:
-        capture_directory = prepare_quota_capture(args, capture_directory)
+        capture_directory = _export("prepare_quota_capture")(args, capture_directory)
         goal_ref, turn_start_hook_dispatch, context = (
             _prepare_quota_command_execution(
                 args,
