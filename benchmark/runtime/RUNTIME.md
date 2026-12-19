@@ -295,7 +295,9 @@ home or exporting sessions. Changing arms or restoring an older config without
 the digest requires a separate trial with the matching runner revision.
 The worker also binds the session export directory to the resolved home
 path before launch. A different home or an existing unowned session archive
-blocks launch and leaves trial usage unverified. Reusing both paths for
+blocks launch and leaves trial usage unverified. A budget-only wake reads
+the existing binding and sealed settings before attributing archived usage.
+Missing or mismatched settings leave usage unverified without starting a worker. Reusing both paths for
 another run of the same treatment remains indistinguishable from a retry.
 
 Resume never falls back to a new conversation when a binding is corrupt, the

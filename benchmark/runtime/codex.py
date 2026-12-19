@@ -1124,6 +1124,7 @@ def prepare_codex_home(
     api_key: str,
     wire_api: str,
     skills: Path | None,
+    verify_only: bool = False,
     web_search: str = "disabled",
     model_catalog: Path | None = None,
     model_catalog_destination: Path | None = None,
@@ -1153,9 +1154,9 @@ def prepare_codex_home(
     """
     if not model or not effort:
         raise ValueError("model and effort are required")
-    if base_url and not api_key:
+    if not verify_only and base_url and not api_key:
         raise ValueError("custom provider requires OPENAI_API_KEY")
-    if not base_url and not (home / "auth.json").is_file():
+    if not verify_only and not base_url and not (home / "auth.json").is_file():
         raise ValueError("provide a gateway and API key, or stage CODEX_AUTH_JSON_PATH")
     settings = codex_settings(
         execution=execution, workspace=workspace, model=model, effort=effort,
@@ -1166,9 +1167,9 @@ def prepare_codex_home(
         explicit_frontier_allowlist=explicit_frontier_allowlist,
         env=env,
     )
-    home.mkdir(parents=True, exist_ok=True)
     config = home / "config.toml"
-    if not config.exists():
+    if not verify_only and not config.exists():
+        home.mkdir(parents=True, exist_ok=True)
         if any((home / name).exists() for name in ("sessions", "archived_sessions", "memories")):
             raise ValueError("Codex history without trial settings; use a new trial")
         # Publish complete bytes once. Concurrent first wakes must compare
@@ -1181,8 +1182,10 @@ def prepare_codex_home(
                 os.link(staged, config)
             except FileExistsError:
                 pass
-    if config.is_symlink() or config.read_bytes() != settings.encode("utf-8"):
+    if config.is_symlink() or not config.is_file() or config.read_bytes() != settings.encode("utf-8"):
         raise ValueError("Codex settings changed within a trial; use a new trial")
+    if verify_only:
+        return
     skills_link = home / "skills"
     if execution.uses_loopx:
         if skills is None or not skills.is_dir():

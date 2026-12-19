@@ -345,7 +345,7 @@ def test_rejected_arm_does_not_export_previous_sessions(tmp_path):
     assert (tmp_path / "logs" / "sessions" / "session-0.jsonl").is_file()
 
 
-@pytest.mark.parametrize("owner", ["same", "other", "missing"])
+@pytest.mark.parametrize("owner", ["same", "other", "missing", "mode", "model", "no_config"])
 def test_budget_stop_checks_existing_session_owner_without_binding(tmp_path, owner):
     env = worker_env(tmp_path)
     assert run_once(env)["ok"]
@@ -356,12 +356,21 @@ def test_budget_stop_checks_existing_session_owner_without_binding(tmp_path, own
         binding.unlink()
     if owner == "other":
         env["LOOPX_CODEX_HOME"] = str(tmp_path / "other-home")
+    if owner == "mode":
+        env.update(LOOPX_EXECUTION_MODE="turn", LOOPX_VALIDATION_COMMAND_JSON='["true"]')
+    if owner == "model":
+        env["MODEL_NAME"] = "other-fixture-model"
+    config = Path(env["LOOPX_CODEX_HOME"]) / "config.toml"
+    if owner == "no_config":
+        config.unlink()
+    sealed = config.read_bytes() if config.exists() else None
     before = binding.read_bytes() if binding.exists() else None
     receipt = run_once(env | {"LOOPX_PHASE_DEADLINE_EPOCH": "1"})
     assert receipt["ok"] and receipt["budget_exhausted"] and not receipt["host_invoked"]
     assert receipt.get("session_log_unverified", False) is (owner != "same")
     assert (binding.read_bytes() if binding.exists() else None) == before
     assert history.read_bytes() == original
+    assert (config.read_bytes() if config.exists() else None) == sealed
 
 
 @pytest.mark.parametrize("existing_owner", [True, False])

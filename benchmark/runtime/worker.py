@@ -858,6 +858,27 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
     pending_path = (
         Path(env.get("LOOPX_RUNTIME_ROOT", str(home))) / "benchmark-pending-turn.json"
     )
+
+    def configure_home(*, verify_only: bool = False) -> None:
+        prepare_codex_home(
+            home,
+            execution=execution,
+            workspace=Path(env["LOOPX_PROJECT"]),
+            model=env["MODEL_NAME"],
+            effort=env["REASONING_EFFORT"],
+            base_url=env.get("OPENAI_BASE_URL", ""),
+            api_key=env.get("OPENAI_API_KEY", ""),
+            wire_api=env.get("CODEX_WIRE_API", "responses"),
+            skills=Path(env["LOOPX_SHARED_SKILLS"]) if execution.uses_loopx and not verify_only else None,
+            web_search=env.get("LOOPX_WEB_SEARCH", "disabled"),
+            model_catalog=(
+                Path(env["LOOPX_MODEL_CATALOG"]) if env.get("LOOPX_MODEL_CATALOG") else None
+            ),
+            claim_ttl_seconds=claim_ttl_seconds_from_env(env),
+            env=env,
+            verify_only=verify_only,
+        )
+
     try:
         from .interruption_recovery import recovery_handoff
         handoff, _ = recovery_handoff(env)
@@ -879,6 +900,11 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                     digest = hashlib.sha256(os.fsencode(home.resolve())).hexdigest()
                     if not _session_log_matches(log_owner, digest):
                         receipt["session_log_unverified"] = True
+                    else:
+                        try:
+                            configure_home(verify_only=True)
+                        except (KeyError, OSError, ValueError):
+                            receipt["session_log_unverified"] = True
                 receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
                 return receipt
             if execution.mode == "heartbeat" or execution.official_stop_hook or codex_controller_worker_preview is not None:
@@ -904,24 +930,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 raise RuntimeError("Another benchmark wake owns the pending Turn")
             if pending_path.exists():
                 recovery = pending_turn(pending_path, turn_id, execution, env=env)
-        claim_ttl_seconds = claim_ttl_seconds_from_env(env)
-        prepare_codex_home(
-            home,
-            execution=execution,
-            workspace=Path(env["LOOPX_PROJECT"]),
-            model=env["MODEL_NAME"],
-            effort=env["REASONING_EFFORT"],
-            base_url=env.get("OPENAI_BASE_URL", ""),
-            api_key=env.get("OPENAI_API_KEY", ""),
-            wire_api=env.get("CODEX_WIRE_API", "responses"),
-            skills=Path(env["LOOPX_SHARED_SKILLS"]) if execution.uses_loopx else None,
-            web_search=env.get("LOOPX_WEB_SEARCH", "disabled"),
-            model_catalog=(
-                Path(env["LOOPX_MODEL_CATALOG"]) if env.get("LOOPX_MODEL_CATALOG") else None
-            ),
-            claim_ttl_seconds=claim_ttl_seconds,
-            env=env,
-        )
+        configure_home()
         _bind_session_log(log_owner, home)
         home_verified = True
         native_hook_args = ()
