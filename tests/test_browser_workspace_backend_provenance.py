@@ -76,6 +76,62 @@ def test_installed_profile_missing_package_cannot_borrow_checkout(bare_python: P
     assert "unexpected backend startup" not in result.stdout
 
 
+@pytest.mark.parametrize("scenario,export", [
+    ("first-goal-home-live", "firstGoalHomeLiveScenario"),
+    ("goal-draft-live", "goalDraftLiveScenario"),
+    ("runtime-readiness-live", "runtimeReadinessLiveScenario"),
+    ("goal-suggestions-live", "goalSuggestionsLiveScenario"),
+    ("since-you-looked-live", "sinceYouLookedLiveScenario"),
+    ("attention-notifications-live", "attentionNotificationsLiveScenario"),
+])
+@pytest.mark.parametrize("installed", [False, True])
+def test_live_scenario_backend_package_origin(
+    bare_python: Path, tmp_path: Path, scenario: str, export: str, installed: bool,
+) -> None:
+    # Exercise each actual caller's command and environment. Substitute only
+    # the backend body with an import probe, avoiding servers and model hosts.
+    probe = tmp_path / "backend probe.py"
+    probe.write_text("import loopx; print(loopx.__file__)\n", encoding="utf-8")
+    runner = """
+import cp from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+import {resolve} from 'node:path';
+const backend = ['first-goal-home-live', 'goal-draft-live'].includes(process.argv[1])
+  ? 'fresh-install' : process.argv[1] === 'runtime-readiness-live'
+    ? 'runtime-readiness' : 'goal-workspace-todo';
+const script = resolve('examples/personal-workspace-browser', `${backend}-backend.py`);
+const probe = process.argv[3];
+const stop = new Error('captured backend');
+let observed;
+cp.spawn = (command, args, options) => {
+  const replaced = args.map(arg => arg === script ? probe
+    : arg.replace(JSON.stringify(script), JSON.stringify(probe)));
+  if (JSON.stringify(args) === JSON.stringify(replaced)) throw new Error('Backend script not found');
+  observed = cp.spawnSync(command, replaced, {...options, stdio:'pipe', encoding:'utf8', timeout:10000});
+  throw stop;
+};
+syncBuiltinESMExports();
+const module = await import(`./examples/personal-workspace-browser/${process.argv[1]}.mjs`);
+try {await module[process.argv[2]].run({});} catch (error) {if (error !== stop) throw error;}
+if (!observed) throw new Error('No backend was launched');
+console.log(JSON.stringify({status:observed.status, stdout:observed.stdout, stderr:observed.stderr}));
+"""
+    env = environment(bare_python, tmp_path, installed=installed)
+    env["PYTHONPATH"] = str(ROOT)
+    result = subprocess.run(
+        [NODE, "--input-type=module", "-e", runner, scenario, export, str(probe)],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(result.stdout)
+    if installed:
+        assert observed["status"] != 0, observed
+        assert "ModuleNotFoundError: No module named 'loopx'" in observed["stderr"]
+    else:
+        assert observed["status"] == 0, observed
+        assert Path(observed["stdout"].strip()).resolve() == ROOT / "loopx/__init__.py"
+
+
 @pytest.mark.parametrize("editable", [False, True])
 def test_installed_profile_package_origin(bare_python: Path, tmp_path: Path, editable: bool) -> None:
     # Minimal import fixture tests the loader, not installed product acceptance.
