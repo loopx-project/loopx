@@ -28,6 +28,7 @@ Node 24.24.0, using isolated local state and offline wheel installation.
 | Installation | Executed evidence | Result |
 | --- | --- | --- |
 | Core only | `tests/extensions/test_ts_extension_runtime.py`, including four probe exports × three explicit refusal forms, successful lifecycle and source invalidation | 15 passed; 6,201 wheel payloads, 24 loaded product modules and both real Node host launches verified from installation. |
+| Core only: process-loss recovery | 16 unchanged cases from `tests/test_core_distribution.py` on File/SQLite: confirmed-result recovery after SIGKILL, renewed/released-lease refusal, missing adapter or invalid artifact refusal, saved-first-Turn retry and interrupted Goal publication | All 16 pass across runs; original identity, independent validation, single settlement and effect-free replay retained. All 6,201 payloads match the fixed wheel; 148 observed installed Python subprocesses use isolated mode. |
 | Core + Workspace | Original `tests/capabilities/test_managed_executor_handoff.py` cases with public cadence CLI setup and isolated File/SQLite state | All 14 cases passed across two runs; no internal cadence setup substitution. All 6,349 installed payloads matched the wheels; product modules and Effect launches used the installation. |
 | Core + Standard | Unmodified `tests/test_core_standard_distribution.py` | 3 passed: both storage backends retain the original task through capability installation/removal and replay; doctor, command discovery, fingerprint and damaged-package refusal remain consistent. |
 | Complete split `loopx` metapackage | The clean split-release assertions from `.github/workflows/package-smoke.yml` | All nine LoopX distributions match 2.4.3; dependency check, deep installation doctor, preset listing and CLI-compat file ownership pass. An unreadable release manifest is rejected without release mutation. All 6,564 installed runtime payloads match their wheels. |
@@ -36,6 +37,13 @@ The handoff suite initially passed 10 cases; four stopped during setup at the
 unchanged 2 GiB free-space gate. After removing verified, reproducible old build
 artifacts, only those four were rerun: 4 passed, 10 deselected. Preserve the
 initial errors; this was not a single uninterrupted 14-case pass.
+The process-loss group first passed 10 cases, then stopped at first-Goal setup:
+the test driver forced a registry outside the selected project. The unchanged
+main Core reproduced that refusal. Removing only test registry/runtime overrides
+while retaining isolated HOME and per-project state allowed the remaining six
+cases to pass; the initial failure is preserved. Actual SIGKILL and File/SQLite
+storage were exercised, with synthetic host output and independent file checks.
+This qualifies deterministic recovery boundaries, not real-model continuity or R1.
 The reused Chat bundle's complete source-input contract matched the candidate.
 Local CLI, storage, validators and Node runtimes were real; model responses
 were synthetic. No rendered App journey was qualified by these checks.

@@ -26,6 +26,7 @@ owner 或状态机。本记录提供集成证据，不代表新增完整事务�
 | 安装组合 | 已执行证据 | 结果 |
 | --- | --- | --- |
 | 仅 Core | `tests/extensions/test_ts_extension_runtime.py`，包含四个探针出口 × 三种明确拒绝形式、成功生命周期和源码失效 | 15 项通过；6,201 个 wheel 文件、24 个已加载产品模块及两次真实 Node host 启动均已核对来自安装。 |
+| 仅 Core：进程丢失恢复 | `tests/test_core_distribution.py` 中 16 项未修改的 File/SQLite 用例：SIGKILL 后恢复已确认结果，租约续期/释放后拒绝，缺失 adapter 或错误产物拒绝，首次 Turn 重试及 Goal 发布中断恢复 | 分批通过全部 16 项，保留原身份、独立验证、单次结算与无副作用重放；6,201 个文件与固定 wheel 一致，观测到的 148 次安装版 Python 子进程均使用隔离模式。 |
 | Core + Workspace | 原 `tests/capabilities/test_managed_executor_handoff.py` 用例，采用公开 cadence CLI 准备步骤与隔离 File/SQLite 状态 | 两轮覆盖全部 14 项并通过，未替换为内部 cadence 准备调用。6,349 个安装文件与 wheel 一致；产品模块及 Effect 启动均使用安装。 |
 | Core + Standard | 未修改的 `tests/test_core_standard_distribution.py` | 3 项通过：两个存储后端在能力包安装、移除和重放后保留原任务；doctor、命令发现、指纹及包损坏拒绝一致。 |
 | 完整拆分 `loopx` 元包 | `.github/workflows/package-smoke.yml` 的干净拆分发行安装断言 | 九个 LoopX 发行包均为 2.4.3；依赖检查、深度安装 doctor、preset 列表和 CLI-compat 文件归属通过。无法读取的发布清单被拒绝，未调用发布变更。6,564 个安装运行时文件均与 wheel 一致。 |
@@ -33,6 +34,11 @@ owner 或状态机。本记录提供集成证据，不代表新增完整事务�
 交接套件首次通过 10 项，另 4 项在准备阶段触发原 2 GiB 磁盘余量门槛。
 清理已验证、可重建的旧构建产物后，仅补跑该 4 项：4 passed、10 deselected。
 保留首次错误记录；这不是单轮无中断的 14 项通过。
+进程丢失组首次通过 10 项，随后在首次 Goal 准备时停止：测试驱动强制指定了
+所选项目之外的 registry。未修改的主干 Core 同样拒绝；仅移除测试的
+registry/runtime 覆盖，保留隔离 HOME 和项目状态后，剩余六项通过，原失败保留。
+实际执行 SIGKILL 和 File/SQLite 存储操作，host 输出为合成数据，文件由独立
+校验器检查。本项验证确定性恢复边界，不代表真实模型连续性或 R1 完成。
 复用 Chat bundle 的完整源码输入合同与候选一致。本地 CLI、存储、校验器及
 Node 运行时均为真实执行，模型响应为合成数据；这些检查未验证渲染后的 App 旅程。
 
