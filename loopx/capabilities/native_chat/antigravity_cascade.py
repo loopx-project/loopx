@@ -679,7 +679,10 @@ def _waiting_permission_target(step: JsonMap) -> str | None:
             and ":" not in candidate
             and "://" not in candidate
             and _WAITING_PERMISSION_NAME_RE.fullmatch(candidate)
-            and not _WAITING_PERMISSION_TOKEN_PREFIX_RE.match(candidate)
+            and not any(
+                _WAITING_PERMISSION_TOKEN_PREFIX_RE.match(segment)
+                for segment in candidate.split("/")
+            )
         ):
             return candidate
     step_type = str(step.get("type") or "")

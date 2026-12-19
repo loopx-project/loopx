@@ -1063,7 +1063,7 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
     const errorCode = role === 'error' && typeof record.error_code === 'string' && record.error_code.trim()
       ? record.error_code.trim() : undefined;
     const gate = role === 'error' ? parseErrorGate(record.gate) : null;
-    if (!role || (!text.trim() && !delegations.length && !images.length && !hasAttachments)) continue;
+    if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,

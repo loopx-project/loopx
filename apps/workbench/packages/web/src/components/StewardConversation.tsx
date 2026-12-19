@@ -304,6 +304,13 @@ export function StewardConversation({
   }>>({});
   const runtimeObservedRef = useRef(onRuntimeObserved);
   runtimeObservedRef.current = onRuntimeObserved;
+  const lastObservedRuntimeRef = useRef<{
+    configuredProfile: ManagerRuntimeProfile | null;
+    adapterKind: string | null;
+  }>({
+    configuredProfile: null,
+    adapterKind: null,
+  });
   const recordRuntime = React.useCallback((next: {
     configuredProfile?: ManagerRuntimeProfile | null;
     sessionProfile?: ManagerRuntimeProfile | null;
@@ -315,15 +322,33 @@ export function StewardConversation({
         sessionProfile: next.sessionProfile !== undefined ? next.sessionProfile : prev.sessionProfile,
         adapterKind: next.adapterKind !== undefined ? next.adapterKind : prev.adapterKind,
       };
-      if (merged.configuredProfile !== prev.configuredProfile || merged.adapterKind !== prev.adapterKind) {
-        runtimeObservedRef.current?.({
-          configuredProfile: merged.configuredProfile,
-          adapterKind: merged.adapterKind,
-        });
+      if (
+        merged.configuredProfile === prev.configuredProfile
+        && merged.sessionProfile === prev.sessionProfile
+        && merged.adapterKind === prev.adapterKind
+      ) {
+        return prev;
       }
       return merged;
     });
   }, []);
+  useEffect(() => {
+    const prev = lastObservedRuntimeRef.current;
+    if (
+      prev.configuredProfile === runtimeState.configuredProfile
+      && prev.adapterKind === runtimeState.adapterKind
+    ) {
+      return;
+    }
+    lastObservedRuntimeRef.current = {
+      configuredProfile: runtimeState.configuredProfile,
+      adapterKind: runtimeState.adapterKind,
+    };
+    runtimeObservedRef.current?.({
+      configuredProfile: runtimeState.configuredProfile,
+      adapterKind: runtimeState.adapterKind,
+    });
+  }, [runtimeState.configuredProfile, runtimeState.adapterKind]);
   useEffect(() => {
     if (!configuredRuntimeProfile) return;
     setRuntimeState(prev => (
@@ -770,7 +795,7 @@ export function StewardConversation({
     if (pageChanged) updateHistoryPage(reconciled.historyPage);
     if (settled || (!snapshot.activeTurn && turnRef.current?.state === 'idle' && (changed || pageChanged))) showTurn(null);
     return changed;
-  }, [showTurn, updateHistoryPage]);
+  }, [recordRuntime, showTurn, updateHistoryPage]);
 
   const syncOnForeground = React.useCallback((passive = false) => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -1305,9 +1330,11 @@ export function StewardConversation({
                   setSessionId(id);
                   setMessages(history);
                   recordRuntime({
+                    ...(willRestrict ? { configuredProfile: 'restricted' as const } : {}),
                     sessionProfile: opened.managerRuntime?.runtimeProfile ?? null,
                     adapterKind: opened.adapterKind ?? null,
                   });
+                  if (willRestrict) onRuntimeSaved?.('restricted');
                   updateHistoryPage(page);
                   setLoadOlderError(null);
                   if (activeTurn) attachActiveTurn(id, activeTurn);

@@ -768,6 +768,7 @@ def test_waiting_permission_target_is_redacted_and_mode_aware(tmp_path):
         "foo/../bar",
         "a/b/c",
         "sk-1234567890abcdef",
+        "ns/sk-1234567890abcdef",
         "ghp_1234567890abcdef",
     ):
         assert _waiting_permission_target({

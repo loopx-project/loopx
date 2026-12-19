@@ -3246,7 +3246,7 @@ export const ja: Messages = {
   'loopx.stewardRuntime.gateNativeTitle': 'Antigravity ホスト側の権限承認が必要です',
   'loopx.stewardRuntime.gateNativeHint': 'LoopX 執事はすでに信頼モードです。この停止は Antigravity 本体の権限確認によるもので、LoopX は自動承認しません。Antigravity 側で該当ツールやコマンドを許可して再試行してください。',
   'loopx.stewardRuntime.gateOtherTitle': '権限または実行条件の制限',
-  'loopx.stewardRuntime.switchedTrusted': '信頼モードに切り替えました。再試行を押して再送できます',
+  'loopx.stewardRuntime.switchedTrusted': '信頼モードに切り替えました。再試行を押して再送できます。',
   'loopx.stewardRuntime.nativeNote': 'Antigravity のツール / MCP 承認は Antigravity 側で許可する必要があります。',
   'loopx.stewardBrief': 'ブリーフ',
   'loopx.running': '実行中',

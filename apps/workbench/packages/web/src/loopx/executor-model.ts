@@ -26,22 +26,52 @@ export interface ManagerRuntimeConfigSnapshot {
   configuredEndpoint: string | null;
 }
 
-export async function readManagerRuntimeProfile(
+export interface ManagerCapabilitiesFallback {
+  manager?: {
+    runtime?: { runtime_profile?: unknown };
+    channel_binding?: { configured_endpoint?: unknown; executor_endpoint?: unknown };
+  };
+}
+
+export interface MachineConfigurationPayload {
+  revision?: unknown;
+  status?: unknown;
+  invalid_namespaces?: unknown;
+  machine_configuration?: {
+    namespaces?: {
+      steward_executor?: StewardDefaults;
+      manager_runtime?: { schema_version?: unknown; runtime_profile?: unknown };
+    };
+  } | null;
+  namespace_catalog?: {
+    namespaces?: { namespace: string; configuration_template: StewardDefaults }[];
+  };
+  capability_catalog?: {
+    capabilities?: { machine_namespace?: unknown; configuration_editor?: { fields?: { key?: unknown; options?: unknown }[] } }[];
+  } | null;
+}
+
+export interface StewardModelSource {
+  config: StewardDefaults;
+  revision: string;
+  hostId: string | null;
+  stored: boolean;
+  catalog: StewardExecutorCatalog;
+}
+
+export function readMachineConfiguration(
   token: string | undefined,
   hostId: string | null,
   signal?: AbortSignal,
-): Promise<ManagerRuntimeConfigSnapshot> {
-  const data = await callBridge<{
-    revision?: unknown;
-    status?: unknown;
-    invalid_namespaces?: unknown;
-    machine_configuration?: {
-      namespaces?: {
-        manager_runtime?: { schema_version?: unknown; runtime_profile?: unknown };
-        steward_executor?: { executor_endpoint?: unknown };
-      };
-    } | null;
-  }>(token, '/api/chat/machine-configuration', { signal }, hostId);
+): Promise<MachineConfigurationPayload> {
+  return callBridge<MachineConfigurationPayload>(token, '/api/chat/machine-configuration', { signal }, hostId);
+}
+
+export function parseManagerRuntimeProfile(
+  data: MachineConfigurationPayload,
+  hostId: string | null,
+  caps?: ManagerCapabilitiesFallback | null,
+): { snapshot: ManagerRuntimeConfigSnapshot; needsCapsFallback: boolean } {
   const revision = typeof data.revision === 'string' ? data.revision : '';
   if (!revision) throw new Error(t('loopx.bridge.modelStale'));
   const invalidNamespaces = Array.isArray(data.invalid_namespaces)
@@ -54,35 +84,46 @@ export async function readManagerRuntimeProfile(
   let configuredEndpoint = typeof rawEndpoint === 'string' && rawEndpoint.trim() ? rawEndpoint.trim() : null;
   const invalid = (docInvalid && (invalidNamespaces.length === 0 || invalidNamespaces.includes('manager_runtime')))
     || (stored !== undefined && rawProfile !== 'restricted' && rawProfile !== 'trusted_owner');
+  const needsCapsFallback = docInvalid && (!configuredEndpoint || (!invalid && stored === undefined));
   let fallbackProfile: ManagerRuntimeProfile | null = null;
-  if (docInvalid && (!configuredEndpoint || (!invalid && stored === undefined))) {
-    try {
-      const caps = await callBridge<{
-        manager?: {
-          runtime?: { runtime_profile?: unknown };
-          channel_binding?: { configured_endpoint?: unknown; executor_endpoint?: unknown };
-        };
-      }>(token, '/api/chat/capabilities', { signal }, hostId);
-      const binding = caps.manager?.channel_binding;
-      if (!configuredEndpoint) {
-        configuredEndpoint = typeof binding?.configured_endpoint === 'string' && binding.configured_endpoint.trim()
-          ? binding.configured_endpoint.trim()
-          : (typeof binding?.executor_endpoint === 'string' && binding.executor_endpoint.trim()
-            ? binding.executor_endpoint.trim()
-            : null);
-      }
-      const rp = caps.manager?.runtime?.runtime_profile;
-      if (rp === 'restricted' || rp === 'trusted_owner') fallbackProfile = rp;
-    } catch {
-      // Best-effort lookup only; invalid configuration repair must remain accessible.
+  if (needsCapsFallback && caps) {
+    const binding = caps.manager?.channel_binding;
+    if (!configuredEndpoint) {
+      configuredEndpoint = typeof binding?.configured_endpoint === 'string' && binding.configured_endpoint.trim()
+        ? binding.configured_endpoint.trim()
+        : (typeof binding?.executor_endpoint === 'string' && binding.executor_endpoint.trim()
+          ? binding.executor_endpoint.trim()
+          : null);
     }
+    const rp = caps.manager?.runtime?.runtime_profile;
+    if (rp === 'restricted' || rp === 'trusted_owner') fallbackProfile = rp;
   }
   const profile: ManagerRuntimeProfile = invalid
     ? 'restricted'
     : (rawProfile === 'restricted' || rawProfile === 'trusted_owner'
       ? rawProfile
       : (fallbackProfile ?? 'trusted_owner'));
-  return { profile, stored: stored !== undefined, invalid, revision, hostId, configuredEndpoint };
+  return {
+    snapshot: { profile, stored: stored !== undefined, invalid, revision, hostId, configuredEndpoint },
+    needsCapsFallback,
+  };
+}
+
+export async function readManagerRuntimeProfile(
+  token: string | undefined,
+  hostId: string | null,
+  signal?: AbortSignal,
+): Promise<ManagerRuntimeConfigSnapshot> {
+  const data = await readMachineConfiguration(token, hostId, signal);
+  const parsed = parseManagerRuntimeProfile(data, hostId);
+  if (!parsed.needsCapsFallback) return parsed.snapshot;
+  try {
+    const caps = await callBridge<ManagerCapabilitiesFallback>(token, '/api/chat/capabilities', { signal }, hostId);
+    return parseManagerRuntimeProfile(data, hostId, caps).snapshot;
+  } catch {
+    // Best-effort lookup only; invalid configuration repair must remain accessible.
+    return parsed.snapshot;
+  }
 }
 
 export async function saveManagerRuntimeProfile(
@@ -201,23 +242,25 @@ export async function readStewardExecutorCatalog(token: string | undefined, host
   }
 }
 
-export async function readStewardModel(token: string | undefined, hostId: string | null, signal?: AbortSignal) {
-  const data = await callBridge<{
-    revision: string;
-    machine_configuration?: { namespaces?: { steward_executor?: StewardDefaults } };
-    namespace_catalog?: { namespaces?: { namespace: string; configuration_template: StewardDefaults }[] };
-    status?: string;
-    capability_catalog?: { capabilities?: { machine_namespace?: unknown; configuration_editor?: { fields?: { key?: unknown; options?: unknown }[] } }[] };
-  }>(token, '/api/chat/machine-configuration', { signal }, hostId);
+export function parseStewardModel(
+  data: MachineConfigurationPayload,
+  hostId: string | null,
+): StewardModelSource {
+  const revision = typeof data.revision === 'string' ? data.revision : '';
   const stored = data.machine_configuration?.namespaces?.steward_executor;
   const config = stored ?? data.namespace_catalog?.namespaces?.find(row => row.namespace === 'steward_executor')?.configuration_template;
-  if (!data.revision || data.status === 'invalid' || !config?.executor_endpoint) throw new Error(t('loopx.bridge.modelStale'));
-  return { config, revision: data.revision, hostId, stored: !!stored, catalog: stewardExecutorCatalog(data) };
+  if (!revision || data.status === 'invalid' || !config?.executor_endpoint) throw new Error(t('loopx.bridge.modelStale'));
+  return { config, revision, hostId, stored: !!stored, catalog: stewardExecutorCatalog(data) };
+}
+
+export async function readStewardModel(token: string | undefined, hostId: string | null, signal?: AbortSignal): Promise<StewardModelSource> {
+  const data = await readMachineConfiguration(token, hostId, signal);
+  return parseStewardModel(data, hostId);
 }
 
 export async function saveStewardModel(
   token: string | undefined,
-  source: Awaited<ReturnType<typeof readStewardModel>>,
+  source: StewardModelSource,
   choice: ModelChoice,
   policy?: { selection_policy?: string; eligible_endpoints?: string[] },
 ) {

@@ -2442,3 +2442,70 @@ test('gate recovery blocks unsupported endpoint, ignores stale session profile o
   assert.match(JSON.stringify(ui.toJSON()), /Overloaded/);
   await act(async () => ui.unmount());
 });
+
+test('switching to a read-only steward agent syncs configuredProfile and notifies onRuntimeSaved(restricted)', async ctx => {
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const savedProfiles: Array<string> = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (path.endsWith('/api/chat/sessions')) {
+      if (!body.agent_id) {
+        return new Response(JSON.stringify({
+          ok: false,
+          error: "The Agent endpoint 'codex' cannot serve this request: executable_not_found.",
+          error_code: 'agent_endpoint_unavailable',
+        }), { status: 424 });
+      }
+      return json({ session_id: 'session-claude' });
+    }
+    if (path.endsWith('/api/chat/capabilities')) {
+      return json({
+        ok: true,
+        manager: {
+          runtime: { runtime_profile: 'trusted_owner' },
+          channel_binding: { executor_endpoint: 'codex', selection_policy: 'preferred', eligible_endpoints: [] },
+        },
+        adapters: [
+          { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+        ],
+      });
+    }
+    if (path.endsWith('/api/chat/machine-configuration/preview')) {
+      return json({ ok: true, plan_revision: 'sha256:plan-restrict' });
+    }
+    if (path.endsWith('/api/chat/machine-configuration/apply')) {
+      return json({ ok: true, transaction_id: 'txn-restrict' });
+    }
+    if (path.endsWith('/sessions/session-claude')) {
+      return json({
+        session: { session_id: 'session-claude', adapter_kind: 'claude_code', manager_runtime: { runtime_profile: 'restricted' } },
+        messages: [
+          { message_id: 'u1', role: 'user', text: 'Run check', turn_id: 't1' },
+          { message_id: 'e1', role: 'error', text: 'Blocked by restricted mode', turn_id: 't1', error_code: 'host_tool_gate' },
+        ],
+      });
+    }
+    throw new Error(`unexpected request: ${path}`);
+  });
+  let ui!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      ui = create(createElement(StewardPage, {
+        token: 'tok',
+        failure: null,
+        onRuntimeSaved: profile => { savedProfiles.push(profile); },
+      }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick(); await tick();
+    });
+    const switchBtn = ui.root.findAllByType('button').find(b => JSON.stringify(b.children).includes('Claude Code'))!;
+    await act(async () => { switchBtn.props.onClick(); await tick(); await tick(); await tick(); });
+    assert.deepEqual(savedProfiles, ['restricted']);
+    const card = ui.root.findByProps({ className: 'steward-gate-card' });
+    assert.equal(card.props['data-gate-kind'], 'restricted_profile');
+  } finally {
+    await act(async () => ui?.unmount());
+  }
+});
