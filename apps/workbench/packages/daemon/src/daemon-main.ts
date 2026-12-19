@@ -247,8 +247,8 @@ async function main(): Promise<void> {
     });
   }
   const terminals = new TerminalManager({ workdirs: () => dirs.all(), shell: config.termShell ?? undefined });
-  // Other machines connect out to this hub through their relay clients.
-  const hosts = new HostRegistry({ file: join(config.dataDir, 'hosts.json') });
+  // Other machines connect out to this hub through their relay clients (directly or over a hub-managed SSH reverse tunnel).
+  const hosts = new HostRegistry({ file: join(config.dataDir, 'hosts.json'), hubPort: config.port });
   // Collaboration can then run members on the machines the hub reaches.
   coordination.hosts = hosts;
   // Catch-up runs need all thread-scoped sockets and runtime services to be ready.
