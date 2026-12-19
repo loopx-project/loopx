@@ -1512,7 +1512,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         if gate:
             payload["gate"] = gate
         self.store.append_event(session_id, turn_id, kind="turn.failed", payload=payload)
-        self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
+        self.store.append_message(
+            session_id,
+            role="error",
+            text=message,
+            turn_id=turn_id,
+            error_code=error_code,
+            gate=gate,
+        )
         self.store.release_active_turn(session_id, turn_id, last_activity_at=completed, last_error_code=error_code)
         session = self.store.load_session(session_id) or {}
         if session.get("continue_goal") is True:

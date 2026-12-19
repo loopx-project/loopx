@@ -14,6 +14,66 @@ interface StewardDefaults {
 }
 
 export const STEWARD_EXECUTOR_SCHEMA_V1 = 'steward_executor_machine_defaults_v1';
+export const MANAGER_RUNTIME_SCHEMA_V0 = 'manager_runtime_profile_v0';
+export type ManagerRuntimeProfile = 'restricted' | 'trusted_owner';
+
+export interface ManagerRuntimeConfigSnapshot {
+  profile: ManagerRuntimeProfile;
+  stored: boolean;
+  invalid: boolean;
+  revision: string;
+  hostId: string | null;
+  configuredEndpoint: string | null;
+}
+
+export async function readManagerRuntimeProfile(
+  token: string | undefined,
+  hostId: string | null,
+  signal?: AbortSignal,
+): Promise<ManagerRuntimeConfigSnapshot> {
+  const data = await callBridge<{
+    revision?: unknown;
+    status?: unknown;
+    machine_configuration?: {
+      namespaces?: {
+        manager_runtime?: { schema_version?: unknown; runtime_profile?: unknown };
+        steward_executor?: { executor_endpoint?: unknown };
+      };
+    };
+  }>(token, '/api/chat/machine-configuration', { signal }, hostId);
+  const revision = typeof data.revision === 'string' ? data.revision : '';
+  const stored = data.machine_configuration?.namespaces?.manager_runtime;
+  const rawProfile = stored?.runtime_profile;
+  const rawEndpoint = data.machine_configuration?.namespaces?.steward_executor?.executor_endpoint;
+  const configuredEndpoint = typeof rawEndpoint === 'string' && rawEndpoint.trim() ? rawEndpoint.trim() : null;
+  const invalid = data.status === 'invalid'
+    || (stored !== undefined && (rawProfile !== 'restricted' && rawProfile !== 'trusted_owner'));
+  if (!revision) throw new Error(t('loopx.bridge.modelStale'));
+  const profile: ManagerRuntimeProfile = invalid
+    ? 'restricted'
+    : (rawProfile === 'restricted' || rawProfile === 'trusted_owner' ? rawProfile : 'trusted_owner');
+  return { profile, stored: stored !== undefined, invalid, revision, hostId, configuredEndpoint };
+}
+
+export async function saveManagerRuntimeProfile(
+  token: string | undefined,
+  source: ManagerRuntimeConfigSnapshot,
+  profile: ManagerRuntimeProfile,
+): Promise<ManagerRuntimeConfigSnapshot> {
+  const transaction = await applyMachineNamespace(
+    token,
+    'manager_runtime',
+    { schema_version: MANAGER_RUNTIME_SCHEMA_V0, runtime_profile: profile },
+    undefined,
+    { revision: source.revision, hostId: source.hostId },
+  );
+  if (!transaction) throw new Error(t('loopx.bridge.modelStale'));
+  const after = await readManagerRuntimeProfile(token, source.hostId);
+  if (after.invalid || !after.stored || after.profile !== profile) {
+    throw new Error(t('loopx.bridge.modelStale'));
+  }
+  return after;
+}
 
 /** The editor and the writer must agree on when the selection policy can be read or written. */
 export function stewardPolicyEditable(config: { schema_version?: string } | undefined | null): boolean {

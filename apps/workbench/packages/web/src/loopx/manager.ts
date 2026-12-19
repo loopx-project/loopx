@@ -14,11 +14,44 @@ export interface ChatImage {
   data_url: string;
 }
 
+/** Structured host/tool gate attached to a failed Turn or stored error message. */
+export interface ManagerErrorGate {
+  kind: string;
+  summary?: string;
+  nextAction?: string;
+}
+
+/** Session-level effective manager runtime permission readback from Core. */
+export interface ManagerRuntimeReadback {
+  runtimeProfile: 'trusted_owner' | 'restricted' | null;
+  status: string | null;
+  sandbox: string | null;
+  standingGrant: string | null;
+  configurationRevision: string | null;
+}
+
+export type HostToolGateKind = 'none' | 'restricted_profile' | 'native_permission' | 'other_gate';
+
+/** Classify a Turn error strictly from typed error/gate/session metadata. */
+export function classifyHostToolGate(input: {
+  errorCode?: string | null;
+  gate?: ManagerErrorGate | null;
+  runtimeProfile?: 'trusted_owner' | 'restricted' | null;
+  adapterKind?: string | null;
+}): HostToolGateKind {
+  if (input.errorCode !== 'host_tool_gate' && input.gate?.kind !== 'host_tool_gate') return 'none';
+  if (input.runtimeProfile === 'restricted') return 'restricted_profile';
+  if (input.adapterKind === 'antigravity_ls') return 'native_permission';
+  return 'other_gate';
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
   images?: ChatImage[];
+  errorCode?: string;
+  gate?: ManagerErrorGate;
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
@@ -115,6 +148,9 @@ export interface ManagerHistoryPage {
 
 export interface ManagerSessionSnapshot {
   managerTail?: string;
+  managerRuntime?: ManagerRuntimeReadback | null;
+  adapterKind?: string | null;
+  executorEndpointId?: string | null;
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
   historyPage: ManagerHistoryPage | null;
@@ -154,6 +190,8 @@ export interface ManagerTurn {
   /** The answer text accumulated from answer.delta events. */
   answer: string;
   error: string | null;
+  errorCode?: string | null;
+  gate?: ManagerErrorGate | null;
 }
 
 export class ManagerError extends Error {
@@ -918,10 +956,43 @@ function tailMarker(snapshot: Record<string, unknown>): string | undefined {
   return typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) ? marker : undefined;
 }
 
+function parseManagerRuntime(raw: unknown): ManagerRuntimeReadback | null {
+  const value = objectRow(raw);
+  const profile = value.runtime_profile;
+  if (profile !== 'trusted_owner' && profile !== 'restricted') return null;
+  return {
+    runtimeProfile: profile,
+    status: typeof value.status === 'string' && value.status ? value.status : null,
+    sandbox: typeof value.sandbox === 'string' && value.sandbox ? value.sandbox : null,
+    standingGrant: typeof value.standing_grant === 'string' && value.standing_grant ? value.standing_grant : null,
+    configurationRevision: typeof value.configuration_revision === 'string' && value.configuration_revision
+      ? value.configuration_revision : null,
+  };
+}
+
+function parseErrorGate(raw: unknown): ManagerErrorGate | null {
+  const value = objectRow(raw);
+  const kind = typeof value.kind === 'string' && value.kind.trim() ? value.kind.trim() : '';
+  if (!kind) return null;
+  return {
+    kind,
+    ...(typeof value.summary === 'string' && value.summary.trim() ? { summary: value.summary.trim() } : {}),
+    ...(typeof value.next_action === 'string' && value.next_action.trim() ? { nextAction: value.next_action.trim() } : {}),
+  };
+}
+
 function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
   const marker = tailMarker(snapshot);
+  const session = objectRow(snapshot.session);
+  const managerRuntime = parseManagerRuntime(session.manager_runtime);
+  const adapterKind = typeof session.adapter_kind === 'string' && session.adapter_kind ? session.adapter_kind : null;
+  const executorEndpointId = typeof session.executor_endpoint_id === 'string' && session.executor_endpoint_id
+    ? session.executor_endpoint_id : null;
   return {
     ...(marker && { managerTail: marker }),
+    ...(managerRuntime !== null ? { managerRuntime } : {}),
+    ...(adapterKind !== null ? { adapterKind } : {}),
+    ...(executorEndpointId !== null ? { executorEndpointId } : {}),
     messages: parseManagerHistory(snapshot.messages, { goalId }),
     activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
@@ -987,10 +1058,15 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
     const delivery = objectRow(record.return_delivery);
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
+    const errorCode = role === 'error' && typeof record.error_code === 'string' && record.error_code.trim()
+      ? record.error_code.trim() : undefined;
+    const gate = role === 'error' ? parseErrorGate(record.gate) : null;
     if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(errorCode ? { errorCode } : {}),
+      ...(gate ? { gate } : {}),
       ...(delegations.length ? {delegations} : {}),
       ...(images.length ? { images } : {}),
       ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
@@ -1075,8 +1151,18 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
     }
     case 'turn.interrupted':
       return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined };
-    case 'turn.failed':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, error: errorMessage(payload) ?? 'turn failed' };
+    case 'turn.failed': {
+      const errorCode = typeof payload.error_code === 'string' && payload.error_code.trim()
+        ? payload.error_code.trim() : null;
+      const gate = parseErrorGate(payload.gate);
+      return {
+        ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(),
+        steps: [], workSteps: [], workWindow: undefined,
+        error: errorMessage(payload) ?? 'turn failed',
+        ...(errorCode ? { errorCode } : {}),
+        ...(gate ? { gate } : {}),
+      };
+    }
     default:
       return turn;
   }

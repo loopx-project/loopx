@@ -299,3 +299,50 @@ def test_original_progress_summary_is_a_bounded_typed_host_field():
                    {"summary": None}, {"summary": {}}, {"summary": " "}, {"summary": "x" * 401},
                    {"summary": "Unprintable\x00answer"}, {"summary": str(Path("/") / "home" / "sample" / "notes")}):
         assert _original_summary({"host_result": {**host, **change}}, "same") is None
+
+
+def test_legacy_error_row_backfills_error_code_from_turn_without_rereading_typed_rows():
+    reads: list[tuple[str, str]] = []
+
+    def load_turn(session_id: str, turn_id: str):
+        reads.append((session_id, turn_id))
+        return {"session_id": session_id, "turn_id": turn_id, "error_code": "host_tool_gate"}
+
+    legacy = {"message_id": "err-1", "turn_id": "t1", "role": "error", "text": "Antigravity requested native permission."}
+    already_typed = {"message_id": "err-2", "turn_id": "t2", "role": "error", "text": "Blocked.", "error_code": "host_tool_gate"}
+    projected = project_native_turn_feedback([legacy, already_typed], "s1", load_turn)
+    assert reads == [("s1", "t1")]
+    assert projected[0]["error_code"] == "host_tool_gate"
+    assert projected[1]["error_code"] == "host_tool_gate"
+
+
+def test_chat_store_append_message_persists_error_code_and_gate_only_for_errors(tmp_path):
+    from loopx.chat.store import ChatSessionStore
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    session = store.create_session(
+        goal_id="loopx-manager",
+        agent_id="antigravity",
+        adapter_kind="antigravity_ls",
+        upstream_thread_id="cascade-1",
+        channel_id="manager",
+    )
+    err = store.append_message(
+        session["session_id"],
+        role="error",
+        text="Antigravity requested native permission.",
+        turn_id="t1",
+        error_code="host_tool_gate",
+        gate={"kind": "host_tool_gate", "summary": "Needs permission", "next_action": "Allow it", "extra": "dropped"},
+    )
+    user = store.append_message(
+        session["session_id"],
+        role="user",
+        text="hi",
+        turn_id="t2",
+        error_code="ignored",
+        gate={"kind": "host_tool_gate"},
+    )
+    assert err["error_code"] == "host_tool_gate"
+    assert err["gate"] == {"kind": "host_tool_gate", "summary": "Needs permission", "next_action": "Allow it"}
+    assert "error_code" not in user and "gate" not in user

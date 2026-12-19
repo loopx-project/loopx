@@ -179,6 +179,29 @@ def project_native_turn_feedback(
             row = {k: v for k, v in row.items() if k not in _PROJECTION_FIELDS}
         turn_id, text = row.get("turn_id"), row.get("text")
         projected.append(row)
+        if (
+            row.get("role") == "error"
+            and isinstance(turn_id, str)
+            and turn_id
+            and not row.get("error_code")
+            and row.get("message_id") != f"managed.{turn_id}.completed"
+            and row.get("session_id", session_id) == session_id
+        ):
+            reader = load_turn if load_turn is not None else getattr(store, "load_turn", None)
+            if callable(reader):
+                try:
+                    turn = reader(session_id, turn_id)
+                except (OSError, ValueError):
+                    turn = None
+                if (
+                    turn
+                    and turn.get("session_id") == session_id
+                    and turn.get("turn_id") == turn_id
+                    and isinstance(turn.get("error_code"), str)
+                    and turn["error_code"].strip()
+                ):
+                    projected[-1] = {**row, "error_code": turn["error_code"].strip()}
+            continue
         if (row.get("role") != "agent" or not isinstance(turn_id, str) or not turn_id or not isinstance(text, str)
                 or row.get("session_id", session_id) != session_id):
             continue

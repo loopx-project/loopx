@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { t } from '../i18n';
 import {
-  bridgeExecutorOptions, bridgeModels, readStewardExecutorCatalog, readStewardModel, saveStewardModel,
-  stewardPolicyEditable, validateStewardPool, type ExecutorOption, type StewardExecutorCatalog,
+  bridgeExecutorOptions, bridgeModels, readManagerRuntimeProfile, readStewardExecutorCatalog, readStewardModel,
+  saveManagerRuntimeProfile, saveStewardModel, stewardPolicyEditable, validateStewardPool,
+  type ExecutorOption, type ManagerRuntimeConfigSnapshot, type ManagerRuntimeProfile, type StewardExecutorCatalog,
 } from '../loopx/executor-model';
+import { TRUSTED_OWNER_ENDPOINTS } from '../loopx/manager';
 import { connectLarkBridge, type LarkBridgeConnection, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { getLoopxHostId } from '../loopx/host-url';
 import { IconCheck, IconChevron } from './icons';
@@ -48,14 +50,116 @@ function policyLabel(value: string): string {
 
 type HostProps = { token?: string; hostId: string | null };
 
-export function StewardSettings({ token, hostId, onNavigate }: HostProps & { onNavigate: (path: string) => void }) {
+export function StewardSettings({ token, hostId, onNavigate, onRuntimeSaved }: HostProps & {
+  onNavigate: (path: string) => void;
+  onRuntimeSaved?: (profile: ManagerRuntimeProfile) => void;
+}) {
   return <SettingsSection title={t('loopx.steward')}>
     <h3 className="settings-subtitle">{t('loopx.bridge.stewardModel')}</h3>
     <ExecutorModelEditor hostId={hostId} token={token} />
+    <h3 className="settings-subtitle">{t('loopx.stewardRuntime.title')}</h3>
+    <ManagerRuntimeEditor hostId={hostId} token={token} onSaved={onRuntimeSaved} />
     <button type="button" className="settings-link-row" onClick={() => onNavigate('notifications/steward')}>
       <span>{t('notifications.group.steward')}</span><IconChevron size={16} />
     </button>
   </SettingsSection>;
+}
+
+export function ManagerRuntimeEditor({ token, hostId, onSaved }: HostProps & { onSaved?: (profile: ManagerRuntimeProfile) => void }) {
+  const [source, setSource] = useState<ManagerRuntimeConfigSnapshot | null>(null);
+  const [profile, setProfile] = useState<ManagerRuntimeProfile | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState('');
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+
+  const original = source?.profile ?? null;
+  const configuredEndpoint = source?.configuredEndpoint ?? '';
+  const changed = Boolean(source && profile && (profile !== original || source.invalid));
+  usePageDraft(changed, saving);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError('');
+    readManagerRuntimeProfile(token, hostId, signal).then(runtime => {
+      if (signal.aborted) return;
+      setSource(runtime);
+      setProfile(runtime.profile);
+    }).catch(err => {
+      if (!signal.aborted) setError(err instanceof Error ? err.message : String(err));
+    });
+    return () => controller.abort();
+  }, [token, hostId, attempt]);
+
+  const modeLabel = (value: ManagerRuntimeProfile) =>
+    t(value === 'trusted_owner' ? 'loopx.stewardRuntime.trustedOwner' : 'loopx.stewardRuntime.restricted');
+
+  const unsupportedTrusted = Boolean(
+    profile === 'trusted_owner' && configuredEndpoint && !TRUSTED_OWNER_ENDPOINTS.has(configuredEndpoint),
+  );
+
+  const save = async () => {
+    if (!source || !profile || saving || getLoopxHostId() !== hostId) return;
+    setSaving(true);
+    setError('');
+    setSaved('');
+    try {
+      const next = await saveManagerRuntimeProfile(token, source, profile);
+      if (getLoopxHostId() === hostId) {
+        setSource(next);
+        setProfile(next.profile);
+        setSaved(modeLabel(next.profile));
+        onSaved?.(next.profile);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <div className="bridge-model-editor steward-runtime-editor" role="group" aria-label={t('loopx.stewardRuntime.title')}>
+    <div className="steward-runtime-row">
+      <span>{t('loopx.stewardRuntime.title')}</span>
+      <div className="desk-segment" role="group" aria-label={t('loopx.stewardRuntime.title')}>
+        {(['trusted_owner', 'restricted'] as const).map(value => (
+          <button
+            key={value}
+            type="button"
+            disabled={!profile || saving}
+            aria-pressed={profile === value}
+            onClick={() => { setError(''); setSaved(''); setProfile(value); }}
+          >
+            {modeLabel(value)}
+          </button>
+        ))}
+      </div>
+    </div>
+    {source?.invalid && <p role="alert" className="personal-warning">{t('loopx.stewardRuntime.invalid')}</p>}
+    {unsupportedTrusted && <p role="alert" className="personal-warning">{t('loopx.stewardRuntime.unsupportedEndpoint', configuredEndpoint)}</p>}
+    {profile && !source?.invalid && !unsupportedTrusted && (
+      <p className="loopx-notify-note">
+        {t(profile === 'trusted_owner' ? 'loopx.stewardRuntime.trustedOwnerHint' : 'loopx.stewardRuntime.restrictedHint')}
+      </p>
+    )}
+    {error && <p role="alert" className="personal-warning">{error}</p>}
+    {saved && !changed && !error && <p className="bridge-model-saved" role="status">{t('loopx.stewardRuntime.saved', saved)}</p>}
+    {(changed || error || saving) && <div className="settings-actions-inline">
+      {changed && <button type="button" className="ghost" disabled={saving} onClick={() => {
+        setProfile(original);
+        setError('');
+        setSaved('');
+      }}>{t('common.cancel')}</button>}
+      {error ? <button type="button" className="ghost" onClick={() => {
+        setError(''); setSaved(''); setSource(null); setProfile(null); setAttempt(n => n + 1);
+      }}>{t('loopx.bridge.refresh')}</button> : (
+        <button type="button" className="primary" disabled={!changed || unsupportedTrusted || saving} onClick={() => void save()}>
+          {saving ? t('general.saving') : t('actions.save')}
+        </button>
+      )}
+    </div>}
+  </div>;
 }
 
 type EditorProps = HostProps & ({

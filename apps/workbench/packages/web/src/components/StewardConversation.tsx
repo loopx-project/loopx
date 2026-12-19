@@ -12,7 +12,7 @@ import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type 
 import { SentNotes } from './NoteMarks';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { editMemberMention, memberMentions, mentionAt } from '../mentions';
-import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconStop } from './icons';
+import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconShieldAlert, IconStop } from './icons';
 import {
   EscalationReceiptBar,
   groupStewardMessages,
@@ -26,12 +26,12 @@ import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
+  classifyHostToolGate, hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   managerAdapterBlock, streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
-  type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
+  type ManagerActiveTurn, type ManagerCapabilities, type ManagerErrorGate, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot,
   type ManagerDelegation, type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
@@ -200,6 +200,9 @@ export function StewardConversation({
   onOpenEntity,
   onOpenGoal,
   onOpenThread,
+  onOpenSettings,
+  onRuntimeObserved,
+  runtimeRefreshKey,
   noteTargetKey,
   note,
   onNoteConsumed,
@@ -228,6 +231,9 @@ export function StewardConversation({
   stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
+  onOpenSettings?: () => void;
+  onRuntimeObserved?: (state: { profile: 'trusted_owner' | 'restricted' | null; adapterKind: string | null }) => void;
+  runtimeRefreshKey?: number;
   onOpenGoalsOverview?: () => void;
   noteTargetKey?: string;
   note?: (DraftNote & { nonce: number }) | null;
@@ -251,6 +257,27 @@ export function StewardConversation({
   const [error, setError] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<ManagerCapabilities | null>(null);
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
+  const [runtimeState, setRuntimeState] = useState<{ profile: 'trusted_owner' | 'restricted' | null; adapterKind: string | null }>({
+    profile: null,
+    adapterKind: null,
+  });
+  const [gateActionBusy, setGateActionBusy] = useState(false);
+  const [gateNotice, setGateNotice] = useState<string | null>(null);
+  const [gateError, setGateError] = useState<string | null>(null);
+  const runtimeObservedRef = useRef(onRuntimeObserved);
+  runtimeObservedRef.current = onRuntimeObserved;
+  const recordRuntime = React.useCallback((next: { profile?: 'trusted_owner' | 'restricted' | null; adapterKind?: string | null }) => {
+    setRuntimeState(prev => {
+      const merged = {
+        profile: next.profile !== undefined ? next.profile : prev.profile,
+        adapterKind: next.adapterKind !== undefined ? next.adapterKind : prev.adapterKind,
+      };
+      if (merged.profile !== prev.profile || merged.adapterKind !== prev.adapterKind) {
+        runtimeObservedRef.current?.(merged);
+      }
+      return merged;
+    });
+  }, []);
   const [turn, setTurn] = useState<ManagerTurn | null>(null);
   const notesRef = useRef<DraftNote[]>([]);
   notesRef.current = notes;
@@ -479,6 +506,10 @@ export function StewardConversation({
         historyGapRef.current = null;
         setSessionId(opened.sessionId);
         setMessages(opened.messages);
+        recordRuntime({
+          profile: opened.managerRuntime?.runtimeProfile ?? null,
+          adapterKind: opened.adapterKind ?? null,
+        });
         updateHistoryPage(opened.historyPage);
         setLoadOlderError(null);
         if (opened.activeTurn && !options?.deferActiveTurnAttach) {
@@ -493,6 +524,7 @@ export function StewardConversation({
       }
     }
     setCapabilities(caps);
+    if (caps.runtimeProfile) recordRuntime({ profile: caps.runtimeProfile });
     setError(managerErrorText(cause, caps));
     return null;
   };
@@ -525,6 +557,9 @@ export function StewardConversation({
       setLoadOlderError(null);
       selectedAgentRef.current = undefined;
       autoRecoveredRef.current = false;
+      setRuntimeState({ profile: null, adapterKind: null });
+      setGateNotice(null);
+      setGateError(null);
       updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
@@ -540,8 +575,9 @@ export function StewardConversation({
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
     openSession(controller.signal)
-      .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
+      .then((opened) => {
         if (!alive) return;
+        const { sessionId: id, messages: history, activeTurn, historyPage: page, managerTail } = opened;
         sessionRef.current = id;
         rememberTail(id, managerTail);
         openedFor.current = token;
@@ -549,6 +585,10 @@ export function StewardConversation({
         historyGapRef.current = null;
         setSessionId(id);
         setMessages(history);
+        recordRuntime({
+          profile: opened.managerRuntime?.runtimeProfile ?? null,
+          adapterKind: opened.adapterKind ?? null,
+        });
         updateHistoryPage(page);
         setLoadOlderError(null);
         if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
@@ -633,6 +673,12 @@ export function StewardConversation({
 
   const adoptTail = React.useCallback((id: string, snapshot: ManagerSessionSnapshot, settled = false) => {
     rememberTail(id, snapshot.managerTail);
+    if (snapshot.managerRuntime || snapshot.adapterKind !== undefined) {
+      recordRuntime({
+        ...(snapshot.managerRuntime ? { profile: snapshot.managerRuntime.runtimeProfile } : {}),
+        ...(snapshot.adapterKind !== undefined ? { adapterKind: snapshot.adapterKind } : {}),
+      });
+    }
     const reconciled = reconcileManagerSnapshot({
       existing: messagesStateRef.current,
       currentHistoryPage: historyPageRef.current,
@@ -1078,6 +1124,17 @@ export function StewardConversation({
     }
   };
 
+  useEffect(() => {
+    if (!runtimeRefreshKey || goalScope || coreDown) return;
+    const controller = new AbortController();
+    void readManagerCapabilities(token, null, controller.signal).then(caps => {
+      if (!controller.signal.aborted && caps?.runtimeProfile) {
+        recordRuntime({ profile: caps.runtimeProfile });
+      }
+    });
+    return () => controller.abort();
+  }, [runtimeRefreshKey, token, goalScope, coreDown, recordRuntime]);
+
   const stop = () => {
     const current = turnRef.current;
     const id = sessionRef.current ?? sessionId;
@@ -1130,10 +1187,20 @@ export function StewardConversation({
             setSwitchingAgent('restore-profile');
             restoreTrustedOwnerProfile(token)
               .then(() => readManagerCapabilities(token, null))
-              .then(caps => { if (caps) setCapabilities(caps); })
+              .then(caps => {
+                if (caps) {
+                  setCapabilities(caps);
+                  if (caps.runtimeProfile) recordRuntime({ profile: caps.runtimeProfile });
+                }
+              })
               .catch(cause => recordOpenFailure(cause))
               .finally(() => setSwitchingAgent(null));
           }}>{t('loopx.stewardRestoreTrustedOwner')}</button>
+        )}
+        {onOpenSettings && (
+          <button type="button" disabled={switchingAgent !== null} onClick={onOpenSettings}>
+            {t('loopx.stewardRuntime.openSettings')}
+          </button>
         )}
         {alternatives.map(alt => {
           const willRestrict = !TRUSTED_OWNER_ENDPOINTS.has(alt.agentId) && capabilities?.runtimeProfile === 'trusted_owner';
@@ -1186,6 +1253,91 @@ export function StewardConversation({
   const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(managerCardMessages(messages)) : null;
+  const renderGateCard = (input: {
+    text: string;
+    errorCode?: string | null;
+    gate?: ManagerErrorGate | null;
+    retryText?: string | null;
+  }) => {
+    const gateKind = classifyHostToolGate({
+      errorCode: input.errorCode,
+      gate: input.gate,
+      runtimeProfile: runtimeState.profile,
+      adapterKind: runtimeState.adapterKind,
+    });
+    if (gateKind === 'none') return null;
+    const title = gateKind === 'restricted_profile'
+      ? t('loopx.stewardRuntime.gateRestrictedTitle')
+      : gateKind === 'native_permission'
+        ? t('loopx.stewardRuntime.gateNativeTitle')
+        : t('loopx.stewardRuntime.gateOtherTitle');
+    const hint = gateKind === 'restricted_profile'
+      ? t('loopx.stewardRuntime.gateRestrictedHint')
+      : gateKind === 'native_permission'
+        ? t('loopx.stewardRuntime.gateNativeHint')
+        : (input.gate?.nextAction ?? '');
+    return (
+      <div className="steward-gate-card" role="alert" data-gate-kind={gateKind}>
+        <div className="steward-gate-head">
+          <IconShieldAlert size={15} />
+          <strong>{title}</strong>
+        </div>
+        {hint ? <p className="steward-gate-hint">{hint}</p> : null}
+        <p className="steward-gate-detail">{input.text}</p>
+        {gateNotice ? <p className="steward-gate-notice" role="status">{gateNotice}</p> : null}
+        {gateError ? <p className="steward-gate-error" role="alert">{gateError}</p> : null}
+        <div className="steward-gate-actions">
+          {gateKind === 'restricted_profile' && !goalScope && (
+            <button
+              type="button"
+              className="primary"
+              disabled={gateActionBusy}
+              onClick={() => {
+                setGateActionBusy(true);
+                setGateError(null);
+                setGateNotice(null);
+                void restoreTrustedOwnerProfile(token)
+                  .then(() => {
+                    recordRuntime({ profile: 'trusted_owner' });
+                    setGateNotice(t('loopx.stewardRuntime.switchedTrusted'));
+                  })
+                  .catch(cause => setGateError(cause instanceof Error ? cause.message : String(cause)))
+                  .finally(() => setGateActionBusy(false));
+              }}
+            >
+              {t('loopx.stewardRuntime.switchAndRetry')}
+            </button>
+          )}
+          {input.retryText && !busy && sessionId && (
+            <button
+              type="button"
+              className={gateKind === 'restricted_profile' && !goalScope ? 'ghost' : 'primary'}
+              disabled={gateActionBusy}
+              onClick={() => {
+                setGateNotice(null);
+                setGateError(null);
+                void send(input.retryText!);
+              }}
+            >
+              {t('loopx.stewardRuntime.retryLast')}
+            </button>
+          )}
+          {onOpenSettings && (
+            <button type="button" className="ghost" onClick={onOpenSettings}>
+              {t('loopx.stewardRuntime.openSettings')}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+  const lastErrorIndex = groupedMessages
+    ? groupedMessages.reduce((acc, entry, idx) => (entry.kind === 'message' && entry.message.role === 'error' ? idx : acc), -1)
+    : -1;
+  const lastErrorIsLatest = lastErrorIndex >= 0 && groupedMessages !== null && lastErrorIndex === groupedMessages.length - 1;
+  const lastUserText = messages
+    ? ([...messages].reverse().find(m => m.role === 'user' && m.text.trim())?.text ?? null)
+    : null;
   const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd);
   const handleEntityOpen = (target: EntityTarget) => {
     if (onOpenEntity) {
@@ -1251,7 +1403,7 @@ export function StewardConversation({
         </div>
       ) : null}
       {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
-        : groupedMessages.map(entry => entry.kind === 'background_fold'
+        : groupedMessages.map((entry, idx) => entry.kind === 'background_fold'
           ? (
             <details key={entry.id} className="steward-bg-fold">
               <summary className="steward-bg-fold-summary">{t('loopx.stewardFold.background', entry.messages.length)}</summary>
@@ -1275,7 +1427,12 @@ export function StewardConversation({
           : entry.message.role === 'error' ? (
               <div key={entry.message.id} className="row assistant" data-message-key={entry.message.id}>
                 {processFor(entry.message)}
-                <p className="goal-failure"><strong>{t('status.error')}</strong> · {entry.message.text}</p>
+                {renderGateCard({
+                  text: entry.message.text,
+                  errorCode: entry.message.errorCode,
+                  gate: entry.message.gate,
+                  retryText: lastErrorIsLatest && idx === lastErrorIndex && !turn ? lastUserText : null,
+                }) ?? <p className="goal-failure"><strong>{t('status.error')}</strong> · {entry.message.text}</p>}
               </div>
             ) : entry.message.role === 'user'
             ? (() => {
@@ -1337,7 +1494,14 @@ export function StewardConversation({
             className="markdown"
           />
         </div> : null}
-        {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
+        {turn.error ? (
+          renderGateCard({
+            text: turn.error,
+            errorCode: turn.errorCode,
+            gate: turn.gate,
+            retryText: lastUserText,
+          }) ?? <div className="row channel-note"><span role="alert">{turn.error}</span></div>
+        ) : null}
       </> : null}
       {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
       <StewardInlineCards

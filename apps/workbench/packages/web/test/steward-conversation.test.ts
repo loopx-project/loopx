@@ -2239,3 +2239,70 @@ test('an opted-in private open adopts one verified page, cursor and stream witho
     { ...page, active_turn: { turn_id: 'review', events_path: '/api/chat/sessions/other/turns/review/events' } },
   ]) await assert.rejects(openManagerSession('reader'), ManagerError);
 });
+
+test('host_tool_gate renders distinct recovery actions for restricted mode vs Antigravity native permission', async ctx => {
+  const { applyManagerEvent, classifyHostToolGate } = await import('../src/loopx/manager.js');
+  const { t } = await import('../src/i18n/index.js');
+  assert.equal(classifyHostToolGate({ errorCode: 'host_tool_gate', runtimeProfile: 'restricted', adapterKind: 'antigravity_ls' }), 'restricted_profile');
+  assert.equal(classifyHostToolGate({ errorCode: 'host_tool_gate', runtimeProfile: 'trusted_owner', adapterKind: 'antigravity_ls' }), 'native_permission');
+  assert.equal(classifyHostToolGate({ errorCode: 'host_tool_gate', runtimeProfile: 'trusted_owner', adapterKind: 'codex_app_server' }), 'other_gate');
+  assert.equal(classifyHostToolGate({ errorCode: 'runtime_error', runtimeProfile: 'trusted_owner', adapterKind: 'antigravity_ls' }), 'none');
+  const failedTurn = applyManagerEvent(
+    { turnId: 't1', eventsPath: '/events', state: 'streaming', steps: [], answer: '', error: null },
+    { id: 'e1', kind: 'turn.failed', payload: { error_code: 'host_tool_gate', message: 'Blocked', gate: { kind: 'host_tool_gate', summary: 'Needs approval', next_action: 'Allow in host' } } },
+  );
+  assert.equal(failedTurn.errorCode, 'host_tool_gate');
+  assert.equal(failedTurn.gate?.nextAction, 'Allow in host');
+
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  for (const profile of ['trusted_owner', 'restricted'] as const) {
+    let settingsClicks = 0;
+    const configCalls: Array<Record<string, unknown>> = [];
+    ctx.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      if (path.endsWith('/api/chat/sessions')) return json({ session_id: `s-${profile}` });
+      if (path.endsWith(`/sessions/s-${profile}`)) {
+        return json({
+          session: { session_id: `s-${profile}`, adapter_kind: 'antigravity_ls', manager_runtime: { runtime_profile: profile } },
+          messages: [
+            { message_id: 'u1', role: 'user', text: 'Run storage.download', turn_id: 't1' },
+            { message_id: 'e1', role: 'error', text: 'Antigravity requested native permission for storage.download; this invocation was cancelled.', turn_id: 't1', error_code: 'host_tool_gate' },
+          ],
+        });
+      }
+      if (path.endsWith('/machine-configuration/preview')) {
+        configCalls.push(JSON.parse(String(init!.body)));
+        return json({ ok: true, plan_revision: 'plan-1' });
+      }
+      if (path.endsWith('/machine-configuration/apply')) {
+        configCalls.push(JSON.parse(String(init!.body)));
+        return json({ ok: true, transaction_id: 'txn-1' });
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+    let ui!: ReactTestRenderer;
+    await act(async () => {
+      ui = create(createElement(StewardPage, { token: 'tok', failure: null, onOpenSettings: () => { settingsClicks++; } }), { createNodeMock: () => ({ scrollIntoView() {} }) });
+      await tick(); await tick();
+    });
+    const serialized = JSON.stringify(ui.toJSON());
+    const card = ui.root.findByProps({ className: 'steward-gate-card' });
+    if (profile === 'trusted_owner') {
+      assert.equal(card.props['data-gate-kind'], 'native_permission');
+      assert.match(serialized, new RegExp(t('loopx.stewardRuntime.gateNativeTitle')));
+      assert.equal(card.findAllByType('button').map(b => b.children.join('')).includes(t('loopx.stewardRuntime.switchAndRetry')), false);
+    } else {
+      assert.equal(card.props['data-gate-kind'], 'restricted_profile');
+      assert.match(serialized, new RegExp(t('loopx.stewardRuntime.gateRestrictedTitle')));
+      const switchBtn = card.findAllByType('button').find(b => b.children.join('') === t('loopx.stewardRuntime.switchAndRetry'))!;
+      await act(async () => { switchBtn.props.onClick(); await tick(); await tick(); });
+      assert.equal(configCalls.length, 2);
+      assert.equal(configCalls[0].namespace, 'manager_runtime');
+    }
+    const settingsBtn = card.findAllByType('button').find(b => b.children.join('') === t('loopx.stewardRuntime.openSettings'))!;
+    await act(async () => { settingsBtn.props.onClick(); });
+    assert.equal(settingsClicks, 1);
+    await act(async () => ui.unmount());
+  }
+});

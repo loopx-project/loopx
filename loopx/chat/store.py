@@ -892,6 +892,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         goal_draft: dict[str, Any] | None = None,
         return_dispatch_provider: str | None = None,
         return_source_message_id: str | None = None,
+        error_code: str | None = None,
+        gate: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Append a message, or return an identical explicit-ID retry.
 
@@ -900,6 +902,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         """
         session_dir = self._session_dir(session_id)
         path = session_dir / "messages.jsonl"
+        normalized_error_code = (
+            str(error_code).strip()[:80]
+            if role == "error" and isinstance(error_code, str) and error_code.strip()
+            else None
+        )
+        normalized_gate = (
+            {
+                key: str(gate[key]).strip()[:400]
+                for key in ("kind", "summary", "next_action")
+                if isinstance(gate.get(key), str) and gate[key].strip()
+            }
+            if role == "error" and isinstance(gate, dict)
+            else None
+        )
         payload = {
             "schema_version": CHAT_MESSAGE_SCHEMA_VERSION,
             "message_id": _opaque_id(
@@ -912,6 +928,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"origin": _opaque_id(origin, field="origin")} if origin else {}),
             **({"attachments": attachments} if attachments else {}),
             **({"goal_draft": goal_draft} if goal_draft and role == "agent" else {}),
+            **({"error_code": normalized_error_code} if normalized_error_code else {}),
+            **({"gate": normalized_gate} if normalized_gate and normalized_gate.get("kind") else {}),
             # Provenance of the first insertion. An explicit-ID replay returns
             # the original row, including the absence of this field on upgrade.
             **({"return_dispatch_provider": _opaque_id(return_dispatch_provider, field="return_dispatch_provider")}

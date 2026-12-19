@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
-import { ExecutorModelEditor } from '../src/components/ExecutorModelEditor';
+import { ExecutorModelEditor, ManagerRuntimeEditor } from '../src/components/ExecutorModelEditor';
 import { readStewardModel, saveStewardModel, stewardPolicyEditable } from '../src/loopx/executor-model';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import { t } from '../src/i18n';
@@ -212,5 +212,92 @@ test('a policy reverted between apply and readback surfaces as stale with a refr
   } finally {
     renderer?.unmount();
     fx.restore();
+  }
+});
+
+test('ManagerRuntimeEditor exposes current permission mode and saves through preview/apply/readback', async () => {
+  setLoopxHostId(null);
+  const stored: Record<string, unknown> = { steward_executor: v1Record };
+  const posts: Record<string, unknown>[] = [];
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const route = String(url).split('/').at(-1)!;
+    const method = init?.method ?? 'GET';
+    if (route === 'machine-configuration' && method === 'GET') {
+      return Response.json({ revision: 'rev-1', status: 'ready', machine_configuration: { namespaces: { ...stored } }, ...CATALOG });
+    }
+    if (route === 'preview' && method === 'POST') {
+      posts.push(JSON.parse(String(init!.body)));
+      return Response.json({ plan_revision: 'plan-2', current_revision: 'rev-1' });
+    }
+    if (route === 'apply' && method === 'POST') {
+      const body = JSON.parse(String(init!.body)) as { namespace: string; namespace_configuration: Record<string, unknown> };
+      posts.push(body);
+      stored[body.namespace] = body.namespace_configuration;
+      return Response.json({ transaction_id: 'txn-rt' });
+    }
+    throw new Error(`unexpected ${method} ${route}`);
+  };
+  let observed: string | null = null;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ManagerRuntimeEditor, { hostId: null, onSaved: p => { observed = p; } }));
+      await tick(); await tick();
+    });
+    const root = renderer!.root;
+    const trustedBtn = findButton(root, t('loopx.stewardRuntime.trustedOwner'));
+    const restrictedBtn = findButton(root, t('loopx.stewardRuntime.restricted'));
+    assert.equal(trustedBtn.props['aria-pressed'], true);
+    assert.equal(restrictedBtn.props['aria-pressed'], false);
+    await act(async () => { restrictedBtn.props.onClick(); });
+    await act(async () => { findButton(root, t('actions.save')).props.onClick(); await tick(); await tick(); });
+    assert.equal(observed, 'restricted');
+    assert.deepEqual(stored.manager_runtime, { schema_version: 'manager_runtime_profile_v0', runtime_profile: 'restricted' });
+    assert.equal(posts.length, 2);
+    assert.ok(textOf(root).includes(t('loopx.stewardRuntime.saved', t('loopx.stewardRuntime.restricted'))));
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('ManagerRuntimeEditor blocks saving trusted_owner on an unsupported executor and repairs invalid config', async () => {
+  setLoopxHostId(null);
+  const stored: Record<string, unknown> = {
+    steward_executor: { ...v1Record, executor_endpoint: 'claude-code' },
+    manager_runtime: { schema_version: 'manager_runtime_profile_v0', runtime_profile: 'invalid_mode' },
+  };
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const route = String(url).split('/').at(-1)!;
+    const method = init?.method ?? 'GET';
+    if (route === 'machine-configuration' && method === 'GET') {
+      return Response.json({ revision: 'rev-inv', status: 'invalid', machine_configuration: { namespaces: { ...stored } }, ...CATALOG });
+    }
+    if (route === 'preview' && method === 'POST') return Response.json({ plan_revision: 'plan-fix', current_revision: 'rev-inv' });
+    if (route === 'apply' && method === 'POST') {
+      const body = JSON.parse(String(init!.body)) as { namespace: string; namespace_configuration: Record<string, unknown> };
+      stored[body.namespace] = body.namespace_configuration;
+      return Response.json({ transaction_id: 'txn-fix' });
+    }
+    throw new Error(`unexpected ${method} ${route}`);
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(ManagerRuntimeEditor, { hostId: null }));
+      await tick(); await tick();
+    });
+    const root = renderer!.root;
+    assert.ok(textOf(root).includes(t('loopx.stewardRuntime.invalid')));
+    await act(async () => { findButton(root, t('loopx.stewardRuntime.trustedOwner')).props.onClick(); });
+    assert.ok(textOf(root).includes(t('loopx.stewardRuntime.unsupportedEndpoint', 'claude-code')));
+    assert.equal(findButton(root, t('actions.save')).props.disabled, true);
+    await act(async () => { findButton(root, t('loopx.stewardRuntime.restricted')).props.onClick(); });
+    assert.equal(findButton(root, t('actions.save')).props.disabled, false);
+  } finally {
+    renderer?.unmount();
+    globalThis.fetch = savedFetch;
   }
 });
