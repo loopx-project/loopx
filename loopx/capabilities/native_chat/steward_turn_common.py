@@ -20,6 +20,7 @@ from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
 )
 from ...control_plane.turn_driver.turn_contract_generated import LoopXTurnResultKind
+from ...control_plane.work_items.delivery_batch_scale import DELIVERY_BATCH_SCALE_CHOICES
 from ...control_plane.work_items.delivery_outcome import DeliveryOutcome
 
 if TYPE_CHECKING:
@@ -638,10 +639,20 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
     # This finite task's postcondition is the complete validated generation, not
     # the model's choice of progress wording or profile-minimum shorthand.
     normalized["result_kind"] = "validated_completion"
-    if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
-        normalized["delivery_batch_scale"] = "multi_surface"
+    if "delivery_batch_scale" in normalized:
+        raw_scale = normalized.get("delivery_batch_scale")
+        scale = raw_scale.strip() if isinstance(raw_scale, str) else None
+        if scale == "multi_surface_or_implementation":
+            normalized["delivery_batch_scale"] = "multi_surface"
+        elif scale is not None and scale not in DELIVERY_BATCH_SCALE_CHOICES:
+            normalized["delivery_batch_scale"] = "single_surface"
+        elif scale is not None:
+            normalized["delivery_batch_scale"] = scale
     if normalized.get("delivery_outcome") == DeliveryOutcome.SURFACE_ONLY.value:
         normalized["delivery_outcome"] = DeliveryOutcome.OUTCOME_PROGRESS.value
+    for field in ("work_evidence", "validation_evidence"):
+        if field in normalized:
+            normalized[field] = split_bounded_evidence_items(normalized[field], field=field)
     return normalized
 
 
@@ -879,8 +890,11 @@ def normalize_managed_turn_evidence_candidate(
 def normalize_steward_advancement_kernel_candidate(candidate: Mapping[str, object]) -> dict[str, object]:
     """Keep Steward advancement evidence within kernel per-item and total limits."""
     normalized = dict(candidate)
-    if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
+    raw_scale = normalized.get("delivery_batch_scale")
+    if raw_scale == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
+    elif raw_scale == "single":
+        normalized["delivery_batch_scale"] = "single_surface"
     for field in ("work_evidence", "validation_evidence"):
         if field in normalized:
             normalized[field] = split_bounded_evidence_items(normalized[field], field=field)

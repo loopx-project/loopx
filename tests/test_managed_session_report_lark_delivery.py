@@ -566,6 +566,31 @@ def test_report_candidate_normalization_and_prompt_rules_reject_surface_only_set
         {"result_kind": "validated_completion", "delivery_outcome": "primary_goal_outcome"}
     )
     assert preserved["delivery_outcome"] == "primary_goal_outcome"
+    assert "delivery_batch_scale" not in preserved
+
+    shorthand = normalize_report_kernel_candidate(
+        {
+            "result_kind": "validated_completion",
+            "delivery_batch_scale": "single",
+            "work_evidence": [" ".join(["evidence"] * 80)],
+        }
+    )
+    assert shorthand["delivery_batch_scale"] == "single_surface"
+    assert all(len(item) <= 240 for item in shorthand["work_evidence"])
+
+    canonical_report = normalize_report_kernel_candidate(
+        {"result_kind": "validated_completion", "delivery_batch_scale": "implementation"}
+    )
+    assert canonical_report["delivery_batch_scale"] == "implementation"
+
+    from loopx.capabilities.native_chat.steward_turn_common import (
+        normalize_steward_advancement_kernel_candidate,
+    )
+
+    adv_shorthand = normalize_steward_advancement_kernel_candidate(
+        {"result_kind": "validated_progress", "delivery_batch_scale": "single"}
+    )
+    assert adv_shorthand["delivery_batch_scale"] == "single_surface"
 
 
 @pytest.mark.usefixtures("_load_projector_consumers")
