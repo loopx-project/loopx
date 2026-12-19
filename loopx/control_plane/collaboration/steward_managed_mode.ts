@@ -838,16 +838,15 @@ function quotaRecoveryAttempt(
       || effects.scheduler_acknowledged !== false) {
     return {allowed: false};
   }
-  const suffix = "(?:\\.precommit-retry|\\.admission-retry|\\.precommit-retry\\.admission-retry|\\.quota-retry\\.[1-9][0-9]*)?";
   let qualified = false;
   if (request.advancement_choices !== undefined) {
-    const choicePattern = new RegExp(`^advancement\\.choice\\.[a-f0-9]{40}(?:\\.progress\\.[1-9][0-9]*)?${suffix}$`, "u");
+    const choicePattern = /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry|\.admission-retry|\.precommit-retry\.admission-retry|\.quota-retry\.[1-9][0-9]*)?$/u;
     const event = jsonObject(basis.selection_event);
     qualified = request.todo_id === null && choicePattern.test(operation) && basis.journal === "absent"
       && unboundSelection(prior, request, basis, false)
       && (event?.error_code === "quota_exhausted" || basis.selection_quota_exhausted === true);
   } else if (typeof request.todo_id === "string" && !!request.todo_id) {
-    const boundPattern = new RegExp(`^advancement\\.[a-f0-9]{40}(?:\\.progress\\.[1-9][0-9]*)?${suffix}$`, "u");
+    const boundPattern = /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry|\.admission-retry|\.precommit-retry\.admission-retry|\.quota-retry\.[1-9][0-9]*)?$/u;
     const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
     const eligibility = jsonObject(receipt?.commit_eligibility);
     const inspection = jsonObject(basis.inspection), recorded = jsonObject(inspection?.recorded_effects);
