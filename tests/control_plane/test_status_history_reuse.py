@@ -239,6 +239,31 @@ def test_status_reuses_one_history_scan_without_hiding_runtime_only_audit(
     ]
 
 
+def test_status_inspects_members_and_boundary_at_the_same_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry, runtime = _write_fixture(tmp_path)
+    original_read = Path.read_bytes
+
+    def replace_after_read(path: Path) -> bytes:
+        data = original_read(path)
+        if path == registry:
+            registry.write_text(json.dumps({"registry_role": "global-local", "goals": []}), encoding="utf-8")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+
+    def status():
+        return collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+
+    first = status()
+    assert first["goal_count"] == 2
+    assert "registry goals checked: 2" in first["contract"]["checks"]
+    assert any("registry boundary: project_local_private_registry" in c for c in first["contract"]["checks"])
+    second = status()
+    assert second["goal_count"] == 0
+    assert "registry goals checked: 0" in second["contract"]["checks"]
+    assert any("registry boundary: shared_local_registry" in c for c in second["contract"]["checks"])
+
+
 def test_status_projects_the_exact_run_index_digest(tmp_path: Path) -> None:
     registry_path, runtime_root = _write_fixture(tmp_path)
     index_path = (

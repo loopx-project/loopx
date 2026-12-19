@@ -24,13 +24,10 @@ from ...chat.ingress import (
     ensure_external_admission_scope,
     resolve_external_admission_source,
 )
-from ...chat.ingress_common import as_mapping as _as_mapping
+from ...chat.ingress_common import as_mapping as _as_mapping, session_live_steering_supported
 from ...chat_store import (
-    ChatSessionStore,
-    _atomic_write_json as _atomic_write_json,
-    _read_json as _read_json,
-    public_chat_turn,
-    RESUMABLE_SESSION_STATES,
+    CHAT_SESSION_MODE_ATTACHED, ChatSessionStore, RESUMABLE_SESSION_STATES,
+    _atomic_write_json as _atomic_write_json, _read_json as _read_json, public_chat_turn,
 )
 from ...control_plane import effect_runtime
 from ...control_plane.quota.automation_cadence_readback import (
@@ -1515,8 +1512,9 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                             or binding["context_kind"] == "steward" and allocation.get("selection_policy") == "flexible")):
                     candidates.append(session)
             current = max(candidates, key=lambda item: str(item.get("created_at") or ""), default=None)
+        steerable = session_live_steering_supported(current, controller=self.controller)
         return {"session_id": (current or {}).get("session_id"),
-            "target_turn_id": (current or {}).get("active_turn_id") or None,
+            "target_turn_id": ((current or {}).get("active_turn_id") or None) if steerable else None,
             "channel_id": (current or {}).get("channel_id")}
 
     def admit(self, *, binding_id: str, source: dict[str, Any], request_ref: str,
@@ -1804,6 +1802,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                     scope_current = manager_authorization_scope_is_current(
                         controller.registry_path, controller.manager_scope_resolver, current,
                         current.get("manager_authorization_scope_id"), runtime_root=controller.coordination_runtime_root)
+                live_steerable = session_live_steering_supported(current, controller=controller)
                 decision = deliver_native_mention(
                     SimpleNamespace(store=controller.store, steer_active_turn=steer_admitted),
                     session_id=current["session_id"], ingress_id=plan["client_turn_id"],
@@ -1815,6 +1814,8 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         and (capture.get("session_id") == current["session_id"]
                             or capture.get("session_id") is None and capture.get("target_turn_id") is None)
                         and current.get("channel_id") == selected["channel_id"]),
+                    live_steering_supported=live_steerable,
+                    queue_attachments_supported=current.get("session_mode") != CHAT_SESSION_MODE_ATTACHED and not target,
                     text_only=not row.get("attachments"), may_deliver_new=not recovering_request,
                     steering_text=row["message"], queued_text=row["message"], origin=_safe_origin(row))
                 row["mention_delivery"] = decision

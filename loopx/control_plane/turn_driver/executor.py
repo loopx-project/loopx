@@ -24,7 +24,6 @@ from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
 )
-from ..goals.goal_vision import normalize_goal_vision_packet
 from . import subagent_execution_topology as subagent
 from .command_validation import (
     TaskValidator,
@@ -68,9 +67,9 @@ from .host_recovery import GenericHostRecoveryDescriptor, prepare_host_invocatio
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
+    REQUIRED_HOST_RESULT_EVIDENCE_FIELDS as REQUIRED_HOST_RESULT_EVIDENCE_FIELDS,
     TurnHostReplayRequest,
     _assemble_loopx_turn_host_request,
-    _bounded_public_evidence,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
     validate_turn_preview_request,
@@ -83,6 +82,7 @@ from .host_binding import (
 from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
+    chat_agent_error_host_observation,
     classify_host_runner_exception,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
@@ -109,9 +109,14 @@ from .recovery import (
     require_turn_recovery_continuation,
 )
 from .replan_successor import (
+    HOST_AGENT_VISION_JSON_MAX_CHARS as HOST_AGENT_VISION_JSON_MAX_CHARS,
+    HOST_PATH_DELTA_MODES as HOST_PATH_DELTA_MODES,
     HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS as HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS,
+    bounded_public_evidence as _bounded_public_evidence,
     bounded_public_text as _bounded_public_text,
     has_nonempty_replan_successor,
+    normalize_host_path_delta as _normalize_host_path_delta,
+    normalize_optional_validation_evidence as _normalize_optional_validation_evidence,
     parse_host_replan_successor,
     validate_autonomous_replan_host_contract,
 )
@@ -152,9 +157,7 @@ __all__ = [
 
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
-HOST_AGENT_VISION_JSON_MAX_CHARS = 3_200
 HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS = 2_400
-HOST_PATH_DELTA_MODES = {"", "unchanged", "material_replan"}
 HOST_RESULT_TEXT_LIMITS = (
     ("classification", 120),
     ("recommended_action", 1_200),
@@ -283,121 +286,6 @@ def _prepare_host_dispatch(
     return capture, request, None
 
 
-def _normalize_host_path_delta(
-    plan: Mapping[str, Any],
-    result: Mapping[str, Any],
-    *,
-    unchanged_reason: str,
-    errors: list[str],
-    from_journal: bool = False,
-    allow_stop_outcome: bool = False,
-) -> tuple[str, dict[str, Any] | None]:
-    raw_path_delta_mode = result.get("path_delta_mode")
-    path_delta_mode = ""
-    if raw_path_delta_mode is None and "path_delta_mode" in result:
-        errors.append("path_delta_mode must be a string")
-    elif raw_path_delta_mode is not None and not isinstance(raw_path_delta_mode, str):
-        path_delta_mode = ""
-        errors.append("path_delta_mode must be a string")
-    else:
-        path_delta_mode = str(raw_path_delta_mode or "").strip()
-    raw_agent_vision = result.get("agent_vision_json")
-    if raw_agent_vision is None:
-        agent_vision_json = ""
-        if "agent_vision_json" in result:
-            errors.append("agent_vision_json must be a JSON string")
-    elif isinstance(raw_agent_vision, str):
-        agent_vision_json = raw_agent_vision.strip()
-    else:
-        agent_vision_json = ""
-        errors.append("agent_vision_json must be a JSON string")
-
-    # Older generic hosts only supplied an unchanged reason. Keep that
-    # contract valid while making new hosts classify material path changes.
-    if not path_delta_mode:
-        path_delta_mode = "material_replan" if agent_vision_json else "unchanged"
-    if path_delta_mode not in HOST_PATH_DELTA_MODES - {""}:
-        errors.append("path_delta_mode must be unchanged or material_replan")
-
-    agent_vision: dict[str, Any] | None = None
-    submitted_path_delta = None
-    if from_journal and "agent_vision" in result:
-        # Keep one decoded packet for Goal fields and capability attachments.
-        # Revalidate Goal semantics through their owner; capability owners
-        # validate their existing inline payloads before durable writeback.
-        try:
-            if "agent_vision_json" in result:
-                raise ValueError("cached vision cannot carry both packet forms")
-            packet = result["agent_vision"]
-            if not isinstance(packet, dict):
-                raise TypeError("cached agent_vision must be a JSON object")
-            submitted_path_delta = packet.get("path_delta")
-            lineage = turn_host_lineage(plan)
-            goal_vision = normalize_goal_vision_packet(
-                packet, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"] or None,
-            )
-            agent_vision = goal_vision
-            if "explore_result" in packet:
-                agent_vision = {**goal_vision, "explore_result": packet["explore_result"]}
-        except (TypeError, ValueError, RuntimeError) as exc:
-            errors.append(f"invalid cached agent_vision: {exc}")
-    elif agent_vision_json:
-        if len(agent_vision_json) > HOST_AGENT_VISION_JSON_MAX_CHARS:
-            errors.append(
-                "agent_vision_json exceeds "
-                f"{HOST_AGENT_VISION_JSON_MAX_CHARS} characters"
-            )
-        else:
-            try:
-                packet = json.loads(agent_vision_json)
-                if not isinstance(packet, dict):
-                    raise TypeError("agent_vision_json must decode to a JSON object")
-                submitted_path_delta = packet.get("path_delta")
-                lineage = turn_host_lineage(plan)
-                goal_vision = normalize_goal_vision_packet(
-                    packet, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"] or None,
-                )
-                agent_vision = goal_vision
-                if "explore_result" in packet:
-                    agent_vision = {**goal_vision, "explore_result": packet["explore_result"]}
-            except (json.JSONDecodeError, TypeError, ValueError, RuntimeError) as exc:
-                errors.append(f"invalid agent_vision_json: {exc}")
-
-    # The mode and outcome can disagree even when other vision fields fail
-    # normalization. Report that inconsistency in the same rejection.
-    path_delta = agent_vision.get("path_delta") if agent_vision is not None else submitted_path_delta
-    if path_delta_mode == "material_replan":
-        if agent_vision is None:
-            errors.append(
-                "material_replan requires agent_vision_json with goal_path_delta_v0"
-            )
-        elif not isinstance(path_delta, dict):
-            errors.append(
-                "material_replan agent_vision_json requires goal_path_delta_v0"
-            )
-        if isinstance(path_delta, dict) and path_delta.get("outcome") != (
-            "stop" if allow_stop_outcome else "replan"
-        ):
-            errors.append(
-                "material_replan goal_path_delta_v0 outcome must be "
-                + ("stop" if allow_stop_outcome else "replan")
-            )
-        if unchanged_reason:
-            errors.append("material_replan cannot also declare vision_unchanged_reason")
-    elif path_delta_mode == "unchanged":
-        if isinstance(path_delta, dict) and path_delta.get("outcome") not in ("continue", "no_change"):
-            errors.append("unchanged goal_path_delta_v0 outcome must be continue or no_change")
-        if agent_vision is not None:
-            if not isinstance(path_delta, dict):
-                errors.append("unchanged agent_vision_json requires goal_path_delta_v0")
-            if unchanged_reason:
-                errors.append("fresh agent_vision cannot also declare vision_unchanged_reason")
-        elif not agent_vision_json and not unchanged_reason:
-            errors.append("unchanged path_delta_mode requires vision_unchanged_reason")
-
-    return path_delta_mode, agent_vision
-
-
 def validate_loopx_turn_host_result(
     plan: Mapping[str, Any],
     value: Mapping[str, Any],
@@ -492,7 +380,7 @@ def validate_loopx_turn_host_result(
             transaction, result, kind=kind, from_journal=from_journal, errors=errors,
         )
         normalized.update(delivery)
-        for field in HOST_RESULT_EVIDENCE_LIMITS:
+        for field in REQUIRED_HOST_RESULT_EVIDENCE_FIELDS:
             evidence = _bounded_public_evidence(
                 result,
                 field,
@@ -501,6 +389,11 @@ def validate_loopx_turn_host_result(
             )
             if evidence is not None:
                 normalized[field] = evidence
+        optional_validation_evidence = _normalize_optional_validation_evidence(
+            result.get("validation_evidence")
+        )
+        if optional_validation_evidence is not None:
+            normalized["validation_evidence"] = optional_validation_evidence
 
         unchanged_reason = str(normalized.get("vision_unchanged_reason") or "")
         replan_successor = parse_host_replan_successor(
@@ -541,11 +434,11 @@ def validate_loopx_turn_host_result(
         or ("progress_observation_json" in result and result["progress_observation_json"] != "")
         or (from_journal and "progress_observation" in result)
         or has_nonempty_replan_successor(result, from_journal=from_journal)
-        or any(field in result for field in HOST_RESULT_EVIDENCE_LIMITS)
+        or any(field in result for field in REQUIRED_HOST_RESULT_EVIDENCE_FIELDS)
     ):
         errors.append(
             "non-material host results cannot declare path_delta_mode or "
-            "agent_vision_json, progress observation, replan_successor, or work/validation evidence"
+            "agent_vision_json, progress observation, replan_successor, or work evidence"
         )
     if subagent.subagent_execution_topology(plan) is not None:
         subagent.observe_subagent_host_result(plan, result, normalized, errors)
@@ -806,7 +699,7 @@ def _run_host_runner(
     except FirstPartyHostRuntimeRejected:
         raise
     except CodexChatAgentError as exc:  # typed by the adapter; its text stays behind this boundary
-        return {"ok": False, "reason": "CodexChatAgentError:" + exc.error_code, "returncode": None, "error_code": exc.error_code}
+        return chat_agent_error_host_observation(exc, exc.error_code)
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
         reason, failure_kind = classify_host_runner_exception(exc)
         return {
@@ -1031,6 +924,9 @@ def _host_result_stage(
                 terminal["error_code"] = rejected_launch
             elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
                 terminal["error_code"] = host_observation["error_code"]
+            reset_seconds = host_observation.get("quota_reset_seconds")
+            if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
+                terminal["quota_reset_seconds"] = reset_seconds
             return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):

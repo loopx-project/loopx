@@ -1,0 +1,650 @@
+"""Unit, negative-case, and deterministic smoke tests for bench_ckpt and ckpt_ablation."""
+from __future__ import annotations
+
+import functools
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from benchmark.runtime.bench_ckpt import (
+    BENCH_CKPT_QUALIFICATION_SCHEMA,
+    BENCH_CKPT_SCHEMA,
+    assert_not_historical_effect_replay,
+    clone_exclusive_lock,
+    extract_visible_history_prefix,
+    pack_bench_ckpt,
+    restore_bench_ckpt,
+    verify_bench_ckpt,
+)
+from benchmark.runtime.bench_ckpt_configs import (
+    build_long_horizon_study_manifest,
+    build_one_click_capture_request,
+    load_study_manifest,
+)
+from benchmark.runtime.ckpt_ablation import (
+    CANONICAL_ABLATION_ARMS,
+    CKPT_ABLATION_SUMMARY_SCHEMA,
+    ArmSwitchContract,
+    FaultStopPolicy,
+    build_abba_schedule,
+    deterministic_smoke_arm_driver,
+    enforce_local_subscription_only,
+    run_ckpt_ablation,
+    summarize_ablation_results,
+)
+from benchmark.tests.qualify_checkpoint_joint import qualify_local_bundle
+
+
+def _build_fixture_run(root: Path) -> dict[str, object]:
+    """Create a realistic mid-run optimization fixture with dead ends + build artifacts."""
+    root = root.resolve()
+    workspace = root / "workspace"
+    (workspace / "build").mkdir(parents=True)
+    (workspace / "solver.py").write_text(
+        "def solve(x: int) -> int:\n    return x * 2 + 10\n", encoding="utf-8"
+    )
+    # Untracked build artifact must also be preserved byte-for-byte.
+    (workspace / "build" / "kernel.bin").write_bytes(b"\x7fBIN\x00\x01\x02\x03")
+    (workspace / "candidate_state.json").write_text(
+        json.dumps({"bonus": 40.0, "attempts": ["dead-end-v1", "dead-end-v2"]}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    external_state = root / "external_state"
+    external_state.mkdir(parents=True)
+    scorer = external_state / "score.py"
+    scorer.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "ws = Path(os.environ['BENCH_CKPT_WORKSPACE'])\n"
+        "ext = Path(os.environ['BENCH_CKPT_EXTERNAL_STATE'])\n"
+        "state = json.loads((ws / 'candidate_state.json').read_text())\n"
+        "bias = json.loads((ext / 'fixture.json').read_text())['base']\n"
+        "artifact_ok = (ws / 'build' / 'kernel.bin').read_bytes().startswith(b'\\x7fBIN')\n"
+        "score = round(float(bias) + float(state['bonus']) + (10.0 if artifact_ok else 0.0), 4)\n"
+        "print(json.dumps({'score': score, 'passed': True, 'metrics': {'artifact_ok': artifact_ok}}))\n",
+        encoding="utf-8",
+    )
+    (external_state / "fixture.json").write_text(json.dumps({"base": 0.0}) + "\n", encoding="utf-8")
+
+    rollout = root / "rollout-session.jsonl"
+    events = [
+        {"seq": 0, "turn_id": "turn-001", "role": "user", "text": "Start optimization."},
+        {"seq": 1, "turn_id": "turn-001", "role": "assistant", "attempt": "dead-end-v1", "score": 32.0},
+        {"seq": 2, "turn_id": "turn-002", "role": "assistant", "attempt": "dead-end-v2", "score": 41.0},
+        {"seq": 3, "turn_id": "turn-003", "role": "assistant", "attempt": "plateau-v3", "score": 50.0},
+        {"seq": 4, "turn_id": "turn-004", "role": "assistant", "attempt": "post-boundary-not-in-prefix", "score": 51.0},
+    ]
+    rollout.write_text(
+        "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8"
+    )
+
+    loopx_state = root / "loopx_state"
+    loopx_state.mkdir(parents=True)
+    (loopx_state / "todos.json").write_text(
+        json.dumps([{"todo_id": "todo_plateau_001", "status": "open"}], indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (loopx_state / "quota.json").write_text(
+        json.dumps({"settled_effect_ids": ["eff-001", "eff-002", "eff-003"]}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (loopx_state / "cooldown.json").write_text(
+        json.dumps({"submission_cooldown_seconds": 3600, "last_submission_turn": "turn-003"}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "workspace": workspace,
+        "external_state": external_state,
+        "rollout": rollout,
+        "loopx_state": loopx_state,
+        "scorer_argv": [sys.executable, str(scorer)],
+        "dead_ends": ["dead-end-v1", "dead-end-v2"],
+    }
+
+
+def test_pack_verify_double_clean_restore_and_dual_mode_isolation(tmp_path: Path) -> None:
+    fx = _build_fixture_run(tmp_path / "src")
+    ckpt_dir = (tmp_path / "ckpt-mid-plateau").resolve()
+
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        dead_end_fingerprints=fx["dead_ends"],
+        elapsed_wall_seconds=16200.0,
+        effective_turns=18,
+    )
+    assert packed["schema_version"] == BENCH_CKPT_SCHEMA
+    assert packed["score"] == 50.0
+    assert packed["dead_end_count"] == 2
+    assert packed["settled_effect_count"] == 3
+
+    # Exact prefix stops at seq=3 and excludes seq=4.
+    prefix_events, expected_hist_sha = extract_visible_history_prefix(
+        fx["rollout"], turn_id="turn-003", seq=3
+    )
+    assert len(prefix_events) == 4
+    assert packed["visible_history_sha256"] == expected_hist_sha
+
+    verified = verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+    assert verified["ok"] is True
+    assert verified["entity_archive_verified"] is True
+    assert verified["score"] == 50.0
+
+    # Double independent clean restore + Managed & Attached dual-mode isolation via qualify_checkpoint_joint.
+    qual = qualify_local_bundle(
+        ckpt_dir,
+        packed["checkpoint_sha256"],
+        (tmp_path / "qualify-out").resolve(),
+    )
+    assert qual["schema_version"] == BENCH_CKPT_QUALIFICATION_SCHEMA
+    assert qual["passed"] is True
+    assert qual["double_restore_score_match"] is True
+    assert qual["captured_score"] == qual["restore_a_score"] == qual["restore_b_score"] == 50.0
+    assert qual["dual_mode_isolated"] is True
+    assert qual["historical_replay_blocked"] is True
+    assert qual["sealed_checkpoint_unchanged"] is True
+
+
+def test_summary_only_archives_and_tampering_are_rejected(tmp_path: Path) -> None:
+    fx = _build_fixture_run(tmp_path / "src")
+
+    # 1. Summary-only workspace (only evidence.json / summary.json) must be rejected.
+    summary_ws = (tmp_path / "summary-only-ws").resolve()
+    summary_ws.mkdir()
+    (summary_ws / "evidence.json").write_text('{"files": 4}\n', encoding="utf-8")
+    (summary_ws / "summary.json").write_text('{"score": 50.0}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="summary_only_archive_rejected"):
+        pack_bench_ckpt(
+            destination=(tmp_path / "bad-ckpt-1").resolve(),
+            task_id="grid_turing_robot",
+            stage="mid_plateau",
+            workspace=summary_ws,
+            external_state=fx["external_state"],
+            rollout_path=fx["rollout"],
+            turn_id="turn-003",
+            seq=3,
+            loopx_state=fx["loopx_state"],
+            scorer_argv=fx["scorer_argv"],
+        )
+
+    # 2. Rollout missing exact (turn_id, seq) boundary must be rejected.
+    bad_rollout = (tmp_path / "summary-rollout.jsonl").resolve()
+    bad_rollout.write_text('{"summary": "no real rollout events"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="summary_only_archive_rejected"):
+        extract_visible_history_prefix(bad_rollout, turn_id="turn-003", seq=3)
+
+    # 3. Byte tamper after sealing fails TS runtime.checkpoint_artifacts verification.
+    ckpt_dir = (tmp_path / "tamper-ckpt").resolve()
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+    )
+    (ckpt_dir / "components" / "workspace" / "solver.py").write_text("# tampered\n", encoding="utf-8")
+    with pytest.raises(Exception):
+        verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+
+
+def test_lock_contention_and_historical_effect_replay_guards(tmp_path: Path) -> None:
+    fx = _build_fixture_run(tmp_path / "src")
+    ckpt_dir = (tmp_path / "ckpt").resolve()
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="vliw_kernel_optimization",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+    )
+    clone = (tmp_path / "clone-1").resolve()
+    restore_bench_ckpt(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        destination=clone,
+        mode="managed_runtime",
+    )
+    with clone_exclusive_lock(clone):
+        with pytest.raises(RuntimeError, match="Clone lock contention"):
+            with clone_exclusive_lock(clone):
+                pass
+    with pytest.raises(ValueError, match="historical_side_effect_replay_blocked"):
+        assert_not_historical_effect_replay(clone, "eff-002")
+    assert_not_historical_effect_replay(clone, "eff-fresh-004")
+
+
+def test_abba_ablation_smoke_switches_compute_guard_and_fault_policy(tmp_path: Path) -> None:
+    # 1. Explicit off parity and invalid switch combinations.
+    assert CANONICAL_ABLATION_ARMS["arm0_baseline"].active_switches() == []
+    assert CANONICAL_ABLATION_ARMS["arm1_auto_fold"].attribution_kind == "single_factor"
+    assert CANONICAL_ABLATION_ARMS["arm3_meta_decision"].attribution_kind == "combined"
+    with pytest.raises(ValueError, match="must keep all switches explicitly off"):
+        ArmSwitchContract(
+            arm_id="bad_base",
+            label="Bad",
+            attribution_kind="baseline",
+            factors=(),
+            fold_mode="high_watermark",
+        )
+
+    # 2. Local-subscription-only compute guard blocks external commercial API keys.
+    with pytest.raises(ValueError, match="local_subscription_only_violation"):
+        enforce_local_subscription_only({"OPENAI_API_KEY": "fixture-forbidden-key"}, local_subscription_only=True)
+    with pytest.raises(ValueError, match="local_subscription_only_violation"):
+        enforce_local_subscription_only({"ANTHROPIC_API_KEY": "fixture-forbidden-key"}, local_subscription_only=True)
+    clean = enforce_local_subscription_only({"PATH": "/usr/bin:/bin"}, local_subscription_only=True)
+    assert clean["enforced"] is True
+    assert clean["billing_usd_policy"] == "unknown_for_fixed_subscription"
+
+    # 3. Fault-only stop policy forbids plateau/dead-end aborts and catches true faults.
+    with pytest.raises(ValueError, match="forbids aborting on normal exploration plateaus"):
+        FaultStopPolicy(abort_on_plateau=True)
+    policy = FaultStopPolicy()
+    assert policy.process_hang_seconds is None
+    assert policy.evaluate_fault(idle_seconds=86400, consecutive_scorer_crashes=0, consecutive_stale_blocker_turns=2) is None
+    assert FaultStopPolicy(process_hang_seconds=1800).evaluate_fault(idle_seconds=1800) == "fault_process_hang"
+    assert policy.evaluate_fault(consecutive_scorer_crashes=3) == "fault_scorer_crash"
+    assert policy.evaluate_fault(consecutive_stale_blocker_turns=5) == "fault_stale_blocker_coma"
+
+    # 4. Full deterministic <15m ABBA 4-arm ablation smoke from one checkpoint_sha256.
+    fx = _build_fixture_run(tmp_path / "src")
+    ckpt_dir = (tmp_path / "ckpt-smoke").resolve()
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        dead_end_fingerprints=fx["dead_ends"],
+    )
+    plan = build_abba_schedule(checkpoint_sha256=packed["checkpoint_sha256"], blocks=1)
+    assert plan["total_slots"] == 12  # 3 treatments x 4 ABBA slots (A1, B1, B2, A2)
+    assert [s["abba_position"] for s in plan["slots"][:4]] == ["A1", "B1", "B2", "A2"]
+
+    ablation_out = (tmp_path / "ablation-smoke").resolve()
+    summary = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        output_dir=ablation_out,
+        local_subscription_only=True,
+        env={"PATH": "/usr/bin:/bin"},
+        evidence_tier="deterministic_smoke",
+    )
+    assert summary["schema_version"] == CKPT_ABLATION_SUMMARY_SCHEMA
+    assert summary["evidence_tier"] == "deterministic_smoke"
+    assert summary["driver_kind"] == "deterministic_smoke"
+    assert summary["driver_name"] == "deterministic_smoke_arm_driver"
+    assert summary["all_arms_control_plane_under_5pct"] is True
+    assert set(summary["arms"]) == {
+        "arm0_baseline",
+        "arm1_auto_fold",
+        "arm2_session_retrieval",
+        "arm3_meta_decision",
+    }
+    assert summary["arms"]["arm0_baseline"]["billing_usd"] == "unknown"
+    assert summary["arms"]["arm2_session_retrieval"]["dead_end_repeat_rate"] == 0.0
+    assert summary["arms"]["arm0_baseline"]["dead_end_repeat_rate"] > 0.0
+    assert (ablation_out / "ablation-summary.json").is_file()
+    md_text = (ablation_out / "ablation-summary.md").read_text(encoding="utf-8")
+    assert "`deterministic_smoke_arm_driver` (`deterministic_smoke`)" in md_text
+
+
+def test_scorer_argv_relocation_source_removed_and_unrelocatable_rejection(tmp_path: Path) -> None:
+    """Cover standalone args, key=value args, source-dir deletion before restore, and pre-pack rejection."""
+    src_root = (tmp_path / "src-reloc").resolve()
+    fx = _build_fixture_run(src_root)
+    scorer_path = fx["external_state"] / "score_args.py"
+    scorer_path.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "cfg_path = None\n"
+        "state_path = None\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    tok = args[i]\n"
+        "    if tok == '--config':\n"
+        "        cfg_path = Path(args[i + 1])\n"
+        "        i += 2\n"
+        "    elif tok.startswith('--config='):\n"
+        "        cfg_path = Path(tok.split('=', 1)[1])\n"
+        "        i += 1\n"
+        "    elif tok == '--state':\n"
+        "        state_path = Path(args[i + 1])\n"
+        "        i += 2\n"
+        "    elif tok.startswith('--state='):\n"
+        "        state_path = Path(tok.split('=', 1)[1])\n"
+        "        i += 1\n"
+        "    else:\n"
+        "        i += 1\n"
+        "bias = json.loads(cfg_path.read_text())['base']\n"
+        "state = json.loads(state_path.read_text())\n"
+        "score = round(float(bias) + float(state['bonus']) + 10.0, 4)\n"
+        "print(json.dumps({'score': score, 'passed': True, 'metrics': {'cfg': str(cfg_path.resolve()), 'state': str(state_path.resolve())}}))\n",
+        encoding="utf-8",
+    )
+    cfg_file = fx["external_state"] / "fixture.json"
+    state_file = fx["workspace"] / "candidate_state.json"
+
+    # 1. Pack both standalone (--config <path>) and joined (--config=<path>) forms.
+    ckpt_split = (tmp_path / "ckpt-split-args").resolve()
+    packed_split = pack_bench_ckpt(
+        destination=ckpt_split,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=[sys.executable, str(scorer_path), "--config", str(cfg_file), "--state", str(state_file)],
+    )
+    ckpt_joined = (tmp_path / "ckpt-joined-args").resolve()
+    packed_joined = pack_bench_ckpt(
+        destination=ckpt_joined,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=[sys.executable, str(scorer_path), f"--config={cfg_file}", f"--state={state_file}"],
+    )
+
+    # 2. Pre-pack fail-closed rejection for un-relocatable external paths (before destination is created).
+    outside_cfg = (tmp_path / "outside-fixture.json").resolve()
+    outside_cfg.write_text(json.dumps({"base": 5.0}) + "\n", encoding="utf-8")
+    bad_argvs = [
+        [sys.executable, str(scorer_path), "--config", str(outside_cfg), "--state", str(state_file)],
+        [sys.executable, str(scorer_path), f"--config={outside_cfg}", f"--state={state_file}"],
+        [sys.executable, str(scorer_path), "--config=../../outside-fixture.json", f"--state={state_file}"],
+        [sys.executable, str(scorer_path), "--config=~/outside-fixture.json", f"--state={state_file}"],
+        [sys.executable, str(scorer_path), f"--config=file://{outside_cfg}", f"--state={state_file}"],
+    ]
+    for idx, bad_argv in enumerate(bad_argvs):
+        bad_dst = (tmp_path / f"ckpt-bad-{idx}").resolve()
+        with pytest.raises(ValueError, match="unrelocatable_scorer_arg"):
+            pack_bench_ckpt(
+                destination=bad_dst,
+                task_id="grid_turing_robot",
+                stage="mid_plateau",
+                workspace=fx["workspace"],
+                external_state=fx["external_state"],
+                rollout_path=fx["rollout"],
+                turn_id="turn-003",
+                seq=3,
+                loopx_state=fx["loopx_state"],
+                scorer_argv=bad_argv,
+            )
+        assert not bad_dst.exists()
+
+    # 3. Remove the entire original source directory BEFORE verifying and restoring so
+    #    no clone can silently read files from the source tree.
+    shutil.rmtree(src_root)
+    assert not src_root.exists()
+
+    for label, ckpt_dir, packed in (
+        ("split", ckpt_split, packed_split),
+        ("joined", ckpt_joined, packed_joined),
+    ):
+        verified = verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+        assert verified["ok"] is True
+        template = verified["manifest"]["point_metadata"]["score_receipt"]["scorer_template_argv"]
+        assert all(str(src_root) not in tok for tok in template)
+
+        qual = qualify_local_bundle(
+            ckpt_dir,
+            packed["checkpoint_sha256"],
+            (tmp_path / f"qual-{label}").resolve(),
+        )
+        assert qual["passed"] is True
+        assert qual["double_restore_score_match"] is True
+        assert qual["captured_score"] == qual["restore_a_score"] == qual["restore_b_score"] == 50.0
+
+        # Prove scorer reads from the restored clone's own materialized paths, not any external/shared dir.
+        from benchmark.runtime.bench_ckpt import _materialize_scorer_argv, _run_independent_scorer
+
+        clone_dir = (tmp_path / f"isolated-probe-{label}").resolve()
+        restored = restore_bench_ckpt(
+            checkpoint_root=ckpt_dir,
+            expected_sha256=packed["checkpoint_sha256"],
+            destination=clone_dir,
+            mode="managed_runtime",
+        )
+        mat_argv = _materialize_scorer_argv(
+            template,
+            workspace=Path(restored["workspace"]),
+            external_state=Path(restored["external_state"]),
+        )
+        direct = _run_independent_scorer(
+            mat_argv,
+            workspace=Path(restored["workspace"]),
+            external_state=Path(restored["external_state"]),
+        )
+        assert direct["metrics"]["cfg"] == str((Path(restored["external_state"]) / "fixture.json").resolve())
+        assert direct["metrics"]["state"] == str((Path(restored["workspace"]) / "candidate_state.json").resolve())
+
+
+def test_simulated_driver_cannot_emit_real_subscription_evidence_tier(tmp_path: Path) -> None:
+    """Default, explicit, and wrapped smoke drivers must never emit long_horizon_real_subscription."""
+    fx = _build_fixture_run(tmp_path / "src-tier")
+    ckpt_dir = (tmp_path / "ckpt-tier").resolve()
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        dead_end_fingerprints=fx["dead_ends"],
+    )
+
+    two_arms = ("arm0_baseline", "arm1_auto_fold")
+    for label, driver in (
+        ("default", None),
+        ("explicit", deterministic_smoke_arm_driver),
+        ("partial", functools.partial(deterministic_smoke_arm_driver, turns=2)),
+    ):
+        out_dir = (tmp_path / f"ablation-reject-{label}").resolve()
+        with pytest.raises(ValueError, match="evidence_tier_driver_mismatch"):
+            run_ckpt_ablation(
+                checkpoint_root=ckpt_dir,
+                expected_sha256=packed["checkpoint_sha256"],
+                output_dir=out_dir,
+                arm_ids=two_arms,
+                blocks=1,
+                local_subscription_only=True,
+                env={"PATH": "/usr/bin:/bin"},
+                arm_driver=driver,
+                evidence_tier="long_horizon_real_subscription",
+            )
+        assert not (out_dir / "ablation-summary.json").exists()
+        assert not (out_dir / "ablation-summary.md").exists()
+
+    # Direct summarize_ablation_results call must also refuse mislabeling smoke slot results.
+    valid_smoke_dir = (tmp_path / "ablation-valid-smoke").resolve()
+    smoke_summary = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        output_dir=valid_smoke_dir,
+        arm_ids=two_arms,
+        blocks=1,
+        local_subscription_only=True,
+        env={"PATH": "/usr/bin:/bin"},
+        evidence_tier="deterministic_smoke",
+    )
+    verified = verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+    plan = build_abba_schedule(checkpoint_sha256=packed["checkpoint_sha256"], arm_ids=two_arms, blocks=1)
+    with pytest.raises(ValueError, match="evidence_tier_driver_mismatch"):
+        summarize_ablation_results(
+            plan=plan,
+            checkpoint_info=verified,
+            slot_results=smoke_summary["slots"],
+            evidence_tier="long_horizon_real_subscription",
+        )
+
+    # Positive control: an explicit non-smoke driver may emit long_horizon_real_subscription and is named in reports.
+    def custom_local_subscription_driver(slot: dict, clone_info: dict, checkpoint_info: dict) -> dict:
+        return {
+            "status": "completed",
+            "stop_reason": "completed_budget",
+            "effective_turns": 1,
+            "trajectory": [],
+            "attempted_fingerprints": [f"real-{slot['arm_id']}-{slot['slot_index']}"],
+            "final_score": float(clone_info["restored_score"]) + 1.0,
+            "peak_score": float(clone_info["restored_score"]) + 1.0,
+            "control_plane_seconds": 0.01,
+            "total_wall_seconds": 10.0,
+            "peak_context_tokens": 50000,
+            "cold_prefill_tokens": 0,
+            "cached_input_tokens": 40000,
+            "uncached_input_tokens": 10000,
+            "output_tokens": 2000,
+            "billing_usd": "unknown",
+            "driver_kind": "local_subscription_driver",
+            "driver_name": "custom_local_subscription_driver",
+            "anomalies": [],
+        }
+
+    setattr(custom_local_subscription_driver, "_bench_driver_kind", "local_subscription_driver")
+    real_out = (tmp_path / "ablation-custom-real").resolve()
+    real_summary = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        output_dir=real_out,
+        arm_ids=two_arms,
+        blocks=1,
+        local_subscription_only=True,
+        env={"PATH": "/usr/bin:/bin"},
+        arm_driver=custom_local_subscription_driver,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert real_summary["evidence_tier"] == "long_horizon_real_subscription"
+    assert real_summary["driver_kind"] == "local_subscription_driver"
+    assert real_summary["driver_name"] == "custom_local_subscription_driver"
+    real_md = (real_out / "ablation-summary.md").read_text(encoding="utf-8")
+    assert "`custom_local_subscription_driver` (`local_subscription_driver`)" in real_md
+
+
+def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
+    manifest = build_long_horizon_study_manifest()
+    assert manifest["compute_boundary"]["local_subscription_only"] is True
+    assert manifest["fault_only_stop_policy"]["abort_on_plateau"] is False
+    assert len(manifest["stepped_milestones"]) == 3
+    for task_id in ("grid_turing_robot", "vliw_kernel_optimization", "ffmpeg_deterministic_opt"):
+        req = build_one_click_capture_request(task_id=task_id)
+        assert req["trigger"] == "fresh_replan"
+        assert req["controller_handoff"] is True
+        assert req["native_session"] is True
+        assert req["loopx_state"] is True
+        assert req["evaluation_opportunity"] is True
+        assert req["point_metadata"]["timeout_seconds"] == 43200
+
+    repo_manifest = (
+        Path(__file__).resolve().parents[1]
+        / "edgebench"
+        / "studies"
+        / "ckpt-12h-abba-ablation"
+        / "manifest.v0.json"
+    )
+    loaded = load_study_manifest(repo_manifest)
+    assert loaded == manifest
+
+    # Verify CLI smoke invocations for bench_ckpt and qualify_checkpoint_joint --local-bundle.
+    fx = _build_fixture_run(tmp_path / "cli-src")
+    ckpt_dir = (tmp_path / "cli-ckpt").resolve()
+    pack_proc = subprocess.run(
+        [
+            sys.executable, "-m", "benchmark.runtime.bench_ckpt", "pack",
+            "--destination", str(ckpt_dir),
+            "--task-id", "ffmpeg_deterministic_opt",
+            "--stage", "early_baseline",
+            "--workspace", str(fx["workspace"]),
+            "--external-state", str(fx["external_state"]),
+            "--rollout-path", str(fx["rollout"]),
+            "--turn-id", "turn-003",
+            "--seq", "3",
+            "--loopx-state", str(fx["loopx_state"]),
+            "--scorer-argv-json", json.dumps(fx["scorer_argv"]),
+            "--dead-end-fingerprint", "dead-end-v1",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    packed = json.loads(pack_proc.stdout)
+    qual_proc = subprocess.run(
+        [
+            sys.executable, "-m", "benchmark.tests.qualify_checkpoint_joint",
+            "--local-bundle", str(ckpt_dir),
+            "--expected-sha256", packed["checkpoint_sha256"],
+            "--output", str((tmp_path / "cli-qual").resolve()),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    qual = json.loads(qual_proc.stdout)
+    assert qual["passed"] is True
+    assert qual["double_restore_score_match"] is True
+
+
+def test_native_codex_ordinal_rollout_prefix_extraction(tmp_path: Path) -> None:
+    """Native Codex rollouts use top-level ordinal + payload.turn_id on turn boundary events."""
+    rollout = (tmp_path / "codex-native-rollout.jsonl").resolve()
+    events = [
+        {"timestamp": "2026-11-08T07:03:39Z", "ordinal": 0, "type": "session_meta", "payload": {"session_id": "s1"}},
+        {"timestamp": "2026-11-08T07:04:00Z", "ordinal": 1, "type": "response_item", "payload": {"role": "assistant"}},
+        {
+            "timestamp": "2026-11-08T13:15:30Z",
+            "ordinal": 2,
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "turn-real-001", "root_turn_id": "turn-real-001"},
+        },
+        {"timestamp": "2026-11-08T13:16:00Z", "ordinal": 3, "type": "response_item", "payload": {"role": "user"}},
+    ]
+    rollout.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+    prefix, sha = extract_visible_history_prefix(rollout, turn_id="turn-real-001", seq=2)
+    assert len(prefix) == 3
+    assert prefix[-1]["ordinal"] == 2
+    assert len(sha) == 64
+
+    with pytest.raises(ValueError, match="summary_only_archive_rejected"):
+        extract_visible_history_prefix(rollout, turn_id="turn-missing", seq=2)

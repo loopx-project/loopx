@@ -1300,6 +1300,38 @@ def test_remove_tree_tolerant_reclaims_readonly_and_skips_links(tmp_path: Path) 
         os.chmod(hard_source, 0o644)
 
 
+def test_isolated_shards_seed_only_verified_vocabulary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from loopx.control_plane.turn_driver import tiktoken_bundled_cache as tokenizer
+    from scripts.qualify_release_commit import _isolated_env
+
+    monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
+    monkeypatch.delenv("DATA_GYM_CACHE_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    data = b"synthetic vocabulary"
+    name = tokenizer.DEFAULT_TOKENIZER_ENCODING
+    monkeypatch.setitem(tokenizer._TIKTOKEN_ENCODING_CACHE_SPECS, name, ("fixture", hashlib.sha256(data).hexdigest()))
+    source = tmp_path / ".cache" / "tiktoken"
+    source.mkdir(parents=True)
+    vocab = source / tokenizer.tiktoken_cache_filename(name)
+    (source / "unrelated").write_bytes(b"private")
+
+    def shard(label: str) -> Path:
+        env = _isolated_env(tmp_path / label, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[])
+        return Path(env["TMPDIR"]) / "data-gym-cache"
+
+    vocab.write_bytes(b"wrong")
+    assert not shard("corrupt").exists()
+    vocab.write_bytes(data)
+    cache = shard("valid")
+    vocab.unlink()
+    assert list(cache.iterdir()) == [cache / vocab.name]
+    assert (cache / vocab.name).read_bytes() == data
+    vocab.write_bytes(data)
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", "")
+    assert not shard("disabled").exists()
+
+
 def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

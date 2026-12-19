@@ -639,3 +639,171 @@ def test_primed_turn_elides_unchanged_subsections_inside_changed_goal(tmp_path, 
     turn3 = native_manager_context(snap2, adapter, runtime_root=tmp_path, capture_root=tmp_path)
     assert "context_delta" not in turn3
     assert "unchanged_since_snapshot" not in turn3["goals"][0]["current_todos"]
+
+
+def test_isolated_cascade_native_turn_preserves_delegation_targets_without_clobbering_foreground_baseline(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    monkeypatch.delenv("LOOPX_MANAGER_DELTA_DELIVERY", raising=False)
+
+    def _snapshot(snapshot_id: str) -> dict:
+        return {
+            "schema_version": "manager_turn_context_v1",
+            "snapshot_id": snapshot_id,
+            "authorization_scope_id": "scope-isolated-1",
+            "coverage": {"complete": True},
+            "context_delegation": {
+                "source_id": "req-shared",
+                "mode": "context_only",
+                "targets": [{"goal_id": "active-goal", "agent_id": "worker-a"}],
+                "instruction": "Delegate only within authorized targets. " * 40,
+            },
+            "goals": [
+                {
+                    "goal_id": "active-goal",
+                    "recent_delivery_history": {
+                        "status": "read",
+                        "deliveries": [
+                            {"todo_id": f"d_{i}", "summary": "Delivery detail " + ("y" * 180)}
+                            for i in range(12)
+                        ],
+                    },
+                }
+            ],
+        }
+
+    adapter = _adapter("trusted_owner")
+    adapter.cascade_id = "cascade-isolated-1"
+    adapter._system_primed = False
+    adapter._manager_context_delta_baseline = None
+    adapter._pending_context_delta_state = None
+    turn1 = native_manager_context(_snapshot("snap-1"), adapter, runtime_root=tmp_path, capture_root=tmp_path)
+    assert "context_read" in turn1
+    committed_baseline = adapter._pending_context_delta_state.baseline
+    adapter._manager_context_delta_baseline = committed_baseline
+    adapter._pending_context_delta_state = None
+    adapter._system_primed = True
+
+    # An isolated-cascade native Steward turn must offload heavy sections without emitting
+    # a delta against the foreground chat cascade or stripping context_delegation.targets.
+    isolated_turn = native_manager_context(
+        _snapshot("snap-2"),
+        adapter,
+        runtime_root=tmp_path,
+        capture_root=tmp_path,
+        isolated_cascade=True,
+    )
+    assert "context_read" in isolated_turn
+    assert "context_delta" not in isolated_turn
+    assert isolated_turn["context_delegation"]["targets"] == [
+        {"goal_id": "active-goal", "agent_id": "worker-a"}
+    ]
+    assert "unchanged_since_snapshot" not in isolated_turn["context_delegation"]
+    assert adapter._pending_context_delta_state is None
+    assert adapter._manager_context_delta_baseline is committed_baseline
+
+    # Subsequent interactive foreground turn on the same cascade still gets its normal delta.
+    fg_turn2 = native_manager_context(_snapshot("snap-3"), adapter, runtime_root=tmp_path, capture_root=tmp_path)
+    assert "context_delta" in fg_turn2
+    assert fg_turn2["context_delegation"]["unchanged_since_snapshot"] == "snap-1"
+    assert fg_turn2["context_delegation"]["targets_count"] == 1
+
+
+def test_steward_validation_context_recovers_delegation_targets_from_elided_delta_stub(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
+    from loopx.capabilities.native_chat.steward_turn_context import resolve_steward_validation_context
+    import loopx.capabilities.manager_context as manager_context_pkg
+
+    elided_context = {
+        "schema_version": "manager_turn_context_v1",
+        "context_delegation": {
+            "source_id": "req-delta-1",
+            "mode": "context_only",
+            "targets_count": 1,
+            "unchanged_since_snapshot": "snap-1",
+            "read_reference": {"pointer": "/context_delegation", "command": "loopx quota context-read"},
+        },
+    }
+    full_delegation = {
+        "source_id": "req-delta-1",
+        "mode": "context_only",
+        "targets": [{"goal_id": "goal-alpha", "agent_id": "worker-1"}],
+    }
+    valid_candidate = {
+        "context_handoff": [
+            {
+                "goal_id": "goal-alpha",
+                "agent_id": "worker-1",
+                "brief": {
+                    "schema_version": "collaboration_brief_v0",
+                    "purpose": "Advance stalled PR #42",
+                    "context": "Stalled after review.",
+                    "constraints": ["Public-safe only"],
+                    "inputs": [],
+                    "acceptance": ["Updated branch and passing verification."],
+                    "return_requirement": "Return the verified PR head and review summary.",
+                },
+            }
+        ]
+    }
+    unauthorized_candidate = {
+        "context_handoff": [
+            {
+                **valid_candidate["context_handoff"][0],
+                "agent_id": "intruder",
+            }
+        ]
+    }
+
+    store = SimpleNamespace(
+        load_session=lambda _sid: {"session_id": "s1", "goal_id": "loopx-manager"},
+        load_turn=lambda _sid, _tid: {"turn_id": "t2"},
+    )
+    controller = SimpleNamespace(
+        store=store,
+        registry_path=tmp_path / "registry.json",
+        coordination_runtime_root=tmp_path,
+        project_contexts=SimpleNamespace(conversation_bindings=None),
+    )
+    host = StewardTurnHost(controller)
+
+    # Path A: recover from adapter._pending_context_delta_state.full_offloaded_context
+    adapter_with_pending = SimpleNamespace(
+        _pending_context_delta_state=SimpleNamespace(
+            full_offloaded_context={"context_delegation": full_delegation}
+        )
+    )
+    host._validation_context = resolve_steward_validation_context(
+        host, session_id="s1", turn_id="t2", adapter=adapter_with_pending, context=elided_context
+    )
+    normalized = host._normalize_steward_actions(valid_candidate, elided_context)
+    assert normalized["validation_error"] is None
+    assert normalized["context_handoff"][0]["agent_id"] == "worker-1"
+    denied = host._normalize_steward_actions(unauthorized_candidate, elided_context)
+    assert denied["validation_error"] == "unauthorized context_handoff recipient: goal-alpha/intruder"
+
+    # Path B: recover via manager_context.authority when pending delta state was cleared,
+    # while rejecting mismatched source_id.
+    monkeypatch.setattr(
+        manager_context_pkg,
+        "authority",
+        lambda _rt, _reg, _sess, _turn: dict(full_delegation),
+    )
+    host._validation_context = resolve_steward_validation_context(
+        host, session_id="s1", turn_id="t2", adapter=SimpleNamespace(), context=elided_context
+    )
+    assert host._normalize_steward_actions(valid_candidate, elided_context)["validation_error"] is None
+
+    mismatched_elided = {
+        **elided_context,
+        "context_delegation": {**elided_context["context_delegation"], "source_id": "foreign-source"},
+    }
+    host._validation_context = resolve_steward_validation_context(
+        host, session_id="s1", turn_id="t2", adapter=SimpleNamespace(), context=mismatched_elided
+    )
+    assert (
+        host._normalize_steward_actions(valid_candidate, mismatched_elided)["validation_error"]
+        == "unauthorized context_handoff recipient: goal-alpha/worker-1"
+    )

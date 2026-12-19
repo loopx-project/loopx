@@ -474,5 +474,116 @@ test('GoalPermissionPicker hosts auto-continue progressively inside its menu and
   assert.equal(disabledItem.props['aria-checked'], false);
   assert.equal(disabledItem.props.disabled, true);
   assert.equal(disabledItem.props.title, 'Requires workspace write permission');
+
+  // Default fallback hint distinguishes reviewed OAR read-only restriction from codex workspace-write restriction.
+  const { t } = await import('../src/i18n');
+  await act(async () => {
+    ui.update(renderPicker({ checked: true, available: false, reviewed: true, onChange: () => {} }));
+  });
+  assert.equal(ui.root.findByProps({ 'data-goal-continue-menu-item': 'true' }).props.title, t('loopx.goal.autoContinueReadOnlyHint'));
+  await act(async () => {
+    ui.update(renderPicker({ checked: true, available: false, reviewed: false, onChange: () => {} }));
+  });
+  assert.equal(ui.root.findByProps({ 'data-goal-continue-menu-item': 'true' }).props.title, t('loopx.goal.autoContinuePermissionHint'));
+  await act(async () => ui.unmount());
+});
+
+test('GoalConfirm enables reviewed auto-continue for agy full_access, blocks read_only downgrade, and keeps codex full_access local', async ctx => {
+  installMinimalDom(ctx);
+  const { Popover } = await import('../src/components/Popover');
+  const capabilities: GoalAgentCapability[] = [
+    {
+      agent: 'agy', goalAgentId: 'agy-cli', available: true,
+      permissions: [
+        { id: 'read_only', available: true },
+        { id: 'workspace_auto', available: true },
+        { id: 'full_access', available: true },
+      ],
+      reviewedLaunch: { executorId: 'agy-cli', maxLength: 1000, detailOverhead: 10 },
+    },
+    {
+      agent: 'codex', goalAgentId: 'codex', available: true,
+      permissions: [
+        { id: 'read_only', available: true },
+        { id: 'workspace_auto', available: true, sandboxed: true },
+        { id: 'full_access', available: true },
+      ],
+      managedLaunch: { maxLength: 1000, detailOverhead: 10 },
+    },
+  ];
+  const previews: Record<string, unknown>[] = [];
+  const applies: Record<string, unknown>[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/capabilities')) return Response.json({ agents: capabilities });
+    if (path.endsWith('/workspaces')) return Response.json({ workspaces: [] });
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    if (path.endsWith('/preview')) {
+      previews.push(body);
+      return Response.json({ ...body, goalId: 'g-full', goalAgent: body.unrestrictedExecutor ?? body.agent, title: 'Full Access Goal', proposalId: `p-${previews.length}` });
+    }
+    applies.push(body);
+    return Response.json({ goalId: 'g-full', threadId: 't-full' });
+  });
+  const { api } = makeStubApi({ agy: [], codex: [] });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(GoalConfirm, {
+      api, token: 'tok', agent: 'agy', agentLabel: id => id, cwd: '/workspace/loopx',
+      permission: 'full_access', text: 'Ship full access reviewed loop', model: null, effort: null,
+      continueGoal: true, initialCapabilities: capabilities,
+      onCreated: () => {}, onCancel: () => {},
+    }));
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // 1. agy + full_access starts with reviewed auto-continue ON.
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], true);
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0]!.permission, 'full_access');
+  assert.equal(previews[0]!.executionOwner, 'core_turn');
+  assert.equal(previews[0]!.unrestrictedExecutor, 'agy-cli');
+
+  // 2. Switching permission to read_only while consent is set blocks confirm instead of silently downgrading.
+  const pickPerm = async (id: string) => {
+    const picker = ui.root.findByType(GoalPermissionPicker);
+    await act(async () => { picker.props.onChange(id as never); await flush(); });
+  };
+  const settle = async () => act(async () => { await new Promise(r => setTimeout(r, 260)); await flush(); });
+  await pickPerm('read_only');
+  await settle();
+  assert.equal(ui.root.findByProps({ className: 'primary' }).props.disabled, true);
+  assert.equal(previews.length, 1);
+
+  // 3. Restoring full_access unblocks and confirms with full_access + core_turn + agy-cli.
+  await pickPerm('full_access');
+  await settle();
+  assert.equal(ui.root.findByProps({ className: 'primary' }).props.disabled, false);
+
+  // 4. Switching agent to codex under full_access keeps codex on a local Workbench thread (no core_turn sandbox downgrade).
+  const pickAgent = async (id: string) => {
+    const opts = ui.root.findAllByType(Popover)[0]!.props.children(() => {});
+    const item = opts.find((el: React.ReactElement) => el.key === id)!;
+    await act(async () => { item.props.onClick(); await flush(); });
+  };
+  await pickAgent('codex');
+  await settle();
+  assert.equal(ui.root.findAllByProps({ role: 'switch' }).length, 0);
+  assert.equal(previews.at(-1)!.agent, 'codex');
+  assert.equal(previews.at(-1)!.permission, 'full_access');
+  assert.equal(previews.at(-1)!.executionOwner, undefined);
+  assert.equal(previews.at(-1)!.unrestrictedExecutor, undefined);
+
+  // 5. Switching back to agy restores reviewed auto-continue under full_access and applies cleanly.
+  await pickAgent('agy');
+  await settle();
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], true);
+  await act(async () => { ui.root.findByProps({ className: 'primary' }).props.onClick(); await flush(); });
+  assert.equal(applies.length, 1);
+  assert.equal(applies[0]!.agent, 'agy');
+  assert.equal(applies[0]!.permission, 'full_access');
+  assert.equal(applies[0]!.executionOwner, 'core_turn');
+  assert.equal(applies[0]!.unrestrictedExecutor, 'agy-cli');
   await act(async () => ui.unmount());
 });
