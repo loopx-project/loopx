@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
-import { countCronFires, cronMatches, describeCron, isValidTimezone, nextCron, parseCron, zonedParts, type CronFields } from './cron.js';
+import { countCronFires, cronMatches, describeCron, hasCalendarDate, isValidTimezone, nextCron, parseCron, zonedParts, type CronFields } from './cron.js';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { turnOutcome, type TurnEnd } from './lifecycle.js';
@@ -61,6 +61,31 @@ const minuteKey = (at: Date, tz?: string | null) => {
 };
 
 type ChangeListener = () => void;
+
+function scheduleExpired(schedule: ScheduleRecord, now: Date): boolean {
+  return schedule.endAt != null && now.getTime() >= Date.parse(schedule.endAt)
+    || schedule.maxRuns != null && (schedule.runCount ?? 0) >= schedule.maxRuns;
+}
+
+function scheduleConfig(s: ScheduleRecord, adapters: ReadonlyMap<string, AgentAdapter>) {
+  let fields: CronFields | null = null;
+  let problem: string | null = null;
+  try {
+    fields = parseCron(s.cron);
+  } catch (err) {
+    problem = err instanceof Error ? err.message : 'cron 表达式无效';
+  }
+  if (s.timezone && !isValidTimezone(s.timezone)) problem ??= '时区无效';
+  if (!adapters.has(s.agent)) problem ??= 'agent 实例已不存在';
+  return { fields, problem };
+}
+
+/** Housekeeping must recognize stale bindings even before the next tick disables them. */
+export function keepsThreadActive(schedule: ScheduleRecord, now: Date, adapters: ReadonlyMap<string, AgentAdapter>): boolean {
+  if (scheduleExpired(schedule, now)) return false;
+  const { fields, problem } = scheduleConfig(schedule, adapters);
+  return !problem && fields !== null && hasCalendarDate(fields);
+}
 
 /**
  * Runs recurring tasks: on each tick, every enabled schedule whose cron matches the minute gets
@@ -306,7 +331,7 @@ export class Scheduler {
     this.quietArchives.delete(threadId);
     // A notice sent during the turn is still something the person should see.
     if (!thread || thread.unread) return;
-    void this.manager.updateThread(threadId, { archived: true }, scheduledTurnId ?? undefined).catch(() => undefined);
+    void this.manager.updateThread(threadId, { archived: true }, scheduledTurnId ? { quietTurnId: scheduledTurnId } : undefined).catch(() => undefined);
   }
 
   /** Due one-shot follow-ups share turn execution and run history with recurring schedules. */
@@ -474,15 +499,7 @@ export class Scheduler {
   list(): ScheduleView[] {
     const latest = this.store.latestScheduleRuns();
     return this.store.listSchedules().map((s) => {
-      let fields: CronFields | null = null;
-      let problem: string | null = null;
-      try {
-        fields = parseCron(s.cron);
-      } catch (err) {
-        problem = err instanceof Error ? err.message : 'cron 表达式无效';
-      }
-      if (s.timezone && !isValidTimezone(s.timezone)) problem ??= '时区无效';
-      if (!this.adapters.has(s.agent)) problem ??= 'agent 实例已不存在';
+      let { fields, problem } = scheduleConfig(s, this.adapters);
       if (s.mode === 'same' && s.threadId) {
         const bound = this.store.getThread(s.threadId);
         if (!bound) problem ??= '绑定的对话已删除';
@@ -617,8 +634,7 @@ export class Scheduler {
   // ---------- validation, shared by create and update ----------
 
   private expired(schedule: ScheduleRecord, now: Date): boolean {
-    const expired = schedule.endAt != null && now.getTime() >= Date.parse(schedule.endAt)
-      || schedule.maxRuns != null && (schedule.runCount ?? 0) >= schedule.maxRuns;
+    const expired = scheduleExpired(schedule, now);
     if (expired && schedule.enabled) this.store.updateSchedule(schedule.id, { enabled: false });
     return expired;
   }
