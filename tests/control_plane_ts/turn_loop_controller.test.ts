@@ -357,6 +357,28 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     assert.equal(res.ok, true);
     assert.deepEqual((res.value as JsonObject).followups, [{recheck_after_seconds: 600}]);
   }
+  const explicitResetRes = controllerRequest({
+    operation: "scheduled_followup",
+    decision: replanDecision,
+    actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+    obligation: replanObligation,
+    wait_count: 1,
+    checks: [makeReplanCheck(hostFailure, "quota_exhausted", {quota_reset_seconds: 14400})],
+  });
+  assert.equal(explicitResetRes.ok, true);
+  assert.deepEqual((explicitResetRes.value as JsonObject).followups, [{recheck_after_seconds: 14400}]);
+  for (const [waitCount, expectedDelay] of [[2, 1200], [3, 2400], [5, 3600]] as const) {
+    const backoffRes = controllerRequest({
+      operation: "scheduled_followup",
+      decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+      obligation: replanObligation,
+      wait_count: waitCount,
+      checks: [makeReplanCheck(hostFailure, "quota_exhausted")],
+    });
+    assert.equal(backoffRes.ok, true);
+    assert.deepEqual((backoffRes.value as JsonObject).followups, [{recheck_after_seconds: expectedDelay}]);
+  }
   for (const badCheck of [
     makeReplanCheck(legacyHostFailure, "runtime_error"),
     makeReplanCheck(hostFailure, "quota_exhausted", {quota_slot_spend_count: 1}),

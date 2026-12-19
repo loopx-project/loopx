@@ -157,6 +157,23 @@ function quotaEffectiveAction(facts: RunFacts, decision: RunDecision): string {
   return EffectiveAction.QUOTA_SKIP;
 }
 
+export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600;
+export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000;
+export const QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS = 3600;
+
+/** Single authority for quota-exhausted retry cooldown and multi-wave backoff. */
+export function quotaCooldownSeconds(result: JsonObject | null | undefined, quotaAttempt = 1): number {
+  const explicit = result?.quota_reset_seconds;
+  if (typeof explicit === "number" && Number.isSafeInteger(explicit) && explicit > 0) {
+    return Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS, Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS, explicit));
+  }
+  const normalizedAttempt = Number.isSafeInteger(quotaAttempt) && quotaAttempt >= 1 ? quotaAttempt : 1;
+  return Math.min(
+    QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS,
+    QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS * (2 ** Math.min(normalizedAttempt - 1, 3)),
+  );
+}
+
 /** Narrow an already admitted Quota decision using a qualified prior attempt.
  * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
 export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {

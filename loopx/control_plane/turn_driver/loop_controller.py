@@ -316,6 +316,8 @@ class ScheduledTurnCheck(NamedTuple):
                 result["turn_start_capability_hook_dispatch"] = hook_facts
         if "error_code" in self.execution:
             result["error_code"] = self.execution.get("error_code")
+        if "quota_reset_seconds" in self.execution:
+            result["quota_reset_seconds"] = self.execution.get("quota_reset_seconds")
         if self.execution.get("status") == "failed" and "host_failure" in self.execution and "host_failure" not in result:
             result["host_failure"] = self.execution["host_failure"]
         if self.watch_observation:

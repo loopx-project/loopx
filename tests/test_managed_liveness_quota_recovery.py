@@ -342,3 +342,284 @@ def test_progress_after_failed_choice_bridges_open_lock_timeout_with_direct_prog
         patch.object(mr, "_open_writeback_lock_timeout_unsettled", return_value=False),
     ):
         assert mr.progress_after_failed_choice(object(), _FakeStore(), actor, choices, op, failed_turn, None) is None
+
+
+def test_executor_and_rendering_propagate_numeric_quota_reset_seconds_without_prose() -> None:
+    def _raise_quota(_request: Any) -> dict[str, Any]:
+        raise CodexChatAgentError(
+            "Individual quota reached. Resets in 4h32m15s.",
+            gate=None,
+            error_code="quota_exhausted",
+        )
+
+    result = _run_host_runner({"prompt": "hi"}, runner=_raise_quota)
+    assert result["ok"] is False
+    assert result["error_code"] == "quota_exhausted"
+    assert result["failure_kind"] == "quota_exhausted"
+    assert result["reason"] == "CodexChatAgentError:quota_exhausted"
+    assert result["quota_reset_seconds"] == 4 * 3600 + 32 * 60 + 15
+    assert "Resets in" not in str(result["reason"])
+
+    exc = CodexChatAgentError("Quota will reset after 2h 15m.", gate=None, error_code="quota_exhausted")
+    payload = build_turn_error_payload({}, exc, turn_command="run-once")
+    assert payload["error_code"] == "quota_exhausted"
+    assert payload["quota_reset_seconds"] == 2 * 3600 + 15 * 60
+
+
+def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota() -> None:
+    session_id = "00000000000000000000000000000004"
+    worktree = "/tmp/loopx-wt-fixture-bound"
+    workspace = "/tmp/loopx-repo-fixture-bound"
+    todo_id = "todo_fixture_bound_01"
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "goal-alpha",
+        "goal_instance_id": None,
+        "session_id": session_id,
+        "agent_id": "worker-a",
+        "workspace_path": worktree,
+    }
+    base_op = "advancement." + "a" * 40 + ".progress.4"
+    prior_op = base_op + ".precommit-retry"
+    turn_key = "sha256:" + "f" * 64
+    req = {
+        "operation": "native_turn",
+        "host": "oar",
+        "actor": actor,
+        "turn_instance_id": "managed-session." + prior_op,
+        "todo_id": todo_id,
+        "work_kind": "native_turn",
+        "validation_command": None,
+    }
+    completed_at = "2026-01-15T10:00:00Z"
+    completed_ms = int(datetime(2026, 1, 15, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def make_params(
+        *,
+        now_ms: int,
+        quota_attempt: int = 2,
+        error_code: str = "quota_exhausted",
+        failure_kind: str = "quota_exhausted",
+        quota_reset_seconds: int | None = None,
+        state_written: bool = False,
+        journal: str = "zero_write",
+        completed_phases: list[str] | None = None,
+    ) -> dict[str, Any]:
+        phases = [] if completed_phases is None else completed_phases
+        native = {
+            "ok": False,
+            "schema_version": "loopx_turn_execution_v0",
+            "mode": "run_once",
+            "status": "failed",
+            "result_kind": "host_failure",
+            "replayed": False,
+            "error_code": error_code,
+            "host_failure": {
+                "schema_version": "loopx_turn_host_failure_v0",
+                "kind": failure_kind,
+                "attempt": 1,
+                "retryable": False,
+            },
+            "effects": {
+                "host_invoked": True,
+                "state_written": state_written,
+                "quota_spent": False,
+                "scheduler_acknowledged": False,
+            },
+            "quota_slot_spend_count": 0,
+            "resume_turn_key": turn_key,
+            "receipt": {
+                "ok": True,
+                "schema_version": "loopx_turn_receipt_validation_v0",
+                "turn_key": turn_key,
+                "lineage": {"goal_id": "goal-alpha", "agent_id": "worker-a", "todo_id": todo_id},
+                "result_kind": "host_failure",
+                "completed_phases": phases,
+                "failed_phase": "host_execute",
+                "status": "failed",
+                "commit_eligibility": {"writeback": False, "quota_spend": False, "scheduler_ack": False},
+            },
+            **({"quota_reset_seconds": quota_reset_seconds} if quota_reset_seconds is not None else {}),
+        }
+        return {
+            "session": {
+                "session_id": session_id,
+                "status": "ready",
+                "active_turn_id": None,
+                "goal_id": "goal-alpha",
+                "goal_instance_id": None,
+                "managed_agent_id": "worker-a",
+                "channel_id": "agent.worker-a",
+                "agent_id": "agy-cli",
+                "executor_endpoint_id": "agy-cli",
+                "adapter_kind": "oar_runtime",
+                "session_mode": "managed_runtime",
+                "upstream_mode": "default",
+                "continue_goal": True,
+                "managed_workspace_path": workspace,
+                "managed_worktree": worktree,
+                "managed_worktree_registration": "c" * 64,
+            },
+            "goal": {
+                "goal_id": "goal-alpha",
+                "goal_instance_id": None,
+                "workspace_path": workspace,
+                "registered_agents": ["worker-a", "worker-b"],
+            },
+            "goal_active": True,
+            "observed_worktree": worktree,
+            "queued_turn_count": 0,
+            "request": req,
+            "continuation_retry": {
+                "quota_recovery": True,
+                "quota_attempt": quota_attempt,
+                "now_ms": now_ms,
+                "prior": {
+                    "session_id": session_id,
+                    "client_turn_id": "managed." + prior_op,
+                    "origin": "native_loopx",
+                    "loopx_execution": True,
+                    "status": "completed",
+                    "loopx_request": req,
+                    "delta_count": 0,
+                    "upstream_turn_id": "upstream-oar-turn-1",
+                    "started_at": "2026-01-15T09:59:20Z",
+                    "first_event_at": "2026-01-15T09:59:21Z",
+                    "error_code": None,
+                    "completed_at": completed_at,
+                    "has_error": False,
+                    "automatic_advancement": True,
+                    "response": {"native_loopx": native},
+                },
+                "journal": journal,
+                "inspection": {
+                    "schema_version": "loopx_turn_journal_inspection_v1",
+                    "ok": True,
+                    "journal_consistent": True,
+                    "journal_status": "failed",
+                    "goal_matches": True,
+                    "owner_matches": True,
+                    "turn_key_matches": True,
+                    "completed_phases": phases,
+                    "recorded_effects": {
+                        "host_invoked": None,
+                        "state_written": state_written,
+                        "quota_spent": False,
+                        "scheduler_acknowledged": False,
+                    },
+                },
+            },
+        }
+
+    # Attempt 2 fallback backoff is 1200s: blocked at +600s with next_eligible_at_ms, admitted at +1200s.
+    early = effect_runtime_result("collaboration.session.managed_turn.admit", make_params(now_ms=completed_ms + 600_000))
+    assert early["retry_allowed"] is False
+    assert early["next_eligible_at_ms"] == completed_ms + 1_200_000
+
+    ready = effect_runtime_result("collaboration.session.managed_turn.admit", make_params(now_ms=completed_ms + 1_200_000))
+    assert ready["retry_allowed"] is True
+
+    # Explicit quota_reset_seconds (4h) overrides fallback backoff.
+    reset_early = effect_runtime_result(
+        "collaboration.session.managed_turn.admit",
+        make_params(now_ms=completed_ms + 3_600_000, quota_reset_seconds=14_400),
+    )
+    assert reset_early["retry_allowed"] is False
+    assert reset_early["next_eligible_at_ms"] == completed_ms + 14_400_000
+
+    # Legacy pre-#11595 quota turn (error_code=quota_exhausted, host_failure.kind=unknown) is also recovered.
+    legacy = effect_runtime_result(
+        "collaboration.session.managed_turn.admit",
+        make_params(now_ms=completed_ms + 1_200_000, failure_kind="unknown"),
+    )
+    assert legacy["retry_allowed"] is True
+
+    # Strict fail-closed negative cases must NEVER schedule or allow retry.
+    for bad in [
+        make_params(now_ms=completed_ms + 10_000_000, error_code="runtime_error", failure_kind="unknown"),
+        make_params(now_ms=completed_ms + 10_000_000, error_code="quota_exhausted", failure_kind="contract_rejected"),
+        make_params(now_ms=completed_ms + 10_000_000, state_written=True),
+        make_params(now_ms=completed_ms + 10_000_000, journal="unknown"),
+        make_params(now_ms=completed_ms + 10_000_000, completed_phases=["host_execute"]),
+    ]:
+        denied = effect_runtime_result("collaboration.session.managed_turn.admit", bad)
+        assert denied["retry_allowed"] is False
+        assert "next_eligible_at_ms" not in denied
+
+
+def test_quota_retry_chain_and_history_progress_across_multiple_waves() -> None:
+    from loopx.capabilities.native_chat.managed_history import ManagedHistory
+    from loopx.capabilities.native_chat.steward_monitor_turns import (
+        is_advancement_attempt_suffix,
+        latest_advancement_attempt,
+    )
+
+    session_id = "00000000000000000000000000000005"
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "goal-alpha",
+        "goal_instance_id": None,
+        "session_id": session_id,
+        "agent_id": "worker-a",
+        "workspace_path": "/tmp/wt-chain",
+    }
+    slot_op = "advancement." + "b" * 40 + ".progress.4"
+
+    def make_quota_turn(op: str) -> dict[str, Any]:
+        return {
+            "session_id": session_id,
+            "client_turn_id": "managed." + op,
+            "status": "completed",
+            "completed_at": "2026-01-15T10:00:00Z",
+            "response": {
+                "native_loopx": {
+                    "ok": False,
+                    "status": "failed",
+                    "result_kind": "host_failure",
+                    "error_code": "quota_exhausted",
+                    "host_failure": {"kind": "quota_exhausted", "attempt": 1, "retryable": False},
+                }
+            },
+        }
+
+    turns = {
+        "managed." + slot_op: make_quota_turn(slot_op),
+        "managed." + slot_op + ".precommit-retry": make_quota_turn(slot_op + ".precommit-retry"),
+    }
+
+    class _Store:
+        def turn_for_client(self, _sid: str, cid: str) -> dict[str, Any] | None:
+            return turns.get(cid)
+
+    store = _Store()
+    seen_attempts: list[tuple[str, int]] = []
+
+    def _admit(op: str, _turn: Any, attempt: int) -> bool:
+        seen_attempts.append((op, attempt))
+        return True
+
+    # Wave 1 after .precommit-retry -> .quota-retry.1 (attempt=2)
+    cand1 = mr.quota_retry_candidate(store, actor, slot_op, slot_op + ".precommit-retry", turns["managed." + slot_op + ".precommit-retry"], _admit)
+    assert cand1 == slot_op + ".quota-retry.1"
+    assert seen_attempts[-1] == (slot_op + ".precommit-retry", 2)
+
+    # Wave 2 after .quota-retry.1 -> .quota-retry.2 (attempt=3)
+    turns["managed." + cand1] = make_quota_turn(cand1)
+    cache: dict[str, Any] = {slot_op: turns["managed." + slot_op], slot_op + ".precommit-retry": turns["managed." + slot_op + ".precommit-retry"]}
+    latest = latest_advancement_attempt(store, actor, slot_op, cache)
+    assert latest is not None and latest[0] == cand1
+    cand2 = mr.quota_retry_candidate(store, actor, slot_op, latest[0], latest[1], _admit)
+    assert cand2 == slot_op + ".quota-retry.2"
+    assert seen_attempts[-1] == (cand1, 3)
+
+    # Suffix validation and ManagedHistory gap detection
+    assert is_advancement_attempt_suffix(".quota-retry.1") is True
+    assert is_advancement_attempt_suffix(".quota-retry.12") is True
+    assert is_advancement_attempt_suffix(".quota-retry.0") is False
+    assert is_advancement_attempt_suffix(".quota-retry.abc") is False
+    assert mr.advancement_operation("managed." + cand2, "advancement." + "b" * 40) == slot_op
+
+    history = ManagedHistory()
+    history.observe_attempt("managed." + cand2, None)
+    assert history.missing_attempt_is_gap("advancement." + "b" * 40, 4, cand1) is True
+    assert history.missing_attempt_is_gap("advancement." + "b" * 40, 4, slot_op + ".quota-retry.3") is False
