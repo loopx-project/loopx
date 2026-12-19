@@ -237,6 +237,53 @@ def test_split_platform_wheels_match_static_release_pins(split_artifacts, compan
     assert checksums.read_bytes() == original
 
 
+@pytest.mark.parametrize("operation", ["normalize-sdist", "write-checksums", "verify-checksums"])
+@pytest.mark.parametrize(("source", "changed"), [
+    ('loopx-workspace=={version}; extra == "standard"', ('loopx-workspace=={version}',)),
+    ('loopx-workspace=={version}; sys_platform == "win32"',
+     ('loopx-workspace=={version}; sys_platform == "darwin"',)),
+    ('loopx-workspace[alpha]=={version}', ('loopx-workspace[beta]=={version}',)),
+    ('loopx-workspace=={version}; extra == "standard"',
+     ('loopx-workspace=={version}; extra == "standard"', 'loopx-workspace=={version}')),
+])
+def test_split_artifacts_refuse_changed_dependency_selection(split_artifacts, operation, source, changed):
+    packages, checksums, command = split_artifacts
+    prefix = f"loopx_core-{SPLIT_VERSION}"
+    wheel = packages / f"{prefix}-py3-none-any.whl"
+    pin = source.format(version=SPLIT_VERSION)
+    for artifact in (wheel, packages / f"{prefix}.tar.gz"):
+        _write_split_artifact(artifact, "loopx-core", pins=(pin,))
+    assert command("write-checksums", "--output", checksums).returncode == 0
+    _write_split_artifact(wheel, "loopx-core", pins=tuple(p.format(version=SPLIT_VERSION) for p in changed))
+    before = {p: p.read_bytes() for p in (*packages.iterdir(), checksums)}
+    arguments = {
+        "normalize-sdist": ("--source-date-epoch", 1_700_000_000),
+        "write-checksums": ("--output", checksums),
+        "verify-checksums": ("--checksum-file", checksums),
+    }
+
+    rejected = command(operation, *arguments[operation])
+
+    assert rejected.returncode == 2, rejected.stderr
+    assert "split release pins differ" in rejected.stderr and "loopx-workspace" in rejected.stderr
+    assert {p: p.read_bytes() for p in before} == before
+
+
+def test_split_static_selection_preserves_normalized_names_and_extras(split_artifacts):
+    packages, checksums, command = split_artifacts
+    prefix = f"loopx_core-{SPLIT_VERSION}"
+    _write_split_artifact(packages / f"{prefix}.tar.gz", "loopx-core", pins=(
+        f'loopx-workspace[Second_Feature, first] (== {SPLIT_VERSION}); extra == "standard"',
+    ))
+    _write_split_artifact(packages / f"{prefix}-py3-none-any.whl", "loopx-core", pins=(
+        f'LoopX_Workspace[first,second-feature]=={SPLIT_VERSION}; extra == "standard"',
+    ))
+
+    accepted = command("write-checksums", "--output", checksums)
+
+    assert accepted.returncode == 0, accepted.stderr
+
+
 def test_split_manifest_validates_every_platform_wheel(split_artifacts):
     packages, checksums, command = split_artifacts
     core = f"loopx_core-{SPLIT_VERSION}"

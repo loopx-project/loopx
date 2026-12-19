@@ -1128,6 +1128,13 @@ diaries in this RFC.
    A conditional Meta pin was rejected. An unconditional pin passed but
    installed the helper with every Meta install.
 
+   The artifact verifier also compares requested extras and marker text for
+   same-release pins between each wheel and its static sdist. Optional-to-default,
+   platform-condition and requested-extra drift fail before checksum or archive
+   writes. Package/extra names and pin spelling are normalized; marker text is
+   compared conservatively, without evaluating it on the build host or proving
+   semantic equivalence. Optional companion inventory remains a separate gap.
+
    For option (c), consider a same-release platform companion with a private
    executable selected explicitly through `LOOPX_NODE_BIN`. Keep the Node
    version separate from the package version. Verify its optional artifacts

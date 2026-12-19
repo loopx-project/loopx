@@ -176,21 +176,32 @@ def _split_artifact_release_pins(
     pins: set[str] = set()
     version = re.escape(identity.version)
     exact_version = re.compile(
-        rf"(?:\[\s*{_DISTRIBUTION_NAME}(?:\s*,\s*{_DISTRIBUTION_NAME})*\s*\]\s*)?"
+        rf"(?:\[(?P<extras>\s*{_DISTRIBUTION_NAME}(?:\s*,\s*{_DISTRIBUTION_NAME})*\s*)\]\s*)?"
         rf"(?:==\s*{version}|\(\s*==\s*{version}\s*\))"
     )
     for requirement in metadata.get_all("Requires-Dist", []):
-        specifier = requirement.partition(";")[0].strip()
+        specifier, separator, marker = requirement.partition(";")
+        specifier = specifier.strip()
         match = re.match(_DISTRIBUTION_NAME, specifier)
         if match is None:
             continue
         name = _canonical_distribution_name(match[0])
         # A Core extra may pin a companion outside Meta's mandatory inventory.
-        # Compare the pin across builds without making the companion mandatory.
+        # Compare its selection across builds without making the companion mandatory.
         if name not in release_names and not name.startswith("loopx-"):
             continue
-        if exact_version.fullmatch(specifier[match.end():].strip()):
-            pins.add(name)
+        if pin := exact_version.fullmatch(specifier[match.end():].strip()):
+            extras = sorted({
+                _canonical_distribution_name(extra.strip())
+                for extra in (pin["extras"] or "").split(",") if extra.strip()
+            })
+            selection = name + (f"[{','.join(extras)}]" if extras else "")
+            # Static dependency metadata must retain its marker, including on a
+            # platform-specific wheel. Do not evaluate it on the release runner:
+            # that would hide differences affecting other platforms or extras.
+            # Compare marker text conservatively; this stdlib-only verifier is
+            # not a PEP 508 parser or semantic-equivalence solver.
+            pins.add(selection + (f"; {marker.strip()}" if separator else ""))
         elif name in release_names:
             raise ReleaseArtifactError(
                 f"split dependency must pin {name}=={identity.version} in {artifact.name}: {requirement}"
