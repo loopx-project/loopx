@@ -76,11 +76,15 @@ export interface AcceptanceTreeReadArbiter {
   beginAction(): void;
   endAction(): void;
   canClear(attempt: AcceptanceTreeReadAttempt): boolean;
+  recordClear(attempt: AcceptanceTreeReadAttempt): void;
+  isSupersededByClear(attempt: AcceptanceTreeReadAttempt): boolean;
   actionChanged(attempt: AcceptanceTreeReadAttempt): boolean;
 }
 
 export function createAcceptanceTreeReadArbiter(): AcceptanceTreeReadArbiter {
   let latestReadId = 0;
+  let latestClearedReadId = 0;
+  let latestClearedActionEpoch = -1;
   let actionEpoch = 0;
   let actionsInFlight = 0;
   return {
@@ -90,6 +94,14 @@ export function createAcceptanceTreeReadArbiter(): AcceptanceTreeReadArbiter {
     canClear: attempt => actionsInFlight === 0
       && attempt.id === latestReadId
       && attempt.actionEpoch === actionEpoch,
+    recordClear: attempt => {
+      if (attempt.id >= latestClearedReadId) {
+        latestClearedReadId = attempt.id;
+        latestClearedActionEpoch = attempt.actionEpoch;
+      }
+    },
+    isSupersededByClear: attempt =>
+      latestClearedActionEpoch === actionEpoch && attempt.id < latestClearedReadId,
     actionChanged: attempt => attempt.actionEpoch !== actionEpoch,
   };
 }
@@ -384,6 +396,24 @@ export const bindMountedVerifyTreePacks = (
       action: 'bind-mounted-packs',
       expected_provider_revision: providerRevision,
       operation_id: `acceptance-bind-packs:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+    }),
+  }).then(raw => parseReadback(goalId, raw));
+
+/** Owner or authenticated caller initializes a deterministic zero-regex AcceptanceTree skeleton (or structured nodes). */
+export const bootstrapGoalAcceptanceTree = (
+  token: string | undefined,
+  goalId: string,
+  providerRevision: string,
+  document: Record<string, unknown> = {},
+): Promise<Readback> =>
+  call<Record<string, unknown>>(token, ACCEPTANCE, {
+    method: 'POST',
+    body: JSON.stringify({
+      goal_id: goalId,
+      action: 'bootstrap-tree',
+      expected_provider_revision: providerRevision,
+      operation_id: `acceptance-bootstrap-tree:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
+      document,
     }),
   }).then(raw => parseReadback(goalId, raw));
 
