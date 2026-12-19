@@ -199,6 +199,12 @@ def test_feedback_checkpoint_reaches_next_actual_experiment(
     assert writer["context_id"] == reviewed["context_id"]
     review_plan = writer["writeback"]["settlement_plan"]
     assert review_plan["identity"] == review["heartbeat_receipt"]["settlement_identity"]
+    if handoff_mode == "hard_lease":
+        proof = review["execution_preparation"]["lease_proof"]
+        for command in (writer["writeback"]["next_cli_actions"][0], review_plan["ordered_steps"][1]["command_template"]):
+            args = shlex.split(command)
+            assert args.count(f"--task-lease-idempotency-key={proof['idempotency_key']}") == 1
+            assert args[args.index("--task-lease-expected-version") + 1] == str(proof["expected_version"])
     assert fixture._spend_run_count(runtime) == 1  # Reading does not settle.
     control = writer.get("stride_control")
     packet = {"schema_version": "goal_vision_replan_contract_v0", "state": "active", "vision_patch": patch,
@@ -221,14 +227,32 @@ def test_feedback_checkpoint_reaches_next_actual_experiment(
         "considered_refs": [finding["finding_id"]], "reason": "The measured feasible candidate leaves the direct edge untested."}
     packet["stride_decision"] = decision
     vision.write_text(json.dumps(packet))
-    acknowledged = execute(review_plan["ordered_steps"][1]["command_template"]
-        + " --agent-vision-json " + shlex.quote(str(vision)) + " --no-global-sync --suppress-external-sinks",
-        validated_progress="route_comparison_decided", scale="implementation", outcome="outcome_progress")
+    if handoff_mode == "hard_lease" and not preexisting_feedback:
+        suggested = shlex.split(writer["writeback"]["next_cli_actions"][0])
+        vision_arg = suggested.index("--agent-vision-json") + 1
+        assert suggested[vision_arg].startswith("<") and suggested[vision_arg].endswith(">")
+        suggested[vision_arg] = str(vision)
+        suggested.extend(["--no-global-sync", "--suppress-external-sinks"])
+        wrong_version = suggested.copy()
+        version_arg = wrong_version.index("--task-lease-expected-version") + 1
+        wrong_version[version_arg] = str(proof["expected_version"] + 1)
+        code, refused = fixture._run_generated_cli(shlex.join(wrong_version), registry_path=registry, cwd=project)
+        assert code == 1 and refused["error_code"] == "refresh_task_lease_unavailable", refused
+        assert fixture._classification_count(runtime, "bounded_replan_progress") == 0
+        assert fixture._spend_run_count(runtime) == 1
+        acknowledged = execute(shlex.join(suggested))
+        assert fixture._classification_count(runtime, "bounded_replan_progress") == 1
+        assert fixture._spend_run_count(runtime) == 1
+    else:
+        acknowledged = execute(review_plan["ordered_steps"][1]["command_template"]
+            + " --agent-vision-json " + shlex.quote(str(vision)) + " --no-global-sync --suppress-external-sinks",
+            validated_progress="route_comparison_decided", scale="implementation", outcome="outcome_progress")
     assert acknowledged["autonomous_replan_ack"]["semantic_delta"]["accepted"]
     if "command_template" in review_plan["ordered_steps"][2]:
         execute(review_plan["ordered_steps"][2]["command_template"])
     else:
         assert acknowledged["settlement_progress"]["state"] == "settled"
+    assert fixture._spend_run_count(runtime) == 2
     next_guard = cli("quota", "should-run", *binding, "--runtime-profile", "generic_cli",
         "--todo-id", fixture.TODO_ID, "--turn-instance-id", "route-feedback-2")
     assert next_guard["should_run"] and next_guard["selected_todo"]["todo_id"] == fixture.TODO_ID
