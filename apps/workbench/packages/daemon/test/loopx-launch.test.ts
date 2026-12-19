@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,14 +7,19 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
-import { Store } from '../src/store.js';
-import { Workdirs } from '../src/workdirs.js';
-import { ThreadManager } from '../src/threads.js';
+import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import { AttachmentStore, imagePathNote } from '../src/attachments.js';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
+import type { AgentAdapter } from '../src/adapters/types.js';
+import { AUTOTITLE_ID, AutoTitle } from '../src/autotitle.js';
 import { HttpError } from '../src/errors.js';
-import { LoopxService } from '../src/adapters/loopx/service.js';
+import { ExtensionHost } from '../src/extension-host.js';
+import { loadCatalog } from '../src/extensions.js';
+import { LoopxService, type GoalAutoTitleProvider } from '../src/adapters/loopx/service.js';
+import { Store } from '../src/store.js';
+import { ThreadManager } from '../src/threads.js';
+import { Workdirs } from '../src/workdirs.js';
 
 // A core shaped like the real one: projects carry an opaque reference and a title, never a path,
 // and goal.create only knows its own two permission words.
@@ -22,6 +27,10 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'loopx-launch-')));
 const granted = join(root, 'a'), other = join(root, 'b');
 mkdirSync(granted); mkdirSync(other);
 const proposals = new Map<string, any>();
+const goalTitles = new Map<string, string>();
+const renameEvents: Array<{ kind: 'preview' | 'apply' | 'cancel'; proposalId: string; goalId: string; title?: string; status?: string }> = [];
+let staleNextRenameApplies = 0;
+let onNextRenamePreview: (() => void) | null = null;
 let applies = 0;
 let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: boolean; wrongInstance: boolean; lost: boolean; truncated?: number };
 const sessionId = '5'.repeat(32);
@@ -46,7 +55,8 @@ before(async () => {
     if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint, oarEndpoint('pi'), oarEndpoint('opencode'),
       { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
     if (url.startsWith('/api/chat/sessions')) {
-      const latestParams = [...proposals.values()].at(-1).normalized_parameters;
+      const latestCreate = [...proposals.values()].filter(p => p.action_kind === 'goal.create').at(-1);
+      const latestParams = latestCreate.normalized_parameters;
       const goal_id = latestParams.goal_id;
       const oarExecutor = ['agy-cli', 'pi', 'opencode'].includes(latestParams.agent_id) ? latestParams.agent_id : null;
       if (oarExecutor) {
@@ -129,6 +139,30 @@ before(async () => {
         }
         return null;
       };
+      if (body.action_kind === 'goal.update') {
+        if (body.context?.kind !== 'goal' || body.context?.goal_id !== p.goal_id) return send(400, { error: 'rename context must match its Goal' });
+        const textError = assertCoreText(body.summary, 'summary', 600) ?? assertCoreText(p.title, 'title', 200);
+        if (textError) return send(400, { error: textError });
+        if (!goalTitles.has(p.goal_id)) return send(400, { error: 'Goal was not found in the source registry' });
+        const id = `prop-${proposals.size + 1}`;
+        const currentTitle = goalTitles.get(p.goal_id)!;
+        const proposal = {
+          proposal_id: id,
+          action_kind: 'goal.update',
+          status: 'preview_ready',
+          normalized_parameters: { goal_id: p.goal_id, title: p.title },
+          canonical_update_basis: { goal_id: p.goal_id, current_title: currentTitle, next_title: p.title },
+          expected_state_fingerprint: `fp:${p.goal_id}:${currentTitle}:${p.title}`,
+        };
+        proposals.set(id, proposal);
+        renameEvents.push({ kind: 'preview', proposalId: id, goalId: p.goal_id, title: p.title, status: proposal.status });
+        if (onNextRenamePreview) {
+          const hook = onNextRenamePreview;
+          onNextRenamePreview = null;
+          hook();
+        }
+        return send(201, { ok: true, proposal });
+      }
       const textError =
         assertCoreText(body.summary, 'summary', 600)
         ?? assertCoreText(p.title, 'title', 200)
@@ -142,13 +176,48 @@ before(async () => {
       proposals.set(id, { proposal_id: id, action_kind: 'goal.create', status: 'pending', normalized_parameters: p });
       return send(200, { proposal: proposals.get(id) });
     }
-    const m = /^\/api\/actions\/([^/]+)(\/apply)?$/.exec(url);
+    const m = /^\/api\/actions\/([^/]+)(\/apply|\/cancel)?$/.exec(url);
     if (m && proposals.has(m[1]!)) {
       const p = proposals.get(m[1]!);
+      if (p.action_kind === 'goal.update') {
+        const goalId = p.normalized_parameters.goal_id as string;
+        const nextTitle = p.normalized_parameters.title as string;
+        if (m[2] === '/cancel') {
+          p.status = 'cancelled';
+          renameEvents.push({ kind: 'cancel', proposalId: p.proposal_id, goalId, title: nextTitle, status: p.status });
+          return send(200, { ok: true, proposal: p });
+        }
+        if (m[2] === '/apply') {
+          const liveTitle = goalTitles.get(goalId);
+          if (staleNextRenameApplies > 0 || liveTitle !== p.canonical_update_basis.current_title) {
+            if (staleNextRenameApplies > 0) staleNextRenameApplies--;
+            p.status = 'stale';
+            renameEvents.push({ kind: 'apply', proposalId: p.proposal_id, goalId, title: nextTitle, status: 'stale' });
+            return send(409, { ok: false, error: 'The source state changed; regenerate the action preview.', error_code: 'action_stale', proposal: p, write_attempted: false });
+          }
+          const changed = liveTitle !== nextTitle;
+          goalTitles.set(goalId, nextTitle);
+          Object.assign(p, {
+            status: 'applied',
+            receipt: {
+              outcome: changed ? 'goal_renamed' : 'goal_title_unchanged',
+              projection_verified: true,
+              resource_ids: { goal_id: goalId, title: nextTitle, previous_title: liveTitle },
+            },
+          });
+          renameEvents.push({ kind: 'apply', proposalId: p.proposal_id, goalId, title: nextTitle, status: 'applied' });
+          return send(200, { ok: true, proposal: p, turn: null });
+        }
+        return send(200, { ok: true, proposal: p });
+      }
       const member = p.normalized_parameters.managed_agent_id ?? p.normalized_parameters.agent_id;
-      if (m[2]) { applies++; Object.assign(p, { status: 'applied', receipt: { outcome: 'goal_created', resource_ids: {
-        goal_id: p.normalized_parameters.goal_id, creation_operation_id: p.proposal_id, agent_id: p.normalized_parameters.agent_id, managed_agent_id: member,
-        goal_instance_id: 'v1', channel_id: 'agent.' + member, todo_ids: ['initial'] } } }); }
+      if (m[2] === '/apply') {
+        applies++;
+        goalTitles.set(p.normalized_parameters.goal_id, p.normalized_parameters.title);
+        Object.assign(p, { status: 'applied', receipt: { outcome: 'goal_created', resource_ids: {
+          goal_id: p.normalized_parameters.goal_id, creation_operation_id: p.proposal_id, agent_id: p.normalized_parameters.agent_id, managed_agent_id: member,
+          goal_instance_id: 'v1', channel_id: 'agent.' + member, todo_ids: ['initial'] } } });
+      }
       return send(200, { proposal: p });
     }
     send(404, { error: 'unknown path' });
@@ -158,14 +227,15 @@ before(async () => {
 });
 after(() => server.close());
 
-type Manager = { threads: { id: string; cwd: string; permissionMode?: string; agent?: string }[]; turns: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
+type Manager = { threads: { id: string; cwd: string; permissionMode?: string; agent?: string; title?: string; titleBy?: 'user' | 'auto' | 'default' | null }[]; turns: string[]; announced: string[]; events: Map<string, { type: string; turnId: string; data?: Record<string, unknown> }[]>; fail: 'none' | 'before' | 'after' };
 
 function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Manager & { api: unknown } {
-  const m: Manager = { threads: [], turns: [], events: new Map(), fail };
+  const m: Manager = { threads: [], turns: [], announced: [], events: new Map(), fail };
+  const findThread = (id: string) => m.threads.find(t => t.id === id);
   const api = {
     validateThreadModel: async () => {},
     // Slow enough that two confirmations of one proposal overlap here.
-    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent }; m.threads.push(t); return t; },
+    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string; title?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent, title: o.title, titleBy: null as 'user' | 'auto' | 'default' | null }; m.threads.push(t); return t; },
     startTurn: async (id: string) => {
       if (m.fail === 'before') { m.fail = 'none'; throw new Error('agent offline'); }
       m.turns.push(id);
@@ -175,17 +245,25 @@ function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Man
       if (m.fail === 'after') { m.fail = 'none'; throw new Error('daemon stopped'); }
       return { turnId };
     },
-    threadView: () => ({ agent: activeAgent }),
+    threadView: (id?: string) => {
+      const t = id ? findThread(id) : undefined;
+      return { id: t?.id ?? id ?? 't1', agent: t?.agent ?? activeAgent, title: t?.title ?? '', cwd: t?.cwd ?? granted };
+    },
+    titleBy: (id: string) => findThread(id)?.titleBy ?? null,
+    autoRename: (id: string, title: string) => {
+      const t = findThread(id);
+      if (t) { t.title = title; t.titleBy = 'auto'; }
+    },
     availableGoalPermissions: () => ['read_only', 'workspace_auto', 'full_access'],
     changeGoalPermission: async (_id: string, _permission: string, persist: () => void) => persist(),
     listEvents: (id: string) => m.events.get(id) ?? [],
-    announceLoopx: () => {},
+    announceLoopx: (id: string) => { m.announced.push(id); },
     autoHandover: { setOverride: () => {} },
   };
   return Object.assign(m, { api });
 }
 
-function harness(fail: Manager['fail'] = 'none', opts: { dirs?: Workdirs; registry?: string; dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean; global?: boolean; bindFailure?: 'exit' | 'readback' } = {}) {
+function harness(fail: Manager['fail'] = 'none', opts: { dirs?: Workdirs; registry?: string; dataDir?: string; manager?: ReturnType<typeof fakeManager>; automaticContext?: boolean; global?: boolean; bindFailure?: 'exit' | 'readback'; autotitle?: GoalAutoTitleProvider } = {}) {
   const registry = opts.registry ?? join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), opts.global ? 'registry.global.json' : 'registry.json');
   if (!opts.registry) writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-a', repo: granted,
     coordination: { registered_agents: ['codex', 'writer'] }, bindFailure: opts.bindFailure,
@@ -202,6 +280,7 @@ function harness(fail: Manager['fail'] = 'none', opts: { dirs?: Workdirs; regist
       ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }]]) as never,
     dirs: opts.dirs ?? new Workdirs([root]),
     cli,
+    autotitle: opts.autotitle,
   });
   const manager = opts.manager ?? fakeManager(fail);
   service.attach(manager.api as never);
@@ -1180,4 +1259,310 @@ test('pi and opencode default accounts support reviewed managed launch while nam
     assert.equal(replay.reused, true);
     assert.equal('delivery' in replay && replay.delivery === 'uncertain', false);
   }
+});
+
+const waitFor = async (check: () => boolean, timeout = 5000) => {
+  const until = Date.now() + timeout;
+  while (!check()) {
+    if (Date.now() > until) throw new Error('timed out waiting for goal autotitle');
+    await new Promise((r) => setTimeout(r, 15));
+  }
+};
+
+test('auto-naming updates Core display_name, bindings and thread title on attached and managed Goals without explicit titles', async () => {
+  const calls: Array<{ agent: string; objective: string; goalId: string; threadId?: string }> = [];
+  const recorded: Array<{ targetId: string; title: string }> = [];
+  const autotitle: GoalAutoTitleProvider = {
+    isGoalAllowed: () => true,
+    async suggestGoalTitle(input) {
+      calls.push(input);
+      return input.agent === 'agy' ? '🧭 排查购物车异常' : '🐛 修复登录超时';
+    },
+    recordApplied(targetId, title) {
+      recorded.push({ targetId, title });
+    },
+  };
+
+  // Attached Goal without explicit title
+  const attached = harness('none', { autotitle });
+  const attachedPreview = await attached.service.preview({
+    agent: 'codex', cwd: granted, permission: 'workspace_auto',
+    objective: '登录接口在高并发下总是超时，帮我定位原因并给出修复方案',
+  });
+  const datePrefix = attachedPreview.title.slice(0, 5);
+  const attachedDone = await attached.service.apply({ proposalId: attachedPreview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  const expectedAttachedTitle = `${datePrefix} | 🐛 修复登录超时`;
+  await waitFor(() => goalTitles.get(attachedDone.goalId) === expectedAttachedTitle);
+  assert.equal(attached.service.binding(attachedDone.threadId)?.goalTitle, expectedAttachedTitle);
+  assert.equal(attached.threads[0]?.title, expectedAttachedTitle);
+  assert.equal(attached.threads[0]?.titleBy, 'auto');
+  assert.ok(attached.manager.announced.filter(id => id === attachedDone.threadId).length >= 2);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.objective, '登录接口在高并发下总是超时，帮我定位原因并给出修复方案');
+  assert.deepEqual(recorded[0], { targetId: attachedDone.threadId, title: expectedAttachedTitle });
+
+  // Managed Goal (executionOwner: core_turn) without explicit title — no local Workbench turn runs, yet Goal still auto-names
+  mode = 'confirmed';
+  receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false };
+  const managed = harness('none', { autotitle });
+  const managedReq = {
+    agent: 'agy', cwd: granted, permission: 'workspace_auto',
+    objective: '排查购物车结算链路间歇失败的问题',
+    executionOwner: 'core_turn', unrestrictedExecutor: 'agy-cli', model: 'gemini',
+  };
+  const managedPreview = await managed.service.preview(managedReq, 'zh', true);
+  const managedPrefix = managedPreview.title.slice(0, 5);
+  const managedDone = await managed.service.apply({ ...managedReq, proposalId: managedPreview.proposalId }, true);
+  const expectedManagedTitle = `${managedPrefix} | 🧭 排查购物车异常`;
+  await waitFor(() => goalTitles.get(managedDone.goalId) === expectedManagedTitle);
+  assert.equal(managed.service.binding(managedDone.threadId)?.goalTitle, expectedManagedTitle);
+  assert.equal(managed.threads[0]?.title, expectedManagedTitle);
+  assert.equal(managed.threads[0]?.titleBy, 'auto');
+  assert.deepEqual(managed.turns, []);
+  assert.deepEqual(recorded[1], { targetId: managedDone.threadId, title: expectedManagedTitle });
+});
+
+test('explicit titles, disabled autotitle, and concurrent manual renames are never overwritten', async () => {
+  // 1. Explicit custom title never invokes autotitle or Core goal.update
+  let customCalls = 0;
+  const custom = harness('none', {
+    autotitle: {
+      isGoalAllowed: () => true,
+      async suggestGoalTitle() { customCalls++; return '不应该调用'; },
+    },
+  });
+  const beforeEvents = renameEvents.length;
+  const customPreview = await custom.service.preview({
+    agent: 'codex', cwd: granted, permission: 'workspace_auto',
+    title: '我自己起的目标名', objective: '做一次完整的回归验证',
+  });
+  const customDone = await custom.service.apply({ proposalId: customPreview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(customCalls, 0);
+  assert.equal(goalTitles.get(customDone.goalId), '我自己起的目标名');
+  assert.equal(renameEvents.length, beforeEvents, 'no goal.update preview created for explicit title');
+
+  // 2. Concurrent manual Goal rename in Core while model is thinking cancels preview and never applies
+  let releaseSuggestion!: (title: string | null) => void;
+  const recordedOnRace: Array<{ targetId: string; title: string }> = [];
+  const race = harness('none', {
+    autotitle: {
+      isGoalAllowed: () => true,
+      suggestGoalTitle: () => new Promise<string | null>((resolve) => { releaseSuggestion = resolve; }),
+      recordApplied(targetId, title) { recordedOnRace.push({ targetId, title }); },
+    },
+  });
+  const racePreview = await race.service.preview({
+    agent: 'codex', cwd: granted, permission: 'workspace_auto',
+    objective: '帮我梳理并优化接口重试策略',
+  });
+  const raceDone = await race.service.apply({ proposalId: racePreview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  await waitFor(() => typeof releaseSuggestion === 'function');
+  // Simulate user manually renaming the Goal in Core (e.g. via Goal page, CLI, or Feishu) while model runs
+  goalTitles.set(raceDone.goalId, '用户手动改好的名字');
+  releaseSuggestion('🔁 优化接口重试策略');
+  await waitFor(() => renameEvents.some(e => e.goalId === raceDone.goalId && e.kind === 'cancel'));
+  assert.equal(goalTitles.get(raceDone.goalId), '用户手动改好的名字');
+  assert.equal(renameEvents.filter(e => e.goalId === raceDone.goalId && e.kind === 'apply').length, 0, 'stale preview is never applied');
+  assert.equal(recordedOnRace.length, 0);
+
+  // 3. Disabled extension (suggestGoalTitle returns null) leaves fallback title untouched with zero goal.update calls
+  const disabledBefore = renameEvents.length;
+  const disabled = harness('none', { autotitle: { isGoalAllowed: () => true, async suggestGoalTitle() { return null; } } });
+  const disabledPreview = await disabled.service.preview({
+    agent: 'codex', cwd: granted, permission: 'workspace_auto', objective: '检查发布流水线',
+  });
+  const disabledDone = await disabled.service.apply({ proposalId: disabledPreview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(goalTitles.get(disabledDone.goalId), disabledPreview.title);
+  assert.equal(renameEvents.length, disabledBefore);
+});
+
+test('non-title Core registry drift retries once and preserves user-renamed local thread titles', async () => {
+  staleNextRenameApplies = 1;
+  const { service, threads } = harness('none', {
+    autotitle: { isGoalAllowed: () => true, async suggestGoalTitle() { return '🧹 清理僵尸任务'; } },
+  });
+  const preview = await service.preview({
+    agent: 'codex', cwd: granted, permission: 'workspace_auto',
+    objective: '清理调度器里长期卡死的僵尸任务并补单测',
+  });
+  const prefix = preview.title.slice(0, 5);
+  const done = await service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  // Simulate user renaming the local thread before the Core rename finishes
+  threads[0]!.title = '我自己的本地线程名';
+  threads[0]!.titleBy = 'user';
+  const expectedGoalTitle = `${prefix} | 🧹 清理僵尸任务`;
+  await waitFor(() => goalTitles.get(done.goalId) === expectedGoalTitle);
+  assert.equal(service.binding(done.threadId)?.goalTitle, expectedGoalTitle);
+  assert.equal(threads[0]!.title, '我自己的本地线程名', 'user-owned local thread title is preserved');
+  assert.equal(threads[0]!.titleBy, 'user');
+  const goalRenameApplies = renameEvents.filter(e => e.goalId === done.goalId && e.kind === 'apply');
+  assert.deepEqual(goalRenameApplies.map(e => e.status), ['stale', 'applied']);
+});
+
+test('createGoalForExistingThread auto-names blank titles without clobbering the existing thread title, and respects explicit titles', async () => {
+  const manager = fakeManager();
+  const existing = await (manager.api as { createThread: (o: { cwd: string; agent: string; title: string }) => Promise<{ id: string }> }).createThread({ cwd: granted, agent: 'codex', title: '已有会话标题' });
+  let calls = 0;
+  const { service } = harness('none', {
+    manager,
+    autotitle: {
+      isGoalAllowed: () => true,
+      async suggestGoalTitle() { calls++; return '📦 整理发布清单'; },
+    },
+  });
+
+  const blankCreated = await service.createGoalForExistingThread({
+    threadId: existing.id,
+    title: '',
+    objective: '帮我整理下周发布前需要逐项核对的清单',
+    agent: 'codex',
+    cwd: granted,
+  });
+  const prefix = blankCreated.goalTitle.slice(0, 5);
+  const expectedTitle = `${prefix} | 📦 整理发布清单`;
+  await waitFor(() => service.binding(existing.id)?.goalTitle === expectedTitle);
+  assert.equal(goalTitles.get(blankCreated.goalId), expectedTitle);
+  assert.equal(service.binding(existing.id)?.goalTitle, expectedTitle);
+  assert.equal(manager.threads[0]?.title, '已有会话标题', 'distinct pre-existing thread title is untouched');
+  assert.equal(calls, 1);
+
+  const explicitExisting = await (manager.api as { createThread: (o: { cwd: string; agent: string; title: string }) => Promise<{ id: string }> }).createThread({ cwd: granted, agent: 'codex', title: '另一个已有会话标题' });
+  const explicitCreated = await service.createGoalForExistingThread({
+    threadId: explicitExisting.id,
+    title: '显式指定的目标标题',
+    objective: '继续完善发布脚本',
+    agent: 'codex',
+    cwd: granted,
+  });
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(goalTitles.get(explicitCreated.goalId), '显式指定的目标标题');
+  assert.equal(calls, 1, 'explicit title skips autotitle');
+});
+
+test('disabling auto-title while model discovery is pending skips askOnce and Core rename while always-enabled and pre-disabled controls hold', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loopx-autotitle-models-'));
+  const fakeAcp = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
+  const adapter = new ClaudeAcpAdapter([process.execPath, fakeAcp]);
+  const pricedCatalog = [{ id: 'haiku', label: 'Haiku' }];
+  let holdNextModels = false;
+  let resolveHeldModels: (() => void) | null = null;
+  let modelCalls = 0;
+  adapter.models = async () => {
+    modelCalls++;
+    if (holdNextModels) {
+      holdNextModels = false;
+      await new Promise<void>((resolve) => { resolveHeldModels = resolve; });
+    }
+    return pricedCatalog;
+  };
+  const adapters = new Map<string, AgentAdapter>([['claude', adapter]]);
+  const store = new Store(dir);
+  const dirs = new Workdirs([root], join(dir, 'dirs.json'), join(dir, 'scratch'));
+  const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(dir));
+  const extensions = new ExtensionHost({ store: store.extensions, source: manager, catalog: loadCatalog() });
+  const autotitle = new AutoTitle(extensions.builtin(AUTOTITLE_ID)!, manager, store, extensions);
+  extensions.register(autotitle);
+  extensions.start();
+  extensions.install(AUTOTITLE_ID, ['events.summary', 'transcript.read', 'threads.rename', 'agents.ask']);
+  assert.equal(autotitle.settings().agent, null, 'default automatic model selection');
+
+  const registry = join(dir, 'registry.json');
+  writeFileSync(registry, JSON.stringify({ goals: [] }));
+  const fakeCli = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
+  const service = new LoopxService({
+    dataDir: dir, core, adapters, dirs,
+    cli: { command: [process.execPath, fakeCli], registry },
+    autotitle,
+  });
+  service.attach(manager);
+  manager.loopx = service;
+
+  const idle = (id: string) => waitFor(() => manager.threadView(id).status !== 'running', 15000);
+  const goalEvents = (goalId: string) => renameEvents.filter(e => e.goalId === goalId);
+  try {
+    // Control 0: the saved legacy four-permission grant keeps the extension enabled but has no
+    // Goal-title consent. Upgrading must not spend a model call or send goal.update for this Goal.
+    assert.equal(autotitle.isAllowed(), true);
+    assert.equal(autotitle.isGoalAllowed(), false);
+    const legacyModelCalls = modelCalls;
+    const legacyPrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '旧会话授权不得触发 Goal 改名' });
+    const legacyDone = await service.apply({ proposalId: legacyPrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
+    await idle(legacyDone.threadId);
+    await waitFor(() => !(service as unknown as { autoNamingGoals: Set<string> }).autoNamingGoals.has(legacyDone.goalId), 10000);
+    assert.equal(modelCalls, legacyModelCalls);
+    assert.equal(manager.listThreads({ archived: true }).length, 0);
+    assert.equal(goalEvents(legacyDone.goalId).length, 0, 'legacy thread-only grant sends zero goal.update previews/applies');
+    assert.equal(goalTitles.get(legacyDone.goalId), legacyPrev.title);
+
+    // Explicitly opt in for the remaining positive and revocation controls.
+    autotitle.configure({ goalTitles: true });
+
+    // Control 1: always enabled -> 1 archived naming thread, 1 preview, 1 apply.
+    const enabledPrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '登录接口总是超时，帮我查一下' });
+    const enabledDone = await service.apply({ proposalId: enabledPrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
+    const expectedEnabled = `${enabledPrev.title.slice(0, 5)} | 🐛 修复登录超时`;
+    await waitFor(() => goalTitles.get(enabledDone.goalId) === expectedEnabled, 15000);
+    await idle(enabledDone.threadId);
+    assert.equal(manager.listThreads({ archived: true }).length, 1);
+    assert.equal(goalEvents(enabledDone.goalId).filter(e => e.kind === 'preview').length, 1);
+    assert.equal(goalEvents(enabledDone.goalId).filter(e => e.kind === 'apply' && e.status === 'applied').length, 1);
+
+    // Control 2: disabled before launch -> 0 extra model calls, 0 new archived threads, 0 Core rename requests.
+    extensions.setEnabled(AUTOTITLE_ID, false);
+    const modelCallsBeforePreDisabled = modelCalls;
+    const preDisabledPrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '登录接口总是超时，提前停用对照' });
+    const preDisabledDone = await service.apply({ proposalId: preDisabledPrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
+    await idle(preDisabledDone.threadId);
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(modelCalls, modelCallsBeforePreDisabled);
+    assert.equal(manager.listThreads({ archived: true }).length, 1);
+    assert.equal(goalEvents(preDisabledDone.goalId).length, 0);
+    assert.equal(goalTitles.get(preDisabledDone.goalId), preDisabledPrev.title);
+
+    // Regression 3: disabled while adapter.models() is pending -> 0 new archived threads, 0 Core rename requests, initial title preserved.
+    extensions.setEnabled(AUTOTITLE_ID, true);
+    holdNextModels = true;
+    const racePrev = await service.preview({ agent: 'claude', cwd: granted, permission: 'workspace_auto', objective: '登录接口总是超时，选模期间停用回归' });
+    const raceDone = await service.apply({ proposalId: racePrev.proposalId, agent: 'claude', permission: 'workspace_auto' });
+    await waitFor(() => resolveHeldModels !== null, 10000);
+    extensions.setEnabled(AUTOTITLE_ID, false);
+    resolveHeldModels!();
+    resolveHeldModels = null;
+    await idle(raceDone.threadId);
+    await waitFor(() => !(service as unknown as { autoNamingGoals: Set<string> }).autoNamingGoals.has(raceDone.goalId), 10000);
+    assert.equal(manager.listThreads({ archived: true }).length, 1, 'no naming turn started after disable during model discovery');
+    assert.equal(goalEvents(raceDone.goalId).length, 0, 'no goal.update preview or apply after disable during model discovery');
+    assert.equal(goalTitles.get(raceDone.goalId), racePrev.title, 'initial title stays unchanged');
+  } finally {
+    extensions.dispose();
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('disabling auto-title while Core goal.update preview is in flight cancels the unused preview and never applies', async () => {
+  let enabled = true;
+  const recorded: Array<{ targetId: string; title: string }> = [];
+  const { service } = harness('none', {
+    autotitle: {
+      isAllowed: () => enabled,
+      isGoalAllowed: () => enabled,
+      async suggestGoalTitle() { return '🛑 预览中途停用'; },
+      recordApplied(targetId, title) { recorded.push({ targetId, title }); },
+    },
+  });
+  onNextRenamePreview = () => { enabled = false; };
+  const preview = await service.preview({
+    agent: 'codex', cwd: granted, permission: 'workspace_auto',
+    objective: '验证预览进行中停用扩展时取消提案而不提交',
+  });
+  const done = await service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  await waitFor(() => renameEvents.some(e => e.goalId === done.goalId && e.kind === 'cancel'));
+  assert.equal(renameEvents.filter(e => e.goalId === done.goalId && e.kind === 'apply').length, 0);
+  assert.equal(goalTitles.get(done.goalId), preview.title);
+  assert.equal(service.binding(done.threadId)?.goalTitle, preview.title);
+  assert.equal(recorded.length, 0);
 });

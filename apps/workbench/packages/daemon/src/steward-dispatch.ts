@@ -1480,9 +1480,12 @@ export class StewardDispatchService {
           goalId = attached.goalId;
           goalTitle = attached.goalTitle;
         } else {
+          const requestedTitle = (options.title ?? '').trim();
           const created = await loopx.createGoalForExistingThread({
             threadId: existing.threadId,
-            title: (options.title ?? '').trim() || existing.title,
+            title: requestedTitle || existing.title,
+            // Capture intent before substituting the task's current name for a blank title.
+            hasExplicitTitle: Boolean(requestedTitle),
             objective: (options.objective ?? '').trim() || existing.objective,
             completion: (options.completion ?? '').trim() || existing.doneWhen.join('; '),
             boundary: (options.boundary ?? '').trim(),

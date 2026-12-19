@@ -169,6 +169,8 @@ export interface AutoTitleSettings {
   trigger: 'sent' | 'finished';
   /** Name once more after the third turn, while the title is still an automatic one. */
   again: boolean;
+  /** Separate opt-in for renaming the shared Core Goal; false for legacy thread-only grants. */
+  goalTitles: boolean;
 }
 
 export interface AutoTitleStatus {

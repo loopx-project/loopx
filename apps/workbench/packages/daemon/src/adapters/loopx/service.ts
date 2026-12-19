@@ -10,7 +10,7 @@ import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { imagePathNote } from '../../attachments.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, boundedVisibleText, defaultGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, cancelProposal, defaultGoalTitle, formatAutoGoalTitle, CoreError, coreJson, fitsManagedObjective, goalLocale, managedLaunchLimits, grantedWorkspaces, loadProposal, previewGoalCreate, previewGoalRename, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, workspaceRef, type GoalDraft } from './core.js';
 import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import { ManagedSessions, localCore, type ManagedAddress } from './managed-sessions.js';
@@ -20,12 +20,21 @@ import { attachedHandoff, coreUrl } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
+export interface GoalAutoTitleProvider {
+  isAllowed?(): boolean;
+  /** Separate consent for shared Core Goal titles; thread rename permission is not sufficient. */
+  isGoalAllowed(): boolean;
+  suggestGoalTitle(input: { agent: string; objective: string; goalId: string; threadId?: string }): Promise<string | null>;
+  recordApplied?(targetId: string, title: string): void;
+}
+
 export interface LoopxDeps {
   dataDir: string;
   adapters: Map<string, AgentAdapter>;
   dirs: Workdirs;
   cli?: LoopxCli;
   core?: URL;
+  autotitle?: GoalAutoTitleProvider;
 }
 
 interface ReviewedControllerLaunch {
@@ -169,6 +178,7 @@ export class LoopxService implements LoopxHooks {
   readonly handoffs: AgentHandoff;
   readonly attached: AttachedSessions;
   private manager: ThreadManager | null = null;
+  private autotitle: GoalAutoTitleProvider | null = null;
   private readonly core: URL;
   private readonly sessions: ManagedSessions;
   private readonly cli: LoopxCli;
@@ -177,8 +187,9 @@ export class LoopxService implements LoopxHooks {
    * the confirmation request says. Held in memory: after a restart the person previews again.
    */
   private readonly launching = new Map<string, Promise<unknown>>();
-  private readonly previews = new Map<string, { managed: boolean; managedAgentId?: string; reviewed?: { unrestrictedExecutor: string; model?: string; effort?: string }; goalId: string; agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean; fullObjective?: string }>();
+  private readonly previews = new Map<string, { managed: boolean; managedAgentId?: string; reviewed?: { unrestrictedExecutor: string; model?: string; effort?: string }; goalId: string; agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean; fullObjective?: string; customTitle: boolean; locale: 'zh' | 'en' }>();
   private readonly runningControllerLaunches = new Set<string>();
+  private readonly autoNamingGoals = new Set<string>();
 
   constructor(private readonly deps: LoopxDeps) {
     this.bindings = new LoopxBindings(join(deps.dataDir, 'loopx-threads.json'));
@@ -192,9 +203,12 @@ export class LoopxService implements LoopxHooks {
       return matches.length === 1 ? matches[0].agent : undefined;
     });
     this.inlineTurns = new ManagedGoals(this.core, cli, this.bindings);
+    this.autotitle = deps.autotitle ?? null;
   }
 
   attach(manager: ThreadManager): void { this.manager = manager; }
+
+  attachAutoTitle(autotitle: GoalAutoTitleProvider): void { this.autotitle = autotitle; }
 
   get coreEndpoint(): URL { return this.core; }
 
@@ -220,6 +234,114 @@ export class LoopxService implements LoopxHooks {
   private syncGoalTitles(titles: ReadonlyMap<string, string>): void {
     for (const [goalId, title] of titles) this.states.syncTitle(goalId, title);
     for (const id of this.bindings.syncTitles(titles)) this.manager?.announceLoopx(id);
+  }
+
+  private hasLocalGoalTitleChanged(goalId: string, expectedTitle: string): boolean {
+    return this.bindings.threadsOf(goalId).some((id) => {
+      const binding = this.bindings.get(id);
+      return Boolean(binding && (binding.goalMissing || binding.goalTitle !== expectedTitle));
+    });
+  }
+
+  /**
+   * Best-effort automatic naming for Goals created without an explicit user title.
+   * Uses `ext-autotitle` to propose a short title, then commits it through Core's transactional
+   * `goal.update` (`preview -> apply`) only if Core's authoritative `current_title` still matches
+   * the initial fallback title (cancelling the preview otherwise so manual renames are never lost).
+   */
+  private scheduleGoalAutoTitle(input: {
+    goalId: string;
+    threadId?: string;
+    agent: string;
+    objective: string;
+    expectedTitle: string;
+    locale?: 'zh' | 'en';
+  }): void {
+    const autotitle = this.autotitle;
+    if (!autotitle) return;
+    const allowed = () => (autotitle.isAllowed ? autotitle.isAllowed() : true) && autotitle.isGoalAllowed();
+    const objective = input.objective.trim();
+    const expectedTitle = input.expectedTitle.trim();
+    if (!allowed() || !objective || !expectedTitle || this.autoNamingGoals.has(input.goalId)) return;
+    this.autoNamingGoals.add(input.goalId);
+    void (async () => {
+      try {
+        const suggested = await autotitle.suggestGoalTitle({
+          agent: input.agent,
+          objective,
+          goalId: input.goalId,
+          threadId: input.threadId,
+        });
+        if (!suggested || !allowed()) return;
+        const nextTitle = formatAutoGoalTitle(suggested, expectedTitle);
+        if (!nextTitle || nextTitle === expectedTitle) return;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (!allowed() || this.hasLocalGoalTitleChanged(input.goalId, expectedTitle)) return;
+
+          const { proposal } = await previewGoalRename(input.goalId, nextTitle, randomUUID(), this.core, input.locale);
+          const proposalId = typeof proposal?.proposal_id === 'string' ? proposal.proposal_id : '';
+          if (!proposalId) return;
+
+          const previewParams = proposal.normalized_parameters ?? {};
+          const currentTitle = typeof proposal.canonical_update_basis?.current_title === 'string'
+            ? proposal.canonical_update_basis.current_title
+            : null;
+          const previewValid = allowed()
+            && proposal.status === 'preview_ready'
+            && proposal.action_kind === 'goal.update'
+            && previewParams.goal_id === input.goalId
+            && previewParams.title === nextTitle
+            && currentTitle === expectedTitle
+            && !this.hasLocalGoalTitleChanged(input.goalId, expectedTitle);
+          if (!previewValid) {
+            await cancelProposal(proposalId, this.core).catch(() => undefined);
+            return;
+          }
+          // Re-read the separate Goal-title consent immediately before the mutating apply.
+          if (!allowed()) {
+            await cancelProposal(proposalId, this.core).catch(() => undefined);
+            return;
+          }
+
+          let done: any;
+          try {
+            done = (await applyProposal(proposalId, this.core))?.proposal;
+          } catch (err) {
+            // Unrelated registry writes during launch (e.g. recording a managed session) can make the
+            // first preview stale without changing display_name; retry once so a fresh preview re-checks
+            // current_title against expectedTitle before applying.
+            if (attempt === 0 && allowed() && err instanceof CoreError && err.status === 409 && err.code === 'action_stale') continue;
+            return;
+          }
+          if (done?.status === 'stale' && attempt === 0 && allowed()) continue;
+          const outcome = done?.receipt?.outcome;
+          if (done?.status !== 'applied'
+            || done?.receipt?.projection_verified !== true
+            || (outcome !== 'goal_renamed' && outcome !== 'goal_title_unchanged')) {
+            return;
+          }
+          const appliedTitle = typeof done.receipt?.resource_ids?.title === 'string' && done.receipt.resource_ids.title.trim()
+            ? done.receipt.resource_ids.title.trim()
+            : nextTitle;
+          this.syncGoalTitle(input.goalId, appliedTitle);
+          if (input.threadId && this.manager && this.manager.titleBy(input.threadId) !== 'user') {
+            try {
+              if (this.manager.threadView(input.threadId).title === expectedTitle) {
+                this.manager.autoRename(input.threadId, appliedTitle);
+              }
+            } catch { /* thread may have been removed while naming */ }
+          }
+          if (outcome === 'goal_renamed') {
+            autotitle.recordApplied?.(input.threadId ?? input.goalId, appliedTitle);
+          }
+          return;
+        }
+      } catch {
+        // Automatic Goal naming is best-effort; Goal creation and execution already succeeded.
+      } finally {
+        this.autoNamingGoals.delete(input.goalId);
+      }
+    })();
   }
 
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null {
@@ -620,13 +742,16 @@ export class LoopxService implements LoopxHooks {
       throw new HttpError(400, 'This Goal needs a Workbench conversation', { code: 'managed_launch_unavailable' });
     }
     const operationId = randomUUID();
-    const title = boundedVisibleText(input.title ?? '', 200) || defaultGoalTitle(objective);
+    const explicitTitle = boundedVisibleText(input.title ?? '', 200);
+    const customTitle = Boolean(explicitTitle);
+    const title = explicitTitle || defaultGoalTitle(objective);
+    const locale = goalLocale(acceptLanguage);
     const draft: GoalDraft = {
       goalId: `goal-${operationId}`,
       title,
       objective, completion, boundary, goalAgentId, managedAgentId: input.managedAgentId, workspaceRef: ws.ref,
       ...(ws.granted ? {} : { workspacePath: ws.path }),
-      permission: corePermission(permission), operationId, locale: goalLocale(acceptLanguage),
+      permission: corePermission(permission), operationId, locale,
     };
     try {
       if (managed) await this.sessions.executor(unrestrictedExecutor);
@@ -642,7 +767,7 @@ export class LoopxService implements LoopxHooks {
       const resolvedTitle = typeof proposal.normalized_parameters?.title === 'string' && proposal.normalized_parameters.title.trim()
         ? proposal.normalized_parameters.title.trim()
         : draft.title;
-      this.previews.set(proposal.proposal_id, { managed, reviewed, managedAgentId: draft.managedAgentId, goalId: draft.goalId, agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted, fullObjective: objective });
+      this.previews.set(proposal.proposal_id, { managed, reviewed, managedAgentId: draft.managedAgentId, goalId: draft.goalId, agent: input.agent, goalAgentId, permission, path: ws.path, ref: ws.ref, granted: ws.granted, fullObjective: objective, customTitle, locale });
       return { ...reviewed, ...(draft.managedAgentId && { managedAgentId: draft.managedAgentId }), ...(managed ? { executionOwner: 'core_turn' } : {}), proposalId: proposal.proposal_id as string, goalId: draft.goalId, title: resolvedTitle, workspace: ws.path, agent: input.agent, goalAgent: goalAgentId, permission, objective, completion, boundary, status: proposal.status };
     } catch (err) { return this.fail(err); }
   }
@@ -793,9 +918,30 @@ export class LoopxService implements LoopxHooks {
       manager.autoHandover.setOverride(thread.id, false);
       if (managed) {
         const started = await this.startManaged(thread.id, { goalId, agentId: member, goalInstanceId: ids.goal_instance_id }, asked.reviewed ?? selected);
+        if (!asked.customTitle) {
+          this.scheduleGoalAutoTitle({
+            goalId,
+            threadId: thread.id,
+            agent: asked.agent,
+            objective: fullObjective || launchTitle,
+            expectedTitle: launchTitle || goalId,
+            locale: asked.locale,
+          });
+        }
         return asked.managedAgentId ? { ...started, managedAgentId: member } : started;
       }
-      return { ...(await this.dispatch(thread.id, text, Array.isArray(input.images) ? input.images : [])), goalId, adapter: adapter.id };
+      const dispatched = await this.dispatch(thread.id, text, Array.isArray(input.images) ? input.images : []);
+      if (!asked.customTitle) {
+        this.scheduleGoalAutoTitle({
+          goalId,
+          threadId: thread.id,
+          agent: asked.agent,
+          objective: fullObjective || launchTitle,
+          expectedTitle: launchTitle || goalId,
+          locale: asked.locale,
+        });
+      }
+      return { ...dispatched, goalId, adapter: adapter.id };
     } catch (err) { return this.fail(err); }
   }
 
@@ -1332,6 +1478,8 @@ export class LoopxService implements LoopxHooks {
     agent: string;
     permission?: LoopxPermission;
     cwd: string;
+    /** Set by callers that fall back to an existing task name before calling us. */
+    hasExplicitTitle?: boolean;
     acceptLanguage?: unknown;
     onProposalReady?: (pending: PendingGoalCreatePromotion) => void;
   }): Promise<{ goalId: string; goalTitle: string; proposalId: string; workspace: string; permission: LoopxPermission }> {
@@ -1352,7 +1500,12 @@ export class LoopxService implements LoopxHooks {
     }
     const objective = asText(input.objective, 'objective', 32000);
     if (!boundedVisibleText(objective, 1)) throw new HttpError(400, 'objective must be bounded visible text');
-    const title = boundedVisibleText(input.title ?? '', 200) || defaultGoalTitle(objective);
+    const explicitTitle = boundedVisibleText(input.title ?? '', 200);
+    // Steward substitutes its existing task name for a blank requested title. Its separate flag
+    // preserves the user's intent; direct callers retain the legacy infer-from-title behavior.
+    const customTitle = input.hasExplicitTitle ?? Boolean(explicitTitle);
+    const title = explicitTitle || defaultGoalTitle(objective);
+    const locale = goalLocale(input.acceptLanguage);
     const completion = (input.completion ?? '').trim();
     const boundary = (input.boundary ?? '').trim();
     const operationId = randomUUID();
@@ -1366,7 +1519,7 @@ export class LoopxService implements LoopxHooks {
       workspaceRef: ws.ref,
       permission: corePermission(permission),
       operationId,
-      locale: goalLocale(input.acceptLanguage),
+      locale,
     };
     try {
       const { proposal } = await previewGoalCreate(draft, this.core);
@@ -1403,7 +1556,18 @@ export class LoopxService implements LoopxHooks {
           status: done?.status,
         });
       }
-      return this.finalizeAppliedGoalCreate(done, pending, input.threadId);
+      const finalized = this.finalizeAppliedGoalCreate(done, pending, input.threadId);
+      if (!customTitle) {
+        this.scheduleGoalAutoTitle({
+          goalId: finalized.goalId,
+          threadId: input.threadId ?? undefined,
+          agent: input.agent,
+          objective,
+          expectedTitle: finalized.goalTitle,
+          locale,
+        });
+      }
+      return finalized;
     } catch (err) {
       return this.fail(err);
     }
