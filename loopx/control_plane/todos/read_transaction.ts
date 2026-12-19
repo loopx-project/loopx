@@ -406,7 +406,7 @@ export async function readCanonicalQuotaProjection(input: JsonObject, dependenci
   return {schema_version: TODO_READ_RESULT, quota_wires: wires};
 }
 
-async function collectCanonicalTodoSource(source: JsonObject, dependencies: LocalAuthorityProviderDependencies = {}): Promise<JsonObject> {
+export async function collectCanonicalTodoSource(source: JsonObject, dependencies: LocalAuthorityProviderDependencies = {}): Promise<JsonObject> {
   const todos: unknown[] = [], leases: unknown[] = [], guards: JsonObject = {};
   let after: unknown = null, first: JsonObject | null = null;
   do {

@@ -9,6 +9,8 @@ import { evaluateTodoResumeConditions, normalizeTodoResumeWhen,
   TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION,
   readTodoResumeRolloutEvents, todoDoneResumeTargetId,
 } from "./resume_condition.ts";
+import { canonicalTodoReadItems, structureCanonicalTodo } from "./read_codec.ts";
+import { collectCanonicalTodoSource } from "./read_transaction.ts";
 
 export const PR_WAIT_OBSERVATION_REQUEST = "todo_pr_wait_observation_request_v0";
 export const PR_WAIT_OBSERVATION_RESULT = "todo_pr_wait_observation_result_v0";
@@ -108,7 +110,40 @@ export function planPrWaitObservations(value: unknown): JsonObject {
  */
 export async function planPrWaitObservationsFromSource(value: unknown): Promise<JsonObject> {
   const request = requireJsonObject(value, "PR wait observation request");
-  const plan = planPrWaitObservations(request); // Validate before reading local state.
-  if (request.rollout_event_source === undefined || !(plan.waiting_targets as unknown[]).length) return plan;
-  return planPrWaitObservations({...request, rollout_events: [...await readTodoResumeRolloutEvents(request)]});
+  let resolvedRequest = request;
+  if (request.items === undefined && request.todo_source !== undefined) {
+    if (request.schema_version !== PR_WAIT_OBSERVATION_REQUEST || !Array.isArray(request.rollout_events)) {
+      throw new EffectRuntimeRequestError("invalid PR wait observation request");
+    }
+    requireNonEmptyString(request.agent_id, "agent_id");
+    if (clock(request.generated_at) === null) {
+      throw new EffectRuntimeRequestError("PR observation requires a timezone-aware clock");
+    }
+    const todoSource = requireJsonObject(request.todo_source, "PR wait Todo source");
+    const canonical = await collectCanonicalTodoSource({
+      runtime_root: todoSource.runtime_root,
+      goal_id: todoSource.goal_id,
+    });
+    if (canonical.status !== "loaded") {
+      return {
+        schema_version: PR_WAIT_OBSERVATION_RESULT,
+        todo_source_unavailable: true,
+        targets: [],
+        waiting_targets: [],
+        unresolved: [],
+        due_count: 0,
+        observation_classification: PR_WAIT_OBSERVATION_CLASSIFICATION,
+        poll_interval_seconds: PR_WAIT_POLL_INTERVAL_SECONDS,
+        max_poll_targets: MAX_POLL_TARGETS,
+      };
+    }
+    const canonicalRows = canonicalTodoReadItems(canonical.todos as JsonObject[]);
+    const agentItems = canonicalRows
+      .filter(row => row.role === "agent" && (row.archive_state == null || row.archive_state === "active"))
+      .map(row => structureCanonicalTodo(row, row.role, row.source_section, null, false));
+    resolvedRequest = {...request, items: agentItems};
+  }
+  const plan = planPrWaitObservations(resolvedRequest); // Validate before reading local state.
+  if (resolvedRequest.rollout_event_source === undefined || !(plan.waiting_targets as unknown[]).length) return plan;
+  return planPrWaitObservations({...resolvedRequest, rollout_events: [...await readTodoResumeRolloutEvents(resolvedRequest)]});
 }

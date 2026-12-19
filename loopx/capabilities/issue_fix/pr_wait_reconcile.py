@@ -59,28 +59,48 @@ def _reconcile_locked(
     # Deliberately omit list --agent-id and display limits. The typed owner must
     # see archived/deferred/claimed facts before choosing this actor's subjects.
     prefetched = shared_agent_todos_loader() if shared_agent_todos_loader is not None else None
-    todos = (
-        [dict(item) for item in prefetched]
-        if prefetched is not None
-        else list_goal_todos(
-            registry_path=registry_path,
-            runtime_root_arg=str(runtime),
-            goal_id=goal_id,
-            role="agent",
-            include_acceptance=False,
-        )["todos"]
-    )
-    compact = compact_todo_resume_items(todos)
-    for row, original in zip(compact, todos, strict=True):
-        if "excluded_agents" in original:
-            row["excluded_agents"] = original["excluded_agents"]
     log = rollout_event_log_path(runtime, goal_id)
-    plan = effect_runtime_result("todo.pr_wait_observation.plan", {
-        "schema_version": "todo_pr_wait_observation_request_v0", "agent_id": agent_id,
-        "generated_at": now_utc_iso(), "items": compact,
-        "rollout_events": [],
-        "rollout_event_source": {"runtime_root": str(runtime), "goal_id": goal_id},
-    })
+    generated_at = now_utc_iso()
+    rollout_source = {"runtime_root": str(runtime), "goal_id": goal_id}
+    plan: dict[str, Any] | None = None
+    if prefetched is None:
+        candidate_plan = effect_runtime_result("todo.pr_wait_observation.plan", {
+            "schema_version": "todo_pr_wait_observation_request_v0",
+            "agent_id": agent_id,
+            "generated_at": generated_at,
+            "todo_source": {
+                "runtime_root": str(runtime.expanduser().resolve(strict=False)),
+                "goal_id": goal_id,
+            },
+            "rollout_events": [],
+            "rollout_event_source": rollout_source,
+        })
+        if not candidate_plan.get("todo_source_unavailable"):
+            plan = candidate_plan
+    if plan is None:
+        todos = (
+            [dict(item) for item in prefetched]
+            if prefetched is not None
+            else list_goal_todos(
+                registry_path=registry_path,
+                runtime_root_arg=str(runtime),
+                goal_id=goal_id,
+                role="agent",
+                include_acceptance=False,
+            )["todos"]
+        )
+        compact = compact_todo_resume_items(todos)
+        for row, original in zip(compact, todos, strict=True):
+            if "excluded_agents" in original:
+                row["excluded_agents"] = original["excluded_agents"]
+        plan = effect_runtime_result("todo.pr_wait_observation.plan", {
+            "schema_version": "todo_pr_wait_observation_request_v0",
+            "agent_id": agent_id,
+            "generated_at": generated_at,
+            "items": compact,
+            "rollout_events": [],
+            "rollout_event_source": rollout_source,
+        })
     results: list[dict[str, Any]] = []
     for target in plan["targets"]:
         from . import pr_lifecycle

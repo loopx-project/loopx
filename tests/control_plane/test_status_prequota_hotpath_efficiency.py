@@ -917,7 +917,7 @@ def test_heartbeat_prequota_empty_fastpath_skips_rollout_scans_with_parity(
     assert result["checks"]["acknowledged_pr_reviews"]["ack_receipt_count"] == 0
     assert result["checks"]["pr_dependencies"]["external_read_count"] == 0
     assert len(rollout_scans) == 0
-    assert methods.count("todo.read") == 1
+    assert methods.count("todo.read") == 0
     assert methods.count("todo.pr_wait_observation.plan") == 1
     assert "- reconciled_count: `0`" in render_heartbeat_pre_quota_markdown(result)
 
@@ -985,7 +985,7 @@ def test_heartbeat_prequota_shares_todo_read_and_preserves_active_wait_and_ack_r
         agent_id=AGENT_ID,
     )
     baseline_read_count = sum(m == "todo.read" for m, _ in calls)
-    assert baseline_read_count == 3  # 2 in pr_gate/pr_review_ack + 1 in pr_wait_reconcile
+    assert baseline_read_count == 2  # 2 in pr_gate/pr_review_ack + 0 in pr_wait_reconcile (in-process todo_source)
 
     calls.clear()
     all_todos_box: dict[str, Any] = {}
@@ -1182,7 +1182,10 @@ def test_heartbeat_prequota_detects_concurrent_subprocess_todo_add_drift(
         == f"{REPO_SLUG}#42"
     )
     assert drifted_methods.count("todo.authority_head.verify") == 1
-    assert pr_wait_list_calls == 1
+    assert pr_wait_list_calls == 0
+    drifted_plan_payloads = [p for m, p in calls if m == "todo.pr_wait_observation.plan"]
+    assert len(drifted_plan_payloads) == 1
+    assert "todo_source" in drifted_plan_payloads[0] and "items" not in drifted_plan_payloads[0]
 
     # 2) Control case with NO concurrent write: shared_todo_cache witness matches live head
     #    so PR dependency planning reuses the cached snapshot with ZERO duplicate list_goal_todos calls.
@@ -1199,6 +1202,9 @@ def test_heartbeat_prequota_detects_concurrent_subprocess_todo_add_drift(
     )
     assert reused_methods.count("todo.authority_head.verify") == 1
     assert pr_wait_list_calls == 0
+    reused_plan_payloads = [p for m, p in calls if m == "todo.pr_wait_observation.plan"]
+    assert len(reused_plan_payloads) == 1
+    assert "items" in reused_plan_payloads[0] and "todo_source" not in reused_plan_payloads[0]
 
     # 3) Fail-closed verification error: if live witness verification errors, fall back to
     #    an authoritative list_goal_todos read without crashing or returning stale Todos.
@@ -1219,10 +1225,14 @@ def test_heartbeat_prequota_detects_concurrent_subprocess_todo_add_drift(
         "effect_runtime_result",
         failing_witness_rpc,
     )
+    calls.clear()
     pr_wait_list_calls = 0
     fail_closed = _run_agent_pre_quota(registry, runtime)
     assert fail_closed["ok"] is True
-    assert pr_wait_list_calls == 1
+    assert pr_wait_list_calls == 0
+    fail_closed_plan_payloads = [p for m, p in calls if m == "todo.pr_wait_observation.plan"]
+    assert len(fail_closed_plan_payloads) == 1
+    assert "todo_source" in fail_closed_plan_payloads[0] and "items" not in fail_closed_plan_payloads[0]
     monkeypatch.setattr(
         heartbeat_prequota_module,
         "effect_runtime_result",
