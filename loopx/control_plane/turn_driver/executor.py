@@ -1094,17 +1094,35 @@ def _host_result_stage(
             completion_lifecycle_configured=completion_lifecycle_configured,
             from_journal=from_journal,
         )
+    unsupported_result_kind = (
+        isinstance(result, Mapping)
+        and result.get("result_kind") == "wait"
+        and result.get("classification") == "unsupported_host_result_kind"
+    )
     if (
-        not validation.get("ok")
+        (not validation.get("ok") or unsupported_result_kind)
         and not from_journal
         and isinstance(host_runner, LocalChatHostRunner)
         and host_runner.remediate_contract is not None
         and isinstance(result, Mapping)
     ):
+        if unsupported_result_kind:
+            detail_reason = str(
+                result.get("next_action")
+                or "host returned unsupported result_kind"
+            ).strip()
+            remediation_reason = (
+                f"{detail_reason} Set the top-level JSON field 'result_kind' "
+                "(not 'status') to a supported result_kind value."
+            )
+        else:
+            remediation_reason = "; ".join(
+                validation.get("errors") or ["host result validation failed"]
+            )
         remediation = host_result_contract_retry_remediation({
             "plan": validation_plan,
             "validation_stage": "host_result_contract",
-            "reason": "; ".join(validation.get("errors") or ["host result validation failed"]),
+            "reason": remediation_reason,
         })
         if remediation:
             try:
@@ -1114,6 +1132,11 @@ def _host_result_stage(
             if (
                 isinstance(remediated, Mapping)
                 and remediated.get("turn_key") == result.get("turn_key")
+                and (
+                    not unsupported_result_kind
+                    or remediated.get("classification")
+                    not in {"unsupported_host_result_kind", "no_typed_host_result"}
+                )
             ):
                 revalidated = validate_loopx_turn_host_result(
                     validation_plan,
