@@ -212,6 +212,7 @@ def _iter_rollout_event_lines(
     *,
     strict: bool = False,
     committed_only: bool = False,
+    candidate_bytes_filter: Callable[[bytes], bool] | None = None,
 ) -> Iterator[tuple[int, str]]:
     try:
         handle = log_path.open("rb")
@@ -224,6 +225,10 @@ def _iter_rollout_event_lines(
             # deduplication must not treat them as an existing record.
             if committed_only and not encoded_line.endswith(b"\n"):
                 continue
+            if candidate_bytes_filter is not None and not candidate_bytes_filter(
+                encoded_line
+            ):
+                continue
             try:
                 line = encoded_line.decode("utf-8")
             except UnicodeDecodeError:
@@ -233,6 +238,46 @@ def _iter_rollout_event_lines(
                     ) from None
                 continue
             yield line_number, line
+
+
+def _ascii_json_literal_bytes(value: Any) -> bytes | None:
+    """Return raw ASCII bytes that must appear verbatim inside any unescaped JSON string equal to value."""
+    if not isinstance(value, str) or not value:
+        return None
+    if not value.isascii() or not value.isprintable() or "\\" in value or '"' in value:
+        return None
+    return value.encode("ascii")
+
+
+def _build_append_once_bytes_filter(
+    *,
+    event_id: str,
+    payload: Mapping[str, Any],
+    fields: tuple[str, ...],
+) -> Callable[[bytes], bool] | None:
+    event_id_bytes = _ascii_json_literal_bytes(event_id)
+    if event_id_bytes is None:
+        return None
+    identity_needles = tuple(
+        reversed(
+            [
+                needle
+                for field in fields
+                if (needle := _ascii_json_literal_bytes(payload.get(field))) is not None
+            ]
+        )
+    )
+    if not identity_needles:
+        return None
+
+    def _is_candidate(encoded_line: bytes) -> bool:
+        if event_id_bytes in encoded_line:
+            return True
+        if all(needle in encoded_line for needle in identity_needles):
+            return True
+        return b"\\u" in encoded_line
+
+    return _is_candidate
 
 
 def _append_rollout_event_line(
@@ -530,10 +575,19 @@ def append_rollout_event_once(
     if not event_id:
         raise ValueError("rollout event_id is required")
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    candidate_filter = _build_append_once_bytes_filter(
+        event_id=event_id,
+        payload=payload,
+        fields=fields,
+    )
     with exclusive_cross_runtime_file_lock(
         log_path, operation="append_rollout_event_once"
     ):
-        for _, line in _iter_rollout_event_lines(log_path, committed_only=True):
+        for _, line in _iter_rollout_event_lines(
+            log_path,
+            committed_only=True,
+            candidate_bytes_filter=candidate_filter,
+        ):
             try:
                 existing = json.loads(line)
             except json.JSONDecodeError:

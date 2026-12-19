@@ -606,3 +606,104 @@ def test_iter_reverse_rollout_events_by_kind_handles_unicode_escape_and_literal_
             )
         )
         assert [event["id"] for event in events] == ["direct-4", "u-escaped-3"]
+
+
+def test_append_rollout_event_once_prefilters_non_matching_lines_and_preserves_unicode_and_conflict_semantics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_path = tmp_path / "rollout-event-log.jsonl"
+    seed_lines = [
+        json.dumps(
+            {
+                "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+                "event_id": f"ev_seed_{idx:04d}",
+                "goal_id": "goal-prefilter",
+                "agent_id": "agent-a",
+                "event_kind": "quota_should_run",
+                "turn_instance_id": f"2026-12-19T00:{idx // 60:02d}:{idx % 60:02d}Z",
+            },
+            ensure_ascii=False,
+        )
+        for idx in range(200)
+    ]
+    # Include a \u-escaped row whose turn_instance_id starts with \u0032 ("2").
+    escaped_row = (
+        '{"schema_version":"loopx_rollout_event_v0","event_id":"ev_u_escaped",'
+        '"goal_id":"goal-prefilter","agent_id":"agent-a","event_kind":"quota_should_run",'
+        '"turn_instance_id":"\\u0032026-12-19T23:59:59Z"}'
+    )
+    # Include an unterminated trailing line that must be ignored by committed_only=True.
+    unterminated_tail = (
+        '{"schema_version":"loopx_rollout_event_v0","event_id":"ev_new_brand",'
+        '"goal_id":"goal-prefilter","agent_id":"agent-a","event_kind":"quota_should_run",'
+        '"turn_instance_id":"2026-12-19T22:00:00Z"}'
+    )
+    log_path.write_bytes(
+        ("\n".join([*seed_lines, escaped_row]) + "\n" + unterminated_tail).encode("utf-8")
+    )
+
+    loads_calls = 0
+    real_loads = rollout_event_log.json.loads
+
+    def _counting_loads(*args, **kwargs):
+        nonlocal loads_calls
+        if args and isinstance(args[0], str) and "loopx_rollout_event_v0" in args[0]:
+            loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(rollout_event_log.json, "loads", _counting_loads)
+
+    # 1) Brand-new event: skips all 200 plain non-matching lines (parses only the 1 \u-escaped row),
+    #    ignores unterminated tail, and appends cleanly.
+    new_event = {
+        "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+        "event_id": "ev_new_brand",
+        "goal_id": "goal-prefilter",
+        "agent_id": "agent-a",
+        "event_kind": "quota_should_run",
+        "turn_instance_id": "2026-12-19T22:00:00Z",
+    }
+    saved, appended = rollout_event_log.append_rollout_event_once(
+        log_path,
+        new_event,
+        identity_fields=("goal_id", "agent_id", "event_kind", "turn_instance_id"),
+    )
+    assert appended is True
+    assert saved["event_id"] == "ev_new_brand"
+    assert loads_calls == 1
+
+    # 2) Idempotent replay against \u-escaped existing row still matches accurately.
+    loads_calls = 0
+    replayed, appended_escaped = rollout_event_log.append_rollout_event_once(
+        log_path,
+        {
+            "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+            "event_id": "ev_other_id",
+            "goal_id": "goal-prefilter",
+            "agent_id": "agent-a",
+            "event_kind": "quota_should_run",
+            "turn_instance_id": "2026-12-19T23:59:59Z",
+        },
+        identity_fields=("goal_id", "agent_id", "event_kind", "turn_instance_id"),
+    )
+    assert appended_escaped is False
+    assert replayed["event_id"] == "ev_u_escaped"
+    assert loads_calls == 1
+
+    # 3) Conflicting event_id with different body still fails closed with ValueError.
+    loads_calls = 0
+    with pytest.raises(ValueError, match="conflicting rollout event_id: ev_seed_0042"):
+        rollout_event_log.append_rollout_event_once(
+            log_path,
+            {
+                "schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
+                "event_id": "ev_seed_0042",
+                "goal_id": "goal-prefilter",
+                "agent_id": "agent-a",
+                "event_kind": "quota_should_run",
+                "turn_instance_id": "2026-12-19T22:30:00Z",
+            },
+            identity_fields=("goal_id", "agent_id", "event_kind", "turn_instance_id"),
+        )
+    assert loads_calls == 1
