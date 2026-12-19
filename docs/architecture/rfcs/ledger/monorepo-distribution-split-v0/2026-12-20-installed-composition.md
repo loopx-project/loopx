@@ -108,6 +108,23 @@ discovery returned no available browser, so rendered interaction and visual
 acceptance remain unverified; fetching HTML/JavaScript is not rendered evidence.
 No real model, user runtime or external delivery was used.
 
+The complete split installation also passes 12 unchanged running-Goal checks
+from `tests/control_plane/test_codex_operation_launch.py` across File/SQLite:
+owner stop, unavailable terminal inventory or authority, agent revocation,
+changed work mode and changed workspace. The deterministic Codex app-server
+process observes interruption and owned-terminal cleanup; an unconfirmed stop
+remains explicitly unconfirmed, and no case spends quota. Terminal inventory is
+synthetic. Two unchanged `tests/control_plane/test_host_process.py` cases separately
+exercise real silent processes that handle or ignore SIGINT, preserving drained
+versus unattributable readback. All 6,564 payloads match the fixed combination;
+loaded product modules and Effect launches resolve from that installation.
+Nine cases passed before the unchanged 2 GiB gate stopped the first run at
+2,047 MiB. After digest-verified cache archival, only the remaining three and the
+two process cases ran, all passing. These 14 cases span two runs. They qualify
+installed stop/refusal boundaries, not real-model Session recovery, actual native
+background-terminal inventory or rendered controls. Generic CLI admission still
+checks before dispatch; this adds no running-stop guarantee to that adapter.
+
 ## Installed peer recovery and result adoption
 
 The same complete metapackage additionally passes 24 unchanged source-test cases:

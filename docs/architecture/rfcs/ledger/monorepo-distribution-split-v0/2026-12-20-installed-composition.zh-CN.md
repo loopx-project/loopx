@@ -85,6 +85,18 @@ Doctor；普通包的 6,561 个与拆分包的 6,564 个运行时文件均匹配
 浏览器连接与发现均未找到可用浏览器，因此渲染交互和视觉验收仍未验证；获取
 HTML/JavaScript 不等于渲染证据。未使用真实模型、用户 runtime 或外部投递。
 
+完整拆分安装还通过 `tests/control_plane/test_codex_operation_launch.py` 中
+12 项未修改的 File/SQLite 运行中 Goal 检查：owner 停止、终端清单或权限不可读、
+撤销 agent、更改工作模式及工作区。确定性 Codex app-server 进程观测中断与所持终端
+清理；无法确认停止时保留明确的未确认状态，各项均不扣额度。终端清单是合成输入。
+另有 `tests/control_plane/test_host_process.py` 中两项未修改用例，用真实静默进程
+分别响应或忽略 SIGINT，保留 drained 与 unattributable 读回。6,564 个文件与固定
+组合一致，已加载产品模块及 Effect 启动均来自安装。首轮通过九项后，可用磁盘
+2,047 MiB 触发未降低的 2 GiB 门槛；摘要核对后归档缓存，仅补跑余下三项和两项
+进程检查，全部通过。14 项结果来自两轮，验证安装版停止与拒绝边界，不代表真实
+模型 Session 恢复、真实原生后台终端清单或渲染交互。generic CLI 仍只在派发前
+检查 admission，本项未为该 adapter 增加运行中停止保证。
+
 ## 安装版同伴恢复与结果采纳
 
 相同完整元包还通过了 24 项未修改的源码测试：
