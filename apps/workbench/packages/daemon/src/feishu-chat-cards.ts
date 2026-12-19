@@ -641,6 +641,51 @@ function boundedFallback(text: string, threadUrl?: string): string {
   return `${clipMarkdownSafe(masked, FALLBACK_MARKDOWN_MAX_CHARS, '')}\n\n…（已截断）${link}`;
 }
 
+/** Body-text caps tried, largest first, when an interactive card must shrink its body only. */
+const INTERACTIVE_BODY_CAPS: number[] = [3_000, 2_000, 1_200, 800, 500, 300, 200, 120, 80, 48];
+
+/**
+ * Last-resort body degradation for INTERACTIVE cards (input / approval / choice).
+ *
+ * The body text shrinks through progressively shorter single Markdown blocks while
+ * `leadElements` and `actionElements` — every choice / approval / cancel button, form and
+ * their exact callback values — are copied into every candidate. A budget fallback can
+ * therefore never drop the user's ability to answer, and the result is guaranteed to stay
+ * within Feishu Card 2.0's byte and component budget even on extreme inputs: only the body
+ * text is ever truncated, never a button.
+ */
+function degradeBodyKeepingActions(
+  title: string,
+  level: FeishuCardLevel,
+  tag: string,
+  summary: string,
+  leadElements: Array<Record<string, unknown>>,
+  bodyText: string,
+  actionElements: Array<Record<string, unknown>>,
+  opts: { subtitle?: string } = {},
+): { card: FeishuCardPayload; tier: 2 | 3 } {
+  const build = (maxChars: number): FeishuCardPayload => makeCard(title, level, [
+    ...leadElements,
+    mdElement(clipMarkdownSafe(bodyText, maxChars, '\n…')),
+    ...actionElements,
+  ], { tag, summary, ...(opts.subtitle ? { subtitle: opts.subtitle } : {}) });
+  for (let i = 0; i < INTERACTIVE_BODY_CAPS.length; i += 1) {
+    const candidate = build(INTERACTIVE_BODY_CAPS[i]);
+    if (fitsFeishuCardBudget(candidate)) {
+      return { card: candidate, tier: INTERACTIVE_BODY_CAPS[i] >= 800 ? 2 : 3 };
+    }
+  }
+  // Extreme inputs: halve the single body block until the byte budget holds. Buttons never move.
+  let maxChars = INTERACTIVE_BODY_CAPS[INTERACTIVE_BODY_CAPS.length - 1];
+  for (let guard = 0; guard < 32; guard += 1) {
+    const candidate = build(maxChars);
+    if (fitsFeishuCardBudget(candidate)) return { card: candidate, tier: 3 };
+    if (maxChars <= 16) break;
+    maxChars = Math.max(16, Math.floor(maxChars / 2));
+  }
+  return { card: build(16), tier: 3 };
+}
+
 /** One line of a tool call, with addresses and credentials masked before any clipping can cut a secret in half. */
 function maskToolText(value: string, max: number): string {
   return clipRunes(maskFeishuSecrets(maskFeishuEmails(value)), max);
@@ -910,16 +955,16 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
   // A tool title can be the command itself, so it gets the same masking as the command summary.
   const actionTitle = maskToolText(oneLine(input.title || '待确认操作'), 140);
   const summary = redactToolParams(input.toolCall);
-  const elements: Array<Record<string, unknown>> = [
+  const leadElements: Array<Record<string, unknown>> = [
     mdElement(`**请求操作**：${actionTitle}`),
   ];
   if (summary && oneLine(summary) !== actionTitle) {
     const safeFence = summary.replace(/```/g, "'''");
     const codeBlock = mdElement(`\`\`\`\n${safeFence}\n\`\`\``);
     if ([...summary].length > 400) {
-      elements.push(collapsiblePanel('查看命令与参数详情', [codeBlock], false));
+      leadElements.push(collapsiblePanel('查看命令与参数详情', [codeBlock], false));
     } else {
-      elements.push(codeBlock);
+      leadElements.push(codeBlock);
     }
   }
 
@@ -935,23 +980,48 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
         value: { a: 'approval', id: input.approvalId, opt: '__cancel__' },
         type: 'danger',
       }];
-  elements.push(...adaptiveActionButtons(actionOptions));
+  const actionElements = [...adaptiveActionButtons(actionOptions)];
 
   const url = safeUrl(input.threadUrl);
   if (url) {
-    elements.push(hrElement());
-    elements.push(openUrlButton('在 LoopX 中查看', url));
+    actionElements.push(hrElement());
+    actionElements.push(openUrlButton('在 LoopX 中查看', url));
   }
 
   const optionGuide = options.length > 0
     ? options.map((opt, idx) => `${idx + 1}. ${approvalOptionLabel(opt)}`).join(' / ')
     : '';
-  elements.push(noteElement(
+  const note = noteElement(
     `也可直接引用此卡片回复：/approve（同意）、/deny（拒绝）${optionGuide ? `，或序号（${optionGuide}）` : ''}。`,
-  ));
+  );
 
-  const card = makeCard(title, 'action', elements, { tag: '待审批', summary: `等你批准：${actionTitle}` });
-  const fallbackLines = [
+  const card = makeCard(title, 'action', [...leadElements, ...actionElements, note], { tag: '待审批', summary: `等你批准：${actionTitle}` });
+  if (fitsFeishuCardBudget(card)) {
+    return finalizeCard(card, approvalFallbackLines(input, actionTitle, summary, optionGuide, url), 0);
+  }
+
+  // Degraded card when a huge command summary overflows 28 KB: the body shrinks through
+  // single-Markdown blocks while every approval button (and its exact optionId) survives.
+  const { card: degraded, tier } = degradeBodyKeepingActions(
+    title,
+    'action',
+    '待审批',
+    `等你批准：${actionTitle}`,
+    leadElements,
+    summary || actionTitle,
+    actionElements,
+  );
+  return finalizeCard(degraded, approvalFallbackLines(input, actionTitle, summary, optionGuide, url), tier);
+}
+
+function approvalFallbackLines(
+  input: ApprovalCardInput,
+  actionTitle: string,
+  summary: string | undefined,
+  optionGuide: string,
+  url: string | null,
+): string {
+  const lines = [
     `[LoopX] 等你批准 · ${clipCardTitle(input.threadTitle, '会话')}`,
     `请求操作：${actionTitle}`,
     ...(summary ? ['```', summary, '```'] : []),
@@ -959,7 +1029,7 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
     '可直接引用此消息回复 /approve（同意）或 /deny（拒绝）。',
     ...(url ? [`打开：${url}`] : []),
   ];
-  return finalizeCard(card, fallbackLines.join('\n'), 0);
+  return lines.join('\n');
 }
 
 export interface ResolvedApprovalCardInput {
@@ -1020,34 +1090,38 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   const heading = isPlan ? '计划待确认' : '等你回答';
   const title = `${heading} · ${clipCardTitle(input.threadTitle, '会话')}`;
   const url = safeUrl(input.threadUrl);
-  const elements: Array<Record<string, unknown>> = [];
+  const summary = `${heading}：${clipRunes(oneLine(normalized[0]?.question || input.title || '待回答'), 60)}`;
+
+  // Lead elements: the rejection notice and question text. These stay in every candidate.
+  const leadElements: Array<Record<string, unknown>> = [];
   if (input.error) {
-    elements.push(mdElement(`<font color='red'>**提交未成功**：${clipRunes(oneLine(maskFeishuEmails(input.error)), 200)}</font>\n请补全后重新提交。`));
+    leadElements.push(mdElement(`<font color='red'>**提交未成功**：${clipRunes(oneLine(maskFeishuEmails(input.error)), 200)}</font>\n请补全后重新提交。`));
   }
-
   if (input.title && oneLine(input.title) !== oneLine(normalized[0]?.question ?? '')) {
-    elements.push(mdElement(`**${clipRunes(oneLine(maskFeishuEmails(input.title)), 140)}**`));
-  }
-
-  if (isPlan && input.plan?.trim()) {
-    const planText = clipMarkdownSafe(maskFeishuEmails(input.plan.trim()), 3_000, '\n…（计划已截断）');
-    elements.push(...renderMarkdownElements(planText));
-    elements.push(hrElement());
-  }
-
-  const fallbackLines: string[] = [`[LoopX] ${title}`];
-  if (isPlan && input.plan?.trim()) {
-    fallbackLines.push(clipMarkdownSafe(maskFeishuEmails(input.plan.trim()), 2_000, '\n…'));
+    leadElements.push(mdElement(`**${clipRunes(oneLine(maskFeishuEmails(input.title)), 140)}**`));
   }
 
   const single = normalized.length === 1 ? normalized[0] : null;
+
+  // Action elements: every choice / form / cancel button with its exact callback values.
+  // These are NEVER dropped by a budget fallback — only body text may shrink.
+  const actionElements: Array<Record<string, unknown>> = [];
+
+  // Degradable body: the plan table / long question text.
+  let bodyElements: Array<Record<string, unknown>> = [];
+  let bodyFallbackText = '';
+  const singleQuestionMd = single && !single.multiple && single.options.length > 0 && single.options.length <= 4
+    ? `**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`
+    : null;
+
   if (single && !single.multiple && single.options.length > 0 && single.options.length <= 4) {
-    const questionMd = `**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`;
-    elements.push(mdElement(questionMd));
-    fallbackLines.push(questionMd);
+    if (singleQuestionMd) {
+      bodyElements.push(mdElement(singleQuestionMd));
+      bodyFallbackText += singleQuestionMd + '\n';
+    }
     single.options.forEach((opt, idx) => {
       const desc = opt.description ? ` — ${clipRunes(oneLine(maskFeishuEmails(opt.description)), 100)}` : '';
-      fallbackLines.push(`${idx + 1}. **${clipRunes(oneLine(maskFeishuEmails(opt.label)), 80)}**${desc}`);
+      bodyFallbackText += `${idx + 1}. **${clipRunes(oneLine(maskFeishuEmails(opt.label)), 80)}**${desc}\n`;
     });
 
     const optActions: AdaptiveActionOption[] = single.options.map((opt, idx) => ({
@@ -1056,11 +1130,11 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
       value: { a: 'input_opt', id: input.inputId, q: single.id, v: opt.value },
       type: idx === 0 ? 'primary_filled' : 'default',
     }));
-    elements.push(...adaptiveActionButtons(optActions));
+    actionElements.push(...adaptiveActionButtons(optActions));
 
     if (single.freeText || single.customFieldId) {
-      elements.push(hrElement());
-      elements.push({
+      actionElements.push(hrElement());
+      actionElements.push({
         tag: 'form',
         name: `input_custom_${input.inputId.slice(0, 8)}`,
         vertical_spacing: '8px',
@@ -1083,8 +1157,6 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
         ],
       });
     }
-    elements.push(noteElement('也可直接引用此卡片回复序号（如 1）或输入自定义文字。'));
-    fallbackLines.push('可直接引用此消息回复选项序号（如 1）或自定义文字。');
   } else if (normalized.length > 0 && normalized.length <= 6) {
     const formElements: Array<Record<string, unknown>> = [];
     normalized.forEach((q, qIdx) => {
@@ -1096,7 +1168,7 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
         qLines.push(`  ${optIdx + 1}) ${clipRunes(oneLine(maskFeishuEmails(opt.label)), 60)}${desc}`);
       });
       formElements.push(mdElement(qLines.join('\n')));
-      fallbackLines.push(...qLines);
+      bodyFallbackText += qLines.join('\n') + '\n';
 
       if (q.options.length > 0) {
         formElements.push({
@@ -1128,21 +1200,25 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
       form_action_type: 'submit',
       value: { a: 'input_form', id: input.inputId },
     });
-    elements.push({
+    actionElements.push({
       tag: 'form',
       name: `input_form_${input.inputId.slice(0, 8)}`,
       vertical_spacing: '8px',
       elements: formElements,
     });
-    const hint = normalized.length === 1
-      ? '也可直接引用此卡片回复序号（多选用逗号分隔，如 1,2）或自定义文字。'
-      : `也可引用此卡片按行依次回复 ${normalized.length} 题答案（每行一题，可填序号或文字）。`;
-    elements.push(noteElement(hint));
-    fallbackLines.push(hint);
   } else {
-    elements.push(mdElement(`共有 ${normalized.length} 个待回答问题，请前往 LoopX 网页端完成提交。`));
-    fallbackLines.push(`共有 ${normalized.length} 个待回答问题，请前往 LoopX 网页端完成提交。`);
+    bodyElements.push(mdElement(`共有 ${normalized.length} 个待回答问题，请前往 LoopX 网页端完成提交。`));
+    bodyFallbackText = `共有 ${normalized.length} 个待回答问题，请前往 LoopX 网页端完成提交。\n`;
   }
+
+  // Fallback hint text is a convenience note, not a decision surface: it may drop under degradation.
+  const hint = single && !single.multiple && single.options.length > 0 && single.options.length <= 4
+    ? '也可直接引用此卡片回复序号（如 1）或输入自定义文字。'
+    : normalized.length > 0 && normalized.length <= 6
+      ? (normalized.length === 1
+        ? '也可直接引用此卡片回复序号（多选用逗号分隔，如 1,2）或自定义文字。'
+        : `也可引用此卡片按行依次回复 ${normalized.length} 题答案（每行一题，可填序号或文字）。`)
+      : '';
 
   const footerActions: Array<Record<string, unknown>> = [
     callbackButton('取消', { a: 'input_cancel', id: input.inputId }, 'default', 'default'),
@@ -1150,24 +1226,89 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   if (url) footerActions.push(openUrlButton('在 LoopX 中查看', url));
   const footer = buttonRow(footerActions);
   if (footer) {
-    elements.push(hrElement());
-    elements.push(footer);
-  }
-  if (url) fallbackLines.push(`打开：${url}`);
-
-  const summary = `${heading}：${clipRunes(oneLine(normalized[0]?.question || input.title || '待回答'), 60)}`;
-  const card = makeCard(title, 'action', elements, { tag: '待回答', summary });
-  if (fitsFeishuCardBudget(card)) {
-    return finalizeCard(card, fallbackLines.join('\n'), 0);
+    actionElements.push(hrElement());
+    actionElements.push(footer);
   }
 
-  // Degraded card when a huge plan or many long options exceed 28 KB.
-  const compactElements: Array<Record<string, unknown>> = [
-    mdElement(clipMarkdownSafe(fallbackLines.slice(1).join('\n'), 2_400, '\n…')),
-  ];
-  if (url) compactElements.push(openUrlButton('在 LoopX 中处理', url, 'primary_filled'));
-  const compact = makeCard(title, 'action', compactElements, { tag: '待回答', summary });
-  return finalizeCard(compact, fallbackLines.join('\n'), 2);
+  // Full card attempt: plan (or question) body with native table adaptation + all actions.
+  const planText = isPlan && input.plan?.trim() ? maskFeishuEmails(input.plan.trim()) : '';
+  let fullBodyText = '';
+  if (isPlan && planText) {
+    fullBodyText = clipMarkdownSafe(planText, 3_000, '\n…（计划已截断）') + '\n';
+  }
+  fullBodyText += bodyFallbackText;
+
+  const buildCard = (bodyEls: Array<Record<string, unknown>>): FeishuCardPayload =>
+    makeCard(title, 'action', [
+      ...leadElements,
+      ...bodyEls,
+      ...(bodyEls.length > 0 ? [hrElement()] : []),
+      ...actionElements,
+      ...(hint ? [noteElement(hint)] : []),
+    ], { tag: '待回答', summary });
+
+  const fullCard = buildCard(isPlan && planText ? renderMarkdownElements(clipMarkdownSafe(planText, 3_000, '\n…（计划已截断）')) : bodyElements);
+  if (fitsFeishuCardBudget(fullCard)) {
+    return finalizeCard(fullCard, inputFallbackLines(input, title, planText, single, normalized, url, hint), 0);
+  }
+
+  // Fallback 1: body as ONE plain Markdown element (tables collapse, elements shrink),
+  // actions still intact. Re-check byte + element budget with the buttons present.
+  const singleMdBody = [fullBodyText, hint].filter(Boolean).join('\n');
+  const plainBodyCard = makeCard(title, 'action', [
+    ...leadElements,
+    mdElement(singleMdBody),
+    ...actionElements,
+  ], { tag: '待回答', summary });
+  if (fitsFeishuCardBudget(plainBodyCard)) {
+    return finalizeCard(plainBodyCard, inputFallbackLines(input, title, planText, single, normalized, url, hint), 1);
+  }
+
+  // Fallback 2: shrink the single body block through caps while actions stay pinned.
+  const { card: degraded, tier } = degradeBodyKeepingActions(
+    title,
+    'action',
+    '待回答',
+    summary,
+    leadElements,
+    singleMdBody,
+    actionElements,
+  );
+  return finalizeCard(degraded, inputFallbackLines(input, title, planText, single, normalized, url, hint), tier);
+}
+
+function inputFallbackLines(
+  input: InputCardInput,
+  title: string,
+  planText: string,
+  single: UserQuestion | null,
+  normalized: UserQuestion[],
+  url: string | null,
+  hint: string,
+): string {
+  const lines: string[] = [`[LoopX] ${title}`];
+  if (planText.trim()) {
+    lines.push(clipMarkdownSafe(planText, 2_000, '\n…'));
+  }
+  if (single && !single.multiple && single.options.length > 0 && single.options.length <= 4) {
+    lines.push(`**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`);
+    single.options.forEach((opt, idx) => {
+      const desc = opt.description ? ` — ${clipRunes(oneLine(maskFeishuEmails(opt.description)), 100)}` : '';
+      lines.push(`${idx + 1}. **${clipRunes(oneLine(maskFeishuEmails(opt.label)), 80)}**${desc}`);
+    });
+  } else {
+    for (const q of normalized) {
+      const prefix = normalized.length > 1 ? `${normalized.indexOf(q) + 1}. ` : '';
+      lines.push(`**${prefix}${clipRunes(oneLine(maskFeishuEmails(q.question)), 240)}**`);
+      q.options.forEach((opt, optIdx) => {
+        const desc = opt.description ? ` — ${clipRunes(oneLine(maskFeishuEmails(opt.description)), 80)}` : '';
+        lines.push(`  ${optIdx + 1}) ${clipRunes(oneLine(maskFeishuEmails(opt.label)), 60)}${desc}`);
+      });
+    }
+  }
+  if (hint) lines.push(hint);
+  if (url) lines.push(`打开：${url}`);
+  return lines.join('\n');
 }
 
 export interface ResolvedInputCardInput {

@@ -31,15 +31,6 @@ export declare const NATIVE_TABLE_MAX_CELL_VISUAL_WIDTH: number;
 
 export declare function measureVisualWidth(text: unknown): number;
 export declare function resolveButtonLayoutMode(options: readonly AdaptiveButtonSpec[]): ButtonLayoutMode;
-export declare function normalizeDecisionRequest(input: unknown): Record<string, unknown>;
-export declare function validateDecisionRequest(input: unknown): unknown;
-export declare function assertValidDecisionRequest(input: unknown): Record<string, unknown>;
-export declare function renderDecisionCard(request: unknown, options?: { notice?: string }): Record<string, unknown>;
-export declare function renderDecisionControls(request: unknown): Array<Record<string, unknown>>;
 export declare function normalizeTableSpec(input: TableSpecInput): Record<string, unknown>;
 export declare function resolveTableLayoutMode(tableSpec: TableSpecInput): TableLayoutMode;
 export declare function renderTableElements(tableSpec: TableSpecInput): Array<Record<string, unknown>>;
-export declare function renderTableCard(
-  tableSpec: TableSpecInput,
-  options?: { title?: string; subtitle?: string; header_template?: string },
-): Record<string, unknown>;

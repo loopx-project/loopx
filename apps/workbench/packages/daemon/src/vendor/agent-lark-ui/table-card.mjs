@@ -86,21 +86,6 @@ const WIDE_IMAGE_FIELDS = Object.freeze(['img_key', 'alt']);
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 const IMAGE_KEY_RE = /^img_[A-Za-z0-9._-]{1,252}$/;
 
-const HEADER_TEMPLATES = Object.freeze([
-  'blue',
-  'wathet',
-  'turquoise',
-  'green',
-  'yellow',
-  'orange',
-  'red',
-  'carmine',
-  'violet',
-  'purple',
-  'indigo',
-  'grey',
-]);
-
 export class TableSpecError extends Error {
   /**
    * @param {{code: string, path: string, message: string}[]} errors
@@ -867,75 +852,4 @@ export function renderTableElements(tableSpec) {
   });
   elements.push(...buildKvRowElements(spec));
   return elements;
-}
-
-/**
- * Render a complete standalone Card 2.0 for one TableSpec.
- *
- * @param {object} tableSpec TableSpec (raw or normalized)
- * @param {{title?: string, subtitle?: string, header_template?: string}} [options]
- * @returns {object} Card 2.0 JSON
- */
-export function renderTableCard(
-  tableSpec,
-  { title, subtitle, header_template: headerTemplate } = {},
-) {
-  const spec = normalizeTableSpec(tableSpec);
-
-  let headerTitle = spec.title ?? '数据表格';
-  if (title !== undefined) {
-    if (typeof title !== 'string') {
-      throw new RangeError('renderTableCard title must be a string.');
-    }
-    if (CONTROL_CHAR_RE.test(title)) {
-      throw new RangeError(
-        'renderTableCard title must not contain control characters.',
-      );
-    }
-    const trimmed = title.trim();
-    if (trimmed.length > MAX_TITLE_LENGTH) {
-      throw new RangeError(
-        `renderTableCard title must be at most ${MAX_TITLE_LENGTH} characters.`,
-      );
-    }
-    if (trimmed !== '') headerTitle = trimmed;
-  }
-
-  let template = 'blue';
-  if (headerTemplate !== undefined) {
-    if (
-      typeof headerTemplate !== 'string' ||
-      !HEADER_TEMPLATES.includes(headerTemplate)
-    ) {
-      throw new RangeError(
-        `renderTableCard header_template must be one of ${HEADER_TEMPLATES.join(', ')}.`,
-      );
-    }
-    template = headerTemplate;
-  }
-
-  const elements = [];
-  if (subtitle !== undefined) {
-    if (typeof subtitle !== 'string') {
-      throw new RangeError('renderTableCard subtitle must be a string.');
-    }
-    if (CONTROL_CHAR_RE.test(subtitle)) {
-      throw new RangeError(
-        'renderTableCard subtitle must not contain control characters.',
-      );
-    }
-    const trimmed = subtitle.trim();
-    if (trimmed !== '') elements.push({ tag: 'markdown', content: trimmed });
-  }
-  elements.push(...renderTableElements(spec));
-
-  return {
-    schema: '2.0',
-    config: { wide_screen_mode: true, update_multi: true },
-    header: {
-      title: { tag: 'plain_text', content: headerTitle },
-      template,
-    },
-    body: { elements },
-  };
 }

@@ -600,3 +600,161 @@ test('structured cards (thread list, status, progress, help) use native Card 2.0
   assert.equal((helpTable.columns as unknown[]).length, 2);
   assert.equal((helpTable.rows as unknown[]).length, 7);
 });
+
+/** Collects every callback button payload ({a, id, ...}) recursively through the card body. */
+function collectCallbackValues(elements: readonly Record<string, unknown>[]): Array<Record<string, unknown>> {
+  const values: Array<Record<string, unknown>> = [];
+  const walk = (els: readonly Record<string, unknown>[]): void => {
+    for (const el of els) {
+      if (!el || typeof el !== 'object') continue;
+      if (Array.isArray(el.elements)) walk(el.elements as Record<string, unknown>[]);
+      if (Array.isArray(el.columns)) walk(el.columns as Record<string, unknown>[]);
+      const behaviors = el.behaviors;
+      if (Array.isArray(behaviors)) {
+        for (const behavior of behaviors as Array<Record<string, unknown>>) {
+          if (behavior?.type === 'callback' && behavior.value && typeof behavior.value === 'object') {
+            values.push(behavior.value as Record<string, unknown>);
+          }
+        }
+      }
+    }
+  };
+  walk(elements);
+  return values;
+}
+
+/** The reviewer's exact failing case: a 6-column (a..f), 101-row short plan with no jump link. */
+function reviewerPlanMarkdown(): string {
+  const header = '| a | b | c | d | e | f |';
+  const delimiter = '| --- | --- | --- | --- | --- | --- |';
+  const rows = Array.from({ length: 101 }, (_, i) => `| ${i + 1} | ${(i % 6) + 1} | ${(i % 6) + 1} | ${(i % 6) + 1} | ${(i % 6) + 1} | ${(i % 6) + 1} |`).join('\n');
+  return [header, delimiter, rows].join('\n');
+}
+
+test('plan card whose expanded kv_cards table exceeds the component budget keeps the 开始执行 action button (reviewer case)', () => {
+  const plan = reviewerPlanMarkdown();
+  assert.ok(plan.length < 3_000, 'the plan itself fits inside the pre-clip budget; the native expansion is what overflows');
+
+  const card = buildInputCard({
+    inputId: 'inp-plan',
+    threadId: 't-1',
+    threadTitle: '迁移方案',
+    title: '请确认迁移计划',
+    kind: 'plan',
+    plan,
+    questions: [{
+      id: 'q0',
+      question: '是否开始执行？',
+      required: true,
+      options: [{ value: 'go', label: '开始执行' }, { value: 'wait', label: '再等等' }],
+    }],
+    // No threadUrl: the reviewer case has no jump link, so the only way forward is the buttons.
+  });
+
+  // The expanded 6-column table alone is 201 elements (101 markdown + 100 hr), over the 200 cap.
+  const expandedTableOnly = renderMarkdownElements(plan);
+  assert.ok(countCardComponents(expandedTableOnly) > FEISHU_CARD_MAX_COMPONENTS,
+    'fixture must genuinely overflow the component budget before buttons are added');
+
+  assert.equal(fitsFeishuCardBudget(card.card), true, `card must fit: ${cardByteLength(card.card)} bytes, ${countCardComponents(card.card.body.elements)} components`);
+  assert.ok(cardByteLength(card.card) <= FEISHU_CARD_MAX_BYTES);
+
+  const callbacks = collectCallbackValues(card.card.body.elements);
+  const inputOpt = callbacks.filter(value => value.a === 'input_opt');
+  assert.deepEqual(
+    inputOpt.map(value => value.v).sort(),
+    ['go', 'wait'],
+    'the original option values must survive every budget fallback',
+  );
+  const planText = collectMarkdownText(card.card.body.elements);
+  assert.ok(planText.includes('开始执行') || card.cardJson.includes('开始执行'), 'the 开始执行 choice stays visible');
+  assert.ok(card.cardJson.includes('"q":"q0"') || card.cardJson.includes('"inputId"') || card.cardJson.includes('"id":"inp-plan"'),
+    'the callback must still address the original input/question');
+});
+
+test('extreme oversized single-Markdown plan, approval, and single-choice cards keep every decision button within budget', () => {
+  // A single unbreakable wall of CJK far beyond any tier can hold as one markdown block.
+  const wall = '步骤说明：' + '这是一个非常长的单行计划内容，'.repeat(400);
+  const planCard = buildInputCard({
+    inputId: 'inp-wall',
+    threadId: 't-1',
+    threadTitle: '极限计划',
+    title: '极限计划',
+    kind: 'plan',
+    plan: wall,
+    questions: [{
+      id: 'qw',
+      question: '是否执行？',
+      required: true,
+      options: [{ value: 'yes', label: '执行' }, { value: 'no', label: '放弃' }],
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(planCard.card), true);
+  assert.deepEqual(
+    collectCallbackValues(planCard.card.body.elements).filter(v => v.a === 'input_opt').map(v => v.v).sort(),
+    ['no', 'yes'],
+  );
+
+  const approvalCard = buildApprovalCard({
+    approvalId: 'appr-wall',
+    threadId: 't-1',
+    threadTitle: '极限审批',
+    title: 'Run ' + 'echo '.repeat(200) + 'x',
+    toolCall: { rawInput: { command: 'echo ' + 'y'.repeat(20_000) } },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(approvalCard.card), true);
+  assert.deepEqual(
+    collectCallbackValues(approvalCard.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
+    ['allow', 'reject'],
+  );
+
+  const choiceCard = buildInputCard({
+    inputId: 'inp-choice',
+    threadId: 't-1',
+    threadTitle: '极限提问',
+    title: '选一个',
+    questions: [{
+      id: 'qc',
+      question: '选哪个方案？',
+      required: true,
+      options: [{ value: 'a', label: '方案甲' }, { value: 'b', label: '方案乙' }],
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(choiceCard.card), true);
+  assert.deepEqual(
+    collectCallbackValues(choiceCard.card.body.elements).filter(v => v.a === 'input_opt').map(v => v.v).sort(),
+    ['a', 'b'],
+  );
+});
+
+test('a 1-row control plan card still renders the compact table and keeps its buttons', () => {
+  const plan = [
+    '| 模块 | 状态 |',
+    '| --- | --- |',
+    '| Daemon | 通过 |',
+  ].join('\n');
+  const card = buildInputCard({
+    inputId: 'inp-1row',
+    threadId: 't-1',
+    threadTitle: '小计划',
+    title: '小计划',
+    kind: 'plan',
+    plan,
+    questions: [{
+      id: 'q1',
+      question: '是否继续？',
+      required: true,
+      options: [{ value: 'go', label: '继续' }],
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  assert.ok(card.card.body.elements.some(el => el.tag === 'table'), 'compact table still renders natively');
+  assert.deepEqual(
+    collectCallbackValues(card.card.body.elements).filter(v => v.a === 'input_opt').map(v => v.v),
+    ['go'],
+  );
+});
