@@ -645,6 +645,23 @@ function boundedFallback(text: string, threadUrl?: string): string {
 const INTERACTIVE_BODY_CAPS: number[] = [3_000, 2_000, 1_200, 800, 500, 300, 200, 120, 80, 48];
 
 /**
+ * Strips the code-fence wrapper (and the "查看命令与参数详情：" label line) from a
+ * fenced summary body so a tight budget can fall back to a compact plain-text
+ * snippet of the actual command/summary text instead of an empty or
+ * wrapper-only code block. Non-fenced text passes through unchanged.
+ */
+function stripFenceWrapper(text: string): string {
+  const withoutFences = text.replace(/```/g, '');
+  const firstLineEnd = withoutFences.indexOf('\n');
+  const firstLine = firstLineEnd < 0 ? withoutFences : withoutFences.slice(0, firstLineEnd);
+  const rest = firstLineEnd < 0 ? '' : withoutFences.slice(firstLineEnd + 1);
+  // A leading "label：" line only is wrapper — drop it when the real content follows.
+  const labelOnly = /^[^:\n]{1,40}：\s*$/;
+  const body = labelOnly.test(firstLine) ? rest : withoutFences;
+  return body.trim();
+}
+
+/**
  * Last-resort body degradation for INTERACTIVE cards (input / approval / choice).
  *
  * The body text shrinks through progressively shorter single Markdown blocks while
@@ -664,24 +681,71 @@ function degradeBodyKeepingActions(
   actionElements: Array<Record<string, unknown>>,
   opts: { subtitle?: string } = {},
 ): { card: FeishuCardPayload; tier: 2 | 3 } {
-  const build = (maxChars: number): FeishuCardPayload => makeCard(title, level, [
+  const header = { tag, summary, ...(opts.subtitle ? { subtitle: opts.subtitle } : {}) };
+  // When the body is a fenced summary, clipping the wrapper text alone drops the
+  // command (the label line fits every cap while the fenced content is lost), so
+  // degrade the INNER text and render it as a compact plain snippet at tight tiers.
+  // Non-fenced bodies pass through unchanged — their first line is content, not a label.
+  const fenced = /```/.test(bodyText);
+  const innerBody = fenced ? stripFenceWrapper(bodyText) : bodyText;
+  const build = (body: string, maxChars: number): FeishuCardPayload => makeCard(title, level, [
     ...leadElements,
-    mdElement(clipMarkdownSafe(bodyText, maxChars, '\n…')),
+    mdElement(clipMarkdownSafe(body, maxChars, '\n…')),
     ...actionElements,
-  ], { tag, summary, ...(opts.subtitle ? { subtitle: opts.subtitle } : {}) });
+  ], header);
   for (let i = 0; i < INTERACTIVE_BODY_CAPS.length; i += 1) {
-    const candidate = build(INTERACTIVE_BODY_CAPS[i]);
-    if (fitsFeishuCardBudget(candidate)) {
-      return { card: candidate, tier: INTERACTIVE_BODY_CAPS[i] >= 800 ? 2 : 3 };
+    const cap = INTERACTIVE_BODY_CAPS[i];
+    if (!fenced) {
+      const candidate = build(bodyText, cap);
+      if (fitsFeishuCardBudget(candidate)) {
+        return { card: candidate, tier: cap >= 800 ? 2 : 3 };
+      }
+    } else {
+      // A fenced body clipped below its own fence length keeps only the label line
+      // (the code block moves to the split tail) — that candidate "fits" precisely
+      // because it dropped the command, so it must never win. Accept the fenced
+      // rendering only while clipping keeps the fence (or the body was never
+      // clipped); tighter tiers fall through to the plain inner-text snippet.
+      const fencedClip = clipMarkdownSafe(bodyText, cap, '\n…');
+      // The fenced rendering is acceptable only while clipping keeps BOTH fences AND
+      // the text between them — a clip that keeps the fence pair but drops the content
+      // (an empty code block) must never win, no matter how small it fits.
+      const fencedInner = fencedClip.replace(/^```\n?/, '').replace(/\n?```\s*…?$/, '');
+      const fencedKeepsContent = [...bodyText].length <= cap || (fencedClip.includes('```') && fencedInner.trim().length > 0);
+      if (fencedKeepsContent) {
+        const fencedCandidate = build(bodyText, cap);
+        if (fitsFeishuCardBudget(fencedCandidate)) {
+          return { card: fencedCandidate, tier: cap >= 800 ? 2 : 3 };
+        }
+      }
+      // Tight budget: strip the fence wrapper + label and show a compact plain-text
+      // snippet of the actual command/summary text — never an empty or wrapper-only
+      // code block. clipMarkdownSafe can still leave a lone ``` pair when the inner
+      // text itself starts with a fence, so strip again after clipping.
+      const plainClip = stripFenceWrapper(clipMarkdownSafe(innerBody, cap, '\n…'));
+      const plainCandidate = build(plainClip || innerBody, cap);
+      if (fitsFeishuCardBudget(plainCandidate)) {
+        return { card: plainCandidate, tier: cap >= 800 ? 2 : 3 };
+      }
     }
   }
   // Extreme inputs: halve the single body block until the budget holds, then emit the
   // smallest body that fits — never a known-too-big card. Buttons never move.
   let maxChars = INTERACTIVE_BODY_CAPS[INTERACTIVE_BODY_CAPS.length - 1];
   for (; maxChars > 0; maxChars = Math.max(0, Math.floor(maxChars / 2))) {
-    if (fitsFeishuCardBudget(build(maxChars))) return { card: build(maxChars), tier: 3 };
+    const plainAt = build(innerBody, maxChars);
+    if (fitsFeishuCardBudget(plainAt)) return { card: plainAt, tier: 3 };
   }
-  return { card: build(16), tier: 3 };
+  // Plain snippet down to 16 runes; if still over budget, omit the optional body
+  // altogether (lead + actions only) before giving up — never silently drop a
+  // short summary that still fits as plain text.
+  for (const cap of [48, 24, 16]) {
+    const snippet = build(innerBody, cap);
+    if (fitsFeishuCardBudget(snippet)) return { card: snippet, tier: 3 };
+  }
+  const noBody = makeCard(title, level, [...leadElements, ...actionElements], header);
+  if (fitsFeishuCardBudget(noBody)) return { card: noBody, tier: 3 };
+  return { card: build(bodyText, 16), tier: 3 };
 }
 
 /** One line of a tool call, with addresses and credentials masked before any clipping can cut a secret in half. */

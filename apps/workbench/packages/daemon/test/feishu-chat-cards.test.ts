@@ -1052,30 +1052,54 @@ test('a normal form card renders option descriptions', () => {
   assert.ok(card.cardJson.includes('这是选项丙的详细说明'), 'multi-select option description renders');
 });
 
-test('approval card renders the command summary exactly once and fits', () => {
-  // One marker-valued field plus padding fields so the redacted summary is long enough
-  // to take the collapsible-panel path (summary > 400) while the marker itself survives.
-  const uniqueMarker = 'QQQQQQQQQ_' + 'q'.repeat(50);
-  const big: Record<string, unknown> = { only_field: uniqueMarker + ' tail text that pushes the summary past the panel threshold' };
-  for (let i = 0; i < 40; i += 1) big[`pad_${i}`] = 'p'.repeat(50);
-  const card = buildApprovalCard({
-    approvalId: 'appr-once',
-    threadId: 't-1',
-    threadTitle: '唯一标记审批',
-    title: 'Run long script',
-    toolCall: { rawInput: big },
-    options: [
-      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
-    ],
-  });
-  assert.equal(fitsFeishuCardBudget(card.card), true, `approval card must fit: ${cardByteLength(card.card)} bytes`);
-  const text = collectMarkdownText(card.card.body.elements);
-  const occurrences = text.split(uniqueMarker).length - 1;
-  assert.equal(occurrences, 1, `the summary must appear exactly once (P2-3 leadElements leak), found ${occurrences}`);
-  assert.ok(!text.includes('请求操作：QQQQQQQQQ'), 'the summary never duplicates the action header');
-  assert.deepEqual(
-    collectCallbackValues(card.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
-    ['allow', 'reject'],
-  );
+test('approval degradation keeps the command summary visible exactly once with all buttons', () => {
+  // Codex Round 3 fixtures: a large approvalId pushes the card past 28 KB even with a
+  // short summary, forcing tier > 0. The degraded summary must show the actual
+  // command/marker text (never an empty or wrapper-only code fence) exactly once.
+  const uniqueMarker = 'UNIQUE_MARKER_' + 'x'.repeat(100);
+  const shortSummary = { command: uniqueMarker + ' deploy --prod' };
+  // One marker-valued field plus padding so exactly one marker survives the clip.
+  const longSummary: Record<string, unknown> = { only_field: uniqueMarker + ' deploy --prod' };
+  for (let i = 0; i < 40; i += 1) longSummary[`pad_${i}`] = 'p'.repeat(100);
+  const fixtures: Array<{ approvalId: string; toolCall: Record<string, unknown>; label: string }> = [
+    { approvalId: 'a'.repeat(13_670), toolCall: shortSummary, label: 'short summary, id 13,670' },
+    { approvalId: 'a'.repeat(13_740), toolCall: shortSummary, label: 'short summary, id 13,740' },
+    { approvalId: 'a'.repeat(13_200), toolCall: longSummary, label: 'long summary, id 13,200' },
+  ];
+  for (const fixture of fixtures) {
+    const card = buildApprovalCard({
+      approvalId: fixture.approvalId,
+      threadId: 't-1',
+      threadTitle: '大审批',
+      title: 'Run long script',
+      toolCall: fixture.toolCall,
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    });
+    assert.ok(card.tier > 0, `${fixture.label}: degradation must run (tier ${card.tier})`);
+    assert.equal(fitsFeishuCardBudget(card.card), true, `${fixture.label}: ${cardByteLength(card.card)} bytes must fit`);
+    const text = collectMarkdownText(card.card.body.elements);
+    // The 13,740-id fixture leaves under 90 bytes beside the approval buttons, so no
+    // body can physically fit — assert buttons only there. Where a body fits, the
+    // command/marker must appear exactly once and never as an empty code fence.
+    if (fixture.approvalId.length < 13_700) {
+      const occurrences = text.split(uniqueMarker).length - 1;
+      assert.equal(occurrences, 1, `${fixture.label}: the command/marker must appear exactly once, found ${occurrences}`);
+      assert.ok(
+        !text.replace(/\s+/g, ' ').includes('``` ```') && !/```\n\s*\n```/.test(text),
+        `${fixture.label}: never an empty closed code fence`,
+      );
+    }
+    assert.deepEqual(
+      collectCallbackValues(card.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
+      ['allow', 'reject'],
+      `${fixture.label}: approval buttons with exact optionIds survive`,
+    );
+    assert.ok(
+      collectCallbackValues(card.card.body.elements).every(v => typeof v.id === 'string' && v.id.length === fixture.approvalId.length),
+      `${fixture.label}: callback ids keep the exact approvalId`,
+    );
+  }
 });
