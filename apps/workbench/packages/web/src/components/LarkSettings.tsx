@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError, type Api, type LarkChannelSettings, type LarkChannelStatus, type LarkSearchResult } from '../api';
 import { t } from '../i18n';
-import { LARK_INTERVALS, LARK_ROLES, larkHealth, meetingEventCoverage, realtimeLine, withPostMeetingEvents } from '../lark';
+import { LARK_INTERVALS, LARK_ROLES, larkBotConflictText, larkHealth, meetingEventCoverage, realtimeLine, withPostMeetingEvents } from '../lark';
+import { isValidLarkProfileDraft } from '../notifications-config';
 import { timeAgo } from '../sessions';
 import { IconChevron, IconClose, IconMinus, IconPlus, IconSearch } from './icons';
 import { Popover } from './Popover';
@@ -96,6 +97,8 @@ export function LarkSettings({ api, draft, onDraft, onLoaded }: { api: Api; draf
   };
   const health = larkHealth(channel, status);
   const coverage = meetingEventCoverage(channel.events);
+  const conflictNote = larkBotConflictText(status?.botConflict);
+  const profileValid = isValidLarkProfileDraft(channel.profile);
   const known = (list: { id: string }[], id: string) => list.some(item => item.id === id);
   return <>
     <div className="personal-setting-line lark-head"><span>{t('lark.name')}<small>{t('lark.hint')}</small></span><button className="personal-switch" role="switch" aria-checked={channel.enabled} aria-label={t('lark.name')} onClick={() => save({ ...channel, enabled: !channel.enabled })}><span /></button></div>
@@ -115,6 +118,11 @@ export function LarkSettings({ api, draft, onDraft, onLoaded }: { api: Api; draf
         {(health === 'ok' || health === 'failed') && <button className="text-btn" disabled={running} onClick={run}>{t(running ? 'lark.reading' : health === 'failed' ? 'common.retry' : 'lark.runNow')}</button>}
       </div>
       {runError && <p className="panel-error" role="alert">{runError}</p>}
+      {conflictNote && (
+        <p className="personal-warning feishu-bot-conflict-alert" role="alert" data-testid="lark-bot-conflict">
+          {conflictNote}
+        </p>
+      )}
       <RealtimeStatus status={status} />
       <div className="lark-group"><span>{t('lark.people')}</span><div className="lark-items">
         {channel.people.map(person => <div className="lark-item" key={person.id}><span>{person.name}</span>
@@ -137,6 +145,22 @@ export function LarkSettings({ api, draft, onDraft, onLoaded }: { api: Api; draf
           {close => LARK_INTERVALS.map(minutes => <button key={minutes} className="pop-item compact" role="menuitemradio" aria-checked={channel.intervalMin === minutes} onClick={() => { close(); save({ ...channel, intervalMin: minutes }); }}>{t('lark.everyMinutes', minutes)}</button>)}
         </Popover>
       </div>
+      <label className="personal-setting-line lark-profile-line">
+        <span>{t('lark.profile')}<small>{t('lark.profileHint')}</small></span>
+        <input
+          data-testid="lark-profile-input"
+          value={channel.profile ?? ''}
+          placeholder={t('lark.profilePlaceholder')}
+          spellCheck={false}
+          aria-invalid={!profileValid}
+          onChange={e => save({ ...channel, profile: e.target.value })}
+        />
+      </label>
+      {!profileValid && (
+        <p className="personal-warning" role="alert" data-testid="lark-profile-invalid">
+          {t('lark.profileInvalid')}
+        </p>
+      )}
       <small className="personal-talk-hint">{t('personal.talkHint')}</small>
     </div>}
   </>;

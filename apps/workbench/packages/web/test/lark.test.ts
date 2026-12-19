@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { MatterSignal } from '../src/api.js';
-import { larkHealth, larkSourceState, meetingEventCoverage, POST_MEETING_EVENTS, realtimeLine, signalDestination, withPostMeetingEvents } from '../src/lark.js';
+import { larkBotConflictText, larkHealth, larkSourceState, meetingEventCoverage, POST_MEETING_EVENTS, realtimeLine, signalDestination, withPostMeetingEvents } from '../src/lark.js';
 
 const channel = { enabled: true, people: [], chats: [], intervalMin: 30 };
 const status = { cli: true, loggedIn: true, lastRunAt: null, nextRunAt: null, lastError: null, lastSignals: 0 };
@@ -84,4 +84,16 @@ test('a signal says where it went, and why it was filtered', () => {
   assert.equal(signalDestination({ outcome: 'filtered', reason: 'not-a-request' }), '被过滤：不是在找你');
   assert.equal(signalDestination({ outcome: 'filtered', reason: 'bot-message' }), '被过滤：bot-message', 'a reason this client has no words for still shows');
   assert.equal(signalDestination({ outcome: 'filtered' }), '被过滤');
+});
+
+test('larkBotConflictText explains why bot message streaming yielded while user-identity signals continue', () => {
+  assert.equal(larkBotConflictText(null), null);
+  const msg = larkBotConflictText({
+    conflictingOwner: 'workbench-feishu-chat',
+    eventKey: 'im.message.receive_v1',
+    matchedBy: 'profile',
+    reasonCode: 'shared_bot_app_event_bus',
+  });
+  assert.ok(msg?.includes('Workbench 私聊机器人'));
+  assert.ok(msg?.includes('用户身份'));
 });

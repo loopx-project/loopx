@@ -15,9 +15,17 @@ export const NOTIFICATION_PRESET_IDS: readonly NotificationPresetId[] = [
 ];
 
 const CLOCK_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+export const SAFE_LARK_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export function isValidClockTime(value: string): boolean {
   return CLOCK_RE.test(value.trim());
+}
+
+/** Blank means default CLI profile; non-empty values must match safe `lark-cli --profile` syntax. */
+export function isValidLarkProfileDraft(value?: string | null): boolean {
+  if (value === undefined || value === null) return true;
+  const trimmed = value.trim();
+  return trimmed.length === 0 || SAFE_LARK_PROFILE_RE.test(trimmed);
 }
 
 /**
@@ -109,7 +117,8 @@ export function buildPushSettingsSavePayload(
   draft: PushSettings,
   quietHoursTouched: boolean,
 ): PushSettings {
-  const { quietHours, ...core } = draft;
+  const { quietHours, profile, ...rest } = draft;
+  const core: PushSettings = profile !== undefined ? { ...rest, profile: profile.trim() } : rest;
   if (!quietHoursTouched || quietHours === undefined) return core;
   return { ...core, quietHours: normalizeQuietHours(quietHours) };
 }

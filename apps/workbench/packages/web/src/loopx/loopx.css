@@ -1797,12 +1797,54 @@ details[open] > summary > .vt-chevron { transform: rotate(45deg); }
   gap: 8px 12px;
   flex-wrap: wrap;
 }
+.settings-group-heading {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.settings-group-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .settings-group-title {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
   color: var(--text);
   letter-spacing: -0.01em;
+}
+.settings-group-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--muted);
+  background: transparent;
+}
+.settings-group-badge.is-recommended {
+  color: var(--text);
+  border-color: var(--text-muted, var(--border));
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+}
+.settings-group-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.feishu-bot-conflict-alert {
+  margin: 4px 0 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.45;
 }
 /* Groups inside a settings page are not sheets of their own: the page scrolls, so on a phone too
    they keep no height, scrolling, rounding or margin. */

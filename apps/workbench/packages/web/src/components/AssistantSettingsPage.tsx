@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { AgentInfo, Api, BriefSettings as BriefValue, LarkChannelSettings, PersonalSettings, ProactiveSettings as ProactiveValue } from '../api';
 import { t } from '../i18n';
+import { isValidLarkProfileDraft } from '../notifications-config';
 import { addRepo, settingsPayload } from '../proactive';
 import { BriefSettings } from './BriefSettings';
 import { DirectoryPicker } from './DirectoryPicker';
@@ -58,8 +59,10 @@ function AssistantFeature({ api, feature }: { api: Api; feature: 'lark' | 'brief
   const current = feature === 'lark' ? lark : feature === 'brief' ? brief : proactive;
   const loaded = useCallback((value: LarkChannelSettings | BriefValue | ProactiveValue) => setSaved(JSON.stringify(value)), []);
   const dirty = current !== null && JSON.stringify(current) !== saved;
+  const larkValid = !lark || isValidLarkProfileDraft(lark.profile);
   usePageDraft(dirty, busy);
   const save = async () => {
+    if (!larkValid) return;
     setBusy(true); setError(''); setSavedNotice(false);
     try {
       let next = current;
@@ -76,7 +79,7 @@ function AssistantFeature({ api, feature }: { api: Api; feature: 'lark' | 'brief
   };
   return <SettingsSection busy={busy} title={assistantTitle(`assistant/${feature}`)} className="personal-settings" actions={<>
     <span role="status">{savedNotice && JSON.stringify(current) === saved ? t('settings.saved') : ''}</span>
-    <button className="primary" disabled={!dirty || busy} onClick={() => void save()}>{t(busy ? 'general.saving' : 'personal.save')}</button>
+    <button className="primary" disabled={!dirty || busy || !larkValid} onClick={() => void save()}>{t(busy ? 'general.saving' : 'personal.save')}</button>
   </>}>
     {feature === 'lark' && <LarkSettings api={api} draft={lark} onDraft={setLark} onLoaded={loaded} />}
     {feature === 'brief' && <BriefSettings api={api} draft={brief} onDraft={setBrief} onLoaded={loaded} />}

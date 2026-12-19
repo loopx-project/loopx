@@ -9,6 +9,7 @@ import {
   buildPushSettingsSavePayload,
   detectNotificationPreset,
   isValidClockTime,
+  isValidLarkProfileDraft,
   normalizeQuietHours,
   quietHoursIsValid,
 } from '../src/notifications-config';
@@ -154,6 +155,12 @@ test('presets apply cleanly, and a save sends quiet hours only when they were ed
 
   // Untouched legacy settings omit quietHours in the PUT payload; a daemon without them ignores the field.
   assert.equal('quietHours' in buildPushSettingsSavePayload(legacyBase, false), false);
+  assert.equal('profile' in buildPushSettingsSavePayload(legacyBase, false), false);
+  assert.equal(isValidLarkProfileDraft(undefined), true);
+  assert.equal(isValidLarkProfileDraft('  '), true);
+  assert.equal(isValidLarkProfileDraft('loopx-ops.bot_1'), true);
+  assert.equal(isValidLarkProfileDraft('--bad-flag'), false);
+  assert.equal(buildPushSettingsSavePayload({ ...legacyBase, profile: '  ops-push  ' }, false).profile, 'ops-push');
   const firstQuiet = buildPushSettingsSavePayload(quiet, true);
   assert.equal(firstQuiet.quietHours?.enabled, true);
   assert.equal('timeZone' in firstQuiet.quietHours!, false);
@@ -644,6 +651,9 @@ test('FeishuIntegrationsSettings renders 3 orthogonal groups: bridge status with
     for (const group of ['bridge', 'bot', 'signals']) {
       assert.equal(root.findAll((n) => n.props['data-settings-group'] === group).length, 1, `group ${group}`);
     }
+    assert.equal(textOf(byTestId(root, 'feishu-group-badge-bridge')[0]!), t('feishuIntegrations.badge.bridge'));
+    assert.equal(textOf(byTestId(root, 'feishu-group-badge-bot')[0]!), t('feishuIntegrations.badge.bot'));
+    assert.equal(textOf(byTestId(root, 'feishu-group-badge-signals')[0]!), t('feishuIntegrations.badge.signals'));
 
     // The bridge page states how notifications stand. The controls that change them are on the Notifications page.
     const bridge = root.find((n) => n.props['data-settings-group'] === 'bridge');
