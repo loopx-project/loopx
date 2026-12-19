@@ -3,7 +3,7 @@ import { createOptimisticTurn, maxEventSeq, mergeOptimisticEvents, useOptimistic
 import { useReadingPosition } from '../use-reading-position';
 import { waitingLabel } from '../notices';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { AgentInfo, Api, Coordination, Thread } from '../api';
+import { ApiError, type AgentInfo, type Api, type Coordination, type Thread } from '../api';
 import { buildTalks } from '../coordination';
 import { buildTimeline, clockLabel, deliveredPreview, type StoredEvent } from '../timeline';
 import { Prose, ThreadView } from './ThreadView';
@@ -243,7 +243,7 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
         header={null} left={remote ? null : memberModel?.(thread, 'permission') ?? null} right={remote ? null : memberModel?.(thread, 'model') ?? null} commands={[]} actions={[]} hiddenCommands={[]} onAction={() => {}}
         attachBlocked={agents.find(a => a.id === thread.agent)?.capabilities?.images ? null : t('app.noImages', agents.find(a => a.id === thread.agent)?.label ?? thread.agent)}
         note={noteSignal?.draftKey === memberDraftKey ? noteSignal.note : null} onNoteConsumed={onNoteConsumed} onNotesChange={onNotesChange ? handleMemberNotes : undefined} noteImages={{ loadFile: loadMemberFile, loadImage: loadMemberImage }} restore={restore?.thread === thread.id ? restore : null} onError={onError}
-        onSend={async (text, images, mentions, videos = [], _onCreated, references = []) => {
+        onSend={async (text, images, mentions, videos = [], _onCreated, references = [], _identity, mode) => {
           const optTurn = thread.status !== 'running' && !timeline.running
             ? createOptimisticTurn({ threadId: thread.id, text, workMode: thread.workMode, images, videos, afterSeq: maxEventSeq(events) })
             : null;
@@ -259,7 +259,15 @@ export function AgentPanel({ api, memberApi, team, agents, leadAgent, memberMode
                 late.turnId = result.turnId;
                 optimistic.add(late);
               }
-            } else if (optTurn) optimistic.remove(optTurn.localId);
+            } else {
+              if (optTurn) optimistic.remove(optTurn.localId);
+              if ('queued' in result && mode === 'steer') {
+                await threadApi.sendQueuedNow(thread.id, result.id).catch(err => {
+                  if (err instanceof ApiError && err.status === 404) return;
+                  throw err;
+                });
+              }
+            }
             stick.current = true; onRefresh();
           } catch (error) {
             if (optTurn) optimistic.remove(optTurn.localId);

@@ -1167,11 +1167,12 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.match(textOf(liveBox), /Running tests/);
   assert.match(textOf(liveBox), /Streaming partial output/);
 
-  // 4. Composer switches to steer mode during active turn and posts to /turns/:tid/steer.
-  const form = ui.root.findByProps({ 'data-original-composer-mode': 'steer' });
+  // 4. Composer defaults to queue mode during active turn while exposing Cmd+Enter / steer button for /turns/:tid/steer.
+  assert.ok(ui.root.findByProps({ 'data-original-composer-mode': 'queue' }));
+  const steerBtn = ui.root.findByProps({ 'data-original-composer-steer': 'true' });
   const textarea = ui.root.findByType('textarea');
   await act(async () => { textarea.props.onChange({ target: { value: 'Prioritize regression tests' } }); });
-  await act(async () => { form.props.onSubmit({ preventDefault() {} }); await flush(); });
+  await act(async () => { steerBtn.props.onClick(); await flush(); });
   const steerPost = posts.find(p => p.url.endsWith('/turns/turn-live-99/steer'));
   assert.ok(steerPost, 'active turn message must call /steer endpoint');
   assert.equal(steerPost.body.message, 'Prioritize regression tests');

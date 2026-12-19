@@ -607,7 +607,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         from .chat.attachments import steering_images, supports_steering_images
 
         if attachments and (origin != "web" or not expected_turn_id
-                            or not supports_steering_images(session)):
+                            or not supports_steering_images(session, self)):
             raise ValueError("steering images require a local managed Codex Turn")
         images, fingerprints = steering_images(attachments)
 
@@ -653,8 +653,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         from .chat.oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
-        if (not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
-                or (images and not isinstance(adapter, CodexAppServerAdapter)) or not adapter.healthcheck()):
+        if (
+            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+            or (
+                images
+                and not (
+                    isinstance(adapter, CodexAppServerAdapter)
+                    or (isinstance(adapter, OarChatAdapter) and adapter.accepts_steering_images)
+                )
+            )
+            or not adapter.healthcheck()
+        ):
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
         deadline = time.monotonic() + min(5.0, self.startup_timeout_sec)
