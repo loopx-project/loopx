@@ -72,7 +72,7 @@ Audited against `main` baseline `300f8eef60`:
 | Surface / Contract | Authoritative owner / location | Current baseline behavior on `300f8eef60` |
 | --- | --- | --- |
 | Worker-session discovery requirement | [`controller-executor-unified-contract-v0.md#worker-session-discovery`](controller-executor-unified-contract-v0.md#worker-session-discovery) | Accepted contract requiring locate-before-read, scoped inspection, and live-vs-historical separation. |
-| Workbench opt-in session retrieval (`#10814`) | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | Default-off (`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` or Hub setting); exposes preview-first `locate` / `timeline` / `search` / `read-slice` across `--scope workers`, `handover`, and same-Goal `peers` with zero derived tables when disabled. |
+| Workbench opt-in session retrieval (`#10814`) | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | Default-off (`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` or Hub setting); exposes preview-first `locate` / `timeline` / `search` / `read-slice` across `--scope workers`, `handover`, and same-Goal `peers` without creating derived tables while disabled. Tables created by an earlier execution remain on disk. |
 | Workbench raw thread history & handover | [`context-references.ts`](../../../apps/workbench/packages/daemon/src/context-references.ts) · `loopx-context history` / `handover` | Thread/snapshot pagination bound to handover chains and human-attached conversation references (`#10990`). |
 | Turn memory & Replan cold-path recall | [`turn-memory`](../../../loopx/capabilities/turn_memory/README.md) (`#10828`) · [`packages/loopx-capability-agent-turn-recall`](../../../packages/loopx-capability-agent-turn-recall/README.md) · [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md) | Opt-in out-of-process `turn_memory_provider_v1` (e.g., OpenViking) and `decision-context` single-task Obelisk CLI recall (`host-session:codex:<thread-id>`); scoped to same-agent Turn/Replan context rather than four-step cross-session worker/peer inspection. |
 | Core distribution & subtraction boundary | [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md) | Freezes `loopx-core` expansion; optional capabilities live in `packages/` or TypeScript runtime owners rather than new Python Core modules. |
@@ -260,7 +260,7 @@ Provider profiles (at most one historical provider active per `(scope, source_cl
 
 ## 8. Migration and rollback
 
-`v0` is strictly opt-in (`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` or Hub setting `workerSessionRetrieval.enabled=true`). Setting `LOOPX_WORKBENCH_SESSION_RETRIEVAL=0` (or disabling the Hub setting) and restarting the daemon immediately restores baseline behavior without touching Core Goal/Todo state.
+For daemon configuration, `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` enables retrieval and `0` disables it, overriding the Hub setting. Restart the daemon after changing its environment. With the variable unset, the daemon reads `workerSessionRetrieval.enabled` from the Hub setting and defaults to off. Switching the effective setting to off stops retrieval and keeps any existing index tables. Core Goal/Todo state is unchanged.
 
 ## 9. Validation and acceptance
 

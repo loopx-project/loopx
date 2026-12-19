@@ -72,7 +72,7 @@
 | 表面 / 契约 | 权威归属 / 位置 | `300f8eef60` 基线当前行为 |
 | --- | --- | --- |
 | Worker 会话发现需求 | [`controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery`](controller-executor-unified-contract-v0.zh-CN.md#worker-session-discovery) | 已接受的架构要求，规定先定位再读取、作用域隔离以及实时/历史分离。 |
-| Workbench 默认关闭会话检索（`#10814`） | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | 默认关闭（`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 或 Hub 设置开启）；在 `--scope workers`、`handover` 与同 Goal `peers` 上暴露 preview-first 的 `locate` / `timeline` / `search` / `read-slice`，关闭时创建 `0` 张派生表。 |
+| Workbench 默认关闭会话检索（`#10814`） | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | 默认关闭（`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 或 Hub 设置开启）；在 `--scope workers`、`handover` 与同 Goal `peers` 上暴露 preview-first 的 `locate` / `timeline` / `search` / `read-slice`，关闭时不会创建派生表，先前执行时已建的表保留在磁盘上。 |
 | Workbench 原始线程历史与交接链 | [`context-references.ts`](../../../apps/workbench/packages/daemon/src/context-references.ts) · `loopx-context history` / `handover` | 绑定交接祖先链与人工附加对话引用的快照分页读取（`#10990`）。 |
 | 回合记忆与 Replan 冷路径召回 | [`turn-memory`](../../../loopx/capabilities/turn_memory/README.zh-CN.md)（`#10828`）· [`packages/loopx-capability-agent-turn-recall`](../../../packages/loopx-capability-agent-turn-recall/README.md) · [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md) | 进程外 `turn_memory_provider_v1`（如 OpenViking）及 `decision-context` 下的单任务 Obelisk CLI 召回（`host-session:codex:<thread-id>`）；面向同 Agent 回合/Replan 上下文，而非四步渐进式跨会话查证。 |
 | Core 拆包与减法边界 | [`monorepo-distribution-split-v0.zh-CN.md`](monorepo-distribution-split-v0.zh-CN.md) | 冻结 `loopx-core` 膨胀；可选能力须放在 `packages/` 或既有 TypeScript 运行时 owner 中，不再新增 Python Core 模块。 |
@@ -260,7 +260,7 @@ Provider profile（同一 `(scope, source_class)` 路由下至多激活一个历
 
 ## 8. 迁移与回滚
 
-`v0` 完全默认关闭（通过 `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 或 Hub 设置 `workerSessionRetrieval.enabled=true` 显式开启）。将环境变量设为 `0`（或关闭 Hub 设置）并重启守护进程即可立即回退至基线行为，不残留任何 Core 控制面状态变更。
+守护进程配置中，`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` 开启检索，`0` 关闭检索，两者均优先于 Hub 设置。修改环境变量后需重启守护进程。未设置该变量时，守护进程读取 Hub 中的 `workerSessionRetrieval.enabled`，默认关闭。生效配置切换为关闭后，检索停止，已有索引表保留，Core 的 Goal/Todo 状态保持不变。
 
 ## 9. 验证与验收
 
