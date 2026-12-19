@@ -1236,7 +1236,7 @@ def manager_session_model_allocation(
                 or not any(_machine_default_endpoint_text(defaults, str(endpoint), name) for name in
                            ("model", "reasoning_effort"))):
             return None
-        proposed = manager_executor_allocation(controller, endpoint, machine_defaults=defaults,
+        proposed = manager_executor_allocation(controller, None, machine_defaults=defaults,
             environ=operator_credential_resolution(controller)["environ"])
         if proposed["executor_endpoint"] != endpoint:
             return None

@@ -14,7 +14,12 @@ import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
-import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
+import {
+  boundConversationExecutorMatches,
+  goalAgentConversationIdentity,
+  qualifiedFlexibleStewardPoolSession,
+  resolveConversationScope,
+} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
 import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
 import {recoverableProgress} from "./managed_progress.ts";
@@ -1237,9 +1242,10 @@ export function observeStewardNativeExecutor(params: JsonObject): JsonObject {
   const binding = requireJsonObject(params.binding, "steward binding");
   const session = requireJsonObject(params.session, "original steward Session");
   const supported = (session.agent_id === "codex" && (binding.executor_endpoint_id === "codex"
-    || boundConversationExecutorMatches(binding, session)))
-    || (binding.executor_endpoint_id === "codex" && session.agent_id === "antigravity"
-      && boundConversationExecutorMatches(binding, session));
+    || qualifiedFlexibleStewardPoolSession(binding, session)))
+    || (session.agent_id === "antigravity"
+      && (binding.executor_endpoint_id === "codex" || binding.executor_endpoint_id === "antigravity")
+      && qualifiedFlexibleStewardPoolSession({...binding, executor_endpoint_id: "codex"}, session));
   return {execution_available: supported, ...(!supported ? {execution_error_code: "unsupported_executor"} : {})};
 }
 

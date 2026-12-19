@@ -172,6 +172,11 @@ def test_legacy_model_adoption_preserves_unset_fields_and_endpoint(conversation)
     configure(root, model=None, effort="high")
     allocation = manager_session_model_allocation(runtime, legacy)
     assert allocation["model"] == "gpt-6-sol" and allocation["reasoning_effort"] == "high"
+    assert allocation["allocation_reason"] == "configured_preference"
+    assert allocation["executor_endpoint_source"] == "machine_configuration"
+    configure(root, model="gpt-6.1-sol", effort="high", endpoint="codex", policy="flexible")
+    flex_allocation = manager_session_model_allocation(runtime, legacy)
+    assert flex_allocation["allocation_reason"] != "user_explicit"
     configure(root, model="gemini-4-argon-high", effort="high", endpoint="antigravity")
     assert manager_session_model_allocation(runtime, legacy) is None
 
