@@ -49,7 +49,13 @@ real loopback Chat and status services, fetch the packaged HTML and JavaScript,
 read the original done Todo and its evidence, reject missing or incompatible
 Workspace files, and preserve Core registry/journal bytes after Workspace
 removal and effect-free replay. Duplicate broker completion reuses its result.
-The six unrelated cases were not selected for this run.
+The remaining six original cases now also pass: complete bundle ownership and
+damaged-asset recovery, Core peer request/return on File/SQLite, and forwarding
+the original context only to authorized peers without Workspace. The source
+conversation stays unchanged. This follow-up first passed four cases, then hit
+the unchanged 2 GiB setup gate (1,965 MiB available); after reclaiming verified
+reproducible artifacts, only the two outstanding forwarding cases were rerun
+and passed. All ten suite cases are covered across runs, not one uninterrupted run.
 
 In the complete split metapackage, the unchanged three cases in
 `tests/control_plane/test_chat_request_control.py` passed for both File and
@@ -65,6 +71,23 @@ They do not qualify pausing or resuming a running model. Browser connection and
 discovery returned no available browser, so rendered interaction and visual
 acceptance remain unverified; fetching HTML/JavaScript is not rendered evidence.
 No real model, user runtime or external delivery was used.
+
+## Installed peer recovery and result adoption
+
+The same complete metapackage additionally passes 24 unchanged source-test cases:
+four from `tests/control_plane/test_peer_lease_handoff.py` and twenty selected
+from `tests/control_plane/test_peer_source_store.py`. File/SQLite coverage includes
+sole and mixed-link lease takeover, rejection of late old-owner completion and
+invalid artifacts, independent validation, requester result adoption, host-start
+recovery of the original source and one returned conclusion. Nine invalid-source
+variants per backend remain unrecoverable, including revoked grants, wrong stores
+and conflicting receipts. All 6,564 installed payloads, 1,193 loaded product
+modules and 24 Effect launches were verified against the installation.
+
+Only test helpers came from the checkout. Lease time, host authorization and
+delivery acknowledgments use controlled test inputs; no real model or external
+channel was exercised. This qualifies deterministic peer recovery/adoption
+boundaries for V7, not long-horizon outcome improvement or full R3 acceptance.
 
 ## Passive discovery follow-up
 

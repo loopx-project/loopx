@@ -43,7 +43,11 @@ Node 运行时均为真实执行，模型响应为合成数据；这些检查未
 读回、移除和重放。用例运行真实 loopback Chat/status 服务，获取打包的 HTML
 与 JavaScript，读回原 done Todo 和证据，拒绝缺失或不兼容的 Workspace 文件；
 移除 Workspace 并无副作用重放后，Core registry/journal 字节保持不变。
-重复 broker 完成复用原结果。本轮未选择另六项无关用例。
+重复 broker 完成复用原结果。原套件剩余六项现也通过：完整 bundle 归属、资源损坏
+后的恢复，File/SQLite 下 Core 同伴请求与结果返回，以及无 Workspace 时仅向
+授权同伴转发原始上下文；源会话保持不变。此轮首次通过四项，随后触发原 2 GiB
+准备门槛（可用 1,965 MiB）；释放已验证、可重建的产物后，仅补跑剩余两项转发
+用例并通过。套件十项已分批覆盖，不是单轮无中断通过。
 
 完整拆分元包中的原 `tests/control_plane/test_chat_request_control.py` 三项
 用例在 File/SQLite 下均通过，共六项。真实 HTTP handler 和 typed owner 保持
@@ -54,6 +58,20 @@ Node 运行时均为真实执行，模型响应为合成数据；这些检查未
 这些检查验证后端请求修正、取消与结果返回，不验证运行中模型的暂停或恢复。
 浏览器连接与发现均未找到可用浏览器，因此渲染交互和视觉验收仍未验证；获取
 HTML/JavaScript 不等于渲染证据。未使用真实模型、用户 runtime 或外部投递。
+
+## 安装版同伴恢复与结果采纳
+
+相同完整元包还通过了 24 项未修改的源码测试：
+`tests/control_plane/test_peer_lease_handoff.py` 四项，以及
+`tests/control_plane/test_peer_source_store.py` 中选中的二十项。File/SQLite
+覆盖单一及混合关联任务的租约接手、拒绝旧持有者迟到完成与错误产物、独立校验、
+请求方采纳结果、host 启动时恢复原始来源及结论只返回一次。每个后端的九种无效
+来源均无法被恢复，包括授权撤销、错误存储与冲突 receipt。已核对 6,564 个安装
+文件、1,193 个加载产品模块和 24 次 Effect 启动均来自安装。
+
+仅测试辅助代码来自源码；租约时间、host 授权及投递确认使用受控测试输入，未运行
+真实模型或外部渠道。本项验证 V7 的确定性同伴恢复与采纳边界，不代表长程成果
+改善或完整 R3 验收。
 
 ## 被动能力发现后续
 
