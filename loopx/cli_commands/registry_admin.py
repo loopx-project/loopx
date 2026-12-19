@@ -263,9 +263,14 @@ def register_agent_via_source_registry(
             raise ValueError("agent registration requires the canonical shared registry")
     source_registry_path = Path(route["source_registry"])
     if route["status"] == "global_runtime" or source_registry_path == global_path.resolve():
+        from ..bootstrap import publish_goal_route_command
+
+        repair_command = publish_goal_route_command(
+            global_path, runtime_root=global_path.parent, goal_id=goal_id,
+        )
         raise ValueError(
             f"{goal_id}: global registry entry has no source_registry; "
-            "use configure-goal with an explicit --registry instead of connect"
+            f"run `{repair_command}` first"
         )
     sync_global = global_path.exists()
     source_goal = _registry_goal(source_registry_path, goal_id)
@@ -857,7 +862,15 @@ def handle_registry_admin_command(
             global_goal = _registry_goal(global_path, args.goal_id)
             source_registry = global_goal.get("source_registry")
             if not source_registry:
-                raise ValueError(f"{args.goal_id}: global registry entry has no source_registry")
+                from ..bootstrap import publish_goal_route_command
+
+                repair_command = publish_goal_route_command(
+                    global_path, runtime_root=global_path.parent, goal_id=args.goal_id,
+                )
+                raise ValueError(
+                    f"{args.goal_id}: global registry entry has no source_registry; "
+                    f"run `{repair_command}` first"
+                )
             source_path = Path(str(source_registry)).expanduser()
             source_path_resolved = source_path.resolve()
             goal_repo = global_goal.get("repo")

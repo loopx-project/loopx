@@ -4,6 +4,7 @@ import type { EmittedEvent, StoredEvent } from '../events.js';
 import type { GoalControl, GoalSnapshot } from './native-goal.js';
 import type { VoiceContext, VoiceTransport } from '../voice-sessions.js';
 import type { ObservedHostSubagent } from '../subagent-tool.js';
+import { canonicalLoopxSessionEnvironment } from './loopx/session-env.js';
 
 /** What the user sent in one turn. `text` may be empty when there are images. */
 export interface TurnInput {
@@ -652,7 +653,9 @@ export interface LoginSession {
 }
 
 /** Preserve account environment and its PATH while exposing the runtime CLI. */
-export function sessionEnvironment(base: Record<string, string>, context?: Record<string, string>): NodeJS.ProcessEnv {
+export function sessionEnvironment(
+  base: Record<string, string>, context?: Record<string, string>, daemonCwd: string = process.cwd(),
+): NodeJS.ProcessEnv {
   // A daemon launched from another agent must never lend that agent's scoped credentials
   // to a new session. Undefined also masks inherited keys in adapters that merge env again.
   const env: NodeJS.ProcessEnv = {
@@ -680,6 +683,7 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
     LOOCHAT_OAR_CORE_ROOT: undefined, LOOCHAT_OAR_CORE_HOST_ENTRY: undefined, LOOCHAT_OAR_CORE_ENV: undefined,
     LOOCHAT_OAR_CORE_PYTHON: undefined, LOOCHAT_OAR_CORE_ENTRY: undefined,
   };
+  Object.assign(env, canonicalLoopxSessionEnvironment(env, daemonCwd));
   for (const key of Object.keys(env)) {
     const upper = key.toUpperCase();
     if (

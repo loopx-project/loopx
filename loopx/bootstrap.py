@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import shlex
+from collections.abc import Mapping
 from contextlib import nullcontext
 from uuid import uuid4
 from pathlib import Path
@@ -12,7 +15,7 @@ from .control_plane.projects.identity import (
     default_goal_id as default_goal_id,
     derive_goal_display_name as derive_goal_display_name,
 )
-from .registry import find_registry_goal, resolve_state_file
+from .registry import find_registry_goal, registry_goals, resolve_state_file
 from .control_plane.coordination.local_authority import (
     read_canonical_todos_if_promoted,
     require_canonical_authority,
@@ -21,6 +24,7 @@ from .control_plane.coordination.legacy_writer_fence import require_legacy_state
 from .control_plane.coordination.legacy_writer_fence import require_registry_source_write_allowed
 from .control_plane.projects.registry_codec import (
     load_project_registry,
+    load_registry,
     project_registry_transaction,
     require_runtime_compatible_project_registry,
 )
@@ -53,6 +57,7 @@ from .orchestration import (
     MULTI_SUBAGENT_ORCHESTRATION_MODE,
 )
 from .paths import (
+    global_registry_path,
     registered_goal_state_file,
     rel_or_abs,
     require_single_goal_state_route,
@@ -762,6 +767,318 @@ def bootstrap_project(
         ),
         "private_boundary_note": "Add .loopx/ to the project .gitignore if the goal state contains private evidence; keep .codex/goals/ ignored while legacy state remains.",
     }
+
+
+# Fields the global projection carries instead of the project entry.
+_GLOBAL_PROJECTION_FIELDS = ("source_registry", "synced_at", "authority_registry", "authority_source_count")
+
+
+def _same_route(path: str, target: Path) -> bool:
+    try:
+        return os.path.realpath(Path(path).expanduser()) == os.path.realpath(target)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+# LoopX reads ``--registry`` before the subcommand, so every hint names it there.
+PUBLISH_GOAL_ROUTE_COMMAND = "loopx --registry @host-global publish-goal-route"
+
+
+def publish_goal_route_command(
+    registry_path: Path | str | None = None,
+    *,
+    runtime_root: Path | str | None = None,
+    goal_id: str | None = None,
+    execute: bool = False,
+) -> str:
+    """Build a copy-paste repair command pinned to the caller's actual route."""
+    tokens = ["loopx", "--registry", shlex.quote(str(registry_path or "@host-global"))]
+    if runtime_root is not None:
+        tokens.extend(["--runtime-root", shlex.quote(str(runtime_root))])
+    tokens.append("publish-goal-route")
+    if goal_id:
+        tokens.extend(["--goal-id", shlex.quote(str(goal_id))])
+    if execute:
+        tokens.append("--execute")
+    return " ".join(tokens)
+
+
+def publish_project_route(
+    *,
+    project: Path,
+    goal: Mapping[str, Any],
+    runtime_root: Path | None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Declare the project registry as the source of a Goal the global registry holds alone.
+
+    A Goal created through the global registry has no project entry, so a host thread
+    cannot bind to it and ``/loopx`` reads it as orphaned. Append this Goal to the
+    project registry without replacing a different entry, then let the ordinary sync
+    record ``source_registry`` on the global projection.
+    """
+    project = project.expanduser().resolve()
+    project_registry = project / ".loopx" / "registry.json"
+    goal_id = str(goal.get("id") or "").strip()
+    if not goal_id:
+        raise ValueError("goal id is required")
+    repo = str(goal.get("repo") or "")
+    if not repo or not _same_directory(repo, project):
+        raise ValueError(f"{goal_id}: the Goal is not registered in this project")
+    declared = str(goal.get("source_registry") or "")
+    if declared and not _same_route(declared, project_registry):
+        raise ValueError(f"{goal_id}: the Goal already declares another source registry")
+    if declared and not project_registry.exists():
+        raise FileNotFoundError(f"declared source registry does not exist: {project_registry}")
+    runtime_root = runtime_root.expanduser().resolve() if runtime_root else None
+    entry = {key: value for key, value in goal.items() if key not in _GLOBAL_PROJECTION_FIELDS}
+    entry.setdefault("authority_sources", [])
+
+    def result(action: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "ok": True, "dry_run": dry_run, "project": str(project), "goal_id": goal_id,
+            "registry": str(project_registry), "action": action, "written": False, **extra,
+        }
+
+    def require_same_goal(existing: Mapping[str, Any]) -> None:
+        if not _same_directory(str(existing.get("repo") or ""), project):
+            raise ValueError(f"{goal_id}: the project registry holds a different Goal under this id")
+
+    def require_same_runtime(current: Mapping[str, Any]) -> None:
+        # Existing project Goals keep the runtime root they were created under.
+        if not runtime_root or not current.get("goals"):
+            return
+        previous_root = resolve_runtime_root(current, None, registry_path=project_registry).resolve()
+        if previous_root != runtime_root:
+            raise ValueError(
+                f"{goal_id}: the project registry routes its Goals to {previous_root}; "
+                f"this Goal was created under {runtime_root}"
+            )
+
+    if dry_run:
+        current = read_json_if_exists(project_registry) if project_registry.exists() else {}
+        # Keep the same validation order as execute for entries that conflict on
+        # both repo and runtime root.
+        require_same_runtime(current)
+        existing = find_registry_goal(current, goal_id) if project_registry.exists() else None
+        if existing is not None:
+            require_same_goal(existing)
+        elif declared:
+            raise ValueError(f"{goal_id}: the declared source registry has no entry for this Goal")
+        return result(
+            "kept-existing" if existing is not None else "appended",
+            global_sync={"enabled": not declared, "dry_run": True, "wrote": False},
+        )
+
+    action = "kept-existing"
+    with project_registry_transaction(project_registry, operation="publish_project_route", create=dict) as transaction:
+        current = transaction.payload_copy()
+        # An existing entry and a new one share this check. The preview refuses a
+        # project registry that routes its Goals to another runtime root, and the
+        # sync below would otherwise copy that runtime's entry into this one.
+        require_same_runtime(current)
+        existing = find_registry_goal(current, goal_id)
+        if existing is not None:
+            require_same_goal(existing)
+        elif declared:
+            raise ValueError(f"{goal_id}: the declared source registry has no entry for this Goal")
+        else:
+            current.setdefault("schema_version", "0.1")
+            current["updated_at"] = now_iso().split("T")[0]
+            if runtime_root:
+                current["common_runtime_root"] = str(runtime_root)
+            current, action = merge_goal(current, entry, force=False)
+            transaction.commit(current)
+    project_written = action == "appended"
+    written = project_written
+    sync_uncertain = False
+    global_sync: dict[str, Any] = {"enabled": False, "wrote": False, "ok": True}
+    if not declared:
+        # The projection is written by the sync owner, which also stamps source_registry.
+        try:
+            global_sync = dict(sync_project_registry_to_global(
+                registry_path=project_registry,
+                runtime_root_override=str(runtime_root) if runtime_root else None,
+                goal_id=goal_id,
+                dry_run=False,
+                expected_runtime_root=str(runtime_root) if runtime_root else None,
+                expected_project=project,
+            ))
+        except (OSError, RuntimeError, ValueError) as exc:
+            # The project transaction may already be durable. Do not let the outer
+            # error row discard that fact and invite a blind retry of an append.
+            sync_uncertain = True
+            global_sync = {
+                "enabled": True, "wrote": False, "ok": False,
+                "error": str(exc), "write_uncertain": True,
+            }
+        written = written or global_sync.get("wrote") is True
+    published = result(action, written=written, global_sync=global_sync)
+    if not declared and global_sync.get("ok") is not True:
+        repair_command = publish_goal_route_command(
+            global_registry_path(runtime_root) if runtime_root else None,
+            runtime_root=runtime_root, goal_id=goal_id, execute=True,
+        )
+        # The project entry is durable; the Goal stays without a route until a retry syncs it.
+        published.update(
+            ok=False, partial_write=written, project_written=project_written,
+            error=str(global_sync.get("error") or "the shared registry projection was not updated"),
+            recommended_action=f"rerun `{repair_command}`",
+        )
+        if sync_uncertain:
+            published["write_uncertain"] = True
+    return published
+
+
+
+def publish_created_goal_route(
+    *,
+    registry: Mapping[str, Any],
+    registry_path: Path,
+    runtime_root: Path,
+    project: Path,
+    goal_id: str,
+) -> dict[str, Any] | None:
+    """Publish the project route of a Goal that a creation wrote to the shared registry alone.
+
+    Returns ``None`` when the served registry is a project registry. An already declared
+    source is validated without syncing and also returns ``None``. Raises ``ValueError``
+    when the route is absent or invalid: the Goal itself stays registered, and a replay of
+    its creation reaches this call again.
+    """
+    from .control_plane.runtime.runtime_projection_route import registry_is_global
+
+    if not registry_is_global(registry_path, runtime_root, registry):
+        return None
+    goal = next((row for row in registry_goals(registry) if str(row.get("id") or "") == goal_id), None)
+    if goal is None:
+        return None
+    already_declared = bool(goal.get("source_registry"))
+    if already_declared:
+        declared_path = Path(str(goal["source_registry"])).expanduser()
+        if not declared_path.is_absolute():
+            declared_path = registry_path.parent / declared_path
+        goal = {**goal, "source_registry": str(declared_path)}
+    try:
+        published = publish_project_route(project=project, goal=goal, runtime_root=runtime_root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        published = {"ok": False, "error": str(exc)}
+    if published.get("ok") is not True:
+        raise ValueError(str(published.get("error") or "the project route was not published"))
+    return None if already_declared else published
+
+
+def publish_goal_routes(
+    *,
+    registry_path: Path,
+    runtime_root_override: str | None = None,
+    goal_ids: list[str] | None = None,
+    project: Path | None = None,
+    execute: bool = False,
+) -> dict[str, Any]:
+    """Give Goals that only the shared registry holds their project registry entry.
+
+    Without ``goal_ids`` every served Goal without a declared source registry is
+    selected. Each Goal is published to the registry of its own ``repo`` unless
+    ``project`` names one directory for all of them.
+    """
+    from .control_plane.runtime.runtime_projection_route import registry_is_global
+
+    registry = load_registry(registry_path)
+    runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path).expanduser().resolve()
+    if not registry_is_global(registry_path, runtime_root, registry):
+        raise ValueError(
+            f"{registry_path} is a project registry; `{PUBLISH_GOAL_ROUTE_COMMAND}` serves the shared registry "
+            f"{global_registry_path(runtime_root)}"
+        )
+    goals = {str(goal["id"]): goal for goal in registry_goals(registry) if goal.get("id")}
+    if goal_ids is None:
+        selected = [goal_id for goal_id, goal in goals.items() if not goal.get("source_registry")]
+    else:
+        missing = [goal_id for goal_id in goal_ids if goal_id not in goals]
+        if missing:
+            raise ValueError(f"shared registry does not contain: {', '.join(missing)}")
+        selected = list(dict.fromkeys(goal_ids))
+
+    results: list[dict[str, Any]] = []
+    for goal_id in selected:
+        goal = goals[goal_id]
+        declared = str(goal.get("source_registry") or "")
+        if declared:
+            declared_path = Path(declared).expanduser()
+            if not declared_path.is_absolute():
+                declared_path = registry_path.parent / declared_path
+            # `publish_project_route` validates the declared entry and its runtime even
+            # when no sync is needed; existence of the file alone is not a valid route.
+            goal = {**goal, "source_registry": str(declared_path)}
+        target = project if project is not None else Path(str(goal.get("repo") or ""))
+        try:
+            if not str(target) or not target.expanduser().is_dir():
+                raise ValueError(f"{goal_id}: project directory does not exist: {target}")
+            published = publish_project_route(
+                project=target, goal=goal, runtime_root=runtime_root, dry_run=not execute,
+            )
+            if published.get("recommended_action"):
+                repair_command = publish_goal_route_command(
+                    registry_path, runtime_root=runtime_root, goal_id=goal_id, execute=True,
+                )
+                published["recommended_action"] = f"rerun `{repair_command}`"
+            if declared and published.get("action") == "kept-existing":
+                published["action"] = "already-routed"
+            results.append(published)
+        except (OSError, RuntimeError, ValueError) as exc:
+            results.append({
+                "ok": False, "dry_run": not execute, "goal_id": goal_id,
+                "project": str(target) if str(target) else None, "written": False, "error": str(exc),
+            })
+    routed = [row["goal_id"] for row in results if row.get("ok")]
+    return {
+        "schema_version": "loopx_goal_route_publication_v0",
+        "ok": len(routed) == len(results),
+        "dry_run": not execute,
+        "registry": str(registry_path),
+        "runtime_root": str(runtime_root),
+        "selected_goal_ids": selected,
+        "routed_goal_ids": routed,
+        "unrouted_goal_ids": [row["goal_id"] for row in results if not row.get("ok")],
+        "written": any(row.get("written") for row in results),
+        "results": results,
+    }
+
+
+def render_goal_route_markdown(payload: Mapping[str, Any]) -> str:
+    lines = [
+        "# LoopX Goal Routes",
+        "",
+        *(
+            f"- {key}: `{payload.get(key)}`"
+            for key in ("ok", "dry_run", "registry", "runtime_root")
+        ),
+    ]
+    if payload.get("error"):
+        lines.append(f"- error: {payload.get('error')}")
+    rows = payload.get("results") if isinstance(payload.get("results"), list) else []
+    if rows:
+        lines.extend(
+            [
+                "",
+                "| Goal | Action | Project registry | Written |",
+                "|---|---|---|---|",
+                *(
+                    f"| `{row.get('goal_id')}` | {row.get('action') or 'refused'} "
+                    f"| `{row.get('registry') or row.get('project') or row.get('source_registry') or ''}` "
+                    f"| {'yes' if row.get('written') else 'no'} |"
+                    for row in rows
+                    if isinstance(row, Mapping)
+                ),
+            ],
+        )
+        refused = [row for row in rows if isinstance(row, Mapping) and row.get("error")]
+        if refused:
+            lines.extend(["", "## Refused", *(f"- `{row.get('goal_id')}`: {row.get('error')}" for row in refused)])
+    elif not payload.get("error"):
+        lines.append("- every Goal in this registry declares a source registry")
+    return "\n".join(lines)
 
 
 def render_bootstrap_markdown(payload: dict[str, Any]) -> str:

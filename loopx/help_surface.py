@@ -288,6 +288,10 @@ COMMAND_GROUPS: list[dict[str, object]] = [
                 "command": "loopx retire-global-goal",
                 "purpose": "Safely retire explicitly named orphaned global goal routes.",
             },
+            {
+                "command": "loopx publish-goal-route",
+                "purpose": "Give Goals held only by the shared registry their project route.",
+            },
             {"command": "loopx register-agent", "purpose": "Register an automation agent."},
             {
                 "command": "loopx agent-directory",

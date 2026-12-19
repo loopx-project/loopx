@@ -440,6 +440,7 @@ T3 的当前条件均有证据后，重新判断下一步。交付一个可审�
 | doctor 失败 | 命令实际来自哪里，哪项依赖或集成失败 | 安装指南或该 runtime owner；对应检查重新通过，不以换 Goal 修安装 |
 | registry 中有多个 Goal | 选择的是哪一个长期目标 | 当前 selection packet；精确选择后重跑，不从文字相似度合并 |
 | 项目状态存在，但全局视图没有 | 源写入是否存在，全局同步是否失败 | 检查 registry 权限与 `sync-global` 的当前用法；源与投影分别读回，不把缺可见性当作没连接 |
+| Goal 在全局视图里，但线程绑定不了，`/loopx` 读到 orphaned | 该 Goal 是否只有全局条目、没有项目登记 | `loopx --registry @host-global publish-goal-route --goal-id <id>` 先读 dry-run，再 `--execute`；`bind-agent-thread` 读回 bound，`/loopx` 读回 connected |
 | delivery worktree 不匹配 | 实际编辑位置和记录的交付位置 | 当前 `refresh-state --delivery-workspace-path` 路径；明确它是受控写回，修后核对两侧，不复制状态 |
 | 已写回但本轮未收口 | 原 Turn 的已完成效果和未决记录 | [恢复章节](04-runtime-boundaries.md)；复用历史事实并补齐所欠步骤，不重做整个 Host |
 | 没有可选 Todo 或没有可用 Host | 当前工作边界、等待条件、执行能力 | planning/Host 原入口；必要时明确等待或人工交接，不凭余额制造工作 |
