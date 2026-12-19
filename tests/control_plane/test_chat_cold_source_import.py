@@ -59,7 +59,7 @@ def cold_api(tmp_path, monkeypatch, request, source_modules_present):
     script = """
 import json,sys,loopx
 from pathlib import Path
-from loopx.chat_server import serve_chat
+from loopx.chat.server import serve_chat
 registry, runtime, ready = map(Path, sys.argv[1:4])
 port = int(sys.argv[4])
 staged_ready = ready.with_suffix('.tmp')

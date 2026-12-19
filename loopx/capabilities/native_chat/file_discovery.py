@@ -493,7 +493,7 @@ def resolve_fresh_steward_flexible_allocation(
         or fallback not in {"antigravity", "codex"}
     ):
         return fallback, None
-    from ...chat_manager import (
+    from ...chat.manager import (
         manager_executor_allocation,
         operator_credential_resolution,
         steward_machine_defaults,

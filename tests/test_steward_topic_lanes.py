@@ -980,7 +980,7 @@ def test_steward_topic_lanes_dynamic_limit_increase_wakes_waiters_without_overad
 def test_reopened_runtime_settles_persisted_pre_dispatch_interrupting_turn_and_runs_successor_once(
     steward,  # noqa: F811
 ):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     store, runtime, _provider, _transport, _binding, capture, workspace = steward
     runtime.close()

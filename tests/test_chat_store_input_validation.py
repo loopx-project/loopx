@@ -5,8 +5,8 @@ from threading import Barrier
 
 import pytest
 
-import loopx.chat_store as chat_store
-from loopx.chat_store import CHAT_SESSION_SCHEMA_VERSION, ChatSessionStore
+import loopx.chat.store as chat_store
+from loopx.chat.store import CHAT_SESSION_SCHEMA_VERSION, ChatSessionStore
 from loopx.capabilities.manager_context.chat_history import page_chat_messages
 
 

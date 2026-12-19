@@ -13,7 +13,7 @@ import threading
 REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO), str(REPO / "tests/control_plane")]
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-from loopx.chat_server import serve_chat
+from loopx.chat.server import serve_chat
 
 
 class ProcessPatch:

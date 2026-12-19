@@ -140,7 +140,7 @@ def test_live_steer_verified_reply_recovers_after_first_ack_oserror_across_store
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
 
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.extensions.lark.conversation_interaction import deliver_lark_markdown_reply
     from tests.extensions.test_lark_conversation_interaction import (
         _FakeLarkRunner,

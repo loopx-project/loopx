@@ -21,6 +21,11 @@ from loopx.control_plane.testing.cli_output_differential_allowances import (
     CLI_OUTPUT_PROBE_SCHEMA_VERSION,
 )
 
+from .m4_session_retrieval import (
+    M4_SCENARIO_IDS,
+    normalize_m4_scenario_id,
+    run_m4_tier0_gate,
+)
 from .metrics import (
     MICROBENCH_DIFF_SCHEMA_VERSION,
     BehaviorConstraintResult,
@@ -43,6 +48,7 @@ from .scenarios import (
     run_m3_deterministic_arm,
 )
 
+ALL_MICROBENCH_SCENARIO_IDS = (*MICROBENCH_SCENARIO_IDS, *M4_SCENARIO_IDS)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIFFERENTIAL_SMOKE_PATH = (
     REPO_ROOT / "examples" / "control_plane" / "cli-output-base-head-differential-smoke.py"
@@ -160,15 +166,21 @@ def run_tier0_differential(
     if context_delivery not in {"auto", "off", "on"}:
         raise ValueError(f"unsupported context_delivery: {context_delivery!r}")
     started = time.monotonic()
-    selected = tuple(scenarios) if scenarios else MICROBENCH_SCENARIO_IDS
-    unknown = sorted(set(selected) - set(MICROBENCH_SCENARIO_IDS))
+    selected = (
+        tuple(normalize_m4_scenario_id(s) for s in scenarios)
+        if scenarios
+        else MICROBENCH_SCENARIO_IDS
+    )
+    unknown = sorted(set(selected) - set(ALL_MICROBENCH_SCENARIO_IDS))
     if unknown:
         raise ValueError(f"unknown microbench scenarios: {', '.join(unknown)}")
 
     head_sha = _head_commit()
+    m4_selected = tuple(s for s in selected if s in M4_SCENARIO_IDS)
+    m1_m3_selected = tuple(s for s in selected if s in MICROBENCH_SCENARIO_IDS)
     resolved_base_sha: str | None = None
     use_external_base = False
-    if base_ref:
+    if base_ref and m1_m3_selected:
         resolved_base_sha = _resolve_pinned_base_ref(base_ref, main_ref=main_ref)
         use_external_base = resolved_base_sha != head_sha
 
@@ -315,7 +327,7 @@ def run_tier0_differential(
                 "comparison": m3_cmp,
             }
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=5) as pool:
             f_m1_base = (
                 pool.submit(_run_m1_arm_pair, "base", base_source_root)
                 if "m1_envelope_scoped_recovery" in selected
@@ -336,10 +348,22 @@ def run_tier0_differential(
                 if "m3_claim_block_settle_invariants" in selected
                 else None
             )
+            f_m4 = (
+                pool.submit(
+                    run_m4_tier0_gate,
+                    scenarios=m4_selected,
+                    runner_revision=head_sha,
+                )
+                if m4_selected
+                else None
+            )
             m1_base = f_m1_base.result() if f_m1_base is not None else None
             m1_head = f_m1_head.result() if f_m1_head is not None else None
             m2_res = f_m2.result() if f_m2 is not None else None
             m3_res = f_m3.result() if f_m3 is not None else None
+            m4_gate_report: dict[str, Any] | None = (
+                f_m4.result() if f_m4 is not None else None
+            )
 
         if m1_base is not None and m1_head is not None:
             m1_cmp = compare_base_vs_head_efficiency(
@@ -416,6 +440,10 @@ def run_tier0_differential(
             results.append(m2_res)
         if m3_res is not None:
             results.append(m3_res)
+        if m4_gate_report is not None:
+            m4_rows = m4_gate_report.get("scenarios")
+            if isinstance(m4_rows, list):
+                results.extend(m4_rows)
 
     cli_diff_summary: dict[str, Any] | None = None
     if probe_base_rows and probe_head_rows:
@@ -470,6 +498,7 @@ def run_tier0_differential(
     wall_seconds = round(time.monotonic() - started, 3)
     overall_passed = (
         all(row["passed"] for row in results)
+        and (bool(m4_gate_report["passed"]) if m4_gate_report is not None else True)
         and (cli_diff_summary["ok"] if cli_diff_summary is not None else True)
         and (full_smoke_result["ok"] if full_smoke_result is not None else True)
     )
@@ -486,6 +515,7 @@ def run_tier0_differential(
         "claim_scope": claim_scope,
         "scenarios": results,
         "cli_output_differential": cli_diff_summary,
+        **({"m4_tier0_gate": m4_gate_report} if m4_gate_report is not None else {}),
         **(
             {"full_cli_output_differential_smoke": full_smoke_result}
             if full_smoke_result is not None

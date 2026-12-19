@@ -1624,9 +1624,20 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
     deferredCueIndex: passingProof ? cueIndex : -1, hasQuestion: !!question};
 }
 
+// A required periodic review can share an admitted work Turn with its selected Todo.
+function hasReplanReview(decision: JsonObject): boolean {
+  if (decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return true;
+  const packet = jsonObject(decision.replan_action_packet);
+  const obligation = jsonObject(decision.autonomous_replan_obligation);
+  return decision.ok === true && decision.should_run === true && normalWorkReadContext(decision)
+    && obligation?.required === true && packet?.schema_version === "replan_action_packet_v0"
+    && packet.decision === "replan_required" && typeof packet.obligation_id === "string"
+    && packet.obligation_id === obligation.obligation_id;
+}
+
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
   const scope = boundReplanReview(decision);
-  if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return undefined;
+  if (!scope || !hasReplanReview(decision)) return undefined;
   const question = openQuestion(scope);
   if (!question || !Array.isArray(question.entry.evidence)) return undefined;
   const explore = jsonObject(scope.review.explore_basis);
@@ -1842,7 +1853,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   // A staged replan has already replaced inline acceptance with a pinned
   // review reader. Deliver its first action and ordering without writeback.
   const replan = object(context.replan_action_packet);
-  const replanRequired = context.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
+  const replanRequired = hasReplanReview(context)
     && replan?.schema_version === "replan_action_packet_v0" && replan.decision === "replan_required"
     && replan.settlement_only !== true;
   const stagedReview = typeof replan?.review === "string" && replan.review.length > 0;

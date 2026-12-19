@@ -19,7 +19,7 @@ from typing import Any, Callable
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
+from .agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..presentation.codex_activity import OarActivitySteps
 from ..hosts.oar_client import (
     DEFAULT_RPC_TIMEOUT_SECONDS,
@@ -480,7 +480,13 @@ class OarChatAdapter:
             kind = str(event.get("kind") or "")
             if kind == "turn_started" and is_oar_root_event(event, self.session_id):
                 turn.prompt_started()
-            elif kind in {"tool_call_started", "tool_call_input", "tool_call_ended", "reasoning"}:
+            elif kind in {
+                "tool_call_started",
+                "tool_call_input",
+                "tool_call_progress",
+                "tool_call_ended",
+                "reasoning",
+            }:
                 steps = activity_steps.consume(event)
                 if steps:
                     emit_activity(steps)

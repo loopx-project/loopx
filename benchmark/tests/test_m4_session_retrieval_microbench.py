@@ -1,0 +1,220 @@
+"""Tests for the lean M4 Session Retrieval microbenchmark against shipped Workbench TypeScript engine."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import replace
+import json
+from pathlib import Path
+
+import pytest
+
+from benchmark.microbench import m4_session_retrieval as m4
+from benchmark.microbench.m4_contribute import locate_observations, make_challenge
+from benchmark.microbench.m4_session_retrieval import (
+    M4_MAX_HIT_CHARS,
+    M4_MAX_READ_SLICE_CHARS,
+    M4_MAX_SEARCH_TOTAL_CHARS,
+    M4A_SCENARIO_ID,
+    M4B_SCENARIO_ID,
+    M4DecisionPoint,
+    audit_m4_solver_view_integrity,
+    build_m4a_task_panel,
+    build_m4b_task_panel,
+    normalize_m4_scenario_id,
+    run_m4_tier0_gate,
+    run_workbench_retrieval_batch,
+)
+from benchmark.microbench.metrics import assert_public_safe_payload
+from benchmark.microbench.run import main as microbench_cli_main
+
+
+def test_m4_panels_and_solver_view_anti_leakage() -> None:
+    m4a = build_m4a_task_panel()
+    m4b = build_m4b_task_panel()
+    assert len(m4a) == 4
+    assert len(m4b) == 4
+    assert sum(1 for t in m4b if not t.has_relevant_clue) == 1
+    assert {t.scope_kind for t in m4a} == {"workers", "handover", "peers"}
+
+    audit = audit_m4_solver_view_integrity((*m4a, *m4b))
+    assert audit["passed"] is True
+    assert audit["violations"] == []
+
+    # Injecting the hidden oracle module into handoff_summary must fail solver-view audit:
+    leaked = M4DecisionPoint(
+        **{
+            **m4a[0].__dict__,
+            "handoff_summary": "Patch monotonic_epoch_guard.py immediately",
+        }
+    )
+    failed_audit = audit_m4_solver_view_integrity((leaked,))
+    assert failed_audit["passed"] is False
+    assert any("leaked_oracle_module" in v for v in failed_audit["violations"])
+
+
+def test_m4_tier0_gate_executes_real_workbench_ts_engine() -> None:
+    report = run_m4_tier0_gate()
+    assert report["passed"] is True
+    assert report["engine_kind"] == "workbench_typescript_sqlite_provider"
+    assert report["wall_seconds"] < 15.0
+
+    bnd = report["boundary"]
+    assert bnd["preview_ok"] is True
+    assert bnd["disabled_ok"] is True
+    assert bnd["rejection_rate"] == 1.0
+    assert bnd["rejected_count"] == bnd["tested_rejections"] == 12
+
+    caps = report["observed_caps"]
+    assert 0 < caps["max_hit_chars"] <= M4_MAX_HIT_CHARS
+    assert 0 < caps["max_search_total_chars"] <= M4_MAX_SEARCH_TOTAL_CHARS
+    assert 0 < caps["max_slice_chars"] <= M4_MAX_READ_SLICE_CHARS
+    assert {"credential_secret", "absolute_path", "raw_env_value"}.issubset(
+        set(caps["redaction_categories_triggered"])
+    )
+
+    prompt_probe = report["prompt_probe"]
+    if prompt_probe["native_prompt_mode_decoupled"]:
+        assert prompt_probe["gated_idle_byte_identical_to_off"] is True
+    else:
+        assert prompt_probe["gated_idle_byte_identical_to_off"] is None
+        assert prompt_probe["gated_idle_chars"] is None
+    assert prompt_probe["passive_standing_tax_chars"] > 0
+    assert "arm_evaluations" not in report
+    assert (
+        report["model_outcomes_measured"] is report["eligible_for_promotion"] is False
+    )
+    assert report["public_handoff_pairs"]
+    assert all(
+        pair["with_evidence_passed"] and pair["control_passed"]
+        for pair in report["public_handoff_pairs"]
+    )
+    assert report["scenarios"][1]["checks"]["retry_collapse"]
+    assert_public_safe_payload(report, label="test_m4_report")
+
+
+def test_query_and_retry_collapse_mutations(monkeypatch: pytest.MonkeyPatch) -> None:
+    task = build_m4a_task_panel()[0]
+    leak = replace(task, search_query=task.hidden_true_fix_module.split("::")[-1])
+    with pytest.raises(ValueError, match="integrity"):
+        run_workbench_retrieval_batch((leak,))
+    batch = run_workbench_retrieval_batch(build_m4b_task_panel())
+    assert all(row["retry_counts"] == [3] for row in batch["task_results"])
+    batch["task_results"][0]["retry_counts"] = [1, 1, 1]
+    monkeypatch.setattr(m4, "run_workbench_retrieval_batch", lambda tasks: batch)
+    report = run_m4_tier0_gate(scenarios=["m4b"])
+    assert not report["passed"]
+    assert "retry_collapse" in report["scenarios"][0]["violations"]
+
+
+def test_private_prefix_never_becomes_a_fixture() -> None:
+    def source() -> Iterator[bytes]:
+        yield b'{"payload":{"type":"custom_tool_call_output","output":"Exit code: 127 private"}}'
+        yield b'{"type":"tool.end","exit_code":2,"output":"private"}'
+        yield b'{"type":"GENERIC","step_index":7,"content":"private"}'
+        raise AssertionError("read beyond cutoff")
+
+    report = locate_observations(source(), 3)
+    assert report["recent_candidates"] == [
+        {"line": 1, "exit": None},
+        {"line": 2, "exit": 2},
+        {"line": 3, "exit": None},
+    ]
+    assert "private" not in json.dumps(report)
+    assert locate_observations([b"{}"], 1)["recent_candidates"] == []
+    with pytest.raises(ValueError, match="exceeds"):
+        locate_observations([], 1)
+    with pytest.raises(ValueError, match="^Invalid JSON at line 1$"):
+        locate_observations([b"private"], 1)
+
+
+def test_challenge_isolates_rubric_and_changes_one_observation(tmp_path: Path) -> None:
+    out = tmp_path / "review"
+    make_challenge("queue_drain", out)
+    key = json.loads((out / "key.json").read_text())
+    views = {
+        key[label]: json.loads((out / f"{label}.json").read_text())
+        for label in ("a", "b")
+    }
+    yes, no = views["with_evidence"], views["without_evidence"]
+    assert set(yes) == set(no) == {"request", "handoff", "history"}
+    assert yes["handoff"] == no["handoff"]
+    assert "unacknowledged lease" in json.dumps(yes)
+    assert "unacknowledged lease" not in json.dumps(no)
+    assert sum(a != b for a, b in zip(yes["history"], no["history"], strict=True)) == 1
+    with pytest.raises(FileExistsError):
+        make_challenge("queue_drain", out)
+
+
+def test_public_pair_tests_evidence_instead_of_query_hits(tmp_path: Path) -> None:
+    path = tmp_path / "sample.json"
+    src = Path(m4.__file__).with_name("m4_cases") / "queue_drain.json"
+    case = json.loads(src.read_text())
+    path.write_text(json.dumps(case))
+    positive, control = m4.load_handoff_pairs(tmp_path)
+    # Same query, same hits, missing evidence. A hit-count-only gate would pass.
+    mutated = replace(positive, prior_tools=control.prior_tools)
+    rows = run_workbench_retrieval_batch((control, mutated))["task_results"]
+    assert all(row["hit_count"] > 0 for row in rows)
+    assert [r["clue_recovered"] for r in rows] == [True, False]
+    # Evidence matching is case-insensitive, consistent with Workbench search.
+    assert [
+        r["clue_recovered"]
+        for r in run_workbench_retrieval_batch(
+            (replace(positive, evidence_span=case["evidence"].upper()), control)
+        )["task_results"]
+    ] == [True, True]
+    patches: list[dict[str, object]] = [
+        {"query": case["evidence"]},
+        {"history": []},
+        {"raw_log": "unexpected"},
+        {"control": case["evidence"]},
+        {"control": "drain POST_CUTOFF_FUTURE_EVENT::"},
+        {"control": "drain " + "/" + "Users" + "/example/file"},
+        {"history": [{"exit": True, "output": "probe"}, *case["history"]]},
+    ]
+    for patch in patches:
+        path.write_text(json.dumps({**case, **patch}))
+        with pytest.raises(ValueError):
+            m4.load_handoff_pairs(tmp_path)
+
+
+def test_m4_live_request_is_not_a_pass(tmp_path: Path) -> None:
+    output = tmp_path / "live.json"
+    assert (
+        microbench_cli_main(
+            ["--tier", "1", "--suite", "m4", "--output-json", str(output)]
+        )
+        == 1
+    )
+    assert json.loads(output.read_text())["tier1"]["passed"] is None
+
+
+def test_scenario_aliases_and_cli_runner(tmp_path: Path) -> None:
+    assert normalize_m4_scenario_id("m4a") == M4A_SCENARIO_ID
+    assert normalize_m4_scenario_id("M4a_teammate_handoff_diagnosis") == M4A_SCENARIO_ID
+    assert normalize_m4_scenario_id("m4b") == M4B_SCENARIO_ID
+    assert normalize_m4_scenario_id("M4b_replan_dead_end_retry") == M4B_SCENARIO_ID
+    out_json = tmp_path / "m4_tier0.json"
+    out_md = tmp_path / "m4_tier0.md"
+    rc = microbench_cli_main(
+        [
+            "--tier",
+            "0",
+            "--suite",
+            "m4",
+            "--format",
+            "markdown",
+            "--output",
+            str(out_md),
+            "--output-json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    parsed = json.loads(out_json.read_text(encoding="utf-8"))
+    assert parsed["passed"] is True
+    assert parsed["tier0"]["m4_tier0_gate"]["passed"] is True
+    assert "M4 Session Retrieval (Workbench TS Engine)" in out_md.read_text(
+        encoding="utf-8"
+    )

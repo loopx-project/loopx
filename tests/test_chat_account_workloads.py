@@ -162,7 +162,7 @@ def test_known_api_rejection_returns_primary_to_existing_subscription_pool(accou
 
 @pytest.mark.parametrize('resume', [False, True])
 def test_chat_start_uses_model_only_api_and_preserves_original_thread_and_project_store(tmp_path, monkeypatch, resume):
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
     from loopx.capabilities.native_chat import codex_auth
     from loopx.capabilities.native_chat.project_context import ChatProjectContexts
     from tests.test_chat_agent import _FakeAppServerProcess, _stub_app_server_process

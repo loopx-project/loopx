@@ -695,7 +695,7 @@ def test_a_refused_model_is_named_in_the_managed_reply_and_stops_the_chain(
     """The executor refuses the session's model: the reply names the cause, and the chain stays bounded."""
     import json
 
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
     from loopx.capabilities.native_chat import steward_monitor_turns
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 

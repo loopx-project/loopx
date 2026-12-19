@@ -133,7 +133,7 @@ def resolve_conversation_policy(
     that the route would then ignore.
     """
 
-    from ...chat_manager import manager_connection_executor_endpoint
+    from ...chat.manager import manager_connection_executor_endpoint
     from .goal_channel_transport import SAFE_PROFILE_PATTERN
 
     prior = (editing or {}).get("routing") or {}

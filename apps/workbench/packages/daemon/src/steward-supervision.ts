@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { HttpError } from './errors.js';
+import { errorHttpStatus, HttpError } from './errors.js';
 import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
 import type { MainWakeSignal } from './steward-main-wake.js';
@@ -483,12 +483,12 @@ const AUTH_EXPIRED_RE =
   /oauth.{0,32}(?:expired|revoked|invalid|required|re-?login|re-?auth)|(?:expired|revoked|invalid).{0,24}(?:oauth|refresh[_ -]?token|session|credentials?)|token.{0,24}(?:expired|revoked)|invalid_grant|auth[_ -]?expired|login[_ -]?required|not logged in|please run \/login|failed to authenticate|re-?(?:login|authenticate|authorize)|7[- ]?day.{0,24}(?:oauth|auth|token|login)/i;
 
 const PERMANENT_ERROR_RE =
-  /invalid api key|\bunauthorized\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed|\b(?:400|401|403|413)\b/i;
+  /invalid api key|\b(?:unauthorized|forbidden)\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed/i;
 
 const USAGE_LIMIT_RE = /usage_limit|usage limit|plan_exhausted|quota exceeded|weekly limit|daily limit/i;
 
 const TRANSIENT_ERROR_RE =
-  /\b(?:408|429|500|502|503|504|529)\b|rate[_ -]?limit|too many requests|overloaded|server_overloaded|internal_server_error|connection error|connection lost|timed out|timeout|socket hang up|econnreset|econnrefused|fetch failed|no eligible upstream|upstream|http_connection_failed|response_stream_disconnected/i;
+  /rate[_ -]?limit|too many requests|overloaded|server_overloaded|internal_server_error|connection error|connection lost|timed out|timeout|socket hang up|econnreset|econnrefused|fetch failed|no eligible upstream|upstream|http_connection_failed|response_stream_disconnected/i;
 
 /**
  * Rule-first turn error classification mirroring Persona Core:
@@ -501,14 +501,15 @@ export function classifyTurnError(errorText: string): TurnErrorClassification {
   if (AUTH_EXPIRED_RE.test(clean)) {
     return { kind: 'auth_expired', throttled: false, reason: clip(clean, 160) };
   }
-  if (PERMANENT_ERROR_RE.test(clean)) {
+  const status = errorHttpStatus(clean);
+  if ((status !== undefined && [400, 401, 403, 413].includes(status)) || PERMANENT_ERROR_RE.test(clean)) {
     return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
   }
   if (USAGE_LIMIT_RE.test(clean)) {
     return { kind: 'usage_limit', throttled: true, reason: clip(clean, 160) };
   }
-  if (TRANSIENT_ERROR_RE.test(clean)) {
-    const throttled = /\b429\b|rate[_ -]?limit|too many requests/i.test(clean);
+  if ((status !== undefined && [408, 429, 500, 502, 503, 504, 529].includes(status)) || TRANSIENT_ERROR_RE.test(clean)) {
+    const throttled = status === 429 || /rate[_ -]?limit|too many requests/i.test(clean);
     return { kind: 'transient', throttled, reason: clip(clean, 160) };
   }
   return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };

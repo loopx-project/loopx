@@ -15,9 +15,9 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests"))
 
 def main() -> None:
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.store import ChatSessionStore
     from test_local_delegation import brief, service, wait
 
     with tempfile.TemporaryDirectory(prefix="loopx-team-adoption-") as directory:

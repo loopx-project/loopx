@@ -629,7 +629,7 @@ test('CoreActionProposalCard aligns with real Core state machine for failed, gat
 test('real Python ChatHTTPServer contract matrix: every button rendered by CoreActionProposalCard succeeds (0 HTTP 409) across preview_ready, stale, failed, gated, and operation.execute', async (t) => {
   const testDir = dirname(fileURLToPath(import.meta.url));
   const repoRoot = resolve(testDir, '../../../../..');
-  if (!existsSync(resolve(repoRoot, 'loopx', 'chat_server.py'))) {
+  if (!existsSync(resolve(repoRoot, 'loopx', 'chat', 'server.py'))) {
     t.skip('loopx Python package not adjacent to workbench');
     return;
   }
@@ -644,7 +644,7 @@ test('real Python ChatHTTPServer contract matrix: every button rendered by CoreA
   const pyScript = `
 import json, sys, tempfile, threading
 from pathlib import Path
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from examples.operation_action_fixtures import service as make_service, request as make_op_request
 
 with tempfile.TemporaryDirectory() as td:

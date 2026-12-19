@@ -16,9 +16,9 @@ import pytest
 
 from test_original_task_entry import cart_host as cart_host
 from test_new_goal_storage_defaults import environment as environment
-from loopx.chat_actions import ChatActionService
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.actions import ChatActionService
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.chat_turn_acceptance import CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
@@ -382,8 +382,8 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.creation_queue import consume_creation_request, resume_creation_requests
 store = ChatSessionStore(Path(sys.argv[1]), startup_maintenance=False)
 actions = ChatActionStore(Path(sys.argv[2]))

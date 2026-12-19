@@ -11,7 +11,7 @@ from loopx.capabilities.native_chat.turn_feedback import (
     project_native_terminal_feedback,
     project_native_turn_feedback,
 )
-from loopx.chat_server import ChatRequestHandler
+from loopx.chat.server import ChatRequestHandler
 
 
 def test_confirmed_oversize_refusal_is_distinct_from_a_model_failure():

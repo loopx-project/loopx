@@ -718,6 +718,38 @@ defaults or a new LoopX model loop. Pinned sources are in Appendix C.
 
 ## 7. Safety, privacy, and compatibility
 
+R1 direct Codex recovery is opt-in. Supply the same trusted read-only
+`--host-recovery-command-json` prefix and independent `--validation-command-json`
+at dispatch and explicit `--resume-turn-key` with `--retry-failed-turn`. Before
+the prompt, Core stores the native Session and a private dispatch capture.
+The probe receives the Turn key as its last argument and JSON on stdin with
+`turn_key`, `attempt`, `nonce` and `native_session_sha256`. Only return
+`{"dispatch_sha256":"<SHA-256 of exact stdin>","host_stopped":true,"effects_absent":true}`
+after independently establishing termination and absence of effects, including
+external effects. Otherwise fail closed. Session presence alone cannot establish
+either fact. A permitted retry still requires normal admission and validation.
+Omit the probe on new Turns to disable this path.
+
+For a protected dispatch, a private Todo locator points to the original
+journal before prompting. Starting a new Turn for that Todo, even without
+the probe, cannot bypass an in-progress journal or a failed Turn with a
+dispatch capture. A rejected result can still have effects. Reconcile that
+dispatch using the original Turn key. If a tool already wrote an
+artifact or a surviving child writes after interruption, preserve the original
+Turn for reconciliation. Blocking a retry neither accepts the Todo nor spends
+a quota slot. This guard covers newly indexed dispatches only.
+
+If the original dispatch already produced a complete result, use
+`--resume-turn-key` without requesting another attempt. The same trusted probe
+may return the exact dispatch digest, `host_stopped: true`, `effects_absent: false`
+and a `candidate` containing the original Turn's `validated_completion` with
+work and validation evidence. The native Session must match. Core validates
+the result contract and runs the independent validator before publishing
+the typed result and validation checkpoints in order. Normal Todo and quota
+settlement then resume without invoking the model. A partial effect, missing
+evidence or failed validation leaves the original attempt unresolved, even
+if retry was requested. A probe must account for all relevant effects.
+
 Ordinary C1 composition and replay use shared Explore guidance and exact
 context references. An empty read with graph and planning disabled returns
 the existing disabled view before loading the graph projector. A scoped
@@ -777,6 +809,32 @@ Default changes need explicit owner decisions and release notes; this proposal
 changes no current default.
 
 ## 9. Validation and acceptance
+
+**M1 Chat actions.** Workspace owns the internal action service at
+`loopx.chat.actions`. Core Inbox and Workspace share the receipt store at `loopx.control_plane.collaboration.action_store`.
+The public `loopx.chat` entry stays in place. Repository callers moved together
+and the old internal paths have no shims. The store now sits beside its operation and
+review-card helpers, so Core packaging needs no exception for a Chat module.
+
+Workspace serves Chat through `loopx.chat.server`. The documented
+`loopx.chat_server.serve_chat` import forwards to that function for at least
+one minor release after migration and warns once per process. Count the
+forwarder in the top-level budget until retirement.
+
+Workspace owns session orchestration at `loopx.chat.runtime` and session state
+at `loopx.chat.store`. Discovery checks both files and their RECORD entries
+without loading the runtime or store. Together with
+the manager and agent moves, the top-level Python module budget drops from 110 to 104. The action lifecycle smoke checks
+confirmation, rejection, durable readback and replay through the HTTP boundary.
+
+**M1 chat agent.** Workspace owns `loopx.chat.agent` and its session implementation.
+Callers that only need `CodexChatAgentError` import it from `loopx.hosts.errors`.
+The Workspace check requires the agent file and its RECORD entry.
+
+**M1 manager sessions.** Workspace owns the internal session and channel
+implementation at `loopx.chat.manager`. The public `loopx.chat` entry is unchanged.
+The old internal path has no shim. The wheel check verifies exclusive ownership,
+and the manager tests exercise skill and reporting template lookup after the move.
 
 **R1 native interruption recovery.** On a standalone Core 2.4.3 install from
 `01051e4013`, the built-in Codex host timed out on a SQLite hard-lease Todo

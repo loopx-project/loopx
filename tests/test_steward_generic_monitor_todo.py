@@ -257,7 +257,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     _configure_codex_response(runtime, sid, triage_response)
 
     if pause_before_delivery:
-        from loopx import chat_runtime
+        from loopx.chat import runtime as chat_runtime
 
         publish = chat_runtime.apply_context_handoff
 
@@ -1087,7 +1087,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 ) -> None:
     import contextlib
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.manager import steward_machine_defaults
     from loopx.configure_goal import configure_goal
     from test_chat_manager_model_adoption import configure
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod

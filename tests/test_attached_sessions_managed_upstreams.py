@@ -7,8 +7,8 @@ import threading
 from http.client import HTTPConnection
 from pathlib import Path
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
 
 
 def test_attached_sessions_reports_non_closed_managed_upstream_ids_without_public_session_leak(

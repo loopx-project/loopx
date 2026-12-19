@@ -37,6 +37,7 @@ WORKSPACE_MODULES = {
     "loopx/chat.py",
     *(module.replace(".", "/") + ".py" for module in WORKSPACE_NATIVE_CHAT_MODULES),
     "loopx/dashboard_launcher.py",
+    "loopx/cli_commands/support_control.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
     "loopx/attached_session.py",
@@ -172,9 +173,6 @@ def _optional_capability_sources(sources: list[Path]) -> dict[str, set[Path]]:
 
 
 def _workspace_source(path: Path) -> bool:
-    # Core owns typed action receipts, including operation handoffs read by its Inbox.
-    if path.as_posix() == "loopx/chat_action_store.py":
-        return False
     return (
         path.as_posix() in WORKSPACE_MODULES
         or path.is_relative_to("loopx/chat")

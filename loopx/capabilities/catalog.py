@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ..extensions.runtime import extension_catalog_entries
-from ..python_install_owner import monolithic_cli_available
+from ..python_install_owner import inspect_cli_compatibility_distribution, monolithic_cli_available
 from .benchmark_catalog.catalog_entry import (
     BENCHMARK_TOOLKIT_CATALOG_ENTRY,
     BENCHMARK_TOOLKIT_INSTALL_HINT,
@@ -302,6 +302,49 @@ def get_capability(
     )
 
 
+# These entry commands use the full parser even though their providers are
+# available to Core in-process. Do not infer routing from command examples.
+_FULL_CLI_ENTRY_IDS = frozenset(entry["id"] for entry in (
+    INTEGRATION_BRANCH_CATALOG_ENTRY,
+    CHANGE_QUALITY_CATALOG_ENTRY,
+    DECISION_CONTEXT_CATALOG_ENTRY,
+    PROJECT_SKILL_DELIVERY_CATALOG_ENTRY,
+    MATERIAL_LIFECYCLE_CATALOG_ENTRY,
+    SEMANTIC_PREFERENCE_CATALOG_ENTRY,
+    REWARD_MEMORY_CATALOG_ENTRY,
+    PERIODIC_REPORT_CATALOG_ENTRY,
+    CONTENT_OPS_CATALOG_ENTRY,
+    VALUE_CONNECTORS_CATALOG_ENTRY,
+    CONNECTOR_REGISTRY_CATALOG_ENTRY,
+    RELIABILITY_DIAGNOSTICS_CATALOG_ENTRY,
+    ANTI_ENTROPY_CATALOG_ENTRY,
+))
+
+
+def _annotate_entry_commands(records: Iterable[dict[str, Any]]) -> None:
+    affected = [record for record in records if record["id"] in _FULL_CLI_ENTRY_IDS]
+    if not affected or monolithic_cli_available():
+        return
+    state = inspect_cli_compatibility_distribution()
+    if state["ready"]:
+        return
+    hint = (
+        "The entry command requires the ordinary LoopX installation."
+        if not state["installed"]
+        else "The entry command requires a working loopx-cli-compat installation. "
+        "Run loopx doctor --installation-only --deep."
+    )
+    for record in affected:
+        record["entry_command_unavailable_reason"] = state["reason"]
+        record["next_real_step"] = f"{hint} {record['next_real_step']}"
+
+
+def _render_entry(record: Mapping[str, Any]) -> str:
+    reason = record.get("entry_command_unavailable_reason")
+    label = f"entry unavailable ({reason})" if reason else "entry"
+    return f"- {label}: `{record.get('entry_command')}`"
+
+
 def build_capability_catalog_packet(
     extension_manifest_paths: Iterable[str | Path] = (),
     *,
@@ -311,10 +354,12 @@ def build_capability_catalog_packet(
         extension_manifest_paths,
         extension_state_file=extension_state_file,
     )
+    capabilities = [_summary(record) for record in registry.records()]
+    _annotate_entry_commands(capabilities)
     return {
         "ok": True,
         "schema_version": CAPABILITY_CATALOG_SCHEMA_VERSION,
-        "capabilities": [_summary(record) for record in registry.records()],
+        "capabilities": capabilities,
         "providers": registry.providers(),
     }
 
@@ -330,6 +375,7 @@ def build_capability_detail_packet(
         extension_manifest_paths,
         extension_state_file=extension_state_file,
     )
+    _annotate_entry_commands([record])
     return {
         "ok": True,
         "schema_version": CAPABILITY_DETAIL_SCHEMA_VERSION,
@@ -351,7 +397,7 @@ def render_capability_catalog_markdown(payload: dict[str, Any]) -> str:
                 f"- provider_state: `{item.get('provider_state')}`",
                 f"- visibility: `{item.get('visibility')}`",
                 f"- anchor: {item.get('real_world_anchor')}",
-                f"- entry: `{item.get('entry_command')}`",
+                _render_entry(item),
                 f"- implemented_protocol_count: `{item.get('implemented_protocol_count')}`",
                 f"- implementation_provider_count: `{item.get('implementation_provider_count')}`",
                 f"- smoke_count: `{item.get('smoke_count')}`",
@@ -376,7 +422,7 @@ def render_capability_detail_markdown(payload: dict[str, Any]) -> str:
         f"- visibility: `{record.get('visibility')}`",
         f"- anchor: {record.get('real_world_anchor')}",
         f"- value: {record.get('user_value')}",
-        f"- entry: `{record.get('entry_command')}`",
+        _render_entry(record),
         "",
         "## Commands",
         "",

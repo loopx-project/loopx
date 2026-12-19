@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 import logging
 from pathlib import Path
 
-from ...chat_store import TERMINAL_TURN_STATES
+from ...chat.store import TERMINAL_TURN_STATES
 from ...file_lock import exclusive_file_lock
 from .conversation_binding_contracts import (
     BindingControllerProtocol,
@@ -33,7 +33,7 @@ def reconcile_steward_executors_flow(
     reconcile_one_fn: Callable[[BindingPayload, BindingPayloadView], None],
 ) -> None:
     """Publish a previously adopted machine executor across eligible steward bindings."""
-    from ...chat_manager import steward_machine_defaults
+    from ...chat.manager import steward_machine_defaults
 
     if controller is None:
         return
@@ -90,7 +90,7 @@ def reconcile_steward_executor_flow(
     lock_fn: LockFn = exclusive_file_lock,
 ) -> None:
     """Reconcile one eligible owner steward binding with adopted machine defaults."""
-    from ...chat_manager import manager_executor_allocation, steward_machine_defaults
+    from ...chat.manager import manager_executor_allocation, steward_machine_defaults
     from ..machine_configuration.builtins import (
         build_builtin_machine_configuration_registry,
     )

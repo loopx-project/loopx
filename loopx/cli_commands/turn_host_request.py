@@ -428,6 +428,7 @@ def build_codex_cli_host_runner(
     def run_built_in_host(
         request: Mapping[str, Any],
         finalize_request: HostRequestFinalizer | None = None,
+        checkpoint: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         options = {
             "runtime_root": runtime_root,
@@ -445,6 +446,8 @@ def build_codex_cli_host_runner(
                 planned_goal_ref=goal_ref, agent_id=args.agent_id,
             )
         ).with_launch_decision(current_launch_decision)
+        if checkpoint is not None:
+            options["checkpoint"] = checkpoint
         if operation_tools:
             from ..control_plane.turn_driver.codex_operation_host import (
                 run_codex_operation_host,

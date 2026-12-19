@@ -10,7 +10,7 @@ from ..capabilities.native_chat.file_discovery import FileChatDiscovery
 from .attachments import normalize_local_chat_attachments, validate_chat_turn_envelope
 
 if TYPE_CHECKING:
-    from ..chat_runtime import ChatRuntimeController
+    from .runtime import ChatRuntimeController
 
 LockFileFn: TypeAlias = Callable[..., AbstractContextManager[Path]]
 
@@ -130,7 +130,7 @@ def as_str(value: object, default: str = "") -> str:
 
 def read_chat_json(path: Path) -> dict[str, object]:
     """Read one persisted Chat JSON object while preserving ``chat_store._read_json`` hooks."""
-    from .. import chat_store
+    from . import store as chat_store
     from ..control_plane.collaboration.source_chat_observation import (
         _read_json as default_read_json,
     )
