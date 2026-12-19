@@ -3808,6 +3808,7 @@ export const en: Messages = {
   'loopx.goal.autoContinueReviewedHint': 'On by default · Review unrestricted access before starting',
   'loopx.goal.autoContinueOffHint': 'Off · Starts as a single local conversation',
   'loopx.goal.autoContinuePermissionHint': 'Auto-continue requires workspace write permission',
+  'loopx.goal.autoContinueReadOnlyHint': 'Auto-continue is unavailable in read-only mode',
   'loopx.goal.autoContinueMediaHint': 'Media attachments launch in a local conversation',
   'loopx.goal.autoContinueUnavailableHint': 'Auto-continue is unavailable for the current draft',
   'loopx.goal.singleTurnChip': 'Single turn',

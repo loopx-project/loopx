@@ -1398,7 +1398,8 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
   const registerCtrlRef = useRef<AbortController | null>(null);
 
   const canRegister = Boolean(
-    agents && !goalStopped && (directReader || (binding?.permission === 'workspace_auto' && binding.goalId === goalId)),
+    agents && !goalStopped && (directReader
+      || ((binding?.permission === 'workspace_auto' || binding?.permission === 'full_access') && binding.goalId === goalId)),
   );
 
   // Invalidate the next write before a late response can start a session or arm continuation.

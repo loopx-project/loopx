@@ -182,10 +182,33 @@ export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): 
   return coreGranted.length > 0 ? coreGranted : withPath;
 }
 
+export type ContinueLaunchLimits =
+  | NonNullable<GoalAgentCapability['managedLaunch']>
+  | NonNullable<GoalAgentCapability['reviewedLaunch']>;
+
+export function isReviewedLaunchLimits(
+  limits: ContinueLaunchLimits | undefined,
+): limits is NonNullable<GoalAgentCapability['reviewedLaunch']> {
+  return Boolean(limits && 'executorId' in limits && typeof limits.executorId === 'string' && limits.executorId.trim());
+}
+
+/**
+ * Reviewed OAR executors run without a sandbox and support both workspace_auto and full_access.
+ * Sandboxed managed launches (Codex) stay restricted to workspace_auto so full_access is never silently downgraded.
+ */
+export function canContinueLaunchPermission(
+  limits: ContinueLaunchLimits | undefined,
+  permission: GoalPermission,
+): boolean {
+  if (!limits) return false;
+  if (permission === 'workspace_auto') return true;
+  return permission === 'full_access' && isReviewedLaunchLimits(limits);
+}
+
 // Core works from the reviewed Goal. A scheduled, longer or media-bearing first message needs its own dispatcher.
-export function canContinueLaunch(limits: GoalAgentCapability['managedLaunch'], permission: GoalPermission,
+export function canContinueLaunch(limits: ContinueLaunchLimits | undefined, permission: GoalPermission,
     hasMedia: boolean, objective: string, ...details: string[]) {
-  if (!limits || permission !== 'workspace_auto' || hasMedia) return false;
+  if (!limits || !canContinueLaunchPermission(limits, permission) || hasMedia) return false;
   return details.reduce((n, text) => n + (text.trim() ? text.trim().length + limits.detailOverhead : 0),
     objective.trim().length) <= limits.maxLength;
 }

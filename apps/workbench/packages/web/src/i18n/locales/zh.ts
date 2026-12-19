@@ -3806,6 +3806,7 @@ export const zh = {
   'loopx.goal.autoContinueReviewedHint': '默认开启 · 发送前确认无沙箱边界',
   'loopx.goal.autoContinueOffHint': '已关闭 · 仅作为本机单轮会话启动',
   'loopx.goal.autoContinuePermissionHint': '仅工作区可写权限支持自动续跑',
+  'loopx.goal.autoContinueReadOnlyHint': '只读权限不支持自动续跑',
   'loopx.goal.autoContinueMediaHint': '含图片或视频的首条消息走本机单轮启动',
   'loopx.goal.autoContinueUnavailableHint': '当前输入或设置暂不支持自动续跑',
   'loopx.goal.singleTurnChip': '仅单轮',
