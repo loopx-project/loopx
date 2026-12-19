@@ -2495,7 +2495,7 @@ test('promptMode decouples off, gated, and passive Goal prompt hints from backen
   }
 });
 
-test('CLI supports --todo-id target filtering and multi-value --event-kind queries', async () => {
+test('CLI supports --todo-id target filtering and multi-value --event-kind queries', async (t) => {
   const h = await makeControllerHarness();
   try {
     h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
@@ -2537,6 +2537,13 @@ test('CLI supports --todo-id target filtering and multi-value --event-kind queri
       ask: 'Other task',
       answer: 'MULTI_KIND_TOKEN_ERR in worker two.',
     });
+
+    const todoLinks = t.mock.method(h.store, 'threadTodoIds');
+    const workers = await h.runMainCli('goal-todo-main', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(workers.context.bindings?.length, 2);
+    const self = await h.runHandoverCli('worker-todo-2', ['session', 'locate', '--scope', 'handover', '--execute']);
+    assert.ok(self.context.bindings?.some((b) => b.target_agent_id === 'worker-todo-2'));
+    assert.equal(todoLinks.mock.callCount(), 0, 'unfiltered retrieval must not read Todo links');
 
     const locatedByTodo = await h.runMainCli('goal-todo-main', [
       'session', 'locate', '--scope', 'workers', '--todo-id', 'todo-linked-1', '--execute',

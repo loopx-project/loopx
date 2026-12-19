@@ -409,7 +409,7 @@ export class ContextReferences {
         role,
         hostObservedState: th?.status ?? (seg.archived ? 'archived' : 'idle'),
         requestIds: [],
-        todoIds: this.store.threadTodoIds(seg.id),
+        todoIds: parsed.todoId ? this.store.threadTodoIds(seg.id) : [],
         ...(maxSeq !== undefined ? { maxSeq } : {}),
       });
     };
