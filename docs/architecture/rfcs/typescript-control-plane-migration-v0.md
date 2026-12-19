@@ -2330,14 +2330,19 @@ Subsequent candidates must name a remaining transaction and its deletion
 leverage; remaining quota settlement readback is eligible only when it can
 retire or materially shrink the facade rather than add another leaf handler.
 
-The prior-host-Turn recovery boundary remains a transaction-level follow-up:
-receipt selection, exact Todo lifecycle observation, settlement validation, and
-recovery/continuation selection must move together before its Python coordinator
-can be retired. The current source-boundary repair reuses `todo list --todo-id`
-for lifecycle evidence so display truncation cannot keep a closed Turn in
-recovery. It preserves closeout policy and adds no leaf RPC; it is not a completed
-Stage 2B cutover. Future migration must retain crowded-inventory, provider-failure,
-identity-conflict, and same-Turn no-spend recovery coverage.
+Prior-host-Turn recovery now composes the canonical exact Todo read and recovery
+reduction in TypeScript, replacing the standalone reducer RPC and Python binding
+fact conversion. Receipt selection and settlement validation retain their existing
+TS owner. The crowded 36-Todo File/SQLite characterization reduces a debt query
+from three cross-runtime requests to two; an empty query remains one. Python's
+registry/source resolver stays between preflight and native recovery so missing
+Goals, strict registries and no-candidate short circuits retain their behavior.
+The full coordinator is not retired: source resolution, admission/append fencing,
+bounded archival and public projections still have Python callers. Its exit needs
+a shared typed source provider and migration of those remaining callers, without
+adding another recovery-only registry implementation. Preserve provider failures,
+identity conflicts, exact lifecycle reads and same-Turn no-spend recovery in that
+follow-up; this bounded composition does not close Stage 2B.
 
 For each completed transaction, replace migration-only characterization workers
 and Python implementation fixtures with native TS semantic/invariant tests plus

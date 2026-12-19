@@ -21,10 +21,57 @@ import {
   UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
   preflightPriorHostTurnCloseout,
   reduceUnsettledHostTurnRecovery,
+  readUnsettledHostTurnRecovery,
+  UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA,
 } from "../../loopx/control_plane/quota/unsettled_host_turn_recovery.ts";
+import {openLocalAuthorityStore, selectLocalSqliteAuthority} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
+import {engageLegacyCoordinationWriterFence} from "../../loopx/control_plane/coordination/legacy_writer_fence.ts";
+import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
+import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
 
 const GOAL = "goal-a";
 const AGENT = "agent-a";
+
+for (const provider of ["file", "sqlite"] as const) {
+  for (const status of ["open", "done", "blocked", "deferred"] as const) {
+    test(`native recovery sees hidden ${status} lifecycle from ${provider}`, async () => {
+      const runtime = await runtimeWith([receipt("owed", closeoutRequired("owed", "todo_hidden"))]);
+      try {
+        if (provider === "sqlite") await selectLocalSqliteAuthority(runtime.root, GOAL, true);
+        const store = await openLocalAuthorityStore(runtime.root, GOAL);
+        const rows = Array.from({length: 36}, (_, i) => ({schema_version: "todo_item_v0",
+          todo_id: i === 35 ? "todo_hidden" : `todo_ready_${i}`, role: "agent", index: i + 1,
+          text: "Verify the result", task_class: "advancement_task", archive_state: "active",
+          status: i === 35 ? status : "open", done: i === 35 && (status === "done" || status === "deferred")}));
+        const projection = authorityProjectionFixture(GOAL, rows, [], "native");
+        const commit = await store.commitAuthority({expected_provider_revision: null, operation_id: "fixture",
+          events: [], next_projection: projection, receipts: []});
+        assert.equal(commit.status, "applied");
+        if (commit.status !== "applied") return;
+        const state = join(runtime.root, "GOAL.md");
+        await writeFile(state, "# Goal\n\n## Agent Todo\n");
+        const fence = await engageLegacyCoordinationWriterFence({
+          schema_version: "loopx_legacy_coordination_writer_fence_engage_request_v0",
+          runtime_root: runtime.root, goal_id: GOAL, state_path: state,
+          fence: {schema_version: "loopx_legacy_coordination_writer_fence_v0", state: "engaged",
+            goal_id: GOAL, fence_id: "fixture", source_version: "fixture",
+            source_projection_sha256: canonicalAuthoritySha256(projection),
+            expected_shadow_provider_revision: commit.provider_revision}});
+        assert.equal(fence.status, "applied");
+        const before = await store.loadAuthority();
+        const selected = await preflight(runtime.root);
+        const request = {...selected, schema_version: UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA,
+          goal_id: GOAL, agent_id: AGENT, todo_source: {runtime_root: runtime.root, state_file: state}};
+        const result = await readUnsettledHostTurnRecovery(request);
+        assert.equal(result.status, status === "open" ? "recovery_required" : "none");
+        // A caller cannot smuggle a display-derived lifecycle verdict into this read.
+        await assert.rejects(readUnsettledHostTurnRecovery({...request,
+          binding_facts: {status: "read", todo: {status: "done"}}}), /schema mismatch/);
+        assert.deepEqual(await store.loadAuthority(), before);
+      } finally {await runtime.close();}
+    });
+  }
+}
 
 interface Runtime {
   root: string;
