@@ -64,6 +64,7 @@ from .control_plane.quota.states import AutomaticTurnPauseCause, QUOTA_STATE_ORD
 from .control_plane.runtime.time import now_utc_iso, parse_timestamp as _parse_timestamp
 from .control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
 from .control_plane.scheduler.state import CODEX_APP_SURFACE
+from .control_plane.status.diagnose_projection import SYNTHETIC_CONTRACT_GOAL_ID
 from .control_plane.todos.contract import normalize_todo_claimed_by, normalize_todo_id
 from .control_plane.todos.todo_semantics import (
     todo_projection_sort_key as _todo_projection_sort_key,  # noqa: F401
@@ -669,7 +670,10 @@ def build_quota_plan(
     queue_by_goal: dict[str, dict[str, object]] = {}
     for queue_item in queue_items:
         item_goal_id = str(queue_item.get("goal_id") or "")
-        if not item_goal_id:
+        if not item_goal_id or (
+            queue_item.get("source") == "contract"
+            and item_goal_id.strip() == SYNTHETIC_CONTRACT_GOAL_ID
+        ):
             continue
         existing = queue_by_goal.get(item_goal_id)
         if existing is not None and _is_health_blocker_attention(existing) and not _is_health_blocker_attention(queue_item):

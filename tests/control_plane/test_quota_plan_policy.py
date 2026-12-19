@@ -556,3 +556,42 @@ def test_cli_quota_status_and_plan_classify_unmigrated_goal_as_blocked_health(
         assert payload["next_automatic_turn"]["goal_id"] == "canonical-goal"
     finally:
         restart_effect_runtime()
+
+
+def test_build_quota_plan_ignores_synthetic_contract_item_when_goal_shares_id() -> None:
+    synthetic_contract = {
+        "goal_id": "loopx-contract",
+        "source": "contract",
+        "status": "contract_check_failed",
+        "waiting_on": "codex",
+        "severity": "high",
+        "recommended_action": "fix contract errors before advancing goal adapters",
+    }
+    real_goal_item = {
+        "goal_id": "loopx-contract",
+        "source": "run_history",
+        "status": "active_state_agent_todo",
+        "waiting_on": "codex",
+        "severity": "action",
+        "quota": {
+            "compute": 1.0,
+            "state": "eligible",
+            "reason": "ready",
+        },
+    }
+    payload = {
+        "ok": False,
+        "registry": None,
+        "runtime_root": "/tmp/loopx-runtime",
+        "goal_count": 1,
+        "run_count": 0,
+        "attention_queue": {"items": [synthetic_contract, real_goal_item]},
+        "run_history": {"goals": [_goal("loopx-contract")]},
+    }
+
+    plan = build_quota_plan(payload, mode="plan")
+    assert [row["goal_id"] for row in plan["groups"]["eligible"]] == ["loopx-contract"]
+    assert plan["groups"]["blocked_health"] == []
+    assert plan["groups"]["eligible"][0]["source"] == "run_history"
+    assert plan["health_items"] == [synthetic_contract]
+    assert plan["summary"]["health_blockers"] == 1
