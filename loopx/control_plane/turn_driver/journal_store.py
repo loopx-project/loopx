@@ -12,8 +12,16 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_cross_runtime_file_lock, write_json_atomic
+from ...presentation.turn_fold_evidence import (
+    fold_application_for_host_request as fold_application_for_host_request,
+    index_committed_fold_application as _index_committed_fold_application,
+    journal_settlement_identity as _journal_settlement_identity,
+    prepare_host_fold_observer as prepare_host_fold_observer,
+    project_turn_fold_application as project_turn_fold_application,
+    read_indexed_turn_fold_application as read_indexed_turn_fold_application,
+    read_recent_turn_fold_applications as read_recent_turn_fold_applications,
+)
 from ...release_manifest import RUNTIME_IDENTITY_SCHEMA_VERSION, installed_source_runtime_identity
 from ..coordination.shadow_management import (
     runtime_artifact_lock_target,
@@ -229,19 +237,9 @@ def project_host_attempt_runtime(journal: Mapping[str, Any]) -> dict[str, Any] |
 
 
 def journal_committed_effect_id(journal: Mapping[str, Any]) -> str | None:
-    """Return the typed settlement identity when this is not a legacy journal."""
-
-    stored_plan = journal.get("plan")
-    if not isinstance(stored_plan, Mapping):
-        return None
-    transaction = stored_plan.get("transaction")
-    if not isinstance(transaction, Mapping):
-        return None
-    settlement_plan = transaction.get("settlement_plan")
-    if not isinstance(settlement_plan, Mapping):
-        return None
-    identity = settlement_plan.get("identity")
-    if not isinstance(identity, Mapping):
+    """Return the typed settlement effect when this is not a legacy journal."""
+    identity = _journal_settlement_identity(journal)
+    if identity is None:
         return None
     effect_id = str(identity.get("effect_id") or "").strip()
     return effect_id or None
@@ -283,6 +281,7 @@ def write_turn_journal_checkpoint(
             expected_effect_id=journal_committed_effect_id(journal),
             source_admission=source_admission,
         )
+        _index_committed_fold_application(path, journal, goal_route=_turn_journal_goal_route(path))
 
 def load_loopx_turn_plan_from_journal(
     runtime_root: Path,

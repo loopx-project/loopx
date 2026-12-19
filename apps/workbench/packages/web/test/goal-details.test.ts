@@ -923,6 +923,7 @@ test('active Goals allow registration independently of launch availability and s
   let renderer: ReactTestRenderer | undefined;
   let executorAvailable = true;
   let managedAvailable = false;
+  let sessionReads = 0;
   const capabilityReads: string[] = [];
   const writes: string[] = [];
   globalThis.fetch = async (input, init) => {
@@ -937,6 +938,7 @@ test('active Goals allow registration independently of launch availability and s
     }
     if (path.includes('status.json')) return Response.json(tasks);
     if (path.includes('/api/chat/sessions?')) {
+      sessionReads++;
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g', managed_agent_id: 'writer', goal_instance_id: null, sessions: [] });
     }
     if (path.includes('/api/chat/capabilities')) {
@@ -953,6 +955,7 @@ test('active Goals allow registration independently of launch availability and s
         goalId: 'g',
         goal: { ...goal, activationState, registeredAgents },
         threads: [],
+        section: 'overview',
         directReader: true,
         onBrowseFiles() {},
       }));
@@ -967,9 +970,11 @@ test('active Goals allow registration independently of launch availability and s
   };
   try {
     await render('active');
+    assert.equal(sessionReads, 0, 'a cold explicit Overview does not read the session directory');
     assert.deepEqual(capabilityReads, [], 'the More menu does not need a launch probe');
     assert.equal(renderer!.root.findByProps({ 'data-testid': 'managed-goal-tab-overview' }).props['aria-current'], 'page', 'launch availability never auto-focuses External runs');
     assert.ok((await openMore()).includes(t('loopx.original.title')), 'an available executor keeps External runs reachable');
+    assert.equal(sessionReads, 0, 'More opens immediately when registration keeps External runs reachable');
     await act(async () => { renderer!.root.findByProps({ 'data-testid': 'managed-goal-more-conversations' }).props.onClick(); await tick(); await tick(); });
     assert.equal(renderer!.root.findAllByProps({ 'data-managed-start': 'true' }).length, 1, 'External runs opens on the managed launcher');
     await act(async () => renderer?.unmount());
@@ -1021,8 +1026,11 @@ test('active Goals allow registration independently of launch availability and s
 
     executorAvailable = true;
     const readsBeforeStopped = capabilityReads.length;
+    const sessionsBeforeStopped = sessionReads;
     await render('stopped');
+    assert.equal(sessionReads, sessionsBeforeStopped, 'a cold stopped Overview defers the session directory read');
     assert.ok(!(await openMore()).includes(t('loopx.original.title')), 'a stopped Goal does not offer a launch entry');
+    assert.equal(sessionReads, sessionsBeforeStopped + 1, 'More discovers the directory once on demand');
     assert.equal(capabilityReads.length, readsBeforeStopped, 'a stopped Goal skips the executor read');
   } finally {
     globalThis.fetch = saved;

@@ -1,6 +1,6 @@
 import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAgentsStrip';
 import { TurnFeedback, TurnPermission, type GoalTurns } from './GoalInlineTurns';
-import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, lazy, Suspense, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, Thread } from '../api';
 import { type GoalSurfaceChangedEvent, readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
 import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } from '../loopx/status';
@@ -34,6 +34,8 @@ import {
 } from '../loopx/acceptance';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
+import { GoalEvidenceCard } from './GoalEvidenceCard';
+import { GoalStartupEvidenceSlot } from './GoalOverviewStartup';
 import { GoalGovernance } from './GoalGovernance';
 import { Popover } from './Popover';
 import { IconAlertTriangle, IconCheck, IconChevron, IconPlus, IconSurface } from './icons';
@@ -424,7 +426,7 @@ function GoalOverviewRead({
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview, loadingInventory = false }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
@@ -438,6 +440,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   attention?: LoopxAttention;
   onBrowseFiles: (threadId: string) => void;
   directReader?: boolean;
+  /** Allow scoped overview evidence while the hub is still resolving the Goal inventory. */
+  loadingInventory?: boolean;
   /** The section a link named, open from the start. */
   original?: import('../loopx/original-conversations').OriginalConversation;
   section?: GoalSection | null;
@@ -452,6 +456,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
 }) {
   const conversations = goalConversations(goalId, threads);
   const bound = conversations[0] ?? null;
+  const startupEvidence = useContext(GoalStartupEvidenceSlot);
   const chats = { conversations, agents, onSelectConversation, onNewConversation };
   const handoffs = threads.flatMap(thread => {
     const h = thread.loopx?.handoff;
@@ -485,7 +490,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   // A deep link wins on arrival. Drawers have no route callback, so an explicit switch is local.
   const [openedHere, setOpenedHere] = useState(false);
   useEffect(() => setOpenedHere(false), [hostId, goalId, section, reportId]);
-  const showSurface = surfaceOn && (openedHere || ((section === null || section === 'overview') && !reportId));
+  const showSurface = surfaceOn && !loadingInventory && (openedHere || ((section === null || section === 'overview') && !reportId));
   const showSurfaceRef = useRef(showSurface);
   showSurfaceRef.current = showSurface;
   const switchSurface = (on: boolean) => {
@@ -511,6 +516,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     () => (reportId ? 'reports' : section ?? 'overview') === 'conversations',
   );
   const [externalSessionsProbe, setExternalSessionsProbe] = useState<OriginalConversationsProbe | null>(null);
+  const prepareExternalRuns = useRef<(() => Promise<void>) | null>(null);
   const [reportOpenNonce, setReportOpenNonce] = useState(0);
   const userSelectedRef = useRef(false);
   const autoFocusAllowedRef = useRef(true);
@@ -533,7 +539,6 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     setActiveSection(initialSection);
     if (goalChanged) {
       setConversationsMounted(initialSection === 'conversations');
-      setExternalSessionsProbe(null);
     } else if (initialSection === 'conversations') {
       setConversationsMounted(true);
     }
@@ -541,34 +546,37 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   }, [goalId, section, reportId]);
 
   const registeredAgentsKey = goal?.registeredAgents?.join('\0') ?? '';
+  const goalStopped = Boolean(goal && isGoalPaused(goal));
+  // A known roster supports registration even when no executor can launch.
+  const canRegister = directReader && !goalStopped && goal?.registeredAgents != null;
   useEffect(() => {
-    if (!directReader || !registeredAgentsKey) {
-      setExternalSessionsProbe(null);
-      return;
-    }
-    // Deep links into conversations already mount OriginalConversations directly; skip duplicate directory probe.
-    if (sectionRef.current === 'conversations') {
-      return;
-    }
+    setExternalSessionsProbe(null);
+    // External runs already owns its directory when linked directly.
+    if (!directReader || !registeredAgentsKey || sectionRef.current === 'conversations') return;
     const controller = new AbortController();
-    void probeOriginalConversations(goalId, goal?.registeredAgents, token, controller.signal).then((status) => {
+    const read = async () => {
+      const sessions = await probeOriginalConversations(goalId, goal?.registeredAgents, token, controller.signal);
       if (controller.signal.aborted) return;
-      setExternalSessionsProbe(status);
+      setExternalSessionsProbe(sessions);
       // Only auto-focus external runs on initial open when no local main thread exists and no explicit section was requested.
-      if (status === 'available' && autoFocusAllowedRef.current && !showSurfaceRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
+      if (sessions === 'available' && autoFocusAllowedRef.current && !showSurfaceRef.current && !boundRef.current && !sectionRef.current && !reportIdRef.current && !userSelectedRef.current) {
         autoFocusAllowedRef.current = false;
         setConversationsMounted(true);
         setActiveSection('conversations');
         onSectionChangeRef.current?.('conversations');
       }
-    });
-    return () => controller.abort();
+    };
+    let pending: Promise<void> | undefined;
+    const prepare = () => pending ??= read();
+    prepareExternalRuns.current = prepare;
+    // The explicit Overview cannot auto-focus External runs. Read its menu on demand.
+    if (sectionRef.current !== 'overview') void prepare();
+    return () => {
+      controller.abort();
+      prepareExternalRuns.current = null;
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directReader, goalId, token, registeredAgentsKey, refreshKey, localRefresh, probeRefresh]);
-
-  const goalStopped = Boolean(goal && isGoalPaused(goal));
-  // A known roster supports registration even when no executor can launch.
-  const canRegister = directReader && !goalStopped && goal?.registeredAgents != null;
 
   const handleMutated = () => {
     setLocalRefresh(v => v + 1);
@@ -595,11 +603,21 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     onOpenExternalRuns: hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
       ? () => openFromHome('conversations') : undefined,
   };
+  const evidenceRevision = refreshKey + localRefresh + probeRefresh;
+  const startupEvidenceAttach = directReader && section === 'overview' && evidenceRevision === 0
+    && startupEvidence?.goalId === goalId && startupEvidence.token === token
+    ? startupEvidence.attach
+    : undefined;
+  const evidenceNode = token || startupEvidenceAttach
+    ? (startupEvidenceAttach ? <div ref={startupEvidenceAttach} />
+      : <GoalEvidenceCard key={goalId} goalId={goalId} token={token} refreshKey={evidenceRevision} />)
+    : null;
   const localOwnerAuthenticated = Boolean(token) && machineAvailable;
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
-    { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (
-      <GoalOverviewRead
+    { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (<>
+      {!directReader && evidenceNode}
+      {loadingInventory ? <p role="status">{t('common.loading')}</p> : <GoalOverviewRead
         dispatch={dispatch}
         key={JSON.stringify([hostId, goalId])}
         refreshKey={snapshot.version}
@@ -622,8 +640,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         }}
       >
         <GoalConversationsList goalId={goalId} goalTitle={goal?.title} {...chats} />
-      </GoalOverviewRead>
-    ) },
+      </GoalOverviewRead>}
+    </>) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
       label: t('loopx.controller.profile.title'),
@@ -759,15 +777,21 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         {primarySections.map(item => <button type="button" key={item.id}
           data-testid={`managed-goal-tab-${item.id}`}
           aria-current={activePanel?.id === item.id ? 'page' : undefined}
+          disabled={loadingInventory && item.id !== 'overview'}
           onClick={() => selectDirectSection(item.id)}>{item.label}</button>)}
         {(orderedOverflow.length > 0 || (!headerSlot && onNewConversation)) && (
           <Popover
+            key={goalId}
             label={t('loopx.goal.moreSections')}
+            disabled={loadingInventory}
             triggerClassName={`managed-goal-more-btn${activeOverflow ? ' is-active' : ''}`}
             triggerTestId="managed-goal-more"
             align="end"
             placement="below"
             panelClassName="managed-goal-more-menu"
+            prepare={registeredAgentsKey && !externalSessionsProbe && !showConversationsInMenu
+              ? () => prepareExternalRuns.current?.() ?? Promise.resolve()
+              : undefined}
             trigger={
               <>
                 <span className="managed-goal-more-label">
@@ -805,6 +829,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
           </Popover>
         )}
       </nav>}
+      {(showSurface || (!conversationsActive && activePanel?.id === 'overview')) && evidenceNode}
       {surfacePanel}
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>

@@ -7,7 +7,11 @@ import os
 from pathlib import Path
 import shutil
 import sys
+from threading import Thread
 import time
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 import pytest
 
@@ -16,6 +20,7 @@ from canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.cli import main
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement
+from loopx.control_plane.turn_driver.checkpoint_fork_evidence import read_verified_checkpoint_fork
 from loopx.control_plane.turn_driver.codex_agent_session import CodexAgentSession
 from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session, load_codex_cli_session
 from loopx.hosts.codex_checkpoint import admit_native_checkpoint_session, native_session_checkpoint
@@ -165,13 +170,35 @@ def test_full_restore_preserves_canonical_work_and_requires_exact_binding_cas(re
         def fork(*args, **kwargs):
             c["home"].mkdir()
             (c["home"] / "config.toml").write_bytes(c["config"].read_bytes())
-            return {"session_id": "verified-fork", "model_calls": 0}
+            return {
+                "session_id": "verified-fork", "model_calls": 0,
+                **({"history_verified": True, "visible_history_sha256": "b" * 64} if c["provider"] == "file" else {}),
+            }
         monkeypatch.setattr("loopx.hosts.codex_checkpoint.fork_native_checkpoint", fork)
     admitted = admit_native_checkpoint_session(c["env"], c["point"], c["sealed"]["sha256"], c["config"],
         sandbox="read-only", timeout=60, restore_loopx_state=True)
     assert admitted["session_binding_admitted"] and admitted["model_calls"] == 0
     binding = load_codex_cli_session(c["runtime"], lineage=c["wake"].lineage, session_scope="agent")
     assert binding["session_id"] != c["source_session"] and binding.get("goal_ref") == c["wake"].goal_ref
+    def read_fork():
+        return read_verified_checkpoint_fork(c["runtime"], registry_path=c["registry"], goal_id="research")
+
+    evidence = read_fork()
+    if admitted.get("history_verified") is True:
+        assert evidence is not None
+        assert evidence["history_sha256"] == admitted["visible_history_sha256"] == binding["checkpoint_fork_history_sha256"]
+        assert evidence["checkpoint_sha256"] == c["sealed"]["sha256"]
+        _assert_fork_http_readback(c, evidence)
+        # The compact projection cannot assert a different history than the binding.
+        index = c["runtime"] / "goals/research/turn-sessions/checkpoint_fork.json"
+        raw = index.read_bytes()
+        index.write_text(json.dumps({**json.loads(raw), "history_sha256": "e" * 64}))
+        try:
+            assert read_fork() is None
+        finally:
+            index.write_bytes(raw)
+    else:
+        assert evidence is None
     assert research_context(c["env"], deadline=time.time() + 60) == before
     lease = c["cli"]("task-lease", "inspect", "--goal-id", "research", "--todo-id", c["todo"])["lease"]
     assert lease["version"] == c["lease"]["version"] and lease["expires_at"] == c["lease"]["expires_at"]
@@ -188,6 +215,35 @@ def test_full_restore_preserves_canonical_work_and_requires_exact_binding_cas(re
     assert guard["selected_todo"]["todo_id"] == c["todo"]
     assert guard["interaction_contract"]["agent_channel"]["must_attempt"] is True
     assert len(c["calls"]) == (1 if c["real_host"] else 0)
+
+
+def _assert_fork_http_readback(case, evidence):
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.registry_path = case["registry"]
+        server.runtime_root_override = None
+        server.runtime_root = case["runtime"]
+        server.verbose = False
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def read_view(view, *, goal_id="research", **fields):
+            query = urlencode({"goal_id": goal_id, "view": view, **fields})
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/chat/explore-results?{query}", timeout=5) as response:
+                return json.load(response)
+
+        try:
+            receipt_sha256 = evidence["receipt_sha256"]
+            assert read_view("recent-evidence")["checkpoint_fork_sha256"] == receipt_sha256
+            assert read_view("fork-evidence", receipt_sha256=receipt_sha256)["fork"] == evidence
+            assert set(evidence) == {"goal_id", "receipt_sha256", "checkpoint_sha256", "history_sha256"}
+            with pytest.raises(HTTPError) as exc:
+                read_view("fork-evidence", receipt_sha256="0" * 64)
+            assert exc.value.code == 404
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
 
 
 @pytest.mark.parametrize("release_source_lease", [True])

@@ -91,6 +91,7 @@ from .journal_store import (
     LOOPX_TURN_JOURNAL_SCHEMA_VERSION,
     journal_committed_effect_id as _journal_committed_effect_id,
     load_turn_journal as _load_journal,
+    prepare_host_fold_observer,
     record_host_attempt_runtime,
     record_host_attempt_usage,
     turn_journal_path,
@@ -798,6 +799,7 @@ def _host_result_stage(
     )
     stored_session_digest = None
     candidate = None
+    fold_box: list[dict[str, str] | None] = [None]
     checked_role_receipt: tuple[dict[str, Any], dict[str, Any]] | None = None
     if "typed_result" not in completed_phases:
         journal.pop("host_session_candidate", None)
@@ -849,6 +851,7 @@ def _host_result_stage(
                 "reason": "; ".join(validation["errors"]),
             })
 
+        fold_box, result_finalizer = prepare_host_fold_observer(journal, request, finalize_request)
         try:
             with observe_goal_execution(
                 usage_runtime_root or project,
@@ -859,7 +862,7 @@ def _host_result_stage(
                     _run_host_runner(
                         request,
                         runner=host_runner,
-                        finalize_request=finalize_request,
+                        finalize_request=result_finalizer,
                         **({
                             "record_role_observation": record_role_observation,
                             "role_receipt_remediation": role_receipt_remediation,
@@ -872,7 +875,7 @@ def _host_result_stage(
                         project=project,
                         timeout_seconds=timeout_seconds,
                         launch_guard=host_launch_guard,
-                        finalize_request=finalize_request,
+                        finalize_request=result_finalizer,
                         **({"capture_dispatch": capture_stdin} if capture_dispatch is not None else {}),
                     )
                 )
@@ -1021,6 +1024,8 @@ def _host_result_stage(
     )
     if candidate is not None:
         journal["host_session_candidate"] = candidate
+    if fold_box[0] is not None:
+        journal["semantic_unit_fold_application"] = fold_box[0]
     persist_journal(journal)
     return normalized, completed_phases, None
 
