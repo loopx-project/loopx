@@ -4,7 +4,7 @@
 - **Delivery maturity:** Partial. Source-built Core and matching companions support tested local journeys. M3 public split delivery remains open.
 - **Authors / owners:** LoopX maintainers
 - **Created:** 2026-09-26
-- **Last normative revision:** 2026-12-11
+- **Last normative revision:** 2026-12-19
 - **Implementation baseline:** packaging inventory `2f3d13ae9`; runtime composition audit `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`
 - **Related contracts:** [TypeScript Control-Plane Migration v0](typescript-control-plane-migration-v0.md), [Extensions reference](../../reference/extensions.md), [Capability catalog](../../../loopx/capabilities/README.md), [Overall Roadmap v0](loopx-overall-roadmap-v0.md) (S2, S8, S12), [import-boundary tests](../../../tests/architecture/test_control_plane_import_boundaries.py)
 - **Tracking issue:** [#5072](https://github.com/loopx-project/loopx/issues/5072)
@@ -866,16 +866,16 @@ output. Live, performance and promotion evidence are reported separately.
 
 | Id / claim | Test or evidence | Required result | Boundary |
 | --- | --- | --- | --- |
-| V1 / demand loading | Import/process/network tracing for import, help, listing, unknown command and a selected route, under both presets | Only declared dependency closure; no optional activation | Does not prove execution performance |
+| V1 / demand loading | Import/process/network tracing for import, help, listing, unknown command and a selected route, under both presets | Only declared dependency closure; no optional activation. In a fresh process, listing reads capability metadata and leaves unselected optional execution modules unloaded | Does not prove execution performance |
 | V2 / authority parity | Characterization and negative tests for requirements, stale claims, stop, budget, replay and settlement | Identical legal/illegal transitions in both presets, exactly one settlement | No authority bypass in minimal |
-| V3 / CLI compatibility | Differential supported-command corpus, including fallback and missing Node/provider cases | Stable parsing, output contract, exit codes and actionable failures | Unmigrated routes are explicitly listed |
+| V3 / CLI compatibility | Differential supported-command corpus, including fallback and missing Node/provider cases | Stable parsing, output contract, exit codes and actionable failures. Check each affected advertised command against the parser in that installation, including when its provider is ready | Unmigrated routes are explicitly listed |
 | V4 / managed minimal | One real managed task, injected interruption, restart, evidence validation and result readback | Same identity and reconciled effects; no duplicate dispatch of confirmed work or settlement; recovery costs recorded; accepted result reachable | One qualified host is enough initially; mock-only execution is insufficient |
 | V5 / context continuity | Initial context, unchanged continuation, source revision, compaction and lost-ACK cases | Complete required context or explicit recovery; stale context rejected | Token reduction measured separately |
 | V6 / standard journey | Original App/IM request, correction/pause, resume, completion and return | One execution owner; visible accepted result and costs; no silent destination change | Each frontend/provider qualifies separately |
 | V7 / research and peers | Useful initial result followed by evidence-backed improvement; peer result return and adoption after owner recovery | New outcome or justified decision revision with attributable evidence | More time, peers or prose alone cannot pass |
 | V8 / benchmark fidelity | Frozen matched runs, native/passive/governed boundaries, memory isolation and full cost ledger | Native semantics intact; C0–C4 evidence follows the research/diagnostics owners | No score or causal benefit is claimed by this RFC |
 | V9 / physical effects | Simulator/fault injection, then explicitly authorized provider-specific live qualification | Lost ACK reconciled, duplicate actuation prevented where guaranteed, device stop independently confirmed | No universal exactly-once or emergency-stop guarantee |
-| V10 / overhead | Repeated paired cold-process and warm-path measurements on a named environment | Report median/p95, RSS, modules, file I/O, Node startup/IPC, bytes and model tokens; no durability regression | R0 sets numeric budgets; no paid task run required for CLI baselines |
+| V10 / overhead | Repeated paired cold-process and warm-path measurements on a named environment | Report median/p95, RSS, modules, file I/O, Node startup/IPC, bytes and model tokens; no durability regression | R0 sets numeric budgets; no paid task run required for CLI baselines. For a migrated projection, use the [transaction call counts](typescript-control-plane-migration-v0.md#5-payoff-phase-pr-contract) |
 
 Candidate local-development targets are import below 50 ms, top-level help below
 100 ms and selected command help below 200 ms at p95. They are D6 proposals,
@@ -1035,7 +1035,7 @@ diaries in this RFC.
 2. **Flat Chat and host modules.** M1/M2 move remaining callers together under
    I3. Lower the [current budget](../../../tests/architecture/top_level_module_budget.json)
    in the same PR by the net reduction in counted modules. Measure the installed wheel
-   separately when claiming a smaller distribution.
+   separately when claiming a smaller distribution. Resolve moves against the callers on current main. If main retired a host, migrate the surviving callers and keep its adapter out of the wheel.
 3. **Example and smoke retirement.** [#8883](https://github.com/loopx-project/loopx/pull/8883)
    removed unused examples and [#9073](https://github.com/loopx-project/loopx/pull/9073)
    retired duplicate checks. Before deleting a remaining smoke, identify its

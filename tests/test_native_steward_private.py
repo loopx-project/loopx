@@ -2,6 +2,7 @@
 
 Synthetic transport/model fixtures never certify phone or real-model acceptance.
 """
+from functools import cache
 import json
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 from test_lark_private_conversations import connect
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService, ProtectedActionGate
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.chat.manager_context import collect_manager_turn_context, manager_turn_context
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.store import ChatSessionStore
@@ -21,28 +23,21 @@ from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.extensions.lark.conversation_identity import identity_ref
 
 
-@pytest.fixture
-def steward(tmp_path):
-    workspace = tmp_path / "fresh-workspace"
-    workspace.mkdir()
-    contexts = ChatProjectContexts([workspace])
-    store = ChatSessionStore(tmp_path / "runtime")
-    capture, fake = tmp_path / "requests.jsonl", tmp_path / "codex"
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-steward-private-runtime"):
+        yield
+
+
+@cache
+def _fake_steward_codex_template() -> str:
     source = runpy.run_path(str(Path(__file__).parents[1] / "examples/loopx-chat-runtime-smoke.py"))["FAKE_CODEX"]
-    source = source.replace('    method = request.get("method")',
-        f'    with open({str(capture)!r}, "a") as output:\n        output.write(json.dumps(request) + "\\n")\n'
-        '    method = request.get("method")')
-    fake.write_text(source)
-    fake.chmod(0o700)
-    runtime = ChatRuntimeController(store=store, codex_bin=str(fake), project_contexts=contexts,
-                                    registry_path=tmp_path / "registry.json")
-    runtime.registry_path.write_text(json.dumps({"schema_version": "0.1", "runtime_root": str(store.root.parent), "goals": []}))
-    (workspace / ".git").mkdir()
-    source = fake.read_text().replace('active_turn = None', 'active_turn = None\nnative_goal = None', 1)
+    source = source.replace('active_turn = None', 'active_turn = None\nnative_goal = None', 1)
     begin = source.index('    elif method in {"thread/goal/set", "thread/goal/get"}:')
     end = source.index('    elif method == "turn/start":', begin)
     source = source[:begin] + source[end:]
-    source = source.replace('    elif method == "turn/start":', '''    elif method == "thread/goal/get":
+    return source.replace('    elif method == "turn/start":', '''    elif method == "thread/goal/get":
         result = {"goal": native_goal}
     elif method == "thread/goal/set":
         native_goal = {**(native_goal or {}), "threadId": "durable-thread", "tokensUsed": 120, "timeUsedSeconds": 1, **request["params"]}
@@ -60,7 +55,24 @@ def steward(tmp_path):
             print(json.dumps({"method": "turn/completed", "params": {"threadId": "durable-thread", "turn": {"id": turn, "status": "completed"}}}), flush=True)
         continue
     elif method == "turn/start":''')
+
+
+@pytest.fixture
+def steward(tmp_path):
+    workspace = tmp_path / "fresh-workspace"
+    workspace.mkdir()
+    contexts = ChatProjectContexts([workspace])
+    store = ChatSessionStore(tmp_path / "runtime")
+    capture, fake = tmp_path / "requests.jsonl", tmp_path / "codex"
+    source = _fake_steward_codex_template().replace('    method = request.get("method")',
+        f'    with open({str(capture)!r}, "a") as output:\n        output.write(json.dumps(request) + "\\n")\n'
+        '    method = request.get("method")')
     fake.write_text(source)
+    fake.chmod(0o700)
+    runtime = ChatRuntimeController(store=store, codex_bin=str(fake), project_contexts=contexts,
+                                    registry_path=tmp_path / "registry.json")
+    runtime.registry_path.write_text(json.dumps({"schema_version": "0.1", "runtime_root": str(store.root.parent), "goals": []}))
+    (workspace / ".git").mkdir()
     store, runtime, provider, transport = connect((store, runtime, contexts, None, capture, fake, workspace))
     ref = contexts.available()[0]["project_ref"]
     binding = transport.bindings.configure(transport_ref="steward-app", project_ref=ref,

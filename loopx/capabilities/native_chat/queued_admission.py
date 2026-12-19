@@ -177,7 +177,7 @@ def steer_queued_turn(
         active = controller.store.load_turn(session_id, str(session.get("active_turn_id") or "")) if session.get("active_turn_id") else None
 
         images, fingerprints = [], []
-        if local_web and turn.get("attachments") and supports_steering_images(session):
+        if local_web and turn.get("attachments") and supports_steering_images(session, controller):
             try:
                 images, fingerprints = steering_images(turn["attachments"])
             except ValueError:

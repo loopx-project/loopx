@@ -408,7 +408,7 @@ def execute_steward_turn(
     from .managed_goal_continuation import current_advancement_choice
     from .managed_inbox_read import ManagedInbox, managed_inbox_read
     from ...control_plane.turn_driver.host_candidate import build_result, extract_turn_authority
-    from .antigravity_adapter import ANTIGRAVITY_IDLE_TIMEOUT_SEC, AntigravityAdapter
+    from .antigravity_adapter import AntigravityAdapter
     from .codex_adapter import CodexAppServerAdapter, CodexNetworkTaskGuard
     from .steward_managed_mode import ManagedSessionTurn, ManagedTaskValidationUnavailable
     from .steward_commands import native_goal_source
@@ -971,11 +971,7 @@ def execute_steward_turn(
                             invocation_sink,
                             isolated_cascade=True,
                             raw_prompt=True,
-                            idle_timeout_sec=(
-                                adapter.idle_timeout_sec
-                                if adapter.idle_timeout_sec is not None
-                                else ANTIGRAVITY_IDLE_TIMEOUT_SEC
-                            ),
+                            idle_timeout_sec=adapter.idle_timeout_sec,
                         )
                     )
                 else:

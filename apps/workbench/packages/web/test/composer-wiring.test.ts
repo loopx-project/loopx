@@ -57,3 +57,16 @@ test('the phone keeps the unfocused pill whole and the viewport is followed on w
   assert.match(surface, /\.composer-slot::after \{\n  display: none !important;\n\}/, 'no gradient layer under the box on a phone');
   assert.match(surface, /@media \(max-height: 580px\) \{[\s\S]*\.loop-starter-card \{\n    height: 36px;/, 'a short viewport tightens the new-loop page');
 });
+
+test('task dispatch is an explicit composer mode, not the ordinary send path', () => {
+  assert.match(composerBlock, /dispatchMode=\{dispatchComposer && binding/, 'the plus menu receives Goal-scoped dispatch capability');
+  assert.match(composerBlock, /: composerSendKind === 'dispatch' \? dispatchSend : send\}/, 'only active dispatch sends create a Todo and managed task turn');
+  assert.match(composerBlock, /onSend=\{composerSendKind === 'controller'[\s\S]{0,1400}: composerSendKind === 'voice'[\s\S]{0,500}: composerSendKind === 'dispatch'/,
+    'controller, voice, dispatch and ordinary sends share one explicit route priority');
+  assert.match(app, /dispatchInlineTask\(\{ token, binding, text, signal: abort\.signal \}\)/, 'App uses the typed inline dispatch owner');
+  assert.match(app, /setDispatchReceipt\(\{ todoId: result\.todoId, target: result\.target \}\)/, 'the created Todo and its conversation are read back in the composer banner');
+  assert.match(app, /data-testid="dispatch-receipt-open"[\s\S]{0,240}openGoalDetailReader\(dispatchReceipt\.target\.goalId, 'conversations', \{ original: dispatchReceipt\.target \}\)/,
+    'the receipt opens the member conversation the task was submitted to');
+  assert.match(composerBlock, /onStewardDispatch=\{dispatchComposer && binding/, 'Goal conversations can hand the current draft to the steward');
+  assert.match(composerBlock, /openGoalDetailReader\(binding\.goalId, 'steward', \{ stewardDraft: \{ hostId, threadId: selected\?\.id, text \} \}\)/, 'steward dispatch reuses the existing Goal steward draft route');
+});

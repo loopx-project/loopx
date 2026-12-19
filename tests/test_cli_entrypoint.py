@@ -1873,6 +1873,11 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
     assert ("loopx preset list" in paths) is ready
 
     for argv, detail in [
+        (["--bad-global", "performance-diagnosis", "inspect", "--profile-json", "missing"], "--bad-global"),
+        (["--format=json", "--bad-global", "version"], "--bad-global"),
+        (["-", "version"], "invalid choice"),
+        (["-1", "version"], "invalid choice"),
+        (["--format", "yaml", "--bad-global", "version"], "invalid choice"),
         (["--registry"], "expected one argument"),
         (["performance-diagnosis", "unknown"], "invalid choice"),
         (["performance-diagnosis", "inspect"], "--profile-json"),
@@ -1883,6 +1888,7 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
         assert invalid.value.code == 2
         error = capsys.readouterr().err
         assert detail in error and "unavailable in the standalone core" not in error
+        assert "choose from )" not in error
         if argv == ["--registry"]:
             assert "{}" not in error
             assert "COMMAND" in error.upper()

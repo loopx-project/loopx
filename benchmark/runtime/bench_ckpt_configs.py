@@ -48,7 +48,7 @@ DEFAULT_FAULT_ONLY_STOP_POLICY: dict[str, Any] = {
     "abort_on_plateau": False,
     "abort_on_dead_end": False,
     "abort_on_no_score_gain_window": False,
-    "process_hang_seconds": 1800,
+    "process_hang_seconds": None,
     "max_consecutive_scorer_crashes": 3,
     "stale_blocker_coma_turns": 5,
     "preserve_recoverable_state_on_fault": True,

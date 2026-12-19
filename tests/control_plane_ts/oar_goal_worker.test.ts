@@ -13,6 +13,8 @@ import {
   createGoalWorkerStateStore,
   createGoalQuotaProbe,
   createLoopbackQuotaProbe,
+  DEFAULT_MAX_DURATION_MS,
+  DEFAULT_TURN_TIMEOUT_MS,
   GoalWorkerLeaseLostError,
   isGoalTerminalNoFollowup,
   parseOarGoalWorkerArgs,
@@ -1911,4 +1913,51 @@ test("runOarGoalWorker handles external termination signal by closing session an
   const takeover = await realRefreshStore.acquireLease("goal-sigterm-during-lease-refresh", "takeover-owner");
   assert.equal(takeover.acquired, true, "lease must be released immediately after stop during lease refresh");
   await realRefreshStore.releaseLease("goal-sigterm-during-lease-refresh", "takeover-owner");
+});
+
+test("runOarGoalWorker imposes no implicit per-turn or wall-clock duration timeout by default", async (t) => {
+  assert.equal(DEFAULT_TURN_TIMEOUT_MS, null);
+  assert.equal(DEFAULT_MAX_DURATION_MS, null);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "oar-goal-no-default-timeout-"));
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), "oar-goal-no-default-timeout-state-"));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const baseHub = new OarSessionHub({
+    runtimeResolver: async () =>
+      scriptedRuntime({
+        turn: async (turn) => {
+          turn.say("Completed long turn without timeout");
+        },
+      }),
+  });
+  t.after(async () => {
+    await baseHub.disposeAll();
+  });
+
+  const seenTimeouts: Array<number | undefined> = [];
+  const origSendPrompt = baseHub.sendPrompt.bind(baseHub);
+  baseHub.sendPrompt = async (params) => {
+    seenTimeouts.push(params.timeoutMs);
+    return origSendPrompt(params);
+  };
+
+  let cycle = 0;
+  const result = await runOarGoalWorker({
+    hub: baseHub,
+    runtimeId: "scripted",
+    goalId: "goal-unbounded-default",
+    directory: dir,
+    taskBody: "Long multi-hour coding slice",
+    stateDir,
+    quotaProbe: async () => {
+      cycle += 1;
+      return cycle === 1 ? runNowDecision() : terminalDecision();
+    },
+  });
+
+  assert.equal(result.kind, "completed");
+  assert.deepEqual(seenTimeouts, [undefined]);
 });

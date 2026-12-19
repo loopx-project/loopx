@@ -597,8 +597,8 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
         assert turns_seen[1]["isolated_cascade"] is True
         assert turns_seen[0]["raw_prompt"] is True
         assert turns_seen[1]["raw_prompt"] is True
-        assert turns_seen[0]["idle_timeout_sec"] == 300.0
-        assert turns_seen[1]["idle_timeout_sec"] == 300.0
+        assert turns_seen[0]["idle_timeout_sec"] is None
+        assert turns_seen[1]["idle_timeout_sec"] is None
         assert capture.read_bytes() == before_codex
         assert transport.steward_reports.reconcile() == 1
         assert reports.health(owner)["publication_verified"]

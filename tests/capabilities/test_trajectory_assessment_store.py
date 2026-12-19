@@ -121,11 +121,13 @@ def test_scope_discovery_execute_read_citation_and_changed_source_history(pack):
     scope, operation, registered, _, sources, provider = pack
     listing = discover(**scope)
     assert listing["default_pack_id"] == registered["pack_id"]
+    assert listing["packs"][0]["owner_goal_id"] == "research-owner"
     assert (
         listing["packs"][0]["scope"]["goal_id"] == "solver"
     )  # never relabel owner as analyzed solver
     assert "sources" not in listing["packs"][0]
     before = inspect_pack(**scope)
+    assert before["owner_goal_id"] == "research-owner" and before["scope"]["goal_id"] == "solver"
     assert before["job"] is None and before["result"] is None
     assert not list(
         (scope["runtime_root"] / "benchmark" / "trajectory-assessments").glob(

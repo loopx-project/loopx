@@ -20,9 +20,16 @@ from loopx.control_plane.todos.list_readback import list_goal_todos
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_monitor import edit_local_watch, local_watch_row
 from test_native_steward_private import finish, steward as steward_fixture
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "steward-generic-monitor-todo-runtime"):
+        yield
 
 
 def _register_peer_goal(runtime, workspace: Path, goal_id: str = "peer-project", agent_id: str = "peer-builder") -> None:
@@ -109,7 +116,6 @@ def _enable_monitor(monitor, binding, enable_plan):
 def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     steward, tmp_path, monkeypatch, pause_before_delivery,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, workspace = steward
     _register_peer_goal(runtime, workspace, goal_id="peer-project", agent_id="peer-builder")
     sid, managed = original(steward)
@@ -367,7 +373,6 @@ def _exact_head_approval():
 def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos(
     steward, tmp_path, monkeypatch,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -617,7 +622,6 @@ def _failed_validation(*, result_kind, receipt):
 def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retry_unwedges_once(
     steward, tmp_path, monkeypatch, replan_committed,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -883,7 +887,6 @@ def test_resolve_advancement_turn_id_handles_selection_deferral_and_precommit_re
 def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_followup(
     steward, tmp_path, monkeypatch,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -1089,7 +1092,6 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
     from test_chat_manager_model_adoption import configure
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -1371,7 +1373,6 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     steward, tmp_path, monkeypatch, conflict_at,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -1648,7 +1649,6 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
 def test_signal_monitor_followup_rebinds_model_context_after_new_authorized_goal_without_user_message(
     steward, tmp_path, monkeypatch,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")

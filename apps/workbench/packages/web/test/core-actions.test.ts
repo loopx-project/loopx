@@ -959,3 +959,16 @@ test('rename validates before transport, retries stale once with a fresh preview
     assert.equal(attempts, 2);
   } finally { globalThis.fetch = saved; }
 });
+
+test('todo.create action receipts expose task session and turn identity without losing turn readback', () => {
+  const proposal = parseCoreActionProposal(rawProposal('todo.create', {
+    status: 'applied',
+    receipt: {
+      outcome: 'task_execution_started',
+      resource_ids: { goal_id: 'goal-1', todo_id: 'todo-1', session_id: 'task-session-1', turn_id: 'turn-resource-1' },
+    },
+  }), { turn_id: 'turn-1', status: 'queued' });
+  assert.equal(proposal.receiptOutcome, 'task_execution_started');
+  assert.deepEqual(proposal.taskExecution, { todoId: 'todo-1', sessionId: 'task-session-1', turnId: 'turn-1' });
+  assert.equal(proposal.turnStatus, 'queued');
+});
