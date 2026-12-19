@@ -53,4 +53,13 @@ theorem moved_journal_retains_admission (route : JournalRoute) (identity : Nat)
     canPrepare route writable retainedLegacy (some identity) (some identity) false =
       storageAvailable route writable retainedLegacy := by simp [canPrepare]
 
+
+#print axioms historical_journal_is_excluded
+#print axioms configured_journal_is_excluded
+#print axioms read_only_default_blocks_preparation
+#print axioms writable_configured_journal_permits_new_preparation
+#print axioms retained_evidence_blocks_route_switch
+#print axioms preview_writes_no_proposal
+#print axioms empty_replacement_blocks_reenrollment
+#print axioms moved_journal_retains_admission
 end OperationDeliveryJournalRoute

@@ -62,4 +62,10 @@ theorem retry_requires_verified_absence (ref : Ref) (readable authorized : Bool)
   cases readable <;> cases authorized <;> cases business <;> cases receipt <;>
     simp [recover] at * <;> split at allowed <;> contradiction
 
+
+#print axioms receipt_alone_holds
+#print axioms other_turn_holds
+#print axioms other_reference_holds
+#print axioms legacy_ref_repairs_without_another_effect
+#print axioms retry_requires_verified_absence
 end TurnSettlementEvidence

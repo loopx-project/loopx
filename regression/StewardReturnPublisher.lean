@@ -52,4 +52,12 @@ theorem original_app_can_confirm (publisher : Publisher) :
     canConfirm (some publisher) (some publisher) (some (.app publisher.app)) false := by
   exact ⟨publisher, publisher, rfl, rfl, rfl, fun _ h => h, rfl, rfl⟩
 
+
+#print axioms missing_original_cannot_confirm
+#print axioms changed_app_cannot_confirm
+#print axioms changed_known_bot_cannot_confirm
+#print axioms unrelated_app_cannot_confirm
+#print axioms unrecorded_alias_cannot_confirm
+#print axioms deleted_cannot_confirm
+#print axioms original_app_can_confirm
 end StewardReturnPublisher

@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0: `lean -DwarningAsError=true regression/StewardReviewLinkPagination.lean`.
+Run with Lean 4.36.0: `lean -DwarningAsError=true regression/StewardReviewLinkPagination.lean`.
 
 Each page represents one attempted REST request after response validation.
 An unavailable or unverified response stops the scan and cannot prove

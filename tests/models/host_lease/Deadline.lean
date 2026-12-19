@@ -28,7 +28,7 @@ theorem effective_time_includes_elapsed (priorWall wall elapsed : Int) :
 
 theorem unchanged_version_cannot_extend (version : Nat) (currentExpiry newExpiry : Int) :
     proofDeadline version version currentExpiry newExpiry ≤ currentExpiry := by
-  simp only [proofDeadline, Nat.lt_irrefl, if_false]
+  simp only [proofDeadline, Nat.lt_irrefl, ite_false]
   exact Int.min_le_left _ _
 
 theorem new_proof_cannot_revive_elapsed_deadline (priorWall wall elapsed currentExpiry newExpiry : Int)

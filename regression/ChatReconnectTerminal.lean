@@ -59,4 +59,13 @@ theorem missing_step_evidence (cursor seq answer : Nat) (valid : 0 < cursor) :
     ((finish ⟨cursor, none⟩ cursor seq ⟨answer, none⟩ (some cursor)).final.bind Final.step) = none := by
   simp [finish, valid]
 
+
+#print axioms pending_with_diagnostic_tail
+#print axioms suffix_reader_keeps_cursor
+#print axioms duplicate_or_late_progress
+#print axioms terminal_absorbs_frames
+#print axioms expired_cursor_recovers
+#print axioms unrelated_reset_cannot_rewind
+#print axioms stale_echo_after_progress
+#print axioms missing_step_evidence
 end ChatReconnectTerminal

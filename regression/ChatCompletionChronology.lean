@@ -1,7 +1,7 @@
 import Std
 
 /-
-Run with Lean 4.22.0 using
+Run with Lean 4.36.0 using
 `lean -DwarningAsError=true regression/ChatCompletionChronology.lean`.
 
 `instant` is the parsed UTC microsecond. The model uses the relative lexical
@@ -31,7 +31,7 @@ def historyOrder (rows : List Row) : List Row :=
 
 theorem history_is_ordered (rows : List Row) :
     (historyOrder rows).Pairwise (fun a b => beforeOrAt a b = true) := by
-  apply List.sorted_mergeSort
+  apply List.pairwise_mergeSort
   · rintro ⟨a, ar, ap⟩ ⟨b, br, bp⟩ ⟨c, cr, cp⟩ hab hbc
     cases a <;> cases b <;> cases c <;> simp [beforeOrAt] at * <;> omega
   · rintro ⟨a, ar, ap⟩ ⟨b, br, bp⟩
