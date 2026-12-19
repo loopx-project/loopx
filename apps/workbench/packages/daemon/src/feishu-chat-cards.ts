@@ -675,13 +675,11 @@ function degradeBodyKeepingActions(
       return { card: candidate, tier: INTERACTIVE_BODY_CAPS[i] >= 800 ? 2 : 3 };
     }
   }
-  // Extreme inputs: halve the single body block until the byte budget holds. Buttons never move.
+  // Extreme inputs: halve the single body block until the budget holds, then emit the
+  // smallest body that fits — never a known-too-big card. Buttons never move.
   let maxChars = INTERACTIVE_BODY_CAPS[INTERACTIVE_BODY_CAPS.length - 1];
-  for (let guard = 0; guard < 32; guard += 1) {
-    const candidate = build(maxChars);
-    if (fitsFeishuCardBudget(candidate)) return { card: candidate, tier: 3 };
-    if (maxChars <= 16) break;
-    maxChars = Math.max(16, Math.floor(maxChars / 2));
+  for (; maxChars > 0; maxChars = Math.max(0, Math.floor(maxChars / 2))) {
+    if (fitsFeishuCardBudget(build(maxChars))) return { card: build(maxChars), tier: 3 };
   }
   return { card: build(16), tier: 3 };
 }
@@ -955,16 +953,22 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
   // A tool title can be the command itself, so it gets the same masking as the command summary.
   const actionTitle = maskToolText(oneLine(input.title || '待确认操作'), 140);
   const summary = redactToolParams(input.toolCall);
+  // The command summary lives in the shrinkable body (not pinned lead elements) so degradation
+  // shrinks the real copy instead of duplicating it. Long summaries fold behind a panel in the
+  // full card so the approval buttons stay above the fold.
+  const bodyText = summary && oneLine(summary) !== actionTitle
+    ? (summary.length > 400
+        ? '查看命令与参数详情：\n```\n' + summary.replace(/```/g, "'''") + '\n```'
+        : '```\n' + summary.replace(/```/g, "'''") + '\n```')
+    : '';
   const leadElements: Array<Record<string, unknown>> = [
     mdElement(`**请求操作**：${actionTitle}`),
   ];
-  if (summary && oneLine(summary) !== actionTitle) {
-    const safeFence = summary.replace(/```/g, "'''");
-    const codeBlock = mdElement(`\`\`\`\n${safeFence}\n\`\`\``);
-    if ([...summary].length > 400) {
-      leadElements.push(collapsiblePanel('查看命令与参数详情', [codeBlock], false));
+  if (bodyText) {
+    if (summary.length > 400) {
+      leadElements.push(collapsiblePanel('查看命令与参数详情', [mdElement(bodyText)], false));
     } else {
-      leadElements.push(codeBlock);
+      leadElements.push(mdElement(bodyText));
     }
   }
 
@@ -1000,15 +1004,15 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
     return finalizeCard(card, approvalFallbackLines(input, actionTitle, summary, optionGuide, url), 0);
   }
 
-  // Degraded card when a huge command summary overflows 28 KB: the body shrinks through
-  // single-Markdown blocks while every approval button (and its exact optionId) survives.
+  // Degraded card when a huge command summary overflows 28 KB: the summary body shrinks
+  // through single-Markdown blocks while every approval button (and its exact optionId) survives.
   const { card: degraded, tier } = degradeBodyKeepingActions(
     title,
     'action',
     '待审批',
     `等你批准：${actionTitle}`,
     leadElements,
-    summary || actionTitle,
+    bodyText || actionTitle,
     actionElements,
   );
   return finalizeCard(degraded, approvalFallbackLines(input, actionTitle, summary, optionGuide, url), tier);
@@ -1110,6 +1114,9 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   // Degradable body: the plan table / long question text.
   let bodyElements: Array<Record<string, unknown>> = [];
   let bodyFallbackText = '';
+  // Question prompts (form branch) rendered inside the form so they survive compaction.
+  let questionLines: string[] = [];
+  const isForm = !single && normalized.length > 0 && normalized.length <= 6;
   const singleQuestionMd = single && !single.multiple && single.options.length > 0 && single.options.length <= 4
     ? `**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`
     : null;
@@ -1158,56 +1165,66 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
       });
     }
   } else if (normalized.length > 0 && normalized.length <= 6) {
-    const formElements: Array<Record<string, unknown>> = [];
-    normalized.forEach((q, qIdx) => {
-      if (qIdx > 0) formElements.push(hrElement());
+    // Form branch: one card with a select/input + submit button per question.
+    // Question prompts live INSIDE the form (next to their select control); the option
+    // echo lines are redundant with select_static and only exist in the shrinkable
+    // plain-text fallback. Select/input controls, submit and cancel buttons and exact
+    // callback values are never dropped by any budget fallback.
+    questionLines = normalized.map((q, qIdx) => {
       const prefix = normalized.length > 1 ? `${qIdx + 1}. ` : '';
-      const qLines = [`**${prefix}${clipRunes(oneLine(maskFeishuEmails(q.question)), 240)}**`];
-      q.options.forEach((opt, optIdx) => {
-        const desc = opt.description ? ` — ${clipRunes(oneLine(maskFeishuEmails(opt.description)), 80)}` : '';
-        qLines.push(`  ${optIdx + 1}) ${clipRunes(oneLine(maskFeishuEmails(opt.label)), 60)}${desc}`);
-      });
-      formElements.push(mdElement(qLines.join('\n')));
-      bodyFallbackText += qLines.join('\n') + '\n';
+      return `**${prefix}${clipRunes(oneLine(maskFeishuEmails(q.question)), 240)}**`;
+    });
 
+    const formBodyElements = normalized.map((q, qIdx) => {
+      const els: Array<Record<string, unknown>> = [];
+      els.push(mdElement(questionLines[qIdx] ?? ''));
       if (q.options.length > 0) {
-        formElements.push({
+        els.push({
           tag: q.multiple ? 'multi_select_static' : 'select_static',
           name: `q_${qIdx}`,
           placeholder: { tag: 'plain_text', content: q.multiple ? '选择一项或多项' : '请选择一项' },
           width: 'fill',
-          options: q.options.slice(0, 20).map(opt => ({
+          options: q.options.map(opt => ({
             text: { tag: 'plain_text', content: clipRunes(oneLine(maskFeishuEmails(opt.label)), 60) },
             value: opt.value,
           })),
         });
       }
       if (q.freeText || q.customFieldId || q.options.length === 0) {
-        formElements.push({
+        els.push({
           tag: 'input',
           name: `c_${qIdx}`,
           placeholder: { tag: 'plain_text', content: q.options.length > 0 ? '或填写自定义回答（可选）' : '请输入回答…' },
           width: 'fill',
         });
       }
-    });
-    formElements.push({
-      tag: 'button',
-      name: 'submit_form',
-      text: { tag: 'plain_text', content: '提交回答' },
-      type: 'primary_filled',
-      size: 'small',
-      form_action_type: 'submit',
-      value: { a: 'input_form', id: input.inputId },
-    });
+      return els;
+    }).flat();
+
     actionElements.push({
       tag: 'form',
       name: `input_form_${input.inputId.slice(0, 8)}`,
       vertical_spacing: '8px',
-      elements: formElements,
+      elements: [...formBodyElements, {
+        tag: 'button',
+        name: 'submit_form',
+        text: { tag: 'plain_text', content: '提交回答' },
+        type: 'primary_filled',
+        size: 'small',
+        form_action_type: 'submit',
+        value: { a: 'input_form', id: input.inputId },
+      }],
     });
   } else {
-    bodyElements.push(mdElement(`共有 ${normalized.length} 个待回答问题，请前往 LoopX 网页端完成提交。`));
+    // More than 6 questions: the card cannot host a form for them all, so it lists the
+    // questions and points at LoopX. The list is shrinkable body text, not an action surface.
+    bodyElements.push(mdElement(
+      `共有 ${normalized.length} 个待回答问题，请前往 LoopX 网页端完成提交。\n\n` +
+      normalized.map((q, qIdx) => {
+        const prefix = `${qIdx + 1}. `;
+        return `**${prefix}${clipRunes(oneLine(maskFeishuEmails(q.question)), 240)}**`;
+      }).join('\n'),
+    ));
     bodyFallbackText = `共有 ${normalized.length} 个待回答问题，请前往 LoopX 网页端完成提交。\n`;
   }
 
@@ -1231,6 +1248,7 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   }
 
   // Full card attempt: plan (or question) body with native table adaptation + all actions.
+  // P1-1: the plan table AND the question prompt / >6-question web notice both render.
   const planText = isPlan && input.plan?.trim() ? maskFeishuEmails(input.plan.trim()) : '';
   let fullBodyText = '';
   if (isPlan && planText) {
@@ -1247,7 +1265,10 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
       ...(hint ? [noteElement(hint)] : []),
     ], { tag: '待回答', summary });
 
-  const fullCard = buildCard(isPlan && planText ? renderMarkdownElements(clipMarkdownSafe(planText, 3_000, '\n…（计划已截断）')) : bodyElements);
+  const fullCardBody: Array<Record<string, unknown>> = [];
+  if (isPlan && planText) fullCardBody.push(...renderMarkdownElements(clipMarkdownSafe(planText, 3_000, '\n…（计划已截断）')));
+  fullCardBody.push(...bodyElements);
+  const fullCard = buildCard(fullCardBody);
   if (fitsFeishuCardBudget(fullCard)) {
     return finalizeCard(fullCard, inputFallbackLines(input, title, planText, single, normalized, url, hint), 0);
   }
@@ -1264,7 +1285,32 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
     return finalizeCard(plainBodyCard, inputFallbackLines(input, title, planText, single, normalized, url, hint), 1);
   }
 
-  // Fallback 2: shrink the single body block through caps while actions stay pinned.
+  // Fallback 2 (form branch): the form's select/input controls and submit button are
+  // unshrinkable, so compact everything around them: drop the redundant option echo
+  // lines (select_static already displays the options) and shrink/truncate question
+  // prompts and any remaining body text, checking the budget at each step.
+  if (isForm) {
+    const formCard = (bodyMd: string): FeishuCardPayload => makeCard(title, 'action', [
+      ...leadElements,
+      ...(bodyMd ? [mdElement(bodyMd)] : []),
+      ...actionElements,
+    ], { tag: '待回答', summary });
+    const compacted = formCard('');
+    if (fitsFeishuCardBudget(compacted)) {
+      return finalizeCard(compacted, inputFallbackLines(input, title, planText, single, normalized, url, hint), 2);
+    }
+    const shrunkQuestion = clipMarkdownSafe(questionLines.join('\n\n'), 1_200, '\n…');
+    const shrunk = formCard(shrunkQuestion);
+    if (fitsFeishuCardBudget(shrunk)) {
+      return finalizeCard(shrunk, inputFallbackLines(input, title, planText, single, normalized, url, hint), 2);
+    }
+    const minimal = formCard(clipMarkdownSafe(questionLines.join('\n\n'), 300, '\n…'));
+    if (fitsFeishuCardBudget(minimal)) {
+      return finalizeCard(minimal, inputFallbackLines(input, title, planText, single, normalized, url, hint), 3);
+    }
+  }
+
+  // Fallback 3: shrink the single body block through caps while actions stay pinned.
   const { card: degraded, tier } = degradeBodyKeepingActions(
     title,
     'action',

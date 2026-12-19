@@ -617,6 +617,10 @@ function collectCallbackValues(elements: readonly Record<string, unknown>[]): Ar
           }
         }
       }
+      // Form submit buttons carry their payload directly on `value` (no `behaviors` array).
+      if (el.tag === 'button' && el.form_action_type === 'submit' && el.value && typeof el.value === 'object') {
+        values.push(el.value as Record<string, unknown>);
+      }
     }
   };
   walk(elements);
@@ -753,8 +757,160 @@ test('a 1-row control plan card still renders the compact table and keeps its bu
   });
   assert.equal(fitsFeishuCardBudget(card.card), true);
   assert.ok(card.card.body.elements.some(el => el.tag === 'table'), 'compact table still renders natively');
+  // P2-3: the question prompt must be visible even in the compact plan card (P1-1).
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('是否继续？'), 'compact plan card shows the question prompt alongside the plan table');
   assert.deepEqual(
     collectCallbackValues(card.card.body.elements).filter(v => v.a === 'input_opt').map(v => v.v),
     ['go'],
   );
+});
+
+test('a plan with more than 6 questions shows the web-completion notice alongside the plan', () => {
+  const plan = '## 迁移计划\n\n- 步骤一\n- 步骤二';
+  const questions = Array.from({ length: 9 }, (_, i) => ({
+    id: `q${i}`,
+    question: `第 ${i + 1} 题内容`,
+    options: [{ value: `v${i}`, label: `选项${i}` }],
+  }));
+  const card = buildInputCard({
+    inputId: 'inp-many',
+    threadId: 't-1',
+    threadTitle: '多问题计划',
+    title: '多问题计划',
+    kind: 'plan',
+    plan,
+    questions,
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('共有 9 个待回答问题'), '>6-question web notice must survive budget fallbacks');
+  assert.ok(text.includes('迁移计划'), 'the plan body must survive alongside the notice');
+  assert.ok(text.includes('第 1 题内容'), 'question prompts are preserved');
+});
+
+test('form-branch cards with many long options fit the budget while keeping submit + cancel buttons', () => {
+  const longLabel = '这是一个超过三十个字符的非常长的选项标签';
+  const descriptions = [
+    '选项甲的详细说明文字，用于验证表单分支在预算超限时的降级路径仍然保留全部选择控件与提交按钮',
+    '选项乙的详细说明文字，同样用于验证表单分支预算降级时控件与回调值的完整性',
+  ];
+
+  // (a) 6 questions x 20 options with long labels and descriptions.
+  const manyForm = buildInputCard({
+    inputId: 'inp-many-form',
+    threadId: 't-1',
+    threadTitle: '长表单',
+    title: '长表单',
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `mq${qi}`,
+      question: `第 ${qi + 1} 题：请选择`,
+      multiple: false,
+      options: Array.from({ length: 20 }, (_, oi) => ({
+        value: `mq${qi}-o${oi}`,
+        label: `${longLabel}${qi}-${oi}`,
+        description: descriptions[oi % 2],
+      })),
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(manyForm.card), true, `6x20 form must fit: ${cardByteLength(manyForm.card)} bytes, ${countCardComponents(manyForm.card.body.elements)} components`);
+  const formSubmit = collectCallbackValues(manyForm.card.body.elements).filter(v => v.a === 'input_form');
+  assert.equal(formSubmit.length, 1, 'form submit button survives');
+  assert.ok(formSubmit[0]?.id === 'inp-many-form', 'form submit callback keeps the exact input id');
+  assert.ok(collectCallbackValues(manyForm.card.body.elements).some(v => v.a === 'input_cancel'), 'cancel button survives');
+
+  // (b) 1 question x 100 options with descriptions.
+  const hugeOptions = buildInputCard({
+    inputId: 'inp-huge-options',
+    threadId: 't-1',
+    threadTitle: '海量选项',
+    title: '海量选项',
+    questions: [{
+      id: 'hq',
+      question: '请从海量选项中选择',
+      options: Array.from({ length: 100 }, (_, oi) => ({
+        value: `ho-${oi}`,
+        label: `${longLabel}-${oi}`,
+        description: descriptions[oi % 2],
+      })),
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(hugeOptions.card), true, `1x100 form must fit: ${cardByteLength(hugeOptions.card)} bytes`);
+  assert.equal(collectCallbackValues(hugeOptions.card.body.elements).filter(v => v.a === 'input_form').length, 1);
+
+  // (c) error-update path on a 6x20 form.
+  const errorForm = buildInputCard({
+    inputId: 'inp-err-form',
+    threadId: 't-1',
+    threadTitle: '带错误的表单',
+    title: '带错误的表单',
+    error: '请回答所有问题后再提交',
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `eq${qi}`,
+      question: `第 ${qi + 1} 题`,
+      options: Array.from({ length: 20 }, (_, oi) => ({
+        value: `eq${qi}-o${oi}`,
+        label: `${longLabel}${qi}-${oi}`,
+        description: descriptions[oi % 2],
+      })),
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(errorForm.card), true, `error-update form must fit: ${cardByteLength(errorForm.card)} bytes`);
+  assert.ok(errorForm.cardJson.includes('提交未成功'), 'the error banner stays');
+  assert.equal(collectCallbackValues(errorForm.card.body.elements).filter(v => v.a === 'input_form').length, 1, 'form submit survives the error path');
+  assert.ok(collectCallbackValues(errorForm.card.body.elements).some(v => v.a === 'input_cancel'), 'cancel survives the error path');
+});
+
+test('approval-card degradation never duplicates the command summary', () => {
+  // A unique long command so the summary is traceable through the rendered body.
+  const longCommand = 'echo ' + 'q'.repeat(900);
+  const card = buildApprovalCard({
+    approvalId: 'appr-dup',
+    threadId: 't-1',
+    threadTitle: '重复检查',
+    title: 'Run long script',
+    toolCall: { rawInput: { command: longCommand } },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  // P2-1: the summary appears exactly once in the rendered body (no lead+body duplication).
+  const text = collectMarkdownText(card.card.body.elements);
+  const occurrences = text.split(longCommand.slice(0, 200)).length - 1;
+  assert.equal(occurrences, 1, `the command summary must appear exactly once, found ${occurrences}`);
+  assert.deepEqual(
+    collectCallbackValues(card.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
+    ['allow', 'reject'],
+  );
+});
+
+test('plan + form card does not echo the question/option list twice', () => {
+  const plan = reviewerPlanMarkdown();
+  // Two questions => form branch (single question with <=4 options uses adaptive buttons instead).
+  const card = buildInputCard({
+    inputId: 'inp-plan-form',
+    threadId: 't-1',
+    threadTitle: '计划加表单',
+    title: '计划加表单',
+    kind: 'plan',
+    plan,
+    questions: [
+      { id: 'qf1', question: '第一题：选择一项', options: [{ value: 'one', label: '选项一' }, { value: 'two', label: '选项二' }] },
+      { id: 'qf2', question: '第二题：再选一项', options: [{ value: 'three', label: '选项三' }] },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const text = collectMarkdownText(card.card.body.elements);
+  // P2-2: the option list lives in the form controls; the fallback body must not repeat it as bullet echoes.
+  const echoCount = text.split('1) 选项一').length - 1;
+  assert.equal(echoCount, 0, `option list must not be echoed as markdown bullets, found ${echoCount} echoes`);
+  assert.ok(text.includes('第一题：选择一项'), 'the question prompts stay once');
+  assert.ok(card.card.body.elements.some(el => el.tag === 'form'), 'the form control stays');
+  assert.deepEqual(
+    collectCallbackValues(card.card.body.elements).filter(v => v.a === 'input_form').map(v => v.id),
+    ['inp-plan-form'],
+  );
+  assert.ok(collectCallbackValues(card.card.body.elements).some(v => v.a === 'input_cancel'), 'cancel button stays');
 });
