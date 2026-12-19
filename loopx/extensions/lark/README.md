@@ -2,7 +2,12 @@
 
 The bundled `loopx-lark` extension supplies optional Lark execution and
 presentation providers. It does not replace LoopX goal, todo, gate, quota,
-evidence, or recovery authority.
+evidence, or recovery authority. Shared TypeScript transport, `bot_app_id`
+event-bus lease coordination, Card 2.0 budgeting, outbound mention/readback
+verification, and `periodic-report` source binding live in the co-located
+[`@loopx/lark` (`packages/loopx-lark`)](../../../packages/loopx-lark/README.md)
+package and execute over LoopX's persistent TypeScript extension IPC host
+(`loopx/extensions/ts_runtime.py`) under a phased Strangler-Fig cutover.
 
 ## Provided capabilities
 

@@ -7,6 +7,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from ..ts_runtime import (
+    TsExtensionInvocationError,
+    TsExtensionRuntimeUnavailableError,
+    invoke_ts_module_export,
+)
+
+_TS_OUTBOUND_MODULE = "packages/loopx-lark/src/outbound_readback.ts"
+
 MentionIdentityKind = Literal["user_id", "open_id", "union_id"]
 
 AT_MENTION_PATTERN = re.compile(
@@ -168,6 +176,21 @@ class LarkOutboundTextError(ValueError):
 DEFAULT_LARK_TEXT_LIMIT = 1200
 
 
+def _invoke_ts_outbound(payload: Mapping[str, Any]) -> Any:
+    try:
+        return invoke_ts_module_export(
+            _TS_OUTBOUND_MODULE,
+            "outboundRpcDispatch",
+            dict(payload),
+        )
+    except TsExtensionInvocationError as exc:
+        if exc.error_type == "LarkOutboundTextError":
+            raise LarkOutboundTextError(exc.error_message) from None
+        if exc.error_type in {"ValueError", "TypeError"}:
+            raise ValueError(exc.error_message) from None
+        raise RuntimeError(exc.error_message) from exc
+
+
 def present_lark_conversation_text(text: str) -> str:
     """Render a persisted answer without granting unresolved mention authority."""
     try:
@@ -176,7 +199,7 @@ def present_lark_conversation_text(text: str) -> str:
         return safe_lark_plain_text_fallback(text)
 
 
-def normalize_lark_outbound_text(
+def _python_normalize_lark_outbound_text(
     value: Any, *, limit: int | None = DEFAULT_LARK_TEXT_LIMIT, preserve_format: bool = False,
 ) -> str:
     text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -206,13 +229,33 @@ def normalize_lark_outbound_text(
     return normalized
 
 
+def normalize_lark_outbound_text(
+    value: Any, *, limit: int | None = DEFAULT_LARK_TEXT_LIMIT, preserve_format: bool = False,
+) -> str:
+    try:
+        return str(
+            _invoke_ts_outbound(
+                {
+                    "op": "normalize_text",
+                    "value": str(value or ""),
+                    "limit": limit,
+                    "preserveFormat": bool(preserve_format),
+                }
+            )
+        )
+    except TsExtensionRuntimeUnavailableError:
+        return _python_normalize_lark_outbound_text(
+            value, limit=limit, preserve_format=preserve_format
+        )
+
+
 # A part marker such as "(12/345)" costs a fixed budget at the head of every
 # part. Reserving it before packing keeps every part inside the provider limit
 # without a second pass that could overflow the last part.
 LARK_PART_MARKER_BUDGET = len("(999/999) ")
 
 
-def split_lark_outbound_text(
+def _python_split_lark_outbound_text(
     value: Any,
     *,
     limit: int = DEFAULT_LARK_TEXT_LIMIT,
@@ -220,30 +263,7 @@ def split_lark_outbound_text(
     max_parts: int | None = None,
     overflow_note: str | None = None,
 ) -> list[str]:
-    """Split an over-limit body into bounded, ordered, lossless parts.
-
-    The provider rejects a reply over the delivery limit, which used to leave a
-    persisted manager answer undelivered. Splitting happens after the same
-    validation every other outbound write uses, packs whole lines while they
-    fit, hard-splits a single long line, and marks each part with ``(i/N)`` so a
-    reader can order the parts. The body itself is not reworded, abbreviated or
-    re-flowed: removing the markers restores the validated text exactly.
-
-    ``max_parts`` bounds how many messages an oversized answer may become. A
-    caller that sets it must also pass ``overflow_note``: the note replaces the
-    parts beyond the bound, so the reader learns the answer was longer instead
-    of receiving a flood of messages (or nothing at all).
-    """
-
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
-        raise ValueError("limit must be a positive integer")
-    if max_parts is not None and (
-        not isinstance(max_parts, int) or isinstance(max_parts, bool) or max_parts < 1
-    ):
-        raise ValueError("max_parts must be a positive integer")
-    if max_parts is not None and not (overflow_note or "").strip():
-        raise ValueError("max_parts requires an overflow_note")
-    normalized = normalize_lark_outbound_text(
+    normalized = _python_normalize_lark_outbound_text(
         value, limit=None, preserve_format=preserve_format
     )
     if len(normalized) <= limit:
@@ -277,24 +297,54 @@ def split_lark_outbound_text(
     parts = [
         f"({index}/{total}) {piece}" for index, piece in enumerate(pieces, start=1)
     ]
-    # A part that still cannot be delivered would fail the same way the whole
-    # body did, so refuse locally instead of writing half an answer.
     for part in parts:
-        normalize_lark_outbound_text(part, limit=limit, preserve_format=preserve_format)
+        _python_normalize_lark_outbound_text(
+            part, limit=limit, preserve_format=preserve_format
+        )
     return parts
 
 
-def safe_lark_plain_text_fallback(value: Any) -> str:
-    """Downgrade presentation-only defects without granting mention authority.
+def split_lark_outbound_text(
+    value: Any,
+    *,
+    limit: int = DEFAULT_LARK_TEXT_LIMIT,
+    preserve_format: bool = False,
+    max_parts: int | None = None,
+    overflow_note: str | None = None,
+) -> list[str]:
+    """Split an over-limit body into bounded, ordered, lossless parts."""
 
-    The strict outbound validator remains the primary path.  This fallback is
-    intended for an already persisted manager answer: literal ``\\n`` tokens
-    outside fenced code become real newlines, unsupported ``<at>`` fragments
-    are made inert, and unresolved visual ``@`` mentions are rendered with a
-    full-width marker.  Valid structured mentions are preserved for the normal
-    membership verification performed by the reply transport.
-    """
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        raise ValueError("limit must be a positive integer")
+    if max_parts is not None and (
+        not isinstance(max_parts, int) or isinstance(max_parts, bool) or max_parts < 1
+    ):
+        raise ValueError("max_parts must be a positive integer")
+    if max_parts is not None and not (overflow_note or "").strip():
+        raise ValueError("max_parts requires an overflow_note")
+    try:
+        result = _invoke_ts_outbound(
+            {
+                "op": "split_text",
+                "value": str(value or ""),
+                "limit": limit,
+                "preserveFormat": bool(preserve_format),
+                "maxParts": max_parts,
+                "overflowNote": overflow_note,
+            }
+        )
+        return [str(part) for part in result]
+    except TsExtensionRuntimeUnavailableError:
+        return _python_split_lark_outbound_text(
+            value,
+            limit=limit,
+            preserve_format=preserve_format,
+            max_parts=max_parts,
+            overflow_note=overflow_note,
+        )
 
+
+def _python_safe_lark_plain_text_fallback(value: Any) -> str:
     text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
 
     def degrade_outside_code(fragment: str) -> str:
@@ -333,9 +383,25 @@ def safe_lark_plain_text_fallback(value: Any) -> str:
         chunks.append(fenced.group(0))
         cursor = fenced.end()
     chunks.append(degrade_outside_code(text[cursor:]))
-    return normalize_lark_outbound_text(
+    return _python_normalize_lark_outbound_text(
         "".join(chunks), limit=None, preserve_format=True
     )
+
+
+def safe_lark_plain_text_fallback(value: Any) -> str:
+    """Downgrade presentation-only defects without granting mention authority."""
+
+    try:
+        return str(
+            _invoke_ts_outbound(
+                {
+                    "op": "safe_plain_text_fallback",
+                    "value": str(value or ""),
+                }
+            )
+        )
+    except TsExtensionRuntimeUnavailableError:
+        return _python_safe_lark_plain_text_fallback(value)
 
 
 def validate_lark_text_request_size(body: Mapping[str, Any]) -> None:
@@ -344,7 +410,7 @@ def validate_lark_text_request_size(body: Mapping[str, Any]) -> None:
         raise LarkOutboundTextError("Lark text request exceeds the 150 KB provider limit")
 
 
-def lark_provider_preview_matches_outbound(
+def _python_lark_provider_preview_matches_outbound(
     *, outbound_text: str, payload: Mapping[str, Any]
 ) -> bool:
     data = payload.get("data")
@@ -367,7 +433,27 @@ def lark_provider_preview_matches_outbound(
     return False
 
 
-def lark_readback_matches_outbound(
+def lark_provider_preview_matches_outbound(
+    *, outbound_text: str, payload: Mapping[str, Any]
+) -> bool:
+    try:
+        return bool(
+            _invoke_ts_outbound(
+                {
+                    "op": "preview_matches",
+                    "outboundText": outbound_text,
+                    "payload": dict(payload),
+                }
+            )
+        )
+    except TsExtensionRuntimeUnavailableError:
+        return _python_lark_provider_preview_matches_outbound(
+            outbound_text=outbound_text,
+            payload=payload,
+        )
+
+
+def _python_lark_readback_matches_outbound(
     *,
     outbound_text: str,
     message: Mapping[str, Any],
@@ -437,3 +523,32 @@ def lark_readback_matches_outbound(
             return False
         actual_text = actual_text.replace(rendered_candidates[0], token)
     return normalized_lark_lines(actual_text) == expected_text
+
+
+def lark_readback_matches_outbound(
+    *,
+    outbound_text: str,
+    message: Mapping[str, Any],
+    verified_bot_aliases: Mapping[str, str] | None = None,
+) -> bool:
+    try:
+        return bool(
+            _invoke_ts_outbound(
+                {
+                    "op": "readback_matches",
+                    "outboundText": outbound_text,
+                    "message": dict(message),
+                    "verifiedBotAliases": (
+                        dict(verified_bot_aliases)
+                        if verified_bot_aliases is not None
+                        else None
+                    ),
+                }
+            )
+        )
+    except TsExtensionRuntimeUnavailableError:
+        return _python_lark_readback_matches_outbound(
+            outbound_text=outbound_text,
+            message=message,
+            verified_bot_aliases=verified_bot_aliases,
+        )

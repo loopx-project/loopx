@@ -5,6 +5,10 @@ import sys
 from collections.abc import Sequence
 from importlib import import_module
 
+from ..ts_runtime import TsExtensionRuntimeUnavailableError, invoke_ts_module_export
+
+_TS_PROVIDER_MODULE = "packages/loopx-lark/src/provider.ts"
+
 REQUIRED_EXPORTS = {
     "loopx.extensions.lark.event_collector": (
         "inspect_lark_event_collector",
@@ -70,6 +74,18 @@ def doctor_lark_provider() -> None:
             raise RuntimeError(
                 f"Lark provider module `{module_name}` is missing exports {missing}"
             )
+    try:
+        ts_report = invoke_ts_module_export(
+            _TS_PROVIDER_MODULE,
+            "doctorLarkTsProvider",
+            {},
+        )
+        if not isinstance(ts_report, dict) or ts_report.get("ok") is not True:
+            raise RuntimeError("TypeScript @loopx/lark provider doctor failed")
+    except TsExtensionRuntimeUnavailableError:
+        # Standalone `loopx-core` wheel environments without Node or the co-located
+        # `packages/loopx-lark` checkout continue verifying the Python surface.
+        pass
 
 
 def run(argv: Sequence[str] | None = None) -> int:

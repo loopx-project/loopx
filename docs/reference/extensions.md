@@ -737,9 +737,16 @@ presentation surface without shipping browser code or making Core understand
 the provider's domain. The provider owns source validation, the `view_schema`
 contract, and the mapping into it. Core owns lifecycle resolution, revision
 binding, persistence, and the public-safe surface catalog. Every declared
-surface names its validator with a `module:callable` reference. The publisher
+surface names its validator with a `<python.module>:<callable>` or
+`ts:<relative/module.ts>:<export>` reference; capability hook adapters in
+`[[hook_adapters]]` accept the same Python or TypeScript callable syntax in
+`factory`. The publisher
 process loads that exact callable before accepting the provider view; missing or
-unloadable validators fail closed. Core does not freeze any one domain's view
+unloadable validators fail closed. TypeScript hook factories and presentation
+view validators execute over LoopX's pooled persistent Node TypeScript host
+worker rather than cold-starting a new Node subprocess per call, and their
+transitive `.ts`/`.mts` import-tree SHA-256 is bound into the extension's
+verified runtime identity. Core does not freeze any one domain's view
 into core. Dashboard's generic status parser consumes only that compact
 contract. A built-in renderer may separately own a provider view schema, as the
 Finance renderer does for `decision_research_dashboard_v0`.
@@ -1089,9 +1096,14 @@ routing, but cannot make an untrusted provider safe.
 
 Every executable runtime declares exactly one launch target. Use `entrypoint`
 for a separately installed executable such as the OpenViking provider. Use
-`python_module` for a provider shipped in the LoopX Python package. Module
+`python_module` for a provider shipped in the LoopX Python package. Use
+`ts_module` (a bounded relative `.ts` or `.mts` source path) for a TypeScript
+extension provider executed on Node.js 24.21+ over the persistent TypeScript
+extension host (`loopx/extensions/ts_extension_host.ts`). Python module
 providers run as `<current-loopx-python> -m <module>` and their doctor proof is
-bound to both that interpreter and the resolved module source. This lets a
+bound to both that interpreter and the resolved module source, while `ts_module`
+providers bind their doctor proof to the Node runtime, host script, and
+transitive TypeScript import-tree digest. This lets a
 clean source checkout and a local LoopX release activate bundled providers
 without separately installing a console script; catalog discovery remains
 declarative and does not import the module.

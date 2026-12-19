@@ -60,6 +60,10 @@ Current co-located distributions, in directory order:
 - [`loopx-jev`](loopx-jev/DESIGN_DECISIONS.md): optional scoped
   progress-shadow observations (distribution `loopx-jev-pilot`, no
   `extension.toml`);
+- [`loopx-lark`](loopx-lark/README.md): unified TypeScript Feishu/Lark
+  foundation (`@loopx/lark`) supplying explicit-profile `lark-cli` transport,
+  `bot_app_id` event-bus lease coordination, Card 2.0 budgeting, outbound
+  readback, and capability hook/presentation adapters across Core and Workbench;
 - [`loopx-media`](loopx-media/README.md): optional content-ops media provider
   that renders admitted compositions and executes bounded cloud video or image
   intents while keeping shared admission and transitions in Core;

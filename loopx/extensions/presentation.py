@@ -32,6 +32,13 @@ from .readiness import (
     runtime_process_environment,
 )
 from .manifest import validate_extension_id
+from .ts_runtime import (
+    TsExtensionRuntimeUnavailableError,
+    call_ts_extension_host,
+    is_typescript_callable_reference,
+    parse_typescript_callable_reference,
+    resolve_typescript_module_artifact,
+)
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -266,6 +273,96 @@ def load_presentation_view_validator(
     reference = declared_surface.get("view_validator")
     if not isinstance(reference, str) or ":" not in reference:
         raise ValueError("presentation surface has no declared view_validator")
+    if is_typescript_callable_reference(reference):
+        try:
+            module_specifier, export_name = parse_typescript_callable_reference(
+                reference,
+                context="presentation surface view_validator",
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"presentation surface view_validator `{reference}` is unavailable"
+            ) from exc
+        search_roots = (
+            (Path(runtime_entrypoint.extension_root),)
+            if runtime_entrypoint is not None and runtime_entrypoint.extension_root
+            else ()
+        )
+        artifact = resolve_typescript_module_artifact(
+            module_specifier,
+            search_roots=search_roots,
+        )
+        if artifact is None:
+            raise ValueError(
+                f"presentation surface view_validator `{reference}` is unavailable"
+            )
+
+        def invoke_ts_validator(
+            operation: str, *, value: object = None
+        ) -> PayloadView:
+            try:
+                json.dumps(
+                    {"view": value},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "presentation surface view is not JSON serializable"
+                ) from exc
+            try:
+                response = call_ts_extension_host(
+                    "view_validator",
+                    {
+                        "operation": operation,
+                        "modulePath": str(artifact.module_path),
+                        "exportName": export_name,
+                        "cacheKey": artifact.tree_sha256,
+                        "view": value,
+                    },
+                    timeout_seconds=timeout_seconds,
+                )
+            except (OSError, TimeoutError, TsExtensionRuntimeUnavailableError) as exc:
+                raise ValueError(
+                    f"presentation surface view_validator `{reference}` is unavailable"
+                ) from exc
+            if not isinstance(response, Mapping):
+                raise ValueError(
+                    f"presentation surface view_validator `{reference}` returned invalid output"
+                )
+            return response
+
+        resolved_ts = invoke_ts_validator("resolve")
+        if resolved_ts.get("status") == "not_callable":
+            raise ValueError(
+                f"presentation surface view_validator `{reference}` is not callable"
+            )
+        if resolved_ts.get("ok") is not True:
+            raise ValueError(
+                f"presentation surface view_validator `{reference}` is unavailable"
+            )
+
+        def validate_in_ts_runtime(value: object) -> object:
+            response = invoke_ts_validator("validate", value=value)
+            if response.get("ok") is True:
+                return response.get("view")
+            if response.get("status") == "not_callable":
+                raise ValueError(
+                    f"presentation surface view_validator `{reference}` is not callable"
+                )
+            if response.get("status") == "rejected":
+                error = response.get("error")
+                raise ValueError(
+                    error
+                    if isinstance(error, str) and error.strip()
+                    else "presentation surface view was rejected"
+                )
+            raise ValueError(
+                f"presentation surface view_validator `{reference}` is unavailable"
+            )
+
+        return validate_in_ts_runtime
+
     module_name, attribute_name = reference.split(":", 1)
     if runtime_entrypoint is not None and reference not in CORE_VIEW_VALIDATORS:
         python_executable = runtime_entrypoint.python_executable

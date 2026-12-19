@@ -91,14 +91,19 @@ def install_extension(
 ) -> dict[str, object]:
     if operation not in {"install", "upgrade"}:
         raise ValueError("extension operation must be install or upgrade")
-    manifest = load_extension_manifest(manifest_path)
+    manifest_file = Path(manifest_path).expanduser().resolve()
+    manifest = load_extension_manifest(manifest_file)
     _runtime(manifest)
     provider = _require_mapping_field(
         manifest, "provider", error="extension active manifest is invalid"
     )
     extension_id = str(provider["id"])
     revision = _revision(manifest)
-    doctor, location = probe_runtime_location(manifest, execute=execute)
+    doctor, location = probe_runtime_location(
+        manifest,
+        execute=execute,
+        manifest_dir=manifest_file.parent,
+    )
     if execute and not doctor["verified"]:
         raise ValueError(
             f"extension `{extension_id}` doctor is not ready: {doctor['status']}"
