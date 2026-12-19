@@ -598,7 +598,9 @@ export class FeishuChat {
 
   private async identity(): Promise<{ cli: boolean; configured: boolean; appId: string | null; botReady: boolean; user: string; reason: string | null }> {
     try {
-      const value = JSON.parse(await this.run(['auth', 'status']));
+      const raw = JSON.parse(await this.run(['auth', 'status']));
+      if (raw && typeof raw === 'object' && raw.ok === false) throw new Error('cli_failed');
+      const value = raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
       const appId = typeof value.appId === 'string' && value.appId.trim() ? value.appId.trim() : null;
       const configured = appId !== null;
       this.cachedAppId = appId;
@@ -615,17 +617,34 @@ export class FeishuChat {
 
   /** Reports this bot's active identity to sibling `LarkEvents` preflight checks so two bot consumers never fight over one Feishu App. */
   async activeBotPeers(): Promise<LarkBotEventPeer[]> {
-    if (this.stopped || !this.getSettings().enabled) return [];
-    const appId = this.cachedAppId ?? (await this.identity()).appId;
-    return [{ owner: 'workbench-feishu-chat', profile: FEISHU_PROFILE, appId, active: true }];
+    if (this.stopped || !this.getSettings().enabled || this.botConflict) return [];
+    const id = await this.identity();
+    if (!id.botReady) return [];
+    return [{ owner: 'workbench-feishu-chat', profile: FEISHU_PROFILE, appId: id.appId, active: true }];
   }
 
   async status(summary = false) {
     const id = await this.identity();
+    let botConflict = this.botConflict;
+    if (!botConflict && !this.getSettings().enabled && id.configured && this.options.botPeers) {
+      try {
+        const peers = await this.options.botPeers();
+        botConflict = detectBotEventBusConflict({
+          selfOwner: 'workbench-feishu-chat',
+          eventKey: 'im.message.receive_v1',
+          identity: 'bot',
+          profile: FEISHU_PROFILE,
+          appId: id.appId,
+          peers,
+        });
+      } catch {
+        botConflict = null;
+      }
+    }
     return {
-      cli: id.cli, configured: id.configured, appId: id.appId, profile: FEISHU_PROFILE,
+      cli: id.cli, configured: id.configured, profile: FEISHU_PROFILE,
       botReady: id.botReady, reason: id.reason,
-      realtime: this.realtime, botConflict: this.botConflict,
+      realtime: this.realtime, botConflict,
       setup: { ...this.setup }, pendingOwner: this.pendingOwner,
       records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped,
     };

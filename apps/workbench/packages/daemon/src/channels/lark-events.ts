@@ -69,7 +69,11 @@ export class LarkEvents {
   private signature = '';
   private processing: Promise<unknown> = Promise.resolve();
   private readonly retiring = new Set<Promise<void>>();
-  constructor(private readonly channel: LarkChannel, private readonly options: LarkEventsOptions = {}) {}
+  constructor(private readonly channel: LarkChannel, private readonly options: LarkEventsOptions = {}) {
+    if (this.options.botPeers) {
+      this.channel.setBotPeersProvider(this.options.botPeers);
+    }
+  }
   start(): void {
     if (this.unsubscribe) return;
     this.unsubscribe = this.channel.onSettingsChanged(() => this.configure());
@@ -106,9 +110,7 @@ export class LarkEvents {
   private async connect(consumer: Consumer): Promise<void> {
     if (consumer.stopped) return;
     this.set(consumer, 'connecting');
-    if (!await this.channel.ready()) {
-      this.set(consumer, 'unavailable'); this.retry(consumer); return;
-    }
+    const loggedIn = await this.channel.ready();
     const identity = consumer.key.startsWith('im.') ? 'bot' : 'user';
     if (identity === 'bot' && this.options.botPeers) {
       let peers: LarkBotEventPeer[] = [];
@@ -130,6 +132,9 @@ export class LarkEvents {
       }
     } else if (identity === 'bot') {
       this.channel.setBotConflict(null);
+    }
+    if (!loggedIn) {
+      this.set(consumer, 'unavailable'); this.retry(consumer); return;
     }
     if (!consumer.stopped) this.launch(consumer, true);
   }

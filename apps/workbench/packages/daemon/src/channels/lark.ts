@@ -12,7 +12,11 @@ import {
   runLarkCli,
   runLarkCliJsonWithExit,
 } from '../lark-foundation/cli-runner.js';
-import type { LarkBotEventConflict } from '../lark-foundation/event-bus-guard.js';
+import {
+  detectBotEventBusConflict,
+  type LarkBotEventConflict,
+  type LarkBotEventPeer,
+} from '../lark-foundation/event-bus-guard.js';
 import type { PersonalService } from '../personal.js';
 import { needsRouterReview, subscribedSignal, type WorkerReceipt, type Store, type TodoThread, type TodoRecord, type SignalDisposition, type SignalRecord } from '../store.js';
 import { materialError, mergeMeetingReferences, readMeetingMaterial, resourceId, type MaterialCommandResult, type MeetingReference, type SignalMaterialRead } from './lark-material.js';
@@ -33,7 +37,6 @@ export interface LarkChannelStatus {
   topicErrors: Array<{ ref: string; error: string }>;
   cli: boolean; loggedIn: boolean;
   profile?: string | null;
-  appId?: string | null;
   botConflict?: LarkBotEventConflict | null;
   lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number;
 }
@@ -208,6 +211,7 @@ export class LarkChannel {
   private identity = '';
   private botAppId: string | null = null;
   private botConflict: LarkBotEventConflict | null = null;
+  private botPeersProvider?: () => Promise<LarkBotEventPeer[]> | LarkBotEventPeer[];
   private readonly unidentifiedReceiver = randomUUID();
 
   private routerScope(): string {
@@ -225,6 +229,7 @@ export class LarkChannel {
   onSettingsChanged(listener: () => void): () => void { this.settingsListeners.add(listener); return () => { this.settingsListeners.delete(listener); }; }
   setRealtime(status: LarkRealtimeStatus): void { this.realtime = status; }
   setBotConflict(conflict: LarkBotEventConflict | null): void { this.botConflict = conflict; }
+  setBotPeersProvider(provider?: () => Promise<LarkBotEventPeer[]> | LarkBotEventPeer[]): void { this.botPeersProvider = provider; }
   currentAppId(): string | null { return this.botAppId; }
   async ready(): Promise<boolean> { await this.probe(); return this.loggedIn; }
 
@@ -303,7 +308,7 @@ export class LarkChannel {
     }
     await this.run();
   }
-  private view(): LarkChannelStatus {
+  private view(botConflict: LarkBotEventConflict | null = this.botConflict): LarkChannelStatus {
     const last = this.store.hubSetting(STATUS, { lastRunAt: null, lastError: null, lastSignals: 0 });
     return {
       ...last,
@@ -312,13 +317,33 @@ export class LarkChannel {
       cli: this.cli,
       loggedIn: this.loggedIn,
       profile: this.settings().profile ?? null,
-      appId: this.botAppId,
-      botConflict: this.botConflict,
+      botConflict,
       nextRunAt: this.nextRunAt,
       lastError: this.probeError ?? last.lastError,
     };
   }
-  async status(): Promise<LarkChannelStatus> { await this.probe(); return this.view(); }
+  async status(): Promise<LarkChannelStatus> {
+    await this.probe();
+    let botConflict = this.botConflict;
+    const settings = this.settings();
+    const botEventKey = (settings.events ?? ['im.message.receive_v1']).find(k => k.startsWith('im.'));
+    if (!botConflict && !settings.enabled && botEventKey && this.cli && this.botPeersProvider) {
+      try {
+        const peers = await this.botPeersProvider();
+        botConflict = detectBotEventBusConflict({
+          selfOwner: 'workbench-lark-channel',
+          eventKey: botEventKey,
+          identity: 'bot',
+          profile: settings.profile,
+          appId: this.botAppId,
+          peers,
+        });
+      } catch {
+        botConflict = null;
+      }
+    }
+    return this.view(botConflict);
+  }
 
   /** Invalidate both stored bodies and in-flight reads before a new configuration can use them. */
   invalidateMaterials(error = 'lark_configuration_changed', keep?: MaterialRequest): void {

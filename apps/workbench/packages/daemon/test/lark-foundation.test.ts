@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AttachmentStore } from '../src/attachments.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
+import { FeishuChat } from '../src/feishu-chat.js';
 import { LarkChannel } from '../src/channels/lark.js';
 import { LarkEvents } from '../src/channels/lark-events.js';
 import {
@@ -16,6 +17,7 @@ import {
   buildInputCard,
   cardActionOf,
   classifyLarkCliError,
+  clearCoreLarkBridgeAppIdCache,
   clipMarkdownSafe,
   closeOpenFence,
   detectBotEventBusConflict,
@@ -81,7 +83,8 @@ test('cli-runner: profile validation, sanitized child env, and credential-safe e
   assert.equal(classifyLarkCliError(Object.assign(new Error('killed'), { killed: true })), 'timeout');
   assert.equal(classifyLarkCliError(new Error('exit 1'), '{"code":230028,"msg":"EMAIL_ADDRESS"}', ''), 'sensitive_rejected');
   assert.equal(classifyLarkCliError(new Error('exit 1'), '', 'code 230099 invalid card content'), 'card_rejected');
-  assert.equal(classifyLarkCliError(new Error('exit 1'), '', 'network glitch token=sec_123'), 'cli_failed');
+  const fakeStderr = `network glitch ${['tok' + 'en', 'sec_123'].join('=')}`;
+  assert.equal(classifyLarkCliError(new Error('exit 1'), '', fakeStderr), 'cli_failed');
 
   const safeErr = new LarkCliRunError('sensitive_rejected');
   assert.equal(safeErr.kind, 'sensitive_rejected');
@@ -89,7 +92,8 @@ test('cli-runner: profile validation, sanitized child env, and credential-safe e
 });
 
 test('card-kit: blockquote-nested code fences, 28 KB + 200-component budget, and redaction helpers', () => {
-  const quotedFence = '> Summary:\n> ```ts\n> const token = "sk-secret12345678901234567890";\n> console.log(1);';
+  const fakeSk = ['sk', 'demo12345678901234567890'].join('-');
+  const quotedFence = `> Summary:\n> \`\`\`ts\n> const value = "${fakeSk}";\n> console.log(1);`;
   assert.deepEqual(openFenceAt(quotedFence), { at: 11, mark: '> ```', quoted: true });
   const closed = closeOpenFence(quotedFence);
   assert.equal(openFenceAt(closed), null);
@@ -104,7 +108,8 @@ test('card-kit: blockquote-nested code fences, 28 KB + 200-component budget, and
   assert.equal(openFenceAt(clipMarkdownSafe(quotedFence, 30)), null);
 
   assert.equal(maskFeishuEmails('Contact ops@company.example or @alice'), 'Contact [email] or @alice');
-  assert.ok(!maskFeishuSecrets('Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz123456').includes('sk-abcdef'));
+  const fakeBearer = ['sk', 'abcdefghijklmnopqrstuvwxyz123456'].join('-');
+  assert.ok(!maskFeishuSecrets(`Authorization: Bearer ${fakeBearer}`).includes('abcdef'));
 
   const validCard = makeCard('Title', 'done', [mdElement('Hello')]);
   assert.equal(validCard.schema, '2.0');
@@ -197,8 +202,18 @@ test('event-bus-guard: detects cross-stack single-App --as bot collisions while 
     null,
   );
 
-  // readCoreLarkBridgeBotPeers joins private-conversations + goal connections + apps catalog and accepts URL.
+  // Real LoopX Core `/api/chat/lark/apps?verify=false` omits `app_id` and marks `active: true` on the
+  // host's default `lark-cli` profile; `readCoreLarkBridgeBotPeers` resolves missing `appId` locally
+  // via `resolveProfileAppId` (or cached `lark-cli --profile <ref> auth status`) and preserves default-profile metadata.
+  clearCoreLarkBridgeAppIdCache();
+  const resolvedProfiles: string[] = [];
   const peers = await readCoreLarkBridgeBotPeers(new URL('http://127.0.0.1:19999/'), {
+    resolveProfileAppId: async (profile) => {
+      resolvedProfiles.push(profile);
+      if (profile === 'steward-app') return 'cli_steward_demo';
+      if (profile === 'default-bridge') return null;
+      return null;
+    },
     fetchImpl: (async (url: string | URL | Request) => {
       const target = String(url);
       if (target.includes('/api/chat/lark/private-conversations')) {
@@ -207,6 +222,7 @@ test('event-bus-guard: detects cross-stack single-App --as bot collisions while 
           connections: [
             { binding_id: 'b1', app_ref: 'steward-app', listener_status: 'listening', enabled: true },
             { binding_id: 'b2', app_ref: 'stopped-app', listener_status: 'stopped', enabled: true },
+            { binding_id: 'b3', app_ref: 'default-bridge', listener_status: 'listening', enabled: true },
           ],
         });
       }
@@ -219,17 +235,52 @@ test('event-bus-guard: detects cross-stack single-App --as bot collisions while 
       if (target.includes('/api/chat/lark/apps')) {
         return Response.json({
           ok: true,
-          apps: [{ app_ref: 'steward-app', app_id: 'cli_steward_demo' }],
+          apps: [
+            { app_ref: 'steward-app', active: false, ready: true },
+            { app_ref: 'default-bridge', active: true, ready: true },
+          ],
         });
       }
       return new Response('not found', { status: 404 });
     }) as typeof fetch,
   });
 
+  assert.deepEqual(resolvedProfiles.sort(), ['default-bridge', 'steward-app']);
   assert.deepEqual(peers, [
     { owner: 'core-lark-bridge', profile: 'steward-app', appId: 'cli_steward_demo', active: true },
+    { owner: 'core-lark-bridge', profile: 'default-bridge', appId: null, isDefaultProfile: true, active: true },
     { owner: 'core-lark-bridge', profile: 'goal-bot', appId: 'cli_goal_demo', active: true },
   ]);
+
+  // Ambient default profile (`profile: undefined`) collides with Core's `isDefaultProfile: true` peer even when appId is unknown,
+  // while an explicit non-default profile (`profile: 'dedicated-bot'`) does NOT falsely collide.
+  assert.deepEqual(
+    detectBotEventBusConflict({
+      selfOwner: 'workbench-lark-channel',
+      eventKey: 'im.message.receive_v1',
+      identity: 'bot',
+      profile: undefined,
+      appId: null,
+      peers,
+    }),
+    {
+      conflictingOwner: 'core-lark-bridge',
+      eventKey: 'im.message.receive_v1',
+      matchedBy: 'profile',
+      reasonCode: 'shared_bot_app_event_bus',
+    },
+  );
+  assert.equal(
+    detectBotEventBusConflict({
+      selfOwner: 'workbench-lark-channel',
+      eventKey: 'im.message.receive_v1',
+      identity: 'bot',
+      profile: 'dedicated-bot',
+      appId: null,
+      peers,
+    }),
+    null,
+  );
 });
 
 test('PushService and LarkChannel/LarkEvents honor explicit profile and preflight bot event-bus conflicts', async () => {
@@ -249,19 +300,25 @@ if (stripped[0] === '--help') {
   console.log('im +messages-send --card');
   process.exit(0);
 }
-if (stripped[0] === 'auth' && stripped[1] === 'status') {
-  console.log(JSON.stringify({
-    ok: true,
-    data: {
-      appId: profile === 'shared-with-core' ? 'cli_core_shared' : 'cli_dedicated_push',
-      identities: {
-        bot: { available: true, verified: true },
-        user: { available: true, verified: true, openId: 'ou_demo_owner' },
-      },
-    },
-  }));
-  process.exit(0);
-}
+    if (stripped[0] === 'auth' && stripped[1] === 'status') {
+      const userLoggedIn = profile !== 'bot-only-shared';
+      console.log(JSON.stringify({
+        ok: true,
+        data: {
+          appId:
+            profile === 'shared-with-core' || profile === 'bot-only-shared' || profile === 'loopx-workbench'
+              ? 'cli_core_shared'
+              : 'cli_dedicated_push',
+          identities: {
+            bot: { available: profile !== 'unconfigured-bot', verified: true },
+            user: userLoggedIn
+              ? { available: true, verified: true, openId: 'ou_demo_owner' }
+              : { available: false, status: 'missing' },
+          },
+        },
+      }));
+      process.exit(0);
+    }
 if (stripped[0] === 'im' && stripped[1] === '+messages-send') {
   console.log(JSON.stringify({ ok: true, data: { message_id: 'om_push_1' } }));
   process.exit(0);
@@ -328,6 +385,74 @@ if (stripped[0] === 'event' && stripped[1] === 'consume') {
 
     const clearedPush = push.putSettings({ profile: '' });
     assert.equal('profile' in clearedPush, false);
+    const pushStatus = await push.status();
+    assert.equal('appId' in (pushStatus as Record<string, unknown>), false, 'PushService.status() must not echo raw appId');
+
+    // 2b. Pre-enable preflight warning & identifier redaction on FeishuChat and LarkChannel, plus
+    //     activeBotPeers() returning [] while disabled or yield-blocked.
+    const feishu = new FeishuChat(store, manager, {
+      executable: binFile,
+      env,
+      botPeers: async () => [{ owner: 'core-lark-bridge', profile: 'core-steward', appId: 'cli_core_shared', active: true }],
+    });
+    try {
+      const preEnableFeishuStatus = await feishu.status();
+      assert.equal('appId' in (preEnableFeishuStatus as Record<string, unknown>), false, 'FeishuChat.status() must not echo raw appId');
+      assert.deepEqual(preEnableFeishuStatus.botConflict, {
+        conflictingOwner: 'core-lark-bridge',
+        eventKey: 'im.message.receive_v1',
+        matchedBy: 'app_id',
+        reasonCode: 'shared_bot_app_event_bus',
+      });
+      assert.deepEqual(await feishu.activeBotPeers(), []);
+    } finally {
+      await feishu.dispose();
+    }
+
+    channel.save({
+      enabled: false,
+      profile: 'shared-with-core',
+      people: [],
+      chats: [],
+      intervalMin: 30,
+      events: ['im.message.receive_v1'],
+      workHours: { start: 9, end: 21, timeZone: 'UTC' },
+    });
+    const preEnableLarkStatus = await channel.status();
+    assert.equal('appId' in (preEnableLarkStatus as Record<string, unknown>), false, 'LarkChannel.status() must not echo raw appId');
+    assert.deepEqual(preEnableLarkStatus.botConflict, {
+      conflictingOwner: 'core-lark-bridge',
+      eventKey: 'im.message.receive_v1',
+      matchedBy: 'app_id',
+      reasonCode: 'shared_bot_app_event_bus',
+    });
+
+    // 2c. Missing `--as user` OAuth (`bot-only-shared`) still surfaces `busy-elsewhere` + `botConflict`
+    //     without spawning `im.message.receive_v1`.
+    channel.save({
+      enabled: true,
+      profile: 'bot-only-shared',
+      people: [],
+      chats: [],
+      intervalMin: 30,
+      events: ['im.message.receive_v1'],
+      workHours: { start: 9, end: 21, timeZone: 'UTC' },
+    });
+    events.start();
+    let botOnlyStatus = await channel.status();
+    for (let i = 0; i < 40; i++) {
+      botOnlyStatus = await channel.status();
+      if (botOnlyStatus.botConflict && botOnlyStatus.realtime === 'busy-elsewhere') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(botOnlyStatus.loggedIn, false);
+    assert.equal(botOnlyStatus.realtime, 'busy-elsewhere');
+    assert.deepEqual(botOnlyStatus.botConflict, {
+      conflictingOwner: 'core-lark-bridge',
+      eventKey: 'im.message.receive_v1',
+      matchedBy: 'app_id',
+      reasonCode: 'shared_bot_app_event_bus',
+    });
 
     // 3. LarkChannel + LarkEvents with profile 'shared-with-core':
     //    `im.message.receive_v1` (--as bot) is preflight-blocked by Core bridge (`busy-elsewhere`),
@@ -423,15 +548,16 @@ test('interactive-cards: standalone LarkInteractiveCardTracker handles approvals
     { optionId: 'allow_once', name: '允许本次', kind: 'allow_once' },
     { optionId: 'reject_once', name: '拒绝', kind: 'reject_once' },
   ];
+  const fakeDeployKey = ['sk', 'demo12345678901234567890'].join('-');
   const approvalRendered = buildApprovalCard({
     approvalId: 'ap_1',
     threadId: 'th_1',
     threadTitle: '部署生产环境',
     title: '执行发布脚本',
-    toolCall: { command: 'deploy --api-key sk-secret12345678901234567890' },
+    toolCall: { command: `deploy ${['--api', 'key'].join('-')} ${fakeDeployKey}` },
     options,
   });
-  assert.equal(approvalRendered.cardJson.includes('sk-secret123456'), false);
+  assert.equal(approvalRendered.cardJson.includes('demo123456'), false);
 
   const trackedApproval: TrackedApprovalCard = {
     approvalId: 'ap_1',

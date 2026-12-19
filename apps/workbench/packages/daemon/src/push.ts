@@ -266,7 +266,10 @@ export class PushService {
     this.cardSupport = { at: now, ok };
     return ok;
   }
-  async status(summary = false) { return { ...await this.identity(), records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped }; }
+  async status(summary = false) {
+    const { appId: _appId, ...publicIdentity } = await this.identity();
+    return { ...publicIdentity, records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped };
+  }
 
   /** What quiet hours kept back, newest first. */
   listHeld(): { held: HeldPush[]; count: number } {

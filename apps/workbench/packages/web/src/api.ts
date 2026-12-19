@@ -1252,7 +1252,6 @@ export interface LarkChannelStatus {
   topicErrors?: Array<{ ref: string; error: string }>;
   loggedIn: boolean;
   profile?: string | null;
-  appId?: string | null;
   botConflict?: LarkBotEventConflict | null;
   lastRunAt: string | null;
   nextRunAt: string | null;
@@ -1331,7 +1330,7 @@ export interface PushSettings {
   quietHours?: PushQuietHours;
 }
 export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
-export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; profile?: string | null; appId?: string | null; records: PushRecord[]; dropped: number }
+export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; profile?: string | null; records: PushRecord[]; dropped: number }
 /** A push that quiet hours kept back. `released` marks one a digest has already carried; it stays listed until cleared. */
 export interface PushHeld { key: string; at: string; kind: string; threadId: string | null; title: string; summary: string; released: boolean }
 export interface PushHeldList { held: PushHeld[]; count: number }
@@ -1347,7 +1346,6 @@ export interface FeishuStatus {
   botReady: boolean;
   realtime: FeishuRealtime;
   profile?: string | null;
-  appId?: string | null;
   botConflict?: LarkBotEventConflict | null;
   /** Why the channel is not ready, when it is not: `cli_missing` or `bot_not_ready`. */
   reason: string | null;
