@@ -4385,7 +4385,8 @@
   min-width: 0;
 }
 
-.overview-goal-actions.loopx-card-actions .goal-lifecycle {
+.overview-goal-actions.loopx-card-actions .goal-lifecycle,
+.overview-goal-actions.loopx-card-actions .loopx-activate-continue {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4403,10 +4404,16 @@
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
 
-.overview-goal-actions.loopx-card-actions .goal-lifecycle:hover {
+.overview-goal-actions.loopx-card-actions .goal-lifecycle:hover,
+.overview-goal-actions.loopx-card-actions .loopx-activate-continue:hover:not(:disabled) {
   background: var(--hover);
   border-color: var(--border-strong);
   color: var(--text);
+}
+
+.overview-goal-actions.loopx-card-actions .loopx-activate-continue:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .overview-goal-actions.loopx-card-actions .loopx-group-open {
@@ -4447,6 +4454,7 @@
 }
 
 .overview-goal-actions.loopx-card-actions .goal-lifecycle:focus-visible,
+.overview-goal-actions.loopx-card-actions .loopx-activate-continue:focus-visible,
 .overview-goal-actions.loopx-card-actions .loopx-group-open:focus-visible,
 .goal-sidebar-close:focus-visible,
 .goal-sidebar-back:focus-visible,
@@ -4715,6 +4723,7 @@
 
 @media (max-width: 640px) {
   .overview-goal-actions.loopx-card-actions .goal-lifecycle,
+  .overview-goal-actions.loopx-card-actions .loopx-activate-continue,
   .overview-goal-actions.loopx-card-actions .loopx-group-open {
     min-height: 34px;
     height: 34px;
@@ -5107,7 +5116,26 @@
   cursor: pointer;
 }
 .loop-goal-dispatch-row:hover, .loop-goal-dispatch-row[aria-current="page"] { background: var(--hover); }
+.loop-goal-dispatch-row.is-active { background: var(--hover); font-weight: 560; }
+.loop-goal-dispatch-row.is-static { cursor: default; }
+.loop-goal-dispatch-row.is-static:hover { background: transparent; }
+.wb-dispatch-row.is-clickable { cursor: pointer; border-radius: var(--radius-xs); transition: background 0.12s ease; }
+.wb-dispatch-row.is-clickable:hover { background: var(--hover); }
 .loop-goal-members .loop-goal-dispatch-row { min-height: 36px; padding: 6px 10px; border-radius: 10px; }
+.loop-goal-subagent-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 1px 0 4px 18px;
+  padding-inline-start: 8px;
+  border-inline-start: 1.5px solid color-mix(in srgb, var(--border-strong, var(--border)) 72%, transparent);
+}
+.loop-goal-members .loop-goal-subagent-children .loop-goal-dispatch-row {
+  min-height: 31px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
 .wb-managed-chip {
   display: inline-grid; place-items: center; flex: 0 0 18px; width: 18px; height: 18px;
   border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2);
@@ -5170,8 +5198,32 @@
 }
 .wb-dock-item-action:hover { color: var(--text); background: var(--hover); }
 .wb-dispatch-row .icon-btn { flex: none; width: 26px; height: 26px; }
+.wb-dispatch-row.is-clickable { cursor: pointer; border-radius: var(--radius-xs); transition: background 0.12s ease; }
+.wb-dispatch-row.is-clickable:hover { background: var(--hover); }
 .wb-dispatch-row .is-idle { background: var(--faint); }
 .wb-dispatch-issue { color: var(--warn); font-size: 12px; padding: 6px 12px 0; }
+.subagent-peek-status {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  padding: 2px 8px; border-radius: var(--radius-pill);
+  font-size: 11.5px; font-weight: 550; white-space: nowrap;
+  background: var(--surface-2); color: var(--muted);
+}
+.subagent-peek-status.is-live {
+  background: var(--loopx-blue-soft, rgba(47, 91, 211, 0.12));
+  color: var(--loopx-blue, #2f5bd3);
+}
+.subagent-peek-status.is-error {
+  background: var(--danger-bg, color-mix(in srgb, var(--danger) 12%, var(--surface)));
+  color: var(--danger);
+}
+.subagent-peek-readonly {
+  flex: none; padding: 2px 6px; border-radius: 6px;
+  font-size: 11px; color: var(--muted); background: var(--surface-2); white-space: nowrap;
+}
+.subagent-peek-truncated {
+  margin: 0 0 12px; padding: 6px 10px; border-radius: var(--radius-sm);
+  background: var(--surface-2); color: var(--muted); font-size: 12px; text-align: center;
+}
 @media (prefers-reduced-motion: reduce) {
   .wb-dispatch-row .is-live, .wb-sup-pill .is-running, .loop-goal .sidebar-ws-dot.is-running { animation: none; }
 }

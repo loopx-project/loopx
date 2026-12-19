@@ -15,7 +15,11 @@ from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, _owned_execution, advancement_operation,
     automatic_advancement, completed_native_execution,
 )
-from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
+from .steward_monitor_turns import (
+    ADVANCEMENT_ATTEMPT_SUFFIXES,
+    ADVANCEMENT_QUOTA_RETRY_PREFIX,
+    is_advancement_attempt_suffix,
+)
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
@@ -125,9 +129,25 @@ class ManagedHistory:
 
     def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
         """A later slot or an existing retry rules out a fresh dispatch."""
-        return self.has_later_attempt(base, step) or any(
-            "managed." + candidate + suffix in self.progress for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES
-        )
+        if self.has_later_attempt(base, step):
+            return True
+        if any("managed." + candidate + suffix in self.progress for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES):
+            return True
+        slot_prefix = "managed." + candidate + ADVANCEMENT_QUOTA_RETRY_PREFIX
+        if any(client.startswith(slot_prefix) and is_advancement_attempt_suffix(client[len("managed." + candidate):])
+               for client in self.progress):
+            return True
+        if ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate:
+            slot, _, ordinal_text = candidate.rpartition(ADVANCEMENT_QUOTA_RETRY_PREFIX)
+            if ordinal_text.isascii() and ordinal_text.isdecimal() and not ordinal_text.startswith("0"):
+                target_ord = int(ordinal_text)
+                quota_prefix = "managed." + slot + ADVANCEMENT_QUOTA_RETRY_PREFIX
+                for client in self.progress:
+                    if client.startswith(quota_prefix):
+                        other = client[len(quota_prefix):]
+                        if other.isascii() and other.isdecimal() and not other.startswith("0") and int(other) >= target_ord:
+                            return True
+        return False
 
     def prior_progress(
         self, actor: Mapping[str, Any], base: str, todo_ids: set[str],

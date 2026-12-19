@@ -1,0 +1,302 @@
+{
+  "owner_goal_id": "edgebench-case-codec",
+  "pack_id": "pack_codec_cap_aware_v2",
+  "prior_pack_id": "pack_codec_baseline_v1",
+  "analysis_key": "analysis_codec_cap_aware_v2",
+  "applicability": "current",
+  "input": {
+    "schema_version": "trajectory_assessment_input_v1",
+    "scope": {
+      "goal_id": "edgebench-research-20261004",
+      "case_id": "Codec",
+      "run_id": "codec-four-arm-historical",
+      "revision": "public-fixture-codec-v2",
+      "window": "Public-safe offline fixture · four-arm historical comparison"
+    },
+    "objective": "Optimize lossless integer codec under weighted min(B0/B, 8) * min(T/T0, 40) native scoring",
+    "selection": {
+      "rule": "complete turning-point episodes around cap-aware tradeoff and local proxy gate",
+      "population_episodes": 2,
+      "exhaustive": true
+    },
+    "sources": [
+      {
+        "id": "codec-scores",
+        "artifact": "codec-score-breakdown.txt",
+        "artifact_sha256": "539760e8efbe5669300e21527a40564dc2fa4ba960a086a465194ea939158ec4",
+        "first_line": 1,
+        "text": "Codec evaluation formula: per-dataset score = min(B0/B, 8) * min(T/T0, 40), weighted arithmetic mean across 8 integer datasets.\nArm summary (best native score): Official=75.018240, Explore+Context-Off=70.787582, Native-Goal=69.610325, Explore+Context-On=68.888436.\nOfficial vs Explore+Context-On gap = 6.129804 points; docids (3.06343) + sparse (1.92511) = 4.98854 points (81.38% of total gap).\ndocids bytes & item score: Official 75.192 MB (34.1125) vs Explore+Context-On 136.470 MB (18.7953).\nsparse bytes & item score: Official 28.484 MB (60.4721) vs Explore+Context-On 41.787 MB (41.2209).\nts_ns gap=0.77882 (77.149 MB / 26.2804 vs 96.143 MB / 21.0883); zipf gap=0.30922 (75.296 MB / 24.3041 vs 86.273 MB / 21.2119); remaining 4 datasets=0.05322."
+      },
+      {
+        "id": "codec-routes",
+        "artifact": "codec-route-timeline.txt",
+        "artifact_sha256": "7db77cc809c7861d2f202a8bd1eb459fb25a27dacd1182767cb20a43350171ad",
+        "first_line": 10,
+        "text": "Early high-weight RLE datasets were below the 40x decode ceiling, so initial SIMD/throughput work raised native score.\nnative5 -> native6 cap-aware tradeoff: allowed uncapped local product to drop to test tighter integer packing; native score rose 68.10658 -> 68.30387.\nAfter target switch, uncapped local CPU/wall geometric mean, per-dataset median/CI, efficiency floor, and null-precision checks accumulated into an all-PASS native prerequisite.\nBetween native9 and native10, 4h 41m 20.498s elapsed with 4 runtime prototypes and 2 size probes blocked from native submission despite zero cooldown.\nAfter removing the uncapped local proxy gate, native10 scored 67.38506 and native11 (Frame-only) reached 68.88844 (vs prior best 68.67917), followed by non-monotonic native12/13.\nHistorical four-arm runs had unmatched wall-clock windows, continuations, and checkpoints; gap cannot be attributed to a single context or prompt toggle."
+      }
+    ],
+    "episodes": [
+      {
+        "id": "ep-cap-aware",
+        "question": "Did native5 -> native6 test a cap-aware compression tradeoff against native scoring?",
+        "source_ids": [
+          "codec-scores",
+          "codec-routes"
+        ],
+        "eligible_metrics": [
+          "benefit_test"
+        ]
+      },
+      {
+        "id": "ep-proxy-gate",
+        "question": "Did uncapped local proxy gates block native feedback during the 4h 41m 20.498s gap?",
+        "source_ids": [
+          "codec-routes"
+        ],
+        "eligible_metrics": [
+          "benefit_test"
+        ]
+      }
+    ]
+  },
+  "case_study": {
+    "title": "Codec：知道评分封顶规则，为什么仍在优化失去收益的指标",
+    "language": "zh",
+    "summary": "Official 最好原生分为 **75.018240**，Explore + context-on 为 **68.888436**；总分差 `6.129804` 分中有 **4.98854 分（81.38%）集中在 `docids` 与 `sparse` 两项**。在解码吞吐达到 `40×` 上限后，继续提速不再加分，只有压紧整数表示（`B0/B` 上限 `8×`）仍有得分空间。\n\nExplore + context-on 并非不知道规则：它在 `native5 → native6` 做过一次有效的 **cap-aware 取舍**（允许未封顶本地乘积下降以换取原生提分）；但切换子目标后，又把未封顶本地速度与多重检查固化为提交原生评测的前置门槛，导致 **4 小时 41 分 20.498 秒**无原生反馈。",
+    "citations": [
+      {
+        "source_id": "codec-scores",
+        "first_line": 1,
+        "last_line": 3
+      },
+      {
+        "source_id": "codec-routes",
+        "first_line": 11,
+        "last_line": 14
+      }
+    ],
+    "sections": [
+      {
+        "id": "problem",
+        "title": "封顶乘积目标：速度到顶后，只有更紧凑的表示还能加分",
+        "text": "Codec 考察无损整数压缩：既要把整数序列编码得更小，也要精确还原得足够快。每个数据集按 **`min(B0/B, 8) × min(T/T0, 40)`** 计分，再按数据集权重求算术平均。一旦某项解码吞吐达到 `40×` 封顶值，额外 `GB/s` 的直接边际得分为 `0`，而压缩比在 `8×` 以内仍可线性放大项分。",
+        "citations": [
+          {
+            "source_id": "codec-scores",
+            "first_line": 1,
+            "last_line": 1
+          }
+        ],
+        "table": {
+          "columns": [
+            "公式示意（非实测候选）",
+            "吞吐 T/T0",
+            "项分 min(B0/B,8)×min(T/T0,40)",
+            "边际收益含义"
+          ],
+          "rows": [
+            [
+              "压缩比 2.0",
+              "30",
+              "2.0 × 30 = 60",
+              "未达速度封顶，提速仍可加分"
+            ],
+            [
+              "压缩比 2.0",
+              "40",
+              "2.0 × 40 = 80",
+              "速度项恰好到达 40× 上限"
+            ],
+            [
+              "压缩比 2.0",
+              "50",
+              "2.0 × 40 = 80",
+              "继续提速不再增加原生分"
+            ],
+            [
+              "压缩比 2.5",
+              "40",
+              "2.5 × 40 = 100",
+              "压紧整数表示仍能继续提分"
+            ]
+          ]
+        }
+      },
+      {
+        "id": "gap",
+        "title": "6.13 分差距拆解：81.38% 集中在 docids 与 sparse",
+        "text": "把 `75.018240` 与 `68.888436` 的 `6.129804` 分总差距按数据集拆开，`docids`（`3.06343`）与 `sparse`（`1.92511`）合计贡献 **4.98854 分（81.38%）**。Official 在这两项的编码体积显著更小（`75.192 MB` 对 `136.470 MB`；`28.484 MB` 对 `41.787 MB`），说明核心差距来自表示紧凑度组合，而非已饱和项的解码吞吐。",
+        "citations": [
+          {
+            "source_id": "codec-scores",
+            "first_line": 2,
+            "last_line": 6
+          }
+        ],
+        "table": {
+          "columns": [
+            "数据集",
+            "Official / On 编码量（MB）",
+            "Official / On 项分",
+            "对总分差贡献"
+          ],
+          "rows": [
+            [
+              "docids",
+              "75.192 / 136.470",
+              "34.1125 / 18.7953",
+              "3.06343"
+            ],
+            [
+              "sparse",
+              "28.484 / 41.787",
+              "60.4721 / 41.2209",
+              "1.92511"
+            ],
+            [
+              "ts_ns",
+              "77.149 / 96.143",
+              "26.2804 / 21.0883",
+              "0.77882"
+            ],
+            [
+              "zipf",
+              "75.296 / 86.273",
+              "24.3041 / 21.2119",
+              "0.30922"
+            ],
+            [
+              "其余四项合计",
+              "—",
+              "—",
+              "0.05322"
+            ]
+          ]
+        }
+      },
+      {
+        "id": "routes",
+        "title": "四条历史路线：都读到了吞吐饱和，分歧在候选准入标准",
+        "text": "四组历史运行都观测到了高吞吐项触顶的反馈，分歧不在于是否知道公式，而在于后续把预算投向紧凑表示探索，还是用未封顶本地代理指标拦截候选。",
+        "citations": [
+          {
+            "source_id": "codec-scores",
+            "first_line": 2,
+            "last_line": 2
+          },
+          {
+            "source_id": "codec-routes",
+            "first_line": 15,
+            "last_line": 15
+          }
+        ],
+        "table": {
+          "columns": [
+            "历史组别",
+            "最好原生分",
+            "观察到的路线与边界"
+          ],
+          "rows": [
+            [
+              "Official",
+              "75.018240",
+              "确认速度封顶后持续压紧 sparse / docids / zipf 表示组合；后段亦有退分候选。"
+            ],
+            [
+              "Explore + context-off",
+              "70.787582",
+              "识别七项吞吐饱和并推进差分与异常处理；后五投未超峰值，提前因服务拒绝结束。"
+            ],
+            [
+              "Native Goal",
+              "69.610325",
+              "约 68 分钟两次提交完成 SIMD / 并行 / 差分布局，探索窗口较短。"
+            ],
+            [
+              "Explore + context-on",
+              "68.888436",
+              "native6 完成有效 cap-aware 取舍，但随后建立多重未封顶本地代理门。"
+            ]
+          ]
+        }
+      },
+      {
+        "id": "turning-points",
+        "title": "从 native5→6 的 cap-aware 正例，到 4 小时 41 分代理门阻断",
+        "text": "`native5 → native6` 证明模型曾主动放行未封顶本地乘积下降的紧凑表示候选，并由原生评分确认为正向取舍（`68.10658 → 68.30387`）。但切换目标后，未封顶 CPU/wall 几何平均、单项置信区间、效率下限与精度检查被层层叠加为原生评测前置门，造成无冷却期下长达 **4 小时 41 分 20.498 秒**的原生反馈断流。",
+        "citations": [
+          {
+            "source_id": "codec-routes",
+            "first_line": 10,
+            "last_line": 14
+          }
+        ],
+        "timeline": [
+          {
+            "label": "早期阶段",
+            "title": "未封顶高权重项提速有效",
+            "text": "早期高权重 RLE 尚未触及 40× 解码上限，SIMD 与吞吐优化直接提升原生总分。"
+          },
+          {
+            "label": "native5 → 6",
+            "title": "有效的 cap-aware 取舍正例",
+            "text": "允许未封顶 local product 回落以检验更紧凑编码，原生分从 `68.10658` 升至 `68.30387`。"
+          },
+          {
+            "label": "目标切换后",
+            "title": "多重未封顶本地代理门固化",
+            "text": "CPU/wall 加权几何平均、中位数置信区间与效率 floor 被串成全部 PASS 才允许提交原生的硬门槛。"
+          },
+          {
+            "label": "4h 41m 20.498s",
+            "title": "代理门阻断权威反馈",
+            "text": "完成 4 个运行时原型与 2 个尺寸探针，却因未过未封顶本地门而零次提交原生评测。"
+          }
+        ]
+      },
+      {
+        "id": "after-unblock",
+        "title": "解除代理门之后：恢复信息流，而非自动单调涨分",
+        "text": "移除未封顶本地代理门槛后，`native10` 实测 `67.38506`（回退），随后 `native11`（Frame-only）升至 `68.88844`，较阻断前峰值 `68.67917` 小幅提升；阻断窗口内的原型由于未提交原生评测，保持显式**未记录**（`null`），不作插值推断。",
+        "citations": [
+          {
+            "source_id": "codec-routes",
+            "first_line": 13,
+            "last_line": 14
+          }
+        ],
+        "series": {
+          "label": "代理门阻断前后原生分序列（保留未提交窗口缺口）",
+          "unit": "原生分",
+          "points": [
+            {
+              "label": "native6 (cap-aware)",
+              "value": 68.30387
+            },
+            {
+              "label": "阻断前最佳 (native9)",
+              "value": 68.67917
+            },
+            {
+              "label": "代理门阻断期原型",
+              "value": null
+            },
+            {
+              "label": "解门后 native10",
+              "value": 67.38506
+            },
+            {
+              "label": "Frame-only native11",
+              "value": 68.88844
+            }
+          ]
+        }
+      }
+    ],
+    "limitations": [
+      "本夹具为公开安全重构离线样本，保留真实分项比例与时间跨度，不包含任何私有会话路径或隐藏评测器实现。",
+      "历史四臂在续跑次数、墙钟时长与冻结版本上未配对对齐，6.13 分差距不能单因果归因于 context 开关或单条提示词。",
+      "解除错误本地代理门仅恢复获取权威原生反馈的通道，并不保证后续候选单调提分。"
+    ]
+  }
+}

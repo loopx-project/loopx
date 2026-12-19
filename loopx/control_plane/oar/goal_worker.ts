@@ -44,9 +44,9 @@ export const TERMINAL_STATE_SCHEMA_VERSION = "goal_terminal_state_v0";
 export const SOURCE_COMPLETENESS_SCHEMA_VERSION = "goal_terminal_source_completeness_v0";
 export const DEFAULT_RETRY_MINUTES = 3;
 export const MAX_RETRY_MINUTES = 30;
-export const DEFAULT_TURN_TIMEOUT_MS = 120 * 60 * 1000;
+export const DEFAULT_TURN_TIMEOUT_MS: number | null = null;
 export const DEFAULT_MAX_TURNS = 10_000;
-export const DEFAULT_MAX_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_DURATION_MS: number | null = null;
 export const LEASE_STALE_MS = 5 * 60 * 1000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 60 * 1000;
 export const DEFAULT_MAX_DISPATCH_REJECTIONS = 3;
@@ -177,8 +177,8 @@ export interface RunOarGoalWorkerOptions {
   readonly provider?: string | null;
   readonly permissionMode?: LoopxPermissionMode;
   readonly maxTurns?: number;
-  readonly maxDurationMs?: number;
-  readonly turnTimeoutMs?: number;
+  readonly maxDurationMs?: number | null;
+  readonly turnTimeoutMs?: number | null;
   readonly leaseHeartbeatIntervalMs?: number;
   readonly maxDispatchRejections?: number;
   readonly maxCycles?: number;
@@ -1086,7 +1086,10 @@ export async function runOarGoalWorker(
 
     const sleepWithLeaseWatch = async (requestedMs: number): Promise<boolean> => {
       if (leaseLost || terminatedBySignal) return false;
-      const delayMs = Math.min(requestedMs, maxDurationMs - (now() - state.startedAt));
+      const delayMs =
+        maxDurationMs !== null && maxDurationMs > 0
+          ? Math.min(requestedMs, maxDurationMs - (now() - state.startedAt))
+          : requestedMs;
       if (delayMs <= 0) return true;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const wait = options.sleepImpl ? options.sleepImpl(delayMs) : new Promise<void>((resolve) => {
@@ -1120,15 +1123,19 @@ export async function runOarGoalWorker(
     };
 
     const durationExceeded = new Error("Goal duration budget exhausted");
-    const probeWithDeadline = async (remainingMs: number): Promise<GoalQuotaDecision> => {
+    const probeWithDeadline = async (remainingMs: number | null): Promise<GoalQuotaDecision> => {
       if (leaseLost || terminatedBySignal) {
         throw options.signal?.reason ?? new Error("Goal worker terminated");
       }
       const controller = new AbortController();
       activeProbe = controller;
-      const timeoutMs = Math.min(QUOTA_PROBE_TIMEOUT_MS, remainingMs);
+      const timeoutMs =
+        remainingMs !== null ? Math.min(QUOTA_PROBE_TIMEOUT_MS, remainingMs) : QUOTA_PROBE_TIMEOUT_MS;
       const timer = setTimeout(
-        () => controller.abort(remainingMs <= QUOTA_PROBE_TIMEOUT_MS ? durationExceeded : undefined),
+        () =>
+          controller.abort(
+            remainingMs !== null && remainingMs <= QUOTA_PROBE_TIMEOUT_MS ? durationExceeded : undefined,
+          ),
         Math.ceil(timeoutMs),
       );
       const aborted = new Promise<never>((_, reject) => {
@@ -1244,8 +1251,9 @@ export async function runOarGoalWorker(
 
       if (leaseLost) return leaseLostResult(state);
       if (terminatedBySignal) return terminatedResult(state);
-      const remainingProbeMs = maxDurationMs - (now() - state.startedAt);
-      if (remainingProbeMs <= 0) return await pauseAtDurationLimit();
+      const hasDurationLimit = maxDurationMs !== null && maxDurationMs > 0;
+      const remainingProbeMs = hasDurationLimit ? maxDurationMs - (now() - state.startedAt) : null;
+      if (remainingProbeMs !== null && remainingProbeMs <= 0) return await pauseAtDurationLimit();
 
       let decision: GoalQuotaDecision;
       try {
@@ -1253,7 +1261,9 @@ export async function runOarGoalWorker(
       } catch (error) {
         if (leaseLost) return leaseLostResult(state);
         if (terminatedBySignal) return terminatedResult(state);
-        if (error === durationExceeded || now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
+        if (error === durationExceeded || (hasDurationLimit && now() - state.startedAt >= maxDurationMs)) {
+          return await pauseAtDurationLimit();
+        }
         const retry = computeGoalRetryPlan(state);
         state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
@@ -1265,7 +1275,7 @@ export async function runOarGoalWorker(
 
       if (leaseLost) return leaseLostResult(state);
       if (terminatedBySignal) return terminatedResult(state);
-      if (now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
+      if (hasDurationLimit && now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
       state.probeRetryCount = 0;
 
       if (isGoalTerminalNoFollowup(decision)) {
@@ -1359,9 +1369,18 @@ export async function runOarGoalWorker(
           }
         }
 
-        const remainingDurationMs = maxDurationMs - (now() - state.startedAt);
-        if (remainingDurationMs <= 0) return await pauseAtDurationLimit();
-        const effectiveTurnTimeoutMs = Math.max(1, Math.min(turnTimeoutMs, remainingDurationMs));
+        const remainingDurationMs =
+          maxDurationMs !== null && maxDurationMs > 0 ? maxDurationMs - (now() - state.startedAt) : null;
+        if (remainingDurationMs !== null && remainingDurationMs <= 0) return await pauseAtDurationLimit();
+        const hasTurnTimeout = turnTimeoutMs !== null && turnTimeoutMs > 0;
+        const effectiveTurnTimeoutMs =
+          hasTurnTimeout && remainingDurationMs !== null
+            ? Math.max(1, Math.min(turnTimeoutMs, remainingDurationMs))
+            : hasTurnTimeout
+              ? Math.max(1, turnTimeoutMs)
+              : remainingDurationMs !== null
+                ? Math.max(1, remainingDurationMs)
+                : undefined;
 
         const isInitialTask = !state.initialTaskDelivered && Boolean(state.pendingTaskBody);
         const promptText = isInitialTask
@@ -1394,7 +1413,7 @@ export async function runOarGoalWorker(
           sessionKey: openSessionKey,
           input: promptText,
           inputId,
-          timeoutMs: effectiveTurnTimeoutMs,
+          ...(effectiveTurnTimeoutMs !== undefined ? { timeoutMs: effectiveTurnTimeoutMs } : {}),
         });
         const settled = await Promise.race([
           promptPromise.then((runResult) => ({ kind: "settled" as const, runResult })),

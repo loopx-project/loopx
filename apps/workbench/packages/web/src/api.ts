@@ -8,11 +8,21 @@ import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
-import type { ObservedHostSubagent } from '../../daemon/src/subagent-tool';
+import type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
+export interface SubagentHistoryResponse {
+  threadId: string;
+  parentTitle?: string;
+  conversationId: string;
+  subagent: ObservedHostSubagent;
+  events: StoredEvent[];
+  truncated: boolean;
+  unavailable?: string;
+}
+
 export interface GeneralSettings {
   /** Shared startup preference stored by the daemon. */
   startupPage: 'new-thread' | 'recent-thread';
@@ -2068,6 +2078,15 @@ export class Api {
       if (error instanceof ApiError && error.status === 404) return empty;
       throw error;
     }
+  }
+
+  async subagentHistory(threadId: string, conversationId: string, signal?: AbortSignal): Promise<SubagentHistoryResponse> {
+    return this.request(
+      'GET',
+      `/api/threads/${encodeURIComponent(threadId)}/subagents/${encodeURIComponent(conversationId)}/history`,
+      undefined,
+      { signal },
+    );
   }
 
   sections(): Promise<Section[]> {

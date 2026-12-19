@@ -14,6 +14,7 @@ export interface GoalDispatchProps {
   threadEvents?: readonly StoredEvent[];
   hostSubagents?: readonly DispatchedAgentEntry[];
   onOpenThread?: (threadId: string) => void;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
   onOpenSteward?: () => void;
   onOpenConversation?: () => void;
   onOpenExternalRuns?: () => void;
@@ -34,10 +35,14 @@ export function dispatchLabel(state: DispatchedAgentState) {
   }
 }
 
-function destination({ target }: DispatchedAgentEntry, props: GoalDispatchProps) {
-  const { onOpenThread } = props;
+function destination(entry: DispatchedAgentEntry, props: GoalDispatchProps) {
+  const { target } = entry;
+  const { onOpenThread, onOpenSubagent } = props;
   switch (target.kind) {
     case 'thread': return onOpenThread && (() => onOpenThread(target.threadId));
+    case 'host_subagent':
+      if (target.conversationId) return onOpenSubagent && (() => onOpenSubagent(entry));
+      return onOpenThread && (() => onOpenThread(target.threadId));
     case 'steward': return props.onOpenSteward;
     case 'overview': return props.onOpenExternalRuns ?? props.onOpenConversation;
     case 'none': return undefined;
@@ -56,8 +61,9 @@ export function DispatchedAgentList(props: StripProps & { dock?: boolean }) {
         const host = entry.source === 'host_subagent';
         const icon = !host && agents?.find(agent => agent.id === entry.agentId)?.icon;
         const note = entry.summary || entry.hostSurface;
-        return <div key={entry.id} className="wb-dispatch-row" role="listitem"
-          data-testid={dock ? 'wb-sup-dispatched-row' : undefined} data-dispatch-source={entry.source} data-dispatch-state={entry.state}>
+        return <div key={entry.id} className={`wb-dispatch-row${open ? ' is-clickable' : ''}`} role="listitem"
+          data-testid={dock ? 'wb-sup-dispatched-row' : undefined} data-dispatch-source={entry.source} data-dispatch-state={entry.state}
+          onClick={open}>
           <span className={`sidebar-ws-dot ${entry.live ? 'is-running is-live' : entry.active ? 'is-waiting' : 'is-idle'}`} aria-hidden="true" />
           {icon && <AgentMark path={icon} size={13} />}
           <span className="wb-dispatch-name">{entry.displayName}</span>
@@ -65,7 +71,7 @@ export function DispatchedAgentList(props: StripProps & { dock?: boolean }) {
           {note && <span className="wb-dispatch-note">{note}</span>}
           <span className="wb-dispatch-state">{dispatchLabel(entry.state)}</span>
           {open && <button type="button" className="icon-btn" aria-label={t('loopx.dispatch.open', entry.displayName)}
-            onClick={open}><IconArrowRight size={15} /></button>}
+            onClick={(e) => { e?.stopPropagation(); open(); }}><IconArrowRight size={15} /></button>}
         </div>;
       })}
     </div>

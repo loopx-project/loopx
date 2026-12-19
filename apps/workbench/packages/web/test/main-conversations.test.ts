@@ -47,7 +47,7 @@ test('Goal picker offers the localized permission boundary and only enables supp
     id, available: id !== 'full_access', sandboxed: id === 'workspace_auto', isDefault: id === 'workspace_auto',
   })) };
   try {
-    for (const [locale, fullLabel] of [['zh', '完全访问（无沙盒）'], ['en', 'Full access (no sandbox)'], ['ja', '完全アクセス（サンドボックスなし）']] as const) {
+    for (const [locale, fullLabel] of [['zh', '完全访问（无沙箱）'], ['en', 'Full access (no sandbox)'], ['ja', '完全アクセス（サンドボックスなし）']] as const) {
       setLocale(locale);
       assert.equal(defaultGoalPermission(capability), 'workspace_auto');
       assert.equal(permissionCopy('full_access', capability).label, fullLabel);

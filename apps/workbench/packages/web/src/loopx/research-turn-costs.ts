@@ -3,7 +3,7 @@ import { ActionError } from './actions';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 
 export interface Capture {
-  pack_id: string; analysis_key: string; title: string; scope: { goal_id: string };
+  pack_id: string; owner_goal_id?: string; analysis_key: string; title: string; scope: { goal_id: string };
   solver_usage?: { artifact: string; artifact_sha256: string; applicability: string; projection: TrajectorySolverUsage };
 }
 export interface Captures { catalog: { packs: Capture[]; unreadable_pack_ids?: string[] }; pack: Capture | null }
@@ -36,8 +36,9 @@ async function read(token: string | undefined, goal: string, params: Record<stri
 }
 export async function readCaptures(token: string | undefined, goal: string, pack: string | null, signal: AbortSignal, hostId: string | null = getLoopxHostId()): Promise<Captures> {
   const body = await read(token, goal, pack ? { pack_id: pack } : {}, signal, hostId);
-  if (!Array.isArray(body.catalog?.packs) || body.catalog.packs.some((p: Capture) => p.scope?.goal_id !== goal) ||
-      (body.pack && (body.pack.scope?.goal_id !== goal || (pack && body.pack.pack_id !== pack)))) throw new Error('Capture scope mismatch');
+  const ownerOf = (p: Capture) => p.owner_goal_id ?? p.scope?.goal_id;
+  if (!Array.isArray(body.catalog?.packs) || body.catalog.packs.some((p: Capture) => ownerOf(p) !== goal) ||
+      (body.pack && (ownerOf(body.pack) !== goal || (pack && body.pack.pack_id !== pack)))) throw new Error('Capture scope mismatch');
   return body;
 }
 export async function readTurn(token: string | undefined, goal: string, pack: Capture, turn: string, signal: AbortSignal, hostId: string | null = getLoopxHostId()): Promise<string> {

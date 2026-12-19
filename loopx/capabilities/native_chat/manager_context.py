@@ -411,6 +411,7 @@ def native_manager_context(
     *,
     runtime_root: Path,
     capture_root: Path,
+    isolated_cascade: bool = False,
 ) -> dict[str, Any]:
     """Move oversized supporting sections into the private snapshot and emit primed deltas.
 
@@ -445,7 +446,11 @@ def native_manager_context(
 
         delta_env = os.environ.get(MANAGER_DELTA_DELIVERY_ENV_VAR, "").strip().lower()
         delta_enabled = setting.get("delta_delivery", "auto") != "off" and delta_env != "off"
-        prev_baseline = _active_delta_baseline(adapter, context, delta_enabled=delta_enabled)
+        prev_baseline = (
+            None
+            if isolated_cascade
+            else _active_delta_baseline(adapter, context, delta_enabled=delta_enabled)
+        )
         read_instruction_primed = bool(prev_baseline and prev_baseline.read_instruction_primed)
         reader_cost = len(
             (
@@ -950,7 +955,7 @@ def native_manager_context(
         # Stage candidate baseline on the adapter; AntigravityAdapter commits it ONLY
         # after this exact Turn completes on the same cascade without rollover/failure.
         cascade_id = getattr(adapter, "cascade_id", None)
-        if isinstance(cascade_id, str) and cascade_id:
+        if not isolated_cascade and isinstance(cascade_id, str) and cascade_id:
             auth_scope = context.get("authorization_scope_id")
             candidate_baseline = ManagerContextDeltaBaseline(
                 cascade_id=cascade_id,

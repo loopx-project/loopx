@@ -53,7 +53,7 @@ export function GoalPermissionPicker({ capability, value, onChange, disabled = f
   const continueActive = Boolean(autoContinue && autoContinue.available && autoContinue.checked);
   const continueHint = autoContinue
     ? !autoContinue.available
-      ? (autoContinue.disabledReason ?? t('loopx.goal.autoContinuePermissionHint'))
+      ? (autoContinue.disabledReason ?? t(autoContinue.reviewed ? 'loopx.goal.autoContinueReadOnlyHint' : 'loopx.goal.autoContinuePermissionHint'))
       : autoContinue.checked
         ? t(autoContinue.reviewed ? 'loopx.goal.autoContinueReviewedHint' : 'loopx.goal.autoContinueManagedHint')
         : t('loopx.goal.autoContinueOffHint')

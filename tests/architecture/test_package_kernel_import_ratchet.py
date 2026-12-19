@@ -5,7 +5,7 @@ Section 5: a capability package "may only register providers, capability
 contracts and CLI subcommands through `CapabilityRegistry`; it never imports
 kernel-private modules." Existing private edges are migration debt. The
 Section 5 supported host integration decision records the public Turn
-facade and file-lock API used by Ark and MemT. This guard pins every
+facade and file-lock API used by MemT. This guard pins every
 edge exactly so a new one needs a recorded decision and a removed one
 lowers the pin in the same PR, following `test_top_level_module_budget`.
 """

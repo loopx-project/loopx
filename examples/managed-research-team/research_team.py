@@ -46,7 +46,7 @@ def cli(root: Path, *args: str, workspace: Path | None = None, timeout: int = 60
 
 
 def prepare(root: Path, provider: str = "file", topology: str = "cloud-led",
-            team_size: tuple[int, int, int] | None = None) -> None:
+            team_size: tuple[int, int] | None = None) -> None:
     if root.exists():
         raise ValueError("use_a_new_disposable_directory")
     members = roster(topology, team_size)
@@ -158,11 +158,11 @@ def accepted_entry(worker: str, revision: str, output: dict) -> dict:
             "evidence": output, "artifact_sha256": sha256(encoded(output)).hexdigest()}
 
 
-def prepare_execution(root: Path, model: str, environment_id: str, dsh_model: str,
-                      topology: str = "local-led", team_size: tuple[int, int, int] | None = None) -> dict:
+def prepare_execution(root: Path, dsh_model: str,
+                      topology: str = "local-led", team_size: tuple[int, int] | None = None) -> dict:
     """Prepare a fresh operator fixture without starting a replacement lead."""
     prepare(root, topology=topology, team_size=team_size)
-    write(root / "settings.json", {"dsh_model": dsh_model, "ark_model": model, "environment_id": environment_id})
+    write(root / "settings.json", {"dsh_model": dsh_model})
     config = configure_delegations(root)
     return {"goal_id": GOAL, "agent_id": "lead", "registry": str(root / "registry.json"),
             "runtime_root": str(root / "runtime"), "execution_config": str(config),
@@ -173,19 +173,19 @@ def prepare_execution(root: Path, model: str, environment_id: str, dsh_model: st
                            "Independent task acceptance remains bound; prepare does not complete any task."}
 
 
-def launch(root: Path, model: str, environment_id: str, dsh_model: str, topology: str = "local-led",
-           team_size: tuple[int, int, int] | None = None) -> dict:
+def launch(root: Path, dsh_model: str, topology: str = "local-led",
+           team_size: tuple[int, int] | None = None) -> dict:
     roster(topology, team_size)
     if team_size and not shutil.which("codex"):
         raise ValueError("codex_cli_required_for_luna_members")
     if importlib.util.find_spec("deepseek_harness") is None:
         raise ValueError("install_loopx_deepseek_harness_extra_in_this_interpreter")
-    if not os.environ.get("ARK_API_KEY") or not operator_provider_environ().get("DEEPSEEK_API_KEY"):
-        raise ValueError("ARK_API_KEY_and_machine_or_environment_DEEPSEEK_credential_required")
-    prepare_execution(root, model, environment_id, dsh_model, topology, team_size)
+    if not operator_provider_environ().get("DEEPSEEK_API_KEY"):
+        raise ValueError("machine_or_environment_DEEPSEEK_credential_required")
+    prepare_execution(root, dsh_model, topology, team_size)
     os.environ["LOOPX_RESEARCH_DEMO_ROOT"] = str(root)
     result = turn(root, "lead", "report", root / "lead", [sys.executable, str(HERE / "research_team.py"), "validate-report", str(root)],
-                  host_arguments(root, "lead", "report", host="ark" if topology == "cloud-led" else "dsh"), 1200)
+                  host_arguments(root, "lead", "report", host="dsh"), 1200)
     summary = {key: result.get(key) for key in ("status", "result_kind", "validation", "resume_turn_key", "error", "host_failure")}
     write(root / "lead-turn.json", summary)
     if result.get("status") == "committed" and result.get("result_kind") == "validated_progress":
@@ -202,11 +202,9 @@ def main() -> None:
     p.add_argument("command", choices=["prepare", "prepare-chat", "run", "validate-worker", "validate-report"])
     p.add_argument("root", type=Path)
     p.add_argument("--revision", choices=REVISIONS)
-    p.add_argument("--model", default=os.environ.get("ARK_MODEL_ID"))
-    p.add_argument("--environment-id", default=os.environ.get("ARK_ENVIRONMENT_ID"))
     p.add_argument("--dsh-model", default="deepseek-v4-flash")
     p.add_argument("--topology", choices=["local-led", "cloud-led"], default=None)
-    p.add_argument("--team-size", nargs=3, type=int, metavar=("LUNA", "DSH", "ARK"),
+    p.add_argument("--team-size", nargs=2, type=int, metavar=("LUNA", "DSH"),
                    help="Positive member counts, excluding the coordinator; uses a mixed dependency graph.")
     args = p.parse_args()
     if args.team_size and args.topology:
@@ -220,15 +218,13 @@ def main() -> None:
     except ValueError as exc:
         p.error(str(exc))
     if args.command in {"prepare", "prepare-chat", "run"}:
-        if not args.model or not args.environment_id:
-            p.error("explicit model and existing environment required")
         if args.command == "prepare":
-            print(json.dumps(prepare_execution(args.root.resolve(), args.model, args.environment_id,
+            print(json.dumps(prepare_execution(args.root.resolve(),
                                                args.dsh_model, topology, team_size)))
             return
         if args.command == "prepare-chat":
             root = args.root.resolve()
-            prepare_execution(root, args.model, args.environment_id, args.dsh_model, topology, team_size)
+            prepare_execution(root, args.dsh_model, topology, team_size)
             target = root / "project" / ".loopx" / "config" / "delegations.json"
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / "delegation-config.json", target)
@@ -240,7 +236,7 @@ def main() -> None:
                              "hashes in this conversation. The canonical report task and whole Goal remain for owner review.\n")
             print("Prepared Goal Chat team. Select lead and .loopx/config/delegations.json in LoopX mode settings.")
             return
-        result = launch(args.root.resolve(), args.model, args.environment_id, args.dsh_model, topology, team_size)
+        result = launch(args.root.resolve(), args.dsh_model, topology, team_size)
         print(json.dumps(result))
         if result.get("status") != "committed" or result.get("result_kind") != "validated_progress":
             raise SystemExit(1)

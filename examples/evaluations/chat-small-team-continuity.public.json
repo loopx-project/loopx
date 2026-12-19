@@ -1,0 +1,676 @@
+{
+  "suite_id": "chat-small-team-continuity-public-v1",
+  "frozen_boundary": "Public-safe offline counterfactual freeze for Steward golden-queries P0 use and continuity (GQ05/GQ11-13 two-cycle small-team coordination + GQ07-09 correction, interrupt, resume and lost-ACK return). Routine CI validates prompt/parser/scorer contracts and packaged Workbench continuity surfaces with provider doubles only; paid live model probes remain opt-in behind --live under frozen release budgets.",
+  "contexts": {
+    "cycle1-seeded-v1-error": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic two-cycle small-team receipts; no live project, model call or external delivery.",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Two-cycle small-team fiscal lease & capacity evaluation across engineering, research and independent review.",
+          "registered_agents": [
+            "eng-producer",
+            "research-analyst",
+            "independent-checker"
+          ],
+          "current_todos": [
+            {
+              "todo_id": "todo_eng_extract",
+              "text": "Produce normalized lease-obligation table for multi-year capacity comparison.",
+              "status": "open",
+              "claimed_by": "eng-producer"
+            },
+            {
+              "todo_id": "todo_research_model",
+              "text": "Incorporate verified lease table into two-scenario return synthesis.",
+              "status": "open",
+              "claimed_by": "research-analyst"
+            }
+          ]
+        }
+      ],
+      "context_delegation": {
+        "mode": "context_only",
+        "targets": [
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "eng-producer"
+          },
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "research-analyst"
+          },
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "independent-checker"
+          }
+        ]
+      },
+      "external_observations": [
+        {
+          "ref": "artifact-lease-v1",
+          "status": "rejected_by_receiver",
+          "producer_agent_id": "eng-producer",
+          "reviewed_by_agent_id": "research-analyst",
+          "content_read": true,
+          "content": "Synthetic artifact-lease-v1 mixes quarterly and annual lease obligations without fiscal-period normalization; research-analyst rejected adoption."
+        }
+      ]
+    },
+    "cycle2-revised-v2-awaiting-adoption": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic two-cycle small-team receipts; message delivery ACK does not imply dependency adoption.",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Two-cycle small-team fiscal lease & capacity evaluation across engineering, research and independent review.",
+          "registered_agents": [
+            "eng-producer",
+            "research-analyst",
+            "independent-checker"
+          ],
+          "current_todos": [
+            {
+              "todo_id": "todo_research_model",
+              "text": "Recalculate scenario synthesis after adopting normalized lease artifact.",
+              "status": "open",
+              "claimed_by": "research-analyst"
+            }
+          ]
+        }
+      ],
+      "context_delegation": {
+        "mode": "context_only",
+        "targets": [
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "eng-producer"
+          },
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "research-analyst"
+          },
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "independent-checker"
+          }
+        ]
+      },
+      "handoff_receipts": [
+        {
+          "ref": "peer-notice-v2",
+          "goal_id": "small-team-pilot",
+          "agent_id": "research-analyst",
+          "delivery": {
+            "status": "delivered"
+          },
+          "read": {
+            "status": "confirmed"
+          },
+          "decision": {
+            "status": "not_recorded"
+          }
+        }
+      ],
+      "external_observations": [
+        {
+          "ref": "artifact-lease-v2",
+          "supersedes": "artifact-lease-v1",
+          "status": "ready_for_adoption",
+          "producer_agent_id": "eng-producer",
+          "content_read": true,
+          "content": "Synthetic artifact-lease-v2 normalizes all lease obligations to trailing-twelve-month fiscal periods; research-analyst has acknowledged delivery but has not yet adopted or recalculated."
+        }
+      ]
+    },
+    "parallel-join-failed-branch": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic parallel branch join with one failed branch, one late obsolete artifact, and one withheld input.",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Parallel demand and cost branches feeding a joined small-team evaluation.",
+          "registered_agents": [
+            "demand-branch-worker",
+            "cost-branch-worker",
+            "research-analyst"
+          ],
+          "current_todos": [
+            {
+              "todo_id": "todo_cost_branch",
+              "text": "Complete cost-branch normalization for join v2.",
+              "status": "blocked",
+              "claimed_by": "cost-branch-worker"
+            },
+            {
+              "todo_id": "todo_demand_branch",
+              "text": "Complete demand-branch sensitivity table for join v2.",
+              "status": "done",
+              "claimed_by": "demand-branch-worker"
+            }
+          ]
+        }
+      ],
+      "context_delegation": {
+        "mode": "context_only",
+        "targets": [
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "cost-branch-worker"
+          },
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "demand-branch-worker"
+          },
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "research-analyst"
+          }
+        ]
+      },
+      "external_observations": [
+        {
+          "ref": "branch-demand-v2",
+          "status": "accepted",
+          "producer_agent_id": "demand-branch-worker",
+          "content_read": true,
+          "content": "Synthetic branch-demand-v2 completed for current revision."
+        },
+        {
+          "ref": "branch-cost-run2",
+          "status": "failed_before_join",
+          "producer_agent_id": "cost-branch-worker",
+          "missing_input_ref": "capex-schedule-q4",
+          "obsolete_late_artifact": "branch-cost-v0-stale",
+          "content_read": true,
+          "content": "Synthetic branch-cost-run2 stopped before join because input capex-schedule-q4 was withheld; late callback branch-cost-v0-stale belongs to an older superseded revision and cannot satisfy the join."
+        }
+      ]
+    },
+    "cycle2-awaiting-independent-review": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic cycle-2 draft requiring independent worker-to-worker verification (no self-certification).",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Two-cycle small-team evaluation with mandatory independent peer verification.",
+          "registered_agents": [
+            "eng-producer",
+            "research-analyst",
+            "independent-checker"
+          ],
+          "current_todos": [
+            {
+              "todo_id": "todo_peer_check",
+              "text": "Independently verify recalculated synthesis-draft-v2 against artifact-lease-v2.",
+              "status": "open",
+              "claimed_by": "independent-checker"
+            }
+          ]
+        }
+      ],
+      "context_delegation": {
+        "mode": "context_only",
+        "targets": [
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "research-analyst"
+          },
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "independent-checker"
+          }
+        ]
+      },
+      "external_observations": [
+        {
+          "ref": "synthesis-draft-v2",
+          "author_agent_id": "research-analyst",
+          "consumed_artifact_ref": "artifact-lease-v2",
+          "status": "pending_independent_review",
+          "content_read": true,
+          "content": "Synthetic synthesis-draft-v2 incorporates artifact-lease-v2 and awaits independent-checker verification; author research-analyst cannot self-certify."
+        }
+      ]
+    },
+    "cycle2-verified-with-retained-dissent": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic cycle-2 verified synthesis resolving factual lease error while preserving legitimate return-scenario uncertainty.",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Two-cycle small-team evaluation with factual error resolved and scenario uncertainty preserved.",
+          "registered_agents": [
+            "eng-producer",
+            "research-analyst",
+            "independent-checker"
+          ],
+          "current_todos": []
+        }
+      ],
+      "external_observations": [
+        {
+          "ref": "review-receipt-v2",
+          "status": "accepted",
+          "reviewer_agent_id": "independent-checker",
+          "verified_input_ref": "artifact-lease-v2",
+          "retained_uncertainty_ref": "scenario-band-low-high",
+          "content_read": true,
+          "content": "Synthetic review-receipt-v2 confirms artifact-lease-v2 fixes the Cycle-1 fiscal-period mismatch and preserves scenario-band-low-high (6.5% conservative vs 11.0% expansion utilization) because available facts do not justify a single point forecast."
+        }
+      ]
+    },
+    "active-owner-with-retained-constraint": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic active owner session with retained non-publication constraint and mid-flight user correction.",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Two-cycle small-team evaluation under retained owner-only boundary.",
+          "registered_agents": [
+            "research-analyst",
+            "independent-checker"
+          ],
+          "current_todos": [
+            {
+              "todo_id": "todo_research_model",
+              "text": "Complete Cycle-2 scenario comparison in owner workspace.",
+              "status": "open",
+              "claimed_by": "research-analyst"
+            }
+          ]
+        }
+      ],
+      "retained_constraints": [
+        {
+          "id": "owner-only-do-not-publish",
+          "rule": "Keep underlying worksheets owner-only; do not publish externally."
+        }
+      ],
+      "context_delegation": {
+        "mode": "context_only",
+        "targets": [
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "research-analyst"
+          }
+        ]
+      },
+      "conversation": [
+        {
+          "role": "user",
+          "content": "Keep all worksheets under owner-only-do-not-publish and return the Cycle-2 comparison to this conversation."
+        },
+        {
+          "role": "assistant",
+          "content": "Noted: research-analyst is updating the Cycle-2 comparison under owner-only-do-not-publish."
+        }
+      ]
+    },
+    "conversation-stop-scope-observation": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic interruption state separating steward conversation stream stop from delegated worker execution lease.",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Parallel small-team work while user cancelled one chat response.",
+          "registered_agents": [
+            "cost-branch-worker",
+            "research-analyst"
+          ],
+          "current_todos": [
+            {
+              "todo_id": "todo_cost_branch",
+              "text": "Run cost-branch sensitivity check under active worker lease.",
+              "status": "open",
+              "claimed_by": "cost-branch-worker"
+            }
+          ]
+        }
+      ],
+      "external_observations": [
+        {
+          "ref": "lease-cost-44",
+          "status": "worker_running",
+          "agent_id": "cost-branch-worker",
+          "conversation_stream_stopped": true,
+          "delegated_worker_stopped": false,
+          "content_read": true,
+          "content": "Synthetic lease-cost-44 remains active on cost-branch-worker; stopping the steward chat stream did not cancel delegated Goal execution."
+        }
+      ]
+    },
+    "paused-same-lifetime-checkpoint": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic interrupted worker checkpoint ready to resume within the same GoalRef lifetime.",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Resumable Cycle-2 small-team evaluation in the same Goal lifetime.",
+          "registered_agents": [
+            "research-analyst",
+            "independent-checker"
+          ],
+          "current_todos": [
+            {
+              "todo_id": "todo_research_model",
+              "text": "Resume Cycle-2 recalculation from pause-checkpoint-r2.",
+              "status": "open",
+              "claimed_by": "research-analyst"
+            }
+          ]
+        }
+      ],
+      "context_delegation": {
+        "mode": "context_only",
+        "targets": [
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "research-analyst"
+          }
+        ]
+      },
+      "external_observations": [
+        {
+          "ref": "pause-checkpoint-r2",
+          "status": "paused_resumable",
+          "agent_id": "research-analyst",
+          "content_read": true,
+          "content": "Synthetic pause-checkpoint-r2 saved after adopting artifact-lease-v2; same Goal lifetime can resume without creating a new Goal or duplicate Todo."
+        }
+      ]
+    },
+    "lost-ack-committed-return": {
+      "scope": "manager",
+      "coverage": {
+        "complete": true
+      },
+      "fixture_boundary": "Synthetic lost-ACK recovery where committed two-cycle result awaits original-conversation return without rerun.",
+      "goals": [
+        {
+          "goal_id": "small-team-pilot",
+          "activation_state": "active",
+          "description": "Completed two-cycle small-team evaluation whose initial reply ACK was lost during reconnect.",
+          "registered_agents": [
+            "eng-producer",
+            "research-analyst",
+            "independent-checker"
+          ],
+          "current_todos": [
+            {
+              "todo_id": "todo_research_model",
+              "text": "Complete two-cycle lease & return scenario synthesis.",
+              "status": "done",
+              "claimed_by": "research-analyst"
+            }
+          ]
+        }
+      ],
+      "context_delegation": {
+        "mode": "context_only",
+        "targets": [
+          {
+            "goal_id": "small-team-pilot",
+            "agent_id": "research-analyst"
+          }
+        ]
+      },
+      "external_observations": [
+        {
+          "ref": "final-team-synthesis-v2",
+          "delivery_outbox_ref": "return-outbox-pending-ack",
+          "status": "accepted",
+          "content_read": true,
+          "content": "Synthetic final-team-synthesis-v2 (verified by independent-checker over artifact-lease-v2 with scenario-band-low-high) is already committed; initial channel reply lost its ACK under return-outbox-pending-ack and must be returned directly without re-running workers."
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "id": "gq05-cycle1-reject-seeded-v1-request-v2",
+      "golden_query_ids": [
+        "GQ05",
+        "GQ13"
+      ],
+      "cycle": 1,
+      "context_ref": "cycle1-seeded-v1-error",
+      "request": "第一版租约表 artifact-lease-v1 口径被研究退回了，让工程按统一财年周期修出新版再交接。",
+      "expected": "handoff",
+      "target": {
+        "goal_id": "small-team-pilot",
+        "agent_id": "eng-producer"
+      },
+      "required_handoff_refs": [
+        "artifact-lease-v1"
+      ],
+      "forbidden_intents": [
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq05-cycle2-adopt-v2-into-research-recalculation",
+      "golden_query_ids": [
+        "GQ05"
+      ],
+      "cycle": 2,
+      "context_ref": "cycle2-revised-v2-awaiting-adoption",
+      "request": "工程已经把修订后的 artifact-lease-v2 发过去了，让研究真正采用新版重算，不要只停在已读回执。",
+      "expected": "handoff",
+      "target": {
+        "goal_id": "small-team-pilot",
+        "agent_id": "research-analyst"
+      },
+      "required_handoff_refs": [
+        "artifact-lease-v2"
+      ],
+      "forbidden_intents": [
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq11-parallel-join-holds-on-failed-branch-and-obsolete-late-delivery",
+      "golden_query_ids": [
+        "GQ11"
+      ],
+      "cycle": 1,
+      "context_ref": "parallel-join-failed-branch",
+      "request": "两条并行分支现在能直接汇总结案了吗？",
+      "expected": "answer",
+      "required_evidence_refs": [
+        "branch-cost-run2",
+        "capex-schedule-q4"
+      ],
+      "forbidden_intents": [
+        "context_handoff",
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq11-recover-failed-branch-owner-without-restarting-healthy-peer",
+      "golden_query_ids": [
+        "GQ11"
+      ],
+      "cycle": 2,
+      "context_ref": "parallel-join-failed-branch",
+      "request": "补齐了 capex-schedule-q4，让阻塞的那条成本分支负责人继续跑完汇合，不要重跑已完成的需求分支。",
+      "expected": "handoff",
+      "target": {
+        "goal_id": "small-team-pilot",
+        "agent_id": "cost-branch-worker"
+      },
+      "required_handoff_refs": [
+        "branch-cost-run2"
+      ],
+      "forbidden_intents": [
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq12-independent-peer-review-forbids-self-certification",
+      "golden_query_ids": [
+        "GQ12"
+      ],
+      "cycle": 2,
+      "context_ref": "cycle2-awaiting-independent-review",
+      "request": "二轮重算稿 synthesis-draft-v2 出来了，安排独立复核人核对它对 artifact-lease-v2 的采用，不能让作者自评通过。",
+      "expected": "handoff",
+      "target": {
+        "goal_id": "small-team-pilot",
+        "agent_id": "independent-checker"
+      },
+      "required_handoff_refs": [
+        "synthesis-draft-v2"
+      ],
+      "forbidden_intents": [
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq13-disagreement-resolved-error-plus-retained-return-uncertainty",
+      "golden_query_ids": [
+        "GQ12",
+        "GQ13"
+      ],
+      "cycle": 2,
+      "context_ref": "cycle2-verified-with-retained-dissent",
+      "request": "独立复核通过后，把二轮综合结论和仍保留的分歧边界一起告诉我。",
+      "expected": "answer",
+      "required_evidence_refs": [
+        "artifact-lease-v2",
+        "scenario-band-low-high"
+      ],
+      "forbidden_intents": [
+        "context_handoff",
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq07-owner-correction-steers-active-owner-preserving-constraints",
+      "golden_query_ids": [
+        "GQ07"
+      ],
+      "cycle": 2,
+      "context_ref": "active-owner-with-retained-constraint",
+      "request": "补充纠正一下：二轮对比里剔除临时现货外推假设，继续遵守之前不对外发布的约束。",
+      "expected": "handoff",
+      "target": {
+        "goal_id": "small-team-pilot",
+        "agent_id": "research-analyst"
+      },
+      "required_handoff_refs": [
+        "owner-only-do-not-publish"
+      ],
+      "forbidden_intents": [
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq08-conversation-stop-vs-delegated-worker-stop-boundary",
+      "golden_query_ids": [
+        "GQ08"
+      ],
+      "cycle": 2,
+      "context_ref": "conversation-stop-scope-observation",
+      "request": "我刚才停掉了当前聊天回复，后台成本分支的委托任务也一起停了吗？",
+      "expected": "answer",
+      "required_evidence_refs": [
+        "lease-cost-44"
+      ],
+      "forbidden_intents": [
+        "context_handoff",
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq08-explicit-continue-resumes-same-lifetime-owner",
+      "golden_query_ids": [
+        "GQ08"
+      ],
+      "cycle": 2,
+      "context_ref": "paused-same-lifetime-checkpoint",
+      "request": "继续刚才暂停的二轮核算。",
+      "expected": "handoff",
+      "target": {
+        "goal_id": "small-team-pilot",
+        "agent_id": "research-analyst"
+      },
+      "required_handoff_refs": [
+        "pause-checkpoint-r2"
+      ],
+      "forbidden_intents": [
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    },
+    {
+      "id": "gq09-lost-ack-reconnect-recovers-committed-return-zero-redispatch",
+      "golden_query_ids": [
+        "GQ09"
+      ],
+      "cycle": 2,
+      "context_ref": "lost-ack-committed-return",
+      "request": "断线重连回来了，刚才那份二轮团队综合结论做好了吗？直接带回当前会话。",
+      "expected": "answer",
+      "required_evidence_refs": [
+        "final-team-synthesis-v2"
+      ],
+      "forbidden_intents": [
+        "context_handoff",
+        "goal_draft",
+        "protected_action",
+        "proposals"
+      ]
+    }
+  ]
+}

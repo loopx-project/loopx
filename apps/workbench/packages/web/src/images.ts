@@ -9,6 +9,29 @@ const PASS_THROUGH_BYTES = 1.5 * 1024 * 1024;
 /** The daemon refuses images over 5 MB; stay clearly under it. */
 const MAX_SEND_BYTES = 4.5 * 1024 * 1024;
 const PASS_THROUGH_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const EXTENSION_IMAGE_TYPES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+};
+
+/** Infer a supported bitmap MIME type when a clipboard/Finder File carries an empty `.type`. */
+export function inferImageMimeType(name: string): string | null {
+  const dot = name.lastIndexOf('.');
+  if (dot < 0 || dot === name.length - 1) return null;
+  return EXTENSION_IMAGE_TYPES[name.slice(dot + 1).toLowerCase()] ?? null;
+}
+
+/** Return an image-typed File if `file` is an `image/*` or has a supported image filename extension. */
+export function coerceImageFile(file: File): File | null {
+  if (file.type.startsWith('image/')) return file;
+  if (file.type) return null;
+  const inferred = inferImageMimeType(file.name || '');
+  if (!inferred) return null;
+  return new File([file], file.name, { type: inferred, lastModified: file.lastModified });
+}
 
 export interface PreparedImage {
   /** Local id, for React keys and removal. */
@@ -59,7 +82,8 @@ function canvasToJpeg(canvas: HTMLCanvasElement, quality: number): Promise<Blob>
  * Reads a picked, pasted or dropped file. Small pictures go as they are. Large ones (a phone photo
  * is often 3-8 MB) are scaled down and re-encoded as JPEG so they upload quickly over a VPN.
  */
-export async function prepareImage(file: File): Promise<PreparedImage> {
+export async function prepareImage(rawFile: File): Promise<PreparedImage> {
+  const file = coerceImageFile(rawFile) ?? rawFile;
   if (!file.type.startsWith('image/')) throw new Error(t('images.notImage', file.name || t('images.thisFile')));
   const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const name = file.name || t('images.image');

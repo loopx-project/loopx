@@ -102,8 +102,9 @@ from .replan_rules import (
     FRONTIER_EXHAUSTED_MONITOR_TRIGGER as FRONTIER_EXHAUSTED_MONITOR_TRIGGER,
     TODO_SUCCESSION_GAP_TRIGGER as TODO_SUCCESSION_GAP_TRIGGER,
     GoalFrontierReplanFacts,
-    build_rule_replan_obligation,
-    select_goal_frontier_replan_rule,
+    build_rule_replan_obligation as build_rule_replan_obligation,
+    evaluate_goal_frontier_replan_obligation,
+    select_goal_frontier_replan_rule as select_goal_frontier_replan_rule,
 )
 from .semantic_history import (
     _latest_runs_for_goal,
@@ -518,7 +519,8 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         current_transition_replan_ack=current_transition_replan_ack,
     )
     summary_map = _as_dict(agent_todo_summary)
-    replan_rule = select_goal_frontier_replan_rule(
+    future_schedule_present = _monitor_only_lane_has_future_schedule(agent_todo_summary)
+    return evaluate_goal_frontier_replan_obligation(
         GoalFrontierReplanFacts(
             existing_replan_required=autonomous_replan_is_required(existing_replan_obligation),
             blocking_handoff_gate_count=_blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id),
@@ -551,17 +553,12 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             monitor_count=agent_counts.get("monitor", 0),
             monitor_due_count=safe_non_negative_int(summary_map.get("monitor_due_count")),
             monitor_schedule_gap_count=safe_non_negative_int(summary_map.get("monitor_schedule_gap_count")),
-            future_monitor_schedule_present=_monitor_only_lane_has_future_schedule(agent_todo_summary),
+            future_monitor_schedule_present=future_schedule_present,
             monitor_lane_semantically_valid=monitor_lane_semantically_valid,
-        )
-    )
-    if not replan_rule.derives_obligation:
-        return None
-    return build_rule_replan_obligation(
-        replan_rule.rule,
+        ),
         agent_id=agent_id,
         agent_counts=agent_counts,
-        future_schedule_present=_monitor_only_lane_has_future_schedule(agent_todo_summary),
+        future_schedule_present=future_schedule_present,
         compact_acceptance_gaps=compact_acceptance_gaps,
         succession_gap_items=succession_gap_items,
         long_chain_observation=long_chain_observation,
