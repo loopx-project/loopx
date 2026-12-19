@@ -17,8 +17,10 @@ evidence, or recovery authority.
 | `lark-periodic-report-source` | Bind and settle one exact Agent-selected Goal Channel source for a typed report action without classifying message text | [`periodic_report_request.py`](periodic_report_request.py) |
 | `lark-miaoda-html-report` | Publish an already-rendered periodic report to an operator-selected existing Miaoda app | [`presentation/periodic_report.py`](presentation/periodic_report.py) |
 
-Mention-bearing text delivery is owned by the extension's shared outbound
-contract in [`outbound.py`](outbound.py). Inbox replies and reviewer
+Mention-bearing text delivery is owned by the shared TypeScript `@loopx/lark`
+package (`packages/loopx-lark/src/outbound-readback.ts`) surfaced to Python
+callers via [`outbound.py`](outbound.py) without dual-language Python fallbacks.
+Inbox replies and reviewer
 notifications use the same structured `<at ...>` construction, provider
 dry-run, and exact readback rule. A visible literal `@Name`, successful message
 creation, or matching display text is not mention-delivery evidence. The
