@@ -174,6 +174,68 @@ list 文件打开数为 650 → 444 → 370。各轮绝对耗时存在波动，�
 所有历史超时的原因。归档为本地输入，Desktop 安装关闭，fixture 不包含 Workbench；
 公开源码下载、完整桌面构建和跨版本升级仍须单独验收。
 
+## 当前九 PR 组合
+
+第二个本地组合从 `main@fb630e2b91820b86a717e36ad848a4975fa5278b` 出发，
+固定以下未合并产品 PR。上文较早组合及其测量继续保留原范围。
+
+| PR | 固定 head |
+| --- | --- |
+| [#11637](https://github.com/loopx-project/loopx/pull/11637) | `dab065db84f258aedd70800badd614f3530b5e21` |
+| [#11643](https://github.com/loopx-project/loopx/pull/11643) | `14ba9c6f4d7b8895002463dcc694e355d880e2d9` |
+| [#11644](https://github.com/loopx-project/loopx/pull/11644) | `a88c82941535e836d0525471cfda2cb57bd45b90` |
+| [#11646](https://github.com/loopx-project/loopx/pull/11646) | `07d3b4d8853437f8e29fa7b7d847b95e7259f277` |
+| [#11653](https://github.com/loopx-project/loopx/pull/11653) | `86180bb3722a45acdf385525f3bfe615fce925c3` |
+| [#11654](https://github.com/loopx-project/loopx/pull/11654) | `40d902d0b0c56dd3beb04e28f91c13811f10d8ab` |
+| [#11657](https://github.com/loopx-project/loopx/pull/11657) | `0900af8a920eb4ee2ffdde33683de5c6b3990f6e` |
+| [#11658](https://github.com/loopx-project/loopx/pull/11658) | `7985e4852dfd02d5ae8a7b7ed4b03ff2e3cc4c7e` |
+| [#11660](https://github.com/loopx-project/loopx/pull/11660) | `1933270d8c50965a61bd190d9b529f833dae7eed` |
+
+组合 head 为 `ba4c68489d89f5c15d8573023078ebabe5e27ef1`，tree 为
+`e4bf7f97daf6463d0d1d35c331496c79afefc974`。十二次提交均无冲突组合，未追加产品
+改动。九个 2.4.3 wheel 现在全部来自同一源码树，包含重新构建并校验的 Chat
+bundle；6,564 个唯一运行时文件均与 wheel 及源码/构建输入一致。安装使用本地
+wheel 和隔离状态，在 macOS arm64、Python 3.13.5、Node 24.24.0 上保持
+2 GiB 磁盘下限。这不代表公开包交付通过验收。
+
+独立 Core 的 18 项未修改安装用例通过，覆盖首个任务执行、被动发现、禁用
+context-strategy 的加载边界、File/SQLite 停止与恢复、已保存 Turn 重试，以及
+进程丢失后的已确认结果恢复。6,201 个 Core 文件在执行前后保持一致；记录到
+131 次隔离的安装版 Python CLI 调用，并检查每个已加载产品模块的来源。
+首次语义测试通过，但额外来源计数没有捕获调用，原因是 pytest 用另一模块身份
+收集了测试。将观察器绑定到实际收集的模块、拒绝零观测结果后，相同 18 项重新
+通过。初次记录保留，不计为来源验收。
+
+六项安装版 File/SQLite 通知用例保留新鲜度与授权拒绝。实际
+`effect_runtime_request` 边界记录：没有 Todo 时为零次摘要 RPC，1 个或 4 个
+Todo 均为一次批量调用。这保住已选 TS 组合的调用收益，不代表耗时改善。
+组合源码另通过 60 项针对性 TS 用例、控制面 typecheck、91 项发行产物测试
+和双语/diff 检查。
+
+同源 Core + Standard 安装的三项原始用例全部通过，覆盖能力安装/移除和损坏包
+拒绝，记录到 29 次安装版 CLI 调用。独立能力发现加载 121 个 LoopX 模块；
+审计拒绝进程、网络和写入副作用，实际未观测到任何此类尝试。
+
+新建的完整 metapackage 环境在依赖检查、深度 Doctor、预设发现和原包工作流
+断言执行期间，仅包含九个 LoopX wheel 及其生产依赖 packaging 26.4。全部通过，
+包括 CLI-compat 文件归属和不可读发行清单拒绝。较早环境额外包含测试依赖，
+其成功记录单独保留，不计为生产依赖验收；新的纯生产检查完成后才添加测试依赖。
+
+完整安装随后通过以下三个原始测试文件的 47 项用例：
+`tests/capabilities/test_managed_executor_handoff.py`、
+`tests/control_plane/test_prior_closeout_preflight_budget.py` 和
+`tests/extensions/test_ts_extension_runtime.py`。覆盖执行者交接的身份与拒绝边界、
+File/SQLite 上最多两次请求读取原 Turn 生命周期、默认五秒预检预算，以及扩展
+失败诊断。6,564 个运行时文件在执行前后保持一致；1,020 个已加载产品模块和
+13 次观测到的 Effect server 启动均来自安装环境，只有测试辅助代码来自源码。
+执行器使用模拟传输，本地存储、Python 和 Node 执行为真实路径。47 项在同一轮
+连续通过，最低可用空间为 2,365,722,624 字节。
+
+组合保住已选加载量与 RPC 次数收益，同时修复安装和恢复边界，没有追加决策
+owner、状态机或兼容路径；尚不代表整任务性能及剩余 TS 事务收益。普通包与
+拆分 Core 在同一环境仍互斥，切换使用独立环境。最终回读时九个 open PR 的
+head 和 main 均与固定版本一致；没有合入任何产品 PR。
+
 ## 剩余验收
 
 R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript

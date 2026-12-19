@@ -220,6 +220,82 @@ every timeout. The archive is local, Desktop installation is disabled and the
 fixture omits Workbench: public source downloads, the full desktop build and
 cross-version upgrades retain their separate acceptance.
 
+## Current nine-PR composition
+
+A second local combination starts from `main@fb630e2b91820b86a717e36ad848a4975fa5278b`
+and pins the following open product PRs. The earlier combination and measurements
+above retain their original scope.
+
+| PR | Exact head |
+| --- | --- |
+| [#11637](https://github.com/loopx-project/loopx/pull/11637) | `dab065db84f258aedd70800badd614f3530b5e21` |
+| [#11643](https://github.com/loopx-project/loopx/pull/11643) | `14ba9c6f4d7b8895002463dcc694e355d880e2d9` |
+| [#11644](https://github.com/loopx-project/loopx/pull/11644) | `a88c82941535e836d0525471cfda2cb57bd45b90` |
+| [#11646](https://github.com/loopx-project/loopx/pull/11646) | `07d3b4d8853437f8e29fa7b7d847b95e7259f277` |
+| [#11653](https://github.com/loopx-project/loopx/pull/11653) | `86180bb3722a45acdf385525f3bfe615fce925c3` |
+| [#11654](https://github.com/loopx-project/loopx/pull/11654) | `40d902d0b0c56dd3beb04e28f91c13811f10d8ab` |
+| [#11657](https://github.com/loopx-project/loopx/pull/11657) | `0900af8a920eb4ee2ffdde33683de5c6b3990f6e` |
+| [#11658](https://github.com/loopx-project/loopx/pull/11658) | `7985e4852dfd02d5ae8a7b7ed4b03ff2e3cc4c7e` |
+| [#11660](https://github.com/loopx-project/loopx/pull/11660) | `1933270d8c50965a61bd190d9b529f833dae7eed` |
+
+The combination is `ba4c68489d89f5c15d8573023078ebabe5e27ef1`, tree
+`e4bf7f97daf6463d0d1d35c331496c79afefc974`. All twelve commits apply without
+conflicts or additional product changes. All nine 2.4.3 wheels now come from
+this one source tree, including a rebuilt and verified Chat bundle; 6,564 unique
+runtime payloads match their wheel and source/build inputs. Installation uses
+local wheels, isolated state and the unchanged 2 GiB disk floor on macOS arm64,
+Python 3.13.5 and Node 24.24.0. This does not qualify public package delivery.
+
+Standalone Core passes 18 unchanged installed cases covering first-task
+execution, passive discovery, disabled context-strategy loading, File/SQLite
+stop/resume, saved-Turn retry and confirmed-result recovery after process loss.
+The 6,201 Core payloads match before and after execution; 131 observed CLI calls
+use isolated installed Python and check every loaded product module's origin.
+The initial semantic run passed but its added origin counter observed no calls:
+pytest collected a second module identity. Binding the observer to the collected
+module and rejecting zero observations qualified the same 18 cases on rerun.
+The initial run is retained, not counted as an origin qualification.
+
+Six installed File/SQLite notice cases retain freshness and authorization
+rejection. The actual `effect_runtime_request` boundary observes zero summary
+RPCs for no Todos and one batch for either one or four Todos. This preserves the
+selected TS composition benefit; it does not establish elapsed-time improvement.
+The combined source also passes 60 targeted TS cases, control-plane typecheck,
+91 release-artifact tests and bilingual/diff checks.
+
+The same-source Core + Standard installation passes all three unchanged
+installation/removal and damaged-package cases, with 29 observed installed CLI
+calls. Standalone capability discovery loads 121 LoopX modules while an audit
+rejects process, network and write effects; it observes no attempted effects.
+
+A fresh complete metapackage environment contains only the nine LoopX wheels
+and their production dependency, packaging 26.4, during dependency check, deep
+Doctor, preset discovery and the original package-workflow assertions. All pass,
+including CLI-compat ownership and unreadable-release-manifest refusal. An
+earlier environment also contained test dependencies; its successful result is
+retained separately and is not the production-dependency qualification. Test
+dependencies are added only after the clean production checks finish.
+
+The complete installation then passes 47 unchanged cases across
+`tests/capabilities/test_managed_executor_handoff.py`,
+`tests/control_plane/test_prior_closeout_preflight_budget.py` and
+`tests/extensions/test_ts_extension_runtime.py`. These retain executor-handoff
+identity and refusal boundaries, File/SQLite prior-Turn lifecycle reads in at
+most two requests, the default five-second preflight budget and extension
+failure diagnostics. All 6,564 runtime payloads match before and after the run;
+1,020 loaded product modules and 13 observed Effect server launches resolve
+from the installation. Only test helpers come from the checkout. Executors use
+synthetic transports; local storage, Python and Node execution are real. The
+47-case run is uninterrupted, with minimum free space of 2,365,722,624 bytes.
+
+The combination preserves the selected loading and RPC-count reductions while
+repairing installation and recovery boundaries. It introduces no additional
+policy owner, state machine or compatibility path, and does not establish
+whole-task performance or the remaining TS transaction payoff. The ordinary
+package and split Core remain mutually exclusive in one environment; switching
+uses separate environments. All nine open PR heads and main still match the
+pinned revisions at final readback. No product PR has been merged.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
