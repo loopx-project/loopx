@@ -44,7 +44,7 @@ LOOPX_CHILD_HOST_OPERATION_SCHEMA_VERSION = "loopx_child_host_operation_v0"
 _ABSENT_WORK_CONTRACT = object()
 
 SUPPORTED_HOSTS = {
-    "codex-cli", "codex-app-server", "claude-code", "dsh", "oar", "ark-managed-agent", "generic-cli",
+    "codex-cli", "codex-app-server", "claude-code", "dsh", "oar", "generic-cli",
 }
 SUPPORTED_EXECUTION_MODES = {"interactive-visible", "isolated-headless"}
 SUPPORTED_ITERATION_CONTEXT_POLICIES = {"fresh", "resume"}
@@ -453,7 +453,7 @@ def resolve_turn_session_scope(
     native_in_process_host: bool = False,
 ) -> str:
     """Select conversation session scope shared between planning and launch recheck."""
-    if native_in_process_host and host in {"oar", "ark-managed-agent"}:
+    if native_in_process_host and host == "oar":
         return (
             requested_session_scope
             if requested_session_scope is not None
@@ -565,7 +565,7 @@ def build_loopx_turn_plan(
         )
     capabilities = get_builtin_host_capabilities(host)
     flags = capabilities.supported_capabilities if capabilities is not None else ()
-    native_in_process_oar = native_in_process_host and host in {"oar", "ark-managed-agent"}
+    native_in_process_oar = native_in_process_host and host == "oar"
     native_thread_resume = "managed_thread_resume" in flags or native_in_process_oar
     if session_scope is None:
         session_scope = "agent" if native_thread_resume else "todo"

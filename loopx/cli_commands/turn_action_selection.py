@@ -264,24 +264,13 @@ def _choice_prompt(
     ) if decision.get(key) is not None}
     facts.update(agent_id=args.agent_id, turn_instance_id=args.turn_instance_id)
     discovery = ""
-    if args.host == "ark-managed-agent":
-        # An observation in the remote sandbox has no local shell or capture reader.
-        local_member = False
-        horizon = facts.get("planning_horizon")
-        if isinstance(horizon, Mapping):
-            core = horizon.get("core_goal")
-            facts["planning_horizon"] = {
-                "objective": core.get("objective") if isinstance(core, Mapping) else None,
-                "work_items": horizon.get("work_items"),
-            }
-    else:
-        queue = managed_todo_read({
-            "agent_identity": {"agent_id": args.agent_id}, "goal_id": args.goal_id,
-            "registry": str(registry_path), "runtime_root": str(runtime_root),
-        }, goal_ref)
-        if queue:
-            facts["candidate_discovery_command"] = queue
-            discovery = "Use candidate_discovery_command if the suggestions miss better work. "
+    queue = managed_todo_read({
+        "agent_identity": {"agent_id": args.agent_id}, "goal_id": args.goal_id,
+        "registry": str(registry_path), "runtime_root": str(runtime_root),
+    }, goal_ref)
+    if queue:
+        facts["candidate_discovery_command"] = queue
+        discovery = "Use candidate_discovery_command if the suggestions miss better work. "
     if automatic_ids:
         facts["automatic_todo_ids"] = automatic_ids
         portfolio = decision.get("action_portfolio")

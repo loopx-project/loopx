@@ -748,6 +748,7 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
     Object.hasOwn(source, key) ? ref([key]) : fallback;
   const sourceCountKey = legacy && Object.hasOwn(source, "open") ? "open" : "open_count";
   const count = lanes.open_count;
+  const executable = lane("executable_items");
   const summary: JsonObject = {
     schema_version: field("schema_version"),
     source_section: legacy ? truth(value.source_section) ? field("source_section") : "project_asset" : field("source_section"),
@@ -756,7 +757,7 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
     ...(lanes.all_advancement_held === true ? {all_advancement_held: true} : {}),
     done_count: field(legacy && Object.hasOwn(value, "done") ? "done" : "done_count"),
     ...(!legacy ? {deferred_count: field("deferred_count"), source_completeness: planning.source_completeness} : {}),
-    first_open_items: lane("display_open_items").slice(0, 3), first_executable_items: lane("executable_items").slice(0, 3),
+    first_open_items: lane("display_open_items").slice(0, 3), first_executable_items: executable.slice(0, 3),
     ...(!legacy ? {gate_open_items: lanes.gate_items} : {}),
     monitor_open_items: lanes.monitor_items, monitor_due_count: lane("monitor_due_items").length,
     monitor_due_items: lane("monitor_due_items").slice(0, 1), watch_only_monitor_count: lane("watch_only_monitor_items").length,
@@ -769,8 +770,15 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
       monitor_schedule_gap_items: lane("monitor_schedule_gap_items").slice(0, 1)} : {}),
     active_next_action_items: lanes.active_next_action_items,
     active_next_action_executable_items: lanes.active_next_action_executable_items,
-    backlog_items: lane("display_open_items").slice(0, 8), executable_backlog_items: lane("executable_items").slice(0, 8),
+    backlog_items: lane("display_open_items").slice(0, 8), executable_backlog_items: executable.slice(0, 8),
   };
+  // A sibling can keep the count positive. Check the complete scoped lane
+  // before any display cap, returning only the matching identity to writeback.
+  const bound = input.bound_work_todo_id;
+  if (agent && !scoped && typeof bound === "string" && bound &&
+      executable.some(row => row.todo_id === bound)) {
+    summary.runnable_bound_todo_id = bound;
+  }
   const display = (items: JsonObject[]) => projectTodoSummaryDisplay({items: items.map(record => ({record})), strip_text: true});
   if (!legacy) {
     for (const key of ["goal_acceptance_contract", "advancement_frontier_revision_index"]) if (summaryObject(value[key])) summary[key] = field(key);

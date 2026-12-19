@@ -11759,6 +11759,9 @@ div.file-card:hover { background: var(--surface); }
 .field-static { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; color: var(--text); }
 .field-hint { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--muted); }
 .field-hint.bad { color: var(--danger); }
+.sched-binding-status { flex-wrap: wrap; }
+.sched-binding-status svg { flex: none; }
+
 
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: var(--surface); font: inherit; font-size: 12.5px; font-weight: 550; color: var(--text); cursor: pointer; transition: background 0.12s; }

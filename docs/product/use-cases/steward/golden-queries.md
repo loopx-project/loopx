@@ -502,9 +502,18 @@ Resolve the decision in the worker's canonical source before presentation and
 confirm no new approval prompt, duplicate task or publication is produced.
 Then introduce a genuinely changed request: preserve its current object, evidence
 and consequence, present it once and verify adoption of the owner's reply.
-Qualify the installed App first; an authorized Lark audience and a connected
-remote Goal each need their own real delivery/recovery evidence. This variant is
-an evaluation target, not a claim that proactive notifications currently work.
+Qualify the installed App first. An authorized Lark audience and a connected
+remote Goal each need their own real delivery and recovery evidence.
+
+**Cross-Goal variant with GQ14.** Use the [exhibition scenario](proactive-steward.md)
+([中文版](proactive-steward.zh-CN.md)). Hold the missing permission constant and
+vary only the next digest time across the print cutoff. With enough time to
+decide after the digest, expect a visible pending choice and no interruption.
+When waiting loses the slot, expect one private question if permitted. Then
+supply permission just before dispatch and expect no obsolete question.
+In all three runs verify independent proofreading, each consumer's actual
+revision and the separately promised proof delivery. Repeat with memory off.
+Fail if silence hides a due result or if one consumer's success closes both.
 
 ## GQ06 material-to-work pilot / 从材料到实际改进
 
