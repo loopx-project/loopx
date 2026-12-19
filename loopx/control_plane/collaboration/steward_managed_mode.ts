@@ -1626,6 +1626,7 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
     const allowedFilterKeys = new Set([
       "exclude_drafts",
       "exclude_conflicting",
+      "exclude_architecture_frozen",
       "effective_verdicts",
       "required_approver_declarations",
       "author_mode",
@@ -1639,7 +1640,7 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
       }
     }
     const nextFilter: JsonObject = {};
-    for (const boolKey of ["exclude_drafts", "exclude_conflicting"] as const) {
+    for (const boolKey of ["exclude_drafts", "exclude_conflicting", "exclude_architecture_frozen"] as const) {
       if (rawFilter[boolKey] !== undefined) {
         if (typeof rawFilter[boolKey] !== "boolean") {
           throw new EffectRuntimeRequestError(`pr_filter.${boolKey} must be a boolean`);
@@ -2027,10 +2028,146 @@ function classifyStalledBucket(stalledAgeMicros: bigint, authorReplyBypass: bool
   return "under_24h";
 }
 
+const ARCHITECTURE_FREEZE_TAG = "[架构膨胀/撞车冻结]";
+const STEWARD_BLOAT_MIN_ADDITIONS = 1500;
+const STEWARD_BLOAT_MAX_DEL_ADD_RATIO = 0.15;
+
+function extractPrModuleRoots(item: JsonObject): string[] {
+  const roots = new Set<string>();
+  const rawFiles: string[] = [];
+  for (const field of ["files", "changed_files", "key_files", "module_roots"]) {
+    const val = item[field];
+    if (!Array.isArray(val)) continue;
+    for (const entry of val) {
+      if (typeof entry === "string" && entry.trim()) rawFiles.push(entry.trim());
+      else if (entry && typeof entry === "object" && typeof (entry as JsonObject).path === "string") {
+        rawFiles.push(String((entry as JsonObject).path).trim());
+      }
+    }
+  }
+  for (const raw of rawFiles) {
+    const norm = raw.replaceAll("\\", "/").replace(/^\/+/, "");
+    const parts = norm.split("/");
+    if (parts[0] === "packages" && parts.length >= 2 && parts[1] !== "README.md") {
+      roots.add(`packages/${parts[1]}`);
+    } else if (parts[0] === "apps" && parts[1] === "workbench" && parts[2] === "packages" && parts.length >= 6 && parts[4] === "src") {
+      const seg = parts[5];
+      if (!seg.includes(".")) roots.add(`apps/workbench/packages/${parts[3]}/src/${seg}`);
+    } else if (parts[0] === "loopx" && (parts[1] === "control_plane" || parts[1] === "capabilities" || parts[1] === "extensions") && parts.length >= 3) {
+      const seg = parts[2];
+      if (!seg.includes(".")) roots.add(`loopx/${parts[1]}/${seg}`);
+    }
+  }
+  return [...roots].sort();
+}
+
+export function detectStewardPrArchitectureAlerts(rawItems: readonly unknown[]): {
+  alerts: JsonObject[];
+  frozenPrKeys: Set<string>;
+} {
+  const alertsByKey = new Map<string, {
+    repository: string;
+    number: number;
+    headRefOid: string | null;
+    additions: number;
+    deletions: number;
+    del_add_ratio: number;
+    reasons: Set<string>;
+    overlapping_modules: Set<string>;
+    colliding_prs: Set<number>;
+  }>();
+  const moduleToPrs = new Map<string, Array<{ repo: string; number: number; key: string }>>();
+
+  const parsedItems: Array<{ item: JsonObject; repo: string; number: number; key: string; additions: number; deletions: number }> = [];
+  for (const raw of rawItems) {
+    const item = jsonObject(raw);
+    if (!item || item.isDraft === true) continue;
+    const state = typeof item.state === "string" ? item.state.toUpperCase() : "OPEN";
+    if (state !== "OPEN") continue;
+    const num = typeof item.number === "number" && Number.isInteger(item.number) ? item.number : null;
+    if (num === null) continue;
+    const repo = itemRepositorySlug(item);
+    const key = repo ? `${repo}#${num}` : `#${num}`;
+    const scale = jsonObject(item.scale);
+    const additions = typeof item.additions === "number" ? item.additions : (typeof scale?.additions === "number" ? scale.additions : 0);
+    const deletions = typeof item.deletions === "number" ? item.deletions : (typeof scale?.deletions === "number" ? scale.deletions : 0);
+    parsedItems.push({ item, repo, number: num, key, additions, deletions });
+    for (const modRoot of extractPrModuleRoots(item)) {
+      const scopedMod = repo ? `${repo}:${modRoot}` : modRoot;
+      const list = moduleToPrs.get(scopedMod) ?? [];
+      list.push({ repo, number: num, key });
+      moduleToPrs.set(scopedMod, list);
+    }
+  }
+
+  function ensureAlert(entry: typeof parsedItems[number]) {
+    let record = alertsByKey.get(entry.key);
+    if (!record) {
+      const ratio = entry.additions > 0 ? Number((entry.deletions / entry.additions).toFixed(4)) : 1;
+      record = {
+        repository: entry.repo,
+        number: entry.number,
+        headRefOid: typeof entry.item.headRefOid === "string" ? entry.item.headRefOid
+          : (typeof entry.item.head_oid === "string" ? entry.item.head_oid : null),
+        additions: entry.additions,
+        deletions: entry.deletions,
+        del_add_ratio: ratio,
+        reasons: new Set<string>(),
+        overlapping_modules: new Set<string>(),
+        colliding_prs: new Set<number>(),
+      };
+      alertsByKey.set(entry.key, record);
+    }
+    return record;
+  }
+
+  const byKey = new Map(parsedItems.map(p => [p.key, p]));
+  for (const entry of parsedItems) {
+    const ratio = entry.additions > 0 ? entry.deletions / entry.additions : 1;
+    if (entry.additions > STEWARD_BLOAT_MIN_ADDITIONS && ratio < STEWARD_BLOAT_MAX_DEL_ADD_RATIO) {
+      ensureAlert(entry).reasons.add("architecture_bloat_pure_additive");
+    }
+  }
+
+  for (const [scopedMod, owners] of moduleToPrs.entries()) {
+    if (owners.length < 2) continue;
+    const modName = scopedMod.includes(":") ? scopedMod.split(":", 2)[1] : scopedMod;
+    for (const owner of owners) {
+      const entry = byKey.get(owner.key);
+      if (!entry) continue;
+      const alert = ensureAlert(entry);
+      alert.reasons.add("in_flight_module_collision");
+      alert.overlapping_modules.add(modName);
+      for (const peer of owners) {
+        if (peer.number !== owner.number) alert.colliding_prs.add(peer.number);
+      }
+    }
+  }
+
+  const alerts: JsonObject[] = [...alertsByKey.values()]
+    .sort((a, b) => a.repository.localeCompare(b.repository) || a.number - b.number)
+    .map(rec => ({
+      ...(rec.repository ? { repository: rec.repository } : {}),
+      number: rec.number,
+      headRefOid: rec.headRefOid,
+      freeze_tag: ARCHITECTURE_FREEZE_TAG,
+      additions: rec.additions,
+      deletions: rec.deletions,
+      del_add_ratio: rec.del_add_ratio,
+      reasons: [...rec.reasons].sort(),
+      overlapping_modules: [...rec.overlapping_modules].sort(),
+      colliding_pr_numbers: [...rec.colliding_prs].sort((a, b) => a - b),
+      recommended_action: "freeze_routine_review_nudge_and_escalate_for_architectural_convergence",
+    }));
+
+  return { alerts, frozenPrKeys: new Set(alertsByKey.keys()) };
+}
+
 function filterScopedRepositoryItems(
   rawItems: unknown[],
   filter: JsonObject | null,
   observedAtValue: unknown,
+  frozenPrKeys: ReadonlySet<string> = new Set(),
 ): { items: JsonObject[]; observationIncomplete: boolean } {
   const hours = jsonObject(filter?.min_stalled_hours_by_verdict);
   const byVerdict = hours && new Map(Object.entries(hours).map(
@@ -2056,6 +2193,11 @@ function filterScopedRepositoryItems(
     const item = jsonObject(rawItem);
     if (!item) continue;
     if (filter?.exclude_drafts === true && item.isDraft === true) continue;
+    if (filter?.exclude_architecture_frozen === true && typeof item.number === "number") {
+      const repoSlug = itemRepositorySlug(item);
+      const itemKey = repoSlug ? `${repoSlug}#${item.number}` : `#${item.number}`;
+      if (frozenPrKeys.has(itemKey)) continue;
+    }
     if (authorMode !== null && authors !== null) {
       const login = prAuthorLogin(item);
       if (authorMode === "include" && (!login || !authors.has(login))) continue;
@@ -2259,11 +2401,15 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
   }
   const usesStalledAgeFilter = prFilter?.min_stalled_hours !== undefined
     || prFilter?.min_stalled_hours_by_verdict !== undefined;
+  const architectureFreeze = rawRepoItems !== null
+    ? detectStewardPrArchitectureAlerts(rawRepoItems)
+    : { alerts: [] as JsonObject[], frozenPrKeys: new Set<string>() };
   const scopedResult = signalScope !== null && rawRepoItems !== null
     ? filterScopedRepositoryItems(
       rawRepoItems,
       prFilter,
       params.observed_at ?? repo?.observed_at,
+      architectureFreeze.frozenPrKeys,
     )
     : null;
   if (scopedResult?.observationIncomplete) {
@@ -2322,6 +2468,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     observation_incomplete: false,
     own_monitor_bookkeeping_excluded: true,
     ...(scopedRepoItems !== null ? { scoped_repository_items: scopedRepoItems } : {}),
+    ...(architectureFreeze.alerts.length > 0 ? { architecture_freeze_alerts: architectureFreeze.alerts } : {}),
     ...(approvalSourceBuckets !== null ? { approval_source_buckets: approvalSourceBuckets } : {}),
     ...(delegationEval !== null ? {
       delegation_buckets: delegationEval.buckets,
