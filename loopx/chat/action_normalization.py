@@ -501,6 +501,7 @@ class ChatActionNormalizationMixin:
                     "clear_priority",
                     "status",
                     "note",
+                    "evidence",
                     "agent_id",
                     "endpoint_id",
                     "operation",
@@ -525,11 +526,12 @@ class ChatActionNormalizationMixin:
                 "block",
                 "defer",
                 "complete",
+                "supersede",
                 "successor",
                 "archive",
             }:
                 raise ValueError(
-                    "todo.update operation must be edit, reassign, block, defer, complete, successor, or archive"
+                    "todo.update operation must be edit, reassign, block, defer, complete, supersede, successor, or archive"
                 )
             result["operation"] = operation
             if values.get("role") is not None:
@@ -562,6 +564,10 @@ class ChatActionNormalizationMixin:
                 result["status"] = status
             if values.get("note"):
                 result["note"] = _text(values["note"], field="note", limit=600)
+            if values.get("evidence"):
+                if operation != "complete":
+                    raise ValueError("todo.update evidence requires operation=complete")
+                result["evidence"] = _text(values["evidence"], field="evidence", limit=600)
             if "priority" in values:
                 result["priority"] = values["priority"]
             if values.get("endpoint_id"):
@@ -608,6 +614,7 @@ class ChatActionNormalizationMixin:
             required_by_operation = {
                 "reassign": "agent_id",
                 "defer": "resume_when",
+                "supersede": "successor_todo_ids",
                 "successor": "successor_todo_ids",
             }
             required = required_by_operation.get(operation)

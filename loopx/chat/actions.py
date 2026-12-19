@@ -1343,7 +1343,7 @@ class ChatActionService(
         elif action_kind in {"todo.update", "monitor.update"}:
             if normalized.get("operation") != "run_now":
                 canonical_update_basis = self._canonical_update_basis(normalized["goal_id"],
-                    completion_todo_id=normalized["todo_id"] if normalized.get("operation") in {"complete", "stop"} else None)
+                    completion_todo_id=normalized["todo_id"] if normalized.get("operation") in {"complete", "supersede", "stop"} else None)
             if action_kind == "todo.update" or normalized.get("operation") != "run_now":
                 run = self._run_todo_update if action_kind == "todo.update" else self._run_monitor_update
                 canonical_preview = run(normalized, dry_run=True, basis=canonical_update_basis)
