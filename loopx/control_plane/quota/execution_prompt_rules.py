@@ -294,18 +294,16 @@ PROGRESS_OBSERVATION_RULE = (
 
 EXECUTION_PROFILE_EVIDENCE_RULE = (
     "Material results: preserve actual delivery_batch_scale and delivery_outcome per signed "
-    "execution_profile. Give separate non-empty arrays of short public-safe strings: work_evidence "
-    "(artifact or observed work), validation_evidence (independent command or readback). "
+    "execution_profile. Give non-empty short public-safe work_evidence (artifact or observed work); "
+    "validation_evidence is optional (null or array). "
     "Use null for missing legacy evidence without execution_profile, both null for stops."
 )
 
 STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
     " Because execution_profile is present, every material result must "
-    "also return work_evidence and validation_evidence as separate arrays "
-    "of 1-8 short public-safe strings (<=240 characters each, <=1200 "
-    "characters total per field). Name the artifact or observation as work "
-    "evidence and the command or readback that checked it as validation "
-    "evidence. Omit both fields for wait, user_action_required and "
+    "also return work_evidence as an array of 1-8 short public-safe strings "
+    "(<=240 characters each, <=1200 characters total); validation_evidence "
+    "is optional. Omit both fields for wait, user_action_required and "
     "iteration_failed."
 )
 

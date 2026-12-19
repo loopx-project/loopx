@@ -9,10 +9,15 @@ from typing import Any
 
 from ...authority import validate_public_safe_text
 from ..coordination.coordination_state_contract_generated import COORDINATION_STATE_CONTRACT
+from ..goals.goal_vision import normalize_goal_vision_packet
 from ..todos.contract import replan_successor_semantic_binding
+from .driver import turn_host_lineage
+from .host_candidate import HOST_RESULT_EVIDENCE_LIMITS
 from .turn_contract_generated import LoopXTurnResultKind
 
 TURN_REPLAN_SUCCESSOR_SCHEMA_VERSION = "turn_replan_successor_v0"
+HOST_AGENT_VISION_JSON_MAX_CHARS = 3_200
+HOST_PATH_DELTA_MODES = {"", "unchanged", "material_replan"}
 HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS = 2_400
 REPLAN_SUCCESSOR_TEXT_MAX_CHARS = 600
 REPLAN_SUCCESSOR_PRIORITIES = frozenset(COORDINATION_STATE_CONTRACT["todo_priority"]["values"])
@@ -60,6 +65,161 @@ def bounded_public_text(
         return None
     # Inspect the full source for unsafe content even if it will be omitted.
     return None if overlong else text
+
+
+def bounded_public_evidence(
+    result: Mapping[str, Any],
+    field: str,
+    *,
+    required: bool,
+    errors: list[str],
+) -> list[str] | None:
+    max_items, max_item_chars, max_total_chars = HOST_RESULT_EVIDENCE_LIMITS[field]
+    raw = result.get(field)
+    if raw is None:
+        if required:
+            errors.append(f"{field} is required for a material host result carrying execution_profile")
+        return None
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        errors.append(f"{field} must be an array of strings")
+        return None
+    evidence = [item.strip() for item in raw]
+    if not evidence or any(not item for item in evidence):
+        errors.append(f"{field} must contain 1-{max_items} non-empty strings")
+        return None
+    if len(evidence) > max_items:
+        errors.append(f"{field} must contain at most {max_items} items")
+        return None
+    if any(len(item) > max_item_chars for item in evidence):
+        errors.append(f"{field} items must contain at most {max_item_chars} characters")
+        return None
+    if sum(len(item) for item in evidence) > max_total_chars:
+        errors.append(f"{field} must contain at most {max_total_chars} characters total")
+        return None
+    for index, item in enumerate(evidence):
+        try:
+            validate_public_safe_text(f"host_result.{field}[{index}]", item)
+        except ValueError as exc:
+            errors.append(str(exc))
+            return None
+    return evidence
+
+
+def normalize_optional_validation_evidence(raw: Any) -> list[str] | None:
+    """Sanitize optional validation_evidence in-place without gating Turn settlement."""
+    if not isinstance(raw, list):
+        return None
+    from .recovery import _redact_remediation_detail
+
+    max_items, max_item_chars, max_total_chars = HOST_RESULT_EVIDENCE_LIMITS["validation_evidence"]
+    cleaned: list[str] = []
+    used = 0
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        stripped = item.strip()
+        if not stripped:
+            continue
+        safe = _redact_remediation_detail(stripped, limit=max_item_chars)
+        if not safe:
+            continue
+        if used + len(safe) > max_total_chars:
+            remaining = max_total_chars - used
+            if remaining >= 4:
+                cleaned.append(_redact_remediation_detail(safe, limit=remaining))
+            break
+        cleaned.append(safe)
+        used += len(safe)
+        if len(cleaned) >= max_items:
+            break
+    return cleaned or None
+
+
+def normalize_host_path_delta(
+    plan: Mapping[str, Any],
+    result: Mapping[str, Any],
+    *,
+    unchanged_reason: str,
+    errors: list[str],
+    from_journal: bool = False,
+    allow_stop_outcome: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    raw_path_delta_mode = result.get("path_delta_mode")
+    path_delta_mode = ""
+    if raw_path_delta_mode is None and "path_delta_mode" in result:
+        errors.append("path_delta_mode must be a string")
+    elif raw_path_delta_mode is not None and not isinstance(raw_path_delta_mode, str):
+        errors.append("path_delta_mode must be a string")
+    else:
+        path_delta_mode = str(raw_path_delta_mode or "").strip()
+    raw_agent_vision = result.get("agent_vision_json")
+    if raw_agent_vision is None:
+        agent_vision_json = ""
+        if "agent_vision_json" in result:
+            errors.append("agent_vision_json must be a JSON string")
+    elif isinstance(raw_agent_vision, str):
+        agent_vision_json = raw_agent_vision.strip()
+    else:
+        agent_vision_json = ""
+        errors.append("agent_vision_json must be a JSON string")
+    if not path_delta_mode:
+        path_delta_mode = "material_replan" if agent_vision_json else "unchanged"
+    if path_delta_mode not in HOST_PATH_DELTA_MODES - {""}:
+        errors.append("path_delta_mode must be unchanged or material_replan")
+    agent_vision: dict[str, Any] | None = None
+    submitted_path_delta = None
+    if from_journal and "agent_vision" in result:
+        try:
+            if "agent_vision_json" in result:
+                raise ValueError("cached vision cannot carry both packet forms")
+            packet = result["agent_vision"]
+            if not isinstance(packet, dict):
+                raise TypeError("cached agent_vision must be a JSON object")
+            submitted_path_delta = packet.get("path_delta")
+            lineage = turn_host_lineage(plan)
+            goal_vision = normalize_goal_vision_packet(
+                packet, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"] or None,
+            )
+            agent_vision = {**goal_vision, "explore_result": packet["explore_result"]} if "explore_result" in packet else goal_vision
+        except (TypeError, ValueError, RuntimeError) as exc:
+            errors.append(f"invalid cached agent_vision: {exc}")
+    elif agent_vision_json:
+        if len(agent_vision_json) > HOST_AGENT_VISION_JSON_MAX_CHARS:
+            errors.append(f"agent_vision_json exceeds {HOST_AGENT_VISION_JSON_MAX_CHARS} characters")
+        else:
+            try:
+                packet = json.loads(agent_vision_json)
+                if not isinstance(packet, dict):
+                    raise TypeError("agent_vision_json must decode to a JSON object")
+                submitted_path_delta = packet.get("path_delta")
+                lineage = turn_host_lineage(plan)
+                goal_vision = normalize_goal_vision_packet(
+                    packet, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"] or None,
+                )
+                agent_vision = {**goal_vision, "explore_result": packet["explore_result"]} if "explore_result" in packet else goal_vision
+            except (json.JSONDecodeError, TypeError, ValueError, RuntimeError) as exc:
+                errors.append(f"invalid agent_vision_json: {exc}")
+    path_delta = agent_vision.get("path_delta") if agent_vision is not None else submitted_path_delta
+    if path_delta_mode == "material_replan":
+        if agent_vision is None:
+            errors.append("material_replan requires agent_vision_json with goal_path_delta_v0")
+        elif not isinstance(path_delta, dict):
+            errors.append("material_replan agent_vision_json requires goal_path_delta_v0")
+        if isinstance(path_delta, dict) and path_delta.get("outcome") != ("stop" if allow_stop_outcome else "replan"):
+            errors.append("material_replan goal_path_delta_v0 outcome must be " + ("stop" if allow_stop_outcome else "replan"))
+        if unchanged_reason:
+            errors.append("material_replan cannot also declare vision_unchanged_reason")
+    elif path_delta_mode == "unchanged":
+        if isinstance(path_delta, dict) and path_delta.get("outcome") not in ("continue", "no_change"):
+            errors.append("unchanged goal_path_delta_v0 outcome must be continue or no_change")
+        if agent_vision is not None:
+            if not isinstance(path_delta, dict):
+                errors.append("unchanged agent_vision_json requires goal_path_delta_v0")
+            if unchanged_reason:
+                errors.append("fresh agent_vision cannot also declare vision_unchanged_reason")
+        elif not agent_vision_json and not unchanged_reason:
+            errors.append("unchanged path_delta_mode requires vision_unchanged_reason")
+    return path_delta_mode, agent_vision
 
 
 def is_todoless_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
