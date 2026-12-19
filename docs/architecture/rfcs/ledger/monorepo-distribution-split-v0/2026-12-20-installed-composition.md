@@ -92,22 +92,38 @@ boundaries for V7, not long-horizon outcome improvement or full R3 acceptance.
 ## Passive discovery follow-up
 
 [#11646](https://github.com/loopx-project/loopx/pull/11646), head
-`73cec64fc107a8bd867291801851fb4e90749e54`, independently starts from the same
-base and defers bind/invoke admission and Goal history imports in the CLI adapter.
-It is not part of the three-PR combination above. Separate baseline/candidate
-Core wheels preserve list/show/missing-capability output and exit codes while
-reducing loaded LoopX modules from 256 to 157. Installed list wall-time median
-falls from 684 to 503 ms (p95 715 to 522 ms); show falls from 688 to 505 ms.
-These are 12 alternating samples per version/entry after one warmup, fresh
-Python processes, warm filesystem cache, no installed bytecode and no Node,
-on macOS arm64/Python 3.13.5. Separate audit runs detect no process launch,
-network access or writes; loaded modules resolve from the verified wheels.
-The exact head passes 45 focused source checks and local premerge (6 direct,
-5 selected); the discovery import guards fail on the original implementation.
-Bind/invoke behavior is source-tested. This reduces default entry loading,
-not complete-distribution or whole-task cost, and is not a TS transaction
-cutover. The next acceptance work remains installation and code gaps;
-real-model execution is deferred at the user's request.
+`07d3b4d8853437f8e29fa7b7d847b95e7259f277`, independently starts from the same
+base. It defers CLI admission/history imports and reuses the capability package's
+existing lazy exports for repository-change-window Git/interaction providers.
+It is not part of the three-PR combination above. Separately installed main,
+previous PR (`73cec64fc1`) and current Core wheels preserve list/show/missing-
+capability output, diagnostics and exit codes, while loading 256 → 157 → 121
+LoopX modules. This run's list wall-time medians are 538 → 494 → 410 ms
+(p95 695 → 541 → 440 ms); show medians are 521 → 488 → 406 ms. List file
+opens fall 650 → 444 → 370. Absolute timings vary between runs; these observations
+replace the earlier two-version comparison. Each version/entry uses one warmup
+and 12 samples in rotating order, fresh processes, warm filesystem cache,
+no bytecode and no Node, on macOS arm64/Python 3.13.5. Separate audits reject
+process launches, network access and writes; module origins match verified wheels.
+
+The head covers 66 distinct source cases across runs and passes local premerge
+(6 direct, 5 selected). The initial run had five Git-hook failures under inherited Git configuration.
+One representative case reproduces on the previous implementation and passes
+after isolating that configuration; the full candidate owner suite then passes.
+Original failures remain recorded. The new import guards fail
+on the previous head. All 18 public exports retain their owner identities and
+import behavior. Bind/invoke and Goal inspection retain source-test coverage.
+A separate installation of the current Core with the eight fixed companion
+wheels from `96ad4e5eed84dc67a2f1adbf99118274ef799c24` passes all 21 unchanged
+repository-change-window cases, including real Git hook install/refusal/removal,
+linked worktrees and ledger behavior. Payload and loaded-module origins were
+verified; this mixed-revision assembly is not the earlier three-PR combination.
+
+This reduces default entry loading, not complete-distribution or whole-task
+cost, and is not a TS transaction cutover. Providers still load when requested;
+no CLI, policy, dependency or persisted format changes. The next acceptance work
+remains installation and code gaps; real-model execution is deferred at the
+user's request.
 
 ## Remaining acceptance
 

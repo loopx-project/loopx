@@ -76,18 +76,31 @@ HTML/JavaScript 不等于渲染证据。未使用真实模型、用户 runtime �
 ## 被动能力发现后续
 
 [#11646](https://github.com/loopx-project/loopx/pull/11646)，head 为
-`73cec64fc107a8bd867291801851fb4e90749e54`，独立基于相同基线，将 CLI
-适配器中的 bind/invoke admission 与 Goal history 改为按需导入。它不属于上文
-三 PR 组合。分别构建的基线和候选 Core wheel 保持 list/show/不存在能力的输出
-及退出码一致，加载的 LoopX 模块从 256 个降到 157 个。安装版 list 的 wall-time
-中位数从 684 降到 503 ms（p95 从 715 降到 522 ms），show 从 688 降到 505 ms。
-测量环境为 macOS arm64/Python 3.13.5，每版本、每入口预热一次后交替采集
-12 个样本；使用新 Python 进程、热文件系统缓存，无安装字节码、无 Node。
-单独审计未发现进程启动、联网或写入；加载模块均来自已校验的安装包。
-精确 head 通过 45 项源码定向检查与本地 premerge（6 项直接、5 项选中检查）；
-能力发现的导入约束在原实现上失败。bind/invoke 行为通过源码测试验证。
+`07d3b4d8853437f8e29fa7b7d847b95e7259f277`，独立基于相同基线。CLI 的
+admission/history 改为按需导入，并复用能力包既有 lazy export 加载
+repository-change-window 的 Git/交互 provider。它不属于上文三 PR 组合。
+独立安装的主干、上一版 PR（`73cec64fc1`）和当前 Core wheel 保持
+list/show/不存在能力的输出、诊断与退出码一致，LoopX 模块加载数为
+256 → 157 → 121。本轮 list wall-time 中位数为 538 → 494 → 410 ms
+（p95 为 695 → 541 → 440 ms），show 中位数为 521 → 488 → 406 ms；
+list 文件打开数为 650 → 444 → 370。各轮绝对耗时存在波动，本轮数据替代
+此前两版本比较。每版本、每入口预热一次后轮转采集 12 个样本，使用新进程、
+热文件系统缓存，无字节码、无 Node，环境为 macOS arm64/Python 3.13.5。
+单独审计拒绝进程启动、联网与写入；模块归属均与校验后的 wheel 一致。
+
+该 head 分批覆盖 66 个不同源码用例，并通过本地 premerge（6 项直接、5 项
+选中检查）。首次运行在继承的 Git 配置下有五项 Git hook 失败；选取其中一项
+在上一版实现中复现相同失败，隔离该配置后通过，随后候选的完整 owner 套件通过。
+原失败记录保留。新增导入约束在上一版 head 上失败。
+18 个公开导出的归属对象与导入行为一致；bind/invoke 和 Goal inspect 保留
+源码测试覆盖。另将当前 Core 与 `96ad4e5eed84dc67a2f1adbf99118274ef799c24`
+的八个固定 companion wheel 组合安装，21 项未修改的 repository-change-window
+用例全部通过，涵盖真实 Git hook 安装、拒绝与卸载、linked worktree 和 ledger。
+已验证安装文件与加载模块归属；该混合版本装配不等同于此前三 PR 组合。
+
 本项降低默认入口加载成本，不代表完整发行或整任务成本下降，也不属于 TS
-事务切换。后续继续处理安装与代码缺口；按用户要求暂不执行真实模型验收。
+事务切换。provider 在请求时照常加载；CLI、策略、依赖和持久化格式不变。
+后续继续处理安装与代码缺口；按用户要求暂不执行真实模型验收。
 
 ## 剩余验收
 
