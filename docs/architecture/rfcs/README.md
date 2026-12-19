@@ -597,6 +597,19 @@ Paired diffs do not certify translation accuracy.
     shared targets, and Bot runtime integration are shipped. The
     provider-neutral multi-surface model remains draft, and interactive
     transport is refined by the Desktop Frontends RFC.
+- [`loopx-lark` TypeScript Convergence and Workbench × Lark Fusion v0](workbench-lark-ts-convergence-v0.md)
+  ([中文版](workbench-lark-ts-convergence-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; Python `loopx/extensions/lark/` and
+    Workbench TypeScript `feishu-chat.ts` / `push.ts` / `channels/lark*.ts`
+    still run as separate stacks.
+  - **Current boundary:** Converges duplicated `lark-cli` wrappers, QR setup,
+    `event consume` loops, App-ID WebSocket leases, and Card 2.0 safety onto a
+    single TypeScript `@loopx/lark` core while keeping `loopx-core` as the sole
+    task/control-plane authority, separating Channel (`--as bot`) from
+    Connector (`--as user`, excluding default bot IM events), and staging
+    Phase 0–Phase 3 fusion of Workbench and Lark Steward, bidirectional
+    approval/question/result cards, opt-in topic groups, quick triggers, and
+    conflict-aware `F5` settings.
 - [Agent IM, LoopX, and OpenViking Collaboration v0](agent-im-openviking-collaboration-v0.md)
   - **Delivery on `main`:** Proposal only.
   - **Current boundary:** LoopX, IM, and OpenViking have adjacent
