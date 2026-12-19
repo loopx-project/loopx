@@ -622,27 +622,10 @@ def _handle_turn_command_scoped(
                 decision=decision,
                 native_in_process_host=native_in_process_oar,
             )
-            from ..capabilities.context_strategy import (
-                prepare_planned_iteration_context_for_strategy,
-                resolve_context_strategy_config,
-            )
-            from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
+            from ..capabilities.context_strategy import prepare_planned_iteration_context_for_strategy
+            from .turn_host_request import resolve_turn_plan_configs
 
-            strategy_config = resolve_context_strategy_config(
-                cli_mode=getattr(args, "context_strategy_mode", None),
-                cli_json=getattr(args, "context_strategy_json", None),
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                decision=decision,
-            )
-            turn_execution_config = resolve_turn_execution_config_for_goal(
-                cli_fold_mode=getattr(args, "fold_mode", None),
-                cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
-                cli_research_mode=getattr(args, "research_mode", None),
-                cli_research_mode_json=getattr(args, "research_mode_json", None),
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-            )
+            strategy_config, turn_execution_config = resolve_turn_plan_configs(args, registry_path, decision)
             selected_todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
             effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
                 runtime_root=runtime_root,
