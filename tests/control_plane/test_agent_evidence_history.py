@@ -182,3 +182,57 @@ def test_chronology_normalizes_offsets_for_receipts_ledger_and_frontier() -> Non
     assert payload["other_agent_frontier"]["items"][0]["classification"] == (
         "other-late"
     )
+
+
+def test_agent_evidence_history_uses_o1_rpc_and_accepts_containers_and_enums(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+    from enum import Enum
+    from loopx.control_plane.runtime import agent_evidence_history
+
+    class KindEnum(str, Enum):
+        VALIDATION = "validation"
+
+    calls: list[tuple[str, str]] = []
+    real_rpc = agent_evidence_history.effect_runtime_projection_result
+
+    def spy_rpc(method: str, params: dict) -> object:
+        calls.append((method, str(params.get("operation"))))
+        return real_rpc(method, params)
+
+    monkeypatch.setattr(
+        agent_evidence_history, "effect_runtime_projection_result", spy_rpc
+    )
+
+    events = [
+        {
+            "agent_id": "codex-agent",
+            "event_kind": KindEnum.VALIDATION,
+            "recorded_at": f"2026-08-18T0{index}:00:00Z",
+            "summary": f"Check {index}",
+            "causality": {"refs": {"r1", "r2"}},
+        }
+        for index in range(5)
+    ]
+    before = copy.deepcopy(events)
+    for kinds_container in (["validation"], ("validation",), {"validation"}, frozenset({KindEnum.VALIDATION})):
+        calls.clear()
+        payload = build_agent_scoped_evidence_log(
+            goal_id="public-goal",
+            agent_id="codex-agent",
+            rollout_events=events,
+            history_runs=[],
+            event_kinds=kinds_container,
+        )
+        assert calls == [("runtime.agent_evidence_history.project", "build_evidence_log")]
+        assert events == before
+        assert payload["rollout_event_count"] == 5
+        assert payload["event_kinds"] == ["validation"]
+
+    calls.clear()
+    receipts = project_evidence_log_read_receipts(
+        [_completed_evidence_read(event_id=f"r-{i}", recorded_at=f"2026-08-18T0{i}:00:00Z") for i in range(6)]
+    )
+    assert calls == [("runtime.agent_evidence_history.project", "project_read_receipts")]
+    assert len(receipts) == 6
