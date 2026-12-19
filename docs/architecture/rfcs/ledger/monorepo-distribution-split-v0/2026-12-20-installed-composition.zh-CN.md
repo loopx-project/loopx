@@ -394,6 +394,32 @@ journal 寻址保留原 Controller，拒绝匹配 Worker Session，重放后仍�
 遵守 2 GiB 下限。没有修改产品源码或原测试断言。本次扩展选定 V2/V3 首次使用
 与恢复证据，完整 Host 采用、V4/V6 及 RFC 验收仍须分别完成。
 
+## 安装版 OAR 桥接与归档恢复
+
+同一纯生产依赖 Core 进一步通过 13 项桥接生命周期与 SQLite 归档用例。
+驱动将 11 个原测试函数复制到隔离 harness，函数体与装饰器的 AST 保持一致；
+外部 pytest 只提供测试依赖。11 个已加载产品模块及观测到的 14 次 daemon
+启动均来自安装目录，桥接不依赖源码运行时或可选伴随包。
+
+用例覆盖流式返回、并发启动只创建一个 daemon、私有 locator 拒绝、deadline/
+abort fencing，以及过期读取者超时后不打断其他客户端的新 Turn。Workbench
+owner socket 丢失只释放自己的 Session；普通 Session 在启动它的进程退出后
+仍可继续。只读状态查询不会启动替代宿主。真实进程终止与 SQLite trigger
+故障验证：已知归档缺失信息在 writer 丢失后仍保留，冷读关闭已丢失的 Session，
+同时保持存活同伴可用。
+
+原 fake Codex fixture 与安装版 Session 断言另行通过打包 OAR adapter 的
+health/open/prompt/close/shutdown 往返。首次尝试在桥接启动前停于路径包含
+断言：本地驱动使用了环境路径的符号链接写法。改用同一环境的规范可执行路径后
+通过，没有修改原断言；两次结果均保留。本次不包含该原测试中的 wheel 源码构建
+及离线重建部分。
+
+两组运行后全部 6,201 个文件哈希一致，环境仍只包含 Core 与 packaging，保留
+fixture locator 未指向存活桥接进程。成功阶段可用空间不低于 3,029,508,096
+字节，遵守 2 GiB 下限。Host 使用 scripted 或 fake Codex；Python、打包 Node
+桥接、进程终止和 SQLite 为真实执行。这验证安装版传输与归档边界，不证明真实
+模型 Session 连续性、受控任务结算、渲染 Workbench 采用或完整 V4/V6。
+
 ## 剩余验收
 
 R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript

@@ -504,6 +504,39 @@ source or original assertions change. This extends selected V2/V3 first-use
 and recovery evidence; complete host adoption, V4/V6 and RFC acceptance remain
 separate.
 
+## Installed OAR bridge and archive recovery
+
+The same production-only Core additionally passes 13 bridge lifecycle and
+SQLite archive cases. The driver copies 11 original test functions with
+AST-equivalent bodies and decorators into an isolated harness; external pytest
+supplies only test dependencies. All 11 loaded product modules and 14 observed
+daemon launches resolve from the installation. No checkout runtime or optional
+companion supplies the bridge.
+
+The cases cover streaming, one daemon under concurrent startup, private-locator
+refusal, deadline/abort fencing, and a stale timed-out reader leaving another
+client's newer Turn running. Loss of the Workbench owner socket releases only
+its session; an ordinary session survives its launcher process exiting.
+Status-only reads do not start a replacement host. Real process termination and
+SQLite trigger failures preserve known archive-gap metadata across writer
+loss, close the lost session on cold readback and leave a live peer usable.
+
+The original fake Codex fixture and installed-session assertions separately
+pass the packaged OAR adapter's health/open/prompt/close/shutdown roundtrip.
+Its first attempt stopped before bridge startup because the local driver used
+a symlink spelling of the environment path in a lexical containment assertion.
+Using the same environment's canonical executable path passes without changing
+the original assertions; both results are retained. The source wheel build and
+offline-rebuild portions of that test are not included in this qualification.
+
+After both runs, all 6,201 payload hashes match, the environment still contains
+only Core and packaging, and retained fixture locators identify no live bridge
+process. Successful stages keep at least 3,029,508,096 bytes free under the
+2 GiB floor. Hosts are scripted or fake Codex; Python, the packaged Node bridge,
+process termination and SQLite are real. This qualifies installed transport
+and archive boundaries, not real-model Session continuity, managed task
+settlement, rendered Workbench adoption or complete V4/V6.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
