@@ -1020,7 +1020,7 @@ def test_nontext_candidate_fields_reach_the_executor_without_coercion(field, val
     adapted = turn_host_adapter.build_result(request, {**valid, field: value})
     assert type(adapted[field]) is type(value) and adapted[field] == value
     # The generic host route must reject the same raw JSON type even without
-    # the shared DSH/Ark adapter. A transport cannot repair malformed meaning.
+    # the shared DSH adapter. A transport cannot repair malformed meaning.
     direct = {**turn_host_adapter.build_result(request, valid), field: value}
     for result in (adapted, direct):
         verdict = validate_loopx_turn_host_result(_turn_plan(request), result)

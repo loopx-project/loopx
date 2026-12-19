@@ -51,7 +51,7 @@ def test_host_materialization_installs_generated_loopx_entry_skill(
     # characters verbatim and would expose the skill as `/"loopx"`.
     assert "name: loopx\n" in skill_text
     assert 'name: "loopx"' not in skill_text
-    assert "ark-managed-agent" in skill_text
+    assert "deepseek-harness" in skill_text
     assert "--slash-command-arguments" in skill_text
     assert "The CLI, not the model, owns parsing" in skill_text
     assert "Never split or recompose" in skill_text
@@ -78,30 +78,6 @@ def test_host_materialization_installs_generated_loopx_entry_skill(
         skills_dir=skills_dir,
         execute=True,
     )["status"] == "unchanged"
-
-
-def test_host_materialization_can_bind_exact_managed_agent_surface(
-    tmp_path: Path,
-) -> None:
-    skills_dir = tmp_path / "skills"
-
-    materialize_loopx_entry_skill(
-        skills_dir=skills_dir,
-        execute=True,
-        host_surface="ark-managed-agent",
-    )
-
-    skill_text = (skills_dir / "loopx" / "SKILL.md").read_text(encoding="utf-8")
-    assert "exact current host `ark-managed-agent`" in skill_text
-    assert "--host-surface ark-managed-agent" in skill_text
-    assert "--host-surface <exact-current-host>" not in skill_text
-    assert "--slash-command-arguments" in skill_text
-    assert "The CLI, not the model, owns parsing" in skill_text
-    assert "`ordered_steps` and `goal_start_contract` as authoritative" in skill_text
-    assert "never infer a route" in skill_text
-    assert "verified active LoopX Goal/Agent binding" in skill_text
-    assert "Do not call `start-goal` for an ordinary phase" in skill_text
-    assert "follow its exact CLI `interaction_contract` or quota command first" in skill_text
     assert "current Todo evidence and the next executable Todo" not in skill_text
     assert "generic Todos remain scheduling records" not in skill_text
 
@@ -145,7 +121,7 @@ def test_host_materialization_rejects_unknown_fixed_surface(tmp_path: Path) -> N
         )
 
 
-@pytest.mark.parametrize("host_surface", ["ark-managed-agent", "deepseek-harness-native"])
+@pytest.mark.parametrize("host_surface", ["deepseek-harness-native"])
 def test_exact_host_materialization_does_not_add_codex_policy(tmp_path, host_surface):
     result = materialize_loopx_entry_skill(
         skills_dir=tmp_path, execute=True, host_surface=host_surface,
@@ -189,7 +165,7 @@ def test_codex_install_upgrades_managed_loopx_facade(tmp_path: Path) -> None:
     assert "Treat this as the LoopX `/loopx` explicit LoopX command skill." in skill_text
     assert "--host-surface <exact-current-host>" in skill_text
     assert "Identify the exact current host surface" in skill_text
-    assert "ark-managed-agent" in skill_text
+    assert "deepseek-harness" in skill_text
     assert "`ordered_steps` and `goal_start_contract` as authoritative" in skill_text
     assert "use `codex-ide` for the IDE" not in skill_text
     assert "surface the exact pasteable gate" in skill_text
@@ -1361,15 +1337,15 @@ def test_marker_retires_after_user_edits_the_entry_and_dry_run_writes_nothing(
 
 
 def test_antigravity_resident_guidance_is_isolated_to_antigravity_surfaces(tmp_path: Path) -> None:
-    ark_skills = tmp_path / "ark-skills"
+    dsh_skills = tmp_path / "dsh-skills"
     materialize_loopx_entry_skill(
-        skills_dir=ark_skills,
+        skills_dir=dsh_skills,
         execute=True,
-        host_surface="ark-managed-agent",
+        host_surface="deepseek-harness-native",
     )
-    ark_text = (ark_skills / "loopx" / "SKILL.md").read_text(encoding="utf-8")
-    assert "Antigravity App fixed resident session" not in ark_text
-    assert "--with-agy-hooks" not in ark_text
+    dsh_text = (dsh_skills / "loopx" / "SKILL.md").read_text(encoding="utf-8")
+    assert "Antigravity App fixed resident session" not in dsh_text
+    assert "--with-agy-hooks" not in dsh_text
 
     codex_home = tmp_path / "codex"
     install_slash_commands(
@@ -1452,7 +1428,7 @@ def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
     cli_bin: str,
 ) -> None:
     from loopx.skill_install_readback import (
-        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        REQUIRED_HOST_SKILL_IDS,
         inspect_skill_install_readback,
     )
     from loopx.workflow_skill_install import workflow_skill_install
@@ -1482,7 +1458,7 @@ def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
     assert agy_rows_1["/loopx-pr-review"] == "preserved_existing_loopx_skill"
     readback_1 = inspect_skill_install_readback(
         skills_dir=agy_first / "skills",
-        required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        required_skill_ids=REQUIRED_HOST_SKILL_IDS,
     )
     assert readback_1["ready"] is True
     assert readback_1["integrity_ok"] is True
@@ -1500,7 +1476,7 @@ def test_antigravity_workflow_skills_and_default_slash_commands_stay_in_parity(
     assert removal["ok"] is True
     assert not (agy_first / "skills" / "loopx-global-summary" / "SKILL.md").exists()
     assert inspect_skill_install_readback(
-        skills_dir=agy_first / "skills", required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+        skills_dir=agy_first / "skills", required_skill_ids=REQUIRED_HOST_SKILL_IDS,
     )["integrity_ok"] is True
 
     # Order 2: default slash-commands first, then workflow-skills.

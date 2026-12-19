@@ -9,15 +9,15 @@ WORKERS = ("analyst", "reviewer")
 REVISIONS = ("initial", "corrected")
 
 
-def roster(topology: str, team_size: tuple[int, int, int] | None = None) -> list[dict]:
+def roster(topology: str, team_size: tuple[int, int] | None = None) -> list[dict]:
     if team_size is not None:
-        if topology != "mixed" or len(team_size) != 3 or any(type(n) is not int or n < 1 for n in team_size):
-            raise ValueError("mixed_team_requires_positive_luna_dsh_ark_counts")
+        if topology != "mixed" or len(team_size) != 2 or any(type(n) is not int or n < 1 for n in team_size):
+            raise ValueError("mixed_team_requires_positive_luna_dsh_counts")
         # Each layer adopts an exact predecessor. The lead must also consume every
         # member, including extra analysts with no downstream reviewer assigned.
         members = []
         previous = []
-        for (host, revision), count in zip((("codex", "initial"), ("dsh", "corrected"), ("ark", "corrected")), team_size):
+        for (host, revision), count in zip((("codex", "initial"), ("dsh", "corrected")), team_size):
             current = []
             for index in range(count):
                 worker = f"{host}-{index + 1}"
@@ -30,8 +30,8 @@ def roster(topology: str, team_size: tuple[int, int, int] | None = None) -> list
         return members
     if topology == "local-led":
         members = [{"worker": worker, "revision": revision, "host": host} for worker, revision, host in (
-            ("local-analyst", "initial", "dsh"), ("cloud-reviewer", "initial", "ark"),
-            ("local-reviewer", "corrected", "dsh"), ("cloud-analyst", "corrected", "ark"),
+            ("local-analyst", "initial", "dsh"), ("cloud-reviewer", "initial", "codex"),
+            ("local-reviewer", "corrected", "dsh"), ("cloud-analyst", "corrected", "codex"),
         )]
         members[1]["upstream"] = "local-analyst/initial"
         members[2]["requester"] = "cloud-analyst"

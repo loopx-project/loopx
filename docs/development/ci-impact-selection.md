@@ -255,14 +255,13 @@ triggers on PRs only for `packages/**`, standalone `loopx-core`/extension distri
 tests, extension entrypoints, and `pyproject.toml`, plus `main` pushes and a
 nightly `20:47 UTC` sweep; `postgresql-integration.yml` runs on control-plane/authority
 changes plus a nightly `21:11 UTC` sweep; `desktop-release-artifacts.yml` follows
-Desktop and Dashboard inputs; `ark-turn.yml` follows its adapter and turn
-boundaries; and `frontstage-pages.yml` follows published site/docs inputs.
+Desktop and Dashboard inputs; and `frontstage-pages.yml` follows published site/docs inputs.
 
 专用 workflow 同样遵循严格 PR 路径过滤与夜间全量日程：
 `release-artifacts.yml` 在 PR 上仅响应发布、打包与浏览器恢复脚本路径（不再因普通 `loopx/**`、`README.md` 或前端改动触发），并于每日 `21:41 UTC` 在主干执行只读干跑校验（`upload-release`、`publish-pypi` 与 provenance attestation 严格仅允许 `release` / `workflow_dispatch`）；
 `package-smoke.yml` 在 PR 上仅响应 `packages/**`、核心包分发测试、扩展入口与 `pyproject.toml`，并保留 `main` 与每日 `20:47 UTC` 夜间检查；
 `postgresql-integration.yml` 除控制面改动外每日 `21:11 UTC` 执行夜间真库校验；
-桌面、Ark 与 Frontstage 继续沿用各自专用触发规则。
+桌面与 Frontstage 继续沿用各自专用触发规则。
 
 Stage2c retains all correctness cases: its E2E lane uses two runners with two
 workers each, while mutants and installed-package lanes remain separate. The
@@ -299,7 +298,7 @@ only the pending main successor with the latest push instead of interrupting
 the running candidate or accumulating every intermediate commit. Scheduled,
 manual and merge-queue qualification is not cancelled by that policy.
 Release-artifact, desktop-artifact, signed-desktop,
-DCO and optional Ark PR checks cancel only superseded validation for the same PR.
+and DCO PR checks cancel only superseded validation for the same PR.
 Signed-desktop PRs use separate groups from each other and from channel publication.
 Release publication remains serialized and is never cancelled by a PR update.
 

@@ -389,6 +389,128 @@ export function turnsFromCodexHistory(turns: any[]): HistoryTurn[] {
   return out;
 }
 
+export async function readCodexRolloutHistory(sessionPath: string, expectedSessionId: string): Promise<HistoryTurn[] | null> {
+  const turns: HistoryTurn[] = [];
+  let current: HistoryTurn | null = null;
+  let lastAssistantText = '';
+  let lastReasoningText = '';
+  let wrongSession = false;
+  const pendingTools = new Map<string, { title: string; kind: 'command' | 'read' | 'edit' | 'search' | 'other'; tool: string }>();
+  const ensureTurn = (userText?: string): HistoryTurn => {
+    if (userText !== undefined) {
+      const clean = userText.trim();
+      if (current && current.text.trim() === clean && current.events.length === 0) return current;
+      current = { text: userText, images: [], events: [] };
+      lastAssistantText = '';
+      lastReasoningText = '';
+      turns.push(current);
+      return current;
+    }
+    if (!current) {
+      current = { text: '', images: [], events: [] };
+      lastAssistantText = '';
+      lastReasoningText = '';
+      turns.push(current);
+    }
+    return current;
+  };
+  const ok = await scanJsonl(sessionPath, (line) => {
+    if (wrongSession) return;
+    let record: any;
+    try { record = JSON.parse(line); } catch { return; }
+    if (!record || typeof record !== 'object') return;
+    const payload = record.payload && typeof record.payload === 'object' ? record.payload : {};
+    if (record.type === 'session_meta') {
+      if (typeof payload.id === 'string' && payload.id && payload.id !== expectedSessionId) wrongSession = true;
+      return;
+    }
+    if (record.type === 'event_msg') {
+      if (payload.type === 'user_message' && typeof payload.message === 'string') {
+        ensureTurn(payload.message);
+      } else if (payload.type === 'agent_reasoning' && typeof payload.text === 'string' && payload.text.trim()) {
+        if (payload.text.trim() !== lastReasoningText) {
+          lastReasoningText = payload.text.trim();
+          ensureTurn().events.push({ type: 'reasoning.delta', data: { text: payload.text } });
+        }
+      } else if (payload.type === 'agent_message' && typeof payload.message === 'string' && payload.message) {
+        if (payload.message !== lastAssistantText) {
+          lastAssistantText = payload.message;
+          ensureTurn().events.push({ type: 'message.delta', data: { text: payload.message } });
+        }
+      }
+      return;
+    }
+    if (record.type === 'response_item') {
+      if (payload.type === 'message' && Array.isArray(payload.content)) {
+        const text = payload.content
+          .map((part: any) => (typeof part?.text === 'string' ? part.text : ''))
+          .join('');
+        if (!text) return;
+        if (payload.role === 'user') {
+          if (/^<environment_context>|^#\s*AGENTS\.md\b/i.test(text.trim())) return;
+          ensureTurn(text);
+        } else if (payload.role === 'assistant' && text !== lastAssistantText) {
+          lastAssistantText = text;
+          ensureTurn().events.push({ type: 'message.delta', data: { text } });
+        }
+        return;
+      }
+      if (payload.type === 'reasoning') {
+        const text = [...(Array.isArray(payload.summary) ? payload.summary : []), ...(Array.isArray(payload.content) ? payload.content : [])]
+          .map((part: any) => (typeof part?.text === 'string' ? part.text : ''))
+          .join('')
+          .trim();
+        if (text && text !== lastReasoningText) {
+          lastReasoningText = text;
+          ensureTurn().events.push({ type: 'reasoning.delta', data: { text } });
+        }
+        return;
+      }
+      if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
+        const id = String(payload.call_id ?? payload.callId ?? payload.id ?? `call-${pendingTools.size + 1}`);
+        const tool = typeof payload.name === 'string' && payload.name ? payload.name : 'tool';
+        let parsedArgs: Record<string, unknown> = {};
+        if (typeof payload.arguments === 'string') {
+          try {
+            const raw = JSON.parse(payload.arguments);
+            if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsedArgs = raw;
+          } catch { /* ignore */ }
+        } else if (payload.input && typeof payload.input === 'object' && !Array.isArray(payload.input)) {
+          parsedArgs = payload.input;
+        }
+        const cmd = typeof parsedArgs.cmd === 'string' ? parsedArgs.cmd : typeof parsedArgs.command === 'string' ? parsedArgs.command : '';
+        const kind = tool === 'exec_command' || tool === 'shell' || cmd ? 'command' : 'other';
+        const title = cmd ? cmd.split('\n')[0]!.slice(0, 120) : tool;
+        pendingTools.set(id, { title, kind, tool });
+        ensureTurn().events.push({
+          type: 'tool.start',
+          data: { id, title, kind, tool, status: 'in_progress', input: parsedArgs, content: [] },
+        });
+        return;
+      }
+      if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
+        const id = String(payload.call_id ?? payload.callId ?? '');
+        const prior = pendingTools.get(id);
+        if (prior) pendingTools.delete(id);
+        const output = typeof payload.output === 'string' ? payload.output : typeof payload.content === 'string' ? payload.content : '';
+        ensureTurn().events.push({
+          type: 'tool.end',
+          data: {
+            id: id || 'call',
+            title: prior?.title ?? 'tool',
+            kind: prior?.kind ?? 'other',
+            tool: prior?.tool ?? 'tool',
+            status: payload.status === 'failed' ? 'failed' : 'completed',
+            ...(output ? { output } : {}),
+          },
+        });
+      }
+    }
+  });
+  if (!ok || wrongSession) return null;
+  return turns.filter((turn) => Boolean(turn.text.trim() || turn.events.length));
+}
+
 /**
  * Commands the adapter answers itself, the way the pi adapter does. Codex's other slash commands
  * are features of its terminal UI, not of app-server; the hub offers its own panels for those.
@@ -1397,6 +1519,21 @@ export class CodexAppServerAdapter implements AgentAdapter {
       }
       return turnsFromCodexHistory(turns);
     });
+  }
+
+  async loadSubagentHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
+    const { sessionPath } = await this.sessionLocation(agentSessionId, cwd);
+    if (sessionPath) {
+      const diskTurns = await readCodexRolloutHistory(sessionPath, agentSessionId);
+      if (diskTurns !== null) return diskTurns;
+    }
+    if (!(await this.available())) return [];
+    try {
+      return await this.loadHistory(agentSessionId);
+    } catch (err) {
+      if (err instanceof RpcError && (err.code === -32602 || err.code === -32002)) return [];
+      throw err;
+    }
   }
 
   async forkSession(agentSessionId: string, _cwd?: string, forkRef?: string, intoCwd?: string): Promise<string> {

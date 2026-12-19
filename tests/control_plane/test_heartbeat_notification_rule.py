@@ -15,7 +15,6 @@ from loopx.control_plane.heartbeat.rules import (
     HEARTBEAT_NOTIFICATION_RULE_SHORT,
 )
 from loopx.control_plane.heartbeat.task_body import (
-    render_ark_managed_agent_goal_task_body,
     render_brief_heartbeat_task_body,
     render_compact_heartbeat_task_body,
     render_heartbeat_task_body,
@@ -180,7 +179,6 @@ def test_generic_task_bodies_follow_user_language_without_forcing_chinese() -> N
         render_thin_heartbeat_task_body,
         render_visible_goal_task_body,
         render_traex_visible_goal_task_body,
-        render_ark_managed_agent_goal_task_body,
     )
 
     for renderer in renderers:
@@ -192,7 +190,6 @@ def test_generic_task_bodies_follow_user_language_without_forcing_chinese() -> N
                 render_thin_heartbeat_task_body,
                 render_visible_goal_task_body,
                 render_traex_visible_goal_task_body,
-                render_ark_managed_agent_goal_task_body,
             )
             else LANGUAGE_POLICY
         )
@@ -238,7 +235,6 @@ def test_language_policy_preserves_blocker_and_native_goal_continuation() -> Non
     for renderer in (
         render_visible_goal_task_body,
         render_traex_visible_goal_task_body,
-        render_ark_managed_agent_goal_task_body,
     ):
         body = renderer(**kwargs)
         assert "After settlement recheck quota" in body, renderer.__name__
