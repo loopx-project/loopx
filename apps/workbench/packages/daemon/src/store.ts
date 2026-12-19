@@ -2146,6 +2146,11 @@ export class Store {
     return !!this.db.prepare("SELECT 1 FROM schedules WHERE mode = 'same' AND thread_id = ? LIMIT 1").get(threadId);
   }
 
+  enabledBoundSchedules(threadId: string): ScheduleRecord[] {
+    const rows = this.db.prepare("SELECT * FROM schedules WHERE mode = 'same' AND thread_id = ? AND enabled = 1").all(threadId);
+    return (rows as unknown as ScheduleRow[]).map(toSchedule);
+  }
+
   getSchedule(id: string): ScheduleRecord | null {
     const row = this.db.prepare('SELECT * FROM schedules WHERE id = ?').get(id) as ScheduleRow | undefined;
     return row ? toSchedule(row) : null;
