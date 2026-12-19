@@ -2122,6 +2122,12 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET' && sub === 'subagents' && parts.length === 4) {
         return sendJson(res, 200, { threadId, subagents: await manager.threadSubagents(threadId) });
       }
+      if (method === 'GET' && sub === 'subagents' && parts[4] === 'history' && parts.length === 5) {
+        return sendJson(res, 200, await manager.threadSubagentHistory(threadId, {
+          callId: url.searchParams.get('callId'),
+          conversationId: url.searchParams.get('conversationId'),
+        }));
+      }
 
       if (sub === 'preview-notes') {
         if (!parts[4] && method === 'GET') return sendJson(res, 200, manager.previewNotes.list(threadId, url.searchParams.get('page')));

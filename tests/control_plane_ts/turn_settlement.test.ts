@@ -48,6 +48,7 @@ function request(
 test("complete Turn settlement constructs one ordered receipt chain", () => {
   const reduced = reduceTurnSettlementTransaction(request());
 
+  assert.equal(reduced.decision, "complete");
   assert.equal(reduced.result.failure, null);
   assert.deepEqual(
     reduced.result.receipts.map((receipt) => receipt.step_kind),
@@ -89,6 +90,7 @@ test("non-terminal completion requires a durable continuing Todo outcome", () =>
     request({ turn_result_kind: "validated_completion" }),
   );
 
+  assert.equal(reduced.decision, "failed");
   assert.equal(reduced.result.failure?.kind, "receipt_missing");
   assert.equal(reduced.result.failure?.step_kind, "durable_writeback");
 });
@@ -105,6 +107,7 @@ test("non-terminal completion accepts a durable continuing Todo outcome", () => 
     }),
   );
 
+  assert.equal(reduced.decision, "complete");
   assert.equal(reduced.result.failure, null);
   assert.deepEqual(
     (reduced.settlement_result as Record<string, unknown>).turn_outcome,
@@ -134,9 +137,10 @@ test("successful successor completion is included in the canonical outcome", () 
     }),
   );
 
+  assert.equal(reduced.decision, "complete");
   assert.equal(reduced.result.failure, null);
   assert.deepEqual(
-    (reduced.settlement_result as Record<string, unknown>).turn_outcome?.completion,
+    (reduced.settlement_result.turn_outcome as Record<string, unknown> | undefined)?.completion,
     {
       todo_id: "todo",
       continuation: "successor",
@@ -157,6 +161,7 @@ test("successor completion requires durable successor Todo ids", () => {
     }),
   );
 
+  assert.equal(reduced.decision, "failed");
   assert.equal(reduced.result.failure?.kind, "receipt_missing");
   assert.match(
     reduced.result.failure?.reason ?? "",
@@ -208,6 +213,7 @@ test("mismatched replay fails before accepting committed provider outcomes", () 
     request({ committed_effect_id: "another-effect" }),
   );
 
+  assert.equal(reduced.decision, "failed");
   assert.equal(reduced.result.value, null);
   assert.equal(reduced.result.failure?.kind, "identity_mismatch");
   assert.deepEqual(reduced.result.receipts, []);
@@ -231,6 +237,7 @@ test("writeback rejection retains validation receipt and typed failure", () => {
     }),
   );
 
+  assert.equal(reduced.decision, "failed");
   assert.equal(reduced.result.failure?.kind, "writeback_rejected");
   assert.deepEqual(
     reduced.result.receipts.map((receipt) => receipt.step_kind),
@@ -285,6 +292,7 @@ test("terminal closeout joins the same transaction after spend", () => {
     }),
   );
 
+  assert.equal(reduced.decision, "complete");
   assert.equal(reduced.result.failure, null);
   assert.deepEqual(
     reduced.result.receipts.map((receipt) => receipt.step_kind),
@@ -316,6 +324,7 @@ test("non-prefix journals fail closed instead of inventing provider work", () =>
     }),
   );
 
+  assert.equal(reduced.decision, "failed");
   assert.equal(reduced.result.failure?.kind, "receipt_missing");
   assert.match(
     reduced.result.failure?.reason ?? "",
@@ -477,12 +486,16 @@ for (const [step, prefix] of [
       } else {
         assert.equal(reduced.decision, "execute");
         assert.equal(reduced.provider_effects.length, 1);
-        assert.equal(reduced.provider_effects[0].action, action);
-        assert.equal(reduced.provider_effects[0].step_kind, step);
-        assert.equal(reduced.provider_effects[0].effect_ref, effectRef);
+        const effect = reduced.provider_effects[0];
+        assert.equal(effect.action, action);
+        assert.equal(effect.step_kind, step);
+        assert.equal(effect.effect_ref, effectRef);
         // Evidence alone has not durably advanced any phase or made receipts.
         assert.equal(reduced.result, null);
-        if (action === "checkpoint") assert.deepEqual(reduced.provider_effects[0].payload, committed);
+        if (action === "checkpoint") {
+          assert.ok("payload" in effect);
+          assert.deepEqual(effect.payload, committed);
+        }
       }
     });
   }

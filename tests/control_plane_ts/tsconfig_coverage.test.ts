@@ -5,7 +5,7 @@ import test from "node:test";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const TSCONFIG_PATH = resolve(REPO_ROOT, "tsconfig.control-plane.json");
-const LEGACY_TEST_EXCLUDE_CEILING = 53;
+const LEGACY_TEST_EXCLUDE_CEILING = 0;
 
 interface ControlPlaneTsConfig {
   include?: string[];

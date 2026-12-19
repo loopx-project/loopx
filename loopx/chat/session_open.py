@@ -54,7 +54,6 @@ from ..capabilities.native_chat.steward_managed_mode import (
 )
 from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
-from .ark_ma_reattach import ark_ma_reattach_target
 from ..chat_agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
@@ -80,7 +79,6 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
-from .ark_ma_chat_adapter import ARK_MA_CHAT_AGENT_ID, ArkMaChatAdapter
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -366,9 +364,8 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 def _supports_live_model_id(adapter: object) -> bool:
     from .oar_chat_adapter import OarChatAdapter
-    from .ark_ma_chat_adapter import ArkMaChatAdapter
 
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)) or (
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
 
@@ -644,16 +641,6 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=kiro_cli_chat_command(self.kiro_cli_bin), work_dir=work_dir,
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
-        if agent_id == ARK_MA_CHAT_AGENT_ID:
-            return ArkMaChatAdapter.start(
-                work_dir=work_dir,
-                resume_thread_id=resume_thread_id,
-                context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
-                managed_agent_id=managed_agent_id,
-                runtime_root=self.coordination_runtime_root,
-                timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 600.0,
-                tool_receipt_dir=self.store.root / "ark-ma-tool-receipts",
-            )
         endpoint = self.endpoint_registry.get(agent_id)
         if endpoint is not None:
             return self._start_acp_adapter(
@@ -1573,7 +1560,6 @@ class ChatSessionLifecycleMixin:
                     adapter_healthy
                     or _has_unconfirmed_oar_abort_turn(current, active)
                     or self._has_live_turn_worker(session, active)
-                    or (ark_ma_reattach_target(self, session, active) is not None)
                 )
             with goal_commit():
                 session, active_turn_preserved = self.store.prepare_managed_session_resume(
