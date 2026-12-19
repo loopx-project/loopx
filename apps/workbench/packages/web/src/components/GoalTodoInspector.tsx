@@ -1,3 +1,4 @@
+import { GoalTodoEdit } from './GoalTodoEdit';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import { IconChevron } from './icons';
@@ -189,6 +190,7 @@ export function GoalTodoInspector({
   todoId,
   role,
   readOnly = false,
+  editContext = null,
   allowMonitorRunNow = false,
   availableAgents,
   hasExplicitRegisteredAgents = false,
@@ -204,6 +206,7 @@ export function GoalTodoInspector({
   todoId: string;
   role?: TaskRole;
   readOnly?: boolean;
+  editContext?: string | null;
   allowMonitorRunNow?: boolean;
   availableAgents: string[];
   hasExplicitRegisteredAgents?: boolean;
@@ -706,6 +709,12 @@ export function GoalTodoInspector({
             <section className="goal-todo-inspector-section goal-todo-inspector-actions">
               <h5>{t('loopx.tasks.inspector.actions')}</h5>
               <div className="goal-task-action-row">
+                {editContext && !readOnly && !refreshing && detail.role === 'agent' && detail.taskClass === 'advancement_task'
+                  && detail.state !== 'done' && detail.archiveState === 'active' && <GoalTodoEdit
+                    key={`${token}:${scopeKey}:${selectionEpoch}:${editContext}`} contextId={editContext} token={token} goalId={goalId} detail={detail}
+                    agentId={defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents)}
+                    disabled={Boolean(pending || sharedMonitorRun?.busy) || noRegisteredAgents}
+                    onSaved={() => { setReloadNonce(n => n + 1); onMutated(); }} />}
                 {canRunMonitorNow ? (
                   <button
                     type="button"

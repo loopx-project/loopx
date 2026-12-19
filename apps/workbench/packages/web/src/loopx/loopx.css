@@ -4769,3 +4769,11 @@ button.goal-distance-chip:hover {
   .research-case-series-points li { grid-template-columns: minmax(0, 1fr) auto; }
   .research-case-chart-track { grid-column: 1 / -1; }
 }
+
+.goal-task-edit { max-height: calc(100dvh - 32px); overflow-y: auto; }
+.goal-task-edit fieldset { border: 0; padding: 0; margin: 12px 0; min-width: 0; }
+.goal-task-edit textarea { width: 100%; resize: vertical; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; line-height: 1.6; }
+.goal-task-edit h3 { font-size: 13px; font-weight: 500; line-height: 1.6; }
+.goal-task-edit h3:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.goal-task-edit-priorities { display: flex; flex-wrap: wrap; gap: 12px; }
+.goal-task-edit-priorities label { display: inline-flex; align-items: center; gap: 4px; }
