@@ -37,6 +37,8 @@ def review_action_kind(
         return None
     if state == "OPEN" and cross_model_review_needed:
         return "rereview_pull_request_exact_head"
+    if state == "MERGED" and cross_model_review_needed:
+        return "audit_merged_pull_request_exact_head"
     conclusion = item.get("review_conclusion")
     conclusion = conclusion if isinstance(conclusion, Mapping) else {}
     if conclusion.get("valid") is True:

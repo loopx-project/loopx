@@ -911,6 +911,7 @@ def _review_conclusion(
             selected["selected_review_body"] = str(reviews[0].get("body") or "")
         return selected
     from .capabilities.pr_review_queue.approval_closeout import select_review_history
+    from .capabilities.pr_review_queue.model_coverage import published_review_model
     include_model_coverage = bool(reviewer_model_family and pr.get("reviews_complete") is True)
     review_rows: list[dict[str, object]] = [
         {"state": conclusion["state"],
@@ -929,6 +930,10 @@ def _review_conclusion(
             **({"review_body_valid": body_valid} if include_model_coverage else {})}
             for review, (conclusion, body_valid, reviewer_declaration) in zip(reviews, evaluations, strict=True)
     ]
+    for row, review in zip(review_rows, reviews, strict=True):
+        report = published_review_model(review.get("body"))
+        if report is not None:
+            row["review_model_family"], row["review_model_declaration_source"] = report
     history = {"head": head_oid, "author": pr_author,
         "reviews_complete": pr.get("reviews_complete") is True, "reviews": review_rows}
     head_committed_at = next((
@@ -940,20 +945,18 @@ def _review_conclusion(
     if head_committed_at is not None:
         history["head_committed_at"] = head_committed_at
     if include_model_coverage:
-        from .capabilities.pr_review_queue.model_coverage import published_review_model
-
         history["include_independent_coverage"] = True
         history["reviewer_model_family"] = reviewer_model_family
-        for row, review in zip(review_rows, reviews, strict=True):
-            report = published_review_model(review.get("body"))
-            if report is not None:
-                row["review_model_family"], row["review_model_declaration_source"] = report
     selection = select_review_history(history)
     index = cast(int, selection["index"])
     independent = selection.get("independent_review")
     conclusion = dict(evaluations[index][0])
     if selection.get("cross_model_review_needed") is True:
         conclusion["cross_model_review_needed"] = True
+    if isinstance(selection.get("author_exact_head_approved_families"), list):
+        conclusion["author_exact_head_approved_families"] = list(
+            selection["author_exact_head_approved_families"]
+        )
     if include_selected_review_body:
         conclusion["selected_review_body"] = str(reviews[index].get("body") or "")
     return conclusion | ({"independent_review": independent} if independent else {})
@@ -980,12 +983,69 @@ def _review_sequence_entry(item: dict[str, Any], *, rank: int) -> dict[str, Any]
         "community_feedback_ready": item.get("community_feedback_ready") is True,
         "scheduling_lane": item.get("scheduling_lane"),
         "scheduling_tier": item.get("scheduling_tier"),
+        **({"risk_lane": _as_dict(item.get("risk_lane")).get("risk_lane")} if isinstance(item.get("risk_lane"), Mapping) else {}),
         "review_action_kind": item.get("review_action_kind"),
         "review_conclusion_status": _as_dict(item.get("review_conclusion")).get(
             "status"
         ),
         "why_now": _review_why_now(item),
     }
+
+
+def _extract_pr_module_roots(paths: Sequence[str]) -> list[str]:
+    roots: set[str] = set()
+    for raw in paths:
+        norm = str(raw or "").strip().replace("\\", "/").lstrip("/")
+        parts = norm.split("/")
+        if len(parts) >= 2 and parts[0] == "packages" and parts[1] != "README.md":
+            roots.add(f"packages/{parts[1]}")
+        elif len(parts) >= 6 and parts[:3] == ["apps", "workbench", "packages"] and parts[4] == "src":
+            if "." not in parts[5]:
+                roots.add(f"apps/workbench/packages/{parts[3]}/src/{parts[5]}")
+        elif len(parts) >= 3 and parts[0] == "loopx" and parts[1] in {"control_plane", "capabilities", "extensions"}:
+            if "." not in parts[2]:
+                roots.add(f"loopx/{parts[1]}/{parts[2]}")
+    return sorted(roots)
+
+
+def _compute_open_pr_module_overlaps(
+    pull_requests: Sequence[Mapping[str, object]],
+    *,
+    default_repository: str | None,
+) -> dict[tuple[str, int], list[dict[str, object]]]:
+    entries: list[tuple[str, int, str, set[str]]] = []
+    for pr in pull_requests:
+        state = str(pr.get("state") or "").upper()
+        if not state:
+            state = "MERGED" if pr.get("mergedAt") or pr.get("merged_at") else "OPEN"
+        if state != "OPEN" or bool(pr.get("isDraft")):
+            continue
+        number = pr.get("number")
+        if not isinstance(number, int):
+            continue
+        repo = str(pr.get("repository") or default_repository or "").strip().casefold()
+        raw_files = _as_list(pr.get("files"))
+        paths = [
+            str(entry.get("path") or entry)
+            for entry in raw_files
+            if (isinstance(entry, Mapping) and entry.get("path")) or isinstance(entry, str)
+        ]
+        mod_roots = set(_extract_pr_module_roots(paths))
+        if mod_roots:
+            entries.append((repo, number, _redact_text(pr.get("title"), limit=120), mod_roots))
+    overlaps: dict[tuple[str, int], list[dict[str, object]]] = {}
+    for repo_a, num_a, _title_a, mods_a in entries:
+        peers: list[dict[str, object]] = []
+        for repo_b, num_b, title_b, mods_b in entries:
+            if repo_a != repo_b or num_a == num_b:
+                continue
+            shared = sorted(mods_a & mods_b)
+            if shared:
+                peers.append({"number": num_b, "title": title_b, "overlapping_modules": shared})
+        if peers:
+            peers.sort(key=lambda row: int(cast(int, row["number"])))
+            overlaps[(repo_a, num_a)] = peers
+    return overlaps
 
 
 def _normalize_pr(
@@ -1002,6 +1062,7 @@ def _normalize_pr(
     reviewer_model_family: str | None = None,
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
+    in_flight_overlaps: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, Any]:
     repository_profile = resolve_pr_base_review_profile(
         pr,
@@ -1047,8 +1108,37 @@ def _normalize_pr(
     )
     independent = conclusion.pop("independent_review", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
+    author_approved_families = conclusion.pop("author_exact_head_approved_families", None)
     selected_review_body = conclusion.pop("selected_review_body", None)
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
+    from .capabilities.pr_review_queue.approval_closeout import classify_risk_lane
+    escalation_texts: list[str] = [str(pr.get("body") or "")]
+    for rev in _as_list(pr.get("reviews")):
+        if isinstance(rev, Mapping) and isinstance(rev.get("body"), str):
+            escalation_texts.append(str(rev["body"]))
+    for cmt in _as_list(pr.get("comments")):
+        if isinstance(cmt, Mapping) and isinstance(cmt.get("body"), str):
+            escalation_texts.append(str(cmt["body"]))
+    overlap_rows = [dict(row) for row in in_flight_overlaps]
+    risk_lane_info = classify_risk_lane({
+        "changed_files": int(pr.get("changedFiles") or len(files) or 0),
+        "additions": int(pr.get("additions") or 0),
+        "deletions": int(pr.get("deletions") or 0),
+        "paths": [str(entry.get("path") or "") for entry in files],
+        "in_flight_overlaps": overlap_rows,
+        "escalation_texts": escalation_texts,
+    })
+    if overlap_rows:
+        peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
+        risk_notes.append(
+            f"[P1 In-Flight Overlap] Shares domain module roots with open PR(s) {peer_nums}; "
+            "verify single authority and reject duplicate parallel implementations."
+        )
+    if risk_lane_info.get("architecture_bloat") is True:
+        risk_notes.append(
+            "[P1 Architecture Bloat] Exceeds +1,500 additions with del/add < 0.15; "
+            "escalate to redline slow lane and veto parallel controllers or avoidable additive bloat."
+        )
     if governance_profile_change:
         risk_notes.append(
             f"Governance contract change: modifies {REPOSITORY_REVIEW_PROFILE_PATH}; "
@@ -1086,6 +1176,9 @@ def _normalize_pr(
         "review_decision": str(pr.get("reviewDecision") or "UNKNOWN"),
         "review_conclusion": conclusion,
         **({"independent_review": independent} if independent else {}),
+        **({"author_exact_head_approved_families": author_approved_families} if author_approved_families else {}),
+        "risk_lane": risk_lane_info,
+        **({"in_flight_overlaps": overlap_rows} if overlap_rows else {}),
         "merge_state": str(
             pr.get("mergeStateStatus") or pr.get("mergeable") or "UNKNOWN"
         ),
@@ -1167,6 +1260,7 @@ def build_pr_review_packet(
     wait_for_ci: bool = True,
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     reviewer_model_family: str | None = None,
+    risk_lane_filter: str | None = None,
     repositories: Sequence[str] = (),
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
@@ -1183,6 +1277,7 @@ def build_pr_review_packet(
         owner_identity = configuration({"action": "classify_owners", "reviewer_login": reviewer_login,
             "owner_logins": list(owner_logins), "authors": [
                 str(_as_dict(item.get("author")).get("login") or "") for item in pull_requests]})
+    overlaps_by_pr = _compute_open_pr_module_overlaps(pull_requests, default_repository=repository)
     normalized_all = [
         _normalize_pr(
             item,
@@ -1197,9 +1292,23 @@ def build_pr_review_packet(
             reviewer_model_family=reviewer_model_family,
             private_verify_tree_mount=private_verify_tree_mount,
             repository_profiles=repository_profiles,
+            in_flight_overlaps=overlaps_by_pr.get(
+                (
+                    str(item.get("repository") or repository or "").strip().casefold(),
+                    item.get("number") if isinstance(item.get("number"), int) else -1,
+                ),
+                (),
+            ),
         )
         for index, item in enumerate(pull_requests)
     ]
+    normalized_lane = str(risk_lane_filter or "").strip().lower()
+    if normalized_lane in {"fast_lane", "slow_lane"}:
+        normalized_all = [
+            item
+            for item in normalized_all
+            if _as_dict(item.get("risk_lane")).get("risk_lane") == normalized_lane
+        ]
     normalized_all = [
         item
         for item in normalized_all
