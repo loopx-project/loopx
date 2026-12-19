@@ -172,6 +172,11 @@ def test_legacy_model_adoption_preserves_unset_fields_and_endpoint(conversation)
     configure(root, model=None, effort="high")
     allocation = manager_session_model_allocation(runtime, legacy)
     assert allocation["model"] == "gpt-6-sol" and allocation["reasoning_effort"] == "high"
+    assert allocation["allocation_reason"] == "configured_preference"
+    assert allocation["executor_endpoint_source"] == "machine_configuration"
+    configure(root, model="gpt-6.1-sol", effort="high", endpoint="codex", policy="flexible")
+    flex_allocation = manager_session_model_allocation(runtime, legacy)
+    assert flex_allocation["allocation_reason"] != "user_explicit"
     configure(root, model="gemini-4-argon-high", effort="high", endpoint="antigravity")
     assert manager_session_model_allocation(runtime, legacy) is None
 
@@ -1244,3 +1249,23 @@ def test_live_carbon_alias_session_reads_configured_effort_quota(conversation, m
     assert routed["blocked_primary"] is None
     assert observed_calls[-1]["primary_capacity"]["model_id"] == "gemini-4-carbon-medium"
     assert observed_calls[-1]["primary_capacity"]["quota_exhausted"] is False
+
+    explicit_alloc = {
+        **routed["allocation"],
+        "allocation_reason": "user_explicit",
+        "executor_endpoint_source": "explicit_user_intent",
+        "executor_endpoint": "codex",
+        "configured_endpoint": "codex",
+    }
+    assert manager_session_quota_route(runtime, {
+        **live,
+        "steward_context": None,
+        "manager_executor_allocation": explicit_alloc,
+    }) is None
+    bound_routed = manager_session_quota_route(runtime, {
+        **live,
+        "steward_context": {"kind": "bound_steward", "binding_id": "e" * 24},
+        "manager_executor_allocation": explicit_alloc,
+    })
+    assert bound_routed is not None
+    assert bound_routed["allocation"]["executor_endpoint"] == "antigravity"

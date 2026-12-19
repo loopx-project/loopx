@@ -1138,11 +1138,15 @@ def manager_session_quota_route(controller: Any, session: Mapping[str, Any]) -> 
     defaults = steward_machine_defaults(controller)
     previous = session.get("manager_executor_allocation") or {}
     primary = _machine_default_text(defaults, "executor_endpoint")
+    local_explicit_executor = (
+        previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT
+        and session.get("steward_context") is None
+    )
     if (not defaults or defaults.get("status") != "ready"
             or _manager_selection_policy(defaults) != FLEXIBLE_SELECTION_POLICY
             or primary not in {"antigravity", "codex"}
             or set(_manager_eligible_endpoints(defaults)) != {"antigravity", "codex"}
-            or previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT
+            or local_explicit_executor
             or session.get("requested_agent_model_id") or session.get("requested_agent_reasoning_effort")
             or session.get("codex_home") not in (None, str(controller.codex_home))):
         return None
@@ -1236,7 +1240,7 @@ def manager_session_model_allocation(
                 or not any(_machine_default_endpoint_text(defaults, str(endpoint), name) for name in
                            ("model", "reasoning_effort"))):
             return None
-        proposed = manager_executor_allocation(controller, endpoint, machine_defaults=defaults,
+        proposed = manager_executor_allocation(controller, None, machine_defaults=defaults,
             environ=operator_credential_resolution(controller)["environ"])
         if proposed["executor_endpoint"] != endpoint:
             return None
@@ -1275,7 +1279,12 @@ def manager_session_model_allocation(
     )
     if defaults.get("configuration_revision") == previous.get("configuration_revision"):
         return previous if legacy_model_not_adopted else None
-    requested = endpoint if previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT else None
+    requested = (
+        endpoint
+        if previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT
+        and session.get("steward_context") is None
+        else None
+    )
     proposed = manager_executor_allocation(
         controller, requested, machine_defaults=defaults,
         environ=operator_credential_resolution(controller)["environ"],

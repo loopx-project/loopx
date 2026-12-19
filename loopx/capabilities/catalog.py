@@ -321,7 +321,7 @@ _FULL_CLI_ENTRY_IDS = frozenset(entry["id"] for entry in (
 ))
 
 
-def _annotate_entry_commands(records: Iterable[dict[str, Any]]) -> None:
+def _annotate_entry_commands(records: Iterable[dict[str, object]]) -> None:
     affected = [record for record in records if record["id"] in _FULL_CLI_ENTRY_IDS]
     if not affected or monolithic_cli_available():
         return
@@ -339,7 +339,7 @@ def _annotate_entry_commands(records: Iterable[dict[str, Any]]) -> None:
         record["next_real_step"] = f"{hint} {record['next_real_step']}"
 
 
-def _render_entry(record: Mapping[str, Any]) -> str:
+def _render_entry(record: Mapping[str, object]) -> str:
     reason = record.get("entry_command_unavailable_reason")
     label = f"entry unavailable ({reason})" if reason else "entry"
     return f"- {label}: `{record.get('entry_command')}`"

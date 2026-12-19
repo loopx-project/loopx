@@ -1477,6 +1477,113 @@ def test_fresh_steward_topic_opens_on_flexible_primary_without_throwaway_codex(
     assert sum(agent == "codex" for agent in started_agents) == baseline_codex_starts
 
 
+def test_reconciled_flexible_steward_retains_existing_codex_topics_and_same_endpoint_allocation(
+    steward, monkeypatch,  # noqa: F811
+):
+    from test_chat_manager_model_adoption import Adapter, configure
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    bindings = transport.bindings
+    capabilities = [
+        {"agent_id": "antigravity", "available": True, "adapter_kind": "antigravity_ls"},
+        {"agent_id": "codex", "available": True, "adapter_kind": "codex_app_server"},
+    ]
+    monkeypatch.setattr(runtime, "capabilities", lambda: capabilities)
+    orig_start = runtime._start_adapter
+
+    def start_adapter(**kwargs):
+        if kwargs["agent_id"] == "antigravity":
+            adapter = Adapter(1)
+            adapter.current_model_id = (kwargs.get("executor_model") or {}).get("model") or "gemini-4-argon-high"
+            return adapter
+        return orig_start(**kwargs)
+
+    monkeypatch.setattr(runtime, "_start_adapter", start_adapter)
+    monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
+
+    configure(store.root.parent, endpoint="codex", model="gpt-6.1-sol", effort="high", policy="flexible")
+
+    def make_topic_event(thread_id: str, root_name: str, msg_name: str, text: str) -> dict[str, object]:
+        root_ev = provider.event("steward-app", root_name, "Topic root")
+        ev = {
+            **provider.event("steward-app", msg_name, text),
+            "thread_id": thread_id,
+            "root_id": root_ev["message_id"],
+            "parent_id": root_ev["message_id"],
+        }
+        provider.messages[ev["message_id"]].update(
+            thread_id=ev["thread_id"], root_id=ev["root_id"], parent_id=ev["parent_id"],
+        )
+        return ev
+
+    # 1) Same-endpoint flexible open still records flexible_primary_available (never None / user_explicit).
+    same_ep_event = make_topic_event("omt-flex-same-ep", "root-same-ep", "msg-same-ep-1", "Open on codex primary")
+    assert transport.admit("steward-app", same_ep_event)["status"] == "durably_accepted"
+    same_ep_req = transport.core.read_request(identity_ref(binding["provider_ref"], same_ep_event["message_id"]))
+    same_ep_sid = same_ep_req["session_id"]
+    same_ep_session = store.load_session(same_ep_sid)
+    assert same_ep_session["manager_executor_allocation"]["allocation_reason"] == "flexible_primary_available"
+
+    # Seed historical explicit-intent flexible topic and pre-allocation legacy topic on codex.
+    explicit_event = make_topic_event("omt-flex-explicit", "root-explicit", "msg-explicit-1", "Explicit codex topic")
+    assert transport.admit("steward-app", explicit_event)["status"] == "durably_accepted"
+    explicit_sid = transport.core.read_request(
+        identity_ref(binding["provider_ref"], explicit_event["message_id"])
+    )["session_id"]
+    explicit_session = store.load_session(explicit_sid)
+    explicit_session["manager_executor_allocation"] = {
+        **explicit_session["manager_executor_allocation"],
+        "allocation_reason": "user_explicit",
+        "executor_endpoint_source": "explicit_user_intent",
+    }
+    store._session_path(explicit_sid).write_text(json.dumps(explicit_session))
+
+    legacy_event = make_topic_event("omt-flex-legacy", "root-legacy", "msg-legacy-1", "Legacy codex topic")
+    assert transport.admit("steward-app", legacy_event)["status"] == "durably_accepted"
+    legacy_sid = transport.core.read_request(
+        identity_ref(binding["provider_ref"], legacy_event["message_id"])
+    )["session_id"]
+    legacy_session = store.load_session(legacy_sid)
+    legacy_session.pop("manager_executor_allocation", None)
+    store._session_path(legacy_sid).write_text(json.dumps(legacy_session))
+
+    # 2) Reconcile binding executor_endpoint_id to antigravity under flexible policy.
+    configure(store.root.parent, endpoint="antigravity", model="gemini-4-argon-high", effort="high", policy="flexible")
+    current = bindings.read()
+    bindings.path.write_text(json.dumps({
+        **current,
+        "bindings": [
+            {**row, "executor_endpoint_id": "antigravity"} if row["binding_id"] == binding["binding_id"] else row
+            for row in current["bindings"]
+        ],
+    }))
+
+    # 3) Local session discovery and follow-up replies in all three codex topics succeed without command rejection.
+    discovered_ids = {row["session_id"] for row in bindings.local_sessions(binding["binding_id"])}
+    assert {same_ep_sid, explicit_sid, legacy_sid}.issubset(discovered_ids)
+
+    for thread_id, root_name, msg_name, expected_sid in [
+        ("omt-flex-same-ep", "root-same-ep", "msg-same-ep-2", same_ep_sid),
+        ("omt-flex-explicit", "root-explicit", "msg-explicit-2", explicit_sid),
+        ("omt-flex-legacy", "root-legacy", "msg-legacy-2", legacy_sid),
+    ]:
+        root_msg = next(m for m in provider.messages.values() if m.get("thread_id") == thread_id)
+        follow = {
+            **provider.event("steward-app", msg_name, "Follow up after flexible reconciliation"),
+            "thread_id": thread_id,
+            "root_id": root_msg["root_id"],
+            "parent_id": root_msg["root_id"],
+        }
+        provider.messages[follow["message_id"]].update(
+            thread_id=thread_id, root_id=root_msg["root_id"], parent_id=root_msg["root_id"],
+        )
+        admitted_follow = transport.admit("steward-app", follow)
+        assert admitted_follow["status"] == "durably_accepted", admitted_follow
+        follow_req = transport.core.read_request(identity_ref(binding["provider_ref"], follow["message_id"]))
+        assert follow_req["status"] == "accepted"
+        assert follow_req["session_id"] == expected_sid
+
+
 
 def test_app_steward_discovery_grant_and_close_races(steward, monkeypatch):  # noqa: F811
     import threading
