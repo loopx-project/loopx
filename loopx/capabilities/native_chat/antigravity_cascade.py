@@ -191,17 +191,85 @@ def _transient_continuation_budget_exhausted(segments: Sequence[Sequence[Indexed
     return consecutive_no_progress >= ANTIGRAVITY_MAX_TRANSIENT_STEP_RETRIES
 
 
-def _split_turn_segments(current_steps: Sequence[IndexedStep]) -> list[list[IndexedStep]] | None:
+def _consume_authorized_steered_input(
+    step: JsonMap,
+    *,
+    segment_open_step: JsonMap,
+    remaining_steered: list[str],
+) -> bool:
+    """Match and consume one adapter-authorized mid-turn steered USER_INPUT in the same execution."""
+    if not remaining_steered or step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT" or _is_transient_continue_input(step):
+        return False
+    seg_meta, step_meta = _subdict(segment_open_step, "metadata"), _subdict(step, "metadata")
+    seg_exec = seg_meta.get("executionId")
+    prompt = _native_user_input_text(step)
+    if (
+        segment_open_step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+        or not isinstance(seg_exec, str)
+        or not seg_exec.strip()
+        or step_meta.get("executionId") != seg_exec
+        or step_meta.get("source") not in (None, "CORTEX_STEP_SOURCE_USER_EXPLICIT")
+        or seg_meta.get("source") not in (None, "CORTEX_STEP_SOURCE_USER_EXPLICIT")
+        or step.get("status") not in {
+            "CORTEX_STEP_STATUS_DONE",
+            "CORTEX_STEP_STATUS_RUNNING",
+            "CORTEX_STEP_STATUS_PENDING",
+        }
+        or not isinstance(prompt, str)
+        or prompt not in remaining_steered
+    ):
+        return False
+    remaining_steered.remove(prompt)
+    return True
+
+
+def _restricted_extra_inputs_authorized(
+    segments: Sequence[Sequence[IndexedStep]],
+    steered_inputs: Sequence[str],
+) -> bool:
+    """In restricted text-only mode, allow extra USER_INPUT steps only when sent via steer_turn."""
+    remaining = list(steered_inputs)
+    for seg in segments:
+        for _, step in seg[1:]:
+            if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
+                continue
+            prompt = _native_user_input_text(step)
+            if not isinstance(prompt, str) or prompt not in remaining:
+                return False
+            remaining.remove(prompt)
+    return True
+
+
+def _split_turn_segments(
+    current_steps: Sequence[IndexedStep],
+    *,
+    steered_inputs: Sequence[str] = (),
+) -> list[list[IndexedStep]] | None:
     """Split a turn across bounded transient-continuation USER_INPUT boundaries."""
     if not current_steps:
         return []
+    remaining_steered = list(steered_inputs)
     segments: list[list[IndexedStep]] = [[]]
     for pos, (idx, step) in enumerate(current_steps):
         if pos > 0 and step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT":
             effective = _trailing_effective_step(segments[-1])
-            if segments[-1] and _is_same_execution_steering_input(
-                step, segment_open_step=segments[-1][0][1], trailing_effective=effective,
+            if segments[-1] and (
+                _is_same_execution_steering_input(
+                    step, segment_open_step=segments[-1][0][1], trailing_effective=effective,
+                )
+                or (
+                    effective is not None
+                    and effective[1].get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE"
+                    and _consume_authorized_steered_input(
+                        step,
+                        segment_open_step=segments[-1][0][1],
+                        remaining_steered=remaining_steered,
+                    )
+                )
             ):
+                prompt = _native_user_input_text(step)
+                if isinstance(prompt, str) and prompt in remaining_steered:
+                    remaining_steered.remove(prompt)
                 segments[-1].append((idx, step))
                 continue
             if (
@@ -238,9 +306,10 @@ def _turn_steps_allow_completion(
     *,
     final: JsonMap,
     require_execution_id: str | None = None,
+    steered_inputs: Sequence[str] = (),
 ) -> bool:
     """Verify settled steps across bounded transient continuations."""
-    segments = _split_turn_segments(current_steps)
+    segments = _split_turn_segments(current_steps, steered_inputs=steered_inputs)
     if segments is None or not segments:
         return False
     for seg_idx, seg in enumerate(segments):
@@ -346,6 +415,7 @@ def _running_snapshot_steps(
     start: int,
     total: int,
     sent_prompt: str,
+    steered_inputs: Sequence[str] = (),
 ) -> list[IndexedStep] | None:
     """Reuse a complete running snapshot only for the input this adapter sent."""
     trajectory = snapshot.get("trajectory")
@@ -366,7 +436,7 @@ def _running_snapshot_steps(
         if (
             first.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
             or _native_user_input_text(first) != sent_prompt
-            or _split_turn_segments(indexed) is None
+            or _split_turn_segments(indexed, steered_inputs=steered_inputs) is None
         ):
             return None
         for _, step in indexed:
@@ -661,13 +731,15 @@ def _process_turn_steps(
     emitted_text_by_step: dict[int, str],
     observed_native_errors: set[int],
     on_retire_active_turn: Callable[[], None],
+    steered_inputs: Sequence[str] = (),
+    steered_reset_steps: set[int] | None = None,
 ) -> tuple[str, bool]:
     """Validate observed steps and emit bounded activity/delta events."""
     # Read-only review checks its entire suffix and verifies one input at completion.
-    segments = [] if read_only_review else _split_turn_segments(current_steps)
+    segments = [] if read_only_review else _split_turn_segments(current_steps, steered_inputs=steered_inputs)
     if segments is None or (
         runtime_profile == "restricted"
-        and any(sum(s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, s in seg) > 1 for seg in segments)
+        and not _restricted_extra_inputs_authorized(segments, steered_inputs)
     ):
         on_retire_active_turn()
         raise CodexChatAgentError(
@@ -675,10 +747,22 @@ def _process_turn_steps(
             gate=None, error_code="upstream_transport_failure",
         )
     active_segment_start = segments[-1][0][0] if segments and segments[-1] else 0
+    opening_step_idx = current_steps[0][0] if current_steps else 0
     latest_response_text = ""
     emitted_visible_delta = False
     for step_idx, step in current_steps:
         step_type, step_status = str(step.get("type") or ""), str(step.get("status") or "")
+        if (
+            step_idx > opening_step_idx
+            and step_type == "CORTEX_STEP_TYPE_USER_INPUT"
+            and not _is_transient_continue_input(step)
+            and steered_reset_steps is not None
+            and step_idx not in steered_reset_steps
+        ):
+            steered_reset_steps.add(step_idx)
+            stream_filter.envelope_started = False
+            stream_filter.marker_pending = ""
+            stream_filter._code_ticks = 0
         if read_only_review and step_type not in {
             "CORTEX_STEP_TYPE_USER_INPUT",
             "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
@@ -751,6 +835,7 @@ def _verify_idle_terminal(
     current_steps: list[IndexedStep], *, full_prompt: str, read_only_review: bool,
     idle_expired: bool, timeout_fn: Callable[[str], None],
     on_retire_active_turn: Callable[[], None], cancel_grace_active: bool = False,
+    steered_inputs: Sequence[str] = (),
 ) -> bool:
     """Evaluate terminal idle status, tolerating cleared retries until answer settles."""
     final = current_steps[-1][1] if current_steps else {}
@@ -842,7 +927,7 @@ def _verify_idle_terminal(
         final.get("type") != "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
         or final.get("status") != "CORTEX_STEP_STATUS_DONE"
         or planner.get("toolCalls")
-        or not _turn_steps_allow_completion(current_steps, final=final)
+        or not _turn_steps_allow_completion(current_steps, final=final, steered_inputs=steered_inputs)
         or not str(planner.get("modifiedResponse") or planner.get("response") or "").strip()
         or planner.get("stopReason") != "STOP_REASON_STOP_PATTERN"
     ):

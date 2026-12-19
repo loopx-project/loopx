@@ -36,7 +36,7 @@ from loopx.extensions.lark.managed_inbox_steering import (
     [
         ("codex_app_server", True),
         ("oar_runtime", True),
-        ("antigravity_ls", False),
+        ("antigravity_ls", True),
         ("deepseek_harness_segment", False),
         ("ark_managed_agent", False),
         ("acp", False),
@@ -84,14 +84,28 @@ def test_session_live_steering_supported_attached_and_partial_views() -> None:
     }
     assert session_live_steering_supported(attached_queue_only) is False
     assert session_live_steering_supported(attached_steerable) is True
-    assert session_live_steering_supported({"agent_id": "antigravity"}) is False
+    assert session_live_steering_supported({"agent_id": "antigravity"}) is True
+    assert session_live_steering_supported({"agent_id": "claude-code"}) is False
     assert session_live_steering_supported({"agent_id": "codex"}) is True
     assert session_live_steering_supported({"managed_agent_id": "worker-1"}) is True
 
 
-def test_private_steward_antigravity_mention_enqueues_and_drains_in_fifo_order(
-    tmp_path: Path, language_server: dict[str, object]  # noqa: F811
+def test_private_steward_non_steerable_mention_enqueues_and_drains_in_fifo_order(
+    tmp_path: Path, language_server: dict[str, object], monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
+    from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
+
+    monkeypatch.setattr(
+        AntigravityAdapter,
+        "capabilities",
+        lambda self: {
+            "adapter_kind": self.adapter_kind,
+            "streaming": True,
+            "resume": True,
+            "interrupt": True,
+            "steering": False,
+        },
+    )
     unwrapped_steward = cast(Callable[[Path], Any], getattr(steward, "__wrapped__"))
     fixture = unwrapped_steward(tmp_path)
     store, runtime, provider, transport, binding, _, _ = next(fixture)

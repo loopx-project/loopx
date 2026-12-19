@@ -214,6 +214,45 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
       delivery_mode: native.delivery_mode,
     };
   }
+  if (input.session_adapter_kind === "antigravity_ls" || native.adapter_kind === "antigravity_ls") {
+    if (input.session_adapter_kind !== "antigravity_ls" || native.adapter_kind !== "antigravity_ls" || images.length > 0) {
+      return {action: "unresolved"};
+    }
+    if (
+      receipt.status === "pending" &&
+      receipt.error_code == null &&
+      native.landed === "steered" &&
+      native.delivery_mode === "mid_turn_steer"
+    ) {
+      return {action: "confirmed", landed: "steered", delivery_mode: "mid_turn_steer"};
+    }
+    if (!Number.isSafeInteger(native.start_step_index) || Number(native.start_step_index) < 0) {
+      return {action: "unresolved"};
+    }
+    if (input.items == null) {
+      return {action: "read", turn_id: native.turn_id, start_step_index: native.start_step_index};
+    }
+    if (
+      input.inventory_complete !== true ||
+      !Array.isArray(input.items) ||
+      !Number.isSafeInteger(input.prior_delivered_same_text_count ?? 0) ||
+      Number(input.prior_delivered_same_text_count ?? 0) < 0
+    ) {
+      return {action: "unresolved"};
+    }
+    const items = input.items.map(value => requireJsonObject(value, "native Turn entry"));
+    if (items.some(entry => entry.turnId !== native.turn_id)) return {action: "unresolved"};
+    const expectedText = receipt.message.trim();
+    const matchingCount = items
+      .map(entry => requireJsonObject(entry.item, "native Turn item"))
+      .filter(item => {
+        if (item.type !== "userMessage" || !Array.isArray(item.content)) return false;
+        return sameSteeringInput(expectedText, [], item.content);
+      }).length;
+    return matchingCount > Number(input.prior_delivered_same_text_count ?? 0)
+      ? {action: "confirmed", landed: "steered", delivery_mode: "mid_turn_steer"}
+      : {action: "unresolved"};
+  }
   if (input.items == null) return {action: "read", turn_id: native.turn_id};
   if (input.inventory_complete !== true || !Array.isArray(input.items)) return {action: "unresolved"};
   const items = input.items.map(value => requireJsonObject(value, "native Turn entry"));
