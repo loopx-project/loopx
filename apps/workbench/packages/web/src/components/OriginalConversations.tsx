@@ -48,8 +48,9 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
-import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { IconChevron, IconCheck, IconCheckCircle } from './icons';
+import { ManagedExecutorHandoff, type ManagedHandoffMenuAction } from './ManagedExecutorHandoff';
+import { IconChevron, IconCheck, IconMore, IconCheckCircle } from './icons';
+import { randomUuid } from '../random-id';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
@@ -395,7 +396,7 @@ async function launchEmployee(
     }
   }
   try {
-    const ack = await runManagedTurn(session, token, signal, crypto.randomUUID(), stamp);
+    const ack = await runManagedTurn(session, token, signal, randomUuid(), stamp);
     // A recovered receipt may already be terminal. Let history render it without opening a live stream.
     result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
   } catch {
@@ -439,7 +440,10 @@ function AgentConversations({
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [handoffAction, setHandoffAction] = useState<ManagedHandoffMenuAction | null>(null);
+  const [handoffSignal, setHandoffSignal] = useState(0);
   const [receipt, setReceipt] = useState<OriginalConversation>();
+  useEffect(() => { setHandoffAction(null); }, [selected?.sessionId]);
   useEffect(() => {
     if (!receipt) return;
     const timer = setTimeout(() => setReceipt(undefined), 8_000);
@@ -930,7 +934,7 @@ function AgentConversations({
     setControlError(null);
     // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
-      const ack = await runManagedTurn(selected, token, signal, crypto.randomUUID());
+      const ack = await runManagedTurn(selected, token, signal, randomUuid());
       if (signal.aborted || actionGenRef.current !== gen) return;
       attachTurn({
         turnId: ack.turnId,
@@ -1048,105 +1052,31 @@ function AgentConversations({
     return Boolean(message.turnId && laterAnswer?.turnId && message.turnId !== laterAnswer.turnId);
   };
   const canRetryLatestError = Boolean(canManage && control?.available && !activeTurn && !controlBusy);
-  const runAction = control && (activeTurn ? (
-    <button type="button" className="ghost original-managed-stop" disabled={controlBusy} onClick={() => void handleInterrupt()}>
-      {t('composer.stop')}
-    </button>
-  ) : (
-    <button
-      type="button"
-      className="primary original-managed-advance"
-      data-managed-advance="true"
-      disabled={controlBusy || !control.available}
-      onClick={() => void handleAdvanceTurn()}
-    >
-      {controlBusy ? t('loopx.original.advancingTurn') : t('loopx.original.advanceTurn')}
-    </button>
-  ));
-  const continuationSwitch = control && (
-    <ContinuationSwitch compact handoff={!!handoff} checked={control.continueGoal} disabled={controlBusy}
-      onChange={() => void handleToggleContinue()} />
-  );
   // The live continuation owns its next eligible time. Older Cores may only report a cadence.
   const showCadenceTime = !activeTurn && (!control || (control.continueGoal && !control.continuation));
-  const statusNote = notice && <div className="original-continuation-note" role="status">
-    <span>{notice.text}</span>
-    {canManage && notice.retry && <button type="button" className="ghost" disabled={controlBusy}
-      onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
-  </div>;
   // The attachment records the original transfer. Core owns subsequent executor changes.
   const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
   const routeSlot = currentRoute ? currentRoute.subscriptionSlot : handoff?.destination ? undefined : handoff?.subscriptionSlot;
-  const sourceTools = handoff && source && (
-    <>
-      <span className="managed-route">
-        <span>{(currentRoute ? [currentRoute.executorId, currentRoute.modelId, currentRoute.effort]
-          : handoff.destination ? [handoff.destination.executor, handoff.destination.model, handoff.destination.effort]
-            : [handoff.model, handoff.effort]).filter(Boolean).join(' · ')}</span>
-        {!linked && routeSlot && <span>{t('loopx.handoff.subscription')} {routeSlot}</span>}
-        {source.cadence && source.cadence.minIntervalMinutes > 0 &&
-          <span className="agent-handoff-cadence">{cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>}
-      </span>
-      {source.onSource && <button className="ghost" type="button" onClick={source.onSource}>{t('loopx.attached.source')}</button>}
-    </>
+  const routeMeta = handoff && source && (
+    <span className="managed-route">
+      <span>{(currentRoute ? [currentRoute.executorId, currentRoute.modelId, currentRoute.effort]
+        : handoff.destination ? [handoff.destination.executor, handoff.destination.model, handoff.destination.effort]
+          : [handoff.model, handoff.effort]).filter(Boolean).join(' · ')}</span>
+      {!linked && routeSlot && <span>{t('loopx.handoff.subscription')} {routeSlot}</span>}
+      {source.cadence && source.cadence.minIntervalMinutes > 0 &&
+        <span className="agent-handoff-cadence">{cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>}
+    </span>
   );
-  const controls = linked && initial ? (
-    <div className="original-managed-bar">
-      <div className="original-managed-summary">
-        <span className="wb-managed-chip" aria-hidden="true">∞</span>
-        <div className="original-managed-copy">
-          <strong>{activeTurn ? t('status.running') : control
-            ? t(control.continueGoal ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')
-            : t('loopx.handoff.managed')}</strong>
-          {statusNote}
-          {sourceTools}
-        </div>
-      </div>
-    </div>
-  ) : view.kind === 'history' && selected && canManage && control && (
-    <div className="original-managed-bar" data-managed-controls="true">
-      <div className="original-managed-summary">
-        <span className="wb-managed-chip" aria-hidden="true">∞</span>
-        <div className="original-managed-copy">
-          <strong>{activeTurn ? t('status.running')
-            : t(control.continueGoal ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')}</strong>
-          {statusNote ?? (control.replyRoutes.length > 0 ? <span className="original-route-tags" data-managed-routes="true">
-            {control.replyRoutes.map(route => (
-              <span key={route} className="original-route-tag">{route}</span>
-            ))}
-          </span> : !activeTurn && !control.available && control.reason
-            ? <span className="original-control-reason">{control.reason}</span> : null)}
-          {sourceTools}
-        </div>
-      </div>
-      <div className="original-managed-actions">
-        {initial && continuationSwitch}
-        {runAction}
-        {active && token && currentRoute && <ManagedExecutorHandoff key={currentRoute.sessionId}
-          token={token} source={currentRoute} onPending={setHandoffPending}
-          continuation={<>
-            <span>{t(control.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
-              {control.continueGoal && source?.cadence && ' · ' + cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>
-            {notice && <span>{notice.text}</span>}
-          </>}
-          blocked={controlBusy || !!activeTurn || refreshError} onRead={row => {
-            handedOff.current = row;
-            setReceipt(row);
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steeringImages: false } : prev);
-            select(row);
-            setObserved(row);
-            setControl(null);
-          }} />}
-        {!initial && continuationSwitch}
-      </div>
-      {activeStartContinueError && (
-        <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
-      )}
-      {activeControlError && activeControlError !== activeStartContinueError && (
-        <p role="alert" className="goal-failure">{activeControlError}</p>
-      )}
-    </div>
-  );
+  const hasUnrestrictedBadge = Boolean(view.kind === 'history' && observed?.sessionId === selected?.sessionId && observed?.unrestricted);
+  const hasManagedMenu = Boolean(view.kind === 'history' && selected && canManage && control);
+  const showLinkedMeta = Boolean(linked && initial && (notice || source?.onSource));
+  const showSessionNav = Boolean(selected && (!initial || hasUnrestrictedBadge || hasManagedMenu || showLinkedMeta));
+  const hasMenuMeta = Boolean(hasManagedMenu && control && (
+    (notice && !notice.retry)
+    || control.replyRoutes.length > 0
+    || (!activeTurn && !control.available && control.reason)
+    || (handoff && source)
+  ));
   const reply = <>
     {access?.readOnly && initial && view.kind === 'history' && <div className="original-reply-access">
       <span>{t('loopx.handoff.linkReadOnly')}</span>
@@ -1205,29 +1135,180 @@ function AgentConversations({
       <div className="handoff-result" role="status"><IconCheckCircle size={16} />
         {t('loopx.switch.done')} {[receipt.executorId, receipt.modelId, receipt.effort].filter(Boolean).join(' · ')}
       </div>}
-    {initial && (sourceTools || controls) && (
-      <div className="attached-tools managed-session-tools" role="group" aria-label={t('loopx.handoff.managed')}>
-        {controls || sourceTools}
-      </div>
-    )}
-    {!initial && controls}
-    {/* Back navigation and the unrestricted-execution notice stay above a long transcript. */}
-    {selected && (!initial || (view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted)) &&
+    {/* Back navigation, unrestricted disclosure, and compact overflow actions share one quiet row. */}
+    {showSessionNav && (
       <div className="original-session-nav">
         {!initial && <button type="button" className="text-btn original-back-btn" onClick={() => choose(null)}>
           {t('references.tab.threads')}
         </button>}
-        {view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted &&
+        {hasUnrestrictedBadge && observed?.unrestricted &&
           <span role="status" className="original-permission-badge" data-managed-permission="true">
             {observed.unrestricted.confirmed && !refreshError
               ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
           </span>}
-      </div>}
-    {view.kind === 'history' && selected && canManage && !control && activeStartContinueError && (
-      <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
+        {showLinkedMeta && notice && (
+          <div className="original-continuation-note" role="status">
+            <span>{notice.text}</span>
+          </div>
+        )}
+        {showLinkedMeta && source?.onSource && (
+          <button className="text-btn original-nav-link" type="button" onClick={source.onSource}>
+            {t('loopx.attached.source')}
+          </button>
+        )}
+        {hasManagedMenu && control && (
+          <div className="original-session-nav-actions" data-managed-controls="true">
+            {activeTurn && (
+              <button type="button" className="ghost original-nav-stop" disabled={controlBusy} onClick={() => void handleInterrupt()}>
+                {t('composer.stop')}
+              </button>
+            )}
+            <Popover
+              label={t('loopx.original.sessionActions')}
+              triggerLabel={t('loopx.original.sessionActions')}
+              triggerTitle={t('loopx.original.sessionActions')}
+              triggerTestId="managed-session-menu"
+              triggerClassName="tool-btn icon-only original-nav-more"
+              align="end"
+              placement="below"
+              trigger={<IconMore size={16} />}
+            >
+              {close => (
+                <>
+                  <div className="pop-title">
+                    {activeTurn ? t('status.running')
+                      : t(control.continueGoal ? 'loopx.original.autoAdvanceOn' : 'loopx.original.autoAdvanceOff')}
+                  </div>
+                  {!activeTurn && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      data-managed-advance="true"
+                      disabled={controlBusy || !control.available}
+                      onClick={() => { close(); void handleAdvanceTurn(); }}
+                    >
+                      <span className="pop-item-text">
+                        <span className="pop-item-label">
+                          {controlBusy ? t('loopx.original.advancingTurn') : t('loopx.original.advanceTurn')}
+                        </span>
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={control.continueGoal}
+                    className="pop-item"
+                    data-managed-continue="true"
+                    disabled={controlBusy}
+                    onClick={() => { close(); void handleToggleContinue(); }}
+                  >
+                    <span className="pop-item-text">
+                      <span className="pop-item-label">
+                        {t(control.continueGoal ? 'loopx.original.pauseAutoContinue' : 'loopx.original.resumeAutoContinue')}
+                      </span>
+                    </span>
+                    {control.continueGoal && <span className="pop-item-check is-positive"><IconCheck size={16} /></span>}
+                  </button>
+                  {handoffAction && !handoffAction.error && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      data-managed-handoff="true"
+                      disabled={handoffAction.disabled}
+                      title={handoffAction.reason}
+                      onClick={() => { close(); setHandoffSignal(n => n + 1); }}
+                    >
+                      <span className="pop-item-text">
+                        <span className="pop-item-label">{handoffAction.label}</span>
+                        {handoffAction.reason && <span className="pop-item-hint">{handoffAction.reason}</span>}
+                      </span>
+                    </button>
+                  )}
+                  {handoff && source?.onSource && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="pop-item"
+                      data-managed-source="true"
+                      onClick={() => { close(); source.onSource?.(); }}
+                    >
+                      <span className="pop-item-text">
+                        <span className="pop-item-label">{t('loopx.attached.source')}</span>
+                      </span>
+                    </button>
+                  )}
+                  {hasMenuMeta && (
+                    <>
+                      <div className="pop-divider" />
+                      <div className="original-session-menu-meta">
+                        {notice && !notice.retry && (
+                          <div className="original-continuation-note" role="status">
+                            <span>{notice.text}</span>
+                          </div>
+                        )}
+                        {!activeTurn && !control.available && control.reason && (
+                          <span className="original-control-reason">{control.reason}</span>
+                        )}
+                        {control.replyRoutes.length > 0 && (
+                          <span className="original-route-tags" data-managed-routes="true">
+                            {control.replyRoutes.map(route => (
+                              <span key={route} className="original-route-tag">{route}</span>
+                            ))}
+                          </span>
+                        )}
+                        {routeMeta}
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </Popover>
+          </div>
+        )}
+      </div>
     )}
-    {view.kind === 'history' && selected && canManage && !control && activeControlError && activeControlError !== activeStartContinueError && (
-      <p role="alert" className="goal-failure">{activeControlError}</p>
+    {hasManagedMenu && control && active && token && currentRoute && (
+      <ManagedExecutorHandoff
+        key={currentRoute.sessionId}
+        token={token}
+        source={currentRoute}
+        onPending={setHandoffPending}
+        openSignal={handoffSignal}
+        onActionChange={setHandoffAction}
+        continuation={<>
+          <span>{t(control.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
+            {control.continueGoal && source?.cadence && ' · ' + cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>
+          {notice && <span>{notice.text}</span>}
+        </>}
+        blocked={controlBusy || !!activeTurn || refreshError}
+        onRead={row => {
+          handedOff.current = row;
+          setReceipt(row);
+          setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steeringImages: false } : prev);
+          select(row);
+          setObserved(row);
+          setControl(null);
+        }}
+      />
+    )}
+    {hasManagedMenu && handoffAction?.error && (
+      <p role="alert" className="goal-failure original-nav-alert">{handoffAction.error}</p>
+    )}
+    {!linked && hasManagedMenu && notice?.retry && (
+      <div className="original-continuation-note original-nav-alert" role="status">
+        <span>{notice.text}</span>
+        <button type="button" className="ghost" disabled={controlBusy}
+          onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>
+      </div>
+    )}
+    {view.kind === 'history' && selected && canManage && activeStartContinueError && (
+      <p role="alert" className="goal-failure original-nav-alert" data-managed-start-continue-error="true">{activeStartContinueError}</p>
+    )}
+    {view.kind === 'history' && selected && canManage && activeControlError && activeControlError !== activeStartContinueError && (
+      <p role="alert" className="goal-failure original-nav-alert">{activeControlError}</p>
     )}
     {view.kind === 'loading' && (initial ? <ConversationSkeleton /> : <p role="status" className="goal-empty">{t('common.loading')}</p>)}
     {view.kind === 'error' && (stoppedDirectory && view.status === 409

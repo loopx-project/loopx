@@ -63,39 +63,48 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   t.after(async () => { await act(async () => ui.unmount()); });
   const text = () => JSON.stringify(ui.toJSON());
   assert.match(text(), /Finished proofing/);
+  const openMenu = async () => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) await act(async () => { trigger.props.onClick(); });
+  };
+  await openMenu();
   const toggle = ui.root.findByProps({ 'data-managed-continue': 'true' });
   assert.equal(toggle.props['aria-checked'], false);
-  assert.equal(toggle.props['aria-label'], tr('loopx.handoff.managedContinue'));
-  assert.equal(toggle.props.className, 'personal-switch');
+  assert.equal(toggle.props.role, 'menuitemcheckbox');
   assert.doesNotMatch(text(), /HANDOFF_READ/);
   assert.equal(ui.root.findAllByProps({ className: 'handoff-details' }).length, 1);
   assert.equal(ui.root.findAllByType('textarea').length, 1);
-  ui.root.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();
+  ui.root.findByProps({ 'data-managed-source': 'true' }).props.onClick();
   assert.ok(opened);
   enabled = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
   assert.match(text(), /Finished proofing/);
   assert.equal(reads.filter(url => url.endsWith('/received')).length, 1);
-  const retry = ui.root.findByProps({ className: 'original-continuation-note' });
+  // Actionable retry notices remain visible inline without opening the menu.
+  const retry = ui.root.findByProps({ className: 'original-continuation-note original-nav-alert' });
   assert.ok(retry.findByType('span').children.includes(tr('loopx.handoff.workspaceError')));
   await act(async () => retry.findByType('button').props.onClick());
   assert.deepEqual(rechecks, [{ agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] }]);
   pendingAccount = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
-  const waiting = ui.root.findByProps({ className: 'original-continuation-note' });
+  const waiting = ui.root.findByProps({ className: 'original-continuation-note original-nav-alert' });
   assert.ok(waiting.findByType('span').children.includes(tr('loopx.handoff.loginWait')));
   assert.doesNotMatch(text(), /model_auth_unavailable/);
+  // Routine continuation status lives inside the overflow menu to keep the header compact.
   readOnlyWait = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
+  assert.equal(ui.root.findAllByProps({ className: 'original-continuation-note original-nav-alert' }).length, 0);
+  await openMenu();
   const retained = ui.root.findByProps({ className: 'original-continuation-note' });
   assert.ok(retained.findByType('span').children.includes(tr('loopx.handoff.readOnlyWait')));
   assert.equal(retained.findAllByType('button').length, 0);
   turnLimit = 5;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
+  await openMenu();
   const capped = ui.root.findByProps({ className: 'original-continuation-note' });
   assert.ok(capped.findByType('span').children.includes(tr('loopx.handoff.turnLimit', 5)));
   assert.equal(capped.findAllByType('button').length, 0);
@@ -106,6 +115,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   turnLimit = '5';
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
+  await openMenu();
   assert.ok(!text().includes(tr('loopx.handoff.turnLimit', 5)));
   assert.equal(rechecks.length, 1);
   current = false;
@@ -234,11 +244,13 @@ test('the managed reader keeps the receiver status and its actions together outs
     }));
   });
   t.after(async () => { await act(async () => ui.unmount()); });
-  const bar = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
-  assert.ok(bar.findAllByType('button').some(item => item.children.includes(tr('loopx.attached.source'))));
-  assert.equal(bar.findByProps({ role: 'switch' }).props['aria-checked'], true);
-  assert.ok(bar.findByProps({ 'data-managed-advance': 'true' }));
-  assert.equal(bar.findAllByType('ol').length, 0);
+  const openMenu = async () => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) await act(async () => { trigger.props.onClick(); });
+  };
+  assert.equal(ui.root.findAllByProps({ className: 'original-managed-bar' }).length, 0);
+  const nav = ui.root.findByProps({ className: 'original-session-nav' });
+  assert.equal(nav.findAllByType('ol').length, 0);
   assert.equal(ui.root.findByProps({ className: 'original-messages' }).findAllByType('li').length, 32);
   const older = ui.root.findAllByProps({ className: 'original-prior-error' });
   assert.equal(older.length, 1);
@@ -247,14 +259,20 @@ test('the managed reader keeps the receiver status and its actions together outs
   const latest = ui.root.findByProps({ className: 'original-messages' }).findAllByType('li').at(-1)!;
   assert.equal(latest.findAllByType('details').length, 0);
   assert.ok(latest.findByProps({ className: 'goal-failure' }).children.includes('Delivery 31'));
+  await openMenu();
+  assert.ok(ui.root.findByProps({ 'data-managed-source': 'true' }));
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+  assert.ok(ui.root.findByProps({ 'data-managed-advance': 'true' }));
   const hours = new Intl.NumberFormat(localeTag(), { style: 'unit', unit: 'hour', unitDisplay: 'long' });
-  assert.equal(bar.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
-  const schedule = () => bar.findByProps({ role: 'status' }).findByType('span').children.join('');
+  assert.equal(ui.root.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
+  const schedule = () => ui.root.findByProps({ className: 'original-session-menu-meta' }).findByProps({ role: 'status' }).findByType('span').children.join('');
   assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
   // Older Core responses can omit the preparation flag. A fresh check still follows re-enabling.
-  await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
-  assert.equal(bar.findAllByProps({ role: 'status' }).length, 0);
-  await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
+  await act(async () => { ui.root.findByProps({ 'data-managed-continue': 'true' }).props.onClick(); });
+  await openMenu();
+  assert.equal(ui.root.findAllByProps({ className: 'original-continuation-note' }).length, 0);
+  await act(async () => { ui.root.findByProps({ 'data-managed-continue': 'true' }).props.onClick(); });
+  await openMenu();
   assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
 });
 
@@ -357,8 +375,8 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.equal(accessOpened, true);
   assert.doesNotMatch(text(), /internal-route|private-slot|Initial preparation|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
-  const sourceButton = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
-  sourceButton.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();
+  const sourceNav = ui.root.findByProps({ className: 'original-session-nav' });
+  sourceNav.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();
   assert.equal(opened, true);
 
   // Pointer-only sources have no local transcript. They must not open an empty journal.

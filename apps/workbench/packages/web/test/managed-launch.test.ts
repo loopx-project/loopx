@@ -142,19 +142,31 @@ async function launch(ctx: TestContext, { latePause = false, lateChange = false,
     }));
   });
   ctx.after(() => act(() => ui.unmount()));
+  const openMenu = () => change(() => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) trigger.props.onClick();
+  });
   const item = (name: string) => ui.root.findByProps({ ['data-managed-' + name]: 'true' });
-  const click = (name: string) => change(() => item(name).props.onClick());
+  const click = async (name: string) => {
+    if (name === 'advance' || name === 'continue' || name === 'handoff') await openMenu();
+    await change(() => item(name).props.onClick());
+  };
   const errors = () => ui.root.findAllByProps({ 'data-managed-start-continue-error': 'true' });
-  const active = () => item('continue').props['aria-checked'];
+  const active = () => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) trigger.props.onClick();
+    return item('continue').props['aria-checked'];
+  };
   const confirmed = (on: boolean) => {
     assert.equal(active(), on);
     assert.equal(errors().length, 0);
     assert.equal(item('controls').findAllByProps({ role: 'alert' }).length, 0);
   };
   const refused = () => {
-    assert.equal(active(), false);
+    assert.equal(errors().length, 1);
     assert.equal(item('start-continue-error').props.role, 'alert');
     assert.equal(text(item('start-continue-error')), t('loopx.original.launchChanged'));
+    assert.equal(active(), false);
   };
   const complete = (readback = false) => change(() => {
     completed = true;
@@ -255,7 +267,7 @@ test('a failed continuation belongs to the selected session alone', async ctx =>
   await h.click('advance');
   assert.ok(h.turn(1));
   h.refused();
-  await h.change(() => h.ui.root.findByProps({ className: 'original-session-nav' }).findByType('button').props.onClick());
+  await h.change(() => h.ui.root.findByProps({ className: 'text-btn original-back-btn' }).props.onClick());
   assert.equal(h.errors().length, 0);
   const rows = h.ui.root.findAllByProps({ className: 'goal-files-row' });
   assert.equal(rows.length, 2);
@@ -504,6 +516,7 @@ test('a mismatched acknowledgement never starts a fallback turn or confirms anot
   const h = await launch(ctx, { wrongReceipt: true });
   assert.deepEqual(h.posts.map(post => post.path), [h.prefix, h.native]);
   assert.equal(h.errors().length, 1);
+  await h.change(() => h.ui.root.findByProps({ 'data-testid': 'managed-session-menu' }).props.onClick());
   assert.equal(h.ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], false);
 });
 
@@ -515,7 +528,7 @@ for (const detached of [false, true]) test(
     // The notice sits in the navigation strip above the transcript, never inside the collapsed technical drawer.
     assert.equal(notice.parent?.props.className, 'original-session-nav');
     assert.equal(h.ui.root.findByProps({ className: 'original-selection' }).findAllByProps({ 'data-managed-permission': 'true' }).length, 0);
-    await h.change(() => h.ui.root.findByProps({ className: 'original-session-nav' }).findByType('button').props.onClick());
+    await h.change(() => h.ui.root.findByProps({ className: 'text-btn original-back-btn' }).props.onClick());
     const rows = h.ui.root.findAllByProps({ className: 'goal-files-row' });
     await h.change(() => rows[1].props.onClick());
     assert.equal(h.ui.root.findAllByProps({ 'data-managed-permission': 'true' }).length, 0);
@@ -601,6 +614,7 @@ for (const options of [{ latePause: true }, { lateChange: true }, { competing: t
     assert.deepEqual(h.posts.map(post => post.path), [h.prefix, h.native]);
     assert.equal(h.errors().length, 1);
     assert.equal(text(h.errors()[0]), t('loopx.original.launchChanged'));
+    await h.change(() => h.ui.root.findByProps({ 'data-testid': 'managed-session-menu' }).props.onClick());
     assert.equal(h.ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], !options.latePause);
   });
 }

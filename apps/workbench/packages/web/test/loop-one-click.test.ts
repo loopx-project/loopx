@@ -507,11 +507,19 @@ test('LoopStarters routes eligible unscheduled discovery candidates to GoalConfi
   assert.equal(customized.length, 1);
   assert.equal(created.length, 5);
 
-  // 7. While launchLoading is true, starter and discovery create buttons stay disabled and ignore clicks.
+  // 7. While launchLoading is true, starter, customize, discovery link and create buttons stay disabled and ignore clicks.
   h.calls.length = 0;
   await act(async () => { ui.update(renderStarters({ reviewedLimits, launchLoading: true })); await flush(); });
   for (const btn of ui.root.findAllByProps({ className: 'loop-starter-card' })) {
     assert.equal(btn.props.disabled, true);
+  }
+  for (const btn of ui.root.findAllByProps({ className: 'loop-starter-tune' })) {
+    assert.equal(btn.props.disabled, true);
+    await act(async () => { btn.props.onClick(); await flush(); });
+  }
+  for (const btn of ui.root.findAllByProps({ className: 'loop-discovery-row-link' })) {
+    assert.equal(btn.props.disabled, true);
+    await act(async () => { btn.props.onClick(); await flush(); });
   }
   for (const btn of createBtns()) {
     assert.equal(btn.props.disabled, true);
@@ -552,6 +560,8 @@ test('resolveComposerGoalLaunch prevents loading races, keeps owner/remote isola
 
   assert.deepEqual(resolveComposerGoalLaunch({ ...base, authLoading: true }), { kind: 'loading' });
   assert.deepEqual(resolveComposerGoalLaunch({ ...base, capabilitiesPending: true, goalCap: undefined }), { kind: 'loading' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, capabilitiesFailed: true, goalCap: undefined }), { kind: 'loading' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, localView: false, ownerView: false, capabilitiesFailed: true }), { kind: 'direct' });
   // Remote or demo views never stall on local auth/capabilities loading and never opt into core_turn.
   assert.deepEqual(resolveComposerGoalLaunch({ ...base, localView: false, ownerView: false, authLoading: true }), { kind: 'direct' });
   // Non-owner link token never receives reviewedLaunch or managed core_turn launch.

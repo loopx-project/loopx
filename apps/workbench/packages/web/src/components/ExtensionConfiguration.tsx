@@ -5,6 +5,7 @@ import { Dialog } from './Dialog';
 import { Popover } from './Popover';
 import { IconCheck, IconChevron } from './icons';
 import { locale, t } from '../i18n';
+import { randomUuid } from '../random-id';
 
 export function ExtensionConfiguration({ api, extension, extensions, threads, onClose, onSaved, onError }: {
   api: Api; extension: ExtensionState; extensions: ExtensionState[]; threads: Thread[]; onClose(): void; onSaved(): void; onError(e: unknown): void;
@@ -38,7 +39,7 @@ export function ExtensionConfiguration({ api, extension, extensions, threads, on
         <label className="ext-field"><span>{t('work.sourceUrl')}</span><input value={b.url ?? ''} onChange={e => update(b.id, { url: e.target.value })} /></label>
         {extensions.filter(s => s.source === 'builtin' && s.manifest.permissions.includes('worksource.read')).map(s => <label className="dialog-option" key={s.manifest.id}><input type="checkbox" checked={b.consumers.includes(s.manifest.id)} onChange={e => update(b.id, { consumers: e.target.checked ? [...b.consumers, s.manifest.id] : b.consumers.filter(id => id !== s.manifest.id) })} /><span>{t('work.shareWith', s.manifest.name[locale()])}</span></label>)}
       </section>)}
-      <button type="button" className="ghost" onClick={() => setConfig({ ...config, bindings: [...config.bindings, { id: 'b' + crypto.randomUUID(), externalId: '', settings: {}, threadIds: [], consumers: [] }] })}>{t('work.addBinding')}</button>
+      <button type="button" className="ghost" onClick={() => setConfig({ ...config, bindings: [...config.bindings, { id: 'b' + randomUuid(), externalId: '', settings: {}, threadIds: [], consumers: [] }] })}>{t('work.addBinding')}</button>
     </div>}
   </Dialog>;
 }

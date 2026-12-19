@@ -6,7 +6,7 @@ import { canContinueLaunch, defaultGoalPermission, fetchGoalBar, fetchGoalCapabi
   type GoalAgentCapability, type GoalBarRead, type GoalBinding, type GoalPermission, type GoalPreview, type GoalWorkspace } from '../loopx/launch';
 import { t } from '../i18n';
 import { Dialog } from './Dialog';
-import { IconCheck, IconHand, IconRefresh, IconShield, IconShieldAlert, LooMark } from './icons';
+import { IconCheck, IconHand, IconShield, IconShieldAlert, LooMark } from './icons';
 import { Popover } from './Popover';
 import { effortsForModel, fitDraftModelPreference, resolveModel } from './Pickers';
 import { applyModelPreference, type DraftModelPreference, type ModelPreferencePatch } from '../model-preferences';
@@ -32,32 +32,14 @@ export function LoopxToggle({ active, onToggle, disabledReason }: { active: bool
 
 const permissionIcon = (p: GoalPermission) => p === 'full_access' ? IconShieldAlert : p === 'workspace_auto' ? IconShield : IconHand;
 
-export interface GoalAutoContinueMenuOption {
-  checked: boolean;
-  available: boolean;
-  reviewed?: boolean;
-  disabled?: boolean;
-  disabledReason?: string;
-  onChange: () => void;
-}
-
-export function GoalPermissionPicker({ capability, value, onChange, disabled = false, openSignal, autoContinue }: {
+export function GoalPermissionPicker({ capability, value, onChange, disabled = false, openSignal }: {
   capability: GoalAgentCapability | undefined;
   value: GoalPermission;
   onChange: (p: GoalPermission) => void;
   disabled?: boolean;
   openSignal?: number;
-  autoContinue?: GoalAutoContinueMenuOption;
 }) {
   const Icon = permissionIcon(value);
-  const continueActive = Boolean(autoContinue && autoContinue.available && autoContinue.checked);
-  const continueHint = autoContinue
-    ? !autoContinue.available
-      ? (autoContinue.disabledReason ?? t(autoContinue.reviewed ? 'loopx.goal.autoContinueReadOnlyHint' : 'loopx.goal.autoContinuePermissionHint'))
-      : autoContinue.checked
-        ? t(autoContinue.reviewed ? 'loopx.goal.autoContinueReviewedHint' : 'loopx.goal.autoContinueManagedHint')
-        : t('loopx.goal.autoContinueOffHint')
-    : '';
   return (
     <Popover openSignal={openSignal} disabled={disabled || !capability} label={t('loopx.goal.permission')} triggerClassName="tool-btn icon-only composer-permission composer-goal-permission" triggerLabel={`${t('loopx.goal.permission')}：${permissionCopy(value, capability).label}`} triggerTitle={permissionCopy(value, capability).hint}
       trigger={<><Icon size={16} /><span className="composer-goal-permission-name">{permissionCopy(value, capability).label}</span></>}>
@@ -79,28 +61,6 @@ export function GoalPermissionPicker({ capability, value, onChange, disabled = f
             </button>
           );
         })}
-        {autoContinue && <>
-          <div className="pop-divider" />
-          <div className="pop-title">{t('loopx.goal.launchModeTitle')}</div>
-          <button
-            type="button"
-            role="menuitemcheckbox"
-            aria-checked={continueActive}
-            aria-disabled={disabled || autoContinue.disabled || !autoContinue.available}
-            disabled={disabled || autoContinue.disabled || !autoContinue.available}
-            className="pop-item"
-            data-goal-continue-menu-item="true"
-            title={continueHint}
-            onClick={() => { autoContinue.onChange(); close(); }}
-          >
-            <span className="pop-item-icon"><IconRefresh size={16} /></span>
-            <span className="pop-item-text">
-              <span className="pop-item-label">{t('loopx.original.autoContinue')}</span>
-              <span className="pop-item-hint">{continueHint}</span>
-            </span>
-            {continueActive && <span className="pop-item-check is-positive"><IconCheck size={16} /></span>}
-          </button>
-        </>}
       </>}
     </Popover>
   );
@@ -145,7 +105,8 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const [completion, setCompletion] = useState(initialCompletion);
   const [boundary, setBoundary] = useState(initialBoundary);
   const [agents, setAgents] = useState<GoalAgentCapability[]>(initialCapabilities);
-  const [capabilitiesReady, setCapabilitiesReady] = useState(() => continueGoal !== true || initialCapabilities.length > 0);
+  const [capabilitiesLoaded, setCapabilitiesLoaded] = useState(() => initialCapabilities.length > 0);
+  const capabilitiesReady = continueGoal !== true || capabilitiesLoaded;
   const [workspaces, setWorkspaces] = useState<GoalWorkspace[]>([]);
   const [models, setModels] = useState<ModelOption[]>([]);
   // Dialog edits share the composer’s model rules, but never change its saved draft.
@@ -214,9 +175,9 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     fetchGoalCapabilities(token, controller.signal).then(list => {
       if (controller.signal.aborted) return;
       setAgents(list);
-      setCapabilitiesReady(true);
+      setCapabilitiesLoaded(true);
     }, () => {
-      if (!controller.signal.aborted) setCapabilitiesReady(true);
+      if (!controller.signal.aborted) setCapabilitiesLoaded(true);
     });
     fetchGoalWorkspaces(token, controller.signal).then(list => {
       if (controller.signal.aborted) return;
@@ -230,6 +191,10 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   useEffect(() => {
     if (continueGoal === false && !consentTouchedRef.current && automatic) {
       setAutomatic(false);
+      return;
+    }
+    if (continueGoal === true && !consentTouchedRef.current && !automatic) {
+      setAutomatic(true);
       return;
     }
     if (pendingConsent) setConsent(pendingConsent);

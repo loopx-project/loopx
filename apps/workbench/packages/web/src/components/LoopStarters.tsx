@@ -107,10 +107,14 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, launchLimi
           <button
             type="button"
             className="loop-starter-tune"
-            disabled={busy !== null}
+            disabled={busy !== null || launchLoading}
             aria-label={t('loopStarter.customize')}
             title={t('loopStarter.customize')}
-            onClick={() => api.demo ? setDemoNotice(true) : onCustomize(prefill)}
+            onClick={() => {
+              if (busyRef.current || launchLoading) return;
+              if (api.demo) setDemoNotice(true);
+              else onCustomize(prefill);
+            }}
           >
             <IconEdit size={12} />
           </button>
@@ -150,8 +154,11 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, launchLimi
           <button
             type="button"
             className="loop-discovery-row-link"
-            disabled={busy !== null}
-            onClick={() => onCustomize(prefill)}
+            disabled={busy !== null || launchLoading}
+            onClick={() => {
+              if (busyRef.current || launchLoading) return;
+              onCustomize(prefill);
+            }}
           >
             <span className="loop-discovery-row-icon" aria-hidden="true">
               <span className={`loop-discovery-dot${busy?.key === candidate.id ? ' is-running' : ''}`} />

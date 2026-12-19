@@ -4042,38 +4042,6 @@ a.pop-item {
 .attached-tools .ghost { padding-inline: 7px; font-size: 12px; }
 .managed-route { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; min-width: 0; overflow-wrap: anywhere; }
 .managed-route + button { flex-shrink: 0; white-space: nowrap; }
-.managed-session-tools {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 2px 12px;
-  box-shadow: 0 -16px var(--bg);
-  max-block-size: 42dvh;
-  overflow-y: auto;
-  container-type: inline-size;
-}
-.managed-session-tools .original-managed-bar {
-  grid-column: 1 / -1;
-  gap: 4px;
-  padding: 0;
-  margin: 0;
-  border: 0;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-.managed-session-tools > .ghost,
-.managed-session-tools .original-managed-actions > button { min-inline-size: 5.5em; }
-.managed-session-tools .original-managed-actions { gap: 4px 16px; }
-.managed-session-tools .original-managed-actions > button { margin-inline-start: auto; }
-.managed-session-tools .original-route-tag { max-width: 100%; }
-.managed-session-tools .original-route-tags { flex-basis: 100%; }
-.managed-session-tools .original-continuation-note { flex: 1 1 15rem; min-width: 0; }
-.managed-session-tools .goal-failure { margin: 0; }
-@container (max-width: 35rem) {
-  .managed-session-tools .original-continuation-note { order: 1; flex-basis: 100%; }
-}
-@media (max-height: 390px) {
-  .managed-session-tools { position: static; max-block-size: none; }
-}
 .attached-history .row .ghost { align-self: flex-start; margin-top: 8px; }
 .attached-history .row.user .ghost { align-self: flex-end; }
 .attached-history .original-messages { grid-template-columns: minmax(0, 1fr); margin-top: 0; }

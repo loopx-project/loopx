@@ -993,8 +993,9 @@ test('OriginalConversations starts a managed session from empty state with chose
   assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/managed-new-1/native-turn');
   assert.equal(posts[1]!.body.agent_id, 'writer');
   assert.equal(typeof posts[1]!.body.operation_id, 'string');
+  assert.equal(ui.root.findAllByProps({ className: 'original-managed-bar' }).length, 0);
+  await act(async () => { ui.root.findByProps({ 'data-testid': 'managed-session-menu' }).props.onClick(); });
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], false);
-  assert.equal(ui.root.findByProps({ 'data-managed-controls': 'true' }).findAllByProps({ role: 'alert' }).length, 0);
   assert.equal(ui.root.findAllByProps({ 'data-managed-start-continue-error': 'true' }).length, 0);
 });
 
@@ -1135,7 +1136,13 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   });
   ctx.after(() => act(() => ui.unmount()));
 
-  // 1. Control strip displays bound reply routes and auto-continue switch ON.
+  const openMenu = async () => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) await act(async () => { trigger.props.onClick(); });
+  };
+  // 1. Overflow menu displays bound reply routes and auto-continue toggle ON; top bar stays compact.
+  assert.equal(ui.root.findAllByProps({ className: 'original-managed-bar' }).length, 0);
+  await openMenu();
   const routeTags = ui.root.findByProps({ 'data-managed-routes': 'true' });
   assert.match(textOf(routeTags), /group_a/);
   assert.match(textOf(routeTags), /group_b/);
@@ -1144,8 +1151,10 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
 
   // Toggle auto-continue OFF then ON: preserves reply_routes ['group_a', 'group_b'].
   await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  await openMenu();
   assert.equal(toggleBtn().props['aria-checked'], false);
   await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  await openMenu();
   assert.equal(toggleBtn().props['aria-checked'], true);
   const reenablePost = posts.at(-1)!;
   assert.deepEqual(reenablePost.body, { agent_id: 'writer', continue_goal: true, reply_routes: ['group_a', 'group_b'] });
@@ -1157,6 +1166,7 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.equal(ui.root.findAll(node => node.type === 'li').length, 1);
 
   // 3. Advance turn succeeds -> attaches SSE stream immediately without 10s wait.
+  await openMenu();
   await act(async () => {
     ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
     await flush();
@@ -1318,16 +1328,22 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.ok(childIndex('original-messages') < childIndex('original-selection'));
   assert.equal(reader.findByProps({ className: 'original-selection' }).findByType('details').props.open, undefined);
 
+  const openMenu = async () => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) await act(async () => { trigger.props.onClick(); });
+  };
   // 2. Trigger delayed advance on sess-one -> controls become busy while in-flight.
+  await openMenu();
   await act(async () => {
     ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
     await flush();
   });
+  await openMenu();
   assert.equal(ui.root.findByProps({ 'data-managed-advance': 'true' }).props.disabled, true);
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, true);
 
   // 3. Click Back and switch to sess-two while sess-one's advance is still pending.
-  const backButton = ui.root.findByProps({ className: 'original-session-nav' }).findByType('button');
+  const backButton = ui.root.findByProps({ className: 'text-btn original-back-btn' });
   await act(async () => { backButton.props.onClick(); await flush(); await flush(); });
   assert.equal(abortedFirstAdvance, true, 'switching back must abort in-flight sess-one request');
 
@@ -1335,6 +1351,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   await act(async () => { secondRow.props.onClick(); await flush(); await flush(); });
 
   // 4. sess-two loads available=true with advance and auto-continue immediately enabled & operable.
+  await openMenu();
   const secondAdvance = ui.root.findByProps({ 'data-managed-advance': 'true' });
   const secondContinue = ui.root.findByProps({ 'data-managed-continue': 'true' });
   assert.equal(secondAdvance.props.disabled, false, 'sess-two advance must not inherit canceled sess-one controlBusy');
@@ -1343,6 +1360,7 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   // Trigger auto-continue on sess-two and verify it succeeds cleanly.
   await act(async () => { secondContinue.props.onClick(); await flush(); });
   assert.equal(secondContinuePosts, 1);
+  await openMenu();
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
 });
 

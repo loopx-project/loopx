@@ -1551,15 +1551,27 @@ button.goal-task-session { padding-inline: 7px; }
   display: grid; gap: 8px; min-width: 0;
   color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
 }
-/* Session navigation and the unrestricted notice sit above the transcript so a long
-   conversation never buries the way back or an active permission disclosure. */
+/* Session navigation, unrestricted disclosure, and compact overflow actions share one quiet row. */
 .original-session-nav {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
-  min-width: 0; margin-bottom: 8px; color: var(--muted); font-size: 13px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+  min-width: 0; min-height: 30px; margin-bottom: 8px; color: var(--muted); font-size: 13px;
 }
+.original-session-nav-actions { display: inline-flex; align-items: center; gap: 6px; margin-inline-start: auto; flex: none; }
+.original-nav-more { width: 28px; height: 28px; color: var(--muted); }
+.original-nav-stop { min-height: 28px; padding: 3px 10px; border-radius: 999px; font-size: 12px; }
+.original-nav-link { min-height: 28px; padding: 2px 4px; font-size: 12.5px; }
+.original-nav-alert { margin: 0 0 8px; font-size: 12.5px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.original-session-menu-meta {
+  display: grid; gap: 6px; padding: 6px 10px 8px; font-size: 11.5px; color: var(--muted);
+}
+.original-session-menu-meta .original-continuation-note,
+.original-session-menu-meta .original-control-reason { margin: 0; overflow-wrap: anywhere; }
+.original-session-menu-meta .original-route-tags { gap: 4px; }
+.original-session-menu-meta .original-route-tag { padding: 0 6px; }
+.original-session-menu-meta .managed-route { align-items: center; gap: 2px 8px; color: var(--muted); font-size: 11.5px; }
 .original-back-btn { justify-self: start; min-height: 28px; padding: 2px 4px; }
 .original-back-btn::before { content: '‹'; margin-inline-end: 4px; font-size: 15px; line-height: 1; }
-.original-permission-badge { justify-self: start; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); }
+.original-permission-badge { justify-self: start; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); font-size: 12px; }
 .original-tech-fold { min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); overflow: hidden; }
 .original-tech-fold > summary {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -1636,72 +1648,7 @@ button.goal-task-session { padding-inline: 7px; }
 .original-task p { overflow-wrap: anywhere; }
 .original-composer .goal-failure, .original-composer .original-steer-notice { margin: 0; overflow-wrap: anywhere; }
 
-/* Managed LoopX turn control bar, route tags, launcher, and live SSE turn surface */
-.original-managed-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  margin-bottom: 10px;
-  border: 1px solid var(--border);
-  border-radius: 13px;
-  background: var(--surface-2);
-  flex-wrap: wrap;
-}
-.managed-session-tools:has(> .original-managed-bar) {
-  border-bottom: 0;
-  padding-block: 0;
-  box-shadow: none;
-}
-.managed-session-tools .original-managed-bar {
-  gap: 10px;
-  padding: 10px 12px;
-  margin: 0;
-  border: 1px solid var(--border);
-  color: var(--text);
-}
-
-.original-managed-summary {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  flex: 1 1 130px;
-  min-width: 0;
-}
-
-.original-managed-copy { display: grid; gap: 2px; min-width: 0; }
-.original-managed-copy > strong { color: var(--text); font-size: 13px; font-weight: 600; }
-.original-managed-copy > :not(strong) { font-size: 11.5px; }
-.original-managed-copy .original-continuation-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.original-managed-copy .original-route-tags { gap: 4px; }
-.original-managed-copy .original-route-tag { padding: 0 6px; }
-.original-managed-bar > [role="alert"] { flex-basis: 100%; margin: 0; }
-.original-managed-bar .original-control-reason { margin: 0; overflow-wrap: anywhere; }
-.original-managed-advance { min-height: 32px; padding: 5px 12px; border-radius: 999px; }
-.original-managed-stop { min-height: 32px; padding: 5px 12px; border-radius: 999px; }
-.original-managed-bar .original-continue-toggle { min-height: 32px; gap: 6px; }
-
-.original-managed-bar .personal-switch { flex: none; }
-/* Auto-continue reads as a soft setting here, not a second primary control. */
-.original-managed-bar .personal-switch[aria-checked='true'] { background: var(--positive, #16a34a); }
-
-.original-managed-bar .original-managed-actions {
-  display: flex;
-  flex: 0 0 auto;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 8px;
-}
-.managed-session-tools .original-managed-actions > button { min-inline-size: 0; margin-inline-start: 0; }
-.original-managed-copy .managed-route { align-items: center; gap: 2px 8px; color: var(--muted); font-size: 11.5px; }
-.original-managed-copy .managed-route + button { padding: 2px 6px; font-size: 11px; }
-
-.original-managed-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
+/* Managed LoopX session launcher, choice chips, and continuation switch */
 
 .original-agent-choices,
 .original-continue-toggle {
