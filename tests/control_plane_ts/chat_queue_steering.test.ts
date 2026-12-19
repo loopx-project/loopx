@@ -269,3 +269,71 @@ test("non-steerable native mentions fall back to FIFO session_queue while keepin
     {action: "reject", error_code: "live_steering_session_not_attached"},
   );
 });
+
+test("antigravity_ls steering readback reconciles trajectory user inputs against prior delivered count", () => {
+  const base = {
+    session_adapter_kind: "antigravity_ls",
+    session_thread_id: "cascade-agy-1",
+    adapter_thread_id: "cascade-agy-1",
+    turn: {turn_id: "turn-local-1", upstream_turn_id: "agy_turn_abc123"},
+    receipt: {
+      mode: "live_steering",
+      status: "pending",
+      message: "  Focus on TypeScript control plane  ",
+      expected_turn_id: "turn-local-1",
+      native_steering: {
+        adapter_kind: "antigravity_ls",
+        local_turn_id: "turn-local-1",
+        thread_id: "cascade-agy-1",
+        turn_id: "agy_turn_abc123",
+        client_message_id: "loopx-steer-1",
+        start_step_index: 4,
+      },
+    },
+  };
+  assert.deepEqual(planChatSteeringReadback(base), {
+    action: "read",
+    turn_id: "agy_turn_abc123",
+    start_step_index: 4,
+  });
+  const matchingItem = {
+    turnId: "agy_turn_abc123",
+    item: {
+      type: "userMessage",
+      clientId: null,
+      content: [{type: "text", text: "Focus on TypeScript control plane"}],
+    },
+  };
+  assert.deepEqual(
+    planChatSteeringReadback({
+      ...base,
+      inventory_complete: true,
+      prior_delivered_same_text_count: 0,
+      items: [matchingItem],
+    }),
+    {action: "confirmed", landed: "steered", delivery_mode: "mid_turn_steer"},
+  );
+  assert.deepEqual(
+    planChatSteeringReadback({
+      ...base,
+      inventory_complete: true,
+      prior_delivered_same_text_count: 1,
+      items: [matchingItem],
+    }),
+    {action: "unresolved"},
+  );
+  assert.deepEqual(
+    planChatSteeringReadback({
+      ...base,
+      receipt: {
+        ...base.receipt,
+        native_steering: {
+          ...base.receipt.native_steering,
+          landed: "steered",
+          delivery_mode: "mid_turn_steer",
+        },
+      },
+    }),
+    {action: "confirmed", landed: "steered", delivery_mode: "mid_turn_steer"},
+  );
+});

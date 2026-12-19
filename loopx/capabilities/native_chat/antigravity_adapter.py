@@ -311,6 +311,9 @@ class AntigravityAdapter:
         self._send_lock = threading.Lock()
         self._active_turn_id: str | None = None
         self._active_cascade_id: str | None = None
+        self._active_start_step_index: int | None = None
+        self._active_isolated_cascade = False
+        self._active_steered_inputs: list[str] = []
         self._cancel_acknowledged = False
         self._launch_guard: Callable[[], AbstractContextManager[None]] | None = None
         self._steward_report_reader: Callable[[str, object], JsonDict] | None = None
@@ -374,6 +377,10 @@ class AntigravityAdapter:
 
     def _retire_active_turn(self) -> None:
         self._active_turn_id = None
+
+    @property
+    def active_start_step_index(self) -> int | None:
+        return self._active_start_step_index
 
     @classmethod
     def start(
@@ -462,8 +469,180 @@ class AntigravityAdapter:
             "streaming": True,
             "resume": True,
             "interrupt": True,
-            "steering": False,
+            "steering": True,
         }
+
+    def steer_turn(
+        self,
+        message: str,
+        expected_turn_id: str,
+        client_message_id: str | None = None,
+    ) -> JsonDict:
+        """Inject one mid-turn user message into the exact active Antigravity cascade."""
+        _ = client_message_id
+        text = str(message or "").strip()
+        selected = str(expected_turn_id or "").strip()
+        if not text or not selected:
+            raise ValueError("steering requires a message and expected active turn id")
+        if self._closed or self._interrupted.is_set():
+            raise CodexChatAgentError(
+                "Antigravity session is not active for steering.",
+                gate=None,
+                error_code="steer_turn_mismatch",
+            )
+        with self._send_lock:
+            self._check_interrupted()
+            target_cascade_id = self._active_cascade_id
+            start_idx = self._active_start_step_index
+            if (
+                self._active_turn_id != selected
+                or not target_cascade_id
+                or start_idx is None
+                or self._read_only_review
+                or self._active_isolated_cascade
+            ):
+                raise CodexChatAgentError(
+                    "Antigravity active turn changed before steering.",
+                    gate=None,
+                    error_code="steer_turn_mismatch",
+                )
+            traj = self._post_idempotent(
+                "GetCascadeTrajectory",
+                {"cascadeId": target_cascade_id},
+                timeout=5.0,
+            )
+            status = str(traj.get("status") or "")
+            total_steps = _as_int(traj.get("numTotalSteps"))
+            if status != "CASCADE_RUN_STATUS_RUNNING" or total_steps <= start_idx:
+                raise CodexChatAgentError(
+                    "Antigravity turn is no longer running for live steering.",
+                    gate=None,
+                    error_code="steer_turn_mismatch",
+                )
+            send_payload: JsonDict = {
+                "cascadeId": target_cascade_id,
+                "items": [{"text": text}],
+                "cascadeConfig": self._build_cascade_config(),
+            }
+            self._active_steered_inputs.append(text)
+            try:
+                self._post("SendUserCascadeMessage", send_payload, timeout=15.0)
+            except CodexChatAgentError as exc:
+                if exc.error_code == "antigravity_rpc_error":
+                    for idx in range(len(self._active_steered_inputs) - 1, -1, -1):
+                        if self._active_steered_inputs[idx] == text:
+                            del self._active_steered_inputs[idx]
+                            break
+                raise
+        return {"landed": "steered", "delivery_mode": "mid_turn_steer"}
+
+    @staticmethod
+    def _extract_steered_turn_items(
+        *,
+        post_fn: Callable[[str, JsonMap, float], AntigravityRpcResponseDict],
+        cascade_id: str,
+        turn_id: str,
+        start_step_index: int,
+    ) -> list[JsonDict]:
+        if start_step_index < 0 or not cascade_id or not turn_id:
+            raise ValueError("invalid Antigravity steering readback arguments")
+        traj = post_fn("GetCascadeTrajectory", {"cascadeId": cascade_id}, 5.0)
+        total = _as_int(traj.get("numTotalSteps"))
+        if total <= start_step_index:
+            return []
+        loaded = _read_trajectory_steps(
+            lambda offset, end: post_fn(
+                "GetCascadeTrajectorySteps",
+                {"cascadeId": cascade_id, "stepOffset": offset, "startIndex": offset, "endIndex": end},
+                5.0,
+            ).get("steps"),
+            start=start_step_index,
+            total=total,
+        )
+        if loaded is None:
+            raise CodexChatAgentError(
+                "Antigravity steering trajectory readback was incomplete.",
+                gate=None,
+                error_code="antigravity_rpc_error",
+            )
+        indexed, covered = loaded
+        if covered != total or not indexed or indexed[0][0] != start_step_index:
+            raise CodexChatAgentError(
+                "Antigravity steering trajectory readback lacked exact coverage.",
+                gate=None,
+                error_code="antigravity_rpc_error",
+            )
+        opening = indexed[0][1]
+        opening_meta = _discovery._subdict(opening, "metadata")
+        opening_exec = opening_meta.get("executionId")
+        if (
+            opening.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+            or not isinstance(opening_exec, str)
+            or not opening_exec.strip()
+        ):
+            return []
+        items: list[JsonDict] = []
+        for pos, (_step_idx, step) in enumerate(indexed):
+            if pos == 0 or step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
+                continue
+            if _cascade._is_transient_continue_input(step):
+                break
+            step_meta = _discovery._subdict(step, "metadata")
+            if step_meta.get("executionId") != opening_exec:
+                break
+            if (
+                step_meta.get("source") in (None, "CORTEX_STEP_SOURCE_USER_EXPLICIT")
+                and step.get("status") in {
+                    "CORTEX_STEP_STATUS_DONE",
+                    "CORTEX_STEP_STATUS_RUNNING",
+                    "CORTEX_STEP_STATUS_PENDING",
+                }
+            ):
+                prompt = _cascade._native_user_input_text(step)
+                if isinstance(prompt, str) and prompt.strip():
+                    items.append(
+                        {
+                            "turnId": turn_id,
+                            "item": {
+                                "type": "userMessage",
+                                "clientId": None,
+                                "content": [{"type": "text", "text": prompt.strip()}],
+                            },
+                        }
+                    )
+        return items
+
+    def steering_delivery_readback(self, turn_id: str, *, start_step_index: int) -> list[JsonDict]:
+        """Read post-opening same-execution steered USER_INPUT steps without mutating cascade state."""
+        return self._extract_steered_turn_items(
+            post_fn=lambda method, payload, timeout: self._post_idempotent(method, payload, timeout=timeout),
+            cascade_id=self._active_cascade_id or self.cascade_id,
+            turn_id=turn_id,
+            start_step_index=start_step_index,
+        )
+
+    @staticmethod
+    def persisted_steering_delivery_readback(
+        *,
+        cascade_id: str,
+        turn_id: str,
+        start_step_index: int,
+        env: Mapping[str, str] | None = None,
+    ) -> list[JsonDict]:
+        discovered = discover_antigravity_language_server(env=env)
+        if discovered is None:
+            raise CodexChatAgentError(
+                "Antigravity local language_server is not running or reachable",
+                gate=None,
+                error_code="antigravity_unavailable",
+            )
+        url, token = str(discovered["url"]), str(discovered["csrf_token"])
+        return AntigravityAdapter._extract_steered_turn_items(
+            post_fn=lambda method, payload, timeout: _rpc_post(url, token, method, payload, timeout=timeout),
+            cascade_id=cascade_id,
+            turn_id=turn_id,
+            start_step_index=start_step_index,
+        )
 
     def start_turn_with_attachments(
         self, message: str, event_sink: EventSink | None = None,
@@ -512,6 +691,9 @@ class AntigravityAdapter:
         finally:
             self._active_turn_id = None
             self._active_cascade_id = None
+            self._active_start_step_index = None
+            self._active_isolated_cascade = False
+            self._active_steered_inputs = []
             self._read_only_review = False
             self._pending_context_delta_state = None
 
@@ -595,6 +777,9 @@ class AntigravityAdapter:
                 self._check_interrupted()
                 self._active_turn_id = turn_id
                 self._active_cascade_id = target_cascade_id
+                self._active_start_step_index = start_step_index
+                self._active_isolated_cascade = isolated_cascade
+                self._active_steered_inputs = []
                 if event_sink is not None:
                     event_sink("turn.started", {
                         "upstream_turn_id": turn_id, "threadId": target_cascade_id,
@@ -612,6 +797,7 @@ class AntigravityAdapter:
         stream_filter = VisibleResponseStreamFilter()
         emitted_visible_delta = False
         emitted_text_by_step: dict[int, str] = {}
+        steered_reset_steps: set[int] = set()
         activity = AntigravityActivity(self.work_dir)
         latest_response_text = ""
         effective_idle_timeout = (
@@ -804,12 +990,14 @@ class AntigravityAdapter:
 
             current_steps: list[IndexedStep] = []
             observed_total = total_steps
+            steered_snapshot = tuple(self._active_steered_inputs)
             if total_steps > start_step_index:
                 self._check_interrupted()
                 snapshot_steps = (
                     _running_snapshot_steps(
                         traj, cascade_id=target_cascade_id, start=start_step_index,
                         total=total_steps, sent_prompt=full_prompt,
+                        steered_inputs=steered_snapshot,
                     )
                     if final_read_deadline is None else None
                 )
@@ -855,6 +1043,8 @@ class AntigravityAdapter:
                         emitted_text_by_step=emitted_text_by_step,
                         observed_native_errors=observed_native_errors,
                         on_retire_active_turn=self._retire_active_turn,
+                        steered_inputs=steered_snapshot,
+                        steered_reset_steps=steered_reset_steps,
                     )
                     if text_now:
                         latest_response_text = text_now
@@ -898,6 +1088,7 @@ class AntigravityAdapter:
                     idle_expired=idle_expired, timeout_fn=timeout, on_retire_active_turn=self._retire_active_turn,
                     cancel_grace_active=reconnected_at is not None
                     and now - reconnected_at < ANTIGRAVITY_RECONNECT_CANCEL_GRACE_SEC,
+                    steered_inputs=steered_snapshot,
                 ):
                     break
             elif idle_expired:
@@ -939,6 +1130,7 @@ class AntigravityAdapter:
             self._recent_history = _rollover_history([
                 *self._recent_history,
                 {"role": "user", "content": message},
+                *[{"role": "user", "content": steered} for steered in self._active_steered_inputs],
                 {"role": "assistant", "content": str(parsed.get("message") or "")},
             ])
         if event_sink is not None:

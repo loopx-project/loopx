@@ -310,6 +310,7 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
                          queued_turn_id: str | None, origin: str | None,
                          attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Persist native identity before IO and settle its original receipt afterward."""
+    from .antigravity_adapter import AntigravityAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
 
     native: dict[str, Any] = {
@@ -324,6 +325,13 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
                 "adapter_kind": "oar_runtime",
                 "session_id": session_id,
                 "client_ingress_id": client_ingress_id,
+            }
+        )
+    elif isinstance(adapter, AntigravityAdapter):
+        native.update(
+            {
+                "adapter_kind": "antigravity_ls",
+                "start_step_index": adapter.active_start_step_index,
             }
         )
     controller.store.update_ingress_receipt(session_id, client_ingress_id, native_steering=native)
@@ -376,8 +384,38 @@ def _steering_evidence(row: dict[str, Any]) -> dict[str, Any]:
     return {"turnId": row.get("turnId"), "item": evidence}
 
 
+def _count_prior_delivered_same_text_steers(
+    store: Any, *, session_id: str, local_turn_id: str, expected_text: str, exclude_ingress_id: str,
+) -> int:
+    """Count already-delivered live_steering receipts on `local_turn_id` with identical trimmed text."""
+    ingress_dir_fn = getattr(store, "_ingress_dir", None)
+    if not callable(ingress_dir_fn):
+        return 0
+    ingress_dir = ingress_dir_fn(session_id)
+    if not isinstance(ingress_dir, Path) or not ingress_dir.is_dir():
+        return 0
+    target = expected_text.strip()
+    count = 0
+    for entry in ingress_dir.glob("*.json"):
+        try:
+            row = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(row, dict)
+            and row.get("client_ingress_id") != exclude_ingress_id
+            and row.get("mode") == "live_steering"
+            and row.get("status") == "delivered"
+            and row.get("active_turn_id") == local_turn_id
+            and str(row.get("message") or "").strip() == target
+        ):
+            count += 1
+    return count
+
+
 def reconcile_steering_delivery(controller, session, receipt, *, attachments=None) -> dict[str, Any] | None:
     """Read native evidence for the saved operation without sending its input."""
+    from .antigravity_adapter import AntigravityAdapter
     from .codex_adapter import CodexAppServerAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
     from ...chat_store import CHAT_SESSION_MODE_MANAGED
@@ -391,6 +429,7 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
     adapter = controller.adapters.get(session_id)
     live_codex = isinstance(adapter, CodexAppServerAdapter) and adapter.healthcheck()
     live_oar = isinstance(adapter, OarChatAdapter) and adapter.healthcheck()
+    live_antigravity = isinstance(adapter, AntigravityAdapter) and adapter.healthcheck()
     session_thread_id = session.get("upstream_thread_id")
     ingress_id = str(receipt.get("client_ingress_id") or "")
     facts = {
@@ -402,10 +441,20 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
         ),
         "session_thread_id": session_thread_id,
         "adapter_thread_id": (
-            adapter.upstream_thread_id if (live_codex or live_oar) else session_thread_id
+            adapter.upstream_thread_id
+            if (live_codex or live_oar or live_antigravity)
+            else session_thread_id
         ),
         "turn": {key: (turn or {}).get(key) for key in ("turn_id", "upstream_turn_id")},
     }
+    if session.get("adapter_kind") == "antigravity_ls":
+        facts["prior_delivered_same_text_count"] = _count_prior_delivered_same_text_steers(
+            controller.store,
+            session_id=session_id,
+            local_turn_id=capture["local_turn_id"],
+            expected_text=str(receipt.get("message") or ""),
+            exclude_ingress_id=ingress_id,
+        )
     landed: str | None = None
     delivery_mode: str | None = None
     try:
@@ -445,6 +494,43 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
             elif decision["action"] == "read":
                 if live_codex:
                     facts["items"] = adapter.steering_delivery_readback(decision["turn_id"])
+                elif session.get("adapter_kind") == "antigravity_ls":
+                    start_idx = decision.get("start_step_index")
+                    if not isinstance(start_idx, int) or isinstance(start_idx, bool) or start_idx < 0:
+                        return None
+                    if live_antigravity:
+                        raw_items = adapter.steering_delivery_readback(
+                            decision["turn_id"], start_step_index=start_idx,
+                        )
+                    else:
+                        if not isinstance(session_thread_id, str) or not session_thread_id:
+                            return None
+                        raw_items = AntigravityAdapter.persisted_steering_delivery_readback(
+                            cascade_id=session_thread_id,
+                            turn_id=decision["turn_id"],
+                            start_step_index=start_idx,
+                        )
+                    fresh = controller.store.load_session(session_id)
+                    if (
+                        fresh is None
+                        or fresh.get("status") == "closed"
+                        or any(
+                            fresh.get(key) != session.get(key)
+                            for key in (
+                                "session_mode",
+                                "agent_id",
+                                "adapter_kind",
+                                "upstream_thread_id",
+                                "channel_id",
+                                "goal_id",
+                                "steward_context",
+                                "project_context",
+                                "manager_authorization_scope_id",
+                            )
+                        )
+                    ):
+                        return None
+                    facts["items"] = raw_items
                 else:
                     # The original managed host store remains authoritative after restart.
                     if (session.get("session_mode") != CHAT_SESSION_MODE_MANAGED or session.get("agent_id") != "codex"

@@ -19,7 +19,7 @@ NONTERMINAL_TURN_STATES: frozenset[str] = frozenset(
 )
 
 LIVE_STEERING_MANAGED_ADAPTER_KINDS: frozenset[str] = frozenset(
-    {"codex_app_server", "oar_runtime"}
+    {"codex_app_server", "oar_runtime", "antigravity_ls"}
 )
 
 
@@ -57,7 +57,7 @@ def session_live_steering_supported(
         return adapter_kind in LIVE_STEERING_MANAGED_ADAPTER_KINDS
     agent_id = str(session.get("agent_id") or "").strip()
     if agent_id:
-        return agent_id in {"codex", "oar"}
+        return agent_id in {"codex", "oar", "antigravity"}
     return True
 
 
