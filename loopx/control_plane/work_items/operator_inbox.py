@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Any
 
 OPERATOR_INBOX_URGENCY_SCHEMA_VERSION = "operator_inbox_urgency_v0"
@@ -13,6 +16,15 @@ CAPTURE_SCOPES = {"addressed_only", "configured_chat_all"}
 QUESTION_SIGNAL_PATTERN = re.compile(
     r"[?？]|(?:请问|怎么|怎样|为何|为什么|是不是|是否|能否|可以吗|行吗|结论呢|回复吗)"
 )
+_EVENT_CACHE_MAX_ENTRIES = 65_536
+_EVENT_CACHE_LOCK = Lock()
+_EVENT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any] | None] = OrderedDict()
+
+
+def clear_operator_inbox_event_cache() -> None:
+    """Clear the bounded in-process stat-validated event cache (primarily for tests)."""
+    with _EVENT_CACHE_LOCK:
+        _EVENT_CACHE.clear()
 
 
 @dataclass(frozen=True)
@@ -30,6 +42,8 @@ class OperatorInboxSourceContract:
     destination_pattern: re.Pattern[str]
     attachment_count_field: str
     addressed_flag_field: str | None = None
+    sidecar_index_schema_version: str | None = None
+    sidecar_index_filename: str = "event-index.v1.cache"
 
 
 def _safe_inbox_path(project: Path, raw_path: object) -> Path:
@@ -56,10 +70,138 @@ def _read_mapping(path: Path) -> Mapping[str, Any]:
     return payload
 
 
+def _load_sidecar_index(
+    inbox: Path,
+    *,
+    schema_version: str,
+    filename: str,
+) -> dict[str, tuple[int, int, bool, dict[str, Any] | None]]:
+    sidecar_path = inbox / ".state" / filename
+    try:
+        if sidecar_path.is_symlink() or not sidecar_path.is_file():
+            return {}
+        raw = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("schema_version") != schema_version:
+        return {}
+    raw_entries = raw.get("entries")
+    if not isinstance(raw_entries, dict):
+        return {}
+    parsed: dict[str, tuple[int, int, bool, dict[str, Any] | None]] = {}
+    for name, item in raw_entries.items():
+        if not isinstance(name, str) or not isinstance(item, list) or len(item) != 4:
+            continue
+        mtime_ns, size, valid, summary = item
+        if (
+            type(mtime_ns) is not int
+            or type(size) is not int
+            or type(valid) is not bool
+            or (valid and not isinstance(summary, dict))
+            or (not valid and summary is not None)
+        ):
+            continue
+        parsed[name] = (mtime_ns, size, valid, summary)
+    return parsed
+
+
+def _event_from_unaddressed_sidecar_summary(
+    summary: Mapping[str, Any],
+    *,
+    source_contract: OperatorInboxSourceContract,
+    capture_scope: str,
+) -> dict[str, Any] | None:
+    """Reuse a content-free stat-validated summary only when attention cannot depend on prose."""
+    if capture_scope == "addressed_only" or source_contract.addressed_flag_field is None:
+        return None
+    if (
+        summary.get(source_contract.addressed_flag_field) is not False
+        or summary.get(source_contract.reply_flag_field) is True
+    ):
+        return None
+    message_id = str(summary.get("message_id") or "").strip()
+    event_id = str(summary.get("event_id") or message_id).strip()
+    raw_attachment_count = summary.get(source_contract.attachment_count_field, 0)
+    if (
+        isinstance(raw_attachment_count, bool)
+        or not isinstance(raw_attachment_count, int)
+        or not 0 <= raw_attachment_count <= 50
+        or not source_contract.message_id_pattern.fullmatch(message_id)
+        or not source_contract.event_id_pattern.fullmatch(event_id)
+    ):
+        return None
+    return {
+        "message_id": message_id,
+        "create_time": str(summary.get("create_time") or "")[:40],
+        "content": "",
+        "attachment_count": raw_attachment_count,
+        "reply_context_verified": summary.get("reply_context_verified") is True,
+        "reply_to_operator": False,
+        "addressed_to_operator": False,
+    }
+
+
+def _parse_event_file(
+    path: Path,
+    *,
+    source_contract: OperatorInboxSourceContract,
+) -> dict[str, Any] | None:
+    try:
+        payload = _read_mapping(path)
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    message_id = str(payload.get("message_id") or "").strip()
+    event_id = str(payload.get("event_id") or message_id).strip()
+    parent_id = str(payload.get("parent_id") or "").strip()
+    root_id = str(payload.get("root_id") or "").strip()
+    has_reply_target = bool(
+        source_contract.message_id_pattern.fullmatch(parent_id)
+        or (
+            source_contract.message_id_pattern.fullmatch(root_id)
+            and root_id != message_id
+        )
+    )
+    content = " ".join(str(payload.get("content") or "").split())[:1200]
+    raw_attachment_count = payload.get(source_contract.attachment_count_field, 0)
+    if (
+        isinstance(raw_attachment_count, bool)
+        or not isinstance(raw_attachment_count, int)
+        or not 0 <= raw_attachment_count <= 50
+    ):
+        return None
+    attachment_count = raw_attachment_count
+    if (
+        payload.get("schema_version") != source_contract.event_schema_version
+        or not source_contract.message_id_pattern.fullmatch(message_id)
+        or not source_contract.event_id_pattern.fullmatch(event_id)
+        or (not content and attachment_count == 0)
+    ):
+        return None
+    event: dict[str, Any] = {
+        "message_id": message_id,
+        "create_time": str(payload.get("create_time") or "")[:40],
+        "content": content,
+        "attachment_count": attachment_count,
+        "reply_context_verified": payload.get("reply_context_verified") is True,
+        "reply_to_operator": bool(
+            payload.get("reply_context_verified") is True
+            and has_reply_target
+            and payload.get(source_contract.reply_flag_field) is True
+        ),
+    }
+    if source_contract.addressed_flag_field is not None:
+        event["addressed_to_operator"] = bool(
+            payload.get(source_contract.addressed_flag_field) is True
+        )
+    return event
+
+
 def _pending_events(
     inbox: Path,
     *,
     source_contract: OperatorInboxSourceContract,
+    capture_scope: str = "addressed_only",
+    ignored_names: frozenset[str] = frozenset({"processed.json"}),
 ) -> list[dict[str, Any]]:
     processed_path = inbox / "processed.json"
     processed: set[str] = set()
@@ -82,58 +224,92 @@ def _pending_events(
             if source_contract.message_id_pattern.fullmatch(str(value))
         }
 
+    if not inbox.is_dir():
+        return []
+    dir_entries: list[tuple[str, Path, int, int]] = []
+    try:
+        with os.scandir(inbox) as iterator:
+            for entry in iterator:
+                name = entry.name
+                if not name.endswith(".json") or name in ignored_names:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                    stat_result = entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                dir_entries.append((name, Path(entry.path), stat_result.st_mtime_ns, stat_result.st_size))
+    except OSError:
+        return []
+
+    dir_entries.sort(key=lambda item: item[0])
+    inbox_key = str(inbox.resolve())
+    contract_key = (
+        source_contract.event_schema_version,
+        source_contract.reply_flag_field,
+        source_contract.addressed_flag_field,
+        source_contract.attachment_count_field,
+        source_contract.message_id_pattern.pattern,
+        source_contract.event_id_pattern.pattern,
+        capture_scope,
+    )
+    sidecar: dict[str, tuple[int, int, bool, dict[str, Any] | None]] | None = None
+    sidecar_loaded = False
     events: dict[str, dict[str, Any]] = {}
-    for path in sorted(inbox.glob("*.json")) if inbox.is_dir() else []:
-        if path.name == "processed.json":
+
+    for name, path, mtime_ns, size in dir_entries:
+        cache_key = (inbox_key, name, mtime_ns, size, contract_key)
+        with _EVENT_CACHE_LOCK:
+            if cache_key in _EVENT_CACHE:
+                _EVENT_CACHE.move_to_end(cache_key)
+                cached_event = _EVENT_CACHE[cache_key]
+                cache_hit = True
+            else:
+                cached_event = None
+                cache_hit = False
+        if cache_hit:
+            event = cached_event
+        else:
+            event = None
+            resolved_from_sidecar = False
+            if (
+                capture_scope != "addressed_only"
+                and source_contract.addressed_flag_field is not None
+                and source_contract.sidecar_index_schema_version
+            ):
+                if not sidecar_loaded:
+                    sidecar = _load_sidecar_index(
+                        inbox,
+                        schema_version=source_contract.sidecar_index_schema_version,
+                        filename=source_contract.sidecar_index_filename,
+                    )
+                    sidecar_loaded = True
+                assert sidecar is not None
+                sc_entry = sidecar.get(name)
+                if sc_entry is not None and sc_entry[0] == mtime_ns and sc_entry[1] == size:
+                    if sc_entry[2] is False:
+                        event = None
+                        resolved_from_sidecar = True
+                    elif sc_entry[3] is not None:
+                        projected = _event_from_unaddressed_sidecar_summary(
+                            sc_entry[3],
+                            source_contract=source_contract,
+                            capture_scope=capture_scope,
+                        )
+                        if projected is not None:
+                            event = projected
+                            resolved_from_sidecar = True
+            if not resolved_from_sidecar:
+                event = _parse_event_file(path, source_contract=source_contract)
+            with _EVENT_CACHE_LOCK:
+                _EVENT_CACHE[cache_key] = event
+                _EVENT_CACHE.move_to_end(cache_key)
+                while len(_EVENT_CACHE) > _EVENT_CACHE_MAX_ENTRIES:
+                    _EVENT_CACHE.popitem(last=False)
+        if event is None:
             continue
-        try:
-            payload = _read_mapping(path)
-        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-            continue
-        message_id = str(payload.get("message_id") or "").strip()
-        event_id = str(payload.get("event_id") or message_id).strip()
-        parent_id = str(payload.get("parent_id") or "").strip()
-        root_id = str(payload.get("root_id") or "").strip()
-        has_reply_target = bool(
-            source_contract.message_id_pattern.fullmatch(parent_id)
-            or (
-                source_contract.message_id_pattern.fullmatch(root_id)
-                and root_id != message_id
-            )
-        )
-        content = " ".join(str(payload.get("content") or "").split())[:1200]
-        raw_attachment_count = payload.get(source_contract.attachment_count_field, 0)
-        if (
-            isinstance(raw_attachment_count, bool)
-            or not isinstance(raw_attachment_count, int)
-            or not 0 <= raw_attachment_count <= 50
-        ):
-            continue
-        attachment_count = raw_attachment_count
-        if (
-            payload.get("schema_version") != source_contract.event_schema_version
-            or not source_contract.message_id_pattern.fullmatch(message_id)
-            or not source_contract.event_id_pattern.fullmatch(event_id)
-            or (not content and attachment_count == 0)
-        ):
-            continue
-        event = {
-            "message_id": message_id,
-            "create_time": str(payload.get("create_time") or "")[:40],
-            "content": content,
-            "attachment_count": attachment_count,
-            "reply_context_verified": payload.get("reply_context_verified") is True,
-            "reply_to_operator": bool(
-                payload.get("reply_context_verified") is True
-                and has_reply_target
-                and payload.get(source_contract.reply_flag_field) is True
-            ),
-        }
-        if source_contract.addressed_flag_field is not None:
-            event["addressed_to_operator"] = bool(
-                payload.get(source_contract.addressed_flag_field) is True
-            )
-        events.setdefault(message_id, event)
+        events.setdefault(event["message_id"], event)
     return [
         event for message_id, event in events.items() if message_id not in processed
     ]
@@ -277,9 +453,16 @@ def project_operator_inbox_urgency(
         }
 
     inbox = _safe_inbox_path(root, config.get("inbox_dir"))
+    ignored_names = (
+        frozenset({"processed.json", path.name})
+        if path.parent == inbox
+        else frozenset({"processed.json"})
+    )
     pending = _pending_events(
         inbox,
         source_contract=source_contract,
+        capture_scope=capture_scope,
+        ignored_names=ignored_names,
     )
     kinds = [
         operator_inbox_attention_kind(

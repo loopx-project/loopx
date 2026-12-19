@@ -81,6 +81,7 @@ LARK_OPERATOR_INBOX_SOURCE_CONTRACT = OperatorInboxSourceContract(
     destination_pattern=CHAT_ID_PATTERN,
     attachment_count_field="attachment_count",
     addressed_flag_field="addressed_to_bot",
+    sidecar_index_schema_version="lark_event_inbox_index_v1",
 )
 
 
