@@ -59,11 +59,11 @@
 
 在“分叉与交接 → 交接”中新建接手对话时，默认带走协作成员；取消勾选则让团队留在原对话。正在运行的协作轮次需要先结束，再进行手动席位转移。自动交接仍在接手轮次成功领取工作时转移席位。旧凭据会提示接手后的对话位置，不能继续操作已转移的协作。
 
-## Goal 子 Agent 会话阅读
+## Goal 子 Agent 层级与只读实时预览
 
-当 Goal 主对话通过宿主机异步派发子 Agent（例如 Antigravity `invoke_subagent` 或 Codex `spawn_agent`）时，在左侧栏 Goal 关联会话、Goal 概览卡片的“协同执行”或主对话底部协作栏点击任一子 Agent 条目，直接进入该子 Agent 的只读对话与执行详情视图，而不是退回 Goal 默认概览页。
+当 Goal 中的具体 LoopX Agent（包括已托管席位与普通绑定会话）通过宿主机异步派发子 Agent（例如 Antigravity `invoke_subagent` 或 Codex `spawn_agent`）时，左侧栏会将该「子 Agent」缩进挂载在对应父级 LoopX Agent 行正下方，而不再平铺混在 Goal 底部或“历史会话”下方。
 
-该视图复用 `ThreadView` 与 `BackStrip`，实时读取对应子 Agent 的任务提示、工具步骤与进展输出；运行中保持增量刷新，顶部返回条按入口回到所属主对话或 Goal 概览，左侧栏保留当前子 Agent 高亮而不误标 Goal 标题为激活。
+在左侧栏父级 Agent 下方的子条目、Goal 概览卡片的“协同执行”或主对话底部协作栏点击任一子 Agent 条目：若已观测到子会话 `conversationId`，直接展开 `SubagentPeek` 只读实时预览抽屉（复用 `AgentPanelFrame` 与 `ThreadView` 展示任务提示、工具步骤与进展输出，运行中自动轮询刷新，不可读时提示重试）；若子会话尚未生成独立 `conversationId`，则自动选中并打开所属父级 Agent 会话，绝不误跳回 Goal 默认概览页。
 
 ![桌面上的 Goal 子 Agent 对话阅读](images/goal-subagent-desktop.png)
 

@@ -57,19 +57,30 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
    `packages/**`, permissions/authority, persisted state/receipts,
    quota/scheduler/todo, CLI/API contracts) require explicit maintainer merge
    authorization regardless of diff size, green CI, or published reviews.
-6. **TypeScript-first single authority:** Prefer TypeScript and the existing
-   typed owner for domain-neutral control-plane/orchestration/projection logic
-   ([migration RFC](docs/architecture/rfcs/typescript-control-plane-migration-v0.md));
-   never create a parallel Python decision owner or unrelated language rewrites
-   (stable domain providers and transport adapters may stay Python with a
-   placement rationale).
-7. **Source-checkout Python:** From the worktree root, prepare with
+6. **TypeScript-first single authority & clean cutover:** Prefer TypeScript and
+   the existing typed owner for domain-neutral control-plane/orchestration/projection
+   logic ([migration RFC](docs/architecture/rfcs/typescript-control-plane-migration-v0.md));
+   never create a parallel Python/TS decision owner, duplicate state machine, or
+   indefinite dual-language Strangler-Fig fallback (cut over cleanly and delete
+   superseded code in the same slice; stable domain providers and transport
+   adapters may stay Python with a placement rationale).
+7. **Pre-work authority & in-flight PR dedup + slice budget:** Before writing
+   code, search existing canonical owners (`loop_controller.ts`,
+   `host_harness_capabilities.ts`, `turn_envelope.ts`, capability/package owners)
+   and open GitHub PRs in the same directory/domain (`gh pr list --state open`)
+   to reuse or converge instead of building parallel modules. Target the
+   fast-lane slice budget (`<= 10` files, `<= 500` net added lines, `<= 300`
+   deletions); diffs touching `loopx/control_plane/**`, `tests/control_plane_ts/**`,
+   or `apps/workbench/**` must pass `tsc` typecheck in `loopx canary premerge`,
+   and oversized pure-additive diffs (`> 1,500` additions with `del/add < 0.15`)
+   trigger an architectural bloat hold.
+8. **Source-checkout Python:** From the worktree root, prepare with
    `uv sync --extra test` and run `uv run --extra test python|loopx ...`
    ([environment](docs/development/testing-and-quality.md#local-validation-environment--本地验证环境)).
    Keep subprocesses on `sys.executable` (not nested `uv run`), verify
    `sys.executable`/`loopx.__file__` when uncertain, never rewrite historical
    receipts, and never commit an unrelated `uv.lock`.
-8. **Complete, right-sized delivery:** Resolve the real outcome against latest
+9. **Complete, right-sized delivery:** Resolve the real outcome against latest
    `main`, open PRs, and canonical Todos without inventing roadmap ids or making
    every fix wait for every RFC; carry one compact public-safe delivery brief
    (goal/source, gap, observable result, owning boundary, decisive evidence).
@@ -79,11 +90,11 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
    honor real authorization/cost/stop gates). Before delivery, reconcile against
    the current goal, update task/RFC checkpoints when boundaries change, and
    preserve passed/failed/untested and proposed/packaged/installed distinctions.
-9. **Multi-Agent & companion surfaces:** Qualify dependency artifacts, receiver
-   adoption, claim/lease handling, independent acceptance, and result return;
-   inspect frontend, Lark, and CLI entrypoints before calling a change
-   backend-only.
-10. **Self-repair recurring failures:** When behavior is surprising, too small,
+10. **Multi-Agent & companion surfaces:** Qualify dependency artifacts, receiver
+    adoption, claim/lease handling, independent acceptance, and result return;
+    inspect frontend, Lark, and CLI entrypoints before calling a change
+    backend-only.
+11. **Self-repair recurring failures:** When behavior is surprising, too small,
     contradictory, or user-flagged as wrong, use
     [loopx-self-repair](skills/loopx-self-repair/SKILL.md) to fix the owning
     rule, skill, projection, or smoke—never lower gates, guess around

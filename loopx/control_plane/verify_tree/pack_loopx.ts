@@ -389,6 +389,28 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       ],
       ledgerRefs: [LEDGER_MULTI_AGENT_LIVENESS, LEDGER_UNIFIED_TS_ARCHITECTURE],
     },
+    {
+      kind: "system_invariant",
+      id: "SYS-9",
+      title: "Zero-Regex Deterministic AcceptanceTree Construction, Turn-0 Draft Finalization & Meta-VerifyTree Self-Governance",
+      ownerContract: "loopx/control_plane/goals/acceptance_tree.ts",
+      maturity: "qualified_on_main",
+      predicateSummary:
+        "Goal AcceptanceTree initializes a deterministic correctness skeleton without natural-language regex guessing, permits autonomous Turn-0 structured gate/metric construction and unpinned zero-reading draft refinement while locking Owner-pinned or post-measurement metric switches and any gate relaxation behind an Owner Gate, degrades multi-gate M1 violations to diagnostic_only, and surfaces non-echoing field-level validation diagnostics.",
+      counterexample:
+        "Regex cold-start mis-extracts task bounds (e.g. '<=4 hops') or hijacks maximize-recall objectives with latency caps, an Agent switches an Owner-pinned or already-measured primary metric without an Owner Gate, or a 2nd parallel hard-gate failure advances the primary metric ratchet.",
+      leafBindings: [
+        {
+          id: "leaf-ts-acceptance-tree-meta-verify-tree",
+          runner: "tsc",
+          path: "tests/control_plane_ts/acceptance_tree_meta_verify_tree.test.ts",
+          lifecycle: "active",
+          writeBoundaryIsolated: true,
+          summary: "Zero-regex AcceptanceTree, multi-gate M1 & asymmetric Turn-0 vs post-measurement Owner Gate meta-VerifyTree suite",
+        },
+      ],
+      ledgerRefs: [LEDGER_UNIFIED_TS_ARCHITECTURE],
+    },
   ],
   subsystemBranches: [
     {
@@ -533,7 +555,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         "Session-to-Goal promotion preserves actor/context continuity without transcript loss",
         "Inline approval gates bind exact typed gate identity and revision CAS",
       ],
-      requiresSystemInvariants: ["SYS-1", "SYS-2", "SYS-4", "SYS-6"],
+      requiresSystemInvariants: ["SYS-1", "SYS-2", "SYS-4", "SYS-6", "SYS-9"],
       counterexample:
         "Promoting an active chat drops pending approvals or allows stale gate replay to approve a newer gate.",
       leafBindings: [PORTABLE_CLI_TREE_LEAF, COORDINATION_HOOKS_TREE_LEAF],
@@ -735,7 +757,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
         "FM3: Non-scalar proxy Yardstick top-rank inversion against solver-isolated held-out Oracles",
         "FM4: Unaccounted confirmation-deadline cost and incumbent overwrite without same-state counterfactual tau_B(s; a, a_0, pi) uplift (Delta J > 0)",
       ],
-      requiresSystemInvariants: ["SYS-4", "SYS-5", "SYS-6", "SYS-8"],
+      requiresSystemInvariants: ["SYS-4", "SYS-5", "SYS-6", "SYS-8", "SYS-9"],
       counterexample:
         "Uncalibrated scalar proxy reward climbs locally while held-out authoritative Oracle score regresses or control-plane overhead exceeds 5%.",
       leafBindings: [

@@ -3876,6 +3876,38 @@ def test_retry_failed_validation_injects_remediation_instruction_for_private_wor
     assert "retry_remediation" not in seen_requests[0]
 
 
+def test_validation_evidence_is_ungated_and_auto_redacts_local_paths() -> None:
+    plan = _plan()
+    base = _host_result(plan, kind="validated_progress")
+    base["work_evidence"] = ["artifact:public-change"]
+
+    # Local absolute paths, empty strings, oversize lists, and null/omitted validation_evidence
+    # never reject Turn settlement, while local paths are automatically redacted in-place.
+    with_local_path = {
+        **base,
+        "validation_evidence": [
+            "uv run pytest passed",
+            "checked /Users/example/Developer/repo/out.json and /tmp/probe-run/log.txt",
+            "",
+            *[f"probe:{idx}" for idx in range(10)],
+        ],
+    }
+    verdict = validate_loopx_turn_host_result(plan, with_local_path)
+    assert verdict["ok"] is True, verdict["errors"]
+    cleaned = verdict["result"]["validation_evidence"]
+    assert len(cleaned) == 8
+    assert cleaned[0] == "uv run pytest passed"
+    assert "/Users/example" not in cleaned[1]
+    assert "/tmp/probe-run" not in cleaned[1]
+    assert "<local-path-redacted>" in cleaned[1]
+
+    for omitted_variant in (None, [], "not-a-list"):
+        variant = {**base, "validation_evidence": omitted_variant}
+        verdict_omitted = validate_loopx_turn_host_result(plan, variant)
+        assert verdict_omitted["ok"] is True, verdict_omitted["errors"]
+        assert "validation_evidence" not in verdict_omitted["result"]
+
+
 @pytest.mark.parametrize("code", ["goal_launch_not_allowed"])
 def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
     tmp_path: Path, code: str,

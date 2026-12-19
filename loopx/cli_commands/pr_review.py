@@ -170,6 +170,18 @@ def register_pr_review_command(
     parser.add_argument("--review-order", choices=("forward", "reverse"), help="Override this call's configured review direction. Reverse inverts the complete actionable forward queue (within each repository priority tier when multiple repositories are configured).")
     parser.add_argument("--agent-id", help="Registered Goal Agent whose capability direction is used; a bound Codex App thread is resolved automatically.")
     parser.add_argument(
+        "--reviewer-model-family",
+        choices=("gpt", "gemini", "claude", "deepseek", "qwen"),
+        default=None,
+        help="Explicit invoking reviewer model family for cross-model coverage and lane routing.",
+    )
+    parser.add_argument(
+        "--risk-lane",
+        choices=("fast_lane", "slow_lane", "all"),
+        default=None,
+        help="Filter PR review queue to optimistic fast_lane or redline slow_lane items.",
+    )
+    parser.add_argument(
         "--since",
         help="Only include PRs active since this ISO timestamp or YYYY-MM-DD date.",
     )
@@ -581,7 +593,10 @@ def handle_pr_review_command(
             else:
                 repository = repository or resolve_current_github_repository()
             reviewer_login = resolve_current_github_login()
-            if goal_id and review_agent_id and reviewer_login:
+            explicit_family = getattr(args, "reviewer_model_family", None)
+            if explicit_family:
+                reviewer_model_family = explicit_family
+            elif goal_id and review_agent_id and reviewer_login:
                 execution = current_codex_execution_identity()
                 reviewer_model_family = current_review_model_family(execution)
             scan_options = (
@@ -693,7 +708,8 @@ def handle_pr_review_command(
             owner_logins=review_configuration.get("owner_logins", []),
             wait_for_ci=wait_for_ci,
             readiness_observations=readiness_observations,
-            reviewer_model_family=reviewer_model_family,
+            reviewer_model_family=reviewer_model_family or getattr(args, "reviewer_model_family", None),
+            risk_lane_filter=getattr(args, "risk_lane", None),
             repositories=active_repositories,
             private_verify_tree_mount=mount_status,
         )

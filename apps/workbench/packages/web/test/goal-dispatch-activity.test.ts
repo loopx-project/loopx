@@ -90,8 +90,9 @@ test('native calls survive compaction and close with their own turn, never with 
     const entries = extract([...events, ev(4, 'turn.done', {}, 'another')], goalId);
     assert.equal(entries.length, 1);
     const row = entries[0];
-    assert.deepEqual([row.source, row.displayName, row.conversationId, row.state, row.live, row.active, row.target.kind],
-      ['host_subagent', 'audit', 'child-01', 'dispatched', true, true, 'none']);
+    assert.deepEqual([row.source, row.displayName, row.conversationId, row.state, row.live, row.active, row.target],
+      ['host_subagent', 'audit', 'child-01', 'dispatched', true, true, { kind: 'host_subagent', threadId: 'parent', conversationId: 'child-01' }]);
+    assert.deepEqual(extract([start], goalId)[0].target, { kind: 'none' }, 'missing conversationId keeps target none');
     assert.deepEqual(extract(events, goalId, [child])[0].target, { kind: 'thread', threadId: 'thread' });
     assert.doesNotMatch(JSON.stringify(row), /private/);
     for (const type of ['turn.done', 'turn.error']) {
@@ -253,7 +254,9 @@ test('the same agent on distinct Core hosts is never collapsed onto one local ta
   assert.deepEqual(filterDockDispatchedEntries(result, [task]).entries.map(row => row.hostSurface), ['desktop', 'acp']);
   const collision = { ...local, agentSessionId: 'session-1', loopxInfo: { goalId: 'elsewhere' } } as Thread;
   const end = ev(2, 'tool.end', { id: 'worker', status: 'completed', output: { conversationId: 'session-1' } });
-  assert.equal(extract([start, end], goalId, [collision])[0].target.kind, 'none');
+  assert.deepEqual(extract([start, end], goalId, [collision])[0].target,
+    { kind: 'host_subagent', threadId: 'parent', conversationId: 'session-1' },
+    'sibling Goal thread is never linked as a local thread target; stays scoped to parent host_subagent');
   assert.equal(extract([start, { ...end, threadId: 'other' }], goalId)[0].state, 'running');
 });
 

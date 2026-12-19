@@ -97,6 +97,14 @@ export function isStewardMonitorCadence(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 30 && value <= 10080;
 }
 
+export interface LarkStewardVoiceHealth {
+  enabled: boolean;
+  provider: string | null;
+  profileMatched: boolean;
+  credentialConfigured: boolean;
+  ready: boolean;
+}
+
 export interface LarkManagedStewardHealth {
   available: boolean;
   prepared: boolean;
@@ -158,6 +166,7 @@ export interface LarkBridgeConnection {
   recoveryCount: number;
   ownerAttentionEnabled: boolean | null;
   ownerAttention: LarkOwnerAttentionHealth | null;
+  stewardVoice?: LarkStewardVoiceHealth | null;
   managedSteward: LarkManagedStewardHealth | null;
 }
 
@@ -536,6 +545,19 @@ function parseManagedSteward(raw: unknown): LarkManagedStewardHealth | null {
   };
 }
 
+function parseStewardVoice(value: unknown): LarkStewardVoiceHealth | null {
+  if (!isRec(value)) return null;
+  const enabled = value.enabled === true;
+  const credentialConfigured = value.credential_configured === true;
+  return {
+    enabled,
+    provider: str(value.provider),
+    profileMatched: value.profile_matched === true,
+    credentialConfigured,
+    ready: typeof value.ready === 'boolean' ? value.ready : (enabled && credentialConfigured),
+  };
+}
+
 function privateDiagnostics(r: Record<string, unknown>) {
   const ownerAttention = parseOwnerAttention(r.owner_attention);
   return {
@@ -544,6 +566,7 @@ function privateDiagnostics(r: Record<string, unknown>) {
     recoveryCount: int(r.recovery_count),
     ownerAttentionEnabled: ownerAttention?.available ? ownerAttention.enabled : null,
     ownerAttention,
+    stewardVoice: parseStewardVoice(r.steward_voice),
     managedSteward: parseManagedSteward(r.managed_steward),
   };
 }
