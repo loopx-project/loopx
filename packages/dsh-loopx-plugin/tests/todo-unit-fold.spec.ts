@@ -5,7 +5,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import type { MessageId, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type {
   Session,
   SessionSeq,
@@ -24,9 +25,10 @@ import type { TodoUnitFoldOutcome } from '../src/todo-unit-fold.ts'
 
 async function createRealSessionHarness(cwd: string) {
   const ctx = new Context()
-  const storeFiber = await ctx.plugin(SessionStore)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   const sessionId = 'session-todo-fold-real' as Agent['id']
-  const session = storeFiber.ctx.sessions.create(sessionId, { meta: { cwd } })
+  const session = await createLiveSession(ctx, { id: sessionId, meta: { cwd } })
   let status: AgentStatus = 'idle'
   const queued: UserMessage[] = []
   const nextStep: UserMessage[] = []
@@ -67,7 +69,6 @@ async function createRealSessionHarness(cwd: string) {
     queued,
     setStatus(next: AgentStatus) { status = next },
     async dispose() {
-      await storeFiber.dispose()
       await ctx.fiber.dispose()
     },
   }
