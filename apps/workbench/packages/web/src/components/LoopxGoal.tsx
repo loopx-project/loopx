@@ -198,6 +198,9 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const reviewed = continueGoal === undefined ? undefined : capability?.reviewedLaunch;
   const canReview = canContinueLaunch(reviewed, permission, scheduled || !!images?.length, objective, completion, boundary);
   // Keep a requested managed launch blocked on incompatible edits, never convert it into a local send.
+  const pendingConsent = continueGoal === true && capabilitiesReady && !consentTouchedRef.current && automatic && consent === null
+    ? reviewedFor(agents, agent, permission, scheduled, objective, completion, boundary)
+    : null;
   const executionOwner = consent || (eligible && automatic) ? 'core_turn' : undefined;
   const [memberDraft, setMemberDraft] = useState('');
   const managedAgentId = normalizeAgentIdDraft(memberDraft) ?? undefined;
@@ -205,21 +208,12 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const blocked = invalidMember || (!!managedAgentId && !executionOwner)
     || (consent !== null && (!canReview || reviewed?.executorId !== consent));
   const hasPreviewedRef = useRef(false);
-  const latestRef = useRef({ agent, permission, scheduled, objective, completion, boundary, automatic, consent });
-  latestRef.current = { agent, permission, scheduled, objective, completion, boundary, automatic, consent };
 
   useEffect(() => {
     const controller = new AbortController();
     fetchGoalCapabilities(token, controller.signal).then(list => {
       if (controller.signal.aborted) return;
       setAgents(list);
-      if (!consentTouchedRef.current && continueGoal === true) {
-        const cur = latestRef.current;
-        if (cur.automatic && cur.consent === null) {
-          const nextConsent = reviewedFor(list, cur.agent, cur.permission, cur.scheduled, cur.objective, cur.completion, cur.boundary);
-          if (nextConsent) setConsent(nextConsent);
-        }
-      }
       setCapabilitiesReady(true);
     }, () => {
       if (!controller.signal.aborted) setCapabilitiesReady(true);
@@ -231,7 +225,15 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
       if (!(prefill?.initialCwd ?? draftCwd)) setCwd(current => current || selectable[0]?.path || '');
     }, () => undefined);
     return () => controller.abort();
-  }, [token, draftCwd, prefill?.initialCwd, continueGoal]);
+  }, [token, draftCwd, prefill?.initialCwd]);
+
+  useEffect(() => {
+    if (continueGoal === false && !consentTouchedRef.current && automatic) {
+      setAutomatic(false);
+      return;
+    }
+    if (pendingConsent) setConsent(pendingConsent);
+  }, [continueGoal, automatic, pendingConsent]);
 
   useEffect(() => {
     if (typeof api.models !== 'function') {
@@ -261,7 +263,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
 
   useEffect(() => {
     const controller = new AbortController();
-    if (blocked || !capabilitiesReady) { setReview(null); return; }
+    if (blocked || !capabilitiesReady || pendingConsent) { setReview(null); return; }
     const runPreview = () => {
       previewGoal(token, JSON.parse(inputKey), controller.signal).then(
         preview => { if (!controller.signal.aborted) setReview({ key: inputKey, preview }); },
@@ -275,7 +277,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     }
     const timer = setTimeout(runPreview, GOAL_CONFIRM_EDIT_DEBOUNCE_MS);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [token, inputKey, blocked, capabilitiesReady]);
+  }, [token, inputKey, blocked, capabilitiesReady, pendingConsent]);
 
   const pickAgent = (next: string) => {
     if (next === agent) return;

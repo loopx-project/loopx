@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Api } from '../src/api';
-import { canContinueLaunch, canContinueLaunchPermission, isReviewedLaunchLimits } from '../src/loopx/launch';
+import { canContinueLaunch, canContinueLaunchPermission, isReviewedLaunchLimits, resolveComposerGoalLaunch, type GoalAgentCapability } from '../src/loopx/launch';
 import { setLocale, t } from '../src/i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from '../src/loopx/discovery';
 import { goalDraftInput, type GoalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
@@ -506,6 +506,71 @@ test('LoopStarters routes eligible unscheduled discovery candidates to GoalConfi
   await act(async () => { templateCard.props.onClick(); await flush(); });
   assert.equal(customized.length, 1);
   assert.equal(created.length, 5);
+
+  // 7. While launchLoading is true, starter and discovery create buttons stay disabled and ignore clicks.
+  h.calls.length = 0;
+  await act(async () => { ui.update(renderStarters({ reviewedLimits, launchLoading: true })); await flush(); });
+  for (const btn of ui.root.findAllByProps({ className: 'loop-starter-card' })) {
+    assert.equal(btn.props.disabled, true);
+  }
+  for (const btn of createBtns()) {
+    assert.equal(btn.props.disabled, true);
+    await act(async () => { btn.props.onClick(); await flush(); });
+  }
+  await act(async () => { ui.root.findAllByProps({ className: 'loop-starter-card' })[0]!.props.onClick(); await flush(); });
+  assert.equal(h.calls.length, 0);
+  assert.equal(created.length, 5);
+  assert.equal(customized.length, 1);
+});
+
+test('resolveComposerGoalLaunch prevents loading races, keeps owner/remote isolation, and routes managed launches correctly', () => {
+  const codexCap: GoalAgentCapability = {
+    agent: 'codex', goalAgentId: 'codex', available: true,
+    managedLaunch: launchLimits,
+    permissions: [
+      { id: 'read_only', available: true },
+      { id: 'workspace_auto', available: true, isDefault: true, sandboxed: true },
+      { id: 'full_access', available: true },
+    ],
+  };
+  const agyCap: GoalAgentCapability = {
+    agent: 'agy', goalAgentId: 'agy-cli', available: true,
+    reviewedLaunch: { ...launchLimits, executorId: 'agy-cli' },
+    permissions: [
+      { id: 'workspace_auto', available: true, isDefault: true, sandboxed: false },
+      { id: 'full_access', available: true },
+    ],
+  };
+  const unavailableCap: GoalAgentCapability = {
+    agent: 'missing', available: false, permissions: [],
+  };
+  const base = {
+    localView: true, authLoading: false, capabilitiesPending: false,
+    ownerView: true, goalCap: codexCap, permission: 'workspace_auto' as const,
+    continueGoal: true, hasMedia: false, objective: 'Ship it',
+  };
+
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, authLoading: true }), { kind: 'loading' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, capabilitiesPending: true, goalCap: undefined }), { kind: 'loading' });
+  // Remote or demo views never stall on local auth/capabilities loading and never opt into core_turn.
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, localView: false, ownerView: false, authLoading: true }), { kind: 'direct' });
+  // Non-owner link token never receives reviewedLaunch or managed core_turn launch.
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, ownerView: false }), { kind: 'direct' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, ownerView: false, goalCap: agyCap }), { kind: 'direct' });
+  // Codex workspace_auto goes direct with core_turn; full_access/read_only/media/oversized/opt-out stay local.
+  assert.deepEqual(resolveComposerGoalLaunch(base), { kind: 'direct', executionOwner: 'core_turn' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, permission: 'full_access' }), { kind: 'direct' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, permission: 'read_only' }), { kind: 'direct' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, hasMedia: true }), { kind: 'direct' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, objective: 'a'.repeat(1001) }), { kind: 'direct' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, continueGoal: false }), { kind: 'direct' });
+  // Reviewed OAR executors open GoalConfirm for explicit no-sandbox consent.
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, goalCap: agyCap, permission: 'workspace_auto' }), { kind: 'confirm' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, goalCap: agyCap, permission: 'full_access' }), { kind: 'confirm' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, goalCap: agyCap, permission: 'read_only' }), { kind: 'direct' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, goalCap: agyCap, hasMedia: true }), { kind: 'direct' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, goalCap: agyCap, objective: 'a'.repeat(1001) }), { kind: 'direct' });
+  assert.deepEqual(resolveComposerGoalLaunch({ ...base, goalCap: unavailableCap }), { kind: 'confirm' });
 });
 
 test('an old daemon that ignores the managed destination cannot confirm a local Turn', async context => {

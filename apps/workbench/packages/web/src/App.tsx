@@ -179,7 +179,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { canContinueLaunch, canContinueLaunchPermission, defaultGoalPermission, goalOf, hasLinkedReceiver, isReviewedLaunchLimits, LoopxError, type AgentHandoff, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { canContinueLaunch, canContinueLaunchPermission, defaultGoalPermission, goalOf, hasLinkedReceiver, isReviewedLaunchLimits, LoopxError, resolveComposerGoalLaunch, type AgentHandoff, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -1557,6 +1557,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   };
   const launchLimits = ownerView ? goalCap?.managedLaunch : undefined;
   const reviewedLimits = ownerView ? goalCap?.reviewedLaunch : undefined;
+  const draftLaunchResolving = localView && (authKindRead.loading || capabilities.pending);
   const checkingReceiver = Boolean(localView && authKindRead.loading && (managed || binding?.managedLaunch));
   // Directory recovery and native source traces are owner-only. The reader also
   // checks the exact receiver against the current Core registration on each read.
@@ -2809,12 +2810,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
    * A Goal from the composer, created at once with the agent, permission and directory chosen there: the core
    * reviews the words and the Goal is confirmed without another question. The pictures go with its first message.
    */
-  const createGoalNow = async (text: string, pictures: PreparedImage[], videos: PreparedVideo[], created: (threadId: string) => void) => {
+  const createGoalNow = async (text: string, pictures: PreparedImage[], videos: PreparedVideo[], created: (threadId: string) => void, executionOwner?: 'core_turn') => {
     const images: LaunchImage[] = pictures.map(image => ({ data: image.data, mimeType: image.mimeType }));
     try {
-      const automatic = draftContinue && canContinueLaunch(launchLimits, draftGoalLevel, !!(images.length || videos.length), text);
+      const automatic = executionOwner === 'core_turn';
       const { done } = await createGoalFromComposer({ api, token, launch: { agent: draftAgent, cwd: draftCwd, permission: draftGoalLevel,
-        objective: text, executionOwner: automatic ? 'core_turn' : undefined },
+        objective: text, executionOwner },
         model: draftModel, effort: draftEffort, images,
         retry: goalAttempt.current ?? undefined, onAttempt: attempt => { goalAttempt.current = attempt; } });
       goalAttempt.current = null;
@@ -2847,13 +2848,24 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
       // dialog, so it opens for that.
       if (!id && draftMain && !draftTeam) {
+        const plan = resolveComposerGoalLaunch({
+          localView,
+          authLoading: authKindRead.loading,
+          capabilitiesPending: capabilities.pending,
+          ownerView,
+          goalCap,
+          permission: draftGoalLevel,
+          continueGoal: draftContinue,
+          hasMedia: !!(images.length || videos.length),
+          objective: text,
+        });
+        if (plan.kind === 'loading') throw new Error(t('loopx.goal.launchLoading'));
         // A native executor without an enforced sandbox requires an explicit
         // confirmation in the review dialog whenever auto-continue is enabled.
-        if (goalCap && (!goalCap.available || (ownerView && draftContinue && canContinueLaunch(goalCap.reviewedLaunch,
-          draftGoalLevel, !!(images.length || videos.length), text)))) {
+        if (plan.kind === 'confirm') {
           return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
         }
-        return await createGoalNow(text, images, videos, created);
+        return await createGoalNow(text, images, videos, created, plan.executionOwner);
       }
       await runOptimisticMainSend({
         api, selectedId, selected, running, events, draftTeam, draftAgent, draftCwd, draftScratch, draftPermission, draftWorkMode,
@@ -3838,7 +3850,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               onChange: () => setDraftContinue(v => !v),
             } : undefined}
           />
-          {continueAvailable && !draftContinue && (
+          {continueLimits && (!draftContinue ? continueAvailable && (
             <button
               type="button"
               className="composer-continue-exception"
@@ -3851,7 +3863,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               <span>{t('loopx.goal.singleTurnChip')}</span>
               <IconClose size={12} />
             </button>
-          )}
+          ) : !continueAvailable && (
+            <span
+              className="composer-continue-exception is-unavailable"
+              data-composer-continue-unavailable="true"
+              role="status"
+              title={continueReason}
+            >
+              <span>{t('loopx.goal.singleTurnChip')}</span>
+            </span>
+          ))}
         </>
       );
     })() : (
@@ -5211,7 +5232,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 <>
                   <span className="empty-main-mark" aria-hidden="true"><LoopCycleIcon state="running" size={40} /></span>
                   <h2>{t('mainConv.emptyHeadingShort')}</h2>
-                  <LoopStarters launchLimits={draftContinue ? launchLimits : undefined} reviewedLimits={draftContinue ? reviewedLimits : undefined} api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
+                  <LoopStarters launchLimits={draftContinue ? launchLimits : undefined} reviewedLimits={draftContinue ? reviewedLimits : undefined} launchLoading={draftLaunchResolving} api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
                     permissionFor={prefill => prefill.initialPermission && goalCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftGoalLevel}
                     onCreated={created => {
                       if (created.unconfirmed) setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: created.threadId });

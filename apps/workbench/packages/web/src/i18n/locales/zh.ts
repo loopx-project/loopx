@@ -3848,6 +3848,7 @@ export const zh = {
   'loopx.goal.autoContinueReadOnlyHint': '只读权限不支持自动续跑',
   'loopx.goal.autoContinueMediaHint': '含图片或视频的首条消息走本机单轮启动',
   'loopx.goal.autoContinueUnavailableHint': '当前输入或设置暂不支持自动续跑',
+  'loopx.goal.launchLoading': '正在加载执行能力，请稍后再试。',
   'loopx.goal.singleTurnChip': '仅单轮',
   'loopx.goal.restoreAutoContinue': '已关闭自动续跑，点击恢复默认自动续跑',
   'loopx.original.askReadOnly': '只读提问',

@@ -3846,6 +3846,7 @@ export const ja: Messages = {
   'loopx.goal.autoContinueReadOnlyHint': '読み取り専用では自動継続を利用できません',
   'loopx.goal.autoContinueMediaHint': 'メディア添付時はローカル会話として開始します',
   'loopx.goal.autoContinueUnavailableHint': '現在の入力では自動継続を利用できません',
+  'loopx.goal.launchLoading': '実行機能を読み込み中です。少し待ってからお試しください。',
   'loopx.goal.singleTurnChip': '単発のみ',
   'loopx.goal.restoreAutoContinue': '自動継続はオフです。クリックして自動継続に戻します。',
   'loopx.original.askReadOnly': '読み取り専用で質問',

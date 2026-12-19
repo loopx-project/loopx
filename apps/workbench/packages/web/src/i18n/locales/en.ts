@@ -3850,6 +3850,7 @@ export const en: Messages = {
   'loopx.goal.autoContinueReadOnlyHint': 'Auto-continue is unavailable in read-only mode',
   'loopx.goal.autoContinueMediaHint': 'Media attachments launch in a local conversation',
   'loopx.goal.autoContinueUnavailableHint': 'Auto-continue is unavailable for the current draft',
+  'loopx.goal.launchLoading': 'Loading execution capabilities. Try again in a moment.',
   'loopx.goal.singleTurnChip': 'Single turn',
   'loopx.goal.restoreAutoContinue': 'Auto-continue is off. Click to restore auto-continue.',
   'loopx.original.askReadOnly': 'Ask read-only',
