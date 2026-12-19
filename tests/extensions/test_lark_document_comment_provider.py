@@ -494,10 +494,12 @@ def test_lark_provider_rejects_non_ascii_comment_timestamp(
         provider.page_reader(_connector(), None, 100)
 
 
+@pytest.mark.parametrize("scenario", ["direct", "late_duplicate", "resume_duplicate", "changed_id", "legacy_duplicate", "legacy_direct"])
 def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
-    tmp_path: Path,
+    tmp_path: Path, scenario: str,
 ) -> None:
     call_order: list[str] = []
+    marker = {}
     created_reply_text = "Accepted after durable writeback."
 
     def runner(args, _cwd, _timeout):
@@ -534,6 +536,9 @@ def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
             assert payload["content"]["elements"][0]["text_run"]["text"] == (
                 created_reply_text
             )
+            if scenario not in {"direct", "legacy_direct"}:
+                marker.update(json.loads(payload["extra"]))
+                raise ConnectionResetError
             return _completed(
                 {
                     "ok": True,
@@ -546,7 +551,19 @@ def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
             and command[command.index("file.comment.replys") + 1] == "list"
         ):
             call_order.append("provider_readback")
-            return _completed(_reply_page(created_reply_text))
+            page = _reply_page(created_reply_text, extra=marker)
+            reads = call_order.count("provider_readback")
+            if (scenario in {"resume_duplicate", "legacy_duplicate"} and reads == 2) or (
+                scenario == "legacy_direct" and reads == 1
+            ):
+                return _completed({"ok": False}, returncode=1)
+            if reads >= 2 and marker:
+                items = page["data"]["items"]
+                if scenario == "changed_id":
+                    items[0]["reply_id"] = "second"
+                else:
+                    items.append({**items[0], "reply_id": "second"})
+            return _completed(page)
         raise AssertionError(f"unexpected lark-cli call: {command}")
 
     reply_store = tmp_path / "reply-receipts.json"
@@ -585,7 +602,7 @@ def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
     )["items"][0]
     assert event["addressed"] is False
     call_order.append("durable_effect")
-    settlement = reply_and_settle_document_comment_event(
+    params = dict(
         project=str(tmp_path),
         registration=registration,
         permission_guidance=guidance,
@@ -598,10 +615,44 @@ def test_lark_document_comment_callsite_runs_read_effect_reply_readback_ack(
             "status": "committed",
         },
         reply_text=created_reply_text,
-        response_writer=provider.response_writer,
         execute=True,
     )
+    if scenario.startswith("legacy_"):
+        with pytest.raises(LarkDocumentCommentProviderError):
+            reply_and_settle_document_comment_event(**params, response_writer=provider.response_writer)
+        data = json.loads(reply_store.read_text())
+        entry = next(iter(data["entries"].values()))
+        assert entry["status"] == "pending_readback"
+        assert entry.pop("recovered") == (scenario == "legacy_duplicate")
+        reply_store.write_text(json.dumps(data))
+        client = LarkCliDocumentCommentProvider(target=_target(), reply_store=reply_store, runner=runner)
+        duplicate = scenario == "legacy_duplicate"
+        if duplicate:
+            with pytest.raises(LarkDocumentCommentProviderError):
+                reply_and_settle_document_comment_event(**params, response_writer=client.response_writer)
+        else:
+            result = reply_and_settle_document_comment_event(**params, response_writer=client.response_writer)
+            assert result["status"] == "acknowledged"
+        assert inspect_external_connector_inbox(
+            project=tmp_path, binding=registration["connector"],
+        )["pending_count"] == int(duplicate)
+        assert call_order.count("provider_reply") == 1
+        return
+    if scenario not in {"direct", "legacy_direct"}:
+        for _ in range(2):
+            client = LarkCliDocumentCommentProvider(target=_target(), reply_store=reply_store, runner=runner)
+            with pytest.raises(LarkDocumentCommentProviderError):
+                reply_and_settle_document_comment_event(**params, response_writer=client.response_writer)
+            assert inspect_external_connector_inbox(
+                project=tmp_path, binding=registration["connector"],
+            )["pending_count"] == 1
+            receipt = next(iter(json.loads(reply_store.read_text())["entries"].values()))
+            assert receipt["status"] == "pending_readback"
+        assert call_order.count("provider_reply") == 1
+        assert call_order.count("provider_readback") == 3
+        return
 
+    settlement = reply_and_settle_document_comment_event(**params, response_writer=provider.response_writer)
     assert settlement["status"] == "acknowledged"
     assert settlement["response_readback_verified"] is True
     assert call_order == [
@@ -748,3 +799,58 @@ def test_lark_provider_rejects_unconfigured_address_inference(tmp_path: Path) ->
         assert error.code == "connector_address_filter_unsupported"
     else:
         raise AssertionError("unsupported address inference must fail closed")
+
+
+@pytest.mark.parametrize(
+    "outcome", ["lost", "no_id", "missing", "duplicate", "mismatch", "unavailable", "wrong_key", "cursor_missing"]
+)
+def test_uncertain_comment_create_reconciles_without_resending(tmp_path: Path, outcome: str) -> None:
+    key = "sha256:" + "b" * 64
+    store = tmp_path / "replies.json"
+    calls = []
+
+    def runner(args, _cwd, _timeout):
+        if "+list-comments" in args:
+            return _completed(_comment_page())
+        action = args[args.index("file.comment.replys") + 1]
+        calls.append(action)
+        if action == "create":
+            assert json.loads(store.read_text())["entries"][key]["status"] == "creating"
+            if outcome == "lost":
+                raise ConnectionResetError
+            if outcome == "no_id":
+                return _completed({"ok": True, "data": {}})
+            return {"returncode": 1, "stderr": ""}
+        assert action == "list"
+        if outcome == "unavailable":
+            return _completed({"ok": False}, returncode=1)
+        page = _reply_page(
+            "different" if outcome == "mismatch" else "Confirmed.",
+            extra={"loopx_idempotency_key": key},
+        )
+        if outcome == "wrong_key":
+            page["data"]["items"][0]["extra"] = {}
+        if outcome == "cursor_missing":
+            page["data"]["has_more"] = True
+        if outcome == "missing":
+            page["data"]["items"] = []
+        if outcome == "duplicate":
+            if "--page-token" in args:
+                page["data"]["items"][0]["reply_id"] = "second"
+            else:
+                page["data"].update(has_more=True, page_token="next")
+        return _completed(page)
+
+    def client():
+        return LarkCliDocumentCommentProvider(target=_target(), reply_store=store, runner=runner)
+
+    event = client().page_reader(_connector(), None, 1)["events"][0]
+    for _ in range(2):
+        if outcome in {"lost", "no_id"}:
+            assert client().response_writer(_connector(), event, "Confirmed.", key)["readback_verified"]
+        else:
+            with pytest.raises(LarkDocumentCommentProviderError):
+                client().response_writer(_connector(), event, "Confirmed.", key)
+            assert json.loads(store.read_text())["entries"][key]["status"] == "creating"
+    assert calls[:2] == ["create", "list"]
+    assert calls.count("create") == 1

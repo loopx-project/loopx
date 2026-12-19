@@ -1,4 +1,4 @@
-"""CLI transport for the optional Workbench's TypeScript lifecycle owner."""
+"""CLI transport for the LoopX Workbench TypeScript lifecycle owner."""
 from __future__ import annotations
 
 import argparse
@@ -8,8 +8,22 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ..command_invocation import pin_cli_path
 from ..control_plane.runtime.node_probe import NODE_BIN_ENV_VAR, node_typescript_flags, probe_node
 from ..paths import global_registry_path
+
+
+def workbench_cli_is_available(*, standalone_core: bool | None = None) -> bool:
+    """Return True when the active installation exposes the `loopx workbench` CLI."""
+    if standalone_core is None:
+        from ..cli_runtime import _standalone_core
+
+        standalone_core = _standalone_core()
+    if not standalone_core:
+        return True
+    from ..python_install_owner import split_cli_compatibility_ready
+
+    return split_cli_compatibility_ready()
 
 
 def _workdir_path(value: str) -> str:
@@ -19,7 +33,7 @@ def _workdir_path(value: str) -> str:
 
 
 def register_workbench_command(subparsers, add_format) -> None:
-    parser = subparsers.add_parser("workbench", help="Start, inspect or stop the optional LoopX Workbench.")
+    parser = subparsers.add_parser("workbench", help="Start, inspect or stop the LoopX Workbench.")
     actions = parser.add_subparsers(dest="workbench_action", required=True)
     for action in ("start", "status", "stop"):
         child = actions.add_parser(action)
@@ -65,11 +79,16 @@ def handle_workbench_command(args, *, print_payload, output_format, explicit_reg
     else:
         root = Path(__file__).resolve().parents[2]
         selected = getattr(args, "workbench_registry", None) or explicit_registry
-        runtime_root = getattr(args, "runtime_root", None)
+        raw_runtime_root = getattr(args, "runtime_root", None)
+        runtime_root = (
+            pin_cli_path(raw_runtime_root)
+            if isinstance(raw_runtime_root, str) and raw_runtime_root.strip()
+            else None
+        )
         global_registry = None
         if args.workbench_action == "start":
             if runtime_root or str(selected) == "@host-global":
-                global_registry = global_registry_path(Path(runtime_root).expanduser() if runtime_root else None)
+                global_registry = global_registry_path(Path(runtime_root) if runtime_root else None)
             elif not selected:
                 try:
                     global_registry = global_registry_path(None)
@@ -84,6 +103,7 @@ def handle_workbench_command(args, *, print_payload, output_format, explicit_reg
             "defaultRegistry": str(global_registry) if global_registry else None,
             "discoveryCwd": str(Path.cwd()) if args.workbench_action == "start" else None,
             "registry": str(Path(registry).expanduser().resolve()) if registry else None,
+            "runtimeRoot": runtime_root,
             "workdirs": getattr(args, "workdir", None) or [],
             "appDir": getattr(args, "workbench_dir", None),
             "envFile": getattr(args, "env_file", None),

@@ -169,8 +169,12 @@ def _write_fixture(
         GOAL_ID,
         "--agent-id",
         AGENT_ID,
-        "--runtime-profile",
-        "ark_managed_agent_goal",
+        "--host-surface",
+        "generic_cli",
+        "--scheduler-owner",
+        "goal_runtime",
+        "--execution-mode",
+        "interactive",
     ]
 
 

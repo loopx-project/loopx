@@ -37,6 +37,10 @@ export function isSubagentRefreshTool(tool: unknown): boolean {
   return typeof tool === 'string' && SUBAGENT_REFRESH_TOOLS.has(tool);
 }
 
+export function isAsyncSubagentHost(agent: string): boolean {
+  return agent === 'agy' || agent.startsWith('agy:') || agent === 'codex' || agent.startsWith('codex:');
+}
+
 export function sanitizeSubagentLabel(value: unknown, limit: number): string | undefined {
   if (typeof value !== 'string' || !Number.isFinite(limit) || limit <= 0) return undefined;
   const text = value.trim().replace(/\s+/g, ' ');

@@ -212,7 +212,7 @@ test("ownership transfers keep declaration and review attribution in the require
       ok: true, interaction_contract: {agent_channel: {work_context}}}});
   };
   const legacy = plan(outcome);
-  assert.equal(legacy.deferred.length, 3);
+  assert.equal((legacy.deferred as unknown[]).length, 3);
   for (const reviewer of ["prior-owner", outcome.owner_agent_id, "another:reviewer"]) {
     assert.deepEqual(plan(transferred("prior-owner", reviewer)), legacy);
   }
@@ -252,10 +252,10 @@ test("selected Todo append proofs require an exact current-source prefix", () =>
     "content", "todo", "note"];
   const address = "/interaction_contract/agent_channel/work_context/sources/0/content/todo/note";
   const section = (value: string, consumed?: string, append?: {pointer: string; prefix_bytes: number},
-      source = "provider") => contextReadSectionDigests({context: context(value, source),
+      source = "provider"): string | undefined => contextReadSectionDigests({context: context(value, source),
     ...(consumed === undefined ? {} : {consumed_pointers: {[address]: consumed}}),
     ...(append === undefined ? {} : {observed_text_append: append})},
-    consumed === undefined ? [path] : [])[address];
+    consumed === undefined ? [path] : [])[address] as string | undefined;
 
   const original = section(note)!;
   assert.match(original, /^\d+:[a-f0-9]{64}$/);
@@ -424,7 +424,7 @@ test("exact repeated Todo rows preserve membership without collapsing distinct e
     interaction_contract: {agent_channel: {work_context: {sources: [pendingSource]},
       required_reads: [{source: "goal_acceptance", reason: FULL_OUTCOME_READ_GUIDANCE}]}}}});
   assert.deepEqual(pendingPlan.deferred, []);
-  assert.deepEqual(pendingPlan.instructions.map(row => row.path), [["context_reference_instruction"]]);
+  assert.deepEqual((pendingPlan.instructions as {path: unknown}[]).map(row => row.path), [["context_reference_instruction"]]);
   for (const unknown of [{...row, new_obligation: "Keep inline."}, {...row, schema_version: "future"},
     {...row, resume_monitor_generation: 2 ** 60}, {...row, resume_monitor_generation: 1.25}]) {
     const view = {ok: true, agent_todo_summary: {...summary, first_open_items: [unknown], backlog_items: [unknown]}};
@@ -1283,7 +1283,7 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
     agent_id: "agent-a",
     effective_action: "unsettled_host_turn_recovery",
     normal_delivery_allowed: false,
-    selected_todo: {todo_id: "todo-active", required_capabilities: []},
+    selected_todo: {todo_id: "todo-active", required_capabilities: [] as string[]},
     planning_horizon: {
       core_goal: {
         acceptance_contract: {
@@ -1383,8 +1383,9 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
 
   // Small manager agenda (< 2048 B) stays inline.
   const smallPayload = structuredClone(payload);
-  smallPayload.interaction_contract.agent_channel.work_context.sources[0].content.unfinished_delegations.items = [largeItems[0]];
-  smallPayload.interaction_contract.agent_channel.work_context.sources[0].content.unfinished_delegations.incoming_count = 1;
+  const smallUnfinished = (smallPayload.interaction_contract.agent_channel.work_context.sources[0].content as typeof managerSource.content).unfinished_delegations;
+  smallUnfinished.items = [largeItems[0]];
+  smallUnfinished.incoming_count = 1;
   const smallPlan = progressiveContextPlan({payload: smallPayload, surface: "quota_packet"});
   const smallDeferred = (smallPlan.deferred as {path: (string | number)[]}[]).map(
     entry => "/" + entry.path.map(k => String(k)).join("/"),

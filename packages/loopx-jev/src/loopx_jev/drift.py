@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 import re
 
-from loopx.capabilities.progress_review.receipt import (
+from ._review import (
     PROGRESS_REVIEW_PENDING_REASON,
     PROGRESS_REVIEW_RECEIPT_SCHEMA_VERSION,
     PROGRESS_REVIEW_SIGNAL_RULE_VERSION,
@@ -175,9 +175,9 @@ def invalidate_baseline(root: Path) -> None:
 def _require_criterion_run(basis, goal_id, run, paths):
     # The core decoder owns this identity rule for both capture and receipt use.
     if basis.get("criterion_binding", {}).get("origin") == "goal_acceptance":
-        from loopx.control_plane.effect_runtime import effect_runtime_result, EffectRuntimeRejected
+        from ._review import EffectRuntimeRejected, validate_evidence_scope
         try:
-            effect_runtime_result("progress_review.evidence_scope", {
+            validate_evidence_scope({
                 "goal_id": goal_id, "run": run,
                 "scope": {"criterion_binding": basis["criterion_binding"],
                           "coverage": "declared_file_net_change", "files": paths},

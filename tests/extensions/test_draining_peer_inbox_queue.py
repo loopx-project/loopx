@@ -128,8 +128,8 @@ def _setup_enrolled_session(
         goal_instance_id=identity["goal_instance_id"],
         managed_agent_id=agent_id,
         managed_workspace_path=str(project.resolve()),
-        agent_id="ark-managed-agent" if adapter_kind == "ark_managed_agent" else "codex",
-        executor_endpoint_id="ark-managed-agent" if adapter_kind == "ark_managed_agent" else "codex",
+        agent_id="pi" if adapter_kind == "oar_runtime" else "codex",
+        executor_endpoint_id="pi" if adapter_kind == "oar_runtime" else "codex",
         adapter_kind=adapter_kind,
         upstream_thread_id="sesn-drain-peer-1",
         upstream_mode="default",
@@ -158,7 +158,7 @@ def _setup_enrolled_session(
         loopx_execution=True,
         loopx_request={
             "operation": "native_turn",
-            "host": "ark-managed-agent" if adapter_kind == "ark_managed_agent" else "codex",
+            "host": "oar" if adapter_kind == "oar_runtime" else "codex",
             "actor": {
                 "schema_version": "loopx_managed_session_actor_v0",
                 "goal_id": goal_id,
@@ -180,7 +180,7 @@ def _setup_enrolled_session(
         expected_statuses={"queued", "starting", "running"},
         status="running",
         started_at=started_at,
-        upstream_turn_id="arkma:sesn-drain-peer-1:evt-u-1",
+        upstream_turn_id="oar:sesn-drain-peer-1:evt-u-1",
     )
     session = store.load_session(sid)
     assert session is not None
@@ -189,17 +189,28 @@ def _setup_enrolled_session(
     return project, runtime_root, registry_path, store, session, turn, str(inbox_cfg)
 
 
-def test_successor_worker_queues_ark_ma_mention_while_draining_peer_holds_session_owner(
+class _QueueOnlyAdapter:
+    def capabilities(self) -> dict[str, bool]:
+        return {"steering": False}
+
+    def close_session(self) -> None:
+        return None
+
+    def detach_for_shutdown(self) -> None:
+        return None
+
+
+def test_successor_worker_queues_oar_mention_while_draining_peer_holds_session_owner(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When a retiring generation holds QueueClaimGate for an Ark MA session, successor still queues @mentions."""
+    """When a retiring generation holds QueueClaimGate for an OAR session, successor still queues @mentions."""
     project, runtime_root, registry_path, store, session, _turn, inbox_cfg = _setup_enrolled_session(
         tmp_path,
         monkeypatch,
-        adapter_kind="ark_managed_agent",
-        goal_id="goal-drain-ark",
-        agent_id="worker-ark",
+        adapter_kind="oar_runtime",
+        goal_id="goal-drain-oar",
+        agent_id="worker-oar",
     )
     sid = session["session_id"]
     now_ms = int(time.time() * 1000) - 500
@@ -252,6 +263,7 @@ def test_successor_worker_queues_ark_ma_mention_while_draining_peer_holds_sessio
         codex_bin="codex",
     )
     successor.queue_claims = successor_gate
+    successor.adapters[sid] = _QueueOnlyAdapter()
     resume_calls: list[str] = []
     monkeypatch.setattr(
         successor,
@@ -357,9 +369,9 @@ def test_successor_worker_rejects_enqueue_when_paused_mid_processing_feedback(
     project, runtime_root, registry_path, store, session, _turn, inbox_cfg = _setup_enrolled_session(
         tmp_path,
         monkeypatch,
-        adapter_kind="ark_managed_agent",
+        adapter_kind="oar_runtime",
         goal_id="goal-drain-pause-race",
-        agent_id="worker-ark-race",
+        agent_id="worker-oar-race",
     )
     sid = session["session_id"]
     now_ms = int(time.time() * 1000) - 500
@@ -416,6 +428,7 @@ def test_successor_worker_rejects_enqueue_when_paused_mid_processing_feedback(
         codex_bin="codex",
     )
     successor.queue_claims = successor_gate
+    successor.adapters[sid] = _QueueOnlyAdapter()
 
     pause_result: dict[str, Any] = {}
 
@@ -425,7 +438,7 @@ def test_successor_worker_rejects_enqueue_when_paused_mid_processing_feedback(
         try:
             res = ManagedSessionTurn(pauser).configure_continuation(
                 sid,
-                agent_id="worker-ark-race",
+                agent_id="worker-oar-race",
                 continue_goal=False,
             )
             pause_result["res"] = res
@@ -470,9 +483,9 @@ def test_successor_worker_idempotent_rescan_with_real_queue_thread(
     project, runtime_root, registry_path, store, session, _turn, inbox_cfg = _setup_enrolled_session(
         tmp_path,
         monkeypatch,
-        adapter_kind="ark_managed_agent",
+        adapter_kind="oar_runtime",
         goal_id="goal-drain-real-q",
-        agent_id="worker-ark-real-q",
+        agent_id="worker-oar-real-q",
     )
     sid = session["session_id"]
     now_ms = int(time.time() * 1000) - 500
@@ -515,6 +528,7 @@ def test_successor_worker_idempotent_rescan_with_real_queue_thread(
         codex_bin="codex",
     )
     successor.queue_claims = successor_gate
+    successor.adapters[sid] = _QueueOnlyAdapter()
     try:
         with retiring_gate.session(store.root, sid) as held:
             assert held is True

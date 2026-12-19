@@ -39,7 +39,7 @@ async function fixture(t: {after: (f: () => Promise<void>) => void}) {
     expected_shadow_provider_revision: "fixture-revision"});
   return root;
 }
-async function plan(root: string, target: "file" | "sqlite", name = target) {
+async function plan(root: string, target: "file" | "sqlite", name: string = target) {
   const path = join(root, `${name}-plan.json`);
   const result = await manage(request(root, {action: "plan-migration", provider: target, plan: path}));
   assert.equal(result.status, "planned", JSON.stringify(result));

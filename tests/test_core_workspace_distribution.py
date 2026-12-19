@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -93,7 +94,19 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert "loopx/chat_action_store.py" in core_zip.namelist()
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
         assert {
+            "loopx/capabilities/native_chat/codex_task_fold.py",
+            "loopx/capabilities/native_chat/managed_goal_continuation.py",
             "loopx/capabilities/native_chat/managed_inbox_read.py",
+            "loopx/capabilities/native_chat/managed_session_poll.py",
+            "loopx/capabilities/native_chat/managed_worktree.py",
+            "loopx/capabilities/native_chat/model_settings_api.py",
+            "loopx/capabilities/native_chat/queue_api.py",
+            "loopx/capabilities/native_chat/report_failure_proof.py",
+            "loopx/capabilities/native_chat/session_queue.py",
+            "loopx/capabilities/native_chat/steward_monitor_pump.py",
+            "loopx/capabilities/native_chat/transports.py",
+            "loopx/capabilities/native_chat/turn_feedback.py",
+            "loopx/capabilities/native_chat/turn_release.py",
             "loopx/capabilities/native_chat/steward_turn.py",
             "loopx/capabilities/native_chat/steward_turn_common.py",
             "loopx/capabilities/native_chat/steward_turn_context.py",
@@ -103,9 +116,23 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
             "loopx/capabilities/native_chat/steward_monitor.py",
             "loopx/capabilities/native_chat/steward_reports.py",
             "loopx/capabilities/native_chat/session_calendar_tasks.py",
+            "loopx/attached_session.py",
+            "loopx/attached_session_api.py",
+            "loopx/cli_commands/worker_bridge.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
+            "loopx/presentation/codex_attached_api.py",
+            "loopx/presentation/configuration_api.py",
+            "loopx/presentation/explore_results_api.py",
+            "loopx/presentation/goal_amendment_api.py",
+            "loopx/presentation/goal_direction_api.py",
+            "loopx/presentation/request_control_api.py",
             "loopx/extensions/lark/steward_reports.py",
         } <= set(workspace_zip.namelist())
+        assert {
+            "loopx/capabilities/native_chat/machine_defaults.py",
+            "loopx/capabilities/native_chat/github_pr_evidence.py",
+            "loopx/capabilities/native_chat/queued_admission.py",
+        } <= set(core_zip.namelist())
         assert "loopx/cli.py" not in workspace_zip.namelist()
         assert "loopx/control_plane/turn_driver/executor.py" in core_zip.namelist()
         assert "loopx/control_plane/collaboration/inbox_turn_start.py" in core_zip.namelist()
@@ -390,10 +417,39 @@ assert u.find_spec("loopx.cli") is None
 with contextlib.redirect_stdout(io.StringIO()):
     assert main(["--help"]) == 0
     assert main(["commands", "--format", "json"]) == 0
+from loopx.cli_runtime import inspect_workspace_distribution
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+# A stale Core file cannot stand in for an adapter omitted by Workspace.
+record = next(path.locate() for path in owner.files if path.name == "RECORD")
+original = record.read_bytes()
+try:
+    record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
+                                if not line.startswith(b"loopx/presentation/configuration_api.py,")))
+    partial = inspect_workspace_distribution(builtin_cli_present=False)
+    assert not partial["ready"] and "loopx.presentation.configuration_api" in partial["unowned_modules"]
+finally:
+    record.write_bytes(original)
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+assert "loopx.presentation.configuration_api" not in sys.modules
 assert "loopx.chat" not in sys.modules
 assert "loopx.chat_server" not in sys.modules
 assert "loopx.chat_store" not in sys.modules
 assert "loopx.dashboard_launcher" not in sys.modules
+# A stale Core file must not mask an incomplete Workspace RECORD.
+from loopx.cli_runtime import inspect_workspace_distribution
+record = next(entry.locate() for entry in owner.files if entry.name == "RECORD")
+module = "loopx.capabilities.native_chat.managed_goal_continuation"
+prefix = (module.replace(".", "/") + ".py,").encode()
+original = record.read_bytes()
+try:
+    record.write_bytes(b"".join(line for line in original.splitlines(keepends=True)
+                                if not line.startswith(prefix)))
+    partial = inspect_workspace_distribution(builtin_cli_present=False)
+    assert not partial["ready"] and module in partial["unowned_modules"]
+finally:
+    record.write_bytes(original)
+assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
+assert module not in sys.modules
 analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),
@@ -406,7 +462,7 @@ print(json.dumps({
     combined = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
     assert combined["package_fingerprint"] != before["package_fingerprint"]
     help_text = _run(core_python, ["--help"], workspace).stdout
-    assert "loopx dashboard" in help_text
+    assert "loopx chat" in help_text and "loopx dashboard" not in help_text
     endpoint_help = _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
     assert "chat-endpoint" in endpoint_help
 
@@ -419,7 +475,7 @@ print(json.dumps({
         backup = target.with_name(target.name + suffix)
         target.rename(backup)
         try:
-            assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+            assert "loopx chat" not in _run(core_python, ["--help"], workspace).stdout
             commands_payload = json.loads(_run(core_python, ["commands", "--format", "json"], workspace).stdout)
             listed_names = {
                 match[1]
@@ -440,7 +496,7 @@ print(json.dumps({
         finally:
             backup.rename(target)
         assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == combined
-        assert "loopx dashboard" in _run(core_python, ["--help"], workspace).stdout
+        assert "loopx chat" in _run(core_python, ["--help"], workspace).stdout
         assert "chat-endpoint" in _run(core_python, ["chat-endpoint", "--help"], workspace).stdout
         assert "dashboard" in _run(core_python, ["dashboard", "--help"], workspace).stdout
     native_spend = _python_json(core_python, workspace, f"""
@@ -484,10 +540,28 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
             assert Path(status["runtime_root"]).resolve() == expected_runtime.resolve()
             assert status["goal_count"] == goal_count
 
+    deprecated_dashboard = json.loads(
+        _run(core_python, [*route, "dashboard", "--format", "json"], workspace, expected=1).stdout
+    )
+    assert deprecated_dashboard["deprecated"] is True
+    assert deprecated_dashboard["workbench_cli_available"] is False
+    recommended_tokens = shlex.split(deprecated_dashboard["recommended_command"])
+    if os.name == "nt" and recommended_tokens[:1] == ["&"]:
+        recommended_tokens = recommended_tokens[1:]
+    assert Path(recommended_tokens[0]).resolve() == Path(core_python).resolve()
+    assert recommended_tokens[1:4] == ["-I", "-m", "loopx.entrypoint"]
+    assert [recommended_tokens[4], recommended_tokens[6], *recommended_tokens[8:]] == [
+        "--registry",
+        "--runtime-root",
+        "chat",
+    ]
+    assert Path(recommended_tokens[5]).resolve() == registry.resolve()
+    assert Path(recommended_tokens[7]).resolve() == runtime.resolve()
+
     observed = []
     for command in ("dashboard", "chat"):
         log = tmp_path / f"{command}.log"
-        argv = [*route, command, *options]
+        argv = [*route, command, *(["--legacy"] if command == "dashboard" else []), *options]
         if command == "chat":
             argv.append("--no-private-reactions")
         with _running_workspace(core_python, workspace, argv, log, port) as identity:
@@ -526,7 +600,7 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
         assert manager_view(view, expected=1)["error"] == "workspace_unavailable"
 
     assert _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY) == before
-    assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+    assert "loopx chat" not in _run(core_python, ["--help"], workspace).stdout
     _run(core_python, ["dashboard"], workspace, expected=2)
     absent = _run(core_python, ["serve-status"], workspace, expected=2)
     assert "install the matching loopx-workspace wheel" in absent.stderr

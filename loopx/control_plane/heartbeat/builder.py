@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from ...agent_registry import load_goal_from_registry, normalize_registered_agents
-from ...ark_managed_agent_host import build_ark_managed_agent_host_contract
 from ...execution_profile import (
     FINE_GRAINED_TURN_RULE,
     TURN_GRANULARITY_FINE,
@@ -45,7 +44,6 @@ from .budget import (
 from .host import (
     resolve_heartbeat_capture_root,
     resolve_exact_heartbeat_turn_identity,
-    uses_ark_managed_agent_goal_host,
     uses_native_goal_host_loop,
 )
 from .rules import (
@@ -57,7 +55,6 @@ from .rules import (
 from .task_body import (
     FINE_GRAINED_TURN_RULE_POINTER,
     bind_exact_turn_settlement_task_body,
-    render_ark_managed_agent_goal_task_body,
     render_brief_heartbeat_task_body,
     render_compact_heartbeat_task_body,
     render_heartbeat_task_body,
@@ -82,13 +79,11 @@ from ...project_prompt import (
 
 
 def _select_task_body_renderer(
-    *, traex_visible_goal: bool, ark_managed_agent_goal: bool, native_goal_host: bool,
+    *, traex_visible_goal: bool, native_goal_host: bool,
     thin: bool, brief: bool, compact: bool,
 ) -> Any:
     if traex_visible_goal:
         return render_traex_visible_goal_task_body
-    if ark_managed_agent_goal:
-        return render_ark_managed_agent_goal_task_body
     if native_goal_host:
         return render_visible_goal_task_body
     if thin:
@@ -105,9 +100,8 @@ def _reward_memory_rule_kwargs(
     full: bool,
     reward_memory_enabled: bool,
     native_goal_host: bool,
-    ark_managed_agent_goal: bool,
 ) -> dict[str, str]:
-    if native_goal_host or ark_managed_agent_goal:
+    if native_goal_host:
         return {}
     if not reward_memory_enabled:
         return {"reward_memory_rule": ""}
@@ -281,7 +275,6 @@ def _finalize_heartbeat_task_body(
     turn_instance_id: str | None,
     fine_grained: bool,
     native_goal_host: bool,
-    ark_managed_agent_goal: bool,
     traex_visible_goal: bool,
     custom_inputs: tuple[str, ...],
 ) -> str:
@@ -292,9 +285,7 @@ def _finalize_heartbeat_task_body(
         task_body = f"{task_body}\n\n{fine_rule}"
     if native_goal_host and len(task_body) > NATIVE_GOAL_HOST_MAX_CHARS:
         host_limit = (
-            "Ark Managed Agent goal prompt"
-            if ark_managed_agent_goal
-            else "visible TraeX /goal task body"
+            "visible TraeX /goal task body"
             if traex_visible_goal
             else "visible Codex /goal task body"
         )
@@ -364,10 +355,6 @@ def build_heartbeat_prompt(
         runtime_profile=runtime_profile,
         scheduler_execution_context=scheduler_execution_context,
     ) or traex_visible_goal
-    ark_managed_agent_goal = uses_ark_managed_agent_goal_host(
-        runtime_profile=runtime_profile,
-        scheduler_execution_context=scheduler_execution_context,
-    )
     effective_resolved_active_state = resolved_active_state or active_state
     active_state_text = str(active_state.expanduser()) if active_state else "the registry-declared active state"
     if active_state:
@@ -507,7 +494,7 @@ def build_heartbeat_prompt(
     )
     cli_preflight = render_cli_preflight(cli_bin=cli_bin)
     task_body_renderer = _select_task_body_renderer(
-        traex_visible_goal=traex_visible_goal, ark_managed_agent_goal=ark_managed_agent_goal,
+        traex_visible_goal=traex_visible_goal,
         native_goal_host=native_goal_host, thin=thin, brief=brief, compact=compact,
     )
     agent_scope_instruction, body_options = _task_body_options(
@@ -521,7 +508,6 @@ def build_heartbeat_prompt(
         full=full,
         reward_memory_enabled=reward_memory_enabled,
         native_goal_host=native_goal_host,
-        ark_managed_agent_goal=ark_managed_agent_goal,
     )
     task_body = task_body_renderer(
         goal_id=goal_id,
@@ -551,7 +537,6 @@ def build_heartbeat_prompt(
         turn_instance_id=normalized_turn_instance_id,
         fine_grained=fine_grained,
         native_goal_host=native_goal_host,
-        ark_managed_agent_goal=ark_managed_agent_goal,
         traex_visible_goal=traex_visible_goal,
         custom_inputs=_overflow_custom_inputs(normalized_agent_scopes, material_queue_rule, permission_rule),
     )
@@ -581,7 +566,6 @@ def build_heartbeat_prompt(
         **({"visible_goal_host": visible_goal_host} if visible_goal_host else {}),
         **({"initial_runtime_capability_projection": initial_runtime_capability_projection}
            if initial_runtime_capability_projection else {}),
-        **({"host_contract": build_ark_managed_agent_host_contract()} if ark_managed_agent_goal else {}),
         **{key: commands[key] for key in (
             "expanded_prompt_command", "compact_prompt_command", "brief_prompt_command", "thin_prompt_command",
             "pr_review_pre_quota_command", "quota_guard_command", "quota_spend_command",
