@@ -18,7 +18,7 @@
     "abort_on_plateau": false,
     "max_consecutive_scorer_crashes": 3,
     "preserve_recoverable_state_on_fault": true,
-    "process_hang_seconds": 1800,
+    "process_hang_seconds": null,
     "stale_blocker_coma_turns": 5
   },
   "one_click_capture_requests": {
@@ -41,7 +41,7 @@
           "abort_on_plateau": false,
           "max_consecutive_scorer_crashes": 3,
           "preserve_recoverable_state_on_fault": true,
-          "process_hang_seconds": 1800,
+          "process_hang_seconds": null,
           "stale_blocker_coma_turns": 5
         },
         "purpose": "12h stepped entity bench-ckpt capture for ABBA ablation",
@@ -74,7 +74,7 @@
           "abort_on_plateau": false,
           "max_consecutive_scorer_crashes": 3,
           "preserve_recoverable_state_on_fault": true,
-          "process_hang_seconds": 1800,
+          "process_hang_seconds": null,
           "stale_blocker_coma_turns": 5
         },
         "purpose": "12h stepped entity bench-ckpt capture for ABBA ablation",
@@ -107,7 +107,7 @@
           "abort_on_plateau": false,
           "max_consecutive_scorer_crashes": 3,
           "preserve_recoverable_state_on_fault": true,
-          "process_hang_seconds": 1800,
+          "process_hang_seconds": null,
           "stale_blocker_coma_turns": 5
         },
         "purpose": "12h stepped entity bench-ckpt capture for ABBA ablation",

@@ -15,7 +15,14 @@ from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
 from loopx.entrypoint import main
 from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-steward-turn-host-runtime"):
+        yield
 
 
 # Canonical stopped activation; the retired ``status: stopped`` field is now a
@@ -28,7 +35,6 @@ steward = steward_fixture
 
 def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validator=True,
                     validation_argv=None, legacy_command=None, candidate=None):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     sid, managed = original(steward)
     storage(steward[1], provider)
     binding = steward[4]
@@ -1098,7 +1104,6 @@ def cli(runtime, *args):
 
 
 def prepare(steward, provider, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)

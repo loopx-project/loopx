@@ -18,6 +18,14 @@ from loopx.capabilities.native_chat.external_conversations import ChatExternalCo
 from loopx.extensions.lark.conversation_identity import identity_ref, lark_private_source, observe_lark_conversation_identity
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 from loopx.extensions.lark.private_delivery_discovery import PrivateDeliveryDiscovery
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "lark-private-conversations-runtime"):
+        yield
 
 
 

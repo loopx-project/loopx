@@ -450,6 +450,9 @@ def send_oar_codex_chat_turn(
 
     parts: list[str] = []
     display_filter = VisibleResponseStreamFilter(protected_paths=[session.work_dir])
+    from ..presentation.codex_activity import OarActivitySteps
+
+    activity_steps = OarActivitySteps(protected_paths=[session.work_dir])
     visible_delta_count = 0
 
     def emit_visible(chunk: str) -> None:
@@ -458,17 +461,31 @@ def send_oar_codex_chat_turn(
             visible_delta_count += 1
             on_event("answer.delta", {"text": chunk})
 
+    def emit_activity(items: list[tuple[str, dict[str, Any]]]) -> None:
+        if not on_event:
+            return
+        for phase_kind, step in items:
+            if phase_kind == "reasoning":
+                on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning", "step": step})
+            else:
+                on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool", "step": step})
+
     def handle_stream_event(event: Mapping[str, Any]) -> None:
         kind = str(event.get("kind") or "")
         if kind == "text_delta" and is_oar_root_event(event, session.thread_id):
+            emit_activity(activity_steps.consume(dict(event)))
             delta = event.get("text")
             if isinstance(delta, str) and delta:
                 parts.append(delta)
                 emit_visible(display_filter.feed(delta))
-        elif kind == "reasoning" and on_event:
-            on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning"})
-        elif kind == "tool_call_started" and on_event:
-            on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool"})
+        elif kind in {"reasoning", "tool_call_started", "tool_call_input", "tool_call_ended"}:
+            steps = activity_steps.consume(dict(event))
+            if steps:
+                emit_activity(steps)
+            elif kind == "reasoning" and on_event:
+                on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning"})
+            elif kind == "tool_call_started" and on_event:
+                on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool"})
         elif kind == "native_child_item" and on_native_item is not None:
             raw_item = event.get("item")
             if isinstance(raw_item, dict):
@@ -596,11 +613,13 @@ def send_oar_codex_chat_turn(
         )
 
     if run_kind != "ended" or outcome_kind != "completed":
+        emit_activity(activity_steps.finish_turn(completed=False))
         raise error_cls(
             "OAR Codex Chat did not confirm a completed turn.",
             error_code="protocol_error",
             gate=gate_fn("Codex Chat returned an unconfirmed turn result.", "Check the session before retrying."),
         )
+    emit_activity(activity_steps.finish_turn(completed=True))
 
     native_id = str(prompt_result.get("native_session_id") or "")
     if native_id:

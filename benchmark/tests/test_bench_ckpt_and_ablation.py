@@ -264,8 +264,9 @@ def test_abba_ablation_smoke_switches_compute_guard_and_fault_policy(tmp_path: P
     with pytest.raises(ValueError, match="forbids aborting on normal exploration plateaus"):
         FaultStopPolicy(abort_on_plateau=True)
     policy = FaultStopPolicy()
-    assert policy.evaluate_fault(idle_seconds=120, consecutive_scorer_crashes=0, consecutive_stale_blocker_turns=2) is None
-    assert policy.evaluate_fault(idle_seconds=1800) == "fault_process_hang"
+    assert policy.process_hang_seconds is None
+    assert policy.evaluate_fault(idle_seconds=86400, consecutive_scorer_crashes=0, consecutive_stale_blocker_turns=2) is None
+    assert FaultStopPolicy(process_hang_seconds=1800).evaluate_fault(idle_seconds=1800) == "fault_process_hang"
     assert policy.evaluate_fault(consecutive_scorer_crashes=3) == "fault_scorer_crash"
     assert policy.evaluate_fault(consecutive_stale_blocker_turns=5) == "fault_stale_blocker_coma"
 

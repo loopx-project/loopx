@@ -84,6 +84,7 @@ import {
   type StoredEvent,
   type TurnChannel,
 } from './events.js';
+import { keepsThreadActive } from './scheduler.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { subscribedSignal, urgencyOf, type WorkerSignal } from './store.js';
@@ -1993,8 +1994,8 @@ export class ThreadManager {
       if (thread.pinned || thread.unread || thread.status === 'running') continue;
       if (this.view(thread).waiting) continue;
       try {
-        await this.updateThread(thread.id, { archived: true });
-        archived++;
+        const updated = await this.updateThread(thread.id, { archived: true }, { sweepAt: now });
+        if (updated.archivedAt) archived++;
       } catch (error) {
         if (error instanceof HttpError && error.status === 409) continue;
         throw error;
@@ -2756,10 +2757,19 @@ export class ThreadManager {
       /** Short purpose tag for a forked sub-conversation. */
       forkTag?: string | null;
     },
-    /** For internal schedule archives only: the quiet turn must still own the conversation. */
-    archiveIfQuietTurnId?: string,
+    /** Internal conditional archives only. Manual archives have no guard. */
+    archiveIf?: { quietTurnId: string } | { sweepAt: Date },
   ): Promise<ThreadView> {
     const thread = this.getThread(id);
+    const canArchive = () => {
+      if (!archiveIf) return true;
+      const current = this.getThread(id);
+      if ('quietTurnId' in archiveIf) return this.canArchiveQuietTurn(current, archiveIf.quietTurnId);
+      if (current.archivedAt) throw new HttpError(409, 'thread already archived');
+      if (current.status === 'running') return false;
+      return current.doneAt !== null
+        || !this.store.enabledBoundSchedules(id).some(s => keepsThreadActive(s, archiveIf.sweepAt, this.adapters));
+    };
     const rememberChoice = updates.rememberModelChoice === true &&
       (updates.model !== undefined || updates.effort !== undefined || updates.speed !== undefined);
     if (rememberChoice && updates.model !== undefined) {
@@ -2823,7 +2833,7 @@ export class ThreadManager {
       patch.sectionId = updates.sectionId;
     }
     if (updates.archived !== undefined) {
-      if (updates.archived && archiveIfQuietTurnId && !this.canArchiveQuietTurn(this.getThread(id), archiveIfQuietTurnId)) return this.threadView(id);
+      if (updates.archived && !canArchive()) return this.threadView(id);
       if (updates.archived && this.running.has(id)) {
         throw new HttpError(409, 'stop the running turn before archiving this thread');
       }
@@ -2897,7 +2907,7 @@ export class ThreadManager {
       await this.applyLive(thread, 'speed', s => s.setSpeed?.(patch.speed as string | null) ?? Promise.resolve(false));
     }
     // Closing a session can yield. Recheck conditional archives immediately before the write.
-    if (updates.archived && archiveIfQuietTurnId && !this.canArchiveQuietTurn(this.getThread(id), archiveIfQuietTurnId)) return this.threadView(id);
+    if (updates.archived && !canArchive()) return this.threadView(id);
     this.store.updateThread(id, patch as any);
     if (rememberChoice) {
       const chosen = this.getThread(id);

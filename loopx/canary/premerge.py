@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,9 +32,29 @@ from .runner import (
 
 PREMERGE_GATE_SCHEMA_VERSION = "loopx_premerge_validation_gate_v0"
 PREMERGE_VALIDATION_SUMMARY_SCHEMA_VERSION = "premerge_validation_summary_v0"
+PREMERGE_VOLUME_BUDGET_SCHEMA_VERSION = "premerge_volume_budget_v0"
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 PREMERGE_TIERS = {"quick", "standard", "deep"}
+
+FAST_LANE_MAX_CHANGED_FILES = 10
+FAST_LANE_MAX_NET_ADDITIONS = 500
+FAST_LANE_MAX_DELETIONS = 300
+ARCHITECTURE_BLOAT_MIN_ADDITIONS = 1500
+ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO = 0.15
+
+CONTROL_PLANE_TS_TYPECHECK_TOKENS = (
+    "loopx/control_plane/",
+    "tests/control_plane_ts/",
+    "loopx/hosts/zcode_goal_mode/",
+    "loopx/capabilities/manager_context/discovery_projection.ts",
+    "examples/nokv-authority-store/",
+    "examples/coordination/",
+    "tsconfig.control-plane.json",
+)
+_PRODUCTION_CODE_SUFFIXES = frozenset({
+    ".py", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".rs", ".go",
+})
 
 # These paths need the existing exact-head visual/publication review. This is
 # local premerge coverage classification, not a public-boundary allowlist:
@@ -759,6 +781,196 @@ def _py_compile_check(
     )
 
 
+def _git_common_checkout_root(repo_root: Path) -> Path | None:
+    completed = subprocess.run(
+        ["git", "rev-parse", "--git-common-dir"], cwd=repo_root,
+        text=True, encoding="utf-8", errors="replace",
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+    )
+    raw = completed.stdout.strip() if completed.returncode == 0 else ""
+    common_git_dir = (repo_root / raw).resolve() if raw else None
+    if common_git_dir and common_git_dir.name == ".git" and common_git_dir.parent != repo_root.resolve():
+        return common_git_dir.parent
+    return None
+
+
+@contextmanager
+def _borrowed_worktree_node_modules(repo_root: Path, relative_dir: str = "") -> Iterator[None]:
+    target_dir = (repo_root / relative_dir) if relative_dir else repo_root
+    target_nm = target_dir / "node_modules"
+    if not target_dir.is_dir() or target_nm.exists() or target_nm.is_symlink():
+        yield
+        return
+    common_root = _git_common_checkout_root(repo_root)
+    source_nm = (((common_root / relative_dir) if relative_dir else common_root) / "node_modules") if common_root else None
+    created = False
+    if source_nm is not None and source_nm.is_dir():
+        try:
+            target_nm.symlink_to(source_nm, target_is_directory=True)
+            created = True
+        except OSError:
+            created = False
+    try:
+        yield
+    finally:
+        if created:
+            target_nm.unlink(missing_ok=True)
+
+
+def _needs_control_plane_typecheck(changed_files: list[str], *, repo_root: Path) -> bool:
+    if not (repo_root / "tsconfig.control-plane.json").is_file() or not (repo_root / "package.json").is_file():
+        return False
+    return any(
+        _norm_path(p) == "tsconfig.control-plane.json"
+        or (_path_matches(_norm_path(p), CONTROL_PLANE_TS_TYPECHECK_TOKENS) and _norm_path(p).endswith((".ts", ".mts", ".json")))
+        for p in changed_files
+    )
+
+
+def _touched_workbench_typecheck_packages(changed_files: list[str], *, repo_root: Path) -> list[str]:
+    seen: set[str] = set()
+    for raw_path in changed_files:
+        norm = _norm_path(raw_path)
+        parts = norm.split("/") if norm.startswith("apps/workbench/packages/") else []
+        if len(parts) < 4 or not parts[3] or parts[3] in seen:
+            continue
+        if not norm.endswith((".ts", ".tsx", ".mts", ".mjs", "tsconfig.json", "package.json")):
+            continue
+        pkg_json_path = repo_root / "apps" / "workbench" / "packages" / parts[3] / "package.json"
+        try:
+            pkg_meta = json.loads(pkg_json_path.read_text(encoding="utf-8")) if pkg_json_path.is_file() else {}
+        except (OSError, json.JSONDecodeError):
+            pkg_meta = {}
+        scripts = pkg_meta.get("scripts") if isinstance(pkg_meta, dict) else None
+        if isinstance(scripts, dict) and isinstance(scripts.get("typecheck"), str) and scripts["typecheck"].strip():
+            seen.add(parts[3])
+    return sorted(seen)
+
+
+def _typescript_typecheck_checks(
+    *, changed_files: list[str], execute: bool, timeout_seconds: float,
+    progress_callback: ProgressCallback | None = None, repo_root: Path = REPO_ROOT,
+) -> list[dict[str, object]]:
+    npm_bin = shutil.which("npm") or "npm"
+    specs: list[tuple[str, list[str], str, str]] = []
+    if _needs_control_plane_typecheck(changed_files, repo_root=repo_root):
+        specs.append((
+            "control_plane_typecheck", [npm_bin, "run", "typecheck:control-plane"],
+            "runs strict TypeScript typecheck when control-plane or TS test files change", "",
+        ))
+    for pkg in _touched_workbench_typecheck_packages(changed_files, repo_root=repo_root):
+        specs.append((
+            f"workbench_{pkg.replace('-', '_')}_typecheck",
+            [npm_bin, "--prefix", f"apps/workbench/packages/{pkg}", "run", "typecheck"],
+            f"runs Workbench {pkg} package typecheck when apps/workbench/packages/{pkg} changes",
+            "apps/workbench",
+        ))
+    checks: list[dict[str, object]] = []
+    for index, (check_id, argv, reason, nm_rel_dir) in enumerate(specs, start=1):
+        with _borrowed_worktree_node_modules(repo_root, nm_rel_dir):
+            check = _run_gate_check(
+                check_id=check_id, argv=argv, reason=reason, execute=execute,
+                timeout_seconds=timeout_seconds, progress_callback=progress_callback,
+                section="typescript_typecheck", check_index=index, check_count=len(specs), repo_root=repo_root,
+            )
+            check["display_argv"] = ["npm", *argv[1:]]
+            check["command"] = " ".join(["npm", *argv[1:]])
+            checks.append(check)
+    return checks
+
+
+def _is_production_code_path(path: str) -> bool:
+    norm = _norm_path(path)
+    lowered = norm.lower()
+    if not norm or Path(norm).suffix.lower() not in _PRODUCTION_CODE_SUFFIXES:
+        return False
+    if lowered.startswith(("tests/", "test/", "docs/", "examples/", "benchmark/tests/")):
+        return False
+    if any(seg in lowered for seg in ("/test/", "/tests/", "/__tests__/")):
+        return False
+    name = Path(lowered).name
+    return not (name.startswith("test_") or name.endswith(("_test.py", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".spec.mjs")))
+
+
+def compute_premerge_volume_budget(
+    changed_files: list[str], *, base_ref: str = "origin/main", repo_root: Path = REPO_ROOT,
+) -> dict[str, object]:
+    files = _dedupe(changed_files)
+    base = (base_ref or "origin/main").strip() or "origin/main"
+    redline_tokens = (
+        *CONTROL_PLANE_TOKENS, "loopx/contract.py", "loopx/authority.py",
+        "loopx/presentation/public_safety.py", "schema", "sqlite", "migration", "lease",
+    )
+    touches_redline = any(_path_matches(path, redline_tokens) for path in files)
+    measured, additions, deletions = False, 0, 0
+    added_production_files: list[str] = []
+    if files and (repo_root / ".git").exists():
+        allowed = {_norm_path(path) for path in files}
+        for diff_target in (f"{base}...HEAD", "HEAD"):
+            completed = subprocess.run(
+                ["git", "diff", "--numstat", diff_target, "--"], cwd=repo_root,
+                text=True, encoding="utf-8", errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            )
+            if completed.returncode != 0:
+                continue
+            measured, cur_add, cur_del = True, 0, 0
+            for line in completed.stdout.splitlines():
+                parts = line.split("\t", 2)
+                if len(parts) != 3:
+                    continue
+                raw_add, raw_del, raw_path = parts
+                norm_path = _norm_path(raw_path)
+                matched = any(t in norm_path for t in allowed) if " => " in norm_path else (norm_path in allowed)
+                if not matched:
+                    continue
+                cur_add += int(raw_add) if raw_add.isdigit() else 0
+                cur_del += int(raw_del) if raw_del.isdigit() else 0
+            additions, deletions = cur_add, cur_del
+            added_cmd = subprocess.run(
+                ["git", "diff", "--diff-filter=A", "--name-only", diff_target, "--"], cwd=repo_root,
+                text=True, encoding="utf-8", errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            )
+            if added_cmd.returncode == 0:
+                added_production_files = sorted(
+                    _norm_path(line) for line in added_cmd.stdout.splitlines()
+                    if _norm_path(line) in allowed and _is_production_code_path(line)
+                )
+            if additions > 0 or deletions > 0 or added_production_files:
+                break
+    net_additions = additions - deletions
+    del_add_ratio = round(deletions / additions, 4) if additions > 0 else 1.0
+    bloat_detected = bool(
+        measured and additions > ARCHITECTURE_BLOAT_MIN_ADDITIONS and del_add_ratio < ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO
+    )
+    reasons: list[str] = []
+    if len(files) > FAST_LANE_MAX_CHANGED_FILES:
+        reasons.append("exceeds_fast_lane_file_limit")
+    if measured and net_additions > FAST_LANE_MAX_NET_ADDITIONS:
+        reasons.append("exceeds_fast_lane_net_additions")
+    if measured and deletions > FAST_LANE_MAX_DELETIONS:
+        reasons.append("exceeds_fast_lane_deletions")
+    if touches_redline:
+        reasons.append("touches_redline_surface")
+    if bloat_detected:
+        reasons.append("architecture_bloat_pure_additive")
+    fast_lane_eligible = bool(
+        len(files) <= FAST_LANE_MAX_CHANGED_FILES
+        and (not measured or (net_additions <= FAST_LANE_MAX_NET_ADDITIONS and deletions <= FAST_LANE_MAX_DELETIONS))
+        and not touches_redline and not bloat_detected
+    )
+    return {
+        "schema_version": PREMERGE_VOLUME_BUDGET_SCHEMA_VERSION,
+        "measured": measured, "changed_file_count": len(files),
+        "additions": additions, "deletions": deletions, "net_additions": net_additions,
+        "del_add_ratio": del_add_ratio, "added_production_files": added_production_files,
+        "touches_redline_surface": touches_redline, "fast_lane_eligible": fast_lane_eligible,
+        "review_lane": "fast_lane" if fast_lane_eligible else "slow_lane",
+        "architecture_bloat_detected": bloat_detected, "reasons": reasons,
+    }
+
+
 def _gate_status(
     *,
     execute: bool,
@@ -1308,7 +1520,24 @@ def build_premerge_validation_gate(
     files = _dedupe(list(changed_files or []))
     if files:
         catalog_path = resolve_canary_catalog_path(catalog_path, repo_root=target_repo_root)
-    classification = classify_premerge_surfaces(files, repo_root=target_repo_root)
+    classification = dict(classify_premerge_surfaces(files, repo_root=target_repo_root))
+    volume_budget = compute_premerge_volume_budget(files, base_ref=base_ref, repo_root=target_repo_root)
+    effective_manual_holds = list(classification.get("manual_holds") or [])
+    if volume_budget["architecture_bloat_detected"] and not any(
+        isinstance(hold, dict) and hold.get("kind") == "architecture_volume_budget" for hold in effective_manual_holds
+    ):
+        effective_manual_holds.append({
+            "kind": "architecture_volume_budget",
+            "reason": (
+                f"Diff adds +{volume_budget['additions']}/-{volume_budget['deletions']} lines "
+                f"(del/add={float(volume_budget['del_add_ratio']):.2f} < {ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO:.2f} "
+                f"across {len(files)} files); split into <=500 net-line slices or converge into existing canonical "
+                "owners and obtain architectural review before merge."
+            ),
+        })
+    classification["manual_holds"] = effective_manual_holds
+    classification["review_lane"] = volume_budget["review_lane"]
+    classification["volume_budget"] = volume_budget
     limits = _tier_limits(tier)
     include_deep = bool(limits["deep"] if include_deep_checks is None else include_deep_checks)
     effective_parallel_jobs = (
@@ -1349,6 +1578,11 @@ def build_premerge_validation_gate(
     if py_compile is not None:
         direct_checks.append(py_compile)
 
+    direct_checks.extend(_typescript_typecheck_checks(
+        changed_files=files, execute=execute, timeout_seconds=timeout_seconds,
+        progress_callback=progress_callback, repo_root=target_repo_root,
+    ))
+
     module_colocation = _module_ceiling_colocation_check(
         changed_files=files,
         base_ref=base_ref,
@@ -1366,7 +1600,7 @@ def build_premerge_validation_gate(
         tier == "quick" and profile_limit == 0
     )
     cache_cleanup_failures: list[dict[str, object]] = []
-    with _run_scoped_node_compile_cache(
+    with _borrowed_worktree_node_modules(target_repo_root), _run_scoped_node_compile_cache(
         cache_cleanup_failures,
         enabled=execute and bool(files),
     ):
@@ -1544,6 +1778,7 @@ def build_premerge_validation_gate(
         "reused_check_count": validation_summary["reused_check_count"],
         "changed_files": files,
         "classification": classification,
+        "volume_budget": volume_budget,
         "direct_checks": direct_checks,
         "catalog_run": catalog_run,
         "risk_profile_run": risk_profile_run,
@@ -1641,6 +1876,7 @@ def render_premerge_validation_gate_markdown(payload: dict[str, Any]) -> str:
         f"- parallel_jobs: `{payload.get('parallel_jobs')}`",
         f"- reused_checks: `{payload.get('reused_check_count') or 0}`",
         f"- changed_files: `{classification.get('changed_file_count')}`",
+        f"- review_lane: `{classification.get('review_lane') or 'fast_lane'}`",
         f"- surfaces: `{', '.join(classification.get('surfaces') or [])}`",
         f"- risk_profiles: `{', '.join(classification.get('risk_profiles') or [])}`",
         f"- manual_holds: `{gate.get('manual_hold_count')}`",

@@ -1607,9 +1607,10 @@ def test_complete_result_evidence_applicability_uses_admitted_profile(_shared_co
                 assert normalize_codex_result(consumer_request, null_result) == null_result
             result = build_result(consumer_request, candidate)
             assert (result["classification"] == "missing_host_execution_evidence") is expected
-            for field in ("work_evidence", "validation_evidence"):
-                partial = build_result(consumer_request, {**candidate, field: ["fixture:checked"]})
-                assert (partial["classification"] == "missing_host_execution_evidence") is expected
+            with_work = build_result(consumer_request, {**candidate, "work_evidence": ["fixture:checked"]})
+            assert with_work["result_kind"] == "validated_progress"
+            only_validation = build_result(consumer_request, {**candidate, "validation_evidence": ["fixture:checked"]})
+            assert (only_validation["classification"] == "missing_host_execution_evidence") is expected
             completion = build_result(consumer_request, {"result_kind": "validated_completion"}, allow_completion=True)
             assert (completion["classification"] == "missing_host_execution_evidence") is expected
             assert build_result(consumer_request, {"result_kind": "wait"})["result_kind"] == "wait"

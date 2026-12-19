@@ -43,12 +43,16 @@ class _FakeOarClient:
         steer_error: OarHostError | None = None,
         block_prompt_until: threading.Event | None = None,
         prompt_started: threading.Event | None = None,
+        capabilities: dict[str, object] | None = None,
+        stream_events: list[dict[str, object]] | None = None,
     ) -> None:
         self.responses = list(responses or ["Ready."])
         self.steer_landed = steer_landed
         self.steer_error = steer_error
         self.block_prompt_until = block_prompt_until
         self.prompt_started = prompt_started
+        self.capabilities = capabilities
+        self.stream_events = list(stream_events or [])
         self.opens: list[dict[str, object]] = []
         self.prompts: list[dict[str, object]] = []
         self.steers: list[dict[str, object]] = []
@@ -67,7 +71,16 @@ class _FakeOarClient:
             "model": params.get("model") or "gemini-4-argon",
             "effort": params.get("effort") or "high",
         }
-        return {"session_key": key, "native_session_id": native_id, **self.selections[key]}
+        return {
+            "session_key": key,
+            "native_session_id": native_id,
+            **(
+                {"capabilities": dict(self.capabilities)}
+                if self.capabilities is not None
+                else {}
+            ),
+            **self.selections[key],
+        }
 
     def prompt_stream(
         self,
@@ -88,6 +101,8 @@ class _FakeOarClient:
         on_event({"kind": "turn_started", "sessionId": native_id, "agentPath": []})
         if self.prompt_started is not None:
             self.prompt_started.set()
+        for extra in self.stream_events:
+            on_event({**extra, "sessionId": extra.get("sessionId", native_id), "agentPath": extra.get("agentPath", [])})
         if self.block_prompt_until is not None:
             assert self.block_prompt_until.wait(timeout=10.0)
         text = self.responses.pop(0) if self.responses else "Done."
@@ -107,6 +122,7 @@ class _FakeOarClient:
         input_id: str | None = None,
         expected_turn_id: str | None = None,
         require_steer: bool = False,
+        images: list[dict[str, str]] | None = None,
     ) -> dict[str, object]:
         self.steers.append({
             "session_key": session_key,
@@ -114,6 +130,7 @@ class _FakeOarClient:
             "input_id": input_id,
             "expected_turn_id": expected_turn_id,
             "require_steer": require_steer,
+            **({"images": [dict(img) for img in images]} if images is not None else {}),
         })
         if self.steer_error is not None:
             raise self.steer_error
@@ -1773,3 +1790,87 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     recovered = json.loads(captures[0].read_text())
     assert recovered["turn_key"] == result["receipt"]["turn_key"]
     assert recovered["evidence"]["validation_evidence"] == [" ".join(s.split()) for s in overlong_validation]
+
+
+def test_oar_adapter_emits_structured_work_steps_and_supports_live_image_steering(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from loopx.chat.attachments import local_image_capabilities, supports_steering_images
+
+    prompt_started = threading.Event()
+    release_prompt = threading.Event()
+    client = _FakeOarClient(
+        capabilities={"images": True, "steer": True},
+        prompt_started=prompt_started,
+        block_prompt_until=release_prompt,
+        stream_events=[
+            {"kind": "reasoning", "content": {"kind": "text", "text": "internal thought"}},
+            {"kind": "tool_call_started", "callId": "tc-1", "tool": "run_command"},
+            {"kind": "tool_call_input", "callId": "tc-1", "input": {"CommandLine": "git status --short"}},
+            {"kind": "tool_call_ended", "callId": "tc-1", "result": "ok", "exitCode": 0},
+        ],
+    )
+    adapter = OarChatAdapter.start(
+        runtime_id="antigravity",
+        display_name="Antigravity CLI",
+        work_dir=tmp_path,
+        permission_mode="unrestricted_explicit",
+        oar_client=client,
+    )
+    session = {
+        "session_id": "sess-img-1",
+        "session_mode": "managed_runtime",
+        "managed_agent_id": "builder",
+        "agent_id": "agy-cli",
+        "adapter_kind": "oar_runtime",
+        "executor_endpoint_id": "agy-cli",
+    }
+    controller = SimpleNamespace(lock=threading.RLock(), adapters={"sess-img-1": adapter})
+    assert supports_steering_images(session, controller) is True
+    assert local_image_capabilities(session, controller) == {"steering_images": True, "input_images": True}
+
+    observed_events: list[tuple[str, dict[str, Any]]] = []
+    turn_ids: list[str] = []
+
+    def _run() -> None:
+        adapter.start_turn(
+            "Check worktree.",
+            lambda kind, payload: (
+                observed_events.append((kind, dict(payload))),
+                turn_ids.append(str(payload["upstream_turn_id"])) if kind == "turn.started" else None,
+            ),
+        )
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    try:
+        assert prompt_started.wait(timeout=5.0)
+        assert turn_ids
+        delivery = adapter.steer_turn(
+            "",
+            turn_ids[0],
+            "img-msg-1",
+            attachments=[{"name": "shot.png", "data_url": "data:image/png;base64,AQID"}],
+        )
+        assert delivery == {
+            "turn_id": turn_ids[0],
+            "landed": "steered",
+            "delivery_mode": "mid_turn_steer",
+        }
+        assert len(client.steers) == 1
+        assert client.steers[0]["require_steer"] is True
+        assert client.steers[0]["images"][0]["mediaType"] == "image/png"
+    finally:
+        release_prompt.set()
+        worker.join(timeout=5.0)
+        adapter.close_session()
+
+    steps = [
+        payload["step"]
+        for kind, payload in observed_events
+        if kind == "agent.phase" and isinstance(payload.get("step"), dict)
+    ]
+    cmd_steps = [step for step in steps if step.get("id") == "tc-1"]
+    assert [step["state"] for step in cmd_steps] == ["running", "running", "completed"]
+    assert cmd_steps[-1]["kind"] == "command"
+    assert cmd_steps[-1]["title"] == "git status --short"
+    assert cmd_steps[-1]["exit_code"] == 0

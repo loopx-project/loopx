@@ -171,7 +171,18 @@ function sameSteeringInput(message: string, images: unknown[], content: unknown[
 export function planChatSteeringReadback(input: JsonObject): JsonObject {
   const receipt = requireJsonObject(input.receipt, "steering receipt");
   const images = receipt.image_fingerprints === undefined ? [] : receipt.image_fingerprints;
-  if (!Array.isArray(images) || (images.length && input.session_adapter_kind !== "codex_app_server")) {
+  if (
+    !Array.isArray(images) ||
+    (images.length && !["codex_app_server", "oar_runtime"].includes(String(input.session_adapter_kind)))
+  ) {
+    return {action: "unresolved"};
+  }
+  if (
+    images.some(value => {
+      const row = requireJsonObject(value, "steering image");
+      return typeof row.sha256 !== "string" || !BARE_SHA256_PATTERN.test(row.sha256);
+    })
+  ) {
     return {action: "unresolved"};
   }
   const capture = receipt.native_steering;
@@ -204,7 +215,8 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
       receipt.status !== "pending" ||
       receipt.error_code != null ||
       expectedDeliveryMode == null ||
-      native.delivery_mode !== expectedDeliveryMode
+      native.delivery_mode !== expectedDeliveryMode ||
+      (images.length > 0 && native.landed !== "steered")
     ) {
       return {action: "unresolved"};
     }

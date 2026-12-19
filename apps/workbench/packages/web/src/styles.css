@@ -6489,6 +6489,37 @@ div.file-card:hover { background: var(--surface); }
   padding: 0;
 }
 
+.tool-btn.icon-only.composer-swap {
+  flex: none;
+  width: 28px;
+  min-height: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  font-size: 13px;
+}
+
+.tool-btn.icon-only.composer-swap[aria-pressed='true'] {
+  background: var(--hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.tool-btn.composer-secondary-send {
+  flex: none;
+  min-height: 30px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.tool-btn.composer-secondary-send:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .tool-btn.blocked {
   opacity: 0.4;
 }
@@ -11105,6 +11136,8 @@ div.file-card:hover { background: var(--surface); }
 @media (max-width: 640px) {
   .composer-bar { gap: 2px; }
   .composer-bar .send-btn { margin-left: 0; }
+  .composer-bar .composer-swap { width: 26px; min-height: 26px; height: 26px; font-size: 12px; }
+  .composer-bar .composer-secondary-send { min-height: 26px; height: 26px; padding: 0 6px; font-size: 12px; }
   .composer-bar > .pop:has(> .usage) { flex: none; }
   .composer-bar .usage { width: 32px; }
   .composer-bar .plan-pill { justify-content: center; width: 32px; padding: 0; }
@@ -11118,6 +11151,13 @@ div.file-card:hover { background: var(--surface); }
   .effort-thumb { width: 30px; height: 30px; }
   .effort-rail { inset-inline: 19px; }
   .effort-fill { width: calc(38px + (100% - 38px) * var(--effort-fraction, 0)); }
+}
+
+@media (max-width: 380px) {
+  .composer-bar .composer-swap,
+  .composer-bar .composer-secondary-send {
+    display: none;
+  }
 }
 
 /* A handover keeps its conversations independent, with one expandable sidebar entry. */
