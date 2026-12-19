@@ -41,6 +41,7 @@ import { VoiceService } from './voice-service.js';
 import { displayForDesktop, PersonalBrowser } from './personal-browser.js';
 import { WorkerReports } from './worker-reports.js';
 import { LarkEvents } from './channels/lark-events.js';
+import { readCoreLarkBridgeBotPeers } from './adapters/loopx/core-lark-peers.js';
 import { LoopxService } from './adapters/loopx/service.js';
 import { schedulePostListenWarmup, type PostListenWarmupHandle } from './startup-warmup.js';
 import { ProductLoopsService } from './product-loops.js';
@@ -171,7 +172,10 @@ async function main(): Promise<void> {
   // The push subscribes first, so it hears an event before the chat answers it, and stands back
   // for whatever turn the chat itself announces. Should the chat then fail to deliver, the push says it.
   const push = new PushService(store, manager, { chatRecipient: event => feishu.coveringRecipient(event) });
-  const feishu = new FeishuChat(store, manager, { onCarryFailed: event => push.coverFailed(event) });
+  const feishu = new FeishuChat(store, manager, {
+    onCarryFailed: event => push.coverFailed(event),
+    botPeers: () => readCoreLarkBridgeBotPeers(loopx.coreEndpoint),
+  });
   void feishu.configure();
   const personalPath = join(config.dataDir, 'personal', 'calli.sock');
   manager.personal.socket = personalPath;
@@ -254,7 +258,12 @@ async function main(): Promise<void> {
   // Catch-up runs need all thread-scoped sockets and runtime services to be ready.
   scheduler.start();
   manager.lark.start();
-  const larkEvents = new LarkEvents(manager.lark);
+  const larkEvents = new LarkEvents(manager.lark, {
+    botPeers: async () => [
+      ...(await readCoreLarkBridgeBotPeers(loopx.coreEndpoint)),
+      ...(await feishu.activeBotPeers()),
+    ],
+  });
   larkEvents.start();
   // Previews are served on a port of their own: the iframe needs an origin separate from the app
   // (see preview.ts). One port past the app's is the default; LOOPX_WORKBENCH_PREVIEW_PORT picks another.

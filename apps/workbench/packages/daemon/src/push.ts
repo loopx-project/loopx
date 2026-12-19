@@ -1,8 +1,8 @@
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { buildPushCard, digestColor, oneLine, redactEmails, type PushCardInput } from './feishu-card.js';
+import { isValidLarkProfile, runLarkCli } from '@loopx/lark';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
 import { LAST_BRIEF_KEY, type BriefKind, type PersonalBrief, type LastPersonalBrief } from './personal-brief.js';
 import { DEFAULT_QUIET_HOURS, KeyedCoalescer, isClock, isQuietAt, isTimeZone, quietEndsAt, tierOf, type CoalesceFlush, type QuietHours } from './push-coalescer.js';
@@ -13,6 +13,8 @@ export interface PushSettings {
   enabled: boolean;
   recipient: string;
   baseUrl: string;
+  /** Optional explicit `lark-cli --profile` name so pushes never drift when the terminal's default profile changes. */
+  profile?: string;
   waiting: boolean;
   failure: boolean;
   notice: boolean;
@@ -40,7 +42,7 @@ export interface HeldPush { key: string; at: string; kind: PushKind; threadId: s
 export type ChatRecipient = (event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }) => string | null;
 
 type Resolved = PushSettings & { coalesceEnabled: boolean; quietHours: QuietHours; cardEnabled: boolean };
-type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: string | null };
+type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: string | null; appId?: string | null; profile?: string | null };
 /** What one message may be sent as: the card where the CLI takes it, markdown after that or instead, and the bare line after Feishu refused the content. */
 interface Payload { key: string; markdown: string; bare: string; card: PushCardInput }
 /** One push waiting for the digest that will carry it: routine ones that crowded together, or what quiet hours kept back. */
@@ -186,6 +188,7 @@ export class PushService {
     return settings.recipient ? settings : { ...settings, recipient: (await this.identity()).recipient };
   }
   putSettings(input: Record<string, unknown>): PushSettings {
+    const prevProfile = this.settings().profile ?? '';
     const next = { ...this.settings() };
     for (const key of ['enabled', 'waiting', 'failure', 'notice', 'scheduled', 'coalesceEnabled', 'cardEnabled'] as const) {
       if (input[key] !== undefined) {
@@ -199,6 +202,13 @@ export class PushService {
         next[key] = input[key].trim();
       }
     }
+    if (input.profile !== undefined) {
+      if (typeof input.profile !== 'string' || input.profile.length > 64) throw new HttpError(400, 'profile must be a string');
+      const trimmed = input.profile.trim();
+      if (trimmed && !isValidLarkProfile(trimmed)) throw new HttpError(400, 'invalid Lark profile');
+      if (trimmed) next.profile = trimmed;
+      else delete next.profile;
+    }
     if (input.quietHours !== undefined) next.quietHours = quietHoursOf(input.quietHours, next.quietHours);
     if (next.recipient && !/^[\w-]+$/.test(next.recipient)) throw new HttpError(400, 'invalid recipient');
     if (next.baseUrl) {
@@ -207,39 +217,44 @@ export class PushService {
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new HttpError(400, 'LoopX address must be an HTTP(S) address without credentials, query or hash');
       next.baseUrl = url.href.replace(/\/$/, '');
     }
+    if ((next.profile ?? '') !== prevProfile) {
+      this.cardSupport = null;
+      this.signedInRecipient = '';
+    }
     this.store.saveHubSetting('push', next);
     void this.settle();
     // What was saved, as it is used: the parts it left out are filled in, the same as a read gives.
     return this.view();
   }
   private run(args: string[], input = ''): Promise<string> {
-    const env = { ...(this.options.env ?? process.env) };
-    const executable = this.options.executable ?? env.LOOPX_WORKBENCH_LARK_CLI ?? env.LOOCHAT_LARK_CLI ?? 'lark-cli';
-    for (const key of Object.keys(env)) if (key.startsWith('LOOPX_WORKBENCH_') || key.startsWith('LOOCHAT_')) delete env[key];
-    return new Promise((resolve, reject) => {
-      const child = execFile(executable, args, { env, timeout: this.options.timeoutMs ?? 15000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, signal: this.abort.signal }, (error, stdout, stderr) => {
-        // Never expose CLI output or the execFile error message: either may contain credentials.
-        // Feishu refusing a message's content is the one failure worth telling apart, and only its class leaves.
-        if (error) {
-          const refused = /230028|EMAIL_ADDRESS/.test(`${stdout}\n${stderr}`);
-          reject(new Error((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'cli_missing' : error.killed ? 'timeout' : refused ? 'content_rejected' : 'cli_failed'));
-        } else resolve(stdout);
-      });
-      child.stdin?.on('error', () => {});
-      child.stdin?.end(input);
+    return runLarkCli(args, {
+      executable: this.options.executable,
+      env: this.options.env,
+      profile: this.settings().profile,
+      input,
+      timeoutMs: this.options.timeoutMs ?? 15000,
+      killSignal: 'SIGKILL',
+      maxBuffer: 256 * 1024,
+      signal: this.abort.signal,
+      timeoutMessage: 'timeout',
+      sensitiveMessage: 'content_rejected',
     });
   }
   async identity(): Promise<Identity> {
+    const profile = this.settings().profile ?? null;
     try {
-      const value = JSON.parse(await this.run(['auth', 'status']));
+      const raw = JSON.parse(await this.run(['auth', 'status']));
+      if (raw && typeof raw === 'object' && raw.ok === false) throw new Error('cli_failed');
+      const value = raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
       const bot = value.identities?.bot;
       const user = value.identities?.user;
+      const appId = typeof value.appId === 'string' && value.appId.trim() ? value.appId.trim() : null;
       const botReady = bot?.available === true && bot?.verified !== false;
       this.signedInRecipient = user?.available === true && typeof user.openId === 'string' ? user.openId : '';
-      return { cli: true, botReady, recipient: this.signedInRecipient, reason: botReady ? null : 'bot_not_ready' };
+      return { cli: true, botReady, recipient: this.signedInRecipient, reason: botReady ? null : 'bot_not_ready', appId, profile };
     } catch (e) {
       const reason = e instanceof SyntaxError ? 'invalid_status' : (e as Error).message;
-      return { cli: reason !== 'cli_missing', botReady: false, recipient: '', reason };
+      return { cli: reason !== 'cli_missing', botReady: false, recipient: '', reason, appId: null, profile };
     }
   }
   /** Whether this lark-cli takes a card, asked of its help text and never of a real send. A no is asked again later: the CLI may be installed or updated. */
@@ -251,7 +266,10 @@ export class PushService {
     this.cardSupport = { at: now, ok };
     return ok;
   }
-  async status(summary = false) { return { ...await this.identity(), records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped }; }
+  async status(summary = false) {
+    const { appId: _appId, ...publicIdentity } = await this.identity();
+    return { ...publicIdentity, records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped };
+  }
 
   /** What quiet hours kept back, newest first. */
   listHeld(): { held: HeldPush[]; count: number } {
