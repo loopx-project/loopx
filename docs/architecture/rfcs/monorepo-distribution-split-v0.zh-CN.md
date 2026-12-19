@@ -4,7 +4,7 @@
 - **交付成熟度：** Partial。源码构建的 Core 与同版伴包支持已验证的本地旅程。M3 公开拆包发行仍待完成。
 - **作者 / 负责人：** LoopX maintainers
 - **创建：** 2026-09-26
-- **最近规范性修订：** 2026-12-11
+- **最近规范性修订：** 2026-12-19
 - **实现基线：** 发行盘点 `2f3d13ae9`；运行时装配审计 `9cae3b28939f72fa4aadab5cfe49e19bcbdab372`
 - **相关契约：** [TypeScript 控制面迁移 v0](typescript-control-plane-migration-v0.zh-CN.md)、[Extensions 参考](../../reference/extensions.md)、[Capability 目录](../../../loopx/capabilities/README.md)、[总体路线图 v0](loopx-overall-roadmap-v0.zh-CN.md)（S2、S8、S12）、[import 边界测试](../../../tests/architecture/test_control_plane_import_boundaries.py)
 - **跟踪 issue：** [#5072](https://github.com/loopx-project/loopx/issues/5072)
@@ -512,6 +512,30 @@ minimal 包含持久 shell、图像读取与 compaction。SDK minimal 还提供�
 
 ## 7. 安全、隐私与兼容
 
+R1 的 Codex 直连恢复默认关闭。首次派发和显式使用 `--resume-turn-key`、
+`--retry-failed-turn` 时须提供相同的可信只读 `--host-recovery-command-json`
+命令前缀和独立的 `--validation-command-json`。发送提示前，Core 保存原生 Session
+和私有派发记录。核验命令的末尾参数是 Turn 键，标准输入为含 `turn_key`、
+`attempt`、`nonce`、`native_session_sha256` 的 JSON。只有独立确认执行已停止且
+没有产生任何副作用（包括外部副作用）时，才可返回
+`{"dispatch_sha256":"<原始标准输入的 SHA-256>","host_stopped":true,"effects_absent":true}`。
+无法确认时应拒绝，Session 存在本身不能证明这两点。重试仍需正常准入与验收。
+新 Turn 省略核验命令即可关闭此路径。
+
+受保护的派发在发送提示前写入 Todo 对应的私有定位记录，指向原 Turn 日志。
+即使新 Turn 省略核验命令，也不能绕过同一 Todo 仍在执行的 Turn 或保留派发记录的失败
+Turn。结果校验失败时，宿主仍可能已经执行了操作，须用原 Turn 键核对。工具此前已写入
+产物或残留子进程在中断后写入时，保留原 Turn 待核对。拒绝重试不会自动验收
+Todo 或扣减额度。此保护仅覆盖已建立定位记录的新派发。
+
+原派发已产生完整结果时，使用 `--resume-turn-key`，无需请求再次执行。
+同一可信核验命令可返回原派发摘要、`host_stopped: true`、`effects_absent: false`
+和 `candidate`。候选结果必须是原 Turn 的 `validated_completion`，包含工作与验收
+证据。原生 Session 必须匹配。Core 先检查结果合同并执行独立验收，通过后按顺序
+写入结果与验收检查点，随后沿原路径完成 Todo 和额度结算，不再调用模型。
+只有部分副作用、证据不足或验收失败时，即使请求重试，原尝试仍保持未决。
+核验命令须覆盖所有相关副作用。
+
 普通 C1 组装和重放沿用 Explore 的共享指引及精确上下文引用。图和规划关闭时，
 空读取在加载图投影前返回既有的关闭状态。有范围的 Explore 读取在图可用且 Goal
 启用评估时加载 Yardstick。设置、证据身份和恢复继续由当前 Goal 与 Explore 负责。
@@ -600,16 +624,16 @@ Turn key 恢复。Todo 回读为 done，宿主调用和额度结算各一次，�
 
 | Id / 声明 | 测试或证据 | 必须得到的结果 | 边界 |
 | --- | --- | --- | --- |
-| V1 / 按需加载 | 两种预设下对 import、help、列表、未知命令、所选路由做导入/进程/网络追踪 | 只加载声明过的依赖闭包；无可选激活 | 不证明执行性能 |
+| V1 / 按需加载 | 两种预设下对 import、help、列表、未知命令、所选路由做导入/进程/网络追踪 | 只加载声明过的依赖闭包；无可选激活。在新进程中列举能力时读取元数据，未选用的可选能力执行模块保持未加载 | 不证明执行性能 |
 | V2 / authority 一致性 | 对要求、过期 claim、停止、预算、重放、结算做刻画与负例测试 | 两种预设具有相同合法/非法迁移，只结算一次 | Minimal 不得绕过 authority |
-| V3 / CLI 兼容 | 受支持命令的差分语料，含 fallback、Node/provider 缺失 | Parsing、输出契约、exit code 稳定，失败可操作 | 明确列出未迁移路由 |
+| V3 / CLI 兼容 | 受支持命令的差分语料，含 fallback、Node/provider 缺失 | 解析、输出契约和退出码稳定，失败时给出下一步。用该安装环境的解析器核对受影响的每条已列出命令，包括 provider 已就绪的情况 | 明确列出未迁移路由 |
 | V4 / managed minimal | 一个真实 managed 任务、注入中断、重启、证据验证与结果回读 | 身份相同，effect 已核对；不重复派发已确认工作或结算；恢复成本有记录，已验收结果可获取 | 初期一个合格宿主即可；纯 mock 执行不够 |
 | V5 / 上下文连续性 | 首次上下文、无变化续行、来源修订、compaction、ACK 丢失 | 必需上下文完整或明确恢复；拒绝过期上下文 | 单独测 token 减少 |
 | V6 / standard 旅程 | 原始 App/IM 请求、纠正/暂停、继续、完成与返回 | 一个执行 owner；已验收结果和成本可见；目的地不静默改变 | 每个前端/provider 分别合格 |
 | V7 / 研究与 peers | 有用首个结果后的证据性改善；owner 恢复后的 peer 结果返回与采纳 | 新成果或有理由的决策修订，并有可归属证据 | 更多时间、peer 或文字本身不能通过 |
 | V8 / benchmark 保真 | 固定的匹配实验、native/passive/governed 边界、记忆隔离、完整成本账本 | 原生语义完整；C0–C4 证据遵守研究/诊断 owner | 本 RFC 不声称分数或因果收益 |
 | V9 / 物理副作用 | 模拟器/故障注入，再做显式授权的 provider 专属 live 验证 | 核对丢失 ACK；在保证范围内防重复动作；独立确认设备停止 | 不承诺通用 exactly-once 或紧急停止 |
-| V10 / 开销 | 指定环境中重复、成对测量冷进程与热路径 | 报告 median/p95、RSS、模块数、文件 I/O、Node 启动/IPC、字节与模型 token；持久性无退化 | R0 确定数字预算；CLI 基线无须付费任务运行 |
+| V10 / 开销 | 指定环境中重复、成对测量冷进程与热路径 | 报告 median/p95、RSS、模块数、文件 I/O、Node 启动/IPC、字节与模型 token；持久性无退化 | R0 确定数字预算；CLI 基线无须付费任务运行。涉及已迁移的投影时，按[事务调用次数](typescript-control-plane-migration-v0.zh-CN.md#5-兑现阶段-pr-合同)核对 |
 
 本地开发候选目标为 p95：import 低于 50 ms、顶层 help 低于 100 ms、所选命令 help 低于 200 ms。
 它们是 D6 的建议，不是已验证结果或跨机器 CI 阈值。
@@ -729,7 +753,7 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
 1. **Turn 前置 pilot CLI。** [#8884](https://github.com/loopx-project/loopx/pull/8884) 已退役被替代的试验命令。
    首次使用流程仍调用 `codex-cli-bootstrap-message`。
 2. **顶层 Chat 与宿主模块。** M1/M2 按 I3 一并迁移剩余调用方。在同一 PR 中按计入预算的模块净减少数
-   调低[当前预算](../../../tests/architecture/top_level_module_budget.json)。声称发行物变小时，须单独度量实装 wheel。
+   调低[当前预算](../../../tests/architecture/top_level_module_budget.json)。声称发行物变小时，须单独度量实装 wheel。按当前主干的调用方处理迁移。如果主干已退役某个宿主，迁移仍在使用的调用方，并确保 wheel 不再包含该宿主的适配器。
 3. **示例与 smoke 退役。** [#8883](https://github.com/loopx-project/loopx/pull/8883) 已删除无用示例，
    [#9073](https://github.com/loopx-project/loopx/pull/9073) 已退役重复检查。删除剩余 smoke 前先查明调用方，
    并按[保留规则](../../development/good-smokes.md)保住对实际行为的独立检查。

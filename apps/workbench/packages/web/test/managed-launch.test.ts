@@ -234,7 +234,8 @@ test('a manual turn does not repair a rejected continuation request', async ctx 
   assert.equal('if_session_updated_at' in h.posts[2].body, false);
   assert.match(text(h.turn(1)), /Reading pages/);
   assert.match(text(h.turn(1)), /Reviewing links/);
-  assert.ok(h.ui.root.findByProps({ 'data-original-composer-mode': 'steer' }));
+  assert.ok(h.ui.root.findByProps({ 'data-original-composer-mode': 'queue' }));
+  assert.ok(h.ui.root.findByProps({ 'data-original-composer-steer': 'true' }));
   h.refused();
   await h.complete();
   assert.equal(h.ui.root.findAllByProps({ 'data-live-turn': 'run-1' }).length, 0);

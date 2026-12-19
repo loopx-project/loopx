@@ -692,6 +692,30 @@ def check_review_result(
         body_text, body["verdict"],
     ):
         errors.append("review_body:missing_author_owned_fallback_title")
+    if (
+        matches[0].get("author_owned") is True
+        and verdict == "APPROVE"
+        and matches[0].get("fresh_audit_requested") is not True
+    ):
+        approved_families = matches[0].get("author_exact_head_approved_families")
+        if isinstance(approved_families, list) and approved_families:
+            from .model_coverage import _model_family, published_review_model
+
+            parsed_model = published_review_model(body_text)
+            declared_family = (
+                parsed_model[0]
+                if parsed_model is not None
+                else (
+                    _model_family(
+                        declaration.get("declared_model"),
+                        declaration.get("declared_provider"),
+                    )
+                    if isinstance(declaration, Mapping)
+                    else None
+                )
+            ) or "unattributed"
+            if declared_family in approved_families:
+                errors.append("duplicate_author_exact_head_self_review")
     if verdict not in {"APPROVE", "REQUEST_CHANGES"}:
         errors.append("unsupported_verdict")
     if verdict == "APPROVE" and blockers:

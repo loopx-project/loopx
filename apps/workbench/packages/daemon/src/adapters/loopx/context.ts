@@ -15,7 +15,7 @@ export interface GoalContextOptions {
 }
 
 const PERMISSION_TEXT: Record<LoopxBinding['permission'], string> = {
-  full_access: '完全访问（无沙盒）：可以在工作区外读写并执行命令。操作仍须符合用户授权。',
+  full_access: '完全访问（无沙箱）：可以在工作区外读写并执行命令。操作仍须符合用户授权。',
   read_only: '只读：可以读取项目和 Goal 状态，不能写任何文件，也不要尝试执行会改动环境的命令。',
   workspace_auto: '工作区内自动：只改 Goal 的项目目录，不要写目录之外的任何东西。',
 };

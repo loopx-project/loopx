@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from contextlib import AbstractContextManager, nullcontext
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,7 +25,6 @@ from ..goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
 )
-from ..goals.goal_vision import normalize_goal_vision_packet
 from . import subagent_execution_topology as subagent
 from .command_validation import (
     TaskValidator,
@@ -64,10 +64,14 @@ from .host_process_transport import (
     run_generic_cli_host as _run_host,
     serialize_generic_cli_host_input as serialize_generic_cli_host_input,
 )
-from .host_recovery import GenericHostRecoveryDescriptor, prepare_host_invocation, record_host_dispatch, recover_host_candidate
+from .host_recovery import (
+    GenericHostRecoveryDescriptor, check_pending_codex_dispatch, prepare_host_invocation,
+    assess_host_recovery, record_host_dispatch,
+)
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
+    REQUIRED_HOST_RESULT_EVIDENCE_FIELDS as REQUIRED_HOST_RESULT_EVIDENCE_FIELDS,
     TurnHostReplayRequest,
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
@@ -82,6 +86,7 @@ from .host_binding import (
 from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
+    chat_agent_error_host_observation,
     classify_host_runner_exception,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
@@ -100,7 +105,6 @@ from .recovery import (
     CLI_START_REPLAY_GUIDANCE,
     CliStartReplay,
     accept_recovered_host_result,
-    assess_locked_turn_recovery,
     build_turn_recovery_audit,
     host_attempt_requirements,
     host_result_contract_retry_remediation,
@@ -108,9 +112,14 @@ from .recovery import (
     require_turn_recovery_continuation,
 )
 from .replan_successor import (
+    HOST_AGENT_VISION_JSON_MAX_CHARS as HOST_AGENT_VISION_JSON_MAX_CHARS,
+    HOST_PATH_DELTA_MODES as HOST_PATH_DELTA_MODES,
     HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS as HOST_REPLAN_SUCCESSOR_JSON_MAX_CHARS,
+    bounded_public_evidence as _bounded_public_evidence,
     bounded_public_text as _bounded_public_text,
     has_nonempty_replan_successor,
+    normalize_host_path_delta as _normalize_host_path_delta,
+    normalize_optional_validation_evidence as _normalize_optional_validation_evidence,
     parse_host_replan_successor,
     validate_autonomous_replan_host_contract,
 )
@@ -151,9 +160,7 @@ __all__ = [
 
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
-HOST_AGENT_VISION_JSON_MAX_CHARS = 3_200
 HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS = 2_400
-HOST_PATH_DELTA_MODES = {"", "unchanged", "material_replan"}
 HOST_RESULT_TEXT_LIMITS = (
     ("classification", 120),
     ("recommended_action", 1_200),
@@ -203,10 +210,10 @@ JournalPersist = Callable[[Mapping[str, Any]], None]
 class LaunchFinalizingHostRunner:
     """A built-in Host that can finalize its request inside its launch guard."""
 
-    run: Callable[[Mapping[str, Any], HostRequestFinalizer | None], dict[str, Any]]
+    run: Callable[[Mapping[str, Any], HostRequestFinalizer | None, Callable[[str], None] | None], dict[str, Any]]
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        return self.run(request, None)
+        return self.run(request, None, None)
 
 
 @dataclass(frozen=True)
@@ -280,166 +287,6 @@ def _prepare_host_dispatch(
     if isinstance(runner, JournaledRoleHostRunner) and runner.prepare is not None:
         runner.prepare(request)
     return capture, request, None
-
-
-def _bounded_public_evidence(
-    result: Mapping[str, Any],
-    field: str,
-    *,
-    required: bool,
-    errors: list[str],
-) -> list[str] | None:
-    max_items, max_item_chars, max_total_chars = HOST_RESULT_EVIDENCE_LIMITS[field]
-    raw = result.get(field)
-    if raw is None:
-        if required:
-            errors.append(
-                f"{field} is required for a material host result carrying "
-                "execution_profile"
-            )
-        return None
-    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
-        errors.append(f"{field} must be an array of strings")
-        return None
-    evidence = [item.strip() for item in raw]
-    if not evidence or any(not item for item in evidence):
-        errors.append(f"{field} must contain 1-{max_items} non-empty strings")
-        return None
-    if len(evidence) > max_items:
-        errors.append(f"{field} must contain at most {max_items} items")
-        return None
-    if any(len(item) > max_item_chars for item in evidence):
-        errors.append(
-            f"{field} items must contain at most {max_item_chars} characters"
-        )
-        return None
-    if sum(len(item) for item in evidence) > max_total_chars:
-        errors.append(
-            f"{field} must contain at most {max_total_chars} characters total"
-        )
-        return None
-    for index, item in enumerate(evidence):
-        try:
-            validate_public_safe_text(f"host_result.{field}[{index}]", item)
-        except ValueError as exc:
-            errors.append(str(exc))
-            return None
-    return evidence
-
-
-def _normalize_host_path_delta(
-    plan: Mapping[str, Any],
-    result: Mapping[str, Any],
-    *,
-    unchanged_reason: str,
-    errors: list[str],
-    from_journal: bool = False,
-    allow_stop_outcome: bool = False,
-) -> tuple[str, dict[str, Any] | None]:
-    raw_path_delta_mode = result.get("path_delta_mode")
-    path_delta_mode = ""
-    if raw_path_delta_mode is None and "path_delta_mode" in result:
-        errors.append("path_delta_mode must be a string")
-    elif raw_path_delta_mode is not None and not isinstance(raw_path_delta_mode, str):
-        path_delta_mode = ""
-        errors.append("path_delta_mode must be a string")
-    else:
-        path_delta_mode = str(raw_path_delta_mode or "").strip()
-    raw_agent_vision = result.get("agent_vision_json")
-    if raw_agent_vision is None:
-        agent_vision_json = ""
-        if "agent_vision_json" in result:
-            errors.append("agent_vision_json must be a JSON string")
-    elif isinstance(raw_agent_vision, str):
-        agent_vision_json = raw_agent_vision.strip()
-    else:
-        agent_vision_json = ""
-        errors.append("agent_vision_json must be a JSON string")
-
-    # Older generic hosts only supplied an unchanged reason. Keep that
-    # contract valid while making new hosts classify material path changes.
-    if not path_delta_mode:
-        path_delta_mode = "material_replan" if agent_vision_json else "unchanged"
-    if path_delta_mode not in HOST_PATH_DELTA_MODES - {""}:
-        errors.append("path_delta_mode must be unchanged or material_replan")
-
-    agent_vision: dict[str, Any] | None = None
-    submitted_path_delta = None
-    if from_journal and "agent_vision" in result:
-        # Keep one decoded packet for Goal fields and capability attachments.
-        # Revalidate Goal semantics through their owner; capability owners
-        # validate their existing inline payloads before durable writeback.
-        try:
-            if "agent_vision_json" in result:
-                raise ValueError("cached vision cannot carry both packet forms")
-            packet = result["agent_vision"]
-            if not isinstance(packet, dict):
-                raise TypeError("cached agent_vision must be a JSON object")
-            submitted_path_delta = packet.get("path_delta")
-            lineage = turn_host_lineage(plan)
-            goal_vision = normalize_goal_vision_packet(
-                packet, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"] or None,
-            )
-            agent_vision = goal_vision
-            if "explore_result" in packet:
-                agent_vision = {**goal_vision, "explore_result": packet["explore_result"]}
-        except (TypeError, ValueError, RuntimeError) as exc:
-            errors.append(f"invalid cached agent_vision: {exc}")
-    elif agent_vision_json:
-        if len(agent_vision_json) > HOST_AGENT_VISION_JSON_MAX_CHARS:
-            errors.append(
-                "agent_vision_json exceeds "
-                f"{HOST_AGENT_VISION_JSON_MAX_CHARS} characters"
-            )
-        else:
-            try:
-                packet = json.loads(agent_vision_json)
-                if not isinstance(packet, dict):
-                    raise TypeError("agent_vision_json must decode to a JSON object")
-                submitted_path_delta = packet.get("path_delta")
-                lineage = turn_host_lineage(plan)
-                goal_vision = normalize_goal_vision_packet(
-                    packet, goal_id=lineage["goal_id"], agent_id=lineage["agent_id"] or None,
-                )
-                agent_vision = goal_vision
-                if "explore_result" in packet:
-                    agent_vision = {**goal_vision, "explore_result": packet["explore_result"]}
-            except (json.JSONDecodeError, TypeError, ValueError, RuntimeError) as exc:
-                errors.append(f"invalid agent_vision_json: {exc}")
-
-    # The mode and outcome can disagree even when other vision fields fail
-    # normalization. Report that inconsistency in the same rejection.
-    path_delta = agent_vision.get("path_delta") if agent_vision is not None else submitted_path_delta
-    if path_delta_mode == "material_replan":
-        if agent_vision is None:
-            errors.append(
-                "material_replan requires agent_vision_json with goal_path_delta_v0"
-            )
-        elif not isinstance(path_delta, dict):
-            errors.append(
-                "material_replan agent_vision_json requires goal_path_delta_v0"
-            )
-        if isinstance(path_delta, dict) and path_delta.get("outcome") != (
-            "stop" if allow_stop_outcome else "replan"
-        ):
-            errors.append(
-                "material_replan goal_path_delta_v0 outcome must be "
-                + ("stop" if allow_stop_outcome else "replan")
-            )
-        if unchanged_reason:
-            errors.append("material_replan cannot also declare vision_unchanged_reason")
-    elif path_delta_mode == "unchanged":
-        if isinstance(path_delta, dict) and path_delta.get("outcome") not in ("continue", "no_change"):
-            errors.append("unchanged goal_path_delta_v0 outcome must be continue or no_change")
-        if agent_vision is not None:
-            if not isinstance(path_delta, dict):
-                errors.append("unchanged agent_vision_json requires goal_path_delta_v0")
-            if unchanged_reason:
-                errors.append("fresh agent_vision cannot also declare vision_unchanged_reason")
-        elif not agent_vision_json and not unchanged_reason:
-            errors.append("unchanged path_delta_mode requires vision_unchanged_reason")
-
-    return path_delta_mode, agent_vision
 
 
 def validate_loopx_turn_host_result(
@@ -536,7 +383,7 @@ def validate_loopx_turn_host_result(
             transaction, result, kind=kind, from_journal=from_journal, errors=errors,
         )
         normalized.update(delivery)
-        for field in HOST_RESULT_EVIDENCE_LIMITS:
+        for field in REQUIRED_HOST_RESULT_EVIDENCE_FIELDS:
             evidence = _bounded_public_evidence(
                 result,
                 field,
@@ -545,6 +392,11 @@ def validate_loopx_turn_host_result(
             )
             if evidence is not None:
                 normalized[field] = evidence
+        optional_validation_evidence = _normalize_optional_validation_evidence(
+            result.get("validation_evidence")
+        )
+        if optional_validation_evidence is not None:
+            normalized["validation_evidence"] = optional_validation_evidence
 
         unchanged_reason = str(normalized.get("vision_unchanged_reason") or "")
         replan_successor = parse_host_replan_successor(
@@ -585,11 +437,11 @@ def validate_loopx_turn_host_result(
         or ("progress_observation_json" in result and result["progress_observation_json"] != "")
         or (from_journal and "progress_observation" in result)
         or has_nonempty_replan_successor(result, from_journal=from_journal)
-        or any(field in result for field in HOST_RESULT_EVIDENCE_LIMITS)
+        or any(field in result for field in REQUIRED_HOST_RESULT_EVIDENCE_FIELDS)
     ):
         errors.append(
             "non-material host results cannot declare path_delta_mode or "
-            "agent_vision_json, progress observation, replan_successor, or work/validation evidence"
+            "agent_vision_json, progress observation, replan_successor, or work evidence"
         )
     if subagent.subagent_execution_topology(plan) is not None:
         subagent.observe_subagent_host_result(plan, result, normalized, errors)
@@ -792,7 +644,7 @@ def _receipt(
 def _host_failure(
     plan: Mapping[str, Any],
     *,
-    kind: LoopXTurnResultKind,
+    kind: LoopXTurnResultKind = LoopXTurnResultKind.HOST_FAILURE,
     completed_phases: Sequence[str],
     failed_phase: str,
     reason: str,
@@ -821,6 +673,7 @@ def _run_host_runner(
     finalize_request: HostRequestFinalizer | None = None,
     record_role_observation: Callable[[Mapping[str, Any]], None] | None = None,
     role_receipt_remediation: RoleReceiptRemediation | None = None,
+    checkpoint: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     if isinstance(runner, JournaledRoleHostRunner):
         if (finalize_request is not None or record_role_observation is None
@@ -828,7 +681,7 @@ def _run_host_runner(
             raise ValueError("native role preview requires the original captured Turn and journal")
         invoke = partial(runner.run, request, record_role_observation, role_receipt_remediation)
     elif isinstance(runner, LaunchFinalizingHostRunner):
-        invoke = partial(runner.run, request, finalize_request)
+        invoke = partial(runner.run, request, finalize_request, checkpoint)
     else:
         if finalize_request is not None:
             request = finalize_request(request)
@@ -850,7 +703,7 @@ def _run_host_runner(
     except FirstPartyHostRuntimeRejected:
         raise
     except CodexChatAgentError as exc:  # typed by the adapter; its text stays behind this boundary
-        return {"ok": False, "reason": "CodexChatAgentError:" + exc.error_code, "returncode": None, "error_code": exc.error_code}
+        return chat_agent_error_host_observation(exc, exc.error_code)
     except Exception as exc:  # noqa: BLE001 - host adapters fail closed at boundary
         reason, failure_kind = classify_host_runner_exception(exc)
         return {
@@ -1011,6 +864,7 @@ def _host_result_stage(
                         request,
                         runner=host_runner,
                         finalize_request=finalize_request,
+                        checkpoint=capture_stdin if capture_dispatch is not None else None,
                         **({
                             "record_role_observation": record_role_observation,
                             "role_receipt_remediation": role_receipt_remediation,
@@ -1038,7 +892,7 @@ def _host_result_stage(
                     )
                     record_predispatch_launch_rejection(
                         exc, journal, reason=failure["reason"], receipt=failure["receipt"],
-                        result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                        result_kind=failure["receipt"]["result_kind"],
                         native_session_sha256=pinned_session, persist_journal=persist_journal,
                     )
                 raise
@@ -1064,7 +918,7 @@ def _host_result_stage(
             )
             record_failed_host_stage_journal(
                 journal, reason=failure["reason"], receipt=failure["receipt"],
-                result_kind=LoopXTurnResultKind.HOST_FAILURE.value,
+                result_kind=failure["receipt"]["result_kind"],
                 failure_kind=str(host_observation.get("failure_kind") or "unknown"),
                 recovery_kind="resume_session" if pinned_session is not None else host_observation.get("recovery_kind"),
                 native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
@@ -1075,6 +929,9 @@ def _host_result_stage(
                 terminal["error_code"] = rejected_launch
             elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
                 terminal["error_code"] = host_observation["error_code"]
+            reset_seconds = host_observation.get("quota_reset_seconds")
+            if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
+                terminal["quota_reset_seconds"] = reset_seconds
             return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):
@@ -1800,39 +1657,16 @@ def run_loopx_turn_once(
                 journal_path=journal_path, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
             )
 
-            def recover_original_result() -> bool:
-                if host_recovery is None:
-                    return _recover_original_role_result(
-                        journal, plan, request, runner=host_runner,
-                        resume_existing_turn=resume_existing_turn, task_validator=task_validator,
-                        completion_lifecycle_configured=completion_lifecycle_configured,
-                        persist_journal=persist_journal,
-                    )
-                if not explicit_replay or not resume_existing_turn or recorded_plan is None:
-                    return False
-                candidate = recover_host_candidate(
-                    journal_path, turn_key=turn_key, attempt=journal.get("host_attempt_count"),
-                    binding=journal.get("host_dispatch_capture"), argv=argv, descriptor=host_recovery, project=project, timeout_seconds=timeout_seconds,
-                )
-                if candidate is not None and goal_admission is not None:
-                    with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
-                        pass
-                return accept_recovered_host_result(
-                    journal, plan, candidate, validator=validate_loopx_turn_host_result,
-                    completion_lifecycle_configured=completion_lifecycle_configured,
-                    persist_journal=persist_journal,
-                )
-
-            assessment, original_result_recovered = assess_locked_turn_recovery(
-                journal,
-                request,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                turn_key=turn_key,
-                retry_failed=retry_failed,
-                terminal_role_replay=terminal_role_replay,
-                session_binding_resolver=session_binding_resolver,
-                recover_original_result=(lambda: False) if cli_start_replay is not None else recover_original_result,
+            assessment, original_result_recovered = assess_host_recovery(
+                journal, plan, request, journal_path=journal_path, project=project,
+                goal_id=goal_id, agent_id=agent_id, turn_key=turn_key, retry_failed=retry_failed,
+                host_recovery=host_recovery, host_runner=host_runner, argv=argv,
+                timeout_seconds=timeout_seconds, session_binding_resolver=session_binding_resolver,
+                explicit_replay=explicit_replay and recorded_plan is not None,
+                resume_existing_turn=resume_existing_turn, terminal_role_replay=terminal_role_replay,
+                cli_start_replay=cli_start_replay, goal_admission=goal_admission,
+                task_validator=task_validator, completion_lifecycle_configured=completion_lifecycle_configured,
+                persist_journal=persist_journal,
             )
             needs_host = needs_host and not original_result_recovered
             recovery_decision = assessment.decision
@@ -1891,6 +1725,8 @@ def run_loopx_turn_once(
                 plan, {"status": "unavailable", "host": host_projection, "reason": reason},
                 execute=True, replayed=False, effects=empty_effects,
             )
+        if needs_host:
+            check_pending_codex_dispatch(journal_path, plan)
         admission, admission_payload = _admit_host_start(
             admit_start, needs_host=needs_host, journal=journal, turn_key=turn_key,
             plan=plan, host_projection=host_projection, effects=empty_effects,
@@ -1951,6 +1787,16 @@ def run_loopx_turn_once(
             payload["recovery"] = dict(journal["recovery_audit"])
             return payload
 
+        def checkpoint_dispatch(value: str) -> None:
+            assert host_recovery is not None
+            if isinstance(host_runner, LaunchFinalizingHostRunner):
+                check_pending_codex_dispatch(journal_path, plan, publish=True)
+                value = json.dumps({"turn_key": turn_key, "attempt": journal["host_attempt_count"],
+                                    "nonce": secrets.token_hex(16),
+                                    "native_session_sha256": value}, sort_keys=True)
+            record_host_dispatch(value, journal=journal, persist_journal=persist_journal, path=journal_path,
+                                 turn_key=turn_key, argv=argv or ["codex-cli"], descriptor=host_recovery, project=project)
+
         result, completed_phases, terminal = _host_result_stage(
             plan,
             request,
@@ -1967,10 +1813,7 @@ def run_loopx_turn_once(
             effects=effects,
             confirm_start=confirm_start if reserved_start else None,
             host_launch_guard=host_launch_guard,
-            capture_dispatch=partial(
-                record_host_dispatch, journal=journal, persist_journal=persist_journal,
-                path=journal_path, turn_key=turn_key, argv=argv, descriptor=host_recovery, project=project,
-            ) if host_recovery is not None and argv is not None else None,
+            capture_dispatch=checkpoint_dispatch if host_recovery is not None and (argv is not None or host_runner is not None) else None,
             finalize_request=_host_request_finalizer(
                 host_runner, plan, request, original_request, metadata=epoch_metadata, options=quiet_options,
                 journal=journal, persist=persist_journal, journal_path=journal_path, goal_id=goal_id,

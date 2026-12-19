@@ -61,7 +61,11 @@ export function selectQueuedChatTurns(input: JsonObject): JsonObject {
 export function planNativeMentionIngress(input: JsonObject): JsonObject {
   if (input.mentioned !== true) return {action: "configured"};
   if (input.binding_matches !== true) return {action: "reject", error_code: "live_steering_session_not_attached"};
-  if (input.text_only !== true) return {action: "reject", error_code: "queue_steering_attachments_unavailable"};
+  const liveSteeringSupported = input.live_steering_supported !== false;
+  const queueAttachmentsSupported = input.queue_attachments_supported !== false;
+  if (input.text_only !== true && (liveSteeringSupported || !queueAttachmentsSupported)) {
+    return {action: "reject", error_code: "queue_steering_attachments_unavailable"};
+  }
 
   if (input.receipt != null) {
     const receipt = requireJsonObject(input.receipt, "mention ingress receipt");
@@ -82,7 +86,7 @@ export function planNativeMentionIngress(input: JsonObject): JsonObject {
   // A recovered source event without a Chat receipt cannot bind to a newer
   // active Turn. Keep the original message available for explicit recovery.
   if (input.may_deliver_new !== true) return {action: "unresolved"};
-  if (input.target_turn_id === null) return {action: "enqueue"};
+  if (!liveSteeringSupported || input.target_turn_id === null) return {action: "enqueue"};
   return {action: "steer", target_turn_id: requireNonEmptyString(input.target_turn_id, "target_turn_id")};
 }
 
@@ -167,7 +171,18 @@ function sameSteeringInput(message: string, images: unknown[], content: unknown[
 export function planChatSteeringReadback(input: JsonObject): JsonObject {
   const receipt = requireJsonObject(input.receipt, "steering receipt");
   const images = receipt.image_fingerprints === undefined ? [] : receipt.image_fingerprints;
-  if (!Array.isArray(images) || (images.length && input.session_adapter_kind !== "codex_app_server")) {
+  if (
+    !Array.isArray(images) ||
+    (images.length && !["codex_app_server", "oar_runtime"].includes(String(input.session_adapter_kind)))
+  ) {
+    return {action: "unresolved"};
+  }
+  if (
+    images.some(value => {
+      const row = requireJsonObject(value, "steering image");
+      return typeof row.sha256 !== "string" || !BARE_SHA256_PATTERN.test(row.sha256);
+    })
+  ) {
     return {action: "unresolved"};
   }
   const capture = receipt.native_steering;
@@ -200,7 +215,8 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
       receipt.status !== "pending" ||
       receipt.error_code != null ||
       expectedDeliveryMode == null ||
-      native.delivery_mode !== expectedDeliveryMode
+      native.delivery_mode !== expectedDeliveryMode ||
+      (images.length > 0 && native.landed !== "steered")
     ) {
       return {action: "unresolved"};
     }

@@ -40,7 +40,7 @@ def _fixture_module():
     return module
 
 
-def _read_pinned_selection(command, selector):
+def _read_pinned_selection(command, selector, *, paginated=True):
     current = command
     data = bytearray()
     pin = command[command.index("--capture-sha256") + 1]
@@ -58,7 +58,8 @@ def _read_pinned_selection(command, selector):
         if page["eof"]:
             break
         current = shlex.split(page["next_command"])
-    assert i > 0 and page["eof"] and len(data) == page["total_bytes"]
+    assert (i > 0) == paginated
+    assert page["eof"] and len(data) == page["total_bytes"]
     assert hashlib.sha256(data).hexdigest() == digest
     selected = json.loads(data)["selections"][0]
     assert selected["pointer"] == selector
@@ -66,19 +67,22 @@ def _read_pinned_selection(command, selector):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
-def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("count", "gaps", "other"), [(34, 1, 0), (9, 2500, 110_000)])
+def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
+    tmp_path, monkeypatch, count, gaps, other,
+):
     from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
 
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     outcomes = [{"id": f"criterion-{n}", "objective": "核对" * 950, "revision": n}
-                for n in range(34)]
+                for n in range(count)]
     source = {"source": "goal_acceptance", "ordering": "before_work", "content": {
         "status": "loaded", "outcome_context": {"coverage_complete": False},
         "goal_acceptance_contract": {"goal_objective": "Do not publish.",
             "outcome_requirements": {"schema_version": "loopx_goal_outcomes_v0", "outcomes": outcomes,
-                                     "revision": 8, "acceptance_gaps": ["still open"]}}}}
+                                     "revision": 8, "acceptance_gaps": ["still open" * gaps]}}}}
     packet = {"turn_key": "example", "detail_ref": {"context_read": "read original"},
-        "task_context": {"selected_todo": {"todo_id": "one"},
+        "task_context": {"selected_todo": {"todo_id": "one", "text": "x" * other},
         "interaction_contract": {"agent_channel": {"work_context": {"sources": [
             {"source": "selected_todo", "content": {"text": "Check status only."}}, source]}}}}}
     before = copy.deepcopy(packet)
@@ -96,7 +100,7 @@ def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
 
     for host, epoch in (("oar", "start"), ("codex", "start"), ("oar", "reset")):
         shown = deliver(host, epoch=epoch)
-        assert len(shown.encode()) < 10000
+        assert len(shown.encode()) < 10_000 + other + 10 * gaps
         wire = json.loads(shown.split("Turn request:\n", 1)[1])
         sources = wire["task_context"]["interaction_contract"]["agent_channel"]["work_context"]["sources"]
         requirements = sources[1]["content"]["goal_acceptance_contract"]["outcome_requirements"]
@@ -112,7 +116,8 @@ def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
         assert "before work" in requirements.pop("read_instruction")
         selector = args[args.index("--select") + 1]
         requirements["outcomes"] = (
-            _read_pinned_selection(args, selector) if (host, epoch) == ("oar", "start") else outcomes
+            _read_pinned_selection(args, selector, paginated=count == 34)
+            if (host, epoch) == ("oar", "start") else outcomes
         )
         assert packet == before == wire
         warm = deliver(host, epoch=epoch, capture="next")
@@ -624,12 +629,14 @@ def test_recheck_observation_allows_model_todo_lifecycle_updates_when_write_auth
         },
     }
 
-    # 1) Write-authorized undeclared turn: model-driven Todo lifecycle transition is permitted.
+    # 1) Write-authorized undeclared turn: model-driven Todo lifecycle, priority
+    # prefix (`[P0]` -> `[P2]`), and progress wording updates are permitted.
     turn = ManagedSessionTurn.__new__(ManagedSessionTurn)
     turn.validation_basis = dict(base_source)
     turn.allow_undeclared_progress = True
     mutated_lifecycle = {
         **base_source,
+        "text": "[P2] Complete authorized deliverable (awaiting PR review)",
         "status": "done",
         "done": True,
         "done_at": "2026-12-11T00:05:00Z",
@@ -639,24 +646,104 @@ def test_recheck_observation_allows_model_todo_lifecycle_updates_when_write_auth
     turn._validation_source = lambda request, todo_id, allow_observation=False: dict(mutated_lifecycle)  # type: ignore[method-assign]
     turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
 
-    # 2) Write-authorized undeclared turn: tampering with task text or acceptance plan still fails closed.
-    tampered_text = {**base_source, "text": "Rewritten objective"}
-    turn._validation_source = lambda request, todo_id, allow_observation=False: dict(tampered_text)  # type: ignore[method-assign]
-    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
-        turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+    # 2) Write-authorized undeclared turn: tampering with task identity, role,
+    # repository scope, or acceptance plan still fails closed.
+    for tampered in (
+        {**base_source, "role": "user"},
+        {**base_source, "task_repository": "git:github.com/other/repo"},
+        {**base_source, "completion_validation_required": True},
+        {**base_source, "plan": {**base_source["plan"], "state": "ready"}},
+    ):
+        turn._validation_source = lambda request, todo_id, allow_observation=False, row=tampered: dict(row)  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
+            turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
 
-    tampered_plan = {**base_source, "plan": {**base_source["plan"], "state": "ready"}}
-    turn._validation_source = lambda request, todo_id, allow_observation=False: dict(tampered_plan)  # type: ignore[method-assign]
-    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
-        turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
-
-    # 3) Read-only observation turn (allow_undeclared_progress=False): any lifecycle change still fails closed.
+    # 3) Read-only observation turn (allow_undeclared_progress=False): any text or lifecycle change still fails closed.
     readonly_turn = ManagedSessionTurn.__new__(ManagedSessionTurn)
     readonly_turn.validation_basis = dict(base_source)
     readonly_turn.allow_undeclared_progress = False
-    readonly_turn._validation_source = lambda request, todo_id, allow_observation=False: dict(mutated_lifecycle)  # type: ignore[method-assign]
-    with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
-        readonly_turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+    for mutated in ({**base_source, "text": "[P2] Complete authorized deliverable"}, mutated_lifecycle):
+        readonly_turn._validation_source = lambda request, todo_id, allow_observation=False, row=mutated: dict(row)  # type: ignore[method-assign]
+        with pytest.raises(ValueError, match="the observed original task or its acceptance changed"):
+            readonly_turn.recheck_observation({"actor": {"goal_id": "g1", "agent_id": "a1", "workspace_path": "."}})
+
+
+def test_advance_idle_session_wakes_for_pending_delegation_when_multi_choice_exhausted(monkeypatch):
+    from types import SimpleNamespace
+    import loopx.capabilities.native_chat.managed_goal_continuation as mgc
+    import loopx.capabilities.native_chat.managed_history as mh
+    import loopx.capabilities.native_chat.managed_progress as mp
+    import loopx.capabilities.native_chat.managed_route as mr
+    import loopx.control_plane.quota.live_decision_turn_reads as ldtr
+
+    actor = {"goal_id": "g1", "agent_id": "a1", "session_id": "s1", "workspace_path": "."}
+    session_row = {"session_id": "s1", "continue_goal": True, "last_activity_at": "2026-12-19T06:15:51Z"}
+    todo_ids = [f"todo_{i:024x}" for i in (1, 2, 3)]
+    guard = {
+        "should_run": True,
+        "effective_action": "normal_run",
+        "selected_todo": {"todo_id": todo_ids[0], "task_class": "advancement_task", "claimed_by": "a1"},
+        "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+    }
+    todos = [
+        {
+            "todo_id": tid,
+            "status": "open",
+            "task_class": "advancement_task",
+            "claimed_by": "a1",
+            "priority": "P1",
+            "content_revision": f"crev-{idx}",
+            "action_kind": "implement",
+        }
+        for idx, tid in enumerate(todo_ids, 1)
+    ]
+
+    store = SimpleNamespace(load_session=lambda _sid: dict(session_row))
+    controller = SimpleNamespace(_managed_continuation_checks={})
+    service = SimpleNamespace(store=store, controller=controller)
+
+    monkeypatch.setattr(mp, "settle_idle_progress", lambda *_a, **_kw: False)
+    monkeypatch.setattr(mp, "settle_displaced_progress", lambda *_a, **_kw: False)
+    monkeypatch.setattr(mgc, "check_continuation", lambda _svc, act, *_a, **_kw: (act, guard))
+    monkeypatch.setattr(mgc, "cold_writer_busy", lambda *_a, **_kw: False)
+    monkeypatch.setattr(mgc, "native_agent_todos", lambda *_a, **_kw: list(todos))
+    monkeypatch.setattr(mgc, "_excluded_summary_todo_ids", lambda *_a, **_kw: set())
+    monkeypatch.setattr(mgc, "recent_automatic_turns", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        mh,
+        "managed_history",
+        lambda *_a, **_kw: SimpleNamespace(earlier_choices=lambda *_x, **_y: []),
+    )
+    monkeypatch.setattr(mr, "persisted_revisions", lambda _s, _c, _a, revs, **_kw: dict(revs))
+    monkeypatch.setattr(mgc, "held_choice_ids", lambda *_a, **_kw: {todo_ids[2]})
+    monkeypatch.setattr(mgc, "action_portfolio_requires_explicit_selection", lambda _g: True)
+    monkeypatch.setattr(mgc, "_resolve_managed_advancement_operation_id", lambda *_a, **_kw: "advancement.ok")
+    monkeypatch.setattr(mgc, "_next_advancement", lambda *_a, **_kw: None)
+
+    submitted: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        mgc,
+        "_submit_idle_replan",
+        lambda _svc, _act, *, observed=None, evidence=None: submitted.append(
+            {"observed": observed, "evidence": evidence}
+        )
+        or {"turn_id": "t_replan"},
+    )
+
+    # Without a pending delegation, an exhausted multi-Todo choice still returns None cleanly.
+    monkeypatch.setattr(ldtr, "pending_delegation_revision", lambda *_a, **_kw: None)
+    assert mgc.advance_idle_session(service, dict(actor)) is None
+    assert submitted == []
+
+    # With a pending incoming delegation alongside a held wait, advance_idle_session dispatches intake replan.
+    monkeypatch.setattr(ldtr, "pending_delegation_revision", lambda *_a, **_kw: "rev-123:1")
+    result = mgc.advance_idle_session(service, dict(actor))
+    assert result == {"turn_id": "t_replan"}
+    assert len(submitted) == 1
+    assert submitted[0]["observed"] == "2026-12-19T06:15:51Z"
+    evidence = submitted[0]["evidence"]
+    assert isinstance(evidence, dict) and evidence["frontier_revision"] == "rev-123:1"
+    assert isinstance(evidence.get("held_advancement_digest"), str) and evidence["held_advancement_digest"]
 
 
 def test_ensure_turn_codex_workflow_skills_materializes_and_guards_symlinks(tmp_path):

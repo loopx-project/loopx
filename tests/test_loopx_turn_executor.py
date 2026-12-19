@@ -3876,6 +3876,38 @@ def test_retry_failed_validation_injects_remediation_instruction_for_private_wor
     assert "retry_remediation" not in seen_requests[0]
 
 
+def test_validation_evidence_is_ungated_and_auto_redacts_local_paths() -> None:
+    plan = _plan()
+    base = _host_result(plan, kind="validated_progress")
+    base["work_evidence"] = ["artifact:public-change"]
+
+    # Local absolute paths, empty strings, oversize lists, and null/omitted validation_evidence
+    # never reject Turn settlement, while local paths are automatically redacted in-place.
+    with_local_path = {
+        **base,
+        "validation_evidence": [
+            "uv run pytest passed",
+            "checked /Users/example/Developer/repo/out.json and /tmp/probe-run/log.txt",
+            "",
+            *[f"probe:{idx}" for idx in range(10)],
+        ],
+    }
+    verdict = validate_loopx_turn_host_result(plan, with_local_path)
+    assert verdict["ok"] is True, verdict["errors"]
+    cleaned = verdict["result"]["validation_evidence"]
+    assert len(cleaned) == 8
+    assert cleaned[0] == "uv run pytest passed"
+    assert "/Users/example" not in cleaned[1]
+    assert "/tmp/probe-run" not in cleaned[1]
+    assert "<local-path-redacted>" in cleaned[1]
+
+    for omitted_variant in (None, [], "not-a-list"):
+        variant = {**base, "validation_evidence": omitted_variant}
+        verdict_omitted = validate_loopx_turn_host_result(plan, variant)
+        assert verdict_omitted["ok"] is True, verdict_omitted["errors"]
+        assert "validation_evidence" not in verdict_omitted["result"]
+
+
 @pytest.mark.parametrize("code", ["goal_launch_not_allowed"])
 def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
     tmp_path: Path, code: str,
@@ -4059,3 +4091,34 @@ def test_optional_summary_overflow_preserves_validated_fields_and_checks_the_tai
         checked = validate_loopx_turn_host_result(plan, {**candidate, "summary": over, **change})
         assert not checked["ok"], change
     assert not validate_loopx_turn_host_result(plan, {**candidate, "summary": over}, from_journal=True)["ok"]
+
+
+def test_codex_observed_completion_requires_independent_acceptance_before_checkpoint():
+    from loopx.control_plane.turn_driver.host_recovery import _accept_codex_completion
+
+    plan = _codex_plan()
+    plan["work_contract"] = plan["turn_envelope"]
+    candidate = _host_result(plan, kind="validated_completion")
+    candidate.update(work_evidence=["artifact:result"], validation_evidence=["check:independent"])
+    journal = {"turn_key": candidate["turn_key"], "host_attempt_count": 1}
+    snapshots = []
+
+    def recover(result, digest="a" * 64, status="passed"):
+        return _accept_codex_completion(
+            journal, plan, {"candidate": result, "native_session_sha256": "a" * 64},
+            session_binding_resolver=lambda _: {"native_session_sha256": digest},
+            task_validator=lambda *_: {"status": status, "validator_kind": "fixture", "summary": "Independent artifact check."},
+            completion_lifecycle_configured=True, persist_journal=snapshots.append,
+        )
+
+    assert not recover(candidate, status="failed")
+    assert not recover(candidate, digest="b" * 64)
+    assert not recover({**candidate, "turn_key": "sha256:" + "f" * 64})
+    assert not recover({**candidate, "work_evidence": []})
+    assert not recover(_host_result(plan))
+    assert not snapshots and "host_result" not in journal
+    assert recover(candidate)
+    assert [entry["completed_phases"] for entry in snapshots] == [
+        ["host_execute", "typed_result"], ["host_execute", "typed_result", "validation"],
+    ]
+    assert journal["host_attempt_count"] == 1 and journal["task_validation"]["ok"]

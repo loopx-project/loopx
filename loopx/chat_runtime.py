@@ -607,7 +607,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         from .chat.attachments import steering_images, supports_steering_images
 
         if attachments and (origin != "web" or not expected_turn_id
-                            or not supports_steering_images(session)):
+                            or not supports_steering_images(session, self)):
             raise ValueError("steering images require a local managed Codex Turn")
         images, fingerprints = steering_images(attachments)
 
@@ -653,8 +653,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         from .chat.oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
-        if (not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
-                or (images and not isinstance(adapter, CodexAppServerAdapter)) or not adapter.healthcheck()):
+        if (
+            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+            or (
+                images
+                and not (
+                    isinstance(adapter, CodexAppServerAdapter)
+                    or (isinstance(adapter, OarChatAdapter) and adapter.accepts_steering_images)
+                )
+            )
+            or not adapter.healthcheck()
+        ):
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
         deadline = time.monotonic() + min(5.0, self.startup_timeout_sec)
@@ -1700,14 +1709,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 pass
         return updated
 
-    def wait_for_turn(self, *, session_id: str, turn_id: str, timeout_sec: float = 920.0) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout_sec
+    def wait_for_turn(self, *, session_id: str, turn_id: str, timeout_sec: float | None = None) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
         while True:
             if (turn := self.store.load_turn(session_id, turn_id)) is None:
                 raise KeyError("chat turn was not found")
             with self.lock:
                 done_event = self.turn_done_events.get((session_id, turn_id))
-            remaining = deadline - time.monotonic()
+            remaining = deadline - time.monotonic() if deadline is not None else None
             unconfirmed_hold = (
                 turn.get("status") == "interrupting"
                 and turn.get("error_code") == "oar_abort_unconfirmed"
@@ -1715,13 +1724,24 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if turn.get("status") in TERMINAL_TURN_STATES or unconfirmed_hold:
                 if done_event is None or done_event.is_set():
                     return turn
-                if remaining <= 0:
+                if remaining is not None and remaining <= 0:
                     raise TimeoutError("chat turn wait timed out")
-                done_event.wait(remaining)
+                closed = getattr(self, "closed", None)
+                if closed is not None and closed.is_set():
+                    return turn
+                done_event.wait(remaining if remaining is not None else 0.5)
                 continue
-            if remaining <= 0:
+            if remaining is not None and remaining <= 0:
                 raise TimeoutError("chat turn wait timed out")
-            (done_event.wait if done_event else time.sleep)(remaining if done_event else min(0.02, remaining))
+            closed = getattr(self, "closed", None)
+            if closed is not None and closed.is_set():
+                raise RuntimeError("chat runtime closed while waiting for turn")
+            wait_budget = (
+                (remaining if done_event else min(0.02, remaining))
+                if remaining is not None
+                else (0.5 if done_event else 0.02)
+            )
+            (done_event.wait if done_event else time.sleep)(wait_budget)
 
     def close(self) -> None:
         self.closed.set()

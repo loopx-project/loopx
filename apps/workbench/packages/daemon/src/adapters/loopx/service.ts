@@ -177,6 +177,8 @@ export class LoopxService implements LoopxHooks {
    * the confirmation request says. Held in memory: after a restart the person previews again.
    */
   private readonly launching = new Map<string, Promise<unknown>>();
+  private readonly activating = new Map<string, Promise<unknown>>();
+  private readonly activatingLocked = new Set<string>();
   private readonly previews = new Map<string, { managed: boolean; managedAgentId?: string; reviewed?: { unrestrictedExecutor: string; model?: string; effort?: string }; goalId: string; agent: string; goalAgentId: string; permission: LoopxPermission; path: string; ref: string; granted: boolean; fullObjective?: string }>();
   private readonly runningControllerLaunches = new Set<string>();
 
@@ -238,7 +240,7 @@ export class LoopxService implements LoopxHooks {
       canHandoff: Boolean(binding.handoff || (!binding.goalMissing && candidate)) };
   }
 
-  handoffLocked(id: string): boolean { return !!this.bindings.get(id)?.managedLaunch || this.handoffs.locked(id); }
+  handoffLocked(id: string): boolean { return !!this.bindings.get(id)?.managedLaunch || this.handoffs.locked(id) || this.activatingLocked.has(id); }
 
   info(threadId: string, scanned?: SessionLoopx): SessionLoopx | null {
     const b = this.bindings.get(threadId);
@@ -624,7 +626,11 @@ export class LoopxService implements LoopxHooks {
     if (unrestrictedExecutor && !owner) throw new HttpError(403, 'Owner access required');
     if (input.unrestrictedExecutor !== unrestrictedExecutor) throw new HttpError(400, 'Executor consent mismatch', { code: 'launch_owner_mismatch' });
     const reviewed = unrestrictedExecutor ? { unrestrictedExecutor, ...launchSelection(input) } : undefined;
-    if (managed && ((!reviewed && !this.supportsManaged(input.agent, goalAgentId)) || permission !== 'workspace_auto'
+    const isReviewedOar = Boolean(reviewed && unrestrictedExecutor === goalAgentId);
+    const permissionAllowed = isReviewedOar
+      ? permission === 'workspace_auto' || permission === 'full_access'
+      : permission === 'workspace_auto';
+    if (managed && ((!isReviewedOar && !this.supportsManaged(input.agent, goalAgentId)) || !permissionAllowed
         || !fitsManagedObjective(objective, completion, boundary))) {
       throw new HttpError(400, 'This Goal needs a Workbench conversation', { code: 'managed_launch_unavailable' });
     }
@@ -714,6 +720,216 @@ export class LoopxService implements LoopxHooks {
       return { threadId, goalId: source.goalId, delivery: 'uncertain' };
     }
     return { threadId, goalId: source.goalId };
+  }
+
+  /**
+   * Bind & start Core managed_runtime auto-continue (`continue_goal: true`) on an existing
+   * eligible `basis: 'workbench'` Goal conversation that was previously launched or joined locally.
+   * Concurrent calls on the same `threadId` are serialized so double-clicks never open two receivers.
+   */
+  async activateManagedLaunch(threadId: string, input: Record<string, unknown> = {}, owner = false) {
+    if (!owner) throw new HttpError(403, 'Owner access required');
+    if (!localCore(this.core)) throw new HttpError(409, 'local_only', { code: 'managed_local_only' });
+    if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
+    const id = asText(threadId, 'threadId', 200);
+    const before = this.activating.get(id) ?? Promise.resolve();
+    const run = before.catch(() => undefined).then(() => this.activateManagedLaunchOnce(id, input));
+    const tail = run.catch(() => undefined);
+    this.activating.set(id, tail);
+    void tail.then(() => { if (this.activating.get(id) === tail) this.activating.delete(id); });
+    return run;
+  }
+
+  private async activateManagedLaunchOnce(threadId: string, input: Record<string, unknown>) {
+    const manager = this.manager!;
+    const thread = manager.threadView(threadId);
+    const binding = this.bindings.get(threadId);
+    if (!binding) throw new HttpError(404, 'not a LoopX Goal conversation');
+    if (binding.goalMissing) throw new HttpError(409, 'LoopX 核心里没有这个 Goal', { code: 'goal_not_found' });
+    if (binding.basis !== 'workbench') {
+      throw new HttpError(409, 'This conversation is not a Workbench-bound Goal', { code: 'managed_launch_unavailable' });
+    }
+    if (binding.handoff) {
+      throw new HttpError(409, 'This conversation is managed by Core', { code: 'handoff_locked' });
+    }
+
+    let unrestrictedExecutor: string | undefined;
+    if (this.supportsManaged(thread.agent, binding.goalAgentId)) {
+      if (binding.permission !== 'workspace_auto') {
+        throw new HttpError(400, 'This Goal conversation cannot activate Core auto-continue', { code: 'managed_launch_unavailable' });
+      }
+      if (input.unrestrictedExecutor !== undefined) {
+        throw new HttpError(400, 'Executor consent mismatch', { code: 'launch_owner_mismatch' });
+      }
+    } else {
+      const reviewed = this.reviewedExecutor(thread.agent, binding.goalAgentId);
+      if (!reviewed || (binding.permission !== 'workspace_auto' && binding.permission !== 'full_access')) {
+        throw new HttpError(400, 'This Goal conversation cannot activate Core auto-continue', { code: 'managed_launch_unavailable' });
+      }
+      if (input.unrestrictedExecutor !== binding.goalAgentId) {
+        throw new HttpError(400, 'Executor consent mismatch', { code: 'launch_owner_mismatch' });
+      }
+      unrestrictedExecutor = reviewed;
+    }
+
+    if (binding.managedLaunch) {
+      const existingSessionId = binding.managedLaunch.sessionId;
+      if (!existingSessionId) {
+        return { threadId, goalId: binding.goalId, reused: true as const, delivery: 'uncertain' as const };
+      }
+      let confirmed = binding.managedLaunch.confirmed === true;
+      if (confirmed && unrestrictedExecutor && binding.managedAgentId) {
+        confirmed = await this.sessions.activeUnrestrictedLaunch({
+          source: { goalId: binding.goalId, agentId: binding.managedAgentId, goalInstanceId: binding.goalInstanceId },
+          sessionId: existingSessionId,
+          unrestrictedExecutor,
+          ...launchSelection(input),
+        }).catch(() => false);
+      }
+      return {
+        threadId,
+        goalId: binding.goalId,
+        ...(binding.managedAgentId ? { managedAgentId: binding.managedAgentId } : {}),
+        sessionId: existingSessionId,
+        reused: true as const,
+        ...(confirmed ? {} : { delivery: 'uncertain' as const }),
+      };
+    }
+
+    if (!manager.handoffIdle(threadId)) {
+      throw new HttpError(409, 'Conversation is currently busy', { code: 'handoff_busy' });
+    }
+
+    // Hold the thread lock synchronously before any await so no local turn, permission
+    // change, or history sync can race against Core session creation.
+    this.activatingLocked.add(threadId);
+    try {
+      let selected = launchSelection(input);
+      if (selected.model !== undefined || selected.effort !== undefined) {
+        await manager.validateThreadModel(thread.agent, selected, !!unrestrictedExecutor);
+      } else {
+        const threadModel = typeof thread.model === 'string' && thread.model.trim() ? thread.model.trim() : undefined;
+        const threadEffort = typeof thread.effort === 'string' && thread.effort.trim() ? thread.effort.trim() : undefined;
+        if (threadModel || threadEffort) {
+          const candidate = {
+            ...(threadModel ? { model: threadModel } : {}),
+            ...(threadEffort ? { effort: threadEffort } : {}),
+          };
+          const ok = await manager.validateThreadModel(thread.agent, candidate, !!unrestrictedExecutor).then(() => true, () => false);
+          if (ok) {
+            selected = candidate;
+          } else if (threadModel && threadEffort) {
+            const modelOk = await manager.validateThreadModel(thread.agent, { model: threadModel }, !!unrestrictedExecutor).then(() => true, () => false);
+            if (modelOk) selected = { model: threadModel };
+          }
+        }
+      }
+
+      const managedAgentId = binding.managedAgentId ?? binding.goalAgentId;
+      let resolvedGoalInstanceId: string | null;
+      try {
+        const statusPayload = await coreJson<{
+          run_history?: {
+            goals?: Array<{
+              id?: string;
+              status?: string;
+              activation_state?: string;
+              registry_member?: boolean;
+              goal_instance_id?: string | null;
+              coordination?: { registered_agents?: unknown };
+              registered_agents?: unknown;
+              zcode_goal_eligible_agent_ids?: unknown;
+            }>;
+          };
+        }>(`/status.json?goal_id=${encodeURIComponent(binding.goalId)}`, { redirect: 'error', timeoutMs: 10_000 }, this.core);
+        const matches = (Array.isArray(statusPayload?.run_history?.goals) ? statusPayload.run_history.goals : [])
+          .filter(g => g && g.id === binding.goalId && g.registry_member !== false && g.status !== 'legacy-runtime');
+        if (matches.length !== 1) {
+          throw new HttpError(404, 'LoopX 核心里没有这个 Goal', { code: 'goal_not_found' });
+        }
+        const goal = matches[0]!;
+        const activation = typeof goal.activation_state === 'string' ? goal.activation_state.trim().toLowerCase() : '';
+        const goalStatus = typeof goal.status === 'string' ? goal.status.trim().toLowerCase() : '';
+        if (activation !== 'active' && (activation || goalStatus !== 'active')) {
+          throw inactiveGoal(activation || goalStatus || 'unknown');
+        }
+        if (goalStatus && goalStatus !== 'active') {
+          throw inactiveGoal(goalStatus);
+        }
+        const rawRegistered = Array.isArray(goal.coordination?.registered_agents)
+          ? goal.coordination.registered_agents
+          : Array.isArray(goal.registered_agents)
+            ? goal.registered_agents
+            : Array.isArray(goal.zcode_goal_eligible_agent_ids)
+              ? goal.zcode_goal_eligible_agent_ids
+              : [];
+        const registeredAgents = rawRegistered
+          .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+          .map(a => a.trim());
+        if (!registeredAgents.includes(managedAgentId)) {
+          throw new HttpError(409, `Agent ${managedAgentId} is not registered on this Goal`, { code: 'agent_not_registered' });
+        }
+        const statusInstanceId = goal.goal_instance_id === undefined
+          ? undefined
+          : (typeof goal.goal_instance_id === 'string' && goal.goal_instance_id.trim() ? goal.goal_instance_id.trim() : null);
+        if (binding.goalInstanceId !== null && statusInstanceId !== undefined && statusInstanceId !== binding.goalInstanceId) {
+          throw new HttpError(409, 'Goal instance does not match this conversation', { code: 'managed_receiver' });
+        }
+        await this.resolveGoalWorkspace(binding.goalId, [binding.workspace], { requireActive: true });
+        await this.sessions.executor(unrestrictedExecutor);
+        if (binding.goalInstanceId !== null) {
+          resolvedGoalInstanceId = binding.goalInstanceId;
+        } else if (statusInstanceId !== undefined) {
+          resolvedGoalInstanceId = statusInstanceId;
+        } else {
+          resolvedGoalInstanceId = await this.sessions.goalInstanceId(binding.goalId, managedAgentId);
+        }
+      } catch (err) {
+        return this.fail(err);
+      }
+
+      if (this.bindings.get(threadId) !== binding) {
+        throw new HttpError(409, 'Goal conversation binding changed', { code: 'managed_receiver' });
+      }
+      if (!manager.handoffIdle(threadId)) {
+        throw new HttpError(409, 'Conversation is currently busy', { code: 'handoff_busy' });
+      }
+
+      let openedSessionId: string | undefined;
+      try {
+        const opened = await this.sessions.start(
+          {
+            source: { goalId: binding.goalId, agentId: managedAgentId, goalInstanceId: resolvedGoalInstanceId },
+            ...selected,
+            ...(unrestrictedExecutor ? { unrestrictedExecutor } : {}),
+          },
+          sessionId => {
+            openedSessionId = sessionId;
+            this.bindings.update(threadId, {
+              managedAgentId,
+              goalInstanceId: resolvedGoalInstanceId,
+              managedLaunch: { sessionId },
+              firstMessage: undefined,
+            });
+            manager.announceLoopx(threadId);
+          },
+        );
+        this.bindings.update(threadId, { managedLaunch: { sessionId: opened, confirmed: true } });
+        manager.autoHandover.setOverride(threadId, false);
+        manager.announceLoopx(threadId);
+        this.inlineTurns.changed(binding.goalId);
+        return { threadId, goalId: binding.goalId, managedAgentId, sessionId: opened };
+      } catch (err) {
+        if (openedSessionId) {
+          manager.autoHandover.setOverride(threadId, false);
+          this.inlineTurns.changed(binding.goalId);
+          return { threadId, goalId: binding.goalId, managedAgentId, sessionId: openedSessionId, delivery: 'uncertain' as const };
+        }
+        return this.fail(err);
+      }
+    } finally {
+      this.activatingLocked.delete(threadId);
+    }
   }
 
   private async applyOnce(proposalId: string, input: any, owner: boolean) {
@@ -1680,6 +1896,15 @@ export class LoopxService implements LoopxHooks {
     }
     if (path === '/api/loopx/launch/preview' && method === 'POST') { send(res, 200, await this.preview(await body(req), req.headers['accept-language'], owner)); return true; }
     if (path === '/api/loopx/launch/apply' && method === 'POST') { send(res, 200, await this.apply(await body(req), owner)); return true; }
+    const activate = /^\/api\/loopx\/launch\/activate\/([^/]+)$/.exec(path);
+    if (activate && method === 'POST') {
+      let id: string;
+      try { id = decodeURIComponent(activate[1]!); } catch { throw new HttpError(400, 'Invalid threadId'); }
+      const raw = await body(req, 4096);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'Expected a request object');
+      send(res, 200, await this.activateManagedLaunch(id, raw as Record<string, unknown>, owner));
+      return true;
+    }
     if (path === '/api/loopx/launch/join' && method === 'POST') { send(res, 200, await this.join(await body(req))); return true; }
     const inline = /^\/api\/loopx\/goals\/([^/]+)\/(inline-turns|gates\/([^/]+)\/resolve)$/.exec(path);
     if (inline) {

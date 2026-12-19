@@ -64,6 +64,7 @@ from .control_plane.quota.states import AutomaticTurnPauseCause, QUOTA_STATE_ORD
 from .control_plane.runtime.time import now_utc_iso, parse_timestamp as _parse_timestamp
 from .control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
 from .control_plane.scheduler.state import CODEX_APP_SURFACE
+from .control_plane.status.diagnose_projection import _is_synthetic_contract_item
 from .control_plane.todos.contract import normalize_todo_claimed_by, normalize_todo_id
 from .control_plane.todos.todo_semantics import (
     todo_projection_sort_key as _todo_projection_sort_key,  # noqa: F401
@@ -617,10 +618,7 @@ def _apply_unreadable_ledger_fail_closed(
 
 
 def _is_health_blocker_attention(item: Mapping[str, object]) -> bool:
-    return (
-        str(item.get("severity") or "") == "high"
-        or str(item.get("todo_source") or "") == "unavailable"
-    )
+    return str(item.get("severity") or "") == "high" or str(item.get("todo_source") or "") == "unavailable"
 
 
 def _quota_plan_goal_quota(
@@ -663,12 +661,14 @@ def _quota_plan_goal_quota(
 
 def build_quota_plan(
     status_payload: Mapping[str, object], *, mode: str = "status",
+    registry_goals: Mapping[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     queue_items = _dict_items(_as_dict(status_payload.get("attention_queue")).get("items"))
     queue_by_goal: dict[str, dict[str, object]] = {}
     for queue_item in queue_items:
         item_goal_id = str(queue_item.get("goal_id") or "")
-        if not item_goal_id:
+        # The synthetic alert stays in health_items, outside the registered Goal namespace.
+        if not item_goal_id or _is_synthetic_contract_item(queue_item):
             continue
         existing = queue_by_goal.get(item_goal_id)
         if existing is not None and _is_health_blocker_attention(existing) and not _is_health_blocker_attention(queue_item):
@@ -679,7 +679,8 @@ def build_quota_plan(
     status_goal_by_id = {
         str(goal.get("id") or ""): goal for goal in _dict_items(status_payload.get("goals")) if goal.get("id")
     }
-    registry_goal_by_id = _registry_goal_by_id(status_payload)
+    if registry_goals is None:
+        registry_goals = _registry_goal_by_id(status_payload)
     groups: dict[str, list[dict[str, object]]] = {state: [] for state in QUOTA_STATE_ORDER}
     groups["unknown"] = []
 
@@ -687,7 +688,7 @@ def build_quota_plan(
         if not goal.get("registry_member"):
             continue
         goal_id = str(goal.get("id") or "")
-        status_goal = status_goal_by_id.get(goal_id) or registry_goal_by_id.get(goal_id) or {}
+        status_goal = status_goal_by_id.get(goal_id) or registry_goals.get(goal_id) or {}
         attention = queue_by_goal.get(goal_id, {})
         project_asset = _as_dict(attention.get("project_asset"))
         latest = _goal_latest_run(goal)
@@ -751,16 +752,12 @@ def build_quota_plan(
     for state_items in groups.values():
         state_items.sort(key=_quota_sort_key)
 
-    ordered_items = [
-        item for state in QUOTA_STATE_ORDER for item in groups.get(state, [])
-    ] + groups.get("unknown", [])
-    eligible = groups.get("eligible") or []
-    next_automatic_turn = eligible[0] if eligible else None
-    states: dict[str, int] = {state: len(groups.get(state, [])) for state in QUOTA_STATE_ORDER}
+    next_automatic_turn = next(iter(groups["eligible"]), None)
+    states: dict[str, int] = {state: len(groups[state]) for state in QUOTA_STATE_ORDER}
     if groups.get("unknown"):
         states["unknown"] = len(groups["unknown"])
     summary: _QuotaPlanSummary = {
-        "registered_goals": len(ordered_items), "health_blockers": len(health_items),
+        "registered_goals": sum(states.values()), "health_blockers": len(health_items),
         "next_automatic_turn": next_automatic_turn.get("goal_id") if next_automatic_turn else None,
         "states": states,
     }
@@ -802,8 +799,9 @@ def _describe_quota_observation(
 
 def _build_quota_plan_for_goal(
     status_payload: dict[str, object], *, goal_id: str,
+    registry_goals: Mapping[str, dict[str, object]] | None = None,
 ) -> tuple[dict[str, object], bool]:
-    plan = build_quota_plan(status_payload, mode="should-run")
+    plan = build_quota_plan(status_payload, mode="should-run", registry_goals=registry_goals)
     return plan, _goal_status_health_ok(status_payload, goal_id=goal_id, fallback=bool(plan.get("ok")))
 
 
@@ -1384,18 +1382,16 @@ def spend_quota_slot(
         )
     except StaleCanonicalQuotaSourceError:
         # Preview has not entered the debit writer. A later exception cannot make that claim.
-        return _spend_slot_reply(
+        action = (
+            "Rerun quota should-run with the original Turn identity. Execute only its current settlement_owed command, if present."
+            if identity is not None and execute else "Repeat the preview with fresh status and the original request parameters.")
+        reply = _spend_slot_reply(
             ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref, identity=identity,
-            error_code=StaleCanonicalQuotaSourceError.code,
-            reason="The canonical source changed during the spend preview.",
-            recommended_action=(
-                "Rerun quota should-run with the original Turn identity. "
-                "Execute only its current settlement_owed command, if present."
-                if identity is not None and execute
-                else "Repeat the preview with fresh status and the original request parameters."
-            ),
-            **({"effect_ref": normalized_effect_ref} if normalized_effect_ref else {}),
-        )
+            error_code=StaleCanonicalQuotaSourceError.code, recommended_action=action,
+            reason="The canonical source changed during the spend preview.")
+        if normalized_effect_ref:
+            reply["effect_ref"] = normalized_effect_ref
+        return reply
     from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
     from .control_plane.quota.spend_commit import (
         verify_committed_quota_spend_from_preview,

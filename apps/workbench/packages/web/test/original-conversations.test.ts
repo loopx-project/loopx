@@ -262,55 +262,8 @@ test('original OAR status refuses a removed, reassigned or unverified managed se
   while (replies.length) await assert.rejects(originalOarStatus(target, 'tok', signal), /identity mismatch/);
 });
 
-test('newestTurnsFirst keeps prompt-before-reply causality for null, empty, and mixed turn IDs', async () => {
-  const { newestTurnsFirst, originalPollDelayMs } = await import('../src/components/OriginalConversations');
-  const msg = (id: string, role: 'user' | 'agent', turnId: string | null) => ({
-    id, role, text: id, createdAt: null, turnId,
-  });
-
-  // Single untagged exchange must never invert agent reply above user prompt.
-  assert.deepEqual(
-    newestTurnsFirst([msg('u1', 'user', null), msg('a1', 'agent', null)]).map(m => m.id),
-    ['u1', 'a1'],
-  );
-
-  // Multiple untagged exchanges order newest-first while preserving prompt -> reply inside each group.
-  assert.deepEqual(
-    newestTurnsFirst([
-      msg('u1', 'user', null),
-      msg('a1a', 'agent', null),
-      msg('a1b', 'agent', null),
-      msg('u2a', 'user', null),
-      msg('u2b', 'user', null),
-      msg('a2', 'agent', null),
-    ]).map(m => m.id),
-    ['u2a', 'u2b', 'a2', 'u1', 'a1a', 'a1b'],
-  );
-
-  // Empty/whitespace turnId is treated as untagged rather than merged into one shared bucket.
-  assert.deepEqual(
-    newestTurnsFirst([
-      msg('u1', 'user', ''),
-      msg('a1', 'agent', '   '),
-      msg('u2', 'user', ''),
-      msg('a2', 'agent', ''),
-    ]).map(m => m.id),
-    ['u2', 'a2', 'u1', 'a1'],
-  );
-
-  // Mixed explicit turnId and untagged exchanges preserve both explicit grouping and causality.
-  assert.deepEqual(
-    newestTurnsFirst([
-      msg('u1', 'user', 't1'),
-      msg('a1', 'agent', 't1'),
-      msg('u2', 'user', null),
-      msg('a2', 'agent', null),
-      msg('u3', 'user', 't3'),
-      msg('a3', 'agent', 't3'),
-    ]).map(m => m.id),
-    ['u3', 'a3', 'u2', 'a2', 'u1', 'a1'],
-  );
-
+test('the conversation poll backs off from 10s up to 60s', async () => {
+  const { originalPollDelayMs } = await import('../src/components/OriginalConversations');
   // Backoff schedule doubles from 10s up to 60s.
   assert.equal(originalPollDelayMs(0), 10_000);
   assert.equal(originalPollDelayMs(1), 20_000);
@@ -1167,11 +1120,12 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.match(textOf(liveBox), /Running tests/);
   assert.match(textOf(liveBox), /Streaming partial output/);
 
-  // 4. Composer switches to steer mode during active turn and posts to /turns/:tid/steer.
-  const form = ui.root.findByProps({ 'data-original-composer-mode': 'steer' });
+  // 4. Composer defaults to queue mode during active turn while exposing Cmd+Enter / steer button for /turns/:tid/steer.
+  assert.ok(ui.root.findByProps({ 'data-original-composer-mode': 'queue' }));
+  const steerBtn = ui.root.findByProps({ 'data-original-composer-steer': 'true' });
   const textarea = ui.root.findByType('textarea');
   await act(async () => { textarea.props.onChange({ target: { value: 'Prioritize regression tests' } }); });
-  await act(async () => { form.props.onSubmit({ preventDefault() {} }); await flush(); });
+  await act(async () => { steerBtn.props.onClick(); await flush(); });
   const steerPost = posts.find(p => p.url.endsWith('/turns/turn-live-99/steer'));
   assert.ok(steerPost, 'active turn message must call /steer endpoint');
   assert.equal(steerPost.body.message, 'Prioritize regression tests');
@@ -1187,9 +1141,11 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
     await flush();
   });
   assert.equal(ui.root.findAllByProps({ 'data-live-turn': 'turn-live-99' }).length, 0);
+  // Turns read oldest-first in the Goal reader too, so the newest one sits above the composer.
   const items = ui.root.findAll(node => node.type === 'li');
   assert.equal(items.length, 2);
-  assert.match(textOf(items[0]), /Final persisted output/);
+  assert.match(textOf(items[0]!), /Initial prompt/);
+  assert.match(textOf(items.at(-1)!), /Final persisted output/);
 });
 
 test('OriginalConversations resets canceled controlBusy on session switch so the next available session stays operable', async ctx => {
@@ -1308,13 +1264,16 @@ test('OriginalConversations resets canceled controlBusy on session switch so the
   assert.equal(listButtons.length, 2);
   await act(async () => { listButtons[0]!.props.onClick(); await flush(); await flush(); });
 
-  // Back navigation stays above the transcript; the collapsed technical drawer stays below it.
+  // Back navigation stays above the transcript, which scrolls on its own; the collapsed technical drawer
+  // and the composer stay below it.
   const reader = ui.root.findByProps({ className: 'goal-files-reader' });
-  const childIndex = (className: string) => reader.children
+  const order = (parent: typeof reader, className: string) => parent.children
     .findIndex(child => typeof child !== 'string' && child.props?.className === className);
-  assert.ok(childIndex('original-session-nav') >= 0);
-  assert.ok(childIndex('original-session-nav') < childIndex('original-messages'));
-  assert.ok(childIndex('original-messages') < childIndex('original-selection'));
+  const transcript = reader.findByProps({ className: 'original-transcript' });
+  assert.ok(order(reader, 'original-transcript') >= 0);
+  assert.ok(order(reader, 'original-transcript') < order(reader, 'original-selection'));
+  assert.ok(order(transcript, 'original-session-nav') >= 0);
+  assert.ok(order(transcript, 'original-session-nav') < order(transcript, 'original-messages'));
   assert.equal(reader.findByProps({ className: 'original-selection' }).findByType('details').props.open, undefined);
 
   // 2. Trigger delayed advance on sess-one -> controls become busy while in-flight.

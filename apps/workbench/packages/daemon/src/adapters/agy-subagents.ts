@@ -4,8 +4,24 @@ import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { AGY_SESSION_ID, findAgyTranscript, parseAgyTimestamp, unquoteJsonScalar } from './agy-history.js';
+import {
+  AGY_SESSION_ID,
+  agyToolKind,
+  agyToolTitle,
+  extractAgyUserText,
+  findAgyTranscript,
+  parseAgyTimestamp,
+  stripAgyToolTimestamps,
+  unquoteJsonScalar,
+} from './agy-history.js';
+import type { EventType, StoredEvent } from '../events.js';
 import { conversationIdOf, sanitizeSubagentLabel, type ObservedHostSubagent, type ObservedHostSubagentStatus } from '../subagent-tool.js';
+import type { SubagentHistory } from './types.js';
+
+const MAX_SUBAGENT_HISTORY_EVENTS = 400;
+const MAX_SUBAGENT_TEXT_CHARS = 32_000;
+const MAX_SUBAGENT_TOOL_OUTPUT_CHARS = 12_000;
+const MAX_SUBAGENT_TOOL_ARG_CHARS = 4_000;
 
 const MAX_TRANSCRIPT_LINE_BYTES = 1024 * 1024;
 const MAX_CACHE_ENTRIES = 128;
@@ -169,6 +185,7 @@ async function parseTranscript(path: string): Promise<ObservedHostSubagent[]> {
   const pendingTools: PendingTool[] = [];
   const source = createReadStream(path, { highWaterMark: 64 * 1024 });
   const bounded = source.pipe(boundedLineTransform());
+  source.on('error', error => bounded.destroy(error));
   const lines = createInterface({ input: bounded, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
@@ -377,4 +394,281 @@ export function clearAgySubagentObserverCache() {
 
 export function agySubagentObserverCacheStats() {
   return { entries: transcriptCache.size, databaseEntries: databaseCache.size, parses: transcriptParseCount };
+}
+
+function clampText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n…`;
+}
+
+function clampToolInput(args: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, raw] of Object.entries(args).slice(0, 32)) {
+    const decoded = jsonValue(raw);
+    if (typeof decoded === 'string') {
+      out[key] = clampText(decoded, MAX_SUBAGENT_TOOL_ARG_CHARS);
+    } else if (typeof decoded === 'number' || typeof decoded === 'boolean' || decoded === null) {
+      out[key] = decoded;
+    } else if (Array.isArray(decoded)) {
+      out[key] = decoded.slice(0, 16).map(item => {
+        if (typeof item === 'string') return clampText(item, 512);
+        if (typeof item === 'number' || typeof item === 'boolean' || item === null) return item;
+        try {
+          return clampText(JSON.stringify(item), 512);
+        } catch {
+          return '[object]';
+        }
+      });
+    } else if (decoded && typeof decoded === 'object') {
+      try {
+        const serialized = JSON.stringify(decoded);
+        out[key] = serialized.length <= MAX_SUBAGENT_TOOL_ARG_CHARS
+          ? decoded
+          : clampText(serialized, MAX_SUBAGENT_TOOL_ARG_CHARS);
+      } catch {
+        out[key] = '[object]';
+      }
+    }
+  }
+  return out;
+}
+
+function extractAgySystemMessageText(raw: string): string {
+  if (!raw || !raw.trim()) return '';
+  const blocks = [...raw.matchAll(/<SYSTEM_MESSAGE>\r?\n?([\s\S]*?)\r?\n?<\/SYSTEM_MESSAGE>/g)].map(m => m[1]!.trim());
+  const candidates = blocks.length > 0 ? blocks : [raw.trim()];
+  const bodies: string[] = [];
+  for (const block of candidates) {
+    if (!block || /^\[board\]\s+the latest message is\b/i.test(block)) continue;
+    const messages = [...block.matchAll(/\[Message\]\s+timestamp=([^\s]+)\s+sender=([^\s]+)\s+priority=([^\s]+)\s+content=([\s\S]*?)(?=\s*\[Message\]\s+timestamp=|$)/g)];
+    if (messages.length > 0) {
+      for (const match of messages) {
+        const sender = match[2]?.trim() ?? '';
+        const body = match[4]?.trim() ?? '';
+        if (!body) continue;
+        if (sender === 'system' && /^\[(?:swarm|board)\]/i.test(body)) continue;
+        bodies.push(body);
+      }
+    } else {
+      bodies.push(block);
+    }
+  }
+  return bodies.join('\n\n').trim();
+}
+
+interface PendingHistoryTool {
+  silent: boolean;
+  id?: string;
+  title?: string;
+  kind?: string;
+}
+
+/**
+ * Read-only, bounded transcript projection for one Antigravity subagent conversation.
+ * Produces StoredEvent[] directly consumable by Workbench's buildTimeline() + ThreadView.
+ */
+export async function readAgySubagentHistory(
+  storeDirs: readonly string[],
+  conversationId: string,
+  opts: { threadId?: string; maxEvents?: number; running?: boolean } = {},
+): Promise<SubagentHistory> {
+  if (
+    typeof conversationId !== 'string'
+    || !conversationId
+    || conversationId === '.'
+    || conversationId === '..'
+    || conversationId.includes('..')
+    || !AGY_SESSION_ID.test(conversationId)
+  ) {
+    return { events: [], truncated: false, unavailable: 'invalid_id' };
+  }
+  const found = await findAgyTranscript(storeDirs, conversationId, false);
+  if (!found) return { events: [], truncated: false, unavailable: 'transcript_not_found' };
+  try {
+    const st = await lstat(found.transcriptPath);
+    if (!st.isFile()) return { events: [], truncated: false, unavailable: 'transcript_not_found' };
+  } catch {
+    return { events: [], truncated: false, unavailable: 'transcript_not_found' };
+  }
+
+  const maxEvents = Math.max(1, Math.min(1000, opts.maxEvents ?? MAX_SUBAGENT_HISTORY_EVENTS));
+  const threadId = opts.threadId ?? conversationId;
+  // Bounded ring buffer: retain only the most recent maxEvents during streaming so
+  // very long transcripts never grow unboundedly in memory.
+  const ring = new Array<StoredEvent | undefined>(maxEvents);
+  let ringHead = 0;
+  let ringCount = 0;
+  let totalEvents = 0;
+  let turnIndex = 0;
+  let currentTurnId: string | null = null;
+  let pendingTools: PendingHistoryTool[] = [];
+  let lastTs = new Date(0).toISOString();
+
+  const push = (type: EventType, data: Record<string, unknown>, ts: string) => {
+    const ev: StoredEvent = { threadId, seq: 0, turnId: currentTurnId, type, ts, data };
+    totalEvents++;
+    if (ringCount < maxEvents) {
+      ring[(ringHead + ringCount) % maxEvents] = ev;
+      ringCount++;
+    } else {
+      ring[ringHead] = ev;
+      ringHead = (ringHead + 1) % maxEvents;
+    }
+  };
+
+  const closeTurn = (ts: string) => {
+    if (!currentTurnId) return;
+    push('turn.done', { stopReason: 'end_turn' }, ts);
+    currentTurnId = null;
+    pendingTools = [];
+  };
+
+  const startTurn = (text: string, ts: string) => {
+    closeTurn(ts);
+    turnIndex++;
+    currentTurnId = `subagent-turn-${turnIndex}`;
+    pendingTools = [];
+    push('turn.started', { text: clampText(text, MAX_SUBAGENT_TEXT_CHARS), imported: true }, ts);
+  };
+
+  const source = createReadStream(found.transcriptPath, { highWaterMark: 64 * 1024 });
+  const bounded = source.pipe(boundedLineTransform());
+  source.on('error', error => bounded.destroy(error));
+  const lines = createInterface({ input: bounded, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      let record: (TranscriptRecord & { thinking?: unknown }) | null;
+      try { record = recordObject(JSON.parse(line)) as (TranscriptRecord & { thinking?: unknown }) | null; } catch { continue; }
+      if (!record) continue;
+      const sourceName = typeof record.source === 'string' ? record.source : '';
+      const type = typeof record.type === 'string' ? record.type : '';
+      const ts = timeOf(record.created_at) ?? lastTs;
+      lastTs = ts;
+
+      if (type === 'USER_INPUT' || sourceName === 'USER_EXPLICIT' || sourceName === 'USER') {
+        const text = extractAgyUserText(typeof record.content === 'string' ? record.content : '');
+        startTurn(text, ts);
+        continue;
+      }
+
+      if (sourceName === 'SYSTEM' && type === 'SYSTEM_MESSAGE') {
+        const raw = typeof record.content === 'string' ? record.content : '';
+        const text = extractAgySystemMessageText(raw);
+        if (text) startTurn(text, ts);
+        continue;
+      }
+
+      if (type === 'PLANNER_RESPONSE') {
+        if (!currentTurnId) startTurn('', ts);
+        pendingTools = [];
+        if (typeof record.thinking === 'string' && record.thinking.trim()) {
+          push('reasoning.delta', { text: clampText(record.thinking, MAX_SUBAGENT_TEXT_CHARS) }, ts);
+        }
+        if (typeof record.content === 'string' && record.content) {
+          push('message.delta', { text: clampText(record.content, MAX_SUBAGENT_TEXT_CHARS) }, ts);
+        }
+        if (Array.isArray(record.tool_calls)) {
+          const step = Number(record.step_index);
+          const stepIndex = Number.isSafeInteger(step) && step >= 0 ? step : 0;
+          for (const [callIndex, rawCall] of record.tool_calls.slice(0, MAX_PENDING_TOOLS).entries()) {
+            const call = recordObject(rawCall) as (TranscriptRecord & { name?: unknown; args?: unknown }) | null;
+            const name = call && typeof call.name === 'string' && call.name ? call.name : 'tool';
+            const args = call ? argsObject(call.args) : {};
+            if (name === 'update_focus') {
+              pendingTools.push({ silent: true });
+              continue;
+            }
+            if (name === 'update_steps') {
+              const steps = jsonValue(args.steps);
+              if (Array.isArray(steps)) {
+                push('plan.updated', {
+                  entries: steps.map((s: any) => ({
+                    content: unquoteJsonScalar(s?.title) || String(s?.title ?? ''),
+                    status: unquoteJsonScalar(s?.status) || String(s?.status ?? 'pending'),
+                  })),
+                }, ts);
+              }
+              pendingTools.push({ silent: true });
+              continue;
+            }
+            const id = `agy-step-${stepIndex}-${callIndex}`;
+            const kind = agyToolKind(name);
+            const title = agyToolTitle(name, args);
+            push('tool.start', {
+              id,
+              title,
+              kind,
+              status: 'in_progress',
+              tool: name,
+              input: clampToolInput(args),
+              content: [],
+            }, ts);
+            pendingTools.push({ silent: false, id, title, kind });
+          }
+        }
+        continue;
+      }
+
+      if (type === 'GENERIC' && sourceName === 'MODEL') {
+        const pending = pendingTools.shift();
+        if (!pending || pending.silent || !pending.id) continue;
+        const rawContent = typeof record.content === 'string' ? record.content : '';
+        const cleaned = rawContent ? stripAgyToolTimestamps(rawContent) : '';
+        const errObj = record.error && typeof record.error === 'object' && !Array.isArray(record.error)
+          ? record.error as { message?: unknown }
+          : null;
+        const errMsg = typeof record.error === 'string'
+          ? record.error
+          : typeof errObj?.message === 'string'
+            ? errObj.message
+            : '';
+        const output = cleaned || errMsg;
+        const status = failedRecord(record) ? 'failed' : cancelledRecord(record) ? 'cancelled' : 'completed';
+        const endTs = headerTimeOf(rawContent, 'Completed At') ?? ts;
+        lastTs = endTs;
+        push('tool.end', {
+          id: pending.id,
+          title: pending.title,
+          kind: pending.kind,
+          status,
+          ...(output ? { output: clampText(output, MAX_SUBAGENT_TOOL_OUTPUT_CHARS) } : {}),
+        }, endTs);
+        continue;
+      }
+
+      if (type === 'CHECKPOINT' && currentTurnId) {
+        const step = Number(record.step_index);
+        const stepIndex = Number.isSafeInteger(step) && step >= 0 ? step : 0;
+        push('context.compaction', { id: `agy-checkpoint-${stepIndex}`, status: 'completed', automatic: true }, ts);
+      }
+    }
+  } catch {
+    return { events: [], truncated: false, unavailable: 'transcript_unreadable' };
+  } finally {
+    lines.close();
+    source.destroy();
+    bounded.destroy();
+  }
+
+  if (!opts.running && currentTurnId) closeTurn(lastTs);
+
+  const truncated = totalEvents > maxEvents;
+  const ordered: StoredEvent[] = [];
+  for (let i = 0; i < ringCount; i++) {
+    const ev = ring[(ringHead + i) % maxEvents];
+    if (ev) ordered.push(ev);
+  }
+  // When truncated mid-tool, drop leading orphan tool.end/tool.update events that lack a matching tool.start.
+  let start = 0;
+  if (truncated) {
+    while (start < ordered.length && (ordered[start]!.type === 'tool.end' || ordered[start]!.type === 'tool.update')) {
+      start++;
+    }
+  }
+  const boundedEvents = ordered.slice(start).map((ev, index) => ({
+    ...ev,
+    seq: index + 1,
+  }));
+  return { events: boundedEvents, truncated };
 }

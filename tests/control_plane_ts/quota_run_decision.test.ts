@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
-import {replanFollowup, resolveQuotaRunDecision} from "../../loopx/control_plane/quota/run_decision.ts";
+import {quotaCooldownSeconds, replanFollowup, resolveQuotaRunDecision} from "../../loopx/control_plane/quota/run_decision.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/quota_run_decision.json", import.meta.url), "utf8"));
@@ -127,4 +127,19 @@ test("Quota distinguishes new replan evidence from quiet waits and repeated reje
     {deliveredContext: "other"}, {obligation: "other"}, {deliveredObligation: "other"}]) {
     assert.deepEqual(replanFollowup(decision, 1, {...rejected, ...patch}), {});
   }
+  assert.deepEqual(replanFollowup(decision, 1, null, 600), {recheck_after_seconds: 600});
+  assert.deepEqual(replanFollowup(decision, 4, null, 600), {recheck_after_seconds: 600});
+  assert.deepEqual(replanFollowup(decision, 5, null, 600), {recheck_after_seconds: 960});
+  assert.deepEqual(replanFollowup(decision, 8, null, 600), {recheck_after_seconds: 3600});
+});
+
+test("quotaCooldownSeconds honors clamped explicit reset seconds and exponential fallback backoff", () => {
+  assert.equal(quotaCooldownSeconds({quota_reset_seconds: 14400}, 1), 14400);
+  assert.equal(quotaCooldownSeconds({quota_reset_seconds: 120}, 1), 600);
+  assert.equal(quotaCooldownSeconds({quota_reset_seconds: 99999}, 1), 18000);
+  assert.equal(quotaCooldownSeconds({}, 1), 600);
+  assert.equal(quotaCooldownSeconds({}, 2), 1200);
+  assert.equal(quotaCooldownSeconds({}, 3), 2400);
+  assert.equal(quotaCooldownSeconds({}, 4), 3600);
+  assert.equal(quotaCooldownSeconds({}, 9), 3600);
 });
