@@ -62,6 +62,8 @@ from .endpoint_catalog import managed_host_capability
 from .manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
+    MANAGER_MODEL_SOURCE_ENV_OVERRIDE,
+    MANAGER_MODEL_SOURCE_MACHINE_CONFIGURATION,
     is_manager_channel,
     is_private_global_manager_scope,
     manager_agent_objective,
@@ -502,21 +504,54 @@ def _supports_live_model_id(adapter: object) -> bool:
     )
 
 
-def admitted_executor(agent_id: str, capability: Mapping[str, Any] | None, *, managed: bool) -> bool:
+def admitted_executor(
+    agent_id: str,
+    capability: Mapping[str, Any] | None,
+    *,
+    managed: bool,
+    manager_runtime: Mapping[str, Any] | None = None,
+) -> bool:
     """Validate one local launch and return whether native tools need explicit access."""
-    from .endpoint_catalog import MANAGED_UNRESTRICTED_OAR_AGENT_IDS
+    from .endpoint_catalog import (
+        MANAGED_UNRESTRICTED_OAR_AGENT_IDS,
+        OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS,
+    )
 
     if not capability:
         raise agent_endpoint_error(agent_id)
+    oar_runtime = capability.get("adapter_kind") == "oar_runtime"
     unrestricted = bool(
         managed and agent_id in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
         and capability.get("managed_unrestricted_available") is True
         and (
-            (capability.get("adapter_kind") == "oar_runtime"
+            (oar_runtime
              and (capability.get("available") is True or capability.get("unavailable_reason") == "oar_read_only_unavailable"))
             or (agent_id == "claude-code" and capability.get("available") is True)
         )
     )
+    trusted_owner_steward = bool(
+        manager_runtime is not None
+        and manager_runtime.get("runtime_profile") == "trusted_owner"
+        and agent_id in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+        and oar_runtime
+        and (
+            capability.get("executable_installed") is True
+            or capability.get("managed_unrestricted_available") is True
+        )
+        and (
+            capability.get("available") is True
+            or capability.get("unavailable_reason") == "oar_read_only_unavailable"
+        )
+    )
+    unrestricted = unrestricted or trusted_owner_steward
+    if (
+        not unrestricted
+        and capability.get("source") == "builtin_oar"
+        and capability.get("available") is True
+        and capability.get("read_only_enforced") is False
+    ):
+        # A manager-scoped availability projection must never open ordinary Chat.
+        raise agent_endpoint_error(agent_id, reason="oar_read_only_unavailable")
     if capability.get("available") is not True and not unrestricted:
         raise agent_endpoint_error(agent_id, reason=str(capability.get("unavailable_reason") or ""))
     return unrestricted
@@ -693,13 +728,16 @@ class ChatSessionLifecycleMixin:
     ) -> ChatRuntimeAdapter:
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
-        if manager_runtime is not None and manager_runtime.get("runtime_profile") == "trusted_owner" and agent_id not in {"codex", "antigravity"}:
-            raise CodexChatAgentError(
-                "The trusted owner manager profile requires the Codex or Antigravity endpoint.",
-                error_code="manager_runtime_endpoint_unsupported",
-                gate={"kind": "host_tool_gate",
-                      "summary": "The selected manager Agent cannot enforce the trusted owner runtime profile.",
-                      "next_action": "Select the Codex or Antigravity Agent or change Manager runtime to restricted."})
+        if manager_runtime is not None and manager_runtime.get("runtime_profile") == "trusted_owner":
+            from .endpoint_catalog import OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+
+            if agent_id not in {"codex", "antigravity", *OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS}:
+                raise CodexChatAgentError(
+                    "The trusted owner manager profile requires the Codex or Antigravity endpoint.",
+                    error_code="manager_runtime_endpoint_unsupported",
+                    gate={"kind": "host_tool_gate",
+                          "summary": "The selected manager Agent cannot enforce the trusted owner runtime profile.",
+                          "next_action": "Select the Codex or Antigravity Agent or change Manager runtime to restricted."})
         if agent_id in {"codex", "antigravity"}:
             from ..capabilities.native_chat.model_settings import native_adapter_configuration
             manager_profile, objective, model_config = native_adapter_configuration(
@@ -795,21 +833,48 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=endpoint.command, work_dir=work_dir, agent_work_dir=endpoint.mapped_work_dir(work_dir),
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
-        from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID, OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+        from .endpoint_catalog import (
+            OAR_CHAT_RUNTIME_BY_AGENT_ID,
+            OAR_MANAGED_UNRESTRICTED_AGENT_IDS,
+            OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS,
+        )
         oar_spec = OAR_CHAT_RUNTIME_BY_AGENT_ID.get(agent_id)
         if oar_spec is not None:
             from .oar_chat_adapter import OarChatAdapter
 
-            if oar_permission_mode != "read_only" and not (
+            trusted_steward = bool(
+                manager_runtime is not None
+                and manager_runtime.get("runtime_profile") == "trusted_owner"
+                and agent_id in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+            )
+            if oar_permission_mode == "read_only":
+                raise agent_endpoint_error(agent_id, reason="oar_read_only_unavailable")
+            if not (
                 oar_permission_mode == "unrestricted_explicit"
-                and agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
-                and managed_read_default
+                and (
+                    agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+                    and managed_read_default
+                    or trusted_steward
+                )
             ):
                 raise CodexChatAgentError(
-                    "Unrestricted OAR Chat sessions require an explicitly authorized managed Agent route.",
+                    "Unrestricted OAR Chat sessions require an explicitly authorized managed Agent or trusted owner Steward route.",
                     error_code="unsupported_configuration",
                     gate=None,
                 )
+            oar_config = dict(agent_config or {})
+            if (
+                trusted_steward and executor_model
+                and executor_model.get("model_source") in {
+                    MANAGER_MODEL_SOURCE_MACHINE_CONFIGURATION,
+                    MANAGER_MODEL_SOURCE_ENV_OVERRIDE,
+                }
+            ):
+                oar_config = {
+                    "model": str(executor_model["model"]),
+                    "reasoning_effort": str(executor_model["reasoning_effort"]),
+                    **oar_config,
+                }
             return OarChatAdapter.start(
                 runtime_id=oar_spec["runtime_id"],
                 display_name=oar_spec["display_name"],
@@ -817,8 +882,8 @@ class ChatSessionLifecycleMixin:
                 executable=oar_spec["executable"],
                 resume_thread_id=resume_thread_id,
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
-                model=agent_config.get("model") if agent_config else None,
-                reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
+                model=oar_config.get("model"),
+                reasoning_effort=oar_config.get("reasoning_effort"),
                 permission_mode=oar_permission_mode,
             )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
@@ -852,7 +917,18 @@ class ChatSessionLifecycleMixin:
         if agent_id == MANAGED_TURN_HOST:
             capability = managed_host_capability(self.store.root.parent, verify_installation=True)
         else:
+            from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+
             capability = next((item for item in self.capabilities() if item["agent_id"] == agent_id), None)
+            if capability is None and agent_id in OAR_CHAT_RUNTIME_BY_AGENT_ID:
+                # Uninstalled OAR rows are omitted from general discovery, but an
+                # explicit launch still deserves the actionable missing-binary reason.
+                from .endpoint_catalog import oar_chat_endpoints
+
+                capability = next(
+                    item for item in oar_chat_endpoints(include_unavailable=True)
+                    if item["agent_id"] == agent_id
+                )
         if (
             capability
             and capability.get("available")
@@ -1050,7 +1126,10 @@ class ChatSessionLifecycleMixin:
                     # after attached, active and Agent Loop bindings are preserved;
                     # even an unavailable new profile cannot interrupt that work.
                     latest = None
-            unrestricted = admitted_executor(agent_id, capability, managed=managed_agent_id is not None)
+            unrestricted = admitted_executor(
+                agent_id, capability, managed=managed_agent_id is not None,
+                manager_runtime=manager_runtime,
+            )
             assert capability is not None
             if latest is not None:
                 self._ensure_adapter(latest, work_dir=work_dir, objective=objective)
@@ -1301,7 +1380,10 @@ class ChatSessionLifecycleMixin:
             if model_allocation is not None
             else alloc.restored_executor_model(session)
         )
-        from .endpoint_catalog import MANAGED_UNRESTRICTED_OAR_AGENT_IDS
+        from .endpoint_catalog import (
+            MANAGED_UNRESTRICTED_OAR_AGENT_IDS,
+            OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS,
+        )
 
         resume_unrestricted_oar = bool(
             session.get("managed_agent_id") is not None
@@ -1309,6 +1391,12 @@ class ChatSessionLifecycleMixin:
             and session.get("adapter_kind") == "oar_runtime"
             and selected_agent in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
             and conversation_scope(session)["kind"] == "owner_goal"
+        )
+        resume_trusted_steward_oar = bool(
+            manager_runtime is not None
+            and manager_runtime.get("runtime_profile") == "trusted_owner"
+            and session.get("adapter_kind") == "oar_runtime"
+            and selected_agent in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
         )
         last_model = session.get("agent_model_id")
         requested_model = last_model
@@ -1541,7 +1629,11 @@ class ChatSessionLifecycleMixin:
                 answer_review_context=session.get("steward_context") if answer_fallback else None,
                 history_check=history_restore.check,
                 working_continuation=working_continuation,
-                oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only",
+                oar_permission_mode=(
+                    "unrestricted_explicit"
+                    if resume_unrestricted_oar or resume_trusted_steward_oar
+                    else "read_only"
+                ),
             )
 
             def start_adapter(resume_thread_id: str | None) -> ChatRuntimeAdapter:

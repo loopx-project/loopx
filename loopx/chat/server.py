@@ -57,7 +57,7 @@ from .runtime import (
     ChatTurnAcceptanceUnavailableError,
     ChatSessionConfigurationRejectedError,
 )
-from .manager import MANAGER_AGENT_GOAL_ID, manager_capabilities_projection
+from .manager import MANAGER_AGENT_GOAL_ID, manager_capabilities_with_steward_projection
 from .session_open import ManagedSessionConflict, open_chat_session, session_context
 from ..file_lock import LockAcquireTimeoutError
 from .ssh_source_api import SshSourceRequestMixin
@@ -1581,15 +1581,14 @@ class ChatRequestHandler(
             # separate requests and execution retain their own discovery.
             adapters = self.server.runtime_controller.capabilities()
             host_container = _compact_text(self.headers.get("X-LoopX-Host-Container"), limit=40) or None
+            manager, adapters = manager_capabilities_with_steward_projection(
+                self.server.runtime_controller, self.server.chat_store,
+                endpoint_capabilities=adapters, host_container=host_container,
+            )
             capabilities = {
                 "ok": True,
                 "schema_version": "loopx_chat_capabilities_v1",
-                "manager": manager_capabilities_projection(
-                    self.server.runtime_controller,
-                    self.server.chat_store,
-                    endpoint_capabilities=adapters,
-                    host_container=host_container,
-                ),
+                "manager": manager,
                 "runtime_identity": self.server.runtime_identity,
                 "agent_backend": "multi_adapter",
                 "sandbox": "read-only",

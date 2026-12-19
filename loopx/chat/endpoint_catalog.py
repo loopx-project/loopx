@@ -66,6 +66,36 @@ OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS: frozenset[str] = frozenset(
     for agent_id in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
 )
 
+# A Steward is an owner-scoped channel, so it may explicitly use a native
+# unrestricted CLI only when its effective manager profile is trusted_owner.
+# This does not admit ordinary Goal/project Chat or other OAR runtimes.
+OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS: frozenset[str] = frozenset({"agy-cli"})
+
+
+def project_steward_endpoint_capabilities(
+    rows: list[dict[str, Any]], runtime_profile: object,
+) -> list[dict[str, Any]]:
+    """Publish manager-scoped readiness without changing ordinary Chat access."""
+
+    if runtime_profile != "trusted_owner":
+        return rows
+    projected: list[dict[str, Any]] = []
+    for row in rows:
+        if (
+            row.get("agent_id") in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+            and row.get("source") == "builtin_oar"
+            and row.get("executable_installed") is True
+            and row.get("unavailable_reason") == "oar_read_only_unavailable"
+        ):
+            row = {
+                **row,
+                "available": True,
+                "unavailable_reason": None,
+                "steward_available": True,
+            }
+        projected.append(row)
+    return projected
+
 
 def _handoff_access(minimum: str, *additional: str) -> dict[str, Any]:
     """The minimum and supported modes of the managed transport, not a grant to a Task."""
@@ -97,6 +127,10 @@ def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, A
                 "managed_unrestricted_available": bool(
                     executable_installed and spec["agent_id"] in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
                 ),
+                "trusted_owner_steward_supported": (
+                    spec["agent_id"] in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+                ),
+                "steward_available": False,
                 "streaming": True,
                 "resume": True,
                 "interrupt": True,

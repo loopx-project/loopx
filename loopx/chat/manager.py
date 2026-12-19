@@ -21,6 +21,7 @@ from ..reasoning_effort import REASONING_EFFORTS
 # Every name stays importable from this module, which tests and smokes use.
 from ..capabilities.steward_executor.machine_defaults import (  # noqa: F401
     MANAGER_ENDPOINT_INDIVIDUAL,
+    MANAGER_ENDPOINT_AGY_CLI,
     MANAGER_ENDPOINT_KINDS,
     MANAGER_ENDPOINT_MANAGED,
     MANAGER_EXECUTOR_KIND_INDIVIDUAL,
@@ -425,6 +426,30 @@ def manager_capabilities_projection(
     )
 
 
+def manager_capabilities_with_steward_projection(
+    controller: Any, store: Any, *,
+    endpoint_capabilities: list[dict[str, Any]] | None = None,
+    host_container: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compose the manager section and owner-scoped steward adapter rows.
+
+    The effective runtime profile is read from the manager projection first so
+    the top-level adapter list applies the same trusted-owner boundary without
+    enlarging the chat request handler with catalog projection logic.
+    """
+
+    rows = endpoint_capabilities or []
+    manager = manager_capabilities_projection(
+        controller, store, endpoint_capabilities=rows, host_container=host_container,
+    )
+    from .endpoint_catalog import project_steward_endpoint_capabilities
+
+    adapters = project_steward_endpoint_capabilities(
+        rows, manager.get("runtime", {}).get("runtime_profile"),
+    )
+    return manager, adapters
+
+
 def _machine_default_text(
     machine_defaults: Mapping[str, Any] | None, field: str
 ) -> str:
@@ -518,6 +543,16 @@ def _controller_endpoint_availability(
             return {}
     if not isinstance(rows, list):
         return {}
+    runtime_resolver = getattr(controller, "manager_runtime_profile", None)
+    if callable(runtime_resolver):
+        try:
+            runtime = runtime_resolver()
+        except Exception:  # noqa: BLE001 - availability readback remains advisory.
+            runtime = None
+        if isinstance(runtime, Mapping):
+            from .endpoint_catalog import project_steward_endpoint_capabilities
+
+            rows = project_steward_endpoint_capabilities(rows, runtime.get("runtime_profile"))
     return {
         str(row.get("agent_id")): bool(row.get("available"))
         for row in rows
