@@ -170,6 +170,32 @@ def _finalize_candidate_and_build_result(
     return as_dict(built)
 
 
+def _remediation_raw_reply_matches_turn(
+    raw_message: str,
+    *,
+    expected_turn_key: str,
+    allow_completion: bool = False,
+) -> str | None:
+    from ...control_plane.turn_driver.host_candidate import (
+        ACCEPTED_RESULT_KINDS,
+        parse_model_json,
+    )
+
+    raw_candidate = parse_model_json(raw_message)
+    if raw_candidate is None:
+        return None
+    if "turn_key" in raw_candidate and raw_candidate.get("turn_key") != expected_turn_key:
+        return None
+    accepted_kinds = ACCEPTED_RESULT_KINDS | ({"validated_completion"} if allow_completion else set())
+    raw_kind = raw_candidate.get("result_kind")
+    if not isinstance(raw_kind, str):
+        return None
+    normalized_kind = raw_kind.strip()
+    if normalized_kind not in accepted_kinds:
+        return None
+    return normalized_kind
+
+
 def _append_native_result_with_readback(
     host: StewardTurnHostProtocol,
     *,
@@ -614,9 +640,12 @@ def execute_steward_turn(
         )
         return todo_id
 
+    last_run_remediation_state: dict[str, object] = {}
+
     def run(native_request: Mapping[str, object], launch_scope: Callable[[], AbstractContextManager[None]]) -> dict[str, object]:
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
+        last_run_remediation_state.clear()
         current(None)
         authority = as_mapping(extract_turn_authority(native_request))
         # The checked envelope can select governance even on an ordinary managed
@@ -996,6 +1025,19 @@ def execute_steward_turn(
             receivers[key] = receiver
         if managed_turn or steward_advancement:
             managed_answer = str(built.get("summary") or "")
+        if isinstance(adapter, CodexAppServerAdapter) and not report_work and not observation_only:
+            last_run_remediation_state.update(
+                {
+                    "remediated": False,
+                    "authority": authority,
+                    "dispatch_governance": dispatch_governance,
+                    "write_authorized_undeclared": write_authorized_undeclared,
+                    "managed_todo_execution": managed_todo_execution,
+                    "undeclared_task": undeclared_task,
+                    "invocation_sink": invocation_sink,
+                    "usage_callback": usage_callback,
+                }
+            )
         kind = built.get("result_kind")
         if managed_native and not dispatch_governance and kind in ("user_action_required", "wait"):
             # An observation in the original Chat result, never a grant for a later task.
@@ -1006,6 +1048,112 @@ def execute_steward_turn(
                 stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             stop_answers[(built["turn_key"], kind)] = (stopped_answer, read_only)
         return built
+
+    def remediate_contract(
+        native_request: Mapping[str, object],
+        _rejected_result: Mapping[str, object],
+        remediation: str,
+        launch_scope: Callable[[], AbstractContextManager[None]],
+    ) -> dict[str, object] | None:
+        nonlocal managed_answer
+        if not isinstance(adapter, CodexAppServerAdapter) or not last_run_remediation_state:
+            return None
+        if last_run_remediation_state.get("remediated") is True:
+            return None
+        last_run_remediation_state["remediated"] = True
+        authority = as_mapping(last_run_remediation_state.get("authority"))
+        dispatch_governance = bool(last_run_remediation_state.get("dispatch_governance"))
+        write_authorized_undeclared = bool(last_run_remediation_state.get("write_authorized_undeclared"))
+        managed_todo_execution = bool(last_run_remediation_state.get("managed_todo_execution"))
+        undeclared_task = bool(last_run_remediation_state.get("undeclared_task"))
+        invocation_sink = last_run_remediation_state.get("invocation_sink")
+        usage_callback = as_dict(last_run_remediation_state.get("usage_callback"))
+        from ...control_plane.quota.execution_prompt_rules import build_structured_result_schema_rules
+
+        allow_completion = bool(
+            not dispatch_governance
+            and managed_todo_execution
+            and not undeclared_task
+            and request.get("validation_command") is not None
+        )
+        schema_rules = build_structured_result_schema_rules(
+            allow_completion=allow_completion,
+            has_execution_profile=bool(authority.get("execution_profile")),
+            include_replan_rules=dispatch_governance or bool(authority.get("replan_action_packet")),
+        )
+        reformat_prompt = (
+            "Your previous Turn result JSON failed host_result_contract validation. "
+            "Do NOT call any tools, do NOT perform new work or edits, and do NOT invent facts. "
+            "Return the COMPLETE Turn result JSON object (preserving all other valid fields, "
+            "and setting a valid top-level result_kind) with ONLY the rejected fields corrected "
+            "using evidence already verified in this turn.\n"
+            f"{remediation}\n\n"
+            f"{schema_rules}"
+        )
+        guard_owner = cast(_GuardOwnerProtocol, adapter.session)
+        previous_guard = guard_owner._launch_guard
+
+        @contextmanager
+        def reformat_launch() -> Iterator[None]:
+            with ExitStack() as stack:
+                if previous_guard is not None:
+                    stack.enter_context(previous_guard())
+                stack.enter_context(launch_scope())
+                yield
+
+        guard_owner._launch_guard = reformat_launch
+        try:
+            response = as_mapping(
+                adapter.start_native_task_turn(
+                    reformat_prompt,
+                    cast(Callable[[str, dict[str, object]], None] | None, invocation_sink),
+                    observation_policy(),
+                    **usage_callback,
+                )
+            )
+        finally:
+            guard_owner._launch_guard = previous_guard
+        current(None, allow_settled_self_release=True)
+        raw_kind = _remediation_raw_reply_matches_turn(
+            str(response.get("message") or ""),
+            expected_turn_key=str(native_request.get("turn_key") or ""),
+            allow_completion=allow_completion,
+        )
+        if raw_kind is None:
+            return None
+        built = _finalize_candidate_and_build_result(
+            host,
+            native_request=native_request,
+            response=response,
+            actor=actor,
+            request=request,
+            context=context,
+            adapter=adapter,
+            reports=reports,
+            governance_work=dispatch_governance,
+            report_work=False,
+            managed_turn_active=managed_todo_execution and not undeclared_task,
+            steward_advancement=steward_advancement,
+            steward_actions_state=steward_actions_state,
+            current_fn=current,
+            normalize_advancement=normalize_advancement,
+            normalize_report=normalize_report,
+        )
+        if built.get("result_kind") != raw_kind:
+            return None
+        if write_authorized_undeclared and built.get("result_kind") == "validated_completion":
+            return None
+        if managed_turn or steward_advancement:
+            managed_answer = str(built.get("summary") or "")
+        if managed_native and not dispatch_governance and raw_kind in ("user_action_required", "wait"):
+            next_action = built.get("next_action")
+            stopped_answer = managed_answer if raw_kind == "user_action_required" else ""
+            if raw_kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
+                stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
+            stop_answers[(built["turn_key"], raw_kind)] = (stopped_answer, True)
+        return built
+
+    setattr(run, "remediate_contract", remediate_contract)
 
     argv = [
         "turn", "run-once", "--goal-id", str(actor["goal_id"]), "--agent-id", str(actor["agent_id"]),
