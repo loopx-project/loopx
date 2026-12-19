@@ -160,7 +160,11 @@ git status --short
 
 Expected: **six checks pass, exit status 0**. Confirm that the agent fixed
 `cart.py` rather than deleting checks, weakening expectations, or changing the
-shipping rules. A test that never ran is not a pass.
+shipping rules. For example, check in the diff that the empty-cart branch tests
+an empty list (such as `not prices`) rather than `subtotal == 0`: both pass the
+six starter checks, yet `subtotal == 0` waives the 500-cent shipping fee on a
+nonempty cart containing a zero-priced promotional item (`[0]`). A test that
+never ran is not a pass.
 
 Then commit only the intended repair files; normally that is `cart.py`:
 

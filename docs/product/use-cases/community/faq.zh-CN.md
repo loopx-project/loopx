@@ -87,6 +87,23 @@ Goal，LoopX 会为它创建一个 SQLite 权威数据库，保存 Todo、租约
 解除所指的 Gate，发布步骤仍需适用的执行授权。
 [工作图与 Gate 范围](https://github.com/loopx-project/loopx/blob/c3e3ac56586fbbc686e3e2d01b979fe59a62dd19/docs/book/chapters/work-graph-and-authority.md#L31-L43)。
 
+## 为什么 Todo 做完或在对话里说“完成了”不会直接关停 Goal？为什么启动 Workbench 要加 `--with-core`？
+
+Todo 完成、Goal 验收满足和停止自动推进是三次独立的状态变化：
+
+- 完成一条 Todo 只记录该任务项的交付，不会单独关闭整个 Goal。
+- `loopx goal-acceptance inspect --goal-id <goal-id>` 用于核对跨轮次的累计成果
+  要求与已配置的验收检查。
+- `loopx goal-lifecycle --goal-id <goal-id> --operation stop` 默认先预览停止
+  自动推进，同时保留历史、Todo 与证据；加上 `--execute` 落盘时要求显式指定
+  `owner` 或 `controller` 身份及最新状态指纹，因此对话里的 Agent 回复不能单方面
+  关停 Goal。需要同时暂停宿主续跑驱动时，按[暂停与恢复说明](../../../guides/first-bugfix-loop.zh-CN.md#4-改成持续查-bug-的工作方式)分别操作并读回状态。
+
+从命令行启动 Workbench 时，裸运行 `loopx workbench start` 默认采用“只连接、不接管”，
+避免抢占或中断本机已在长跑的 Core 服务（其上可能挂着进行中的轮次、定时监控或渠道
+连接）。本机尚未运行 Core 时，应执行 `loopx workbench start --with-core` 按需拉起或
+复用本地 Core，再用 `loopx workbench status` 核对连通状态（详见[快速上手](../../../guides/getting-started.md#open-workbench)）。
+
 [社区助手验收题](golden-queries.md)用这些资料核对上手和边界（CQ01–03、CQ05、CQ08）、
 机制与实验（CQ11、CQ14）、协作与 FAQ 更新（CQ15、CQ20）。引用答案前，先核对
 提问者使用的版本。
