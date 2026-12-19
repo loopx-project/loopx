@@ -210,6 +210,7 @@ interface DriverState {
   reservation?: Reservation | undefined
   recoveryAttention?: Binding | undefined
   retrySelection: boolean
+  surfacedUserGateToken?: string | undefined
 }
 
 interface QueuePlan extends Binding {
@@ -743,6 +744,27 @@ function receiptWriteFailed(payload: Record<string, unknown>, turnInstanceId: st
   const receipt = record(payload.heartbeat_receipt)
   return payload.effective_action === 'heartbeat_receipt_write_failed'
     && receipt?.status === 'write_failed' && receipt.turn_instance_id === turnInstanceId
+}
+
+/**
+ * Core keeps should_run=true while only a user-side gate is open and signals
+ * the wait in scheduler_hint.action. Admit one Turn per reset token so the
+ * agent can surface the gate, then follow the scheduler backoff instead of
+ * re-queueing on every idle.
+ */
+function userGateWait(
+  payload: Record<string, unknown>,
+  state: DriverState,
+): WaitPlan | undefined {
+  const scheduler = record(payload.scheduler_hint)
+  if (payload.should_run !== true || scheduler?.action !== 'backoff_waiting_for_user') return undefined
+  const token = record(scheduler.reset_policy)?.reset_token
+  if (typeof token !== 'string' || token.length === 0) return undefined
+  if (state.surfacedUserGateToken !== token) {
+    state.surfacedUserGateToken = token
+    return undefined
+  }
+  return schedulerWait(payload, state.schedulerToken, state.unchangedPolls)
 }
 
 function schedulerWait(
@@ -1619,6 +1641,11 @@ export class LoopXContinuationDriver {
     if (this.todoUnitFold?.enabled === true) {
       await this.tryFoldSettledActiveTodoUnit(command, state, binding, quota, signal)
       this.ensureReady(state, signal, session)
+    }
+    const gateWait = userGateWait(quota, state)
+    if (gateWait !== undefined) {
+      state.recoveryAttention = undefined
+      return gateWait
     }
     if (quota.should_run !== true) {
       const wait = schedulerWait(quota, state.schedulerToken, state.unchangedPolls)
