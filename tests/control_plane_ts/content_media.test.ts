@@ -63,7 +63,7 @@ test("render transitions are revision-bound and separate from publication", () =
   const running = transition({state, expected_revision: 2, action: "start", observed_at: "2026-09-01T00:00:00Z"}).state;
   assert.equal(running.status, "rendering");
   for (const action of ["success", "failure", "cancel", "interrupt"]) {
-    const result = transition({state: running, expected_revision: 2, action, observed_at: "2026-09-01T00:00:01Z"}).state;
+    const result: Record<string, unknown> = transition({state: running, expected_revision: 2, action, observed_at: "2026-09-01T00:00:01Z"}).state;
     assert.equal(result.publish_authorized, false);
   }
   assert.throws(() => transition({state, expected_revision: 1, action: "start", observed_at: "now"}), /revision/);
@@ -83,7 +83,24 @@ test("caption admission preserves plain text and refuses structural paragraph se
   }
 });
 
-const spatialBrief = () => JSON.parse(readFileSync(new URL("../../packages/loopx-media/examples/blender-handoff.json", import.meta.url), "utf8"));
+interface SpatialBrief {
+  shots: Array<{
+    id: string;
+    seconds: number;
+    framing?: unknown;
+    body?: string;
+    scene: {
+      camera: {position: number[]; end_position: number[]; target: number[]};
+      objects: Array<{shape: string; color: number[]; keyframes: Array<{frame: number; position: number[]}>}>;
+      lights: Array<{energy: number}>;
+      connections: Array<{to: string}>;
+      script?: string;
+      blend_path?: string;
+    };
+  }>;
+}
+
+const spatialBrief = (): SpatialBrief => JSON.parse(readFileSync(new URL("../../packages/loopx-media/examples/blender-handoff.json", import.meta.url), "utf8")) as SpatialBrief;
 
 test("full-frame is an explicit, source-bound spatial choice; editorial defaults retain their digest", () => {
   const original = spatialBrief(), before = plan({plan: original});
@@ -125,7 +142,7 @@ test("spatial shots refuse body text instead of producing a movie that loses a q
   assert.throws(() => plan({plan: {...excerpt, shots: [{...excerpt.shots[0], body: "IMPORTANT SYNTHETIC QUALIFIER"}]}}), /do not support body text/);
   const blender = spatialBrief(); blender.shots[1].body = "IMPORTANT SYNTHETIC QUALIFIER";
   assert.throws(() => plan({plan: blender}), /do not support body text/);
-  const title = brief(); title.shots[0] = {...title.shots[0], kind: "title", body: "A supported visible qualifier"};
+  const title = {...brief(), shots: [{...brief().shots[0], kind: "title", body: "A supported visible qualifier"}]};
   assert.equal(plan({plan: title}).plan.shots[0]?.body, "A supported visible qualifier");
 });
 
@@ -134,9 +151,9 @@ test("Blender scene geometry and camera belong to the same source-bound composit
   assert.equal(checked.frame_count, 60);
   assert.equal(checked.publish_authorized, false);
   assert.equal(plan({plan: checked.plan}).plan_digest, checked.plan_digest);
-  for (const change of [(p: any) => p.shots[1].scene.camera.end_position[0] += 1,
-    (p: any) => p.shots[1].scene.objects[3].keyframes[2].position[2] += .2,
-    (p: any) => p.shots[1].scene.lights[0].energy += 1]) {
+  for (const change of [(p: SpatialBrief) => p.shots[1].scene.camera.end_position[0] += 1,
+    (p: SpatialBrief) => p.shots[1].scene.objects[3].keyframes[2].position[2] += .2,
+    (p: SpatialBrief) => p.shots[1].scene.lights[0].energy += 1]) {
     const revised = spatialBrief(); change(revised);
     assert.notEqual(plan({plan: revised}).plan_digest, checked.plan_digest);
   }
@@ -145,18 +162,18 @@ test("Blender scene geometry and camera belong to the same source-bound composit
 });
 
 test("Blender refuses executable input, escaping IDs and undeclared animation", () => {
-  const changes = [(p: any) => p.shots[1].scene.script = "arbitrary Python",
-    (p: any) => p.shots[1].scene.blend_path = "outside.blend",
-    (p: any) => p.shots[1].id = "../escape",
-    (p: any) => p.shots[1].scene.objects[0].shape = "script",
-    (p: any) => p.shots[1].scene.objects[0].color = [0, 1, 2],
-    (p: any) => p.shots[1].scene.objects[3].keyframes[0].frame = 2,
-    (p: any) => p.shots[1].scene.objects[3].keyframes[2].frame = 10,
-    (p: any) => p.shots[1].scene.objects[3].keyframes.at(-1).position[0] = Infinity,
-    (p: any) => p.shots[1].scene.camera.position = p.shots[1].scene.camera.target,
-    (p: any) => p.shots[1].scene.connections[0].to = "unknown",
-    (p: any) => p.shots[1].scene.lights = [],
-    (p: any) => p.shots[1].seconds = 30];
+  const changes = [(p: SpatialBrief) => p.shots[1].scene.script = "arbitrary Python",
+    (p: SpatialBrief) => p.shots[1].scene.blend_path = "outside.blend",
+    (p: SpatialBrief) => p.shots[1].id = "../escape",
+    (p: SpatialBrief) => p.shots[1].scene.objects[0].shape = "script",
+    (p: SpatialBrief) => p.shots[1].scene.objects[0].color = [0, 1, 2],
+    (p: SpatialBrief) => p.shots[1].scene.objects[3].keyframes[0].frame = 2,
+    (p: SpatialBrief) => p.shots[1].scene.objects[3].keyframes[2].frame = 10,
+    (p: SpatialBrief) => p.shots[1].scene.objects[3].keyframes.at(-1)!.position[0] = Infinity,
+    (p: SpatialBrief) => p.shots[1].scene.camera.position = p.shots[1].scene.camera.target,
+    (p: SpatialBrief) => p.shots[1].scene.connections[0].to = "unknown",
+    (p: SpatialBrief) => p.shots[1].scene.lights = [],
+    (p: SpatialBrief) => p.shots[1].seconds = 30];
   for (const change of changes) {const p = spatialBrief(); change(p); assert.throws(() => plan({plan: p}));}
 });
 

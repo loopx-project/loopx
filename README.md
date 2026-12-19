@@ -260,7 +260,8 @@ For Manager group conversations, LoopX keeps message visibility separate from
 Turn authority; see the bilingual [Lark Manager context and authority
 contract](docs/reference/protocols/lark-manager-context-authority-v0.md).
 
-For the legacy browser/PWA workspace, run `loopx dashboard`. You can also download
+`loopx dashboard` is deprecated and points to `loopx workbench start --with-core`
+(pass `--legacy` only as an explicit temporary fallback). You can also download
 native desktop previews from the [current release](https://github.com/loopx-project/loopx/releases/latest);
 they reuse the same loopback services and Goal state. Apple Silicon macOS supports
 signed App updates that pair the shell with its bundled runtime, plus repair and
@@ -588,8 +589,8 @@ its own policy and authority checks before proposing a transition.
 | Goal state and status | Tracks active state, todos, claims, gates, evidence, run history, and first-screen attention. | `loopx status`, `loopx diagnose`, `loopx review-packet` |
 | Quota and interaction contract | Decides whether a turn should deliver, ask, wait, self-repair, or stay quiet. | `loopx quota should-run`, [quota allocation](docs/quota-allocation.md) |
 | Agent runtime bridges | Keeps Codex App, Codex CLI, Claude Code, and generic workers aligned with the same guard. | `loopx heartbeat-prompt`, `loopx codex-cli-bootstrap-message`, `loopx worker-bridge` |
-| Operator surfaces | Renders compact status without making the browser the state authority. | `loopx serve-status`, [dashboard](deprecated/dashboard/README.md) |
-| Session dash | Starts a live single-page panel that tracks fleet progress: sessions, their goals, and each goal's status/todo progress, with result statistics; auto-refreshes in place. | `loopx dash`, [session dash design](docs/product/surfaces/session-dash-panel-design.md) |
+| Operator surfaces | Renders compact status without making the browser the state authority. | `loopx workbench start --with-core`, `loopx serve-status`, [legacy dashboard](deprecated/dashboard/README.md) |
+| Session dash snapshot | Renders a one-shot self-contained HTML or JSON progress snapshot from Core status projections (`loopx dash` live polling is deprecated for Workbench). | `loopx dash generate`, [session dash design](docs/product/surfaces/session-dash-panel-design.md) |
 | External projections | Projects todos and gates into collaboration surfaces while LoopX remains authoritative. | `loopx lark-kanban`, [Lark Kanban adapter](docs/integrations/lark-kanban-control-plane-adapter.md) |
 | Domain capabilities | Packages repeatable work lanes such as issue fixing, content operations, value connector planning, ML experiment advice, benchmark evidence, and Explore. | `loopx issue-fix`, `loopx content-ops`, `loopx value-connectors`, `loopx ml-experiment`, `loopx benchmark`, [Explore](loopx/capabilities/explore/README.md) |
 | Experimental context learning | Lets named registered agents trial provider-neutral Reward Memory through ignored, default-off project configuration. OpenViking is one provider option. | `loopx reward-memory experiment-status`, [Reward Memory architecture](loopx/capabilities/reward_memory/README.md) |

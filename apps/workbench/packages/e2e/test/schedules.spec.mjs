@@ -105,3 +105,115 @@ test('schedules: the switch stops a task without deleting it', async () => {
   await page.locator('.sched-card', { hasText: '周报' }).waitFor({ state: 'detached' });
   await page.locator('.sched-card', { hasText: '构建巡检' }).waitFor();
 });
+
+async function boundScheduleEditor(t, name, viewProblem) {
+  const post = async (path, body) => {
+    const response = await api(daemon, path, { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, ...body }) });
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  const thread = await post('/api/threads', { title: name + ' history' });
+  const schedule = await post('/api/schedules', { name, prompt: 'Check status', cron: '0 9 * * *', mode: 'same', threadId: thread.id });
+  const editor = await browser.newPage();
+  t.after(() => editor.close());
+  if (viewProblem) await editor.route('**/api/schedules', async route => {
+    const response = await route.fetch();
+    const schedules = await response.json();
+    await route.fulfill({ response, json: schedules.map(s => s.id === schedule.id ? { ...s, problem: viewProblem } : s) });
+  });
+  await openUi(editor, daemon);
+  await editor.goto(daemon.base + '/#/schedules');
+  const card = editor.locator('.sched-open', { hasText: schedule.name });
+  await card.waitFor();
+  return { editor, card, thread, schedule };
+}
+
+test('schedules: renaming while the thread list is pending keeps the binding until explicitly cleared', async (t) => {
+  const { editor, card, thread, schedule } = await boundScheduleEditor(t, 'Build check');
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  // Only hold requests made after the initial workspace has loaded.
+  await editor.route('**/api/threads', async route => { await pending; await route.continue(); });
+  const listing = editor.waitForRequest('**/api/threads');
+  await card.click();
+  await listing;
+  const save = async () => {
+    const saved = editor.waitForResponse(r => r.url().endsWith('/api/schedules/' + schedule.id) && r.request().method() === 'PATCH');
+    await editor.getByRole('button', { name: '保存修改', exact: true }).click();
+    const response = await saved;
+    assert.equal(response.status(), 200);
+    const stored = (await (await api(daemon, '/api/schedules')).json()).find(s => s.id === schedule.id);
+    return { stored, patch: response.request().postDataJSON() };
+  };
+
+  await editor.getByLabel('名称', { exact: true }).fill('Renamed check');
+  const renamed = await save();
+  assert.equal(renamed.stored.name, 'Renamed check');
+  assert.equal(renamed.stored.threadId, thread.id);
+  assert.equal(Object.hasOwn(renamed.patch, 'threadId'), false);
+
+  await editor.locator('.sched-open', { hasText: renamed.stored.name }).click();
+  await editor.getByRole('button', { name: '解绑', exact: true }).click();
+  await editor.getByRole('button', { name: '选择已有会话', exact: true }).click();
+  // Resolving the list after Unbind must not put the original thread back.
+  release();
+  await editor.locator('.pick-list').getByRole('button', { name: thread.title }).waitFor();
+  await editor.keyboard.press('Escape');
+  const cleared = await save();
+  assert.equal(cleared.patch.threadId, null);
+  assert.equal(cleared.stored.threadId, null);
+});
+
+test('schedules: bound session details distinguish a failed request from an unlisted session', async (t) => {
+  const problem = 'cron 表达式无效';
+  const { editor, card } = await boundScheduleEditor(t, 'Review build', problem);
+  assert.ok(await card.getByText(problem, { exact: true }).isVisible());
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(() => release());
+  await editor.route('**/api/threads', route => route.fulfill({ json: [] }));
+  await editor.route('**/api/threads', async route => {
+    await pending;
+    await route.fulfill({ status: 503, json: { error: 'List unavailable' } });
+  }, { times: 1 });
+
+  await card.click();
+  const form = editor.locator('.sched-form');
+  await form.getByRole('status').filter({ hasText: /^正在加载绑定会话…$/ }).waitFor({ timeout: 8000 });
+  assert.equal(await form.getByText(problem, { exact: true }).count(), 0);
+  release();
+  const failure = form.getByRole('alert').filter({ hasText: '无法读取绑定会话' });
+  await failure.waitFor();
+  assert.equal(await failure.locator('svg[aria-hidden="true"]').count(), 1);
+  await form.getByRole('button', { name: '重试', exact: true }).click();
+  await form.getByRole('status').filter({ hasText: /^已绑定会话不在列表中$/ }).waitFor();
+  assert.equal(await failure.count(), 0);
+  assert.equal(await form.getByText('首次运行时自动新建', { exact: true }).count(), 0);
+  assert.ok(await form.getByRole('button', { name: '解绑', exact: true }).isVisible());
+});
+
+test('schedules: refreshing binding details keeps the last title and offers a retry after failure', async (t) => {
+  const { editor, card, thread } = await boundScheduleEditor(t, 'Recheck build');
+  const form = editor.locator('.sched-form');
+  await card.click();
+  await form.getByText(thread.title, { exact: true }).waitFor();
+
+  await editor.route('**/api/threads', route => route.fulfill({ status: 503, json: { error: 'List unavailable' } }), { times: 1 });
+  const refresh = editor.waitForResponse(response => response.url().endsWith('/api/threads') && response.status() === 503);
+  await form.getByRole('radio', { name: '每次新会话' }).click();
+  await form.getByRole('radio', { name: '固定会话继续' }).click();
+  await refresh;
+  const failure = form.getByRole('alert').filter({ hasText: '刷新失败，显示上次会话信息' });
+  await failure.waitFor({ timeout: 8000 });
+  assert.equal(await failure.locator('svg[aria-hidden="true"]').count(), 1);
+  assert.ok(await form.getByText(thread.title, { exact: true }).isVisible());
+
+  const title = 'Latest build notes';
+  const updated = await api(daemon, '/api/threads/' + thread.id, { method: 'PATCH', body: JSON.stringify({ title }) });
+  assert.equal(updated.status, 200);
+  await form.getByRole('button', { name: '重试', exact: true }).click();
+  await form.getByText(title, { exact: true }).waitFor();
+  assert.equal(await failure.count(), 0);
+  assert.equal(await form.getByText(thread.title, { exact: true }).count(), 0);
+});

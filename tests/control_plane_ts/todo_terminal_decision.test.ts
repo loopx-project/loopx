@@ -208,7 +208,7 @@ test("delegated update is action/reason bound, not a general ownership bypass", 
 });
 
 test("mutation protocol cannot masquerade as completion or smuggle boolean strings", () => {
-  const minimal = mutation();
+  const minimal: Record<string, unknown> = mutation();
   for (const key of ["allow_user_gate_auto_acquire", "decision_target", "decision_outcome",
     "lease_idempotency_key", "lease_expected_version"]) delete minimal[key];
   assert.equal(evaluateCoordinationTodoMutationDecision(minimal).outcome, "apply");

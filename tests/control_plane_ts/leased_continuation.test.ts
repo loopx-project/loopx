@@ -123,7 +123,7 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: leased pr
   assert.equal((await f.store.readReceipt("prepare")).status, "missing");
   const released = await executeCanonicalTaskLeaseLifecycle(f.store, {operation: "release", goal_id: f.base.goal_id,
     todo_id: f.base.todo_id, owner: f.base.agent_id, idempotency_key: f.sourceProof.idempotency_key,
-    expected_version: f.sourceProof.expected_version, registered_agents: f.base.registered_agents, now: new Date()});
+    expected_version: f.sourceProof.expected_version, ttl_seconds: null, registered_agents: f.base.registered_agents, now: new Date()});
   assert.equal(released.status, "applied", JSON.stringify(released));
   const inactive = await loaded(f.store);
   assert.equal((await executeTodoContinuation(f.store, {...f.prepare,
@@ -158,7 +158,7 @@ test("adoption seals intent, recovers lost acknowledgement, and refuses a releas
   assert.equal((collision.adoption as JsonObject).reason_code, "coordination_operation_identity_mismatch");
   const released = await executeCanonicalTaskLeaseLifecycle(f.store, {operation: "release", goal_id: "goal-a",
     todo_id: f.base.todo_id, owner: "agent-b", idempotency_key: f.receiverProof.idempotency_key,
-    expected_version: f.receiverProof.expected_version, registered_agents: f.base.registered_agents, now: new Date()});
+    expected_version: f.receiverProof.expected_version, ttl_seconds: null, registered_agents: f.base.registered_agents, now: new Date()});
   assert.equal(released.status, "applied", JSON.stringify(released));
   assert.equal((await f.inspect()).can_adopt, false);
   assert.equal((await executeTodoContinuation(f.store, request)).ok, false);
@@ -181,7 +181,7 @@ test("concurrent canonical edits cannot be hidden by receipt-only adoption", asy
 });
 
 
-for (const provider of ["file", "sqlite"]) test(`${provider}: public CLI delivers prepared and adopted current context`, async t => {
+for (const provider of ["file", "sqlite"] as const) test(`${provider}: public CLI delivers prepared and adopted current context`, async t => {
   const f = await fixture(t, provider);
   const state = join(f.root, "ACTIVE_GOAL_STATE.md"), registry = join(f.root, "registry.json");
   await writeFile(state, "---\ngoal_id: goal-a\n---\n\n# Workspace\n\n## Agent Todo\n");

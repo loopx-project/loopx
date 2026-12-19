@@ -117,7 +117,6 @@ _DESCRIPTOR_KEYS: frozenset[str] = frozenset(
 BUILTIN_HOST_ADAPTER_MODULES: Mapping[str, str] = {
     "agy": "loopx.hosts.agy",
     "antigravity-app": "loopx.hosts.agy",
-    "ark-managed-agent": "loopx.hosts.ark_ma_capabilities",
     "claude": "loopx.hosts.claude_goal_mode",
     "codex-app": "loopx.hosts.codex_capabilities",
     "codex-app-server": "loopx.hosts.codex_capabilities",
@@ -130,7 +129,6 @@ BUILTIN_HOST_ADAPTER_MODULES: Mapping[str, str] = {
 # Only existing scheduler and Turn identities normalize to built-in descriptors.
 RUNTIME_HOST_ALIASES: Mapping[str, str] = {
     "antigravity_app": "antigravity-app",
-    "ark_managed_agent": "ark-managed-agent",
     "claude-code": "claude",
     "claude_code": "claude",
     "codex_app": "codex-app",

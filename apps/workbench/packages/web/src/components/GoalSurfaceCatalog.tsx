@@ -774,7 +774,8 @@ export function SurfaceNode({ id, components, ctx }: { id: string; components: R
     case 'MemoryList': return <MemoryList component={component} resolve={resolve} ctx={ctx} />;
     // The default overview already includes the native checks.
     case 'DeliveryChecks':
-      return ctx.editorial ? null : <DeliveryChecks data={ctx.data} detail={ctx.detail} />;
+      return ctx.editorial ? null : <DeliveryChecks data={ctx.data} detail={ctx.detail}
+        hasAcceptanceTree={Boolean(ctx.data.acceptanceTree)} />;
     case 'AcceptanceTreeCard': {
       if (ctx.editorial) return null;
       const tree = resolve<GoalSurfaceDataModel['acceptanceTree']>(component.tree);

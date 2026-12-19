@@ -344,8 +344,7 @@ def _add_and_claim_todo(
         agent_id,
         "--claimed-by",
         agent_id,
-        "--task-lease-idempotency-key",
-        lease_key or f"lease-{todo_id}",
+        *(["--task-lease-idempotency-key", lease_key] if lease_key is not None else []),
         cwd=cwd,
         home_dir=home_dir,
     )
@@ -615,7 +614,6 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
         goal_id=goal_id,
         agent_id=agent_id,
         text="Deliver verified progress through the turn driver lifecycle.",
-        lease_key="vt-td-01-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -763,7 +761,6 @@ def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scop
         goal_id=goal_id,
         agent_id=agent_id,
         text="Verify OAR session credential redaction hygiene and tool scope.",
-        lease_key="vt-td-02-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -959,7 +956,6 @@ def test_vt_turn_driver_03_host_failure_malformed_schema_timeout_and_recovery(
         goal_id=goal_id,
         agent_id=agent_id,
         text="Verify fail-closed fault handling and clean retry recovery.",
-        lease_key="vt-td-03-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -1308,22 +1304,24 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         project_dir, home_dir, _registry, runtime_root, base_args = _bootstrap_goal(
             root, goal_id=goal_id, agents=(agent_id,), provider=provider
         )
+        step_1_id = f"vt-td-05-{provider}-step-1"
         todo_1, _ = _add_and_claim_todo(
             base_args,
             goal_id=goal_id,
             agent_id=agent_id,
             text="Complete step one and emit a verified semantic-unit fold.",
-            lease_key=f"vt-td-05-{provider}-lease-1",
+            lease_key=step_1_id,
             cwd=project_dir,
             home_dir=home_dir,
             priority="P0",
         )
+        step_2_id = f"vt-td-05-{provider}-step-2"
         todo_2, _ = _add_and_claim_todo(
             base_args,
             goal_id=goal_id,
             agent_id=agent_id,
             text="Continue step two under KeepRaw when no inline savings apply.",
-            lease_key=f"vt-td-05-{provider}-lease-2",
+            lease_key=step_2_id,
             cwd=project_dir,
             home_dir=home_dir,
             priority="P1",
@@ -1402,7 +1400,7 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
             *common_codex,
             "--todo-id", todo_1,
             "--turn-instance-id",
-            f"vt-td-05-{provider}-step-1",
+            step_1_id,
             "--semantic-unit-fold-json",
             json.dumps(fold_step1),
             cwd=project_dir,
@@ -1429,7 +1427,7 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         rc_s2, s2_out, p_s2 = _run_json(
             *common_codex,
             "--turn-instance-id",
-            f"vt-td-05-{provider}-step-2",
+            step_2_id,
             "--semantic-unit-fold-json",
             json.dumps(fold_step2),
             cwd=project_dir,

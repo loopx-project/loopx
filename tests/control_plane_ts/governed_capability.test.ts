@@ -28,9 +28,14 @@ const providerRequest = {
   authority: settlementIdentity,
   lifecycle: {
     phase: "start",
-    idempotency_key: authority.effect_id,
+    idempotency_key: authority.effect_id as string,
   },
 };
+
+function asObject(value: unknown): Record<string, unknown> {
+  assert.ok(value && typeof value === "object" && !Array.isArray(value));
+  return value as Record<string, unknown>;
+}
 
 const providerRequestDigest =
   "sha256:76b78b8c551187420d89b4525a86d06f92d0eb1b4a7aadc65eadc38c8ec03770";
@@ -75,17 +80,17 @@ function result(status: "running" | "succeeded" | "no_change") {
     schema_version: authority.result_schema,
     invocation_id: authority.invocation_id,
     status,
-    observations: [],
-    domain_state_mutations: [],
-    domain_transition_receipts: [],
-    transition_proposals: [],
+    observations: [] as Record<string, unknown>[],
+    domain_state_mutations: [] as Record<string, unknown>[],
+    domain_transition_receipts: [] as Record<string, unknown>[],
+    transition_proposals: [] as Record<string, unknown>[],
     effect_receipt:
       status === "running"
         ? null
         : {
             schema_version: "loopx_external_effect_receipt_v0",
             invocation_id: authority.invocation_id,
-            idempotency_key: authority.effect_id,
+            idempotency_key: authority.effect_id as string,
             status: status === "no_change" ? "no_change" : "committed",
             external_ref: "synthetic-run-1",
             evidence_digest: "sha256:synthetic-evidence",
@@ -121,12 +126,12 @@ function lifecycleJournal(
     todo_id: settlementIdentity.todo_id,
     turn_instance_id: settlementIdentity.turn_instance_id,
     effect_id: settlementIdentity.effect_id,
-    completed_phases: [],
+    completed_phases: [] as string[],
     provider_result: providerResult,
-    transition_receipts: [],
-    writeback: null,
-    quota_spend: null,
-    settlement_result: null,
+    transition_receipts: [] as Record<string, unknown>[],
+    writeback: null as Record<string, unknown> | null,
+    quota_spend: null as Record<string, unknown> | null,
+    settlement_result: null as Record<string, unknown> | null,
   };
 }
 
@@ -311,7 +316,7 @@ test("material journal inspection revalidates authority before recovery writes",
       },
     });
 
-  assert.equal(reduce(admission).provider_result.status, "succeeded");
+  assert.equal(asObject(reduce(admission).provider_result).status, "succeeded");
   assert.throws(
     () => reduce({
       selected_todo: {
@@ -361,7 +366,7 @@ test("running providers may propose one admitted continuous monitor", () => {
   });
 
   assert.equal(validated.journal_status, "running");
-  assert.deepEqual(validated.result.transition_proposals, [monitorUpsert]);
+  assert.deepEqual(asObject(validated.result).transition_proposals, [monitorUpsert]);
 });
 
 test("transition proposals fail closed outside profile authority", () => {
@@ -454,7 +459,7 @@ test("successful providers may complete an admitted monitor", () => {
   });
 
   assert.equal(validated.journal_status, "ready_to_settle");
-  assert.deepEqual(validated.result.transition_proposals, [monitorComplete]);
+  assert.deepEqual(asObject(validated.result).transition_proposals, [monitorComplete]);
 });
 
 test("terminal effect receipts bind the exact settlement effect", () => {
@@ -535,8 +540,8 @@ test("one lifecycle packet validates an observed provider result and projects it
     "loopx_governed_capability_lifecycle_reduction_v0",
   );
   assert.equal(reduction.journal_status, "ready_to_settle");
-  assert.equal(reduction.provider_result.status, "succeeded");
-  assert.deepEqual(reduction.public_receipt.effects, {
+  assert.equal(asObject(reduction.provider_result).status, "succeeded");
+  assert.deepEqual(asObject(reduction.public_receipt).effects, {
     provider_invoked: true,
     external_write_observed: true,
     loopx_transitions_written: false,
@@ -571,9 +576,11 @@ test("committed lifecycle replay validates the whole journal in one reduction", 
 
   assert.equal(reduction.journal_status, "committed");
   assert.equal(reduction.start_disposition, "settled_committed");
-  assert.equal(reduction.public_receipt.status, "committed");
-  assert.equal(reduction.public_receipt.effects.loopx_state_written, true);
-  assert.equal(reduction.public_receipt.effects.quota_spent, true);
+  const publicReceipt = asObject(reduction.public_receipt);
+  const effects = asObject(publicReceipt.effects);
+  assert.equal(publicReceipt.status, "committed");
+  assert.equal(effects.loopx_state_written, true);
+  assert.equal(effects.quota_spent, true);
 });
 
 test("lifecycle packets reject tampered request and callback identity", () => {

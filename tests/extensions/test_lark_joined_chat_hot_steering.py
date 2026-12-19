@@ -1096,9 +1096,9 @@ def test_queued_prompt_reply_and_ack_previews_resolve_approved_dynamic_message_a
             ack_argv = [tok for tok in shlex.split(cmd_str)[1:] if tok != "--execute"]
     assert reply_argv is not None and ack_argv is not None
 
-    from loopx.extensions import runtime as ext_runtime
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
 
-    monkeypatch.setattr(ext_runtime, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(lark_inbox_cli, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
     monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
     (tmp_path / "isolated-home").mkdir()
 
@@ -1174,7 +1174,7 @@ def test_queued_prompt_one_shot_reply_execute_allows_subsequent_ack_and_rejects_
     import shlex
     from contextlib import redirect_stdout
     from loopx.cli_runtime import main as loopx_main
-    from loopx.extensions import runtime as ext_runtime
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
     from loopx.extensions.lark import inbox_reply, managed_inbox_steering as steering
     from loopx.extensions.lark.event_inbox import is_lark_event_inbox_processed
     from loopx.extensions.lark.joined_chat_speak_policy import (
@@ -1311,7 +1311,7 @@ def test_queued_prompt_one_shot_reply_execute_allows_subsequent_ack_and_rejects_
     reply_preview_argv = [tok for tok in reply_exec_argv if tok != "--execute"]
     ack_preview_argv = [tok for tok in ack_exec_argv if tok != "--execute"]
 
-    monkeypatch.setattr(ext_runtime, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(lark_inbox_cli, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
     monkeypatch.setenv("HOME", str(tmp_path / "isolated-home-aa"))
     (tmp_path / "isolated-home-aa").mkdir()
 
@@ -1545,7 +1545,7 @@ def test_owner_mention_fast_track_after_member_mention_produces_zero_stale_speak
     from contextlib import redirect_stdout
     from types import SimpleNamespace
     from loopx.cli_runtime import main as loopx_main
-    from loopx.extensions import runtime as ext_runtime
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
     from loopx.extensions.lark import inbox_reply, managed_inbox_steering as steering
     from loopx.extensions.lark.event_inbox import is_lark_event_inbox_processed
     from loopx.extensions.lark.joined_chat_speak_policy import joined_chat_route_key
@@ -1674,7 +1674,7 @@ def test_owner_mention_fast_track_after_member_mention_produces_zero_stale_speak
     assert reply_exec_argv is not None and ack_exec_argv is not None
     reply_text = reply_exec_argv[reply_exec_argv.index("--text") + 1]
 
-    monkeypatch.setattr(ext_runtime, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
+    monkeypatch.setattr(lark_inbox_cli, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
     monkeypatch.setenv("HOME", str(tmp_path / "isolated-home-ftc"))
     (tmp_path / "isolated-home-ftc").mkdir()
 

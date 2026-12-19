@@ -697,13 +697,14 @@ def test_due_stride_review_core_persisted_decision_passes_methodology_verifier(
         "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
         "--todo-id", successor["todo_id"], "--turn-instance-id", "stride-due",
     )
+    assert reread["heartbeat_receipt"]["settlement_identity"]["todo_id"] == successor["todo_id"]
     control = reread["replan_action_packet"]["stride_control"]
     assert control["required_on_periodic_review"] is True
 
     # Core refuses omission of stride_decision when due.
     refused = call(
         "refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-        "--replan-obligation-id", obligation["obligation_id"],
+        "--todo-id", successor["todo_id"],
         "--turn-instance-id", "stride-due",
         "--classification", "typed_blocker_writeback",
         "--delivery-batch-scale", "single_surface",
@@ -772,7 +773,7 @@ def test_due_stride_review_core_persisted_decision_passes_methodology_verifier(
     )
     accepted = call(
         "refresh-state", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
-        "--replan-obligation-id", obligation["obligation_id"],
+        "--todo-id", successor["todo_id"],
         "--turn-instance-id", "stride-due",
         "--agent-vision-json", str(vision_path),
         "--classification", "bounded_replan_progress",
