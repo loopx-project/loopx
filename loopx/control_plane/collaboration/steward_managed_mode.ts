@@ -599,7 +599,8 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
     && validEffects
     && Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
       "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id"].includes(k))
-    && ((event.error_code === undefined || event.error_code === "quota_exhausted")
+    && ((event.error_code === undefined || event.error_code === "quota_exhausted"
+        || (interrupted && event.error_code === "interrupted"))
         && event.selection_required === undefined && event.turn_instance_id === undefined
       || event.error_code === "action_selection_required" && event.selection_required === true
         && event.turn_instance_id === request.turn_instance_id);

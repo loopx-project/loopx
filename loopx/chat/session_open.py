@@ -241,6 +241,70 @@ class ManagedSessionConflict(ValueError):
     """The observed empty member directory is no longer current."""
 
 
+def rotated_thread_history_changes(session: Mapping[str, Any], new_thread: str) -> dict[str, Any]:
+    old_thread = str(session.get("upstream_thread_id") or "")
+    if not old_thread or not new_thread or new_thread == old_thread:
+        return {}
+    return {
+        "upstream_thread_id": new_thread,
+        "upstream_context_history": [
+            *(session.get("upstream_context_history") or []),
+            {"thread_id": old_thread, "manager_context_version": session.get("manager_context_version")},
+        ],
+    }
+
+
+def _has_unprompted_oar_thread(store: ChatSessionStore, session: Mapping[str, Any]) -> bool:
+    """Return true when the current OAR thread has never executed a model turn."""
+    sid, current_thread = session.get("session_id"), session.get("upstream_thread_id")
+    if not (isinstance(sid, str) and sid and isinstance(current_thread, str) and current_thread):
+        return False
+    history = session.get("upstream_context_history") or []
+    cutover_at = history[-1].get("handoff_at") if isinstance(history, list) and history and isinstance(history[-1], Mapping) else None
+    turns_dir = store._session_dir(sid) / "turns"
+    try:
+        turn_files = list(turns_dir.glob("*.json")) if turns_dir.is_dir() else []
+    except OSError:
+        return False
+    for turn_file in turn_files:
+        turn = store.load_turn(sid, turn_file.stem)
+        if not isinstance(turn, Mapping):
+            continue
+        created_at = turn.get("created_at")
+        if isinstance(cutover_at, str) and cutover_at and isinstance(created_at, str) and created_at < cutover_at:
+            continue
+        native = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
+        if (
+            int(turn.get("delta_count") or 0) > 0
+            or (turn.get("origin") != "native_loopx" and turn.get("status") == "completed")
+            or (isinstance(native, Mapping) and native.get("status") == "committed")
+        ):
+            return False
+    return True
+
+
+def _should_rotate_oar_resume_thread(
+    exc: BaseException, *, store: ChatSessionStore, session: Mapping[str, Any], work_dir: Path,
+) -> bool:
+    """Return true when typed OAR resume refusal requires rotating to a fresh directory-bound thread."""
+    from ..hosts.oar_client import OarHostError
+
+    cause = exc.__cause__
+    if not isinstance(cause, OarHostError):
+        return False
+    if cause.code == "oar_resume_cwd_mismatch":
+        registered = session.get("managed_workspace_path")
+        if not session.get("managed_worktree") or not isinstance(registered, str) or not registered:
+            return False
+        try:
+            return Path(registered).resolve() != work_dir.resolve()
+        except OSError:
+            return False
+    if cause.code == "oar_resume_cwd_unlisted":
+        return _has_unprompted_oar_thread(store, session)
+    return False
+
+
 def _unreadable_receiver(_path: Path, error: Exception) -> None:
     raise ManagedSessionConflict("Could not verify existing conversations. Refresh before retrying.") from error
 
@@ -1346,10 +1410,11 @@ class ChatSessionLifecycleMixin:
                         "project_context_migration": legacy_project_context, "manager_profile_changed": manager_profile_changed,
                         "settings_changed": settings_changed, "executor_reallocated": model_allocation is not None,
                         "isolated_answer_review": answer_fallback})
-            adapter = self._start_adapter(
+            oar_worktree_rotated = False
+            start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
                 goal_id=MANAGER_AGENT_GOAL_ID if manager_runtime is not None else session["goal_id"],
-                objective=objective, resume_thread_id=native_resume, history=native_history,
+                objective=objective, history=native_history,
                 execution_mode=str(session.get("channel_id") or "").startswith("task."),
                 project_coordination=conversation_scope(session)["kind"] == "owner_goal",
                 loopx_tools=session.get("loopx_tools") is True,
@@ -1368,7 +1433,21 @@ class ChatSessionLifecycleMixin:
                 answer_review_context=session.get("steward_context") if answer_fallback else None,
                 history_check=history_restore.check,
                 working_continuation=working_continuation,
-                oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only")
+                oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only",
+            )
+            try:
+                adapter = self._start_adapter(**start_kwargs, resume_thread_id=native_resume)
+            except CodexChatAgentError as exc:
+                if not (
+                    resume_unrestricted_oar
+                    and native_resume is not None
+                    and _should_rotate_oar_resume_thread(
+                        exc, store=self.store, session=session, work_dir=work_dir,
+                    )
+                ):
+                    raise
+                adapter = self._start_adapter(**start_kwargs, resume_thread_id=None)
+                oar_worktree_rotated = True
             try:
                 # Recovery reads back the provider-restored configuration.
                 # Only an explicit selection pins the provider across restarts.
@@ -1472,7 +1551,12 @@ class ChatSessionLifecycleMixin:
                     # finishing. It must not acquire the replacement identity.
                     self.store.update_session(session_id, expected_statuses={session["status"], "resuming"}, **changes)
                 elif conversation_scope(session)["kind"] == "owner_goal" and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE:
-                    self.store.update_session(session_id, coordination_context_version=PROJECT_CONTEXT_VERSION)
+                    goal_changes: dict[str, Any] = {"coordination_context_version": PROJECT_CONTEXT_VERSION}
+                    if oar_worktree_rotated:
+                        rotated = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
+                        if rotated:
+                            goal_changes.update(rotated, last_error_code=None)
+                    self.store.update_session(session_id, **goal_changes)
                 self.store.restore_managed_session_if_idle(
                     session_id, upstream_thread_id=adapter.upstream_thread_id,
                     upstream_mode=("chat" if selected_agent == "codex" else "default")

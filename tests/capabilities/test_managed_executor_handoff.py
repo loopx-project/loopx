@@ -324,3 +324,209 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     assert retry is None and retained["turn_id"] == final["turn_id"]
     clear_steward_monitor_check_hints(runtime, sid)
     assert not pump_managed_session_monitors(runtime) and len(client.prompts) == 2 + retry_receiver
+
+
+def test_handoff_after_prior_native_work_triggers_core_replan_and_preserves_lane_separation(
+    steward, tmp_path, monkeypatch
+):
+    """After prior native work, handoff activates Core `executor_handoff_replan_required` and chat lane never suppresses native orientation."""
+    from loopx.capabilities.native_chat.managed_handoff import delivered_context, previous_context
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.turn_driver.session_recovery import pending_executor_handoff_replan_request
+
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    row = store.load_session(sid)
+    agent = row["managed_agent_id"]
+    configured = configure_goal(
+        registry_path=runtime.registry_path,
+        goal_id=row["goal_id"],
+        write_scope=["**"],
+        boundary_authority_scopes=["**"],
+        boundary_authority_source="goal_creation_review",
+        boundary_authority_decision_id="test-handoff-replan",
+        boundary_authority_recorded_at="2026-01-01T00:00:00Z",
+        execute=True,
+    )
+    assert configured["ok"], configured
+
+    # Simulate a completed native_loopx turn on the predecessor executor before cutover.
+    prior_turn = store.accept_managed_turn(
+        sid,
+        client_turn_id="managed.prior-work",
+        message="Advance work",
+        display_message="推进一次 LoopX 任务。",
+        origin="native_loopx",
+        loopx_execution=True,
+        loopx_request=service._request(sid, agent, "prior-work", todo),
+    ).turn
+    store.update_turn(
+        sid,
+        prior_turn["turn_id"],
+        status="completed",
+        completed_at="2026-12-19T00:00:00Z",
+        response={"message": "Done step 1", "native_loopx": {"ok": True, "status": "committed"}},
+    )
+    store.update_session(sid, status="ready", active_turn_id=None)
+    store.append_message(sid, role="agent", text="Completed prior step 1.", turn_id=prior_turn["turn_id"])
+
+    status, _ = post()
+    assert status == 200
+    moved = store.load_session(sid)
+    adapter = runtime.adapters[sid]
+
+    # Core ledger now holds an active `executor_handoff_replan_required` obligation.
+    pending = pending_executor_handoff_replan_request(
+        runtime.coordination_runtime_root,
+        goal_id=moved["goal_id"],
+        agent_id=agent,
+        unbound=True,
+    )
+    assert pending is not None and pending["agent_id"] == agent
+
+    # Interactive chat probe (`lane="chat"`) sees orientation once, and acknowledging `"chat"`
+    # MUST NOT suppress `"native_loopx"` orientation for the governed Turn lane!
+    chat_prompt = previous_context(
+        store, moved, adapter, "Hello in chat", lane="chat", runtime_root=runtime.coordination_runtime_root,
+    )
+    assert "Mandatory post-handoff checks before ordinary edits" in chat_prompt
+    delivered_context(adapter, lane="chat")
+    assert previous_context(
+        store, moved, adapter, "Second chat", lane="chat", runtime_root=runtime.coordination_runtime_root,
+    ) == "Second chat"
+    native_prompt = previous_context(
+        store, moved, adapter, "Governed turn", lane="native_loopx", runtime_root=runtime.coordination_runtime_root,
+    )
+    assert "Mandatory post-handoff checks before ordinary edits" in native_prompt
+
+
+def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unlock(
+    steward, tmp_path, monkeypatch
+):
+    """Unprompted OAR sessions rotate on `oar_resume_cwd_unlisted`; cross-executor `.precommit-retry` failure unlocks 1 `.admission-retry`."""
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.chat.session_open import _should_rotate_oar_resume_thread
+    from loopx.hosts.errors import CodexChatAgentError
+    from loopx.hosts.oar_client import OarHostError
+
+    store, runtime, *_ = steward
+    sid, _client, post, _service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    assert post()[0] == 200
+    moved = store.load_session(sid)
+    worktree = observed_worktree(store, moved)
+    assert worktree is not None
+
+    unlisted_exc = CodexChatAgentError("resume failed", error_code="provider_unavailable", gate=None)
+    unlisted_exc.__cause__ = OarHostError(
+        code="oar_resume_cwd_unlisted", message="session not listed yet", failure_kind="session_missing",
+    )
+    # Unprompted OAR thread rotates safely on unlisted resume.
+    assert _should_rotate_oar_resume_thread(unlisted_exc, store=store, session=moved, work_dir=worktree) is True
+
+    # Once a prompt turn has run on the current upstream_thread_id, unlisted refusal must NOT silently discard history.
+    t_ran, _ = store.create_queued_turn(sid, client_turn_id="chat-1", message="hi")
+    store.update_turn(
+        sid,
+        t_ran["turn_id"],
+        status="completed",
+        completed_at="2026-12-19T00:00:01Z",
+        upstream_turn_id="oar-turn-1",
+        response={"message": "hello"},
+    )
+    assert _should_rotate_oar_resume_thread(
+        unlisted_exc, store=store, session=store.load_session(sid), work_dir=worktree,
+    ) is False
+
+    # Cross-executor `.precommit-retry` zero-write `host_failure` on prior host unlocks one `.admission-retry` slot.
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": moved["goal_id"],
+        "goal_instance_id": moved.get("goal_instance_id"),
+        "session_id": sid,
+        "agent_id": moved["managed_agent_id"],
+        "workspace_path": str(worktree),
+    }
+    base_token = "advancement.1111111111111111111111111111111111111111"
+    t0 = store.accept_managed_turn(
+        sid,
+        client_turn_id=f"managed.{base_token}",
+        message="advance",
+        display_message="推进一次 LoopX 任务。",
+        origin="native_loopx",
+        loopx_execution=True,
+        automatic_continuation=True,
+        loopx_request={
+            "operation": "native_turn",
+            "host": "codex-app-server",
+            "actor": actor,
+            "turn_instance_id": f"managed-session.{base_token}",
+            "todo_id": todo,
+            "work_kind": "native_turn",
+            "validation_command": None,
+        },
+    ).turn
+    store.update_turn(
+        sid,
+        t0["turn_id"],
+        status="completed",
+        completed_at="2026-12-19T00:00:02Z",
+        response={
+            "message": "failed",
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "result_kind": "host_failure",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "scheduler_acknowledged": False,
+                    "quota_spent": False,
+                },
+            },
+        },
+    )
+    t1 = store.accept_managed_turn(
+        sid,
+        client_turn_id=f"managed.{base_token}.precommit-retry",
+        message="advance",
+        display_message="推进一次 LoopX 任务。",
+        origin="native_loopx",
+        loopx_execution=True,
+        automatic_continuation=True,
+        loopx_request={
+            "operation": "native_turn",
+            "host": "codex-app-server",
+            "actor": actor,
+            "turn_instance_id": f"managed-session.{base_token}.precommit-retry",
+            "todo_id": todo,
+            "work_kind": "native_turn",
+            "validation_command": None,
+        },
+    ).turn
+    store.update_turn(
+        sid,
+        t1["turn_id"],
+        status="completed",
+        completed_at="2026-12-19T00:00:03Z",
+        response={
+            "message": "failed",
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "result_kind": "host_failure",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "scheduler_acknowledged": False,
+                    "quota_spent": False,
+                },
+            },
+        },
+    )
+    store.update_session(sid, status="ready", active_turn_id=None)
+    t0_saved = store.load_turn(sid, t0["turn_id"])
+    next_slot, prev_turn = managed_retry.retry_candidate(
+        store, actor, base_token, t0_saved, lambda _key, _turn: True,
+    )
+    assert next_slot == f"{base_token}.precommit-retry.admission-retry"
+    assert prev_turn["turn_id"] == t1["turn_id"]

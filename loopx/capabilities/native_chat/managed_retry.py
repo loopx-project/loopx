@@ -178,11 +178,21 @@ def retry_candidate(
             and _quota_exhausted_unbound_choice(operation, previous)
             and _quota_exhausted_unbound_choice(retry, existing)
         )
-        if suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX and (
-                (receiver_choice and across) or auth_failed or quota_selection):
-            attempts.append((retry, existing))
-            continue
         existing_native = completed_native_execution(existing) or {}
+        if suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX:
+            from .steward_managed_mode import managed_session_host_for_session
+
+            live_host = managed_session_host_for_session(store.load_session(actor["session_id"]) or {})
+            prior_executor_host_failure = (
+                existing_native.get("ok") is False
+                and existing_native.get("result_kind") == "host_failure"
+                and isinstance(actual, Mapping)
+                and actual.get("host") != live_host
+                and _retry_across_executors(store, actor, actual, {**actual, "host": live_host})
+            )
+            if (receiver_choice and across) or auth_failed or quota_selection or prior_executor_host_failure:
+                attempts.append((retry, existing))
+                continue
         if (operation.startswith("replan.") and existing.get("_automatic_continuation") is True
                 and _review_needs_journal(existing_native)):
             # Startup recovery is exhausted. Return the executed review to
@@ -413,7 +423,10 @@ def recovery_probe(
             "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
             "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
             "action_portfolio",
-        } and native.get("error_code") in (None, "action_selection_required", "quota_exhausted"))
+        } and (
+            native.get("error_code") in (None, "action_selection_required", "quota_exhausted")
+            or (interrupted and native.get("error_code") == "interrupted")
+        ))
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
         oar_input_refused = (

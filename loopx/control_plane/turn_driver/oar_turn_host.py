@@ -459,3 +459,74 @@ def build_oar_turn_host_runner(
         )
 
     return _run
+
+
+def choose_oar_todo(
+    *,
+    project: Path,
+    admission: FirstPartyHostGoalAdmission | None,
+    runtime_id: str,
+    executable_path: str | None = None,
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    timeout_seconds: float | None = None,
+    input_text: str,
+    admit_start: Callable[[], None] | None = None,
+    on_dispatch: Callable[[], None] | None = None,
+    oar_client: OarSessionClient | None = None,
+) -> str:
+    """Run a read-only OAR observation Turn to select one eligible Todo from `action_portfolio`."""
+    from ..work_items.action_selection_contract import parse_todo_choice
+
+    resolved_runtime = normalize_oar_turn_runtime_id(runtime_id)
+    deadline = OarTurnDeadline(timeout_seconds)
+    client = oar_client or default_oar_client()
+    if admit_start is not None:
+        admit_start()
+    if admission is not None:
+        admission.require_running(operation=f"oar_{resolved_runtime}_choice_open")
+    open_params: dict[str, object] = {
+        "runtimeId": resolved_runtime,
+        "cwd": str(project.resolve()),
+        "permissionMode": "read_only",
+        "toolScope": "read_only",
+    }
+    if executable_path:
+        open_params["executablePath"] = executable_path
+    if model:
+        open_params["model"] = model
+    if reasoning_effort:
+        open_params["effort"] = reasoning_effort
+    launch_ctx = (
+        (lambda: admission.launch_lifetime(operation=f"oar_{resolved_runtime}_choice_launch"))
+        if admission is not None
+        else nullcontext
+    )
+    with launch_ctx():
+        if on_dispatch is not None:
+            on_dispatch()
+        opened = deadline.open(client, open_params, startup_timeout=120.0)
+    session_key = str(opened["session_key"])
+    try:
+        prompt_result = run_guarded_oar_turn(
+            client,
+            session_key,
+            {"sessionKey": session_key, "input": input_text},
+            deadline=deadline,
+            on_event=lambda _: None,
+            check_running=(
+                (lambda: admission.require_running(operation=f"oar_{resolved_runtime}_choice_running"))
+                if admission is not None
+                else None
+            ),
+            check_interval=_RUNNING_GOAL_CHECK_SECONDS,
+            watcher_name=f"loopx-oar-choice-{resolved_runtime}-watch",
+        )
+        _require_oar_turn_completed(prompt_result, resolved_runtime, "", resume_id=None)
+        raw_text = str(prompt_result.get("final_text") or prompt_result.get("text") or "")
+        return str(parse_todo_choice(raw_text)["todo_id"])
+    finally:
+        try:
+            deadline.close(client, session_key)
+        except Exception:  # noqa: BLE001
+            pass

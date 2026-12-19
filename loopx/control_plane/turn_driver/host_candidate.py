@@ -118,6 +118,9 @@ def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]
 
     if configured_native_child_limit(request) is not None:
         request["turn_instance_id"] = transaction.get("turn_instance_id") or turn_key
+    handoff_orientation = plan.get("executor_handoff_orientation")
+    if isinstance(handoff_orientation, str) and handoff_orientation.strip():
+        request["executor_handoff_orientation"] = handoff_orientation.strip()
     return request
 
 
@@ -272,6 +275,7 @@ def extract_turn_authority(
         # Keep the old detached authority value without echoing its complete
         # bytes through the checked-source RPC.
         decision = deepcopy(_mapping(request["work_contract"]))
+        orientation = request.get("executor_handoff_orientation")
         return {**decision, "primary_action": primary_action,
             "execution_profile": _mapping(decision.get("execution_profile")),
             "replan_action_packet": decision.get("replan_action_packet") if checked["replan_admitted"] else None,
@@ -279,6 +283,8 @@ def extract_turn_authority(
             "_owner_blocker_guidance": checked.get("owner_blocker_guidance") is True,
             "_work_identity": dict(checked["work_identity"]),
             **({"_session_lineage": dict(checked["session_lineage"])} if include_session_lineage else {}),
+            **({"_executor_handoff_orientation": orientation.strip()}
+               if isinstance(orientation, str) and orientation.strip() else {}),
             "_model_input": projected_host_model_input(request, checked)}
 
     envelope = _mapping(request.get("turn_envelope"))
@@ -397,6 +403,9 @@ def extract_turn_authority(
     retry_remediation = request.get("retry_remediation")
     if isinstance(retry_remediation, str) and retry_remediation.strip():
         authority["retry_remediation"] = retry_remediation.strip()
+    orientation = request.get("executor_handoff_orientation")
+    if isinstance(orientation, str) and orientation.strip():
+        authority["_executor_handoff_orientation"] = orientation.strip()
     return authority
 
 
@@ -454,8 +463,13 @@ def render_prompt(
                 f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
                 f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)}).\n\n"
             )
+    authority_payload = (
+        model_input
+        if model_input is not None
+        else {k: v for k, v in authority.items() if k != "_executor_handoff_orientation"}
+    )
     authority_json = json.dumps(
-        model_input if model_input is not None else dict(authority),
+        authority_payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -529,7 +543,13 @@ def render_prompt(
             + output_schema_rules
             + "\n\n"
         )
-        instructions = static_prefix + retry_text + fold_instruction
+        handoff_orientation = str(
+            authority.get("_executor_handoff_orientation")
+            or authority.get("executor_handoff_orientation")
+            or ""
+        ).strip()
+        orientation_prefix = f"{handoff_orientation}\n\n" if handoff_orientation else ""
+        instructions = static_prefix + orientation_prefix + retry_text + fold_instruction
         full = f"{instructions}Turn request:\n{authority_json}"
         return deliver_model_input(instructions, model_input, full) if deliver_model_input else full
 
@@ -593,7 +613,13 @@ def render_prompt(
         f"{fold_instruction}"
         f"Turn authority JSON:\n{authority_json}\n\n"
     )
-    return input_prompt + output_schema_rules
+    handoff_orientation = str(
+        authority.get("_executor_handoff_orientation")
+        or authority.get("executor_handoff_orientation")
+        or ""
+    ).strip()
+    orientation_prefix = f"{handoff_orientation}\n\n" if handoff_orientation else ""
+    return orientation_prefix + input_prompt + output_schema_rules
 
 
 def _repair_minor_json_delimiters(raw: str) -> str | None:
