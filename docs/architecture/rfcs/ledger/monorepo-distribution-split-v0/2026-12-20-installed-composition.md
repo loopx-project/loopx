@@ -537,6 +537,41 @@ process termination and SQLite are real. This qualifies installed transport
 and archive boundaries, not real-model Session continuity, managed task
 settlement, rendered Workbench adoption or complete V4/V6.
 
+## Installed browser provenance and first-Goal rendering
+
+The six live browser launchers previously selected an installed interpreter but
+forced checkout imports through PYTHONPATH; their auxiliary Todo CLI calls had
+the same gap. [PR #11671](https://github.com/loopx-project/loopx/pull/11671),
+at `0388911a5c`, reuses the existing isolated Python command
+owner for both scripts and CLI calls. A negative case reproduces checkout
+borrowing before the fix. The candidate passes 18 provenance/HTTP cases,
+including source and missing-install cases for each launcher, plus five Python
+interpreter-discovery checks. Two unrelated research-history tests were excluded.
+
+A fresh production-only Core + Workspace environment contains only those two
+distributions and packaging. Deep installation/dependency checks and all 6,349
+payload hashes pass. Core is the final composition `bb6824afc384`; Workspace is
+from `ba4c68489d89`, whose Workspace payload and build inputs are unchanged in
+the final composition. This preserves their distinct artifact origins.
+
+Using that installation, real local Chrome runs the existing scenario assertions.
+First-Goal creation and Goal-draft confirmation/recovery pass: desktop/narrow
+rendering, one Goal, lost-response readback, original-operation retry, and no
+Goal writes with an unavailable Agent. Stub first-Turn failure stays visible.
+The inspected captures and raw results remain local. Models and conversation
+responses are synthetic; this is browser evidence, not native WebView or
+real-model continuity.
+
+The same run has **two passed and four failed** scenarios. Runtime readiness,
+suggestions, since-you-looked and notifications stop while their shared Chat
+action fixture imports `loopx.control_plane.testing`, which is intentionally
+absent from the split installation. These are fixture-startup failures, not
+passed installed journeys. Removing checkout borrowing exposes this next gap;
+repair the fixture at its test owner without adding testing machinery to Core.
+The four journeys' auxiliary CLI changes remain without installed end-to-end
+acceptance. The rendering stage keeps at least 2,627,067,904 bytes free under
+the 2 GiB floor. No product wheel, model execution, merge or release changes.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
