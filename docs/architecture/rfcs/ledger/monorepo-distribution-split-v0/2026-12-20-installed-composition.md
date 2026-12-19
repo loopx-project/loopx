@@ -178,6 +178,29 @@ no CLI, policy, dependency or persisted format changes. The next acceptance work
 remains installation and code gaps; real-model execution is deferred at the
 user's request.
 
+## Cold dependency install and supported Python entry
+
+Independent [#11657](https://github.com/loopx-project/loopx/pull/11657), head
+`0900af8a920eb4ee2ffdde33683de5c6b3990f6e`, supplies the tested Core wheel
+from base `fb630e2b91820b86a717e36ad848a4975fa5278b`; it is not the earlier
+three-PR combination. On macOS arm64/Python 3.13.5, `uv pip install` with an
+initially empty cache, isolated HOME and disabled user configuration resolves
+the local wheel's dependency from the explicit public PyPI index. The resulting
+environment contains only Core 2.4.3 and packaging 26.4. The dependency install
+succeeds; the Core wheel and Node runtime are local inputs, not public downloads.
+
+That environment, plus separate Python 3.11.15 and 3.15.2 environments installed
+offline from the same new cache, each pass two unchanged installed tests:
+`test_installed_core_deep_doctor_verifies_distribution_ownership` and
+`test_installed_core_starts_one_checked_task_from_goal_text`. The six executions
+cover deep installation diagnosis, rejection of a copied launcher, no task writes
+without Node, a checked first task, original-Turn replay, and one host invocation
+and quota settlement. Each environment's 6,201 Core payloads match the wheel
+before and after execution; each uses nine isolated installed-Python calls.
+These deterministic CLI cases use no model. They qualify this bounded Core
+entry on three Python versions, not every supported platform, native host,
+in-place upgrade, cold source build or complete R1/M3 installation.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
@@ -185,8 +208,9 @@ and TypeScript transaction payoff remain separately qualified. Real-model
 Session continuity, full App/IM correction/pause/resume/return journeys and
 public split prerelease installation remain open. A prior cold source-install
 probe exceeded its unchanged budget while fetching a platform dependency;
-it is not a successful cold-install result. These offline installations do not
-replace that evidence. No merge, release, new default or normative acceptance
+it is not a successful cold-install result. The bounded Core dependency install
+above and the earlier offline installations do not replace that evidence.
+No merge, release, new default or normative acceptance
 change is claimed.
 
 Continue from the matching artifacts and existing owners: qualify the remaining

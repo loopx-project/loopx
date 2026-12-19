@@ -140,12 +140,32 @@ list 文件打开数为 650 → 444 → 370。各轮绝对耗时存在波动，�
 事务切换。provider 在请求时照常加载；CLI、策略、依赖和持久化格式不变。
 后续继续处理安装与代码缺口；按用户要求暂不执行真实模型验收。
 
+## 冷依赖安装与受支持 Python 入口
+
+独立 [#11657](https://github.com/loopx-project/loopx/pull/11657) 的 head
+`0900af8a920eb4ee2ffdde33683de5c6b3990f6e` 提供本次 Core wheel，base 为
+`fb630e2b91820b86a717e36ad848a4975fa5278b`，不属于此前三 PR 组合。
+在 macOS arm64/Python 3.13.5 上，`uv pip install` 使用初始为空的缓存、
+隔离 HOME 并禁用用户配置，从显式指定的公共 PyPI 索引解析本地 wheel 的依赖。
+安装后环境仅包含 Core 2.4.3 和 packaging 26.4。依赖安装成功；Core wheel
+及 Node runtime 仍为本地输入，并非公开下载。
+
+该环境及使用同一新缓存离线安装的独立 Python 3.11.15、3.15.2 环境，分别通过
+两项未修改的安装测试：`test_installed_core_deep_doctor_verifies_distribution_ownership`
+和 `test_installed_core_starts_one_checked_task_from_goal_text`。六次执行覆盖
+深度安装诊断、拒绝复制的启动器、缺少 Node 时不写入任务、完成并校验首个任务、
+重放原 Turn，以及仅一次 host 调用和额度结算。每个环境的 6,201 个 Core 文件
+在执行前后均与 wheel 一致，各使用九次隔离的安装版 Python 调用。
+这些确定性 CLI 用例未调用模型，仅验证三个 Python 版本上的有限 Core 入口，
+不代表全部支持平台、原生 host、同环境升级、冷源码构建或完整 R1/M3 安装。
+
 ## 剩余验收
 
 R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript
 事务迁移收益仍须分别验证。真实模型 Session 连续性、完整 App/IM 纠正、暂停、
 恢复与结果返回，以及公开拆分预发行安装仍未完成。此前冷源码安装探针在下载平台
-依赖时超过原预算，不能算作冷安装成功；本次离线安装不替代该证据。本记录不宣称
+依赖时超过原预算，不能算作冷安装成功；上述有限 Core 依赖安装与此前离线安装
+不替代该证据。本记录不宣称
 合并、发布、新默认值或规范性验收变更。
 
 继续沿匹配产物与既有 owner 验证剩余安装及产品旅程，将真实模型和发布门槛与
