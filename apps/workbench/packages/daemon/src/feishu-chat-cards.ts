@@ -953,10 +953,10 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
   // A tool title can be the command itself, so it gets the same masking as the command summary.
   const actionTitle = maskToolText(oneLine(input.title || '待确认操作'), 140);
   const summary = redactToolParams(input.toolCall);
-  // The command summary lives in the shrinkable body (not pinned lead elements) so degradation
-  // shrinks the real copy instead of duplicating it. Long summaries fold behind a panel in the
-  // full card so the approval buttons stay above the fold.
-  const bodyText = summary && oneLine(summary) !== actionTitle
+  // P2-3: leadElements stays strictly for the tool/meta header. The summary renders
+  // ONLY in the body slot (collapsible panel for long summaries in the full card,
+  // plain shrinkable markdown in degraded tiers) so degradation never duplicates it.
+  const summaryBody = summary && oneLine(summary) !== actionTitle
     ? (summary.length > 400
         ? '查看命令与参数详情：\n```\n' + summary.replace(/```/g, "'''") + '\n```'
         : '```\n' + summary.replace(/```/g, "'''") + '\n```')
@@ -964,13 +964,6 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
   const leadElements: Array<Record<string, unknown>> = [
     mdElement(`**请求操作**：${actionTitle}`),
   ];
-  if (bodyText) {
-    if (summary.length > 400) {
-      leadElements.push(collapsiblePanel('查看命令与参数详情', [mdElement(bodyText)], false));
-    } else {
-      leadElements.push(mdElement(bodyText));
-    }
-  }
 
   const options = input.options.slice(0, 6);
   const actionOptions: AdaptiveActionOption[] = options.length > 0
@@ -999,7 +992,16 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
     `也可直接引用此卡片回复：/approve（同意）、/deny（拒绝）${optionGuide ? `，或序号（${optionGuide}）` : ''}。`,
   );
 
-  const card = makeCard(title, 'action', [...leadElements, ...actionElements, note], { tag: '待审批', summary: `等你批准：${actionTitle}` });
+  const card = makeCard(title, 'action', [
+    ...leadElements,
+    ...(summaryBody
+      ? (summary.length > 400
+          ? [collapsiblePanel('查看命令与参数详情', [mdElement(summaryBody)], false)]
+          : [mdElement(summaryBody)])
+      : []),
+    ...actionElements,
+    note,
+  ], { tag: '待审批', summary: `等你批准：${actionTitle}` });
   if (fitsFeishuCardBudget(card)) {
     return finalizeCard(card, approvalFallbackLines(input, actionTitle, summary, optionGuide, url), 0);
   }
@@ -1012,7 +1014,7 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
     '待审批',
     `等你批准：${actionTitle}`,
     leadElements,
-    bodyText || actionTitle,
+    summaryBody || actionTitle,
     actionElements,
   );
   return finalizeCard(degraded, approvalFallbackLines(input, actionTitle, summary, optionGuide, url), tier);
@@ -1114,12 +1116,49 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   // Degradable body: the plan table / long question text.
   let bodyElements: Array<Record<string, unknown>> = [];
   let bodyFallbackText = '';
+  let isForm = false;
   // Question prompts (form branch) rendered inside the form so they survive compaction.
   let questionLines: string[] = [];
-  const isForm = !single && normalized.length > 0 && normalized.length <= 6;
   const singleQuestionMd = single && !single.multiple && single.options.length > 0 && single.options.length <= 4
     ? `**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`
     : null;
+
+  // Parameterized form renderer: question prompts, option descriptions (full card only),
+  // select/input controls and the submit button. labelMaxRunes / promptMaxRunes shrink
+  // display text under budget pressure while opt.value and callbacks stay exact.
+  const buildFormElements = (opts: { includeDescriptions: boolean; labelMaxRunes: number; promptMaxRunes: number }): Array<Record<string, unknown>> =>
+    normalized.flatMap((q, qIdx) => {
+      const els: Array<Record<string, unknown>> = [];
+      els.push(mdElement(clipRunes(questionLines[qIdx] ?? '', opts.promptMaxRunes)));
+      if (opts.includeDescriptions) {
+        const descLines = q.options
+          .filter(opt => opt.description)
+          .map(opt => `- ${clipRunes(oneLine(maskFeishuEmails(opt.label)), opts.labelMaxRunes)}：${clipRunes(oneLine(maskFeishuEmails(opt.description ?? '')), 80)}`)
+          .join('\n');
+        if (descLines) els.push(mdElement(descLines));
+      }
+      if (q.options.length > 0) {
+        els.push({
+          tag: q.multiple ? 'multi_select_static' : 'select_static',
+          name: `q_${qIdx}`,
+          placeholder: { tag: 'plain_text', content: q.multiple ? '选择一项或多项' : '请选择一项' },
+          width: 'fill',
+          options: q.options.map(opt => ({
+            text: { tag: 'plain_text', content: clipRunes(oneLine(maskFeishuEmails(opt.label)), opts.labelMaxRunes) },
+            value: opt.value,
+          })),
+        });
+      }
+      if (q.freeText || q.customFieldId || q.options.length === 0) {
+        els.push({
+          tag: 'input',
+          name: `c_${qIdx}`,
+          placeholder: { tag: 'plain_text', content: q.options.length > 0 ? '或填写自定义回答（可选）' : '请输入回答…' },
+          width: 'fill',
+        });
+      }
+      return els;
+    });
 
   if (single && !single.multiple && single.options.length > 0 && single.options.length <= 4) {
     if (singleQuestionMd) {
@@ -1165,55 +1204,34 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
       });
     }
   } else if (normalized.length > 0 && normalized.length <= 6) {
-    // Form branch: one card with a select/input + submit button per question.
-    // Question prompts live INSIDE the form (next to their select control); the option
-    // echo lines are redundant with select_static and only exist in the shrinkable
-    // plain-text fallback. Select/input controls, submit and cancel buttons and exact
-    // callback values are never dropped by any budget fallback.
+    // Form branch: every card here (multi-question, single multi-select, single >4
+    // options, or free-text-only) renders one form with select/input + submit.
+    // Question prompts live inside the form; select/input controls, submit and
+    // cancel buttons and exact callback values are never dropped by any budget
+    // fallback. Option descriptions render in the full card and drop first under
+    // compaction, then option display labels / prompts shrink.
+    isForm = true;
     questionLines = normalized.map((q, qIdx) => {
       const prefix = normalized.length > 1 ? `${qIdx + 1}. ` : '';
       return `**${prefix}${clipRunes(oneLine(maskFeishuEmails(q.question)), 240)}**`;
     });
 
-    const formBodyElements = normalized.map((q, qIdx) => {
-      const els: Array<Record<string, unknown>> = [];
-      els.push(mdElement(questionLines[qIdx] ?? ''));
-      if (q.options.length > 0) {
-        els.push({
-          tag: q.multiple ? 'multi_select_static' : 'select_static',
-          name: `q_${qIdx}`,
-          placeholder: { tag: 'plain_text', content: q.multiple ? '选择一项或多项' : '请选择一项' },
-          width: 'fill',
-          options: q.options.map(opt => ({
-            text: { tag: 'plain_text', content: clipRunes(oneLine(maskFeishuEmails(opt.label)), 60) },
-            value: opt.value,
-          })),
-        });
-      }
-      if (q.freeText || q.customFieldId || q.options.length === 0) {
-        els.push({
-          tag: 'input',
-          name: `c_${qIdx}`,
-          placeholder: { tag: 'plain_text', content: q.options.length > 0 ? '或填写自定义回答（可选）' : '请输入回答…' },
-          width: 'fill',
-        });
-      }
-      return els;
-    }).flat();
-
     actionElements.push({
       tag: 'form',
       name: `input_form_${input.inputId.slice(0, 8)}`,
       vertical_spacing: '8px',
-      elements: [...formBodyElements, {
-        tag: 'button',
-        name: 'submit_form',
-        text: { tag: 'plain_text', content: '提交回答' },
-        type: 'primary_filled',
-        size: 'small',
-        form_action_type: 'submit',
-        value: { a: 'input_form', id: input.inputId },
-      }],
+      elements: [
+        ...buildFormElements({ includeDescriptions: true, labelMaxRunes: 60, promptMaxRunes: 240 }),
+        {
+          tag: 'button',
+          name: 'submit_form',
+          text: { tag: 'plain_text', content: '提交回答' },
+          type: 'primary_filled',
+          size: 'small',
+          form_action_type: 'submit',
+          value: { a: 'input_form', id: input.inputId },
+        },
+      ],
     });
   } else {
     // More than 6 questions: the card cannot host a form for them all, so it lists the
@@ -1286,27 +1304,60 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   }
 
   // Fallback 2 (form branch): the form's select/input controls and submit button are
-  // unshrinkable, so compact everything around them: drop the redundant option echo
-  // lines (select_static already displays the options) and shrink/truncate question
-  // prompts and any remaining body text, checking the budget at each step.
+  // unshrinkable, so compact the form ITSELF through a parameterized ladder:
+  // (a) drop option descriptions, (b) shrink option display labels 60 -> 36 -> 20
+  // -> 12 -> 8 -> 4 and question prompts, never mutating opt.value and never
+  // dropping submit_form / input_cancel. P1-2: the plan never vanishes either —
+  // a visible plan snippet shrinks alongside the form.
   if (isForm) {
-    const formCard = (bodyMd: string): FeishuCardPayload => makeCard(title, 'action', [
+    // Wrap the compacted form controls + submit button in the same form container the
+    // full card uses, so degraded tiers stay answerable (submit_form never dropped).
+    const formCard = (planMd: string, formOpts: { includeDescriptions: boolean; labelMaxRunes: number; promptMaxRunes: number }): FeishuCardPayload => makeCard(title, 'action', [
       ...leadElements,
-      ...(bodyMd ? [mdElement(bodyMd)] : []),
-      ...actionElements,
+      ...(planMd ? [mdElement(planMd)] : []),
+      {
+        tag: 'form',
+        name: `input_form_${input.inputId.slice(0, 8)}`,
+        vertical_spacing: '8px',
+        elements: [
+          ...buildFormElements(formOpts),
+          {
+            tag: 'button',
+            name: 'submit_form',
+            text: { tag: 'plain_text', content: '提交回答' },
+            type: 'primary_filled',
+            size: 'small',
+            form_action_type: 'submit',
+            value: { a: 'input_form', id: input.inputId },
+          },
+        ],
+      },
+      // The footer actions (cancel / open-in-LoopX) are part of every other tier;
+      // degraded form tiers must keep them answerable too.
+      ...actionElements.filter(el => el.tag !== 'form'),
     ], { tag: '待回答', summary });
-    const compacted = formCard('');
-    if (fitsFeishuCardBudget(compacted)) {
-      return finalizeCard(compacted, inputFallbackLines(input, title, planText, single, normalized, url, hint), 2);
+    const planSnippet = (maxRunes: number): string =>
+      clipMarkdownSafe(planText || '', maxRunes, '\n…');
+    const ladder: Array<{ includeDescriptions: boolean; labelMaxRunes: number; promptMaxRunes: number }> = [
+      { includeDescriptions: false, labelMaxRunes: 60, promptMaxRunes: 240 },
+      { includeDescriptions: false, labelMaxRunes: 36, promptMaxRunes: 160 },
+      { includeDescriptions: false, labelMaxRunes: 20, promptMaxRunes: 120 },
+      { includeDescriptions: false, labelMaxRunes: 12, promptMaxRunes: 80 },
+      { includeDescriptions: false, labelMaxRunes: 8, promptMaxRunes: 60 },
+      { includeDescriptions: false, labelMaxRunes: 4, promptMaxRunes: 40 },
+    ];
+    const planCaps = [1_500, 800, 400, 200, 80];
+    for (let i = 0; i < ladder.length; i += 1) {
+      const planMax = i < planCaps.length ? planCaps[i] : 80;
+      const candidate = formCard(planSnippet(planMax), ladder[i]);
+      if (fitsFeishuCardBudget(candidate)) {
+        return finalizeCard(candidate, inputFallbackLines(input, title, planText, single, normalized, url, hint), 2);
+      }
     }
-    const shrunkQuestion = clipMarkdownSafe(questionLines.join('\n\n'), 1_200, '\n…');
-    const shrunk = formCard(shrunkQuestion);
-    if (fitsFeishuCardBudget(shrunk)) {
-      return finalizeCard(shrunk, inputFallbackLines(input, title, planText, single, normalized, url, hint), 2);
-    }
-    const minimal = formCard(clipMarkdownSafe(questionLines.join('\n\n'), 300, '\n…'));
-    if (fitsFeishuCardBudget(minimal)) {
-      return finalizeCard(minimal, inputFallbackLines(input, title, planText, single, normalized, url, hint), 3);
+    // Last resort: bare form with the smallest plan snippet.
+    const bare = formCard(planSnippet(80), { includeDescriptions: false, labelMaxRunes: 4, promptMaxRunes: 40 });
+    if (fitsFeishuCardBudget(bare)) {
+      return finalizeCard(bare, inputFallbackLines(input, title, planText, single, normalized, url, hint), 3);
     }
   }
 

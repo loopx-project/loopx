@@ -914,3 +914,168 @@ test('plan + form card does not echo the question/option list twice', () => {
   );
   assert.ok(collectCallbackValues(card.card.body.elements).some(v => v.a === 'input_cancel'), 'cancel button stays');
 });
+
+test('Codex probe: 6x20 60-CJK option labels (with and without descriptions) fit with submit + cancel + exact values', () => {
+  const mk = (withDesc: boolean, error?: string) => buildInputCard({
+    inputId: 'inp-probe-6x20',
+    threadId: 't-1',
+    threadTitle: '探针表单',
+    title: '探针表单',
+    ...(error ? { error } : {}),
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `pq${qi}`,
+      question: `第 ${qi + 1} 题：请选择`,
+      options: Array.from({ length: 20 }, (_, oi) => ({
+        value: `pq${qi}-o${oi}`,
+        label: `选项标签第${qi}题第${oi}项这是一个六十个字符的非常长的标签`,
+        ...(withDesc ? { description: `选项${oi}的详细说明文字内容，用于验证表单降级路径` } : {}),
+      })),
+    })),
+  });
+  for (const withDesc of [false, true]) {
+    const card = mk(withDesc);
+    assert.equal(fitsFeishuCardBudget(card.card), true, `6x20 desc=${withDesc} must fit: ${cardByteLength(card.card)} bytes`);
+    assert.ok(card.cardJson.includes('input_form'), 'submit_form survives');
+    assert.ok(card.cardJson.includes('input_cancel'), 'cancel survives');
+    const formValues = collectCallbackValues(card.card.body.elements).filter(v => v.a === 'input_form');
+    assert.equal(formValues.length, 1);
+    assert.equal(formValues[0]?.id, 'inp-probe-6x20');
+    // Exact option values survive unmutated in the select controls.
+    const selects = (card.cardJson.match(/"tag":"select_static"/g) || []).length;
+    assert.equal(selects, 6, 'all six select controls survive');
+    for (let qi = 0; qi < 6; qi += 1) {
+      for (let oi = 0; oi < 20; oi += 1) {
+        assert.ok(card.cardJson.includes(`"value":"pq${qi}-o${oi}"`), `option value pq${qi}-o${oi} unmutated`);
+      }
+    }
+  }
+  // Error-update path on the same 6x20.
+  const errCard = mk(true, '请回答所有问题后再提交');
+  assert.equal(fitsFeishuCardBudget(errCard.card), true, `error 6x20 must fit: ${cardByteLength(errCard.card)} bytes`);
+  assert.ok(errCard.cardJson.includes('提交未成功'), 'error banner survives');
+  assert.ok(errCard.cardJson.includes('input_form') && errCard.cardJson.includes('input_cancel'), 'buttons survive error path');
+});
+
+test('Codex probe: 1x100 60-emoji option labels fit with submit + cancel + exact values', () => {
+  const card = buildInputCard({
+    inputId: 'inp-probe-1x100',
+    threadId: 't-1',
+    threadTitle: '海量emoji',
+    title: '海量emoji',
+    questions: [{
+      id: 'hq',
+      question: '请从海量选项中选择',
+      options: Array.from({ length: 100 }, (_, oi) => ({
+        value: `ho-${oi}`,
+        label: `🎯选项标签第${oi}项📌这是一个很长很长的标签🚀`,
+      })),
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true, `1x100 emoji must fit: ${cardByteLength(card.card)} bytes`);
+  assert.ok(card.cardJson.includes('input_form') && card.cardJson.includes('input_cancel'), 'buttons survive');
+  for (let oi = 0; oi < 100; oi += 1) {
+    assert.ok(card.cardJson.includes(`"value":"ho-${oi}"`), `option value ho-${oi} unmutated`);
+  }
+});
+
+test('Codex probe: plan + 6x40 form over budget keeps a visible plan snippet + form + buttons', () => {
+  // A 6-column x 101-row plan table (expands past the component budget) plus a
+  // 6x40 long-option form: the full card genuinely overflows 28 KB, so the
+  // degradation ladder runs and PLANMARK must stay visible.
+  const rows = Array.from({ length: 101 }, (_, i) => `| ${i + 1} | 值${i} | 备注${i} | 数据${i} | 说明${i} | 其他${i} |`).join('\n');
+  const plan = 'PLANMARK 迁移计划：\n\n| a | b | c | d | e | f |\n| --- | --- | --- | --- | --- | --- |\n' + rows;
+  const card = buildInputCard({
+    inputId: 'inp-plan-over',
+    threadId: 't-1',
+    threadTitle: '计划加表单',
+    title: '计划加表单',
+    kind: 'plan',
+    plan,
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `pq${qi}`,
+      question: `第 ${qi + 1} 题：请选择`,
+      options: Array.from({ length: 40 }, (_, oi) => ({
+        value: `pq${qi}-o${oi}`,
+        label: `选项标签第${qi}题第${oi}项这是一个六十个字符的非常长的标签`,
+        description: `选项${oi}的详细说明文字内容`,
+      })),
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true, `plan+form must fit: ${cardByteLength(card.card)} bytes`);
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('PLANMARK'), 'the plan subject never vanishes');
+  assert.ok(card.card.body.elements.some(el => el.tag === 'form'), 'the form stays');
+  assert.ok(card.cardJson.includes('input_form') && card.cardJson.includes('input_cancel'), 'buttons stay');
+});
+
+test('Codex probe: single-question form (multiple / >4 options / free-text) keeps its form controls', () => {
+  // P1-1/P2-4: isForm must match every card entering the form branch, not just multi-question ones.
+  const multi = buildInputCard({
+    inputId: 'inp-single-multi',
+    threadId: 't-1',
+    threadTitle: '单题多选',
+    title: '单题多选',
+    questions: [{
+      id: 'sm', question: '可多选吗？', multiple: true,
+      options: Array.from({ length: 8 }, (_, i) => ({ value: `sm-${i}`, label: `选项${i}`, description: `说明${i}` })),
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(multi.card), true);
+  assert.ok(multi.cardJson.includes('multi_select_static'), 'multiple-select control survives');
+  assert.ok(multi.cardJson.includes('input_form') && multi.cardJson.includes('input_cancel'), 'buttons survive');
+  assert.ok(multi.cardJson.includes('说明0'), 'option description renders in the full form card');
+
+  const free = buildInputCard({
+    inputId: 'inp-single-free',
+    threadId: 't-1',
+    threadTitle: '单题自由输入',
+    title: '单题自由输入',
+    questions: [{ id: 'sf', question: '请输入回答', options: [] }],
+  });
+  assert.equal(fitsFeishuCardBudget(free.card), true);
+  assert.ok(free.cardJson.includes('input_form') && free.cardJson.includes('input_cancel'), 'free-text form keeps its buttons');
+});
+
+test('a normal form card renders option descriptions', () => {
+  const card = buildInputCard({
+    inputId: 'inp-desc-form',
+    threadId: 't-1',
+    threadTitle: '带描述表单',
+    title: '带描述表单',
+    questions: [
+      { id: 'dq1', question: '第一题', options: [{ value: 'a', label: '选项甲', description: '这是选项甲的详细说明' }, { value: 'b', label: '选项乙' }] },
+      { id: 'dq2', question: '第二题', multiple: true, options: [{ value: 'c', label: '选项丙', description: '这是选项丙的详细说明' }] },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  assert.ok(card.cardJson.includes('这是选项甲的详细说明'), 'single-select option description renders');
+  assert.ok(card.cardJson.includes('这是选项丙的详细说明'), 'multi-select option description renders');
+});
+
+test('approval card renders the command summary exactly once and fits', () => {
+  // One marker-valued field plus padding fields so the redacted summary is long enough
+  // to take the collapsible-panel path (summary > 400) while the marker itself survives.
+  const uniqueMarker = 'QQQQQQQQQ_' + 'q'.repeat(50);
+  const big: Record<string, unknown> = { only_field: uniqueMarker + ' tail text that pushes the summary past the panel threshold' };
+  for (let i = 0; i < 40; i += 1) big[`pad_${i}`] = 'p'.repeat(50);
+  const card = buildApprovalCard({
+    approvalId: 'appr-once',
+    threadId: 't-1',
+    threadTitle: '唯一标记审批',
+    title: 'Run long script',
+    toolCall: { rawInput: big },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true, `approval card must fit: ${cardByteLength(card.card)} bytes`);
+  const text = collectMarkdownText(card.card.body.elements);
+  const occurrences = text.split(uniqueMarker).length - 1;
+  assert.equal(occurrences, 1, `the summary must appear exactly once (P2-3 leadElements leak), found ${occurrences}`);
+  assert.ok(!text.includes('请求操作：QQQQQQQQQ'), 'the summary never duplicates the action header');
+  assert.deepEqual(
+    collectCallbackValues(card.card.body.elements).filter(v => v.a === 'approval').map(v => v.opt).sort(),
+    ['allow', 'reject'],
+  );
+});
