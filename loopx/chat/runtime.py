@@ -848,17 +848,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     self.turn_release_wakeup.notify()
                 return
             if managed_turn_recovery_allowed(session, turn, managed=managed, owner_dead=True):
-                if state == LOCK_HOLDER_DEAD or (
-                    state == LOCK_HOLDER_RELEASED and not process_is_alive(current["pid"])
-                ):
-                    code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
-                                     if state == LOCK_HOLDER_DEAD else (WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE))
-                    statuses = {"starting", "running", "interrupting"}
-                    if (session and session.get("steward_context") and turn and turn.get("status") == "starting"
-                            and turn.get("execution_dispatch") == "pending"):
-                        code, message = BEFORE_DISPATCH_CODE, BEFORE_DISPATCH_MESSAGE
-                        statuses = {"starting"}  # A concurrent stop must win over replay.
-                    self._fail_turn(session_id, turn_id, code, message, status="failed", expected_statuses=statuses)
+                code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
+                                 if state == LOCK_HOLDER_DEAD else (WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE))
+                statuses = {"starting", "running", "interrupting"}
+                if (session and session.get("steward_context") and turn and turn.get("status") == "starting"
+                        and turn.get("execution_dispatch") == "pending"):
+                    code, message = BEFORE_DISPATCH_CODE, BEFORE_DISPATCH_MESSAGE
+                    statuses = {"starting"}  # A concurrent stop must win over replay.
+                self._fail_turn(session_id, turn_id, code, message, status="failed", expected_statuses=statuses)
             else:
                 # An earlier recovery may have persisted the exact failed result
                 # and then lost its event, message or claim write. The typed
