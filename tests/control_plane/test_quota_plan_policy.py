@@ -544,3 +544,22 @@ def test_cli_quota_status_and_plan_classify_unmigrated_goal_as_blocked_health(
         assert payload["next_automatic_turn"]["goal_id"] == "canonical-goal"
     finally:
         restart_effect_runtime()
+
+
+def test_quota_plan_rpc_count_is_independent_of_attention_page_size() -> None:
+    from unittest.mock import patch
+
+    from loopx.control_plane import effect_runtime
+
+    row = {"goal_id": "g", "source": "run_history", "quota": {"state": "eligible"}}
+    counts = []
+    for size in (1, 10, 50):
+        payload = _status_payload(goal=_goal("g"), attention=row)
+        payload["attention_queue"]["items"].extend(
+            {**row, "goal_id": f"other-{i}"} for i in range(1, size)
+        )
+        with patch.object(effect_runtime, "effect_runtime_request", wraps=effect_runtime.effect_runtime_request) as rpc:
+            plan = build_quota_plan(payload, mode="plan")
+        assert [item["goal_id"] for item in plan["groups"]["eligible"]] == ["g"]
+        counts.append(rpc.call_count)
+    assert len(set(counts)) == 1, counts
