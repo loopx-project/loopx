@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
+import type { HandoverTarget } from './auto-handover.js';
 import { countCronFires, cronMatches, describeCron, hasCalendarDate, isValidTimezone, nextCron, parseCron, zonedParts, type CronFields } from './cron.js';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
@@ -27,7 +28,24 @@ export interface ScheduleView extends ScheduleRecord {
 interface RunOutcome {
   status: ScheduleRunRecord['status'];
   message: string | null;
+  recoverableAgentFailure?: boolean;
 }
+
+interface ScheduleFallbackAttempt {
+  target: HandoverTarget;
+  fromAgent: string;
+  tried: Set<string>;
+}
+
+interface FallbackContext {
+  scheduleId: string;
+  agent: string;
+  tried: Set<string>;
+  at: Date;
+  manual: boolean;
+}
+
+const MAX_SCHEDULE_FALLBACKS = 2;
 
 function runOutcome(end: TurnEnd, quiet: boolean): RunOutcome {
   if (end.outcome === 'error' || end.outcome === 'interrupted') return { status: 'error', message: end.message || null };
@@ -110,6 +128,8 @@ export class Scheduler {
   private readonly outcomes = new Map<string, RunOutcome>();
   /** Covers async thread setup before a durable running row exists. */
   private readonly firing = new Set<string>();
+  /** Tracks per-run fallback lineage so scheduled failures can auto-switch boundedly. */
+  private readonly fallbackContexts = new Map<string, FallbackContext>();
 
   constructor(
     private readonly store: Store,
@@ -143,6 +163,35 @@ export class Scheduler {
     this.unsubscribe?.();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.fallbackContexts.clear();
+  }
+
+  private isRecoverableAgentFailure(ev: StoredEvent, end: TurnEnd): boolean {
+    if (end.outcome !== 'error' || !ev.turnId) return false;
+    if (ev.data.code === 'plan_exhausted' || ev.data.code === 'agent_login_required' || ev.data.code === 'agent_cli_missing') {
+      return true;
+    }
+    const events = this.store.listTurnEvents(ev.threadId, ev.turnId);
+    return !events.some(e => e.type === 'message.delta' || e.type === 'message.replace' || e.type === 'tool.start');
+  }
+
+  private async runFallback(ctx: FallbackContext): Promise<void> {
+    if (this.stopped || ctx.tried.size > MAX_SCHEDULE_FALLBACKS || this.firing.has(ctx.scheduleId)) return;
+    const s = this.store.getSchedule(ctx.scheduleId);
+    if (!s) return;
+    this.firing.add(s.id);
+    try {
+      const target = await this.manager.autoHandover.scheduleFallback(s.agent, s.permissionMode, ctx.tried);
+      if (!target || this.stopped) return;
+      const tried = new Set(ctx.tried);
+      tried.add(target.agent);
+      await this.fireReady(s, ctx.at, ctx.manual, { target, fromAgent: ctx.agent, tried });
+      this.changed();
+    } catch {
+      // Failure is recorded in schedule_runs; keep scheduler loop resilient.
+    } finally {
+      this.firing.delete(s.id);
+    }
   }
 
   /** A turn's ending settles its run: done, error, or skipped when it was stopped. */
@@ -159,9 +208,14 @@ export class Scheduler {
     }
     const end = turnOutcome(ev);
     if (!end || !ev.turnId) return;
-    const outcome = runOutcome(end, ev.data.quiet === true);
+    const outcome: RunOutcome = {
+      ...runOutcome(end, ev.data.quiet === true),
+      recoverableAgentFailure: this.isRecoverableAgentFailure(ev, end),
+    };
     const run = this.store.findScheduleRunByTurn(ev.turnId);
     if (run) {
+      const fallbackCtx = this.fallbackContexts.get(run.id);
+      this.fallbackContexts.delete(run.id);
       const paused = this.store.transaction(() => {
         this.store.updateScheduleRun(run.id, { status: outcome.status, finishedAt: new Date().toISOString(), ...(outcome.message ? { message: outcome.message } : {}) });
         return run.todoId ? this.store.finishTodoFollowUp(run.id) : false;
@@ -177,6 +231,9 @@ export class Scheduler {
         this.archiveQuiet(run.threadId, run.scheduleId ? ev.turnId : null);
       }
       this.changed();
+      if (fallbackCtx && outcome.recoverableAgentFailure && (!run.threadId || !this.manager.loopx?.handoffLocked?.(run.threadId))) {
+        void this.runFallback(fallbackCtx);
+      }
       return;
     }
     // The turn finished before its run row was written; remembered for when the row appears.
@@ -415,10 +472,11 @@ export class Scheduler {
     }
   }
 
-  private async fireReady(s: ScheduleRecord, at: Date, manual: boolean): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
+  private async fireReady(s: ScheduleRecord, at: Date, manual: boolean, fallback?: ScheduleFallbackAttempt): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
     s = this.schedule(s.id);
-    if (this.expired(s, at)) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
-    if (!manual && (this.stopped || !s.enabled)) return { status: 'skipped' };
+    if (!fallback && this.expired(s, at)) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
+    if (!fallback && !manual && (this.stopped || !s.enabled)) return { status: 'skipped' };
+    if (this.stopped) return { status: 'skipped' };
     const now = at.toISOString();
     const record = (status: 'skipped' | 'error', message: string, threadId: string | null = null): { status: 'skipped' | 'error'; message: string } => {
       this.store.insertScheduleRun({ id: randomUUID(), scheduleId: s.id, status, threadId, turnId: null, startedAt: now, finishedAt: now, message });
@@ -427,64 +485,97 @@ export class Scheduler {
     if (this.store.runningScheduleRun(s.id)) return record('skipped', '上一轮还没有结束，这次跳过');
     let threadId: string;
     let created = false;
-    const bound = s.mode === 'same' && s.threadId ? this.store.getThread(s.threadId) : null;
-    if (s.mode === 'same' && s.threadId && !bound) return record('error', '绑定的对话已删除', s.threadId);
+    const bound = !fallback && s.mode === 'same' && s.threadId ? this.store.getThread(s.threadId) : null;
+    if (!fallback && s.mode === 'same' && s.threadId && !bound) return record('error', '绑定的对话已删除', s.threadId);
     if (bound?.archivedAt) return record('error', '绑定的对话已归档，恢复它或换一个', bound.id);
+    const activeAgent = fallback ? fallback.target.agent : bound ? bound.agent : s.agent;
+    const tried = fallback ? new Set(fallback.tried) : new Set([activeAgent]);
+    const canFallback = !(bound && this.manager.loopx?.handoffLocked?.(bound.id)) && tried.size <= MAX_SCHEDULE_FALLBACKS;
+    const tryNextFallback = async (): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string } | null> => {
+      if (!canFallback || this.stopped) return null;
+      const target = await this.manager.autoHandover.scheduleFallback(s.agent, s.permissionMode, tried);
+      if (!target || this.stopped) return null;
+      const nextTried = new Set(tried);
+      nextTried.add(target.agent);
+      return this.fireReady(s, at, manual, { target, fromAgent: activeAgent, tried: nextTried });
+    };
     if (bound) {
       threadId = bound.id;
     } else {
       try {
         const thread = await this.manager.createThread({
-          agent: s.agent,
+          agent: activeAgent,
           cwd: s.cwd,
           title: `${shortDate(at, s.timezone)} ${s.name}`,
           permissionMode: s.permissionMode,
+          ...(fallback?.target.model ? { model: fallback.target.model } : {}),
           schedule: { id: s.id, name: s.name },
         });
         threadId = thread.id;
         created = true;
-        if (s.mode === 'same') this.store.updateSchedule(s.id, { threadId: thread.id });
+        if (!fallback && s.mode === 'same') this.store.updateSchedule(s.id, { threadId: thread.id });
       } catch (err) {
-        return record('error', err instanceof Error ? err.message : String(err));
+        const errOut = record('error', err instanceof Error ? err.message : String(err));
+        const next = await tryNextFallback();
+        return next ?? errOut;
       }
     }
+    if (fallback) {
+      this.manager.notice(threadId, `原 Agent ${fallback.fromAgent} 启动或执行失败，已自动切换为 ${fallback.target.agent} 执行本次定时任务`);
+    }
     // The first 'same' run can create a thread too, but it is meant for reuse.
-    const newThread = s.mode === 'new';
+    const newThread = fallback ? true : s.mode === 'new';
     const text = s.prompt.replace(/\{\{date\}\}/g, localDate(at, s.timezone));
+    const runId = randomUUID();
     try {
-      const runId = randomUUID();
       const started = await this.manager.startTurn(threadId, { text, scheduled: true }, undefined, false, undefined, turnId => {
         // startTurn invokes this inside the same transaction as turn.started. A failed commit
         // rolls back both the reservation and run row; errors after a committed start still count.
         const current = this.schedule(s.id);
-        if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) throw new HttpError(409, 'schedule expired');
-        if (!manual && (this.stopped || !current.enabled)) throw new HttpError(409, 'schedule disabled');
+        if (!fallback && this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) throw new HttpError(409, 'schedule expired');
+        if (this.stopped || (!fallback && !manual && !current.enabled)) throw new HttpError(409, 'schedule disabled');
         if (this.store.runningScheduleRun(s.id)) throw new HttpError(409, 'schedule already running');
-        const runCount = (current.runCount ?? 0) + 1;
-        this.store.updateSchedule(s.id, { runCount, ...(current.maxRuns != null && runCount >= current.maxRuns ? { enabled: false } : {}) });
+        if (!fallback) {
+          const runCount = (current.runCount ?? 0) + 1;
+          this.store.updateSchedule(s.id, { runCount, ...(current.maxRuns != null && runCount >= current.maxRuns ? { enabled: false } : {}) });
+        }
         this.store.insertScheduleRun({ id: runId, scheduleId: s.id, status: 'running', threadId, newThread,
           turnId, startedAt: now, finishedAt: null, message: null });
+        if (canFallback) {
+          this.fallbackContexts.set(runId, { scheduleId: s.id, agent: activeAgent, tried, at, manual });
+        }
       });
-      if (!('turnId' in started)) return record('skipped', '对话里已有一轮在运行', threadId);
+      if (!('turnId' in started)) {
+        this.fallbackContexts.delete(runId);
+        return record('skipped', '对话里已有一轮在运行', threadId);
+      }
       const outcome = this.outcomes.get(started.turnId);
       if (outcome) {
         this.outcomes.delete(started.turnId);
+        this.fallbackContexts.delete(runId);
         if (outcome.status === 'quiet' && newThread) this.archiveQuiet(threadId, started.turnId);
         this.store.updateScheduleRun(runId, { status: outcome.status, finishedAt: new Date().toISOString(), ...(outcome.message ? { message: outcome.message } : {}) });
+        if (outcome.recoverableAgentFailure) {
+          const next = await tryNextFallback();
+          if (next) return next;
+        }
       }
       return { status: 'running' };
     } catch (err) {
+      this.fallbackContexts.delete(runId);
       // Discard only setup that never committed a turn; actual conversation history survives.
       if (created && !this.store.listEventsOfType(threadId, 'turn.started').length) {
         await this.manager.deleteThread(threadId).catch(() => undefined);
-        if (this.store.getSchedule(s.id)?.threadId === threadId) this.store.updateSchedule(s.id, { threadId: null });
+        if (!fallback && this.store.getSchedule(s.id)?.threadId === threadId) this.store.updateSchedule(s.id, { threadId: null });
       }
       const current = this.store.getSchedule(s.id);
       if (!current) return { status: 'skipped', message: '定时任务已删除' };
       // A rejected start rolled back the callback's write. Persist the stop gate outside it.
-      if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
+      if (!fallback && this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
       if (err instanceof HttpError && err.status === 409) return record('skipped', '对话里已有一轮在运行', created ? null : threadId);
-      return record('error', err instanceof Error ? err.message : String(err), created ? null : threadId);
+      const errOut = record('error', err instanceof Error ? err.message : String(err), created ? null : threadId);
+      const next = await tryNextFallback();
+      return next ?? errOut;
     }
   }
 

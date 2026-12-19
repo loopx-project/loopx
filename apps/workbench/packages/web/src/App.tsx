@@ -2833,11 +2833,30 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const createGoalNow = async (text: string, pictures: PreparedImage[], videos: PreparedVideo[], created: (threadId: string) => void) => {
     const images: LaunchImage[] = pictures.map(image => ({ data: image.data, mimeType: image.mimeType }));
     try {
-      const automatic = draftContinue && canContinueLaunch(launchLimits, draftGoalLevel, !!(images.length || videos.length), text);
-      const { done } = await createGoalFromComposer({ api, token, launch: { agent: draftAgent, cwd: draftCwd, permission: draftGoalLevel,
-        objective: text, executionOwner: automatic ? 'core_turn' : undefined },
-        model: draftModel, effort: draftEffort, images,
-        retry: goalAttempt.current ?? undefined, onAttempt: attempt => { goalAttempt.current = attempt; } });
+      const hasMedia = !!(images.length || videos.length);
+      const managedAutomatic = draftContinue && canContinueLaunch(launchLimits, draftGoalLevel, hasMedia, text);
+      const reviewedExecutor = !managedAutomatic && ownerView && draftContinue
+        && canContinueLaunch(reviewedLimits, draftGoalLevel, hasMedia, text)
+        ? reviewedLimits!.executorId
+        : undefined;
+      const automatic = managedAutomatic || Boolean(reviewedExecutor);
+      const { done } = await createGoalFromComposer({
+        api,
+        token,
+        launch: {
+          agent: draftAgent,
+          cwd: draftCwd,
+          permission: draftGoalLevel,
+          objective: text,
+          ...(automatic ? { executionOwner: 'core_turn' as const } : {}),
+          ...(reviewedExecutor ? { unrestrictedExecutor: reviewedExecutor, model: draftModel, effort: draftEffort } : {}),
+        },
+        model: draftModel,
+        effort: draftEffort,
+        images,
+        retry: goalAttempt.current ?? undefined,
+        onAttempt: attempt => { goalAttempt.current = attempt; },
+      });
       goalAttempt.current = null;
       created(done.threadId); setDraftMain(false); setSelectedId(done.threadId); setView('thread'); goalsChanged();
       if (automatic && done.delivery === 'uncertain') setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: done.threadId });
@@ -2868,10 +2887,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
       // dialog, so it opens for that.
       if (!id && draftMain && !draftTeam) {
-        // A native executor without an enforced sandbox requires an explicit
-        // confirmation in the review dialog whenever auto-continue is enabled.
-        if (goalCap && (!goalCap.available || (ownerView && draftContinue && canContinueLaunch(goalCap.reviewedLaunch,
-          draftGoalLevel, !!(images.length || videos.length), text)))) {
+        if (goalCap && !goalCap.available) {
           return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
         }
         return await createGoalNow(text, images, videos, created);

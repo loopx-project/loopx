@@ -240,6 +240,42 @@ export class AutoHandover {
     return out;
   }
 
+  /**
+   * Pick the next healthy fallback agent for a scheduled run that failed to start or
+   * failed with zero agent output / plan exhaustion. Honors configured `orders[agent]`
+   * first, otherwise same-adapter siblings, preferring candidates with verified healthy
+   * quota over unreadable ones and never widening permissionMode.
+   */
+  async scheduleFallback(
+    sourceAgent: string,
+    permissionMode: string,
+    exclude: ReadonlySet<string>,
+  ): Promise<HandoverTarget | null> {
+    const agents = await this.manager.listAgents();
+    const kind = agents.find(a => a.id === sourceAgent)?.adapter;
+    const listed = this.settings().orders[sourceAgent];
+    const order: HandoverTarget[] = listed
+      ?? (kind ? agents.filter(a => a.id !== sourceAgent && a.adapter === kind).map(a => ({ agent: a.id })) : []);
+    let unreadableFallback: HandoverTarget | null = null;
+    for (const target of order) {
+      if (exclude.has(target.agent)) continue;
+      const agent = agents.find(a => a.id === target.agent && a.available && !a.hidden);
+      if (!agent) continue;
+      if (permissionMode !== 'full_access' && !agent.capabilities.permissionModes.includes(permissionMode as 'ask' | 'auto_edit')) continue;
+      const targetModel = await this.manager.handoverModel(target.agent, target.model);
+      if (target.model && !targetModel) continue;
+      const concrete = { agent: target.agent, ...(targetModel ? { model: targetModel } : {}) };
+      const { quota, fresh, unreadable } = await this.candidateQuota(target.agent);
+      if (quota && fresh) this.recover(concrete, quota);
+      if (this.isBlocked(concrete)) continue;
+      const windows = quota ? instanceWindows(quota, targetModel) : [];
+      if (windows.some(w => w.usedPercent >= this.settings().threshold)) continue;
+      if (!unreadable) return target;
+      unreadableFallback ??= target;
+    }
+    return unreadableFallback;
+  }
+
   async settled(id: string, turnId: string): Promise<SettledOutcome> {
     const attempt = this.attempts.get(id);
     if (!attempt || attempt.turnId !== turnId) return 'none';

@@ -3,7 +3,7 @@ import type { Api } from '../api';
 import { t } from '../i18n';
 import { discoveryErrorText, discoveryIsRunning, visibleCandidates } from '../loopx/discovery';
 import { LoopDiscoverySession, type DiscoveryView } from '../loopx/discovery-session';
-import { canContinueLaunch, type GoalAgentCapability, type GoalPermission } from '../loopx/launch';
+import { type GoalAgentCapability, type GoalPermission } from '../loopx/launch';
 import { createLoopOneClick, OneClickError, type CreatedLoop, type OneClickAttempt, type OneClickSource } from '../loopx/one-click';
 import { goalPrefill, starterTemplates, type GoalPrefill } from '../loopx/starter-templates';
 import { IconActivity, IconClose, IconEdit, IconPalette, IconSparkle, IconTarget } from './icons';
@@ -72,7 +72,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, launchLimi
     busyRef.current = true;
     setBusy({ key, phase: 'drafting' }); setErrors(current => { const next = { ...current }; delete next[key]; return next; });
     try {
-      const created = await createLoopOneClick({ api, token, agent, model, effort, permission, source, launchLimits, retry: attempts.current.get(key), onPhase: phase => setBusy({ key, phase }) });
+      const created = await createLoopOneClick({ api, token, agent, model, effort, permission, source, launchLimits, reviewedLimits, retry: attempts.current.get(key), onPhase: phase => setBusy({ key, phase }) });
       attempts.current.delete(key);
       session.current?.refresh();
       onCreated(created);
@@ -165,13 +165,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, launchLimi
               aria-busy={busy?.key === candidate.id || undefined}
               onClick={() => {
                 if (busyRef.current) return;
-                const permission = permissionFor(prefill);
-                if (!candidate.schedule && canContinueLaunch(reviewedLimits, permission, false,
-                  candidate.objective, candidate.completion ?? '', candidate.boundary ?? '')) {
-                  onCustomize({ ...prefill, initialPermission: permission });
-                  return;
-                }
-                void create(candidate.id, { row: candidate, cwd }, permission);
+                void create(candidate.id, { row: candidate, cwd }, permissionFor(prefill));
               }}
             >
               {phaseLabel(candidate.id) ?? t('loopDiscovery.createShort')}
