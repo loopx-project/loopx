@@ -87,12 +87,7 @@ def project_steward_endpoint_capabilities(
             and row.get("executable_installed") is True
             and row.get("unavailable_reason") == "oar_read_only_unavailable"
         ):
-            row = {
-                **row,
-                "available": True,
-                "unavailable_reason": None,
-                "steward_available": True,
-            }
+            row = {**row, "steward_available": True}
         projected.append(row)
     return projected
 

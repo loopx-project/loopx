@@ -13,7 +13,9 @@ from loopx.capabilities.machine_configuration.builtins import build_builtin_mach
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.endpoint_catalog import project_steward_endpoint_capabilities
-from loopx.chat.manager import MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, open_manager_session
+from loopx.chat.manager import (
+    MANAGER_AGENT_GOAL_ID, MANAGER_AGENT_OBJECTIVE, manager_executor_allocation, open_manager_session,
+)
 from loopx.chat.oar_chat_adapter import OarChatAdapter
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
@@ -78,7 +80,11 @@ def test_trusted_owner_capabilities_model_catalog_and_complete_steward_turn(
     payload = _capabilities_http(runtime, tmp_path)
     row = _agy_row(payload)
     assert payload["manager"]["runtime"]["runtime_profile"] == "trusted_owner"
-    assert (row["available"], row["unavailable_reason"], row["steward_available"]) == (True, None, True)
+    assert (row["available"], row["unavailable_reason"], row["steward_available"]) == (
+        False, "oar_read_only_unavailable", True)
+    assert manager_executor_allocation(
+        runtime, "agy-cli", endpoint_capabilities=runtime.capabilities(),
+    )["available"] is True
     assert row["trusted_owner_steward_supported"] is True
 
     client = _FakeOarClient(responses=["Steward answer complete."])

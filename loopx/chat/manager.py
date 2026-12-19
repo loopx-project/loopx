@@ -554,7 +554,7 @@ def _controller_endpoint_availability(
 
             rows = project_steward_endpoint_capabilities(rows, runtime.get("runtime_profile"))
     return {
-        str(row.get("agent_id")): bool(row.get("available"))
+        str(row.get("agent_id")): bool(row.get("available") or row.get("steward_available"))
         for row in rows
         if isinstance(row, Mapping) and str(row.get("agent_id") or "")
     }
