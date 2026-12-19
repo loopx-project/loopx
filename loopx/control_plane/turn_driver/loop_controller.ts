@@ -6,7 +6,7 @@ import { settlementIdentityFromPlan } from "../effect_program.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 import { COMPLETE_TURN_DECISION_VERSION, completePlanningFacts,
   turnEnvelopeRoute as typedTurnRoute } from "../quota/turn_envelope.ts";
-import { replanFollowup } from "../quota/run_decision.ts";
+import { quotaCooldownSeconds, replanFollowup } from "../quota/run_decision.ts";
 import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
@@ -791,7 +791,8 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
     if (quotaExhaustedReplan && provenReplanQuotaExhaustion(result, observed, obligation)) {
-      return replanFollowup(decision, waitCount, null, 600);
+      const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
+      return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
     }
     if (!provenReplanRejection(result, observed, obligation)) return {};
     return replanFollowup(decision, waitCount, {

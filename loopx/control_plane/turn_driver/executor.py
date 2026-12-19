@@ -1066,6 +1066,9 @@ def _host_result_stage(
                 terminal["error_code"] = rejected_launch
             elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
                 terminal["error_code"] = host_observation["error_code"]
+            reset_seconds = host_observation.get("quota_reset_seconds")
+            if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
+                terminal["quota_reset_seconds"] = reset_seconds
             return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):

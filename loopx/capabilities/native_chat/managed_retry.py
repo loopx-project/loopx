@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 import time
 from collections.abc import Callable, Mapping
 from itertools import islice
@@ -12,6 +11,11 @@ from typing import TYPE_CHECKING, Any
 from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCHEMA_VERSION
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+from ...control_plane.turn_driver.host_failure import (
+    QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS,
+    QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS,
+    extract_quota_reset_seconds,
+)
 from ...control_plane.turn_driver.loop_controller import (
     ScheduledTurnCheck, scheduled_turn_followups,
 )
@@ -31,7 +35,10 @@ from .steward_monitor_turns import (
     ADVANCEMENT_ATTEMPT_SUFFIXES,
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
-    _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES, _is_zero_effect_pre_dispatch_failed_turn,
+    ADVANCEMENT_QUOTA_RETRY_PREFIX,
+    _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES,
+    _is_zero_effect_pre_dispatch_failed_turn,
+    is_advancement_attempt_suffix,
 )
 
 if TYPE_CHECKING:
@@ -39,11 +46,8 @@ if TYPE_CHECKING:
 
 ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
 Recover = Callable[[str, Mapping[str, Any]], bool]
-_QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600
-_QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000
-_QUOTA_RESET_RE = re.compile(
-    r"Resets in\s+(?=\d)(?:(?P<h>\d{1,3})h)?(?:(?P<m>\d{1,2})m)?(?:(?P<s>\d{1,4})s)?\b"
-)
+QuotaRecover = Callable[[str, Mapping[str, Any], int], bool]
+_QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS = 3600
 
 
 def _is_quota_exhausted_native(native: Mapping[str, Any]) -> bool:
@@ -55,7 +59,7 @@ def _is_quota_exhausted_native(native: Mapping[str, Any]) -> bool:
     return native.get("error_code") is None and "Individual quota reached" in str(native.get("error") or "")
 
 
-def quota_cooldown_due_ms(turn: Mapping[str, Any]) -> int | None:
+def quota_cooldown_due_ms(turn: Mapping[str, Any], *, quota_attempt: int = 1) -> int | None:
     """Return epoch ms when a quota-exhausted turn is eligible for retry, or None if not quota-exhausted."""
     native = completed_native_execution(turn)
     if not native or not _is_quota_exhausted_native(native):
@@ -63,17 +67,19 @@ def quota_cooldown_due_ms(turn: Mapping[str, Any]) -> int | None:
     completed = parse_timestamp(turn.get("completed_at"))
     if completed is None:
         return None
-    cooldown = _QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS
-    error_text = str(native.get("error") or "")
-    match = _QUOTA_RESET_RE.search(error_text)
-    if match is not None:
-        parsed = (
-            int(match.group("h") or 0) * 3600
-            + int(match.group("m") or 0) * 60
-            + int(match.group("s") or 0)
-        )
-        if parsed > 0:
-            cooldown = max(_QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS, min(_QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS, parsed))
+    explicit = native.get("quota_reset_seconds")
+    if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
+        cooldown = max(QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS, min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS, explicit))
+    else:
+        parsed = extract_quota_reset_seconds(str(native.get("error") or ""))
+        if parsed is not None:
+            cooldown = parsed
+        else:
+            normalized_attempt = quota_attempt if isinstance(quota_attempt, int) and quota_attempt >= 1 else 1
+            cooldown = min(
+                _QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS,
+                QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS * (2 ** min(normalized_attempt - 1, 3)),
+            )
     return int((completed.timestamp() + cooldown) * 1000)
 
 
@@ -189,6 +195,10 @@ def retry_candidate(
             # This attempt cannot be retried again. Its own receipt must qualify
             # separately before a later observation window may open.
             return None, existing
+        if suffix == ADVANCEMENT_ADMISSION_RETRY_SUFFIX and selecting and _quota_exhausted_unbound_choice(retry, existing):
+            # Bounded pre-commit/admission retries are exhausted on quota; hand
+            # the verified unbound attempt to numbered .quota-retry.<N> recovery.
+            return None, existing
         if existing.get("status") in {"failed", "interrupted"} or (
                 existing.get("status") == "completed"
                 and ((existing.get("response") or {}).get("native_loopx") or {}).get("ok") is not True):
@@ -227,6 +237,35 @@ def _only_selection_or_preparation(
                 and "step_outcomes" not in row for i, row in enumerate(events, 1))
         and isinstance(events[1].get("payload"), Mapping)
         and events[1]["payload"].get("phase") == "manager_context"
+        and events[-2].get("payload") == result
+    )
+
+
+def _oar_prestart_input_refusal(
+    prior: Mapping[str, Any], events: list[Any], result: Mapping[str, Any],
+) -> bool:
+    """Verify OAR rejected an oversized prompt before any runtime turn started."""
+    request = prior.get("loopx_request")
+    upstream = prior.get("upstream_turn_id")
+    if (not isinstance(request, Mapping) or request.get("host") != "oar"
+            or result.get("ok") is not False or result.get("status") != "failed"
+            or result.get("result_kind") != "host_failure" or result.get("error_code") != "input_too_large"
+            or prior.get("delta_count") != 0 or not isinstance(upstream, str) or not upstream):
+        return False
+    return (
+        [event.get("kind") for event in events]
+        == ["turn.queued", "agent.phase", "manager.context", "turn.started",
+            "agent.phase", "native_loopx.result", "turn.completed"]
+        and all(row.get("sequence") == i and row.get("event_id") == str(i)
+                and "step_outcomes" not in row for i, row in enumerate(events, 1))
+        and isinstance(events[1].get("payload"), Mapping)
+        and events[1]["payload"].get("phase") == "manager_context"
+        and isinstance(events[3].get("payload"), Mapping)
+        and events[3]["payload"].get("upstream_turn_id") == upstream
+        and set(events[3]["payload"]) <= {"upstream_turn_id", "sandbox_policy"}
+        and isinstance(events[4].get("payload"), Mapping)
+        and set(events[4]["payload"]) == {"label"}
+        and str(events[4]["payload"].get("label") or "").startswith("正在连接 ")
         and events[-2].get("payload") == result
     )
 
@@ -377,13 +416,17 @@ def recovery_probe(
         } and native.get("error_code") in (None, "action_selection_required", "quota_exhausted"))
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
+        oar_input_refused = (
+            not preparing and not interrupted and not selection_only and not refused
+            and _oar_prestart_input_refusal(prior, events, native)
+        )
         # A missing/extra event or any upstream start leaves the original attempt in place.
         if preparing:
             kinds = [e.get("kind") for e in events]
             if (prior.get("response") is not None or kinds != ["turn.queued", "turn.failed"]
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
-        elif (not _only_selection_or_preparation(events, native, interrupted=interrupted)
+        elif (not (oar_input_refused or _only_selection_or_preparation(events, native, interrupted=interrupted))
               or (not selection_only and (interrupted
                   or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")))
               or not _unmodified_turn_start(native)
@@ -405,36 +448,37 @@ def recovery_probe(
                 replan_resume_keys=[], exact_attempt=True)
         inspection = None
         idle_thread = None
-        if key and (launch or (obligation and journal == "zero_write")):
+        if key and (launch or ((obligation or oar_input_refused) and journal == "zero_write")):
             inspection = inspect_loopx_turn_journal(root, goal_id=actor["goal_id"],
                 agent_id=actor["agent_id"], turn_key=key, retry_failed=True)
-            session = service.store.load_session(sid) or {}
-            thread, home = session.get("upstream_thread_id"), session.get("codex_home")
-            preceding = None
-            if launch:
-                # A warm adapter may not need preparation on this Turn. In that
-                # case bind its adjacent reply to the last completed native task.
-                anchor = prior
-                if "native_context_preparation" not in prior:
-                    anchor = service.store.previous_reply_turn(sid, before_turn_id=prior["turn_id"]) or {}
-                    preceding = anchor.get("upstream_turn_id")
-                    if anchor.get("status") != "completed" or not isinstance(preceding, str) or not preceding:
+            if launch or obligation:
+                session = service.store.load_session(sid) or {}
+                thread, home = session.get("upstream_thread_id"), session.get("codex_home")
+                preceding = None
+                if launch:
+                    # A warm adapter may not need preparation on this Turn. In that
+                    # case bind its adjacent reply to the last completed native task.
+                    anchor = prior
+                    if "native_context_preparation" not in prior:
+                        anchor = service.store.previous_reply_turn(sid, before_turn_id=prior["turn_id"]) or {}
+                        preceding = anchor.get("upstream_turn_id")
+                        if anchor.get("status") != "completed" or not isinstance(preceding, str) or not preceding:
+                            return False
+                    prepared = anchor.get("native_context_preparation")
+                    if (not isinstance(prepared, Mapping)
+                            or prepared.get("schema_version") != "codex_native_context_preparation_v0"
+                            or prepared.get("planned_method") != "thread/resume"):
                         return False
-                prepared = anchor.get("native_context_preparation")
-                if (not isinstance(prepared, Mapping)
-                        or prepared.get("schema_version") != "codex_native_context_preparation_v0"
-                        or prepared.get("planned_method") != "thread/resume"):
-                    return False
-                launch["source_thread_id"] = prepared.get("source_thread_id")
-            start, end = parse_timestamp(prior.get("created_at")), parse_timestamp(prior.get("completed_at"))
-            try:
-                if (thread and home and start and end and codex_thread_idle_during(
-                        Path(home), thread_id=thread, started_at=start, completed_at=end,
-                        preceding_turn_id=preceding)):
-                    idle_thread = thread
-            except (OSError, ValueError):
-                # Rotation, a partial write or a read timeout leaves dispatch unknown.
-                idle_thread = None
+                    launch["source_thread_id"] = prepared.get("source_thread_id")
+                start, end = parse_timestamp(prior.get("created_at")), parse_timestamp(prior.get("completed_at"))
+                try:
+                    if (thread and home and start and end and codex_thread_idle_during(
+                            Path(home), thread_id=thread, started_at=start, completed_at=end,
+                            preceding_turn_id=preceding)):
+                        idle_thread = thread
+                except (OSError, ValueError):
+                    # Rotation, a partial write or a read timeout leaves dispatch unknown.
+                    idle_thread = None
         # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
         observed = {key: prior.get(key) for key in (
             "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
@@ -469,11 +513,156 @@ def recovery_probe(
             **({"selection_quota_recovery": True} if selection_quota_recovery else {}),
             **({"selection_event": projected} if selection_only else {}),
             **({"refused_launch": launch, "observation": native.get("journal_observation")} if launch else {}),
+            **({"oar_prestart_refusal": True} if oar_input_refused else {}),
             "before_start": True, "journal": journal, "inspection": inspection, "obligation": obligation,
             "idle_thread": idle_thread})
         return result.get("retry_allowed") is True
 
     return probe
+
+
+def quota_recovery_probe(
+    service: Any, actor: dict[str, Any], *, todo_id: str | None = None, choices: dict[str, str] | None = None,
+) -> QuotaRecover:
+    """Observe a zero-write quota_exhausted turn and defer retry admission + backoff to TS."""
+    def probe(operation: str, prior: Mapping[str, Any], quota_attempt: int) -> bool:
+        from .managed_goal_continuation import record_check
+
+        sid = actor["session_id"]
+        if has_steward_delivery_output(prior) or not prior.get("turn_id") or not prior.get("completed_at"):
+            return False
+        pre_dispatch = (
+            ADVANCEMENT_QUOTA_RETRY_PREFIX in operation
+            and _is_zero_effect_pre_dispatch_failed_turn(prior)
+        )
+        native = completed_native_execution(prior)
+        if not pre_dispatch and (prior.get("status") != "completed" or not native or not _is_quota_exhausted_native(native)):
+            return False
+        request = service._request(sid, actor["agent_id"], operation, todo_id)
+        if choices is not None:
+            request["advancement_choices"] = choices
+        if actor != request["actor"] or prior.get("loopx_request") != request:
+            return False
+        registry, root = native_goal_source(service.controller, actor["goal_id"])
+        if root is None:
+            return False
+        observed = {k: prior.get(k) for k in (
+            "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
+            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code", "completed_at",
+        )}
+        observed["has_error"] = prior.get("error") is not None
+        if "_automatic_continuation" in prior:
+            observed["automatic_advancement"] = prior["_automatic_continuation"] is True
+        if pre_dispatch:
+            journal = _inspect_turn_native_journals(
+                root, actor=actor, turn=prior,
+                attempt_turn_instance_id=request["turn_instance_id"],
+                primary_resume_keys=[], replan_resume_keys=[], exact_attempt=True,
+            )
+            if journal != "absent":
+                return False
+            observed["response"] = None
+            result = service.admit(request, continuation_retry={
+                "quota_recovery": True,
+                "pre_dispatch_recovery": True,
+                "quota_attempt": quota_attempt,
+                "now_ms": time.time_ns() // 1_000_000,
+                "prior": observed,
+                "journal": journal,
+                "inspection": None,
+            })
+            if result.get("retry_allowed") is True:
+                return True
+            due_ms = result.get("next_eligible_at_ms")
+            if isinstance(due_ms, int):
+                record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
+            return False
+        assert native is not None
+        selection_only = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
+        key = native.get("resume_turn_key")
+        journal = _inspect_turn_native_journals(
+            root, actor=actor, turn=prior,
+            attempt_turn_instance_id=request["turn_instance_id"],
+            primary_resume_keys=[key] if isinstance(key, str) and key else [],
+            replan_resume_keys=[], exact_attempt=True,
+        )
+        inspection = None
+        if not selection_only:
+            if not isinstance(key, str) or not key or journal != "zero_write":
+                return False
+            inspection = inspect_loopx_turn_journal(
+                root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
+            )
+        elif journal != "absent":
+            return False
+        projected_keys = (
+            "ok", "schema_version", "mode", "effects", "effects_scope", "agent_selection",
+            "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id",
+        ) if selection_only else (
+            "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
+            "error_code", "quota_reset_seconds", "host_failure", "agent_selection", "receipt",
+            "resume_turn_key", "quota_slot_spend_count", "selection_required", "turn_instance_id",
+        )
+        projected = {k: native[k] for k in projected_keys if k in native}
+        if "quota_reset_seconds" not in projected:
+            parsed_reset = extract_quota_reset_seconds(str(native.get("error") or ""))
+            if parsed_reset is not None:
+                projected["quota_reset_seconds"] = parsed_reset
+        observed["response"] = {"native_loopx": projected}
+        result = service.admit(request, continuation_retry={
+            "quota_recovery": True,
+            "quota_attempt": quota_attempt,
+            "now_ms": time.time_ns() // 1_000_000,
+            "prior": observed,
+            "journal": journal,
+            "inspection": inspection,
+            **({"selection_event": projected, "selection_quota_exhausted": True} if selection_only else {}),
+        })
+        if result.get("retry_allowed") is True:
+            return True
+        due_ms = result.get("next_eligible_at_ms")
+        if isinstance(due_ms, int):
+            record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
+        return False
+
+    return probe
+
+
+def quota_retry_candidate(
+    store: Any, actor: Mapping[str, Any], slot_operation: str, latest_operation: str,
+    latest_turn: Mapping[str, Any], quota_recover: QuotaRecover | None,
+) -> str | None:
+    """Resolve the next numbered .quota-retry.<N> operation once TS authorizes recovery."""
+    if quota_recover is None or latest_operation == slot_operation:
+        return None
+    suffix = latest_operation[len(slot_operation):] if latest_operation.startswith(slot_operation) else ""
+    native = completed_native_execution(latest_turn)
+    pre_dispatch = (
+        suffix.startswith(ADVANCEMENT_QUOTA_RETRY_PREFIX)
+        and _is_zero_effect_pre_dispatch_failed_turn(latest_turn)
+    )
+    if not pre_dispatch and (not native or not _is_quota_exhausted_native(native)):
+        return None
+    if suffix.startswith(ADVANCEMENT_QUOTA_RETRY_PREFIX):
+        ordinal_text = suffix[len(ADVANCEMENT_QUOTA_RETRY_PREFIX):]
+        if not (ordinal_text.isascii() and ordinal_text.isdecimal() and not ordinal_text.startswith("0")):
+            return None
+        current_ordinal = int(ordinal_text)
+        next_ordinal = current_ordinal + 1
+        quota_attempt = current_ordinal + 2
+    elif suffix in ADVANCEMENT_ATTEMPT_SUFFIXES and suffix:
+        next_ordinal = 1
+        quota_attempt = 3 if suffix.endswith(ADVANCEMENT_ADMISSION_RETRY_SUFFIX) and ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX in suffix else 2
+    else:
+        return None
+    candidate = f"{slot_operation}{ADVANCEMENT_QUOTA_RETRY_PREFIX}{next_ordinal}"
+    if not MANAGED_OPERATION_ID_RE.fullmatch(candidate):
+        return None
+    if store.turn_for_client(actor["session_id"], "managed." + candidate) is not None:
+        return None
+    if not quota_recover(latest_operation, latest_turn, quota_attempt):
+        return None
+    return candidate
 
 
 def completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
@@ -636,7 +825,9 @@ def _owned_execution(
             or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") != todo_id
             or request.get("operation") != "native_turn" or request.get("work_kind") != "native_turn"
             or request.get("advancement_choices") != choices or "registered_watch" in request or "creation_request" in request
-            or not isinstance(client, str) or client not in {"managed." + operation + s for s in ADVANCEMENT_ATTEMPT_SUFFIXES}
+            or not isinstance(client, str)
+            or not client.startswith("managed." + operation)
+            or not is_advancement_attempt_suffix(client[len("managed." + operation):])
             or request.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
             or has_steward_delivery_output(turn)):
         return {}
@@ -1003,12 +1194,12 @@ def _attempt_position(client: object, base: str, marker: str) -> tuple[str, str]
     if not isinstance(client, str) or not client.startswith("managed." + base):
         return None
     suffix = client[len("managed." + base):]
-    if suffix in ADVANCEMENT_ATTEMPT_SUFFIXES:
+    if is_advancement_attempt_suffix(suffix):
         return "0", suffix
     if suffix.startswith(marker):
         step, dot, retry = suffix[len(marker):].partition(".")
         if (step.isascii() and step.isdecimal() and not step.startswith("0")
-                and dot + retry in ADVANCEMENT_ATTEMPT_SUFFIXES):
+                and is_advancement_attempt_suffix(dot + retry)):
             return step, dot + retry
     return None
 

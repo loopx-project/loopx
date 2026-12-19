@@ -4,10 +4,44 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+import re
 from typing import Any
 
 from ...hosts.errors import CodexChatAgentError, UNSUPPORTED_MODEL_ERROR_CODE
 from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
+
+
+QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600
+QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000
+_QUOTA_RESET_DURATION_RE = re.compile(
+    r"(?:resets?\s+(?:in|after)|retry[\s-]+after:?|try\s+again\s+in)\s+"
+    r"(?=\d)(?:(?P<h>\d{1,3})h\s*)?(?:(?P<m>\d{1,3})m\s*)?(?:(?P<s>\d{1,5})s)?\b",
+    re.IGNORECASE,
+)
+
+
+def extract_quota_reset_seconds(
+    text: str | None,
+    *,
+    min_seconds: int = QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS,
+    max_seconds: int = QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS,
+) -> int | None:
+    """Extract a clamped numeric quota reset duration without leaking provider prose."""
+    if not text:
+        return None
+    match = _QUOTA_RESET_DURATION_RE.search(text)
+    if match is None:
+        return None
+    if not any(match.group(unit) for unit in ("h", "m", "s")):
+        return None
+    parsed = (
+        int(match.group("h") or 0) * 3600
+        + int(match.group("m") or 0) * 60
+        + int(match.group("s") or 0)
+    )
+    if parsed <= 0:
+        return None
+    return max(min_seconds, min(max_seconds, parsed))
 
 
 PRE_DISPATCH_RE_RAISED_LAUNCH_CODES = frozenset(
@@ -54,6 +88,7 @@ _KNOWN_CHAT_ERROR_CODES = frozenset(
     | frozenset(
         {
             "host_gate",
+            "input_too_large",
             "runtime_error",
         }
     )
@@ -281,6 +316,12 @@ def host_runner_exception_observation(exc: Exception) -> dict[str, Any]:
     }
     if isinstance(exc, CodexChatAgentError) and safe_code is not None:
         observation["error_code"] = safe_code
+    if isinstance(exc, CodexChatAgentError) and observation["failure_kind"] == "quota_exhausted":
+        reset_seconds = extract_quota_reset_seconds(str(exc))
+        if reset_seconds is None and exc.__cause__ is not None:
+            reset_seconds = extract_quota_reset_seconds(str(exc.__cause__))
+        if reset_seconds is not None:
+            observation["quota_reset_seconds"] = reset_seconds
     return observation
 
 

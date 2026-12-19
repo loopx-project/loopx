@@ -217,6 +217,8 @@ def deliver_native_mention(
     controller, *, session_id: str, ingress_id: str, target_turn_id: str | None,
     binding_matches: bool, text_only: bool, may_deliver_new: bool,
     steering_text: str, queued_text: str, origin: str,
+    live_steering_supported: bool = True,
+    queue_attachments_supported: bool = True,
 ) -> dict[str, Any]:
     """Project Chat receipts through the shared mention ingress rule."""
     from ...control_plane.chat_turn_acceptance import plan_native_mention_ingress
@@ -230,6 +232,8 @@ def deliver_native_mention(
         message = queued_text if (receipt or {}).get("mode") == "session_queue" else steering_text
         return plan_native_mention_ingress(
             mentioned=True, binding_matches=binding_matches, text_only=text_only, may_deliver_new=may_deliver_new,
+            live_steering_supported=live_steering_supported,
+            queue_attachments_supported=queue_attachments_supported,
             target_turn_id=target_turn_id, queued_turn_exists=queued_turn_exists,
             receipt=({key: receipt.get(key) for key in ("mode", "status", "expected_turn_id", "active_turn_id", "error_code")}
                      if receipt is not None else None),

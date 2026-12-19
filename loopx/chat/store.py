@@ -33,9 +33,12 @@ from .ingress import (
     SESSION_QUEUE_TTL_SECONDS as SESSION_QUEUE_TTL_SECONDS,
 )
 from .ingress_common import (
+    LIVE_STEERING_MANAGED_ADAPTER_KINDS as LIVE_STEERING_MANAGED_ADAPTER_KINDS,
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     ChatTurnPreconditionFailed,
     QueuedTurnAttachmentRecoveryError,
+    attached_live_steering_unavailable as attached_live_steering_unavailable,
+    session_live_steering_supported as session_live_steering_supported,
 )
 from .ingress_discovery import admission_turn_rows
 from ..control_plane.chat_turn_acceptance import (
@@ -75,14 +78,6 @@ _SESSION_RELEASE_UNSET = object()
 _PAGED_HISTORY_MAX_SESSIONS = 4
 _PAGED_HISTORY_MAX_BYTES = 256 * 1024 * 1024
 _PAGED_HISTORY_MAX_ROWS = 65536
-
-
-def attached_live_steering_unavailable(session: Mapping[str, object]) -> bool:
-    """Attached hosts must explicitly advertise active-Turn delivery."""
-    capabilities = session.get("attached_capabilities")
-    return session.get("session_mode") == CHAT_SESSION_MODE_ATTACHED and (
-        not isinstance(capabilities, Mapping) or capabilities.get("live_steering") is not True
-    )
 
 
 def scheduled_task_completion_request(turn: Mapping[str, Any]) -> dict[str, Any] | None:

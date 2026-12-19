@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ...capabilities.native_chat.steward_commands import native_goal_source
+from ...chat.store import session_live_steering_supported
 from ...cli_commands.lark_inbox import _resolve_lark_activation
 from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
 from ...file_lock import exclusive_file_lock
@@ -714,12 +715,7 @@ def _session_live_steering_unsupported(
 ) -> tuple[Any, bool]:
     adapter_map = getattr(controller, "adapters", None)
     live_adapter = adapter_map.get(session_id) if isinstance(adapter_map, Mapping) else None
-    adapter_caps = (
-        live_adapter.capabilities()
-        if live_adapter is not None and hasattr(live_adapter, "capabilities")
-        else None
-    )
-    unsupported = isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False
+    unsupported = not session_live_steering_supported(session, live_adapter=live_adapter)
     return live_adapter, unsupported
 
 

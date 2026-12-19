@@ -226,3 +226,46 @@ test("native mention admission preserves the observed target and prior ingress",
     error_code: "live_steering_turn_mismatch"}}).action, "reject");
   assert.equal(planNativeMentionIngress({...input, receipt: {mode: "session_queue"}}).action, "enqueue");
 });
+
+test("non-steerable native mentions fall back to FIFO session_queue while keeping fail-closed fences", () => {
+  const input = {
+    mentioned: true,
+    binding_matches: true,
+    live_steering_supported: false,
+    queue_attachments_supported: true,
+    text_only: true,
+    may_deliver_new: true,
+    target_turn_id: "running-turn-1",
+    receipt_message_matches: true,
+  };
+  assert.deepEqual(planNativeMentionIngress(input), {action: "enqueue"});
+  assert.deepEqual(planNativeMentionIngress({...input, target_turn_id: null}), {action: "enqueue"});
+  assert.deepEqual(planNativeMentionIngress({...input, text_only: false}), {action: "enqueue"});
+  assert.deepEqual(
+    planNativeMentionIngress({...input, text_only: false, queue_attachments_supported: false}),
+    {action: "reject", error_code: "queue_steering_attachments_unavailable"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({...input, binding_matches: false}),
+    {action: "reject", error_code: "live_steering_session_not_attached"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({...input, may_deliver_new: false, queued_turn_exists: false}),
+    {action: "unresolved"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({...input, may_deliver_new: false, queued_turn_exists: true}),
+    {action: "enqueue"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({...input, receipt: {mode: "session_queue"}}),
+    {action: "enqueue"},
+  );
+  assert.deepEqual(
+    planNativeMentionIngress({
+      ...input,
+      receipt: {mode: "live_steering", status: "failed", error_code: "live_steering_session_not_attached"},
+    }),
+    {action: "reject", error_code: "live_steering_session_not_attached"},
+  );
+});

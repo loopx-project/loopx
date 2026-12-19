@@ -14,6 +14,7 @@ from ..control_plane.turn_driver import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     TurnRecoveryBlockedError,
 )
+from ..control_plane.turn_driver.host_failure import extract_quota_reset_seconds
 from ..presentation.renderers.turn_envelope_markdown import (
     turn_envelope_budget_warning_lines,
 )
@@ -189,9 +190,15 @@ def build_turn_error_payload(
     preparation_effects = getattr(exc, "execution_effects", None)
     if isinstance(preparation_effects, Mapping):
         effects.update({key: preparation_effects[key] for key in effects if key in preparation_effects})
+    quota_reset_seconds: int | None = None
+    if error_code == "quota_exhausted":
+        quota_reset_seconds = extract_quota_reset_seconds(str(exc))
+        if quota_reset_seconds is None and exc.__cause__ is not None:
+            quota_reset_seconds = extract_quota_reset_seconds(str(exc.__cause__))
     return {
         **({"error_code": error_code, **(error_payload if isinstance(error_payload, Mapping) else {})}
            if isinstance(error_code, str) else {}),
+        **({"quota_reset_seconds": quota_reset_seconds} if quota_reset_seconds is not None else {}),
         **node_probe_diagnostic_fields(exc),
         "ok": False,
         "schema_version": (
