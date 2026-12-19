@@ -718,6 +718,38 @@ defaults or a new LoopX model loop. Pinned sources are in Appendix C.
 
 ## 7. Safety, privacy, and compatibility
 
+R1 direct Codex recovery is opt-in. Supply the same trusted read-only
+`--host-recovery-command-json` prefix and independent `--validation-command-json`
+at dispatch and explicit `--resume-turn-key` with `--retry-failed-turn`. Before
+the prompt, Core stores the native Session and a private dispatch capture.
+The probe receives the Turn key as its last argument and JSON on stdin with
+`turn_key`, `attempt`, `nonce` and `native_session_sha256`. Only return
+`{"dispatch_sha256":"<SHA-256 of exact stdin>","host_stopped":true,"effects_absent":true}`
+after independently establishing termination and absence of effects, including
+external effects. Otherwise fail closed. Session presence alone cannot establish
+either fact. A permitted retry still requires normal admission and validation.
+Omit the probe on new Turns to disable this path.
+
+For a protected dispatch, a private Todo locator points to the original
+journal before prompting. Starting a new Turn for that Todo, even without
+the probe, cannot bypass an in-progress journal or a failed Turn with a
+dispatch capture. A rejected result can still have effects. Reconcile that
+dispatch using the original Turn key. If a tool already wrote an
+artifact or a surviving child writes after interruption, preserve the original
+Turn for reconciliation. Blocking a retry neither accepts the Todo nor spends
+a quota slot. This guard covers newly indexed dispatches only.
+
+If the original dispatch already produced a complete result, use
+`--resume-turn-key` without requesting another attempt. The same trusted probe
+may return the exact dispatch digest, `host_stopped: true`, `effects_absent: false`
+and a `candidate` containing the original Turn's `validated_completion` with
+work and validation evidence. The native Session must match. Core validates
+the result contract and runs the independent validator before publishing
+the typed result and validation checkpoints in order. Normal Todo and quota
+settlement then resume without invoking the model. A partial effect, missing
+evidence or failed validation leaves the original attempt unresolved, even
+if retry was requested. A probe must account for all relevant effects.
+
 Ordinary C1 composition and replay use shared Explore guidance and exact
 context references. An empty read with graph and planning disabled returns
 the existing disabled view before loading the graph projector. A scoped
