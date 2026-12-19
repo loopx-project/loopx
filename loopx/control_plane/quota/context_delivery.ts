@@ -15,6 +15,19 @@ import {completeGoalNarrative} from "../work_items/goal_context_source.ts";
 
 const VERSION = "context_delivery_v1";
 const MAX_ANCESTRY = 32;
+const MANAGED_OPENING_INLINE_BUDGET_BYTES = 110_000;
+const MANAGED_OPENING_MIN_SECTION_BYTES = 2_500;
+const MANAGED_OPENING_EXTRA_SECTION_MIN_BYTES = 4_500;
+const MANAGED_OPENING_STUB_OVERHEAD_BYTES = 320;
+const STRUCTURED_OFFLOAD_TASK_KEYS = new Set([
+  "autonomous_replan_obligation",
+  "interaction_contract",
+  "capability_gate",
+  "blocked_priority_fallback",
+  "context_details",
+  "selected_todo",
+  "quota",
+]);
 const UNREAD_INDEX_PATH = ["context_details", "unread_context_index"];
 export const SUPPORTING_INDEX_HEADER_FIELDS = ["source", "coverage_confirmed", "read_before_dependent_work"] as const;
 type Path = (string | number)[];
@@ -665,6 +678,146 @@ function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
   });
 }
 
+function escapeJsonPointerSegment(segment: string): string {
+  return segment.replace(/~/g, "~0").replace(/\//g, "~1");
+}
+
+function budgetedOpeningSections(
+  context: JsonObject | null,
+  task: JsonObject | null,
+  requiredReads: readonly JsonObject[],
+  supportingPointerSelector: string | undefined,
+): JsonObject[] {
+  if (!context || !task) return [];
+  let remainingBytes = bytes(context);
+  const channel = jsonObject(jsonObject(task.interaction_contract)?.agent_channel);
+  const sources = jsonObject(channel?.work_context)?.sources;
+  const requiredOutcomeSourceSaved = new Map<number, number>();
+  if (Array.isArray(sources)) {
+    for (const entry of requiredReads) {
+      const idx = typeof entry.index === "number" ? entry.index : -1;
+      const content = jsonObject(jsonObject(sources[idx])?.content);
+      const outcomes = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements)?.outcomes;
+      if (Array.isArray(outcomes)) {
+        const saved = Math.max(0, bytes(outcomes) - MANAGED_OPENING_STUB_OVERHEAD_BYTES);
+        remainingBytes -= saved;
+        requiredOutcomeSourceSaved.set(idx, saved);
+      }
+    }
+  }
+  if (supportingPointerSelector) {
+    const pointers = jsonObject(jsonObject(task.context_details)?.unread_context_index)?.pointers;
+    if (Array.isArray(pointers)) {
+      remainingBytes -= Math.max(0, bytes(pointers) - MANAGED_OPENING_STUB_OVERHEAD_BYTES);
+    }
+  }
+  if (remainingBytes <= MANAGED_OPENING_INLINE_BUDGET_BYTES) return [];
+
+  const candidates: Array<{savedBytes: number; spec: JsonObject}> = [];
+  const collectObjectFields = (
+    container: JsonObject | null,
+    path: readonly string[],
+    candidateFields: readonly string[],
+  ) => {
+    if (!container || Object.hasOwn(container, "read_before_work_command") || Object.hasOwn(container, "offloaded_fields")) {
+      return;
+    }
+    const fields: string[] = [];
+    let fieldBytes = 0;
+    for (const field of candidateFields) {
+      if (!Object.hasOwn(container, field)) continue;
+      const size = bytes(container[field]);
+      if (size < MANAGED_OPENING_MIN_SECTION_BYTES) continue;
+      fields.push(field);
+      fieldBytes += size;
+    }
+    if (fields.length > 0 && fieldBytes > MANAGED_OPENING_STUB_OVERHEAD_BYTES) {
+      candidates.push({
+        savedBytes: fieldBytes - MANAGED_OPENING_STUB_OVERHEAD_BYTES,
+        spec: {
+          kind: "object_fields",
+          path: [...path],
+          fields,
+          selector: "/request/task_context/" + path.map(escapeJsonPointerSegment).join("/"),
+        },
+      });
+    }
+  };
+
+  collectObjectFields(
+    jsonObject(jsonObject(task.autonomous_replan_obligation)?.replan_context),
+    ["autonomous_replan_obligation", "replan_context"],
+    ["evidence", "coverage_ledger", "decision_followthrough", "todo_backlog_hygiene", "backlog_hygiene"],
+  );
+  collectObjectFields(
+    jsonObject(task.capability_gate),
+    ["capability_gate"],
+    ["runnable_candidates", "blocked_candidates"],
+  );
+  collectObjectFields(
+    jsonObject(task.blocked_priority_fallback),
+    ["blocked_priority_fallback"],
+    ["blocked_items", "blocked_transition_notices"],
+  );
+
+  if (Array.isArray(sources)) {
+    const sourceCandidates: Array<{savedBytes: number; spec: JsonObject}> = [];
+    sources.forEach((rawSource, index) => {
+      const source = jsonObject(rawSource);
+      const content = jsonObject(source?.content);
+      if (!source || !content || content.ok === false || content.read_complete === false
+          || Object.hasOwn(content, "read_before_work_command") || content.offloaded === true) {
+        return;
+      }
+      // A required outcome read already replaced this source's mandatory list
+      // with a pinned reader. Replacing the entire source here would erase that
+      // more precise contract while saving the same bytes twice.
+      if (requiredOutcomeSourceSaved.has(index)) return;
+      const effectiveSize = bytes(content) - (requiredOutcomeSourceSaved.get(index) ?? 0);
+      if (effectiveSize < MANAGED_OPENING_MIN_SECTION_BYTES || effectiveSize <= MANAGED_OPENING_STUB_OVERHEAD_BYTES) {
+        return;
+      }
+      sourceCandidates.push({
+        savedBytes: effectiveSize - MANAGED_OPENING_STUB_OVERHEAD_BYTES,
+        spec: {
+          kind: "work_context_source",
+          index,
+          selector: `/request/task_context/interaction_contract/agent_channel/work_context/sources/${index}/content`,
+        },
+      });
+    });
+    sourceCandidates.sort((a, b) => b.savedBytes - a.savedBytes);
+    candidates.push(...sourceCandidates);
+  }
+
+  const extraSectionCandidates: Array<{savedBytes: number; spec: JsonObject}> = [];
+  for (const [key, value] of Object.entries(task)) {
+    if (STRUCTURED_OFFLOAD_TASK_KEYS.has(key) || value === null || typeof value !== "object") continue;
+    const obj = jsonObject(value);
+    if (obj && (Object.hasOwn(obj, "read_before_work_command") || obj.offloaded === true)) continue;
+    const size = bytes(value);
+    if (size < MANAGED_OPENING_EXTRA_SECTION_MIN_BYTES || size <= MANAGED_OPENING_STUB_OVERHEAD_BYTES) continue;
+    extraSectionCandidates.push({
+      savedBytes: size - MANAGED_OPENING_STUB_OVERHEAD_BYTES,
+      spec: {
+        kind: "task_context_section",
+        key,
+        selector: `/request/task_context/${escapeJsonPointerSegment(key)}`,
+      },
+    });
+  }
+  extraSectionCandidates.sort((a, b) => b.savedBytes - a.savedBytes);
+  candidates.push(...extraSectionCandidates);
+
+  const selected: JsonObject[] = [];
+  for (const candidate of candidates) {
+    if (remainingBytes <= MANAGED_OPENING_INLINE_BUDGET_BYTES) break;
+    selected.push(candidate.spec);
+    remainingBytes -= candidate.savedBytes;
+  }
+  return selected;
+}
+
 /** Hosts may confirm final-input retention, or explicitly select the native
  * hook delivery assumption. These bases are distinct; neither grants authority. */
 export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: readonly string[] = []): JsonObject {
@@ -673,7 +826,8 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
   if (request.surface === "managed_model_input" && request.include_initial_read_plan === true) {
     // The saved request wraps an already projected Quota view. Keep the same
     // source and obligations as its initial reader. Never edit the baseline.
-    const packet = jsonObject(jsonObject(request.context)?.request);
+    const rootContext = jsonObject(request.context);
+    const packet = jsonObject(rootContext?.request);
     const task = jsonObject(packet?.task_context);
     const reads = requiredOutcomeReads(task);
     const plan: JsonObject = {};
@@ -684,7 +838,16 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
         && typeof source.sha256 === "string" && BARE_SHA256_PATTERN.test(source.sha256)) {
       plan.supporting_pointer_list = "/" + ["request", "task_context", ...UNREAD_INDEX_PATH, "pointers"].join("/");
     }
-    if (reads.length || (delivery.mode === "full" && plan.supporting_pointer_list)) delivery.initial_read_plan = plan;
+    const budgeted = budgetedOpeningSections(
+      rootContext,
+      task,
+      reads,
+      typeof plan.supporting_pointer_list === "string" ? plan.supporting_pointer_list : undefined,
+    );
+    if (budgeted.length) plan.budgeted_sections = budgeted;
+    if (reads.length || budgeted.length || (delivery.mode === "full" && plan.supporting_pointer_list)) {
+      delivery.initial_read_plan = plan;
+    }
   }
   return publish(request, delivery, values);
 }

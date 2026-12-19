@@ -875,3 +875,85 @@ def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
     assert "Loaded LoopX workflow skills" not in rendered
     assert "`loopx-project`" in rendered
     assert rendered.count(OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
+def test_oversized_replan_opening_offloads_sections_under_budget_with_lossless_pinned_recovery(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    replan_context = {
+        "schema_version": "replan_context_v0",
+        "obligation_id": "replan-cutover",
+        "evidence_count": 12,
+        "evidence": [{"id": "e1", "summary": "核" * 18000}],
+        "coverage_ledger": [{"id": "c1", "detail": "覆" * 5000}],
+        "decision_followthrough": {"detail": "跟" * 4000},
+    }
+    candidates = [
+        {"todo_id": "todo_first", "summary": "候" * 11000},
+        {"todo_id": "todo_second", "summary": "选" * 11000},
+    ]
+    blocked_items = [{"todo_id": "todo_gate", "reason": "门" * 6000}]
+    sources = [
+        {"source": "turn_start_capability_hook", "ordering": "before_work", "content": {"status": "ok", "payload": "钩" * 8000}},
+        {"source": "goal_state", "ordering": "before_work", "content": {"status": "loaded", "revision": 7, "text": "态" * 10000}},
+    ]
+    packet = {
+        "turn_key": "replan-example",
+        "detail_ref": {"context_read": "read original"},
+        "task_context": {
+            "autonomous_replan_obligation": {
+                "required": True,
+                "obligation_id": "replan-cutover",
+                "replan_context": replan_context,
+            },
+            "capability_gate": {
+                "schema_version": "capability_gate_v0",
+                "runnable_count": 2,
+                "runnable_candidates": candidates,
+            },
+            "blocked_priority_fallback": {
+                "schema_version": "blocked_fallback_v0",
+                "severity": "high",
+                "blocked_items": blocked_items,
+            },
+            "interaction_contract": {"agent_channel": {"work_context": {"sources": sources}}},
+        },
+    }
+    before = copy.deepcopy(packet)
+    instructions = "Complete post-handoff replan before work.\n"
+    full = instructions + "Turn request:\n" + json.dumps(packet, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    assert len(full.encode()) > 165000
+
+    render = managed_session_model_delivery(
+        root=tmp_path / "delivery",
+        host="oar",
+        native_session="agy-thread",
+        session_id="finance-session",
+        identity={"goal_id": "g", "agent_id": "a"},
+        policy={"type": "unrestricted_explicit"},
+        capture_id="replan-initial",
+        epoch="start",
+    )
+    shown = render(instructions, packet, full)
+    assert len(shown.encode()) <= 110000
+    assert packet == before
+
+    wire = json.loads(shown.split("Turn request:\n", 1)[1])
+    wire_replan = wire["task_context"]["autonomous_replan_obligation"]["replan_context"]
+    assert wire_replan["obligation_id"] == "replan-cutover"
+    assert wire_replan["offloaded_fields"] == ["evidence", "coverage_ledger", "decision_followthrough"]
+    assert "evidence" not in wire_replan
+    replan_args = shlex.split(wire_replan["read_before_work_command"])
+    recovered_replan = _read_pinned_selection(
+        replan_args, "/request/task_context/autonomous_replan_obligation/replan_context",
+    )
+    assert recovered_replan == replan_context
+
+    wire_gate = wire["task_context"]["capability_gate"]
+    assert wire_gate["runnable_candidate_ids"] == ["todo_first", "todo_second"]
+    assert "runnable_candidates" not in wire_gate
+    gate_args = shlex.split(wire_gate["read_before_work_command"])
+    recovered_gate = _read_pinned_selection(gate_args, "/request/task_context/capability_gate")
+    assert recovered_gate["runnable_candidates"] == candidates

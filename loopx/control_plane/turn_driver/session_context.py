@@ -112,14 +112,93 @@ def managed_session_inbox_delivery(
         return None
 
 
+def _apply_budgeted_opening_section(
+    task: dict[str, Any], section: Mapping[str, Any], command: str,
+) -> None:
+    kind = section.get("kind")
+    selector = str(section["selector"])
+    if kind == "object_fields":
+        target: Any = task
+        for segment in section.get("path") or ():
+            if not isinstance(target, dict) or segment not in target:
+                return
+            target = target[segment]
+        if not isinstance(target, dict):
+            return
+        fields = [str(f) for f in (section.get("fields") or ()) if isinstance(f, str) and f in target]
+        if not fields:
+            return
+        if "runnable_candidates" in fields and isinstance(target.get("runnable_candidates"), list):
+            target["runnable_candidate_ids"] = [
+                item["todo_id"]
+                for item in target["runnable_candidates"]
+                if isinstance(item, Mapping) and isinstance(item.get("todo_id"), str)
+            ]
+        if "blocked_items" in fields and isinstance(target.get("blocked_items"), list):
+            target["blocked_item_count"] = len(target["blocked_items"])
+        for field in fields:
+            target.pop(field, None)
+        target["offloaded_fields"] = fields
+        target["read_before_work_command"] = command + selector
+        target["read_instruction"] = (
+            f"Read offloaded fields ({', '.join(fields)}) via read_before_work_command before work or replanning. "
+            "Follow next_command through EOF. If the pinned read fails, stop dependent work and report the missing evidence."
+        )
+        return
+    if kind == "work_context_source":
+        sources = (
+            ((task.get("interaction_contract") or {}).get("agent_channel") or {})
+            .get("work_context", {})
+            .get("sources")
+        )
+        idx = section.get("index")
+        if not isinstance(sources, list) or not isinstance(idx, int) or not (0 <= idx < len(sources)):
+            return
+        src = sources[idx]
+        if not isinstance(src, dict):
+            return
+        orig = src.get("content")
+        stub: dict[str, Any] = {}
+        if isinstance(orig, Mapping):
+            for key in ("schema_version", "status", "ok", "read_complete", "revision", "provider_revision", "contract_digest"):
+                if key in orig:
+                    stub[key] = orig[key]
+        stub["offloaded"] = True
+        stub["read_before_work_command"] = command + selector
+        stub["read_instruction"] = (
+            "Read this source content via read_before_work_command through EOF before work. "
+            "If the pinned read fails, stop dependent work and report the missing evidence."
+        )
+        src["content"] = stub
+        return
+    if kind == "task_context_section":
+        key = section.get("key")
+        if not isinstance(key, str) or key not in task:
+            return
+        orig = task.get(key)
+        stub = (
+            {"schema_version": orig["schema_version"]}
+            if isinstance(orig, Mapping) and isinstance(orig.get("schema_version"), str)
+            else {}
+        )
+        stub["offloaded"] = True
+        stub["read_before_work_command"] = command + selector
+        stub["read_instruction"] = (
+            f"Read offloaded {key} via read_before_work_command through EOF before dependent decisions. "
+            "If the pinned read fails, stop dependent work and report the missing evidence."
+        )
+        task[key] = stub
+
+
 def _managed_opening(prepared: NativeContextPreparation, instructions: str,
                      packet: Mapping[str, Any], full: str) -> str:
     """Use Quota's opening plan against this invocation's committed recovery."""
     plan = prepared.initial_read_plan or {}
     selector = plan.get("supporting_pointer_list")
     required = plan.get("required_outcomes", [])
+    budgeted = plan.get("budgeted_sections", [])
     recovery = prepared.delivery.get("recovery") or {}
-    if (not (selector or required) or not prepared.published_natively or not recovery.get("command")
+    if (not (selector or required or budgeted) or not prepared.published_natively or not recovery.get("command")
             or plan.get("capture") != {k: recovery.get(k) for k in ("path", "sha256")}):
         return full
     opening = deepcopy(dict(packet))
@@ -139,6 +218,16 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
             f"Read all {count} outcomes before work. Follow next_command through EOF. "
             "If the pinned read fails, stop dependent work and report the missing evidence."
         )
+    required_source_indices = {
+        read.get("index") for read in required
+        if isinstance(read, Mapping) and isinstance(read.get("index"), int)
+    }
+    for section in budgeted:
+        if not isinstance(section, Mapping):
+            continue
+        if section.get("kind") == "work_context_source" and section.get("index") in required_source_indices:
+            continue
+        _apply_budgeted_opening_section(task, section, command)
     shown = instructions + "Turn request:\n" + json.dumps(
         opening, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return shown if len(shown.encode()) < len(full.encode()) else full
@@ -184,11 +273,14 @@ def managed_session_model_delivery(
                 "Use only this Turn's readers for offloaded sources and staged review. "
                 "Return the required result JSON.\n"
             )
-            required = (prepared.initial_read_plan or {}).get("required_outcomes")
+            required = [
+                *(read["selector"] for read in ((prepared.initial_read_plan or {}).get("required_outcomes") or [])),
+                *(sec["selector"] for sec in ((prepared.initial_read_plan or {}).get("budgeted_sections") or []) if isinstance(sec, Mapping) and isinstance(sec.get("selector"), str)),
+            ]
             if required:
-                selectors = ", ".join("--select " + read["selector"] for read in required)
+                selectors = ", ".join("--select " + sel for sel in required)
                 warm_header = warm_header.rstrip() + (
-                    " Before work, recover any missing required outcomes with recovery.command "
+                    " Before work, recover any missing required outcomes or offloaded sections with recovery.command "
                     f"({selectors}). Follow next_command through EOF. Stop dependent work if unavailable.\n"
                 )
             # Compare a delta against the same pinned opening as a cold start.
