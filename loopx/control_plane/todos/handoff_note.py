@@ -13,32 +13,70 @@ import math
 
 TODO_HANDOFF_NOTE_SCHEMA_VERSION = "handoff_note_v0"
 TODO_CONTINUATION_HINT_MAX_CHARS = 280
+_PLAIN_JSON_SCALAR_TYPES = frozenset((str, int, bool, type(None)))
 
 
 def todo_read_source(item: dict[str, Any], **overrides: Any) -> dict[str, Any]:
     """Carry raw values plus Python-only string/repr facts, without field rules."""
     facts: list[Any] = []
+    path: list[Any] = []
 
-    def encode(value: Any, path: list[Any]) -> Any:
+    def _record_fact(value: Any) -> None:
+        scalar_integer: str | None = None
+        try:
+            scalar_integer = str(int(cast(Any, value)))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        facts.append([list(path), str(value or ""), repr(value), scalar_integer])
+
+    def encode(value: Any) -> Any:
+        val_type = type(value)
+        if val_type in _PLAIN_JSON_SCALAR_TYPES:
+            return value
+        if val_type is dict:
+            out: dict[str, Any] = {}
+            for key, val in value.items():
+                key_str = key if type(key) is str else str(key)
+                if type(val) in _PLAIN_JSON_SCALAR_TYPES:
+                    out[key_str] = val
+                else:
+                    path.append(key_str)
+                    out[key_str] = encode(val)
+                    path.pop()
+            return out
+        if val_type is list:
+            out_list: list[Any] = []
+            for index, val in enumerate(value):
+                if type(val) in _PLAIN_JSON_SCALAR_TYPES:
+                    out_list.append(val)
+                else:
+                    path.append(index)
+                    out_list.append(encode(val))
+                    path.pop()
+            return out_list
         result: Any
         if isinstance(value, dict):
-            result = {str(key): encode(val, [*path, str(key)]) for key, val in value.items()}
+            result = {}
+            for key, val in value.items():
+                key_str = str(key)
+                path.append(key_str)
+                result[key_str] = encode(val)
+                path.pop()
         elif isinstance(value, (list, tuple, set)):
-            result = [encode(val, [*path, index]) for index, val in enumerate(value)]
+            result = []
+            for index, val in enumerate(value):
+                path.append(index)
+                result.append(encode(val))
+                path.pop()
         elif value is None or isinstance(value, (str, bool, int, float)):
             result = str(value) if isinstance(value, float) and not math.isfinite(value) else value
         else:
             result = str(value or "")
         if isinstance(value, (tuple, set, float)) or not isinstance(value, (dict, list, str, bool, int, type(None))):
-            scalar_integer: str | None = None
-            try:
-                scalar_integer = str(int(cast(Any, value)))
-            except (TypeError, ValueError, OverflowError):
-                pass
-            facts.append([path, str(value or ""), repr(value), scalar_integer])
+            _record_fact(value)
         return result
 
-    record = encode(item, [])
+    record = encode(item)
     return {"record": record, **({"python_values": facts} if facts else {}), **overrides}
 
 
