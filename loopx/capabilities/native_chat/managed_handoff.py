@@ -280,12 +280,17 @@ def acknowledge_handoff_context(store: Any, session_id: str, adapter: Any) -> No
         )
 
 
-def _has_prior_handoff_context(store: Any, session: Mapping[str, Any]) -> bool:
+def _has_prior_handoff_context(
+    store: Any, session: Mapping[str, Any], *, cutover_at: str = "",
+) -> bool:
     if session.get("handoff_replan_required") is True:
         return True
     sid = session.get("session_id")
     if not isinstance(sid, str) or not sid:
         return False
+    from ...control_plane.runtime.time import parse_timestamp
+
+    cutover_dt = parse_timestamp(cutover_at) if cutover_at else None
     active = session.get("active_turn_id")
     seen_turns: set[str] = set()
     try:
@@ -304,6 +309,10 @@ def _has_prior_handoff_context(store: Any, session: Mapping[str, Any]) -> bool:
         turn = store.load_turn(sid, tid)
         if not isinstance(turn, Mapping) or turn.get("origin") != "native_loopx":
             continue
+        if cutover_dt is not None:
+            turn_dt = parse_timestamp(turn.get("created_at") or row.get("created_at"))
+            if turn_dt is not None and turn_dt > cutover_dt:
+                continue
         native = ((turn.get("response") or {}) if isinstance(turn.get("response"), Mapping) else {}).get("native_loopx")
         if not isinstance(native, Mapping):
             continue
@@ -336,7 +345,7 @@ def handoff_replan_revision(store: Any, session: Mapping[str, Any]) -> str | Non
     else:
         source_thread = "attached_handoff"
         cutover_at = str(session.get("created_at") or "")
-    if not _has_prior_handoff_context(store, session):
+    if not _has_prior_handoff_context(store, session, cutover_at=cutover_at):
         return None
     basis = [sid, thread, source_thread, cutover_at]
     return hashlib.sha256(

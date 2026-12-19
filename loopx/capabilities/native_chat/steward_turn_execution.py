@@ -1338,9 +1338,18 @@ def execute_steward_turn(
     from .managed_handoff import handoff_replan_revision
 
     intake = request.get("idle_delegation")
+    unbound_replan_eligible = (
+        managed_native
+        and request.get("todo_id") is None
+        and not request.get("resume_turn_key")
+        and not request.get("creation_request")
+        and "registered_watch" not in request
+        and "advancement_choices" not in request
+        and not str(request.get("turn_instance_id") or "").startswith("managed-session.material-review.")
+    )
     handoff_revision = (
         handoff_replan_revision(host.store, host.store.load_session(session_id) or {})
-        if managed_native and str(request.get("turn_instance_id") or "").startswith("managed-session.replan.")
+        if unbound_replan_eligible
         else None
     )
     with (

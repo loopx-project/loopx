@@ -606,3 +606,58 @@ def test_oar_managed_worktree_bind_and_resume_rotate_directory_bound_thread(stew
     with pytest.raises(CodexChatAgentError) as exc_info:
         runtime._ensure_adapter(store.load_session(oar_sid), work_dir=worktree, objective="Review queue")
     assert exc_info.value.error_code == "resume_failed"
+
+
+def test_post_cutover_work_does_not_fabricate_handoff_replan_and_manual_advance_settles_owed_replan(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.native_chat import managed_goal_continuation as mgc
+    from loopx.capabilities.native_chat.managed_handoff import handoff_replan_revision
+    from tests.test_managed_replan_refresh import _decision
+
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    agent = store.load_session(sid)["managed_agent_id"]
+
+    # 1) Hand off BEFORE any native work ran on the source Codex executor.
+    assert post()[0] == 200
+    assert handoff_replan_revision(store, store.load_session(sid)) is None
+
+    # First turn on the NEW executor commits real progress (`status="committed"`);
+    # it must NOT retroactively fabricate a pre-handoff context obligation on Turn 2.
+    client.responses[:] = [json.dumps({
+        "result_kind": "validated_completion", "classification": "implementation",
+        "summary": "Checked the readiness source.", "next_action": "Verify the remaining cases.",
+        "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
+        "vision_unchanged_reason": "The goal still needs the remaining cases.",
+        "work_evidence": ["Read managed-source.txt"],
+        "validation_evidence": ["The checkout contains the original readiness signal"],
+    })]
+    post_cutover_turn, _ = service.submit(sid, agent_id=agent, operation_id="post-cutover-progress", todo_id=todo)
+    post_cutover_done = finish(runtime, post_cutover_turn)
+    assert post_cutover_done["response"]["native_loopx"]["status"] == "committed"
+    assert handoff_replan_revision(store, store.load_session(sid)) is None
+
+    # 2) When handoff_replan_required IS owed, a manual unbound `[推进一轮]`
+    # (non-`replan.` operation_id) must enter handoff_replan_review, settle
+    # replan_required, and durably clear the obligation.
+    store.update_session(sid, handoff_replan_required=True, handoff_acknowledged_thread_id=None)
+    owed_row = store.load_session(sid)
+    assert handoff_replan_revision(store, owed_row) is not None
+    actor = service._request(sid, agent, "preview")["actor"]
+    guard = mgc.check_continuation(service, actor, (), session=owed_row)[1]
+    assert guard["effective_action"] == "autonomous_replan_required"
+    replan_ctx = guard["autonomous_replan_obligation"]["replan_context"]
+    replan_packet = guard["replan_action_packet"]
+    client.responses[:] = [json.dumps(_decision({
+        "review": {"recent_evidence": replan_ctx["evidence"]},
+        "writeback": {"stride_control": replan_packet["stride_control"]},
+    }))]
+    manual_turn, _ = service.submit(sid, agent_id=agent, operation_id="manual-advance-unblock")
+    manual_done = finish(runtime, manual_turn)
+    assert manual_done["response"]["native_loopx"]["status"] == "committed", manual_done["response"]["native_loopx"]
+    assert manual_done["response"]["native_loopx"]["result_kind"] == "replan_required"
+    settled_row = store.load_session(sid)
+    assert settled_row["handoff_acknowledged_thread_id"] == owed_row["upstream_thread_id"]
+    assert settled_row["handoff_replan_required"] is False
+    assert handoff_replan_revision(store, settled_row) is None
