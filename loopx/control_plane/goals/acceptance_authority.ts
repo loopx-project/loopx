@@ -24,6 +24,7 @@ import {GOAL_ACCEPTANCE_LIFECYCLE_SCHEMA, GOAL_ACCEPTANCE_LIFECYCLE_OPERATION_SC
 import {validateOracleResults} from "./acceptance_oracle.ts";
 import {reviseGoalObjective, adoptGoalObjective, goalObjectiveWorkDigest, goalObjectiveWorkGuard, readGoalObjective, currentGoalObjective} from "./goal_objective.ts";
 import {
+  AcceptanceTreeValidationError,
   bindGoalAcceptanceTreeOwner,
   bootstrapAcceptanceTree,
   evaluateAcceptanceTree,
@@ -692,8 +693,14 @@ export async function mutateGoalAcceptanceTree(
     actor === null || (typeof actor === "string" && actor.trim().length > 0),
     "AcceptanceTree actor must be null (local owner) or a registered Agent id",
   );
+  const treeAuthorityRequire: (condition: unknown, message: string) => asserts condition = (
+    condition,
+    message,
+  ) => {
+    if (!condition) throw new AcceptanceTreeValidationError(message);
+  };
   if (treeOp === "resolve_owner_gate") {
-    acceptanceRequire(
+    treeAuthorityRequire(
       actor === null,
       "resolving an AcceptanceTree Owner Gate requires the local Goal owner",
     );
@@ -717,7 +724,12 @@ export async function mutateGoalAcceptanceTree(
 
   const goalRef = requestGoalRef(request);
   const existingTree = readGoalAcceptanceTree(head.head, goalId);
-  const doc = canonicalAuthorityObject(request.document ?? {}, "acceptance tree document");
+  const rawDoc = request.document ?? {};
+  treeAuthorityRequire(
+    rawDoc !== null && typeof rawDoc === "object" && !Array.isArray(rawDoc),
+    "AcceptanceTree document must be a JSON object",
+  );
+  const doc = canonicalAuthorityObject(rawDoc, "acceptance tree document");
 
   let nextTree: AcceptanceTreeState;
   let evolutionStatus: "applied" | "owner_gate_required" = "applied";
@@ -745,7 +757,7 @@ export async function mutateGoalAcceptanceTree(
           : typeof rootIntentObj === "string" && rootIntentObj.trim()
             ? rootIntentObj.trim()
             : fallbackObj;
-    acceptanceRequire(
+    treeAuthorityRequire(
       typeof resolvedObjective === "string" && resolvedObjective.trim().length > 0,
       "bootstrap-tree requires an objective string or existing Goal objective",
     );
@@ -753,6 +765,38 @@ export async function mutateGoalAcceptanceTree(
   };
 
   if (treeOp === "bootstrap") {
+    const allowedBootstrapKeys = new Set([
+      "objective",
+      "gates",
+      "metrics",
+      "sealed_holdout_ref",
+      "workspace_provider",
+    ]);
+    for (const key of Object.keys(doc)) {
+      treeAuthorityRequire(
+        allowedBootstrapKeys.has(key),
+        "bootstrap-tree document contains an unsupported top-level field; allowed fields: objective, gates, metrics, sealed_holdout_ref, workspace_provider",
+      );
+    }
+    if (doc.gates !== undefined) {
+      treeAuthorityRequire(
+        Array.isArray(doc.gates),
+        "bootstrap-tree 'gates' must be an array",
+      );
+    }
+    if (doc.metrics !== undefined) {
+      treeAuthorityRequire(
+        Array.isArray(doc.metrics),
+        "bootstrap-tree 'metrics' must be an array",
+      );
+    }
+    if (doc.workspace_provider !== undefined) {
+      treeAuthorityRequire(
+        doc.workspace_provider === "local_git_worktree" ||
+          doc.workspace_provider === "explicit_opt_in_sandbox",
+        "bootstrap-tree 'workspace_provider' must be 'local_git_worktree' or 'explicit_opt_in_sandbox'",
+      );
+    }
     if (existingTree !== null && actor !== null) {
       return source(
         store,
@@ -763,6 +807,8 @@ export async function mutateGoalAcceptanceTree(
       );
     }
     const resolvedObjective = resolveGoalObjectiveText();
+    const explicitOwnerDefinition =
+      actor === null && (doc.gates !== undefined || doc.metrics !== undefined);
     const bootstrapped = bootstrapAcceptanceTree({
       goal_id: goalId,
       objective: resolvedObjective,
@@ -777,13 +823,14 @@ export async function mutateGoalAcceptanceTree(
         doc.workspace_provider === "explicit_opt_in_sandbox"
           ? "explicit_opt_in_sandbox"
           : "local_git_worktree",
+      default_origin: explicitOwnerDefinition ? "owner" : "cold_start",
     });
     nextTree =
       existingTree === null
         ? bootstrapped
         : { ...bootstrapped, revision: existingTree.revision + 1 };
   } else if (treeOp === "evolve") {
-    acceptanceRequire(
+    treeAuthorityRequire(
       existingTree !== null,
       "AcceptanceTree is not initialized; run bootstrap-tree first",
     );
@@ -796,7 +843,7 @@ export async function mutateGoalAcceptanceTree(
     evolutionStatus = outcome.status;
     violations = outcome.violations;
   } else if (treeOp === "evaluate") {
-    acceptanceRequire(
+    treeAuthorityRequire(
       existingTree !== null,
       "AcceptanceTree is not initialized; run bootstrap-tree first",
     );
@@ -808,7 +855,7 @@ export async function mutateGoalAcceptanceTree(
     let baseTree = existingTree;
     let autoBootstrapped = false;
     if (baseTree === null) {
-      acceptanceRequire(
+      treeAuthorityRequire(
         doc.auto_bootstrap === true,
         "AcceptanceTree is not initialized; pass auto_bootstrap or run bootstrap-tree first",
       );
@@ -846,12 +893,12 @@ export async function mutateGoalAcceptanceTree(
       attested_pack_ids: Array.isArray(doc.attested_pack_ids) ? doc.attested_pack_ids : [],
     };
   } else {
-    acceptanceRequire(
+    treeAuthorityRequire(
       existingTree !== null,
       "AcceptanceTree is not initialized",
     );
     const decision = doc.decision;
-    acceptanceRequire(
+    treeAuthorityRequire(
       decision === "approve" || decision === "reject",
       "resolve_owner_gate requires decision: 'approve' | 'reject'",
     );
@@ -969,7 +1016,10 @@ async function local(
     const providerFailure = localAuthorityOpenFailure(error);
     const result = {...failure(taskReason ?? (error instanceof AuthorityStoreProtocolError ? "goal_acceptance_invalid_request" : "goal_acceptance_effect_failed"),
       error instanceof Error ? error.message : "acceptance effect failed"),
-      ...(error instanceof GoalOutcomeValidationError ? {error_detail: error.message} : {}),
+      ...(error instanceof GoalOutcomeValidationError ||
+      error instanceof AcceptanceTreeValidationError
+        ? {error_detail: error.message}
+        : {}),
       // Fixed, typed guidance survives the public CLI's exception redaction;
       // never forward arbitrary provider/IO exception messages as error_detail.
       ...(providerFailure.reason_code === "local_authority_provider_unavailable" ? {

@@ -59,6 +59,42 @@ Select **Research records and analysis** to return to the original reader;
 this view choice is retained in the URL. Registering a pack without a companion
 does not delete an existing study, historical source or saved result.
 
+### Native WKWebView and Porthole single-case hosting evaluation
+
+Single-case hosting was evaluated on the `Codec` (`min(B0/B, 8) × min(T/T0, 40)`
+lossless integer compression: `Official 75.018240` vs `Explore + context-on
+68.888436`, where `81.38%` of the `6.13`-point gap concentrates in `docids` and
+`sparse`, contrasting the valid `native5 → native6` `cap-aware` compression
+tradeoff against later uncapped local proxy gates and a `4h 41m 20.498s` native
+feedback gap) and `ANN` case studies across packaged desktop (`1440×900`),
+narrow (`<=860px` / `390×844`), and macOS Tauri native `WKWebView`
+(`apps/desktop/loopx-control-plane/src-tauri/src/lib.rs`) against Porthole
+`0.14.17` isolated HTML/SVG embeds:
+
+- **Native navigation & origin isolation:** Tauri's `workspace_navigation`
+  gate intercepts `WKWebView` navigation policy before `new-window` delegation,
+  handing external `http`/`https` links off outside the app shell and rejecting
+  `file://`, opaque, or cross-origin navigations. Pack discovery and inspection
+  project both `owner_goal_id` (the nested case child Goal) and `scope.goal_id`
+  (the historical solver Goal), so Workbench readers verify child-Goal ownership
+  without relabeling captured solver provenance.
+- **Sizing, focus, and scriptless read-only tradeoff:** A strictly scriptless
+  `srcdoc` frame (`sandbox=""`) preserves parent-token and network isolation
+  in Chromium and `WKWebView`, but cannot report intrinsic height across
+  responsive prose/table reflows without `allow-scripts` `postMessage` bridges.
+  Granting `allow-scripts` introduces an active execution surface inside the
+  Goal reader, splits keyboard focus restoration (`Escape` and citation return)
+  across frame boundaries, and prevents uniform exact-range citation readback.
+- **Decision (non-adoption as production dependency):** Typed
+  `TrajectoryCaseStudy` composition (`EntityMarkdown` with HTML/protocol
+  sanitization, structured tables, zero-baseline categorical `series`
+  preserving `null` unrecorded windows, `timeline`, and the shared citation
+  source modal) expresses the `Codec` cap-ceiling formula, dataset gap table,
+  `cap-aware` turning points, and post-unblock trajectory cleanly on both
+  desktop and narrow viewports with zero model/solver invocation and zero
+  executable HTML. LoopX retains host-owned structured rendering and does **not**
+  adopt Porthole as a production runtime dependency.
+
 ## Researcher synthesis in the existing reader
 
 New registrations using the default configuration and CLI previews request

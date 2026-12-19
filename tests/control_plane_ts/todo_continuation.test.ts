@@ -642,9 +642,10 @@ test("rich context prepare: work_summary + structured fields", async t => {
     session_id: "target-session", agent_id: "agent-b", workspace: f.root, artifacts: []});
   assert.equal(packet.can_adopt, true);
   assert.ok(packet.digest, "digest should be present for valid rich note");
-  assert.equal(packet.digest.work_summary, prepare.work_summary);
-  assert.equal(packet.digest.approaches_tried.length, 2);
-  assert.equal(packet.digest.next_steps.length, 2);
+  const digest = packet.digest as Record<string, unknown>;
+  assert.equal(digest.work_summary, prepare.work_summary);
+  assert.equal((digest.approaches_tried as unknown[]).length, 2);
+  assert.equal((digest.next_steps as unknown[]).length, 2);
   const adopt = {...f.base, action: "adopt", session_id: "target-session", agent_id: "agent-b",
     target_agent_id: "agent-b", operation_id: "adopt-rich",
     expected_provider_revision: packet.provider_revision};
@@ -701,7 +702,8 @@ test("legacy rationale-only prepare still works (backward compat)", async t => {
   assert.equal(packet.decision_rationale, "The narrow path preserves the existing authority boundary");
   // Digest should include rationale for legacy notes.
   assert.ok(packet.digest);
-  assert.equal(packet.digest.rationale, "The narrow path preserves the existing authority boundary");
+  const digest = packet.digest as Record<string, unknown>;
+  assert.equal(digest.rationale, "The narrow path preserves the existing authority boundary");
 });
 
 test("inspect digest is absent when note is missing or stale", async t => {
@@ -749,12 +751,13 @@ test("full rich context flow: prepare → digest inspect → cross-agent adopt",
     session_id: "target-session", agent_id: "agent-a", workspace: f.root, artifacts: []});
   assert.equal(inspect.can_adopt, true);
   assert.ok(inspect.digest);
-  assert.equal(inspect.digest.work_summary, prepare.work_summary);
-  assert.equal(inspect.digest.approaches_tried.length, 1);
-  assert.equal(inspect.digest.next_steps.length, 2);
-  assert.equal(inspect.digest.files_touched.length, 3);
-  assert.equal(inspect.digest.key_decisions.length, 1);
-  assert.equal(inspect.digest.open_questions.length, 1);
+  const digest = inspect.digest as Record<string, unknown>;
+  assert.equal(digest.work_summary, prepare.work_summary);
+  assert.equal((digest.approaches_tried as unknown[]).length, 1);
+  assert.equal((digest.next_steps as unknown[]).length, 2);
+  assert.equal((digest.files_touched as unknown[]).length, 3);
+  assert.equal((digest.key_decisions as unknown[]).length, 1);
+  assert.equal((digest.open_questions as unknown[]).length, 1);
   // Target adopts (same agent, different session — can_adopt requires different session).
   const adopt = {...f.base, action: "adopt", session_id: "target-session", agent_id: "agent-a",
     operation_id: "adopt-full", expected_provider_revision: inspect.provider_revision};

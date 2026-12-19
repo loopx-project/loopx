@@ -1,17 +1,26 @@
-import { conversationIdOf, projectSubagentTool, sanitizeSubagentLabel, type ProjectedSubagentTool } from '../../../daemon/src/subagent-tool';
+import { conversationIdOf, isAsyncSubagentHost, projectSubagentTool, sanitizeSubagentLabel, type ProjectedSubagentTool } from '../../../daemon/src/subagent-tool';
+export { isAsyncSubagentHost };
 import type { ObservedHostSubagent, StewardTaskRecord, Thread } from '../api';
 import type { AgentMarkInfo } from '../thread-cache';
 import type { StoredEvent } from '../timeline';
 import type { LoopxGoalDetail } from './goal-detail';
+import type { GoalTaskSession, Task } from './tasks';
 import type { ManagerDelegation } from './manager';
 import { redactRawPathsInText } from './scope-paths';
 import type { LoopxGoal } from './status';
 
-export type DispatchedAgentSource = 'core_turn' | 'core_delegation' | 'core_subagent' | 'core_worker_observation' | 'host_subagent';
+export type DispatchedAgentSource = 'core_turn' | 'core_delegation' | 'core_subagent' | 'core_worker_observation' | 'core_task' | 'host_subagent';
 export type DispatchedAgentState = 'running' | 'dispatched' | 'delivered' | 'read' | 'adopted' | 'returning' | 'returned'
   | 'deferred' | 'rejected' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'unknown';
-export type DispatchedAgentTarget = { kind: 'thread'; threadId: string } | { kind: 'steward'; goalId: string }
-  | { kind: 'overview'; goalId: string } | { kind: 'none' };
+export interface HostSubagentTarget {
+  kind: 'host_subagent';
+  threadId: string;
+  conversationId: string | null;
+}
+export type DispatchedAgentTarget = { kind: 'thread'; threadId: string } | HostSubagentTarget
+  | { kind: 'steward'; goalId: string } | { kind: 'overview'; goalId: string }
+  | { kind: 'task'; goalId: string; todoId: string; sessionId: string | null }
+  | { kind: 'none' };
 
 export interface DispatchedAgentEntry {
   id: string;
@@ -28,7 +37,29 @@ export interface DispatchedAgentEntry {
   updatedAt: string | null;
   conversationId: string | null;
   requestId: string | null;
+  stale?: boolean;
+  /** Core task rows carry their title and Todo state separately from agent identity. */
+  taskTitle?: string | null;
+  todoState?: Task['state'] | null;
+  completedAt?: string | null;
+  parentThreadId?: string | null;
+  parentSessionId?: string | null;
+  parentAgentId?: string | null;
   target: DispatchedAgentTarget;
+}
+
+export interface CoreTaskDispatch {
+  todoId: string;
+  title: string;
+  agentId: string;
+  state: DispatchedAgentState;
+  todoState: Task['state'] | null;
+  sessionId: string | null;
+  turnId: string | null;
+  stale: boolean;
+  summary: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
 }
 
 export interface GoalDispatchedActivitySummary {
@@ -43,10 +74,6 @@ export interface GoalDispatchedActivitySummary {
 export interface ObservedThreadSubagents {
   byThread?: Readonly<Record<string, readonly ObservedHostSubagent[]>>;
   observedThreadIds?: readonly string[];
-}
-
-export function isAsyncSubagentHost(agent: string): boolean {
-  return agent === 'agy' || agent.startsWith('agy:') || agent === 'codex' || agent.startsWith('codex:');
 }
 
 function safe(value: unknown, limit = 160) {
@@ -181,10 +208,23 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
     const typeName = sanitizeSubagentLabel(call.typeName, 40);
     const conversationId = conversationIdOf(call) ?? null;
     const thread = conversationId && localThreads.find(th => threadMatches(th, goalId) && th.agentSessionId === conversationId);
+    const parentThread = localThreads.find(th => th.id === threadId && threadMatches(th, goalId));
+    const resolvedParentThreadId = parentThread?.id ?? (threadId || null);
+    const parentSessionId = parentThread?.agentSessionId ?? null;
+    const parentAgentId = parentThread?.loopx?.managedAgentId
+      ?? parentThread?.loopx?.attachedAgentId
+      ?? parentThread?.loopx?.goalAgentId
+      ?? null;
     return { id, goalId, agentId: call.callId, displayName: role || typeName || 'Subagent',
       role, conversationId, hostSurface: null, source: 'host_subagent', ...activity(state),
       summary: null, updatedAt: call.updatedAt ?? call.startedAt ?? null, requestId: null,
-      target: thread ? { kind: 'thread', threadId: thread.id } : { kind: 'none' } };
+      parentThreadId: resolvedParentThreadId,
+      parentSessionId,
+      parentAgentId,
+      target: thread ? { kind: 'thread', threadId: thread.id }
+        : conversationId ? { kind: 'host_subagent', threadId: parentThread?.id ?? threadId, conversationId }
+        : parentThread ? { kind: 'host_subagent', threadId: parentThread.id, conversationId: null }
+        : { kind: 'none' } };
   };
   const entries: DispatchedAgentEntry[] = [];
   for (const [id, { threadId, turn, call }] of calls) {
@@ -235,6 +275,50 @@ export function extractHostSubagentsFromEvents(events: readonly StoredEvent[], g
 }
 
 type GoalFields = 'goalId' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations';
+
+/**
+ * Join Core's exact task channels to the scoped Todo rows. A session without an
+ * active Turn is never described as running: open work is `delivered` (waiting for
+ * follow-up), blocked/deferred work is paused, and only a done Todo is completed.
+ */
+export function buildCoreTaskDispatches(
+  tasks: readonly Task[],
+  sessions: readonly GoalTaskSession[],
+): CoreTaskDispatch[] {
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  return sessions.map(session => {
+    const task = byId.get(session.todoId);
+    const active = Boolean(session.activeTurnId);
+    const rawStatus = (session.status ?? '').toLowerCase();
+    const failed = !active && ['failed', 'error', 'cancelled', 'canceled', 'closed'].includes(rawStatus);
+    const state: DispatchedAgentState = active
+      ? 'running'
+      : task?.state === 'done'
+        ? 'completed'
+        : failed
+          ? 'failed'
+          : !task
+            ? 'unknown'
+            : task.state === 'blocked' || task.state === 'deferred'
+              ? 'paused'
+              : 'delivered';
+    const result = task?.state === 'done' ? task.evidence || task.note : null;
+    return {
+      todoId: session.todoId,
+      title: task?.title ?? session.todoId,
+      agentId: task?.owner ?? session.agentId ?? 'Agent',
+      state,
+      todoState: task?.state ?? null,
+      sessionId: session.sessionId,
+      turnId: session.activeTurnId,
+      stale: session.stale === true,
+      summary: safe(result, 180) ?? (task?.state === 'blocked' ? safe(task.blockedReason, 180) : null),
+      updatedAt: task?.updatedAt ?? session.updatedAt,
+      completedAt: task?.completedAt ?? null,
+    };
+  });
+}
+
 interface DispatchInputs {
   goalId: string;
   goal?: Pick<LoopxGoal, GoalFields> | null;
@@ -247,6 +331,7 @@ interface DispatchInputs {
   localThreads?: readonly Thread[];
   workbenchTasks?: readonly StewardTaskRecord[];
   agents?: readonly AgentMarkInfo[] | null;
+  taskDispatches?: readonly CoreTaskDispatch[];
 }
 
 function summarize(entries: DispatchedAgentEntry[], corePartial: boolean,
@@ -257,7 +342,7 @@ function summarize(entries: DispatchedAgentEntry[], corePartial: boolean,
 }
 
 export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, delegations = [], threadEvents = [],
-  hostSubagents, observedSubagents, nowMs, localThreads = [], workbenchTasks = [] }: DispatchInputs): GoalDispatchedActivitySummary {
+  hostSubagents, observedSubagents, nowMs, localThreads = [], workbenchTasks = [], taskDispatches = [] }: DispatchInputs): GoalDispatchedActivitySummary {
   const core = detail?.goalId === goalId ? detail : goal?.goalId === goalId ? goal : null;
   const turns = core?.hostTurns;
   const workers = core?.hostWorkerObservations;
@@ -313,7 +398,10 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
       const coreEntry = matchedId ? coreSubagentsByRunId.get(matchedId) : undefined;
       if (coreEntry) {
         coreEntry.conversationId = host.conversationId ?? host.agentId;
-        if (host.target.kind === 'thread') coreEntry.target = host.target;
+        if (host.parentThreadId !== undefined) coreEntry.parentThreadId = host.parentThreadId;
+        if (host.parentSessionId !== undefined) coreEntry.parentSessionId = host.parentSessionId;
+        if (host.parentAgentId !== undefined) coreEntry.parentAgentId = host.parentAgentId;
+        if (host.target.kind === 'thread' || host.target.kind === 'host_subagent') coreEntry.target = host.target;
       } else entries.push(host);
     }
   } else {
@@ -326,6 +414,20 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
       entries.push({ ...entry('core_worker_observation', row.obligationId + ':' + row.agentId, row.agentId,
         row.status === 'replan_paused' ? 'paused' : 'unknown'), updatedAt: row.observedAt });
     }
+  }
+  for (const task of taskDispatches) {
+    entries.push({
+      ...entry('core_task', task.todoId, task.agentId, task.state),
+      taskTitle: task.title,
+      todoState: task.todoState,
+      completedAt: task.completedAt,
+      summary: task.summary,
+      updatedAt: task.updatedAt,
+      conversationId: task.sessionId,
+      stale: task.stale,
+      ...(task.stale ? { live: false } : {}),
+      target: { kind: 'task', goalId, todoId: task.todoId, sessionId: task.sessionId },
+    });
   }
   entries.sort((a, b) => Number(b.active) - Number(a.active) || Number(b.live) - Number(a.live) ||
     (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0) || a.id.localeCompare(b.id));

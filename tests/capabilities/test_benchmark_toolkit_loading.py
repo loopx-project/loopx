@@ -13,7 +13,7 @@ DISCOVERY_SCRIPT = '''import importlib.abc,json,sys
 class MetadataOnly(importlib.abc.MetaPathFinder):
  def find_spec(self,fullname,path=None,target=None):
   prefix='loopx.capabilities.benchmark_toolkit.'
-  if fullname.startswith(prefix) and fullname not in (prefix+'catalog_entry',prefix+'four_arm_contract'):
+  if fullname == prefix[:-1] or fullname.startswith(prefix):
    raise AssertionError('unselected benchmark implementation was imported: '+fullname)
 sys.meta_path.insert(0,MetadataOnly())
 def no_execution(event,args):

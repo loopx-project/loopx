@@ -629,7 +629,8 @@ def test_codex_cli_result_schema_requires_only_bounded_contract_fields(with_prof
     assert not {"allOf", "if", "then"}.intersection(schema)
     for field in ("work_evidence", "validation_evidence"):
         assert schema["properties"][field]["type"] == ["array", "null"]
-        assert schema["properties"][field]["minItems"] == 1
+    assert schema["properties"]["work_evidence"]["minItems"] == 1
+    assert "minItems" not in schema["properties"]["validation_evidence"]
     assert "raw_trajectory" not in schema["properties"]
     assert "stdout" not in schema["properties"]
     assert "child_execution_receipts" not in schema["properties"]

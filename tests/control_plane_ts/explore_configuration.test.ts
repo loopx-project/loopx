@@ -11,8 +11,8 @@ test("machine preference inherits live while Goal modes retain priority", () => 
     const inherited = resolve({...goal, machine_mode: mode});
     assert.equal(inherited.mode, mode);
     assert.equal(inherited.mode_source, "machine_default");
-    assert.equal(inherited.configuration.profile, "generic");
-    assert.equal(inherited.goal_override.mode, undefined);
+    assert.equal((inherited.configuration as Record<string, unknown>).profile, "generic");
+    assert.equal((inherited.goal_override as Record<string, unknown>).mode, undefined);
   }
   assert.deepEqual(goal.graph, {});
   assert.equal(resolve({harness: {enabled: false}, machine_mode: "planning"}).mode, "off");

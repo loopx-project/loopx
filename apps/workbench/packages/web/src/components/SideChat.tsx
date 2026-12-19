@@ -1,7 +1,8 @@
 import { mergeHistory, watchHistory } from '../history';
 import { createOptimisticThread, createOptimisticThreadId, createOptimisticTurn, isOptimisticThreadId, maxEventSeq, mergeOptimisticEvents, reconcileOrCleanupEmptyThread, useOptimisticTurns } from '../optimistic';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Api, type AgentInfo, type AgentMention, type ModelOption, type Thread } from '../api';
+import { Api, ApiError, type AgentInfo, type AgentMention, type ModelOption, type Thread } from '../api';
+import type { DraftSendIdentity } from '../drafts';
 import type { PreparedImage } from '../images';
 import { restoreVideos, type PreparedVideo } from '../videos';
 import { folderName } from '../paths';
@@ -207,7 +208,7 @@ export function SideChat({
     if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   };
 
-  const send = async (text: string, images: PreparedImage[], _mentions?: AgentMention[], videos: PreparedVideo[] = [], _onCreated?: (draftKey: string) => void, references: string[] = []) => {
+  const send = async (text: string, images: PreparedImage[], _mentions?: AgentMention[], videos: PreparedVideo[] = [], _onCreated?: (draftKey: string | null) => void, references: string[] = [], _identity?: DraftSendIdentity, mode?: 'send' | 'queue' | 'steer') => {
     const outgoing = images.map(({ data, mimeType }) => ({ data, mimeType }));
     if (threadId && !isOptimisticThreadId(threadId)) {
       const optTurn = !running ? createOptimisticTurn({ threadId, text, workMode: thread?.workMode, images, videos, afterSeq: maxEventSeq(events) }) : null;
@@ -221,7 +222,15 @@ export function SideChat({
             late.turnId = result.turnId;
             optimistic.add(late);
           }
-        } else if (optTurn) optimistic.remove(optTurn.localId);
+        } else {
+          if (optTurn) optimistic.remove(optTurn.localId);
+          if ('queued' in result && mode === 'steer') {
+            await api.sendQueuedNow(threadId, result.id).catch(err => {
+              if (err instanceof ApiError && err.status === 404) return;
+              throw err;
+            });
+          }
+        }
         return;
       } catch (error) {
         if (optTurn) optimistic.remove(optTurn.localId);

@@ -1,27 +1,31 @@
-"""Zero-LLM deterministic blocker digest collector and renderer.
+"""Zero-LLM deterministic blocker digest collector, anti-fatigue folder, and renderer.
 
 Reads canonical Goal Todo authority without invoking a model turn, partitions
 agent blockers and active owner gates from passive report-review items, scrubs
-rendered text through the public-safety boundary, and computes a deterministic
+rendered text through the public-safety boundary, supports optional owner
+grouping and explicit next-action summaries without auto-mentions, folds
+unchanged digests after repeated consecutive runs, and computes a deterministic
 digest for empty-state suppression and change tracking.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 from typing import Any
 
-from ...control_plane.digest_envelope import sha256_envelope
+from ...control_plane.digest_envelope import ENVELOPED_SHA256_PATTERN, sha256_envelope
 from ...control_plane.scheduler.monitor_todo import (
     monitor_todo_is_due,
     monitor_todo_task_class,
 )
 from ...control_plane.todos.user_gate import is_user_gate_todo_item
 from ...presentation.public_safety import redact_public_text
+from ...public_safe_text import REPORT_CREDENTIAL_PATTERN
 from .todo_source import read_report_todo_source
 
 
@@ -29,6 +33,7 @@ BLOCKER_DIGEST_SCHEMA = "periodic_report_blocker_digest_v0"
 BLOCKER_DIGEST_SOURCE_ID = "goal_blockers"
 BLOCKER_DIGEST_SOURCE_KIND = "canonical_goal_blockers"
 BLOCKER_DIGEST_ADAPTER_ID = "goal_blockers_v0"
+DEFAULT_COLLAPSE_AFTER_RUNS = 3
 
 _PASSIVE_USER_ACTION_KINDS = frozenset({"review_periodic_report"})
 _CLOSED_STATUSES = frozenset({"done", "completed", "cancelled", "archived"})
@@ -40,15 +45,17 @@ _DEFAULT_MAX_ITEMS = 10
 _MAX_ALLOWED_ITEMS = 50
 _MAX_TITLE_CHARS = 180
 _MAX_REASON_CHARS = 240
+_MAX_NEXT_ACTION_CHARS = 180
+_MAX_OWNER_CHARS = 64
+_DEFAULT_UNASSIGNED_OWNER_EN = "Unassigned"
+_DEFAULT_UNASSIGNED_OWNER_ZH = "未指派"
 _PRIVATE_IPV4_RE = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
     r"|192\.168\.\d{1,3}\.\d{1,3}"
     r"|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})"
     r"(?::\d{1,5})?\b"
 )
-_SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b(bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;]+)"
-)
+_LARK_AT_TAG_RE = re.compile(r"</?at\b[^>]*>", re.IGNORECASE)
 
 
 def _parse_iso_utc(raw: object) -> datetime | None:
@@ -97,12 +104,35 @@ def _normalize_max_items(raw: object) -> int:
     return raw
 
 
+def _normalize_collapse_after_runs(raw: object) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError("collapse_after_runs must be a positive integer or None")
+    return raw
+
+
+def _normalize_owner_routing(raw: Mapping[str, str] | None) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise TypeError("owner_routing must be a mapping")
+    normalized: dict[str, str] = {}
+    for key, owner in raw.items():
+        clean_key = str(key or "").strip()
+        clean_owner = _scrub_text(owner, limit=_MAX_OWNER_CHARS)
+        if clean_key and clean_owner:
+            normalized[clean_key] = clean_owner
+    return normalized
+
+
 def _scrub_text(raw: object, *, limit: int) -> str:
-    text = " ".join(str(raw or "").split())
+    text = _LARK_AT_TAG_RE.sub(" ", str(raw or ""))
+    text = " ".join(text.split())
     if not text:
         return ""
     text = _PRIVATE_IPV4_RE.sub("<private-host-redacted>", text)
-    text = _SECRET_ASSIGNMENT_RE.sub("<secret-redacted>", text)
+    text = REPORT_CREDENTIAL_PATTERN.sub("<secret-redacted>", text)
     return redact_public_text(text, limit=limit)
 
 
@@ -125,8 +155,42 @@ def _extract_reason(item: Mapping[str, Any]) -> str:
     return ""
 
 
+def _extract_next_action(item: Mapping[str, Any]) -> str | None:
+    for key in ("next_action", "recommended_action", "resolution_hint"):
+        candidate = _scrub_text(item.get(key), limit=_MAX_NEXT_ACTION_CHARS)
+        if candidate:
+            return candidate
+    return None
+
+
+def _resolve_owner(
+    item: Mapping[str, Any],
+    *,
+    owner_routing: Mapping[str, str],
+    default_fallback_owner: str | None,
+) -> str | None:
+    todo_id = str(item.get("todo_id") or "").strip()
+    if todo_id and todo_id in owner_routing:
+        return owner_routing[todo_id]
+    for key in ("owner", "assignee", "owner_label"):
+        candidate = _scrub_text(item.get(key), limit=_MAX_OWNER_CHARS)
+        if candidate:
+            return owner_routing.get(candidate, candidate)
+    claimed_by = _scrub_text(item.get("claimed_by"), limit=_MAX_OWNER_CHARS)
+    if claimed_by and claimed_by in owner_routing:
+        return owner_routing[claimed_by]
+    action_kind = _scrub_text(item.get("action_kind"), limit=_MAX_OWNER_CHARS)
+    if action_kind and action_kind in owner_routing:
+        return owner_routing[action_kind]
+    return default_fallback_owner
+
+
 def _normalize_agent_blocker(
-    item: Mapping[str, Any], *, now: datetime
+    item: Mapping[str, Any],
+    *,
+    now: datetime,
+    owner_routing: Mapping[str, str],
+    default_fallback_owner: str | None,
 ) -> tuple[datetime | None, dict[str, Any]]:
     created_at = _parse_iso_utc(item.get("created_at"))
     updated_at = _parse_iso_utc(item.get("updated_at"))
@@ -138,7 +202,7 @@ def _normalize_agent_blocker(
     resume_when = _scrub_text(item.get("resume_when"), limit=120) or None
     claimed_by = _scrub_text(item.get("claimed_by"), limit=80) or None
     unblocks_todo_id = _scrub_text(item.get("unblocks_todo_id"), limit=80) or None
-    return age_anchor, {
+    entry: dict[str, Any] = {
         "todo_id": str(item.get("todo_id") or "").strip(),
         "priority": priority,
         "status": status,
@@ -150,17 +214,32 @@ def _normalize_agent_blocker(
         "age_days": _elapsed_days(age_anchor, now=now),
         "stale_days": _elapsed_days(updated_at or created_at, now=now),
     }
+    next_action = _extract_next_action(item)
+    if next_action:
+        entry["next_action"] = next_action
+    owner = _resolve_owner(
+        item,
+        owner_routing=owner_routing,
+        default_fallback_owner=default_fallback_owner,
+    )
+    if owner:
+        entry["owner"] = owner
+    return age_anchor, entry
 
 
 def _normalize_user_gate(
-    item: Mapping[str, Any], *, now: datetime
+    item: Mapping[str, Any],
+    *,
+    now: datetime,
+    owner_routing: Mapping[str, str],
+    default_fallback_owner: str | None,
 ) -> tuple[datetime | None, dict[str, Any]]:
     created_at = _parse_iso_utc(item.get("created_at"))
     updated_at = _parse_iso_utc(item.get("updated_at"))
     age_anchor = created_at or updated_at
     priority = str(item.get("priority") or "P1").strip().upper() or "P1"
     action_kind = _scrub_text(item.get("action_kind"), limit=80) or None
-    return age_anchor, {
+    entry: dict[str, Any] = {
         "todo_id": str(item.get("todo_id") or "").strip(),
         "priority": priority,
         "status": str(item.get("status") or "open").strip().lower(),
@@ -170,6 +249,17 @@ def _normalize_user_gate(
         "age_days": _elapsed_days(age_anchor, now=now),
         "stale_days": _elapsed_days(updated_at or created_at, now=now),
     }
+    next_action = _extract_next_action(item)
+    if next_action:
+        entry["next_action"] = next_action
+    owner = _resolve_owner(
+        item,
+        owner_routing=owner_routing,
+        default_fallback_owner=default_fallback_owner,
+    )
+    if owner:
+        entry["owner"] = owner
+    return age_anchor, entry
 
 
 def _blocker_sort_key(
@@ -237,6 +327,8 @@ def _compute_items_digest(
                 "resume_when": entry["resume_when"],
                 "title": entry["title"],
                 "reason": entry["reason"],
+                **({"next_action": entry["next_action"]} if entry.get("next_action") else {}),
+                **({"owner": entry["owner"]} if entry.get("owner") else {}),
             }
             for entry in ordered_agent_blockers
         ],
@@ -247,6 +339,8 @@ def _compute_items_digest(
                 "action_kind": entry["action_kind"],
                 "title": entry["title"],
                 "reason": entry["reason"],
+                **({"next_action": entry["next_action"]} if entry.get("next_action") else {}),
+                **({"owner": entry["owner"]} if entry.get("owner") else {}),
             }
             for entry in ordered_user_gates
         ],
@@ -270,12 +364,17 @@ def build_goal_blocker_digest(
     max_items_per_section: int = _DEFAULT_MAX_ITEMS,
     suppress_empty: bool = True,
     locale: str = "en",
+    group_by_owner: bool = False,
+    default_fallback_owner: str | None = None,
+    owner_routing: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a read-only, deterministic, public-safe blocker digest for one Goal."""
 
     evaluated_at = _coerce_now(now)
     resolved_locale = _normalize_locale(locale)
     section_limit = _normalize_max_items(max_items_per_section)
+    routing = _normalize_owner_routing(owner_routing)
+    fallback_owner = _scrub_text(default_fallback_owner, limit=_MAX_OWNER_CHARS) or None
 
     fields, user_todos = read_report_todo_source(
         registry_path=registry_path,
@@ -300,7 +399,14 @@ def build_goal_blocker_digest(
             continue
         has_blocked_reason = bool(str(raw_item.get("blocked_reason") or "").strip())
         if status in _BLOCKED_AGENT_STATUSES or has_blocked_reason:
-            all_agent_blocker_pairs.append(_normalize_agent_blocker(raw_item, now=evaluated_at))
+            all_agent_blocker_pairs.append(
+                _normalize_agent_blocker(
+                    raw_item,
+                    now=evaluated_at,
+                    owner_routing=routing,
+                    default_fallback_owner=fallback_owner,
+                )
+            )
         elif _is_agent_todo_executable_at(raw_item, evaluated_at=evaluated_at):
             executable_agent_count += 1
 
@@ -313,7 +419,14 @@ def build_goal_blocker_digest(
         if status in _CLOSED_STATUSES or raw_user.get("done") is True:
             continue
         if is_user_gate_todo_item(dict(raw_user)):
-            all_user_gate_pairs.append(_normalize_user_gate(raw_user, now=evaluated_at))
+            all_user_gate_pairs.append(
+                _normalize_user_gate(
+                    raw_user,
+                    now=evaluated_at,
+                    owner_routing=routing,
+                    default_fallback_owner=fallback_owner,
+                )
+            )
             continue
         action_kind = str(raw_user.get("action_kind") or "").strip().lower()
         if action_kind in _PASSIVE_USER_ACTION_KINDS:
@@ -365,16 +478,276 @@ def build_goal_blocker_digest(
             0, len(all_user_gates) - len(visible_user_gates)
         ),
     }
-    payload["markdown"] = render_blocker_digest_markdown(payload, locale=resolved_locale)
+    if group_by_owner:
+        payload["group_by_owner"] = True
+        if fallback_owner:
+            payload["default_fallback_owner"] = fallback_owner
+    payload["markdown"] = render_blocker_digest_markdown(
+        payload,
+        locale=resolved_locale,
+        group_by_owner=group_by_owner,
+        default_fallback_owner=fallback_owner,
+    )
     return payload
 
 
+def apply_blocker_digest_anti_fatigue(
+    payload: Mapping[str, Any],
+    *,
+    previous_digest_sha256: str | None = None,
+    previous_unchanged_streak: int = 0,
+    previous_target_digest: str | None = None,
+    current_target_digest: str | None = None,
+    require_matching_target: bool = False,
+    collapse_after_runs: int | None = DEFAULT_COLLAPSE_AFTER_RUNS,
+    locale: str | None = None,
+) -> dict[str, Any]:
+    """Fold consecutive unchanged blocker digests after ``collapse_after_runs`` runs.
+
+    Never emits auto-mentions and never overrides empty-state suppression.
+    Folding always requires a comparable matching previous delivery (same digest
+    fingerprint and verified delivery target). When there is no previous
+    delivery, or when the digest fingerprint or verified delivery target changes
+    (or target continuity cannot be confirmed), the unchanged streak resets to 1
+    and full rendering resumes immediately — including when
+    ``collapse_after_runs == 1`` (which folds starting on the first consecutive
+    repeat). Setting ``collapse_after_runs=None`` disables folding completely.
+    """
+
+    threshold = _normalize_collapse_after_runs(collapse_after_runs)
+    if (
+        isinstance(previous_unchanged_streak, bool)
+        or not isinstance(previous_unchanged_streak, int)
+        or previous_unchanged_streak < 0
+    ):
+        raise ValueError("previous_unchanged_streak must be a non-negative integer")
+    resolved_locale = _normalize_locale(locale or payload.get("locale") or "en")
+    result = deepcopy(dict(payload))
+    digest_sha256 = str(result.get("digest_sha256") or "")
+
+    if not result.get("should_deliver"):
+        result["anti_fatigue"] = {
+            "collapsed": False,
+            "unchanged_streak": 0,
+            "collapse_after_runs": threshold,
+            "delivery_mode": "suppressed_empty",
+        }
+        return result
+
+    target_check_enabled = (
+        require_matching_target
+        or previous_target_digest is not None
+        or current_target_digest is not None
+    )
+    target_matches = True
+    if target_check_enabled:
+        target_matches = (
+            isinstance(previous_target_digest, str)
+            and isinstance(current_target_digest, str)
+            and bool(ENVELOPED_SHA256_PATTERN.fullmatch(previous_target_digest))
+            and bool(ENVELOPED_SHA256_PATTERN.fullmatch(current_target_digest))
+            and previous_target_digest == current_target_digest
+        )
+
+    matches_previous = bool(
+        previous_digest_sha256
+        and previous_digest_sha256 == digest_sha256
+        and target_matches
+    )
+    if matches_previous:
+        unchanged_streak = max(1, previous_unchanged_streak) + 1
+    else:
+        unchanged_streak = 1
+
+    collapsed = (
+        matches_previous
+        and threshold is not None
+        and unchanged_streak >= threshold
+    )
+    delivery_mode = "collapsed_unchanged" if collapsed else "full"
+    result["anti_fatigue"] = {
+        "collapsed": collapsed,
+        "unchanged_streak": unchanged_streak,
+        "collapse_after_runs": threshold,
+        "delivery_mode": delivery_mode,
+    }
+    if collapsed:
+        result["markdown"] = _render_collapsed_blocker_digest_markdown(
+            result,
+            unchanged_streak=unchanged_streak,
+            locale=resolved_locale,
+        )
+    return result
+
+
+def _render_collapsed_blocker_digest_markdown(
+    payload: Mapping[str, Any],
+    *,
+    unchanged_streak: int,
+    locale: str,
+) -> str:
+    goal_id = str(payload.get("goal_id") or "")
+    generated_at = str(payload.get("generated_at") or "")
+    counts = payload.get("counts") if isinstance(payload.get("counts"), Mapping) else {}
+    digest_short = str(payload.get("digest_sha256") or "").removeprefix("sha256:")[:12]
+    top_ids: list[str] = []
+    for key in ("blocked_agent_todos", "open_user_gates"):
+        items = payload.get(key)
+        if not isinstance(items, list):
+            continue
+        for entry in items:
+            if isinstance(entry, Mapping):
+                todo_id = str(entry.get("todo_id") or "").strip()
+                priority = str(entry.get("priority") or "").strip()
+                if todo_id:
+                    top_ids.append(f"[{priority}] `{todo_id}`" if priority else f"`{todo_id}`")
+                if len(top_ids) >= 5:
+                    break
+        if len(top_ids) >= 5:
+            break
+
+    if locale == "zh":
+        lines = [
+            f"### 周期卡点汇总（无变化折叠）· `{goal_id}`（{generated_at[:10]}）",
+            "",
+            (
+                f"> 连续 **{unchanged_streak}** 次周期卡点无变化，已自动折叠明细"
+                f" ｜ 外部阻塞/延期：**{counts.get('blocked_agent_todos', 0)}** 条"
+                f" ｜ 待 Owner 门禁：**{counts.get('open_user_gates', 0)}** 条"
+                f" ｜ 可执行队列：**{counts.get('executable_agent_todos', 0)}** 条"
+            ),
+            "",
+        ]
+        if top_ids:
+            lines.append(f"- 置顶卡点：{'、'.join(top_ids)}")
+        if digest_short:
+            lines.append(f"- 卡点指纹：`{digest_short}`（有新增或状态变化时自动恢复展开）")
+        lines.append("")
+        return "\n".join(lines)
+
+    lines = [
+        f"### Scheduled Blocker Digest (Folded) · `{goal_id}` ({generated_at[:10]})",
+        "",
+        (
+            f"> Unchanged for **{unchanged_streak}** consecutive runs; details folded"
+            f" | Blocked/Deferred: **{counts.get('blocked_agent_todos', 0)}**"
+            f" | Open Owner Gates: **{counts.get('open_user_gates', 0)}**"
+            f" | Runnable Queue: **{counts.get('executable_agent_todos', 0)}**"
+        ),
+        "",
+    ]
+    if top_ids:
+        lines.append(f"- Top blockers: {', '.join(top_ids)}")
+    if digest_short:
+        lines.append(
+            f"- Digest fingerprint: `{digest_short}` (auto-expands as soon as any blocker changes)"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_owner_grouped_lines(
+    *,
+    agent_items: list[Any],
+    user_items: list[Any],
+    agent_truncated: int,
+    user_truncated: int,
+    locale: str,
+    default_fallback_owner: str | None,
+) -> list[str]:
+    unassigned = default_fallback_owner or (
+        _DEFAULT_UNASSIGNED_OWNER_ZH if locale == "zh" else _DEFAULT_UNASSIGNED_OWNER_EN
+    )
+    groups: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    for kind, items in (("agent", agent_items), ("user", user_items)):
+        for entry in items:
+            if not isinstance(entry, Mapping):
+                continue
+            owner = str(entry.get("owner") or "").strip() or unassigned
+            groups.setdefault(owner, []).append((kind, entry))
+
+    ordered_owners = sorted(
+        groups.keys(),
+        key=lambda name: (
+            1 if name == unassigned else 0,
+            min(_priority_rank(entry.get("priority")) for _, entry in groups[name]),
+            name.lower(),
+        ),
+    )
+
+    lines: list[str] = []
+    for owner in ordered_owners:
+        entries = groups[owner]
+        if locale == "zh":
+            lines.append(f"#### {owner}（{len(entries)} 项）")
+        else:
+            lines.append(f"#### {owner} ({len(entries)})")
+        for kind, entry in entries:
+            meta: list[str] = []
+            if kind == "agent":
+                meta.append(f"`{entry.get('status')}`")
+            else:
+                meta.append("`owner-gate`" if locale == "en" else "`Owner 门禁`")
+            if entry.get("age_days") is not None:
+                meta.append(
+                    f"已等待 `{entry['age_days']}d`"
+                    if locale == "zh"
+                    else f"age `{entry['age_days']}d`"
+                )
+            if entry.get("resume_when"):
+                meta.append(
+                    f"恢复条件 `{entry['resume_when']}`"
+                    if locale == "zh"
+                    else f"resume `{entry['resume_when']}`"
+                )
+            if locale == "zh":
+                lines.append(
+                    f"- **[{entry.get('priority')}] `{entry.get('todo_id')}`**"
+                    f"（{' · '.join(meta)}）：{entry.get('title')}"
+                )
+                if entry.get("reason"):
+                    lines.append(f"  - 说明：{entry['reason']}")
+                if entry.get("next_action"):
+                    lines.append(f"  - 下一步：{entry['next_action']}")
+            else:
+                lines.append(
+                    f"- **[{entry.get('priority')}] `{entry.get('todo_id')}`**"
+                    f" ({' · '.join(meta)}): {entry.get('title')}"
+                )
+                if entry.get("reason"):
+                    lines.append(f"  - Detail: {entry['reason']}")
+                if entry.get("next_action"):
+                    lines.append(f"  - Next action: {entry['next_action']}")
+        lines.append("")
+
+    total_omitted = agent_truncated + user_truncated
+    if total_omitted > 0:
+        if locale == "zh":
+            lines.append(f"- … 另有 {total_omitted} 条卡点未展开。")
+        else:
+            lines.append(f"- ... {total_omitted} additional blocker(s) omitted.")
+        lines.append("")
+    return lines
+
+
 def render_blocker_digest_markdown(
-    payload: Mapping[str, Any], *, locale: str | None = None
+    payload: Mapping[str, Any],
+    *,
+    locale: str | None = None,
+    group_by_owner: bool | None = None,
+    default_fallback_owner: str | None = None,
 ) -> str:
     """Render a deterministic, public-safe Markdown blocker digest without mentions."""
 
     resolved_locale = _normalize_locale(locale or payload.get("locale") or "en")
+    grouped = (
+        bool(payload.get("group_by_owner"))
+        if group_by_owner is None
+        else bool(group_by_owner)
+    )
+    fallback_owner = default_fallback_owner or (
+        str(payload.get("default_fallback_owner") or "").strip() or None
+    )
     goal_id = str(payload.get("goal_id") or "")
     generated_at = str(payload.get("generated_at") or "")
     counts = payload.get("counts") if isinstance(payload.get("counts"), Mapping) else {}
@@ -407,6 +780,18 @@ def render_blocker_digest_markdown(
             lines.append("- 当前无活跃卡点，已按 `suppress_empty=true` 自动静默。")
             lines.append("")
             return "\n".join(lines)
+        if grouped and (agent_items or user_items):
+            lines.extend(
+                _render_owner_grouped_lines(
+                    agent_items=agent_items,
+                    user_items=user_items,
+                    agent_truncated=agent_truncated,
+                    user_truncated=user_truncated,
+                    locale=resolved_locale,
+                    default_fallback_owner=fallback_owner,
+                )
+            )
+            return "\n".join(lines)
         if agent_items:
             lines.append("#### 1. 阻塞 / 延期 Agent Todo")
             for entry in agent_items:
@@ -423,6 +808,8 @@ def render_blocker_digest_markdown(
                 )
                 if entry.get("reason"):
                     lines.append(f"  - 卡点说明：{entry['reason']}")
+                if entry.get("next_action"):
+                    lines.append(f"  - 下一步：{entry['next_action']}")
             if agent_truncated > 0:
                 lines.append(f"- … 另有 {agent_truncated} 条阻塞/延期 Todo 未展开。")
             lines.append("")
@@ -442,6 +829,8 @@ def render_blocker_digest_markdown(
                 )
                 if entry.get("reason"):
                     lines.append(f"  - 说明：{entry['reason']}")
+                if entry.get("next_action"):
+                    lines.append(f"  - 下一步：{entry['next_action']}")
             if user_truncated > 0:
                 lines.append(f"- … 另有 {user_truncated} 条 Owner 门禁未展开。")
             lines.append("")
@@ -465,6 +854,18 @@ def render_blocker_digest_markdown(
         lines.append("- No active blockers; suppressed under `suppress_empty=true`.")
         lines.append("")
         return "\n".join(lines)
+    if grouped and (agent_items or user_items):
+        lines.extend(
+            _render_owner_grouped_lines(
+                agent_items=agent_items,
+                user_items=user_items,
+                agent_truncated=agent_truncated,
+                user_truncated=user_truncated,
+                locale=resolved_locale,
+                default_fallback_owner=fallback_owner,
+            )
+        )
+        return "\n".join(lines)
     if agent_items:
         lines.append("#### 1. Blocked / Deferred Agent Todos")
         for entry in agent_items:
@@ -481,6 +882,8 @@ def render_blocker_digest_markdown(
             )
             if entry.get("reason"):
                 lines.append(f"  - Blocker detail: {entry['reason']}")
+            if entry.get("next_action"):
+                lines.append(f"  - Next action: {entry['next_action']}")
         if agent_truncated > 0:
             lines.append(f"- ... {agent_truncated} additional blocked/deferred Todo(s) omitted.")
         lines.append("")
@@ -500,6 +903,8 @@ def render_blocker_digest_markdown(
             )
             if entry.get("reason"):
                 lines.append(f"  - Detail: {entry['reason']}")
+            if entry.get("next_action"):
+                lines.append(f"  - Next action: {entry['next_action']}")
         if user_truncated > 0:
             lines.append(f"- ... {user_truncated} additional open owner gate(s) omitted.")
         lines.append("")

@@ -12,7 +12,7 @@ from loopx.heartbeat_prompt import build_heartbeat_prompt
 
 
 @pytest.mark.parametrize(
-    "host", ["codex_cli", "codex_app_ssh_goal", "ark_managed_agent_goal", "traex"]
+    "host", ["codex_cli", "codex_app_ssh_goal", "traex"]
 )
 def test_goal_prompt_has_one_live_execution_entry(host: str) -> None:
     kwargs = {"visible_goal_host": "traex-cli", "runtime_profile": "generic_cli"} if host == "traex" else {
@@ -46,10 +46,13 @@ def test_goal_prompt_has_one_live_execution_entry(host: str) -> None:
 
 def test_codex_wait_rule_is_not_exported_to_other_goal_hosts() -> None:
     codex = build_heartbeat_prompt(goal_id="contract-fixture", runtime_profile="codex_cli")
-    ark = build_heartbeat_prompt(goal_id="contract-fixture", runtime_profile="ark_managed_agent_goal")
+    traex = build_heartbeat_prompt(
+        goal_id="contract-fixture",
+        visible_goal_host="traex-cli",
+        runtime_profile="generic_cli",
+    )
     assert "status=blocked" in codex["task_body"]
-    assert "status=blocked" not in ark["task_body"]
-    assert "do not invoke LoopX Turn" in ark["task_body"]
+    assert "status=blocked" not in traex["task_body"]
 
 
 def test_explicit_goal_policy_is_preserved_not_replaced_by_bootstrap_defaults() -> None:
@@ -62,7 +65,7 @@ def test_explicit_goal_policy_is_preserved_not_replaced_by_bootstrap_defaults() 
     assert "Use the approved reference set only." in packet["task_body"]
 
 
-@pytest.mark.parametrize("profile", ["codex_cli", None, "ark_managed_agent_goal"])
+@pytest.mark.parametrize("profile", ["codex_cli", None, "codex_app_ssh_goal"])
 def test_shared_static_safety_and_exception_routing_survive_thinning(profile):
     body = build_heartbeat_prompt(goal_id="contract-fixture", runtime_profile=profile,
                                   thin=True)["task_body"]

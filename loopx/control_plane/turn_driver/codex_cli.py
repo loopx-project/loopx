@@ -59,6 +59,7 @@ from .executor import (
     HOST_RESULT_EVIDENCE_LIMITS,
     HOST_RESULT_TEXT_LIMITS,
     MATERIAL_HOST_RESULT_KINDS,
+    REQUIRED_HOST_RESULT_EVIDENCE_FIELDS,
 )
 from ..quota.execution_prompt_rules import (
     CHECKPOINTED_WRITE_APPROVAL_RULE,
@@ -287,12 +288,14 @@ def _result_schema(
     for evidence_field, (max_items, max_item_chars, _max_total_chars) in (
         HOST_RESULT_EVIDENCE_LIMITS.items()
     ):
-        properties[evidence_field] = {
+        field_schema: dict[str, Any] = {
             "type": ["array", "null"],
             "items": {"type": "string", "maxLength": max_item_chars},
-            "minItems": 1,
             "maxItems": max_items,
         }
+        if evidence_field in REQUIRED_HOST_RESULT_EVIDENCE_FIELDS:
+            field_schema["minItems"] = 1
+        properties[evidence_field] = field_schema
     properties.update(capability_result_fields(request))
     if _has_subagent_topology(request):
         child_receipts = child_execution_receipts_json_schema()
@@ -328,7 +331,7 @@ def normalize_codex_result(
                 normalized.pop(field, None)
     elif kind in MATERIAL_HOST_RESULT_KINDS:
         if execution_profile_present(request) and any(
-            normalized.get(field) is None for field in HOST_RESULT_EVIDENCE_LIMITS
+            normalized.get(field) is None for field in REQUIRED_HOST_RESULT_EVIDENCE_FIELDS
         ):
             raise BuiltInHostError(
                 "codex_material_result_missing_evidence", native_session_id=native_session_id,

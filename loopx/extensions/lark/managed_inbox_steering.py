@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ...capabilities.native_chat.steward_commands import native_goal_source
+from ...chat_store import session_live_steering_supported
 from ...cli_commands.lark_inbox import _resolve_lark_activation
 from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
 from ...file_lock import exclusive_file_lock
@@ -51,6 +52,7 @@ from .inbox_reply import (
     REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
     CommandRunner,
     _default_runner,
+    material_review_event_receipt_enabled,
     read_verified_reply_receipt,
 )
 from .joined_chat_speak_policy import (
@@ -69,7 +71,7 @@ from .routed_inbox import resolve_routed_lark_inbox_route
 _DELIVERY_BINDING_SCHEMA_VERSION = "lark_managed_steering_delivery_v0"
 _FAILED_TURN_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
 _SESSION_IMAGE_ATTACHMENT_ADAPTERS = frozenset(
-    {"codex_app_server", "antigravity", "ark_managed_agent"}
+    {"codex_app_server", "antigravity"}
 )
 
 
@@ -86,11 +88,6 @@ def _extract_group_mention_image_attachments(
     adapter_kind = str(session.get("adapter_kind") or "").strip()
     if adapter_kind not in _SESSION_IMAGE_ATTACHMENT_ADAPTERS:
         return item, None
-    if adapter_kind == "ark_managed_agent":
-        from ...chat.ark_ma_chat_adapter import ark_ma_supports_image_attachments
-
-        if not ark_ma_supports_image_attachments(adapter=live_adapter):
-            return item, None
     content = str(item.get("content") or "")
     message_type = str(item.get("message_type") or "").strip().lower()
     if message_type != "image" and not _LARK_IMAGE_PATTERN.search(content):
@@ -153,6 +150,65 @@ def _enrolled(service: Any, actor: Mapping[str, Any], route: str) -> dict[str, A
 def _mention_ingress_id(route: str, message_id: str) -> str:
     source_id = route + "\0" + message_id
     return "inbox." + hashlib.sha256(source_id.encode("utf-8")).hexdigest()
+
+
+def _mention_retry_ingress_id(route: str, message_id: str, *, attempt: int = 1) -> str:
+    source_id = f"{route}\0{message_id}\0retry:{attempt}"
+    return "inbox." + hashlib.sha256(source_id.encode("utf-8")).hexdigest()
+
+
+def _can_retry_timed_out_idle_mention(
+    *,
+    delivery_root: Path | None,
+    session_id: str,
+    project: Path,
+    config_path: str | Path,
+    source_cfg: Mapping[str, Any],
+    message_id: str,
+    existing_turn: Mapping[str, Any] | None,
+    existing_receipt: Mapping[str, Any] | None,
+) -> bool:
+    """Allow one bounded retry strictly when a timed-out idle_mention has zero verified reply evidence."""
+    if existing_receipt is not None or not isinstance(existing_turn, Mapping):
+        return False
+    if str(existing_turn.get("status") or "") != "timed_out":
+        return False
+    response = existing_turn.get("response")
+    if isinstance(response, Mapping) and str(response.get("message") or "").strip():
+        return False
+    if not material_review_event_receipt_enabled(source_cfg):
+        return False
+    try:
+        if is_lark_event_inbox_processed(
+            project=project,
+            config_path=config_path,
+            message_id=message_id,
+        ):
+            return False
+        observation = read_verified_reply_receipt(source_cfg, message_id)
+    except (OSError, ValueError, TypeError):
+        return False
+    if (
+        observation.get("ok") is not True
+        or observation.get("status") != "pending"
+        or observation.get("acknowledged") is not False
+    ):
+        return False
+    existing_turn_id = str(existing_turn.get("turn_id") or "").strip()
+    if delivery_root is not None and existing_turn_id:
+        binding_path = _delivery_binding_path(delivery_root, session_id, existing_turn_id)
+        if binding_path.is_file():
+            binding = _load_delivery_binding(binding_path)
+            if binding is None:
+                return False
+            for entry in binding.get("entries") or []:
+                if (
+                    isinstance(entry, Mapping)
+                    and entry.get("message_id") == message_id
+                    and entry.get("status") in {"delivered", "already_processed"}
+                ):
+                    return False
+    return True
 
 
 def _live_mention(
@@ -246,6 +302,20 @@ def _load_delivery_binding(path: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(payload, dict) or payload.get("schema_version") != _DELIVERY_BINDING_SCHEMA_VERSION:
         return None
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        return None
+    for row in entries:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("route"), str)
+            or not row["route"].strip()
+            or not isinstance(row.get("message_id"), str)
+            or not row["message_id"].strip()
+            or not isinstance(row.get("status"), str)
+            or not row["status"].strip()
+        ):
+            return None
     return payload
 
 
@@ -279,6 +349,8 @@ def _record_managed_delivery_binding(
             operation="managed_steering_delivery_binding",
         ):
             existing = _load_delivery_binding(path)
+            if path.is_file() and existing is None:
+                return None
             entries: list[dict[str, Any]] = []
             if existing and isinstance(existing.get("entries"), list):
                 entries = [dict(row) for row in existing["entries"] if isinstance(row, Mapping)]
@@ -643,15 +715,7 @@ def _session_live_steering_unsupported(
 ) -> tuple[Any, bool]:
     adapter_map = getattr(controller, "adapters", None)
     live_adapter = adapter_map.get(session_id) if isinstance(adapter_map, Mapping) else None
-    adapter_caps = (
-        live_adapter.capabilities()
-        if live_adapter is not None and hasattr(live_adapter, "capabilities")
-        else None
-    )
-    unsupported = (
-        str(session.get("adapter_kind") or "") == "ark_managed_agent"
-        or (isinstance(adapter_caps, Mapping) and adapter_caps.get("steering") is False)
-    )
+    unsupported = not session_live_steering_supported(session, live_adapter=live_adapter)
     return live_adapter, unsupported
 
 
@@ -995,7 +1059,37 @@ def deliver_idle_mention(
                 existing_receipt=existing_receipt if isinstance(existing_receipt, Mapping) else None,
                 runner=runner,
             )
-            continue
+            retry_ingress = _mention_retry_ingress_id(route, message_id, attempt=1)
+            retry_turn = service.store.turn_for_client(sid, retry_ingress)
+            retry_receipt = service.store.steering_receipt(sid, retry_ingress)
+            if retry_turn is not None or retry_receipt is not None:
+                _reconcile_existing_ingress_if_settled(
+                    service,
+                    delivery_root=delivery_root,
+                    session=current,
+                    actor=actor,
+                    route=route,
+                    message_id=message_id,
+                    ingress=retry_ingress,
+                    project=project,
+                    config_path=ref,
+                    existing_turn=retry_turn if isinstance(retry_turn, Mapping) else None,
+                    existing_receipt=retry_receipt if isinstance(retry_receipt, Mapping) else None,
+                    runner=runner,
+                )
+                continue
+            if not _can_retry_timed_out_idle_mention(
+                delivery_root=delivery_root,
+                session_id=sid,
+                project=project,
+                config_path=ref,
+                source_cfg=source_cfg,
+                message_id=message_id,
+                existing_turn=existing_turn if isinstance(existing_turn, Mapping) else None,
+                existing_receipt=existing_receipt if isinstance(existing_receipt, Mapping) else None,
+            ):
+                continue
+            ingress = retry_ingress
         current = _enrolled(service, actor, route)
         if current.get("active_turn_id") or service.store.queued_turns(sid):
             return None

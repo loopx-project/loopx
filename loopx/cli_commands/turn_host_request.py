@@ -22,6 +22,45 @@ from ..control_plane.turn_driver.executor import (
 from ..control_plane.turn_driver.host_process_transport import HostRequestFinalizer
 
 
+def resolve_turn_plan_configs(
+    args: argparse.Namespace, registry_path: Path, decision: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Share one Goal policy revision within planning. Launch reads its own policy."""
+    from ..capabilities.context_strategy import resolve_context_strategy_config
+    from ..capabilities.turn_execution_config import read_turn_goal_policy
+
+    policy = read_turn_goal_policy(registry_path, args.goal_id)
+    strategy = resolve_context_strategy_config(
+        cli_mode=getattr(args, "context_strategy_mode", None),
+        cli_json=getattr(args, "context_strategy_json", None),
+        goal_policy=policy or {},
+        decision=decision if policy is not None else None,
+    )
+    return strategy, resolve_turn_argument_config(args, registry_path, decision, goal_policy=policy or {})
+
+
+def resolve_turn_argument_config(
+    args: argparse.Namespace, registry_path: Path, decision: Mapping[str, Any] | None,
+    *, goal_policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
+
+    epoch = getattr(args, "epoch_prefetch_json", None)
+    if epoch is False:
+        epoch = {"enabled": False}
+    elif not isinstance(epoch, Mapping) and decision is not None:
+        epoch = decision.get("epoch_prefetch")
+    return resolve_turn_execution_config_for_goal(
+        registry_path=registry_path, goal_id=args.goal_id, goal_policy=goal_policy,
+        managed_goal_continuation=getattr(args, "managed_goal_continuation", False),
+        cli_fold_mode=getattr(args, "fold_mode", None),
+        cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
+        epoch_prefetch=epoch if isinstance(epoch, Mapping) else None,
+        cli_research_mode=getattr(args, "research_mode", None),
+        cli_research_mode_json=getattr(args, "research_mode_json", None),
+    )
+
+
 def prepare_turn_host_arguments(
     args: argparse.Namespace, *,
     native_host_runner: Callable[..., dict[str, Any]] | None,
@@ -35,7 +74,7 @@ def prepare_turn_host_arguments(
         native_host_runner is None or native_session_binding_resolver is None
     ):
         raise ValueError("app-server execution requires its original in-process Chat connection")
-    if args.host not in {"codex-app-server", "oar", "ark-managed-agent"} and (
+    if args.host not in {"codex-app-server", "oar"} and (
         native_host_runner is not None or native_session_binding_resolver is not None
     ):
         raise ValueError("a native Chat connection cannot replace a selected CLI host")
@@ -60,7 +99,7 @@ def prepare_turn_host_arguments(
         if getattr(args, "host_adapter_request_schema", None):
             raise ValueError("--host-adapter-request-schema is only for generic-cli")
     if native_task_validator is not None and (
-        args.host not in {"codex-app-server", "oar", "ark-managed-agent"} or native_host_runner is None
+        args.host not in {"codex-app-server", "oar"} or native_host_runner is None
     ):
         raise ValueError("a native task validator cannot replace a selected CLI validator")
     task_validator = native_task_validator

@@ -144,7 +144,7 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         <IconArrowRight size={17} />
       </button>
     </section>
-    <GoalVerification data={data} detail={detail} tree={tree} />
+    <GoalVerification data={data} detail={detail} tree={tree} onOpenAcceptance={() => onOpen('acceptance')} />
     {last && (last.status === 'verified' || last.status === 'completed') && !!last.artifacts?.length &&
       <section className="gs-card gs-products">
         <h3 className="gs-title">{goalDisplayTitle(last.evidenceSummary || last.title)}</h3>

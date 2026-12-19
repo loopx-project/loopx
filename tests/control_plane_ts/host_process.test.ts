@@ -152,7 +152,7 @@ for (const waitKind of ["completion", "future_date"] as const) test(`pending can
 
 test("completion wait appearing during renewal cancels delegated Host", async t => {
   const {root, store, lease, renewalResultPath} = await delegatedCompletionWaitFixture(t, 12);
-  const leaseExpiryMs = Date.parse(lease.lease.expires_at);
+  const leaseExpiryMs = Date.parse(String(lease.lease.expires_at));
   const marker = join(root, "host-heartbeat");
   let spawned = 0;
   let hostPid: number | null = null;
@@ -390,4 +390,53 @@ test("a periodic proof crossing the lease midpoint preserves the renewal window"
   assert.equal(result.outcome, "cancelled");
   assert.deepEqual(result.lease_failure, {reason: "renewal_rejected", boundary: "renewal"});
   assert.equal(await readFile(reads, "utf8"), "rr");
+});
+
+test("cooperative SIGTERM group exits without waiting full 6s grace while SIGTERM-unwinding descendants keep their grace window", {skip: process.platform === "win32"}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-host-grace-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const descendantReady = join(root, "descendant-ready");
+  const unwoundMarker = join(root, "descendant-unwound");
+  const descendant = `const fs=require('fs');
+    process.on('SIGTERM',()=>{setTimeout(()=>{fs.writeFileSync(${JSON.stringify(unwoundMarker)},'clean');process.exit(0)},120)});
+    fs.writeFileSync(${JSON.stringify(descendantReady)},'armed');
+    setInterval(()=>{},1000)`;
+  const script = `const{spawn}=require('child_process');const fs=require('fs');
+    spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore'});
+    const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(descendantReady)})){
+      clearInterval(timer);process.stdout.write('ready\\n');setInterval(()=>{},1000)
+    }},5)`;
+  const controller = new AbortController();
+  const started = Date.now();
+  const result = await runHostProcess(request(script, {timeout_ms: null}), async item => {
+    if (item.text.includes("ready")) controller.abort();
+  }, controller.signal, 6000);
+  const elapsedMs = Date.now() - started;
+  assert.equal(result.outcome, "cancelled");
+  assert.equal(existsSync(unwoundMarker), true, "SIGTERM-handling descendant must finish unwinding before SIGKILL");
+  assert.ok(elapsedMs < 3000, `cooperative group took ${elapsedMs}ms instead of returning promptly after SIGTERM exit`);
+});
+
+test("decodeDelegatedHostLease enforces bounded max_proof_interval_ms ceiling", () => {
+  const lease = {
+    schema_version: "task_lease_v0",
+    goal_id: "goal-proof-cap",
+    todo_id: "todo_proof_cap",
+    owner: "agent-a",
+    status: "active",
+    version: 1,
+    lease_epoch: 1,
+    idempotency_key: "original",
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const base = {lease, ttl_seconds: 60, read_argv: ["loopx", "read"], renew_argv: ["loopx", "renew"]};
+  assert.equal(decodeDelegatedHostLease(base).max_proof_interval_ms, undefined);
+  assert.equal(decodeDelegatedHostLease({...base, max_proof_interval_ms: 100}).max_proof_interval_ms, 100);
+  assert.equal(decodeDelegatedHostLease({...base, max_proof_interval_ms: 30_000}).max_proof_interval_ms, 30_000);
+  for (const invalid of [0, 99, 30_001, 60_000, 250.5, Number.NaN, "400", null]) {
+    assert.throws(
+      () => decodeDelegatedHostLease({...base, max_proof_interval_ms: invalid}),
+      /invalid delegated lease proof interval/,
+    );
+  }
 });

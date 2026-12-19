@@ -66,6 +66,20 @@ input.on('line', line => {
     notify('turn/completed', { turn: { id: turnId, status: 'completed' } });
     return;
   }
+  if (method === 'thread/turns/list') {
+    const turns = params.threadId === 'synthetic-child-session-001'
+      ? [{
+          id: 'synthetic-child-turn-1',
+          items: [
+            { type: 'userMessage', content: [{ type: 'text', text: 'Inspect exact PR head and verify test coverage' }] },
+            { type: 'reasoning', summary: [{ text: 'Checking changed paths and test assertions.' }] },
+            { type: 'agentMessage', text: 'Verified exact head diff and unit test coverage cleanly.' },
+          ],
+        }]
+      : [];
+    output({ jsonrpc: '2.0', id, result: { data: turns, nextCursor: null } });
+    return;
+  }
   if (method === 'thread/close' || method === 'shutdown') {
     output({ jsonrpc: '2.0', id, result: {} });
     return;

@@ -324,7 +324,7 @@ def collect_companion_distribution_diagnostics(
         return [], [], None
     required_pins = owner.matched_meta_requirements
     from .capabilities.agent_turn_recall.catalog_entry import inspect_agent_turn_recall_distribution
-    from .capabilities.benchmark_toolkit.catalog_entry import inspect_benchmark_toolkit_distribution
+    from .capabilities.benchmark_catalog.catalog_entry import inspect_benchmark_toolkit_distribution
     from .capabilities.deep_research.catalog_entry import inspect_research_workflow_distribution
     from .capabilities.issue_fix.catalog_entry import inspect_issue_fix_workflow_distribution
     from .capabilities.pr_review_queue.catalog_entry import inspect_pull_request_review_distribution
@@ -447,6 +447,25 @@ def collect_companion_distribution_diagnostics(
     return companions, checks, " ".join(fix_parts) if fix_parts else None
 
 
+def progress_review_api_check() -> dict[str, Any]:
+    """Check Core's observer API without installing or invoking an observer."""
+    check = {"id": "progress_review_api", "required": True, "ok": False}
+    try:
+        from .extensions import PROGRESS_REVIEW_EXPORTS
+
+        if not PROGRESS_REVIEW_EXPORTS:
+            return {**check, "detail": "Empty loopx.extensions.progress_review export declaration"}
+        api = importlib.import_module(".extensions.progress_review", __package__)
+        missing = [name for name in PROGRESS_REVIEW_EXPORTS if not hasattr(api, name)]
+    except Exception as exc:
+        # A damaged installation can fail during module initialization as well
+        # as lookup. Report only the failure class in the public diagnostic.
+        return {**check, "detail": f"Cannot load loopx.extensions.progress_review ({type(exc).__name__})"}
+    if missing:
+        return {**check, "detail": "Missing loopx.extensions.progress_review exports: " + ", ".join(missing)}
+    return {**check, "ok": True}
+
+
 def collect_installation_doctor(*, deep: bool) -> dict[str, Any]:
     """Validate the package/toolchain without opening registered user projects.
 
@@ -473,6 +492,8 @@ def collect_installation_doctor(*, deep: bool) -> dict[str, Any]:
          "ok": bool(runtime.get("ready")), "detail": runtime.get("status")},
         *companion_checks,
     ]
+    if deep:
+        checks.append(progress_review_api_check())
     payload: dict[str, Any] = {
         "mode": "deep" if deep else "standard",
         "scope": "installation_only",
