@@ -132,7 +132,7 @@ test("explicit selection remains optional and cannot be turned into authority or
   assert.equal(strideReviewMismatch(normalizeStrideDecision(ordinary)[0]!, ctx), null);
   assert.equal(qualify(ctx, ordinary, []).accepted, true);
   const incumbent = (ctx.explore_basis as JsonObject).comparison_candidates as JsonObject[];
-  const keep = {todo_id: incumbent[0].todo_id, ...(incumbent[0].outcomes as JsonObject[])[0]};
+  const keep: JsonObject = {todo_id: incumbent[0].todo_id, ...(incumbent[0].outcomes as JsonObject[])[0]};
   assert.equal(qualify(ctx, {...proposal, action: "verify", explore_review: {
     ...proposal.explore_review as JsonObject, considered_refs: [keep.finding_id], selected_candidate: keep}},
     ["retain:todo_method_0"]).accepted, true, "Scoped negative evidence does not ban a new discriminating probe.");
@@ -177,7 +177,7 @@ test("source-replayed result pages reach a lower-ranked method without changing 
   const page = {revision: ((first.graph as JsonObject).result_page as JsonObject).revision, offset: 3, limit: 3};
   const read = projectExploreTurnContext({...full, result_offset: 3, result_revision: page.revision});
   const card = ((read.harness as JsonObject).comparison_candidates as JsonObject[])[0];
-  const choice = {todo_id: card.todo_id, ...(card.outcomes as JsonObject[])[0]};
+  const choice: JsonObject = {todo_id: card.todo_id, ...(card.outcomes as JsonObject[])[0]};
   assert.equal(choice.todo_id, "todo_ranked_3");
   const proposal = {...strideControlContract(original, obligationId)!.minimal_example as JsonObject,
     explore_review: {revision: (original.explore_basis as JsonObject).revision, disposition: "used",
@@ -208,7 +208,8 @@ test("multiple Todos sharing one finding disclose omission and use the existing 
   const cards = (read.harness as JsonObject).comparison_candidates as JsonObject[];
   assert.equal(cards.length, 20);
   assert.equal((read.harness as JsonObject).omitted_comparison_candidates, 1);
-  const card = cards[3], choice = {todo_id: card.todo_id, ...(card.outcomes as JsonObject[])[0]};
+  const card = cards[3];
+  const choice: JsonObject = {todo_id: card.todo_id, ...(card.outcomes as JsonObject[])[0]};
   const page = {revision: ((first.graph as JsonObject).result_page as JsonObject).revision, offset: 0, limit: 20};
   const proposal = {...strideControlContract(original, obligationId)!.minimal_example as JsonObject,
     explore_review: {revision: (original.explore_basis as JsonObject).revision, disposition: "used",

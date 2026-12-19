@@ -40,6 +40,14 @@ def test_deliver_managed_session_report_to_lark_retries_cleanly_and_is_idempoten
             "delivery_part_count": 2,
         }
 
+    for field, invalid in (("project", None), ("config_path", False), ("route_key", "  ")):
+        with pytest.raises(ValueError):
+            deliver_managed_session_report_to_lark(
+                folder=folder, target={**target, field: invalid}, window_id="win-2026-12-11",
+                generation_id="gen-001", body="example", sender=fake_sender,
+            )
+    assert not calls
+
     # 1. Transient failure returns ok=False and writes no verified receipt.
     first = deliver_managed_session_report_to_lark(
         folder=folder,
@@ -170,7 +178,7 @@ def test_retired_optional_lark_route_returns_none_and_preserves_local_publish(
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        "loopx.extensions.lark.managed_session_reports.resolve_extension_activation",
+        "loopx.extensions.runtime.resolve_extension_activation",
         lambda *_a, **_kw: {
             "schema_version": "loopx_extension_activation_v0",
             "extension_id": "loopx-lark",
@@ -323,7 +331,7 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
         return {"ok": True, "status": "sent_verified", "idempotency_key": "sha256:" + "c" * 64}
 
     monkeypatch.setattr(
-        "loopx.extensions.lark.managed_session_reports.send_lark_inbox_message",
+        "loopx.extensions.lark.inbox_reply.send_lark_inbox_message",
         fake_send,
     )
 
@@ -340,6 +348,39 @@ def test_managed_session_reports_publish_delivers_to_lark_outside_controller_loc
 
     # Subsequent replay reuses lark-delivery.json with ZERO extra Lark sends.
     assert reports.publish("s1", window) is True
+    assert sender_calls["count"] == 2
+
+    # Health is a readback of this generation, even if an old receipt survives a retry.
+    from loopx.capabilities.native_chat import steward_reports
+
+    monkeypatch.setattr(steward_reports, "configuration_summary", lambda _: {"route_ref": "managed-session:s1"})
+    monkeypatch.setattr(steward_reports, "read_cadence_journal", lambda **_: {"window": window})
+    monkeypatch.setattr(reports, "subscription", lambda _: {})
+    monkeypatch.setattr(reports, "_execution_failed", lambda *_: False)
+    monkeypatch.setattr(reports, "_published_window", lambda _: True)
+    generation = folder / "private-generation.json"
+    generation.write_text(json.dumps({"window_id": "win-1", "generation_id": "gen-1", "generation_complete": True}))
+    path = folder / LARK_DELIVERY_RECEIPT_FILENAME
+    receipt = json.loads(path.read_text())
+    assert reports.health("s1")["lark_delivery_verified"] is True
+    for field in ("schema_version", "status", "window_id", "generation_id", "delivery_id", "route_key"):
+        path.write_text(json.dumps({**receipt, field: "" if field == "route_key" else "stale"}))
+        health = reports.health("s1")
+        assert health["publication_verified"] is True
+        assert health["lark_delivery_verified"] is False, field
+    path.write_text(json.dumps(receipt))
+    for key, value in (("generation_id", "gen-2"), ("window_id", "win-2"), ("generation_complete", False)):
+        generation.write_text(json.dumps({
+            "window_id": "win-1", "generation_id": "gen-1", "generation_complete": True, key: value,
+        }))
+        health = reports.health("s1")
+        assert health["generation_complete"] is (key == "generation_id")
+        assert health["lark_delivery_verified"] is False, key
+    generation.write_text("{")
+    assert reports.health("s1")["generation_complete"] is False
+    assert reports.health("s1")["lark_delivery_verified"] is False
+    generation.unlink()
+    assert reports.health("s1")["lark_delivery_verified"] is False
     assert sender_calls["count"] == 2
 
 
@@ -680,6 +721,7 @@ def test_resolve_managed_session_report_lark_target_real_extension_activation(
     tmp_path: Path,
 ) -> None:
     """Real resolve_extension_activation returns enabled+doctor_verified (not active) and must resolve."""
+    from loopx.extensions import lark
     from loopx.extensions.runtime import (
         default_extension_state_file,
         disable_extension,
@@ -741,7 +783,7 @@ def test_resolve_managed_session_report_lark_target_real_extension_activation(
     )
     runtime_root = tmp_path / "runtime"
     state_file = default_extension_state_file(str(runtime_root))
-    manifest = Path(__file__).resolve().parents[1] / "loopx/extensions/lark/extension.toml"
+    manifest = Path(lark.__file__).with_name("extension.toml")
     install_extension(manifest, state_file=state_file, execute=True)
 
     resolved = resolve_managed_session_report_lark_target(

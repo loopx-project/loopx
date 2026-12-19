@@ -7,7 +7,7 @@ belongs to the provider. There is no second scheduler or assessment authority.
 from importlib import import_module
 from urllib.parse import parse_qs, urlparse
 
-from ..capabilities.benchmark_toolkit.catalog_entry import (
+from ..capabilities.benchmark_catalog.catalog_entry import (
     BENCHMARK_TOOLKIT_INSTALL_HINT,
     benchmark_toolkit_installed,
 )

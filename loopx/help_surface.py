@@ -85,12 +85,8 @@ COMMAND_GROUPS: list[dict[str, object]] = [
         "commands": [
             {"command": "loopx status", "purpose": "Show goals, gates, attention queue, and next action."},
             {
-                "command": "loopx dashboard",
-                "purpose": "Start the local dashboard, status service, and Agent Chat service with one command.",
-            },
-            {
-                "command": "loopx workbench start / loopx workbench status / loopx workbench stop",
-                "purpose": "Start, inspect or stop the optional Workbench; preserve its data and independently managed Core.",
+                "command": "loopx workbench start --with-core / loopx workbench status / loopx workbench stop",
+                "purpose": "Start, inspect or stop LoopX Workbench (reusing or starting its local Core); preserve data across restarts.",
             },
             {
                 "command": "loopx dsh-launch [dsh args...]",
@@ -390,6 +386,7 @@ MANPAGE_COMMAND_HELP_ONLY = frozenset(
         "configuration-backup",
         "delegation",
         "content-ops",
+        "dashboard",
         "decision-context",
         "dash",
         "material-lifecycle",
@@ -487,7 +484,7 @@ def render_concise_help(
     program = _program_name(program)
     if standalone_core:
         workspace = [
-            "  loopx dashboard                Open the local workspace.",
+            "  loopx chat                     Open the local Goal Studio workspace.",
             "  loopx worker-bridge --help     Bind and serve an attached host session.",
         ] if workspace_installed else []
         return "\n".join([
@@ -529,6 +526,8 @@ def render_concise_help(
             "                                  Preview the shell fallback for /loopx <goal>.",
             "",
             "Daily operator commands:",
+            "  loopx workbench start --with-core",
+            "                                  Open LoopX Workbench with local Core.",
             "  loopx status                   Show current goals, gates, and next action.",
             "  loopx diagnose --goal-id ID    Build a compact evidence packet.",
             "  loopx todo --help              Add, claim, complete, update, or archive todos.",

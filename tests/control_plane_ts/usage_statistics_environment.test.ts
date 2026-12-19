@@ -41,7 +41,7 @@ const independentlyTemporary = (value: string): boolean => {
     }
   };
   const normalize = (path: string) => windows ? path.toLowerCase() : path;
-  const directories = [...new Set(roots.filter(root => !!root && isAbsolute(root))
+  const directories = [...new Set(roots.filter((root): root is string => !!root && isAbsolute(root))
     .map(physical).filter(root => root !== parse(root).root).map(normalize))];
   const candidate = normalize(physical(value));
   return directories.some(root => {
@@ -106,7 +106,7 @@ test("temporary machine routes suppress every HTTP channel even with enabled/cop
   await observe(path, automatic, generation, row, undefined, goal, undefined, diagnostic);
   await observe(path, automatic, generation, null, undefined, undefined,
     { key: "b".repeat(64), lane: "c".repeat(64), turn: null, phase: "start", at: ctx.now!.getTime(), host: "unknown" });
-  assert.deepEqual(requests, [], "heartbeat, CLI, Goal and installation must all stay silent");
+  assert.deepEqual(requests, [] as typeof requests, "heartbeat, CLI, Goal and installation must all stay silent");
   assert.equal(await readFile(path, "utf8"), before, "suppression cannot consume claims or pending counts");
   for (const suffix of [".goals", ".cycles", ".installation"]) await assert.rejects(readFile(path + suffix), { code: "ENOENT" });
   const remote = { ...ctx, env: { ...ctx.env, LOOPX_USAGE_PING_ENDPOINT: "https://collector.invalid/v1/ping" } };

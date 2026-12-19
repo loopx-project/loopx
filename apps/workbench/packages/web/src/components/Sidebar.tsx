@@ -93,6 +93,8 @@ interface Props {
     goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations'> & { status?: string | null })[];
     delegationsByGoal?: ReadonlyMap<string, readonly ManagerDelegation[]>;
     hostSubagentsByGoal?: ReadonlyMap<string, readonly DispatchedAgentEntry[]>;
+    selectedSubagentId?: string | null;
+    openSubagent?: (entry: DispatchedAgentEntry) => void;
     openSteward?: (goalId: string) => void;
     needsCount?: number;
     pending: boolean;
@@ -309,7 +311,7 @@ export function Sidebar({
   const selectTab = (next: SidebarTabKind) => {
     chooseKindFilter(next);
     if (stewardActive) onLeaveSteward?.();
-    else if (next === 'ordinary' && (coreDirectory?.active || coreDirectory?.selectedGoalId)) {
+    else if (next === 'ordinary' && (coreDirectory?.active || coreDirectory?.selectedGoalId || coreDirectory?.selectedSubagentId)) {
       coreDirectory.leave?.();
     }
   };
@@ -353,9 +355,9 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftNav?.seq, draftNav?.kind]);
   useEffect(() => {
-    if (coreDirectory?.active || coreDirectory?.selectedGoalId) chooseKindFilter('main');
+    if (coreDirectory?.active || coreDirectory?.selectedGoalId || coreDirectory?.selectedSubagentId) chooseKindFilter('main');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [coreDirectory?.active, coreDirectory?.selectedGoalId]);
+  }, [coreDirectory?.active, coreDirectory?.selectedGoalId, coreDirectory?.selectedSubagentId]);
   useEffect(() => {
     if (mainDraftActive && !prevMainDraftRef.current && storedKind === null) {
       chooseKindFilter('main');
@@ -967,10 +969,14 @@ export function Sidebar({
       ?? activityModel?.groups.flatMap(group => group.threads.map(thread => ({ thread, hostId }))) ?? [],
     directory?.goals, new Map([...visibleOriginals].map(([id, rows]) => [id, rows[0]?.goalTitle ?? ''])),
   ).filter(group => byGoal || group.hasOriginals) : [];
-  const selectedGroup = directory?.selectedOriginal && goalGroups.find(group => visibleOriginals.get(group.goalId)
-    ?.some(row => row.sessionId === directory.selectedOriginal))?.key || selectedId && goalGroups.find(group => group.hostId === hostId && group.items.some(({ thread }) =>
-    thread.id === selectedId || forks?.get(thread.id)?.some(fork => fork.thread.id === selectedId),
-  ))?.key;
+  const selectedGroup = (directory?.selectedSubagentId && goalGroups.find(group =>
+    directory.hostSubagentsByGoal?.get(group.goalId)?.some(row => row.id === directory.selectedSubagentId),
+  )?.key)
+    || (directory?.selectedOriginal && goalGroups.find(group => visibleOriginals.get(group.goalId)
+      ?.some(row => row.sessionId === directory.selectedOriginal))?.key)
+    || (selectedId && goalGroups.find(group => group.hostId === hostId && group.items.some(({ thread }) =>
+      thread.id === selectedId || forks?.get(thread.id)?.some(fork => fork.thread.id === selectedId),
+    ))?.key);
   useEffect(() => {
     // Reveal a new selection once, while letting the user collapse its group afterwards.
     if (selectedGroup && collapsed.has(selectedGroup)) toggle(selectedGroup);
@@ -995,10 +1001,14 @@ export function Sidebar({
       !mergedModel && thread.loopx?.nativeHistory && thread.loopx.attachedAgentId === null
       && !thread.loopx.handoff && !thread.waiting && !thread.queued?.length && !thread.unread
       && thread.status === 'idle' && !hasDraft(thread.id, hostId) && !forks?.get(thread.id)?.length));
-    const sidebarDispatches = dispatchSummary ? filterSidebarDispatchedEntries(dispatchSummary, groupThreads) : [];
+    const activeDispatches = dispatchSummary ? filterSidebarDispatchedEntries(dispatchSummary, groupThreads) : [];
+    const selectedSettledDispatch = directory?.selectedSubagentId && dispatchSummary
+      ? dispatchSummary.entries.find(row => row.id === directory.selectedSubagentId && !activeDispatches.some(a => a.id === row.id))
+      : undefined;
+    const sidebarDispatches = selectedSettledDispatch ? [...activeDispatches, selectedSettledDispatch] : activeDispatches;
     const running = !mergedModel && (allOriginals.some(row => row.activeTurnId) || dispatchSummary?.liveCount || groupThreads.some(th => th.status === 'running'));
     const open = isOpen(group.key);
-    const active = group.available && directory?.selectedGoalId === group.goalId;
+    const active = group.available && directory?.selectedGoalId === group.goalId && !directory?.selectedSubagentId;
     const need = !mergedModel && needsYouGoals.has(group.goalId) && !group.items.every(item => item.thread.loopxInfo?.missing);
     const machine = mergedModel && labelOf.get(group.hostId);
     const title = machine ? group.title + ' · ' + machine : group.title;
@@ -1081,21 +1091,36 @@ export function Sidebar({
             }
             const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
             const waiting = state === 'delivered' || state === 'read';
-            return <button type="button" className="loop-goal-dispatch-row" key={entry.id}
-              data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}
-              title={t(entry.source === 'host_subagent' ? 'loopx.dispatch.host' : 'loopx.dispatch.core') + ' · ' + entry.displayName}
-              onClick={() => {
-                if (target.kind === 'thread') onSelect(target.threadId);
-                else if (target.kind === 'steward' && directory?.openSteward) directory.openSteward(group.goalId);
-                else if (group.available) directory?.open(group.goalId);
-                else onSelect(groupThreads[0].id);
-              }}>
+            const isSelectedSubagent = Boolean(directory?.selectedSubagentId && directory.selectedSubagentId === entry.id);
+            const openAction = target.kind === 'thread'
+              ? () => onSelect(target.threadId)
+              : target.kind === 'subagent'
+                ? (directory?.openSubagent ? () => directory.openSubagent!(entry) : undefined)
+                : target.kind === 'steward'
+                  ? (directory?.openSteward ? () => directory.openSteward!(group.goalId) : undefined)
+                  : target.kind === 'overview'
+                    ? (group.available ? () => directory?.open(group.goalId) : groupThreads[0] ? () => onSelect(groupThreads[0].id) : undefined)
+                    : undefined;
+            const rowTitle = t(entry.source === 'host_subagent' ? 'loopx.dispatch.host' : 'loopx.dispatch.core') + ' · ' + entry.displayName;
+            const rowContent = <>
               <span className={`sidebar-ws-dot ${entry.live ? 'is-running' : waiting ? 'is-waiting' : 'is-idle'}`} />
               {icon && <AgentMark path={icon} size={12} />}
               <span className="wb-dispatch-name">{entry.displayName}{entry.role && entry.role !== entry.displayName && ' · ' + entry.role}</span>
               {entry.source === 'host_subagent' && <span className="wb-dispatch-source">{t('loopx.dispatch.host')}</span>}
               <span className="wb-dispatch-state">{waiting ? t('loopx.dispatch.waiting') : dispatchLabel(state)}</span>
-            </button>;
+            </>;
+            return openAction
+              ? <button type="button" className={`loop-goal-dispatch-row${isSelectedSubagent ? ' is-active' : ''}`} key={entry.id}
+                  data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}
+                  aria-current={isSelectedSubagent ? 'page' : undefined}
+                  title={rowTitle} onClick={openAction}>
+                  {rowContent}
+                </button>
+              : <div role="listitem" className="loop-goal-dispatch-row is-static" key={entry.id}
+                  data-testid="sidebar-dispatched-row" data-dispatch-source={entry.source}
+                  title={rowTitle}>
+                  {rowContent}
+                </div>;
           })}
           </>}
         </div>}
