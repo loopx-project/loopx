@@ -1475,6 +1475,10 @@ sys.stdout.write(json.dumps({{"ok": True, "verified": True}}) + "\\n")
             cwd=project_dir,
             home_dir=home_dir,
             extra_env={"VT_FOLD_RESULT_KIND": "validated_completion"},
+            # This first turn initializes the disposable backend and folds a
+            # deliberately large exploratory trace before validation; slower
+            # hosts can legitimately exceed the helper's 30 second default.
+            timeout=90,
         )
         assert rc_t1 == 0, (t1_out, proc_t1.stderr)
         assert t1_out["status"] == "committed", t1_out
