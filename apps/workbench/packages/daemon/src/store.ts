@@ -1964,6 +1964,14 @@ export class Store {
     return rows.map(toEvent);
   }
 
+  /** Read the end of one turn without loading its messages or tool output. */
+  turnEndEvent(threadId: string, turnId: string): StoredEvent | null {
+    const row = this.db.prepare(
+      "SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND type IN ('turn.done', 'turn.error') ORDER BY seq DESC LIMIT 1",
+    ).get(threadId, turnId) as unknown as EventRow | undefined;
+    return row ? toEvent(row) : null;
+  }
+
   latestStartedTurn(threadId: string): { turnId: string; seq: number } | null {
     const row = this.db.prepare(
       "SELECT turn_id, seq FROM events WHERE thread_id=? AND type='turn.started' AND turn_id IS NOT NULL ORDER BY seq DESC LIMIT 1",

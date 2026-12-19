@@ -3,13 +3,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { AgentAdapter, AgentSession, TurnInput, TurnHooks } from '../src/adapters/types.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import { Scheduler } from '../src/scheduler.js';
-import { Store } from '../src/store.js';
+import { Store, type ScheduleRunRecord } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
 
@@ -65,16 +64,13 @@ const stubAdapter: AgentAdapter = {
 const TOKEN = 'test-token-0123456789';
 const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 
-let server: Server;
-let base: string;
+let api: (path: string, init?: RequestInit) => Promise<Response>;
+let closeHub: () => Promise<void>;
 let dataDir: string;
 let workroot: string;
 let manager: ThreadManager;
 let store: Store;
 let scheduler: Scheduler;
-
-const api = async (path: string, init: RequestInit = {}): Promise<Response> =>
-  fetch(base + path, { ...init, headers: { ...auth, ...(init.headers ?? {}) } });
 
 interface RunJson {
   id: string;
@@ -144,27 +140,44 @@ const startQuietRun = async (scheduleId: string): Promise<string> => {
   return run.threadId;
 };
 
+async function openHub(data: string, adapter: AgentAdapter) {
+  const adapters = new Map([['stub', adapter]]);
+  const store = new Store(data);
+  const manager = new ThreadManager(store, adapters, [workroot], new AttachmentStore(data));
+  const interrupted = manager.recoverInterrupted();
+  const scheduler = new Scheduler(store, manager, adapters);
+  scheduler.start();
+  const server = createHttpServer({ manager, scheduler, token: TOKEN, webDir: null, version: 'test' });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const { port } = server.address() as AddressInfo;
+  const api = (path: string, init: RequestInit = {}) =>
+    fetch(`http://127.0.0.1:${port}${path}`, { ...init, headers: { ...auth, ...(init.headers ?? {}) } });
+  let closed = false;
+  async function closeHub() {
+    if (closed) return;
+    closed = true;
+    server.close();
+    scheduler.dispose();
+    await manager.shutdown();
+    store.close();
+  }
+  return { store, manager, scheduler, api, closeHub, interrupted };
+}
+
 before(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'loochat-sched-test-'));
   workroot = mkdtempSync(join(tmpdir(), 'loochat-sched-work-'));
-  store = new Store(dataDir);
-  manager = new ThreadManager(store, new Map([['stub', stubAdapter]]), [workroot], new AttachmentStore(dataDir));
-  scheduler = new Scheduler(store, manager, new Map([['stub', stubAdapter]]));
-  scheduler.start();
-  server = createHttpServer({ manager, scheduler, token: TOKEN, webDir: null, version: 'test' });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-  const { port } = server.address() as AddressInfo;
-  base = `http://127.0.0.1:${port}`;
+  ({ store, manager, scheduler, api, closeHub } = await openHub(dataDir, stubAdapter));
   scheduleBody.cwd = workroot;
 });
 
 after(async () => {
-  server.close();
-  scheduler.dispose();
-  await manager.shutdown();
-  store.close();
-  rmSync(dataDir, { recursive: true, force: true });
-  rmSync(workroot, { recursive: true, force: true });
+  try {
+    await closeHub();
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(workroot, { recursive: true, force: true });
+  }
 });
 
 test('schedules: create, list, preview; the page shows words and next runs', async () => {
@@ -560,6 +573,125 @@ test('schedules: a bound thread that is gone says so, in the list and in the run
   assert.equal(listed?.problem, '绑定的对话已删除');
   const fired = (await (await api(`/api/schedules/${s.id}/run`, { method: 'POST' })).json()) as { status: string };
   assert.equal(fired.status, 'error');
+});
+
+for (const [result, status, message] of [
+  [{ stopReason: 'end_turn' }, 'done', null],
+  [{ stopReason: 'end_turn' }, 'quiet', null],
+  [{ stopReason: 'cancelled' }, 'skipped', '这一轮被打断'],
+  [{ stopReason: 'error', error: 'fixture failed' }, 'error', 'fixture failed'],
+  [{ stopReason: 'error', error: '' }, 'error', null],
+] as const) {
+  const label = status === 'error' && !message ? 'error without a message' : status;
+  test(`schedules: restart recovers a turn completed after scheduler disposal (${label})`, { timeout: 5000 }, async t => {
+    const data = mkdtempSync(join(dataDir, 'restart-'));
+    const entered = deferred(), finish = deferred(), ended = deferred();
+    let starts = 0, prompts = 0;
+    const adapter: AgentAdapter = {
+      ...stubAdapter,
+      async start() {
+        starts++;
+        return {
+          ...stubSession(),
+          async prompt() {
+            prompts++;
+            entered.resolve();
+            await finish.promise;
+            return result;
+          },
+        };
+      },
+    };
+    let hub = await openHub(data, adapter);
+    t.after(async () => {
+      finish.resolve();
+      await hub.closeHub();
+    });
+    const created = await hub.api('/api/schedules', { method: 'POST', body: JSON.stringify({ ...scheduleBody, enabled: false }) });
+    assert.equal(created.status, 201);
+    const { id } = await created.json() as ScheduleJson;
+    const path = `/api/schedules/${id}`;
+    const history = async () => (await hub.api(`${path}/runs`)).json() as Promise<ScheduleRunRecord[]>;
+    const schedule = async () => ((await (await hub.api('/api/schedules')).json()) as ScheduleJson[]).find(s => s.id === id)!;
+    const fired = await hub.api(`${path}/run`, { method: 'POST' });
+    assert.equal(fired.status, 202);
+    assert.deepEqual(await fired.json(), { status: 'running' });
+    await entered.promise;
+    assert.deepEqual({ starts, prompts }, { starts: 1, prompts: 1 });
+    const [run] = await history();
+    assert.equal(run.status, 'running');
+    assert.ok(run.threadId && run.turnId);
+    assert.equal((await schedule()).runCount, 1);
+
+    if (status === 'quiet') hub.manager.quiet(run.threadId);
+    const type = result.stopReason === 'error' ? 'turn.error' : 'turn.done';
+    hub.scheduler.dispose();
+    hub.manager.subscribe(ev => {
+      if (ev.threadId === run.threadId && ev.turnId === run.turnId && ev.type === type) ended.resolve();
+    });
+    finish.resolve();
+    await ended.promise;
+    assert.deepEqual(await history(), [run]);
+    await hub.closeHub();
+
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 });
+    hub = await openHub(data, adapter);
+    assert.deepEqual(hub.interrupted, []);
+    const terminal = hub.store.listTurnEvents(run.threadId, run.turnId).find(e => e.type === type);
+    assert.ok(terminal);
+    if (type === 'turn.done') assert.equal(terminal.data.stopReason, result.stopReason);
+    const expected = { ...run, status, finishedAt: terminal.ts, message };
+    assert.deepEqual(await history(), [expected]);
+    const card = await schedule();
+    assert.deepEqual(card.lastRun, expected);
+    assert.equal(card.runCount, 1);
+    hub.scheduler.dispose();
+    hub.scheduler.start();
+    assert.deepEqual(await history(), [expected]);
+    assert.equal((await schedule()).runCount, 1);
+    assert.equal(hub.store.getThread(run.threadId)?.archivedAt, null);
+    assert.deepEqual({ starts, prompts }, { starts: 1, prompts: 1 });
+    assert.equal(hub.store.listTurns(run.threadId).length, 1);
+  });
+}
+
+test('schedules: restart requires a local terminal event for the exact scheduled turn', async t => {
+  const hub = await openHub(mkdtempSync(join(dataDir, 'interrupted-')), stubAdapter);
+  t.after(hub.closeHub);
+  const { store, scheduler, manager } = hub;
+  scheduler.dispose();
+  const { id: threadId } = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const other = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const { id: scheduleId } = await scheduler.create({ ...scheduleBody, enabled: false });
+  const running: ScheduleRunRecord = {
+    id: 'missing', scheduleId, threadId, turnId: 'missing', status: 'running',
+    startedAt: new Date().toISOString(), finishedAt: null, message: null,
+  };
+  store.insertScheduleRun(running);
+  store.appendEvent(threadId, 'missing', 'turn.started', { scheduled: true });
+  store.appendEvent(other.id, 'missing', 'turn.done', { stopReason: 'end_turn' });
+  for (const origin of ['imported', 'fromTerminal']) {
+    store.insertScheduleRun({ ...running, id: origin, turnId: origin });
+    store.appendEvent(threadId, origin, 'turn.done', { stopReason: 'end_turn', [origin]: true });
+  }
+  // Neither another turn in this thread nor the same turn id in a different thread is a match.
+  store.appendEvent(threadId, 'other', 'turn.started', {});
+  store.appendEvent(threadId, 'other', 'turn.done', { stopReason: 'end_turn' });
+  store.insertScheduleRun({ ...running, id: 'open', turnId: 'open', threadId: other.id });
+  store.appendEvent(other.id, 'open', 'turn.started', { scheduled: true });
+  store.updateThread(other.id, { status: 'running' });
+  const todo = store.createTodo('todo', 'Follow up', null);
+  store.insertScheduleRun({ ...running, id: 'follow-up', scheduleId: null, todoId: todo.id, turnId: 'other' }, '');
+
+  assert.deepEqual(manager.recoverInterrupted(), [{ threadId: other.id, turnId: 'open' }]);
+  scheduler.start();
+  const runs = [...scheduler.runs(scheduleId), ...store.listTodoRuns(todo.id)];
+  assert.equal(runs.length, 5);
+  for (const run of runs) {
+    assert.equal(run.status, 'error', run.id);
+    assert.equal(run.message, 'daemon 重启时被打断', run.id);
+  }
+  assert.equal(store.getTodo(todo.id)?.followUpNoProgress, 0);
 });
 
 test('schedules: a restart closes interrupted runs and records what downtime missed', async () => {
