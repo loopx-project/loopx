@@ -1,7 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { MatterSignal } from '../src/api.js';
+import * as React from 'react';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import type { Api, LarkChannelSettings, MatterSignal } from '../src/api.js';
 import { larkHealth, larkSourceState, meetingEventCoverage, POST_MEETING_EVENTS, realtimeLine, signalDestination, withPostMeetingEvents } from '../src/lark.js';
+import { isValidLarkProfile, isUnpinnedLarkProfile } from '../src/feishu-unified.js';
+import { t } from '../src/i18n/index.js';
+import { AssistantSettingsPage } from '../src/components/AssistantSettingsPage';
 
 const channel = { enabled: true, people: [], chats: [], intervalMin: 30 };
 const status = { cli: true, loggedIn: true, lastRunAt: null, nextRunAt: null, lastError: null, lastSignals: 0 };
@@ -84,4 +89,72 @@ test('a signal says where it went, and why it was filtered', () => {
   assert.equal(signalDestination({ outcome: 'filtered', reason: 'not-a-request' }), '被过滤：不是在找你');
   assert.equal(signalDestination({ outcome: 'filtered', reason: 'bot-message' }), '被过滤：bot-message', 'a reason this client has no words for still shows');
   assert.equal(signalDestination({ outcome: 'filtered' }), '被过滤');
+});
+
+test('an explicit profile survives event edits and validates like the daemon profile grammar', () => {
+  const pinned = { ...channel, profile: 'signal-bot' };
+  assert.equal(withPostMeetingEvents(pinned, true).profile, 'signal-bot');
+  assert.equal(withPostMeetingEvents(pinned, false).profile, 'signal-bot');
+  assert.equal(isValidLarkProfile(pinned.profile), true);
+  assert.equal(isValidLarkProfile('bad/profile'), false);
+  // An older settings payload has no profile; that means inherit, not an invalid value.
+  assert.equal(isValidLarkProfile(undefined), true);
+});
+
+test('a busy event bus remains a warning next to the new explicit profile guidance', () => {
+  assert.deepEqual(realtimeLine('busy-elsewhere'), { text: '事件通道被其他机器占用，10 分钟自动重试', warn: true });
+  assert.equal(isUnpinnedLarkProfile(undefined), true);
+  assert.equal(isUnpinnedLarkProfile('signal-bot'), false);
+});
+
+function settingsText(node: ReactTestInstance | string): string {
+  return typeof node === 'string' ? node : node.children.map(settingsText).join('');
+}
+const settingsTick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test('Assistant Lark settings cannot save an invalid profile, then save a valid binding', async () => {
+  (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const initial: LarkChannelSettings = { ...channel, profile: '' };
+  let saves = 0;
+  const savedPayloads: LarkChannelSettings[] = [];
+  const api = {
+    larkChannel: async () => initial,
+    larkStatus: async () => ({ ...status }),
+    saveLarkChannel: async (next: LarkChannelSettings) => { saves++; savedPayloads.push(next); return next; },
+  } as unknown as Api;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(AssistantSettingsPage, {
+        api, agents: [], path: 'assistant/lark', onNavigate: () => {}, onSave: () => {},
+      }));
+      await settingsTick(); await settingsTick();
+    });
+    const root = renderer!.root;
+    const profileInput = () => root.findByProps({ 'aria-label': t('lark.profile') });
+    const saveButton = () => root.findAllByType('button').find(button => settingsText(button) === t('personal.save'))!;
+
+    await act(async () => { profileInput().props.onChange({ target: { value: 'bad profile' } }); });
+    assert.equal(profileInput().props['aria-invalid'], true);
+    assert.equal(saveButton().props.disabled, true, 'the parent Save button is disabled');
+    await act(async () => {
+      saveButton().props.onClick();
+      await settingsTick();
+    });
+    assert.equal(saves, 0, 'the save guard returns before calling the daemon');
+
+    await act(async () => { profileInput().props.onChange({ target: { value: 'signal-bot' } }); });
+    assert.equal(profileInput().props['aria-invalid'], false);
+    assert.equal(saveButton().props.disabled, false);
+    await act(async () => {
+      saveButton().props.onClick();
+      await settingsTick(); await settingsTick();
+    });
+    assert.equal(saves, 1);
+    const saved = savedPayloads.at(-1);
+    assert.ok(saved);
+    assert.equal(saved.profile, 'signal-bot');
+  } finally {
+    await act(async () => { renderer?.unmount(); });
+  }
 });

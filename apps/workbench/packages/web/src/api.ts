@@ -1224,9 +1224,68 @@ export interface LarkChannelSettings {
   intervalMin: number; workHours?: { start: number; end: number; timeZone: string };
   /** Missing on older hubs: the configured event list is unknown. */
   events?: string[];
+  /** Explicit lark-cli profile. Missing/empty on older hubs: inherit the CLI default. */
+  profile?: string;
 }
-export interface LarkChannelStatus { cli: boolean; realtime?: LarkRealtime; topicErrors?: Array<{ ref: string; error: string }>; loggedIn: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number }
+export interface LarkChannelStatus {
+  cli: boolean; realtime?: LarkRealtime; topicErrors?: Array<{ ref: string; error: string }>; loggedIn: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number;
+  /** Effective profile/app identity from newer hubs; absent on older daemons. */
+  profile?: string;
+  appId?: string;
+  conflictWith?: string | null;
+}
 export type LarkRealtime = 'off' | 'connecting' | 'live' | 'busy-elsewhere' | 'console-off' | 'unavailable' | 'error';
+/** One configured Lark surface as reported by the optional unified diagnostics endpoint. */
+export interface LarkDiagnosticSurface {
+  surface?: string;
+  owner?: string;
+  id?: string;
+  label?: string;
+  profile?: string | null;
+  appId?: string | null;
+  app_id?: string | null;
+  appIdFingerprint?: string | null;
+  app_id_fingerprint?: string | null;
+  identityMode?: 'bot' | 'user' | string;
+  identity_mode?: 'bot' | 'user' | string;
+  identity?: 'bot' | 'user' | string;
+  leaseState?: 'live' | 'standby' | 'conflict' | 'unconfigured' | string;
+  lease_state?: 'live' | 'standby' | 'conflict' | 'unconfigured' | string;
+  state?: string;
+  realtime?: LarkRealtime | string;
+  realtimeStatus?: LarkRealtime | string;
+  realtime_status?: LarkRealtime | string;
+  lastError?: string | null;
+  lastErrorCode?: string | null;
+  last_error_code?: string | null;
+  enabled?: boolean;
+  active?: boolean;
+  eventKeys?: string[];
+  event_keys?: string[];
+  conflictWith?: string | null;
+  conflict_with?: string | null;
+  dropped?: number;
+  conflicts?: number;
+  [key: string]: unknown;
+}
+export interface LarkDiagnosticProfile {
+  owner?: string;
+  surface?: string;
+  profile?: string | null;
+  enabled?: boolean;
+  [key: string]: unknown;
+}
+/** `GET /api/lark/diagnostics`; every collection is optional while the contract settles. */
+export interface LarkDiagnostics {
+  schemaVersion?: string;
+  /** Effective profile per Workbench surface; `default` means the inherited CLI profile. */
+  profiles?: LarkDiagnosticProfile[];
+  surfaces?: LarkDiagnosticSurface[];
+  consumers?: LarkDiagnosticSurface[];
+  leases?: LarkDiagnosticSurface[];
+  conflicts?: LarkDiagnosticSurface[];
+  [key: string]: unknown;
+}
 export interface SignalSource {
   type: string;
   ref: string;
@@ -1295,13 +1354,32 @@ export interface PushSettings {
   notice: boolean;
   scheduled: boolean;
   quietHours?: PushQuietHours;
+  /** Explicit lark-cli profile. Missing/empty on older hubs: inherit the CLI default. */
+  profile?: string;
 }
 export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
 export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; records: PushRecord[]; dropped: number }
 /** A push that quiet hours kept back. `released` marks one a digest has already carried; it stays listed until cleared. */
 export interface PushHeld { key: string; at: string; kind: string; threadId: string | null; title: string; summary: string; released: boolean }
 export interface PushHeldList { held: PushHeld[]; count: number }
-export interface FeishuSettings { enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean }
+export interface FeishuQuickTriggers {
+  enabled?: boolean;
+  phrases?: string[];
+}
+export interface FeishuTopicChat {
+  chatId: string;
+  name?: string;
+  requireMention?: boolean;
+}
+export interface FeishuSettings {
+  enabled: boolean; agent: string; cwd: string; owner: string; echoWeb: boolean;
+  /** Present once the daemon supports quick-trigger conversations. */
+  quickTriggers?: FeishuQuickTriggers;
+  /** Owner-enrolled topic groups. Present once the daemon supports them. */
+  topicChats?: FeishuTopicChat[];
+  /** The bot's explicit lark-cli profile; older hubs omit it and use their dedicated profile. */
+  profile?: string;
+}
 export type FeishuRealtime = 'off' | 'connecting' | 'live' | 'console-off' | 'busy-elsewhere' | 'unavailable' | 'error';
 export interface FeishuRecord { key: string; at: string; direction: 'in' | 'out'; threadId: string | null; title: string; result: 'received' | 'sent' | 'failed' | 'dropped'; reason: string | null }
 export interface FeishuSetup { state: 'idle' | 'waiting' | 'done' | 'failed'; /** What the pairing is for: creating the bot, or confirming the owner's identity. */ kind: 'create' | 'login' | null; url: string | null; reason: string | null }
@@ -2297,6 +2375,15 @@ export class Api {
   larkChannel(): Promise<LarkChannelSettings> { return this.request('GET', '/api/personal/channels/lark'); }
   saveLarkChannel(value: LarkChannelSettings): Promise<LarkChannelSettings> { return this.request('PUT', '/api/personal/channels/lark', value); }
   larkStatus(): Promise<LarkChannelStatus> { return this.request('GET', '/api/personal/channels/lark/status'); }
+  /** Unified per-surface App/profile/lease diagnostics. Daemons before F5 answer 404 and read as unavailable. */
+  async larkDiagnostics(): Promise<LarkDiagnostics | null> {
+    try {
+      return await this.request('GET', '/api/lark/diagnostics');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  }
   runLark(): Promise<LarkChannelStatus> { return this.request('POST', '/api/personal/channels/lark/run'); }
   searchLark(kind: 'people' | 'chats', q: string): Promise<LarkSearchResult[]> { return this.request('GET', `/api/personal/channels/lark/search?kind=${kind}&q=${encodeURIComponent(q)}`); }
   signalReviewCount(): Promise<{ count: number }> {
