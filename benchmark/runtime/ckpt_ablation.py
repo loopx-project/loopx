@@ -248,7 +248,7 @@ class FaultStopPolicy:
 
     abort_on_plateau: bool = False
     abort_on_dead_end: bool = False
-    process_hang_seconds: int = 1800
+    process_hang_seconds: int | None = None
     max_consecutive_scorer_crashes: int = 3
     stale_blocker_coma_turns: int = 5
 
@@ -257,8 +257,10 @@ class FaultStopPolicy:
             raise ValueError(
                 "FaultStopPolicy forbids aborting on normal exploration plateaus or dead ends"
             )
-        if type(self.process_hang_seconds) is not int or self.process_hang_seconds <= 0:
-            raise ValueError("process_hang_seconds must be a positive integer")
+        if self.process_hang_seconds is not None and (
+            type(self.process_hang_seconds) is not int or self.process_hang_seconds <= 0
+        ):
+            raise ValueError("process_hang_seconds must be a positive integer or None")
         if type(self.max_consecutive_scorer_crashes) is not int or self.max_consecutive_scorer_crashes < 1:
             raise ValueError("max_consecutive_scorer_crashes must be >= 1")
         if type(self.stale_blocker_coma_turns) is not int or self.stale_blocker_coma_turns < 2:
@@ -271,7 +273,7 @@ class FaultStopPolicy:
         consecutive_scorer_crashes: int = 0,
         consecutive_stale_blocker_turns: int = 0,
     ) -> str | None:
-        if idle_seconds >= self.process_hang_seconds:
+        if self.process_hang_seconds is not None and idle_seconds >= self.process_hang_seconds:
             return "fault_process_hang"
         if consecutive_scorer_crashes >= self.max_consecutive_scorer_crashes:
             return "fault_scorer_crash"
