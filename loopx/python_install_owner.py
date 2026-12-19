@@ -144,6 +144,8 @@ def inspect_cli_compatibility_distribution(
 
     version = state["core_version"]
     names = ("loopx-core", *CORE_RUNTIME_COMPANION_DISTRIBUTIONS)
+    from .capabilities.benchmark_catalog.catalog_entry import benchmark_toolkit_installed
+
     unavailable = []
     for name in names:
         try:
@@ -151,7 +153,9 @@ def inspect_cli_compatibility_distribution(
             if name == "loopx-core":
                 if dependency.version == version:
                     continue
-            elif _companion_metadata_matches(dependency, name, version):
+            elif _companion_metadata_matches(dependency, name, version) and (
+                name != BENCHMARK_TOOLKIT_DISTRIBUTION or benchmark_toolkit_installed(builtin_cli_present=False)
+            ):
                 continue
         except (PackageNotFoundError, KeyError, OSError, ValueError):
             pass
@@ -329,6 +333,7 @@ def inspect_builtin_capability_distribution(
     *,
     builtin_cli_present: bool | None = None,
     resources: tuple[str, ...] = (),
+    verify_content: bool = False,
 ) -> dict[str, Any]:
     """Inspect companion capability installation, version, and file ownership."""
     if builtin_cli_present is None:
@@ -435,6 +440,10 @@ def inspect_builtin_capability_distribution(
         reasons.append("missing_files")
     if unowned_modules or unowned_resources:
         reasons.append("unowned_files")
+    if verify_content and not reasons:
+        sources = tuple(module.replace(".", "/") + ".py" for module in modules)
+        if not _recorded_sources_match(implementation, package_parent, sources + resources):
+            reasons.append("invalid_companion_metadata")
     return {
         "distribution": distribution_name,
         "installed": True,
@@ -469,6 +478,43 @@ def builtin_capability_installed(
 
 
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
+# The split build and the installed ownership check use the same boundary.
+# Keep shared configuration, evidence and Inbox admission in Core.
+WORKSPACE_NATIVE_CHAT_MODULES = (
+    "loopx.capabilities.native_chat.codex_task_fold",
+    "loopx.capabilities.native_chat.managed_goal_continuation",
+    "loopx.capabilities.native_chat.managed_history",
+    "loopx.capabilities.native_chat.managed_inbox_read",
+    "loopx.capabilities.native_chat.managed_progress",
+    "loopx.capabilities.native_chat.managed_retry",
+    "loopx.capabilities.native_chat.managed_route",
+    "loopx.capabilities.native_chat.managed_session_poll",
+    "loopx.capabilities.native_chat.managed_watch",
+    "loopx.capabilities.native_chat.managed_worktree",
+    "loopx.capabilities.native_chat.model_settings_api",
+    "loopx.capabilities.native_chat.queue_api",
+    "loopx.capabilities.native_chat.report_failure_ledger",
+    "loopx.capabilities.native_chat.report_failure_probe",
+    "loopx.capabilities.native_chat.report_failure_proof",
+    "loopx.capabilities.native_chat.session_calendar_tasks",
+    "loopx.capabilities.native_chat.session_queue",
+    "loopx.capabilities.native_chat.steward_followup_reconcile",
+    "loopx.capabilities.native_chat.steward_managed_mode",
+    "loopx.capabilities.native_chat.steward_monitor",
+    "loopx.capabilities.native_chat.steward_monitor_config",
+    "loopx.capabilities.native_chat.steward_monitor_pump",
+    "loopx.capabilities.native_chat.steward_monitor_signals",
+    "loopx.capabilities.native_chat.steward_monitor_turns",
+    "loopx.capabilities.native_chat.steward_reports",
+    "loopx.capabilities.native_chat.steward_turn",
+    "loopx.capabilities.native_chat.steward_turn_common",
+    "loopx.capabilities.native_chat.steward_turn_context",
+    "loopx.capabilities.native_chat.steward_turn_execution",
+    "loopx.capabilities.native_chat.steward_turn_recovery",
+    "loopx.capabilities.native_chat.transports",
+    "loopx.capabilities.native_chat.turn_feedback",
+    "loopx.capabilities.native_chat.turn_release",
+)
 RESEARCH_DISTRIBUTION = "loopx-capability-research"
 BENCHMARK_TOOLKIT_DISTRIBUTION = "loopx-capability-benchmark-toolkit"
 CORE_RUNTIME_COMPANION_DISTRIBUTIONS = (
@@ -534,6 +580,34 @@ def _companion_metadata_matches(installed: Distribution, name: str, version: str
         return False
 
 
+def _recorded_sources_match(installed: Distribution, root: Path, sources: tuple[str, ...]) -> bool:
+    """Check selected wheel sources against RECORD without importing their parent."""
+    expected = {root / source for source in sources}
+    seen: set[Path] = set()
+    try:
+        for item in installed.files or ():
+            path = distribution_record_path(item)
+            if path not in expected:
+                continue
+            if path in seen or path.is_symlink() or not path.is_file() or path.stat().st_size != item.size:
+                return False
+            if item.hash is None or item.hash.mode != "sha256":
+                return False
+            if _record_digest(path.read_bytes(), item.hash.mode) != item.hash.value:
+                return False
+            seen.add(path)
+    except (OSError, TypeError, ValueError, csv.Error):
+        return False
+    return seen == expected
+
+
+def _record_digest(content: bytes, algorithm: str) -> str | None:
+    digest = hashlib.new(algorithm, content)
+    if not digest.digest_size:
+        return None
+    return base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii")
+
+
 def _recorded_metadata_matches(installed: Distribution) -> bool:
     # A truncated METADATA can still contain every required header. Check
     # available wheel RECORD evidence before trusting an absent dependency.
@@ -554,10 +628,7 @@ def _recorded_metadata_matches(installed: Distribution) -> bool:
                 return False
             if checksum:
                 algorithm, expected = checksum.split("=", 1)
-                digest = hashlib.new(algorithm, content)
-                if not digest.digest_size:
-                    return False
-                if base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii") != expected:
+                if _record_digest(content, algorithm) != expected:
                     return False
     return True
 

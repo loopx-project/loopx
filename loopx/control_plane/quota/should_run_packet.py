@@ -47,7 +47,6 @@ from ..quota.decision_summary import (
 from ..quota.heartbeat_recommendation import (
     build_action_selection_recovery_recommendation,
     build_heartbeat_recommendation,
-    refine_heartbeat_recommendation,
 )
 from ..quota.policy_constants import MONITOR_DUE_ITEM_LIMIT
 from ..quota.selected_todo_projection import (
@@ -833,10 +832,6 @@ def _resolve_quota_should_run_route(
         replan_obligation=prepared.replan_obligation,
         select_replan_obligation=False,
         monitor_due_item_limit=MONITOR_DUE_ITEM_LIMIT,
-    )
-    heartbeat_recommendation = refine_heartbeat_recommendation(
-        heartbeat_recommendation,
-        should_run=should_run,
         capability_gate=prepared.capability_gate,
         capability_monitor_fallback=prepared.capability_monitor_fallback,
         workspace_guard=(None if replan_decision_allowed else prepared.workspace_guard),
@@ -1467,6 +1462,7 @@ def _build_active_quota_payload(
         payload["autonomous_replan_obligation"] = obligation
         payload["replan_action_packet"] = build_replan_action_packet(
             obligation,
+            normal_delivery_allowed=route.normal_delivery_allowed,
             goal_id=prepared.safe_goal_id,
             agent_id=(
                 quota_decision_agent_id(payload) or prepared.requested_agent_id

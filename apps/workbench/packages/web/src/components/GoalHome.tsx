@@ -310,7 +310,8 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
           </div>
         </>}
       </section>
-      {!past && observations && <GoalVerification data={observations} tree={observations.acceptanceTree ?? tree} detail={detail} />}
+      {!past && observations && <GoalVerification data={observations} tree={observations.acceptanceTree ?? tree} detail={detail}
+        onOpenAcceptance={() => onOpen('acceptance')} />}
       {!past && ideas.length > 0 && <section className="goal-home-explore">
         <div className="goal-home-row">
           <h2><IconSparkle size={18} />{t('loopx.home.explore')}</h2>

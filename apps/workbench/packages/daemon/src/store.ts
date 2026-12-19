@@ -1964,6 +1964,14 @@ export class Store {
     return rows.map(toEvent);
   }
 
+  /** Read the end of one turn without loading its messages or tool output. */
+  turnEndEvent(threadId: string, turnId: string): StoredEvent | null {
+    const row = this.db.prepare(
+      "SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND type IN ('turn.done', 'turn.error') ORDER BY seq DESC LIMIT 1",
+    ).get(threadId, turnId) as unknown as EventRow | undefined;
+    return row ? toEvent(row) : null;
+  }
+
   latestStartedTurn(threadId: string): { turnId: string; seq: number } | null {
     const row = this.db.prepare(
       "SELECT turn_id, seq FROM events WHERE thread_id=? AND type='turn.started' AND turn_id IS NOT NULL ORDER BY seq DESC LIMIT 1",
@@ -2142,6 +2150,15 @@ export class Store {
     return (this.db.prepare('SELECT * FROM schedules ORDER BY created_at ASC').all() as unknown as ScheduleRow[]).map(toSchedule);
   }
 
+  hasBoundSchedule(threadId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM schedules WHERE mode = 'same' AND thread_id = ? LIMIT 1").get(threadId);
+  }
+
+  enabledBoundSchedules(threadId: string): ScheduleRecord[] {
+    const rows = this.db.prepare("SELECT * FROM schedules WHERE mode = 'same' AND thread_id = ? AND enabled = 1").all(threadId);
+    return (rows as unknown as ScheduleRow[]).map(toSchedule);
+  }
+
   getSchedule(id: string): ScheduleRecord | null {
     const row = this.db.prepare('SELECT * FROM schedules WHERE id = ?').get(id) as ScheduleRow | undefined;
     return row ? toSchedule(row) : null;
@@ -2251,6 +2268,7 @@ export class Store {
 
   findScheduleRunByTurn(turnId: string): ScheduleRunRecord | null {
     const row = this.db.prepare('SELECT * FROM schedule_runs WHERE turn_id = ? LIMIT 1').get(turnId) as ScheduleRunRow | undefined;
-    return row ? toScheduleRun(row) : null;
+    // Completion needs the original thread policy, but schedule history need not expose it.
+    return row ? { ...toScheduleRun(row), newThread: row.new_thread === 1 } : null;
   }
 }

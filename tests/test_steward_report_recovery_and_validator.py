@@ -597,8 +597,8 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
         assert turns_seen[1]["isolated_cascade"] is True
         assert turns_seen[0]["raw_prompt"] is True
         assert turns_seen[1]["raw_prompt"] is True
-        assert turns_seen[0]["idle_timeout_sec"] == 300.0
-        assert turns_seen[1]["idle_timeout_sec"] == 300.0
+        assert turns_seen[0]["idle_timeout_sec"] is None
+        assert turns_seen[1]["idle_timeout_sec"] is None
         assert capture.read_bytes() == before_codex
         assert transport.steward_reports.reconcile() == 1
         assert reports.health(owner)["publication_verified"]
@@ -1868,6 +1868,7 @@ def test_followup_rearm_reconciles_persisted_native_effects_before_terminal_rear
         "todo_id": "todo_followup_1",
         "status": "open",
         "task_class": "advancement_task",
+        "claimed_by": actor["agent_id"], "unblocks_todo_id": monitor_todo["todo_id"],
         "target_key": "steward-monitor-followup:todo_mon_1",
         "updated_at": "2026-12-08T10:45:43Z",
         "note": "",
@@ -2615,6 +2616,7 @@ def test_followup_rearm_fails_closed_on_transient_goal_route_failure_with_separa
         "todo_id": "todo_followup_split_1",
         "status": "open",
         "task_class": "advancement_task",
+        "claimed_by": actor["agent_id"], "unblocks_todo_id": monitor_todo["todo_id"],
         "target_key": "steward-monitor-followup:todo_mon_split_1",
         "updated_at": "2026-12-08T10:45:43Z",
         "note": "",

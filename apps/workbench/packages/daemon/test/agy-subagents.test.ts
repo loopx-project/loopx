@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Server } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { AgyAdapter } from '../src/adapters/agy.js';
-import { clearAgySubagentObserverCache, agySubagentObserverCacheStats, observeAgySubagents } from '../src/adapters/agy-subagents.js';
+import {
+  clearAgySubagentObserverCache,
+  agySubagentObserverCacheStats,
+  observeAgySubagents,
+  readAgySubagentHistory,
+} from '../src/adapters/agy-subagents.js';
 import { conversationIdOf, sanitizeSubagentLabel } from '../src/subagent-tool.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
@@ -263,6 +270,61 @@ test('thread subagent HTTP reads accept hub and read-link tokens and return prom
     }
     const unknown = await get('/api/threads/subagents?ids=unknown-thread', token);
     assert.deepEqual(unknown.json(), { byThread: {}, observedThreadIds: [] });
+
+    // Write a subagent transcript initialized via SYSTEM_MESSAGE (async subagent / swarm assignment)
+    // followed by tool execution and markdown output, and verify authorized read-only history readback.
+    const childLogsDir = join(f.storeDir, 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(childLogsDir, { recursive: true });
+    writeRecords(join(childLogsDir, 'transcript_full.jsonl'), [
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: stamp(2),
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${stamp(2)} sender=system priority=HIGH content=[swarm] new board message #1\n</SYSTEM_MESSAGE>` },
+      { step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: stamp(2),
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${stamp(2)} sender=${parentId} priority=HIGH content=Review exact PR head and check tests\n</SYSTEM_MESSAGE>` },
+      { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: stamp(3),
+        thinking: 'Checking the diff and unit test coverage.',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test', toolSummary: 'Run unit tests' } }] },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: stamp(4),
+        content: `Created At: ${stamp(3)}\nCompleted At: ${stamp(4)}\nAll tests passed.` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: stamp(5),
+        content: 'Exact head verified with passing unit tests.' },
+    ]);
+
+    for (const bearer of [token, link.token]) {
+      const historyRes = await get(`/api/threads/${threadId}/subagents/history?callId=agy-step-1-0&conversationId=${childId}`, bearer);
+      assert.equal(historyRes.status, 200);
+      const historyBody = historyRes.json() as {
+        threadId: string;
+        parentTitle: string;
+        subagent: { callId: string; conversationId: string; role: string; status: string };
+        events: Array<{ type: string; data: Record<string, unknown> }>;
+      };
+      assert.equal(historyBody.threadId, threadId);
+      assert.equal(historyBody.parentTitle, 'Synthetic parent');
+      assert.equal(historyBody.subagent.conversationId, childId);
+      assert.equal(historyBody.subagent.role, 'P1/P2 Fixer');
+      assert.equal(historyBody.subagent.status, 'running');
+      assert.equal(historyBody.events[0]?.type, 'turn.started');
+      assert.equal(historyBody.events[0]?.data.text, 'Review exact PR head and check tests');
+      assert.ok(historyBody.events.some(ev => ev.type === 'reasoning.delta' && ev.data.text === 'Checking the diff and unit test coverage.'));
+      assert.ok(historyBody.events.some(ev => ev.type === 'tool.start' && ev.data.tool === 'run_command'));
+      assert.ok(historyBody.events.some(ev => ev.type === 'tool.end' && ev.data.output === 'All tests passed.'));
+      assert.ok(historyBody.events.some(ev => ev.type === 'message.delta' && ev.data.text === 'Exact head verified with passing unit tests.'));
+      assert.equal(historyBody.events.some(ev => ev.type === 'turn.done'), false, 'active tail turn stays open while subagent is running');
+    }
+
+    // Foreign or unowned conversationId must fail closed with 404 even if a transcript exists on disk.
+    const foreignLogsDir = join(f.storeDir, 'brain', childId2, '.system_generated', 'logs');
+    mkdirSync(foreignLogsDir, { recursive: true });
+    writeRecords(join(foreignLogsDir, 'transcript_full.jsonl'), [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'UNOWNED_SUBAGENT_SECRET' },
+    ]);
+    const forbidden = await get(`/api/threads/${threadId}/subagents/history?conversationId=${childId2}`, token);
+    assert.equal(forbidden.status, 404);
+    assert.doesNotMatch(JSON.stringify(forbidden.json()), /UNOWNED_SUBAGENT_SECRET/);
+    const mismatched = await get(`/api/threads/${threadId}/subagents/history?callId=agy-step-1-0&conversationId=${childId2}`, token);
+    assert.equal(mismatched.status, 404);
+    const missingQuery = await get(`/api/threads/${threadId}/subagents/history`, token);
+    assert.equal(missingQuery.status, 400);
   } finally {
     if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
     await manager.shutdown();
@@ -271,4 +333,247 @@ test('thread subagent HTTP reads accept hub and read-link tokens and return prom
     f.close();
   }
   t.diagnostic('read-only endpoint fixtures contain synthetic thread and conversation ids only');
+});
+
+test('readAgySubagentHistory parses AGY subagent transcript into StoredEvent[], handles truncation and missing files', async () => {
+  const f = fixture();
+  try {
+    // Missing transcript returns structured empty result without throwing.
+    const missing = await readAgySubagentHistory(f.storeDirs, childId, { threadId: 'parent-t' });
+    assert.deepEqual(missing, { events: [], truncated: false, unavailable: 'transcript_not_found' });
+
+    // Traversal / invalid id fails closed.
+    assert.equal((await readAgySubagentHistory(f.storeDirs, '../escape')).unavailable, 'invalid_id');
+    assert.equal((await readAgySubagentHistory(f.storeDirs, '..')).unavailable, 'invalid_id');
+
+    const childLogDir = join(f.storeDir, 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(childLogDir, { recursive: true });
+    const childTranscript = join(childLogDir, 'transcript.jsonl');
+    writeRecords(childTranscript, [
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: stamp(0),
+        content: `[Message] timestamp=${stamp(0)} sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=Investigate the synthetic bug`,
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: stamp(1),
+        thinking: 'Checking the synthetic file first.',
+        content: 'Reading the file now.',
+        tool_calls: [
+          { name: 'update_focus', args: {} },
+          { name: 'update_steps', args: { steps: [{ title: 'Inspect file', status: 'in_progress' }] } },
+          { name: 'read_file', args: { Path: JSON.stringify('synthetic/file.ts') } },
+          { name: 'run_command', args: { CommandLine: JSON.stringify('npm test') } },
+        ],
+      },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: stamp(2), content: 'ok' },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: stamp(3), content: 'ok' },
+      {
+        step_index: 4,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: stamp(4),
+        content: `Created At: ${stamp(1)}\nCompleted At: ${stamp(4)}\nline 1 of synthetic file`,
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        error: { message: 'synthetic command failed' },
+        created_at: stamp(5),
+        content: '',
+      },
+      { step_index: 6, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', created_at: stamp(6) },
+      {
+        step_index: 7,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: stamp(7),
+        content: 'Done investigating.',
+      },
+    ]);
+
+    const completed = await readAgySubagentHistory(f.storeDirs, childId, { threadId: 'parent-t', running: false });
+    assert.equal(completed.truncated, false);
+    assert.equal(completed.unavailable, undefined);
+    assert.deepEqual(completed.events.map(e => e.seq), completed.events.map((_, i) => i + 1));
+    assert.deepEqual(
+      completed.events.map(e => e.type),
+      [
+        'turn.started',
+        'reasoning.delta',
+        'message.delta',
+        'plan.updated',
+        'tool.start',
+        'tool.start',
+        'tool.end',
+        'tool.end',
+        'context.compaction',
+        'message.delta',
+        'turn.done',
+      ],
+    );
+    assert.equal(completed.events[0]!.data.text, 'Investigate the synthetic bug');
+    assert.equal(completed.events[4]!.data.tool, 'read_file');
+    assert.equal(completed.events[6]!.data.output, 'line 1 of synthetic file');
+    assert.equal(completed.events[6]!.data.status, 'completed');
+    assert.equal(completed.events[7]!.data.status, 'failed');
+    assert.equal(completed.events[7]!.data.output, 'synthetic command failed');
+
+    // Running subagent keeps the latest turn open (no trailing turn.done).
+    const live = await readAgySubagentHistory(f.storeDirs, childId, { threadId: 'parent-t', running: true });
+    assert.notEqual(live.events.at(-1)?.type, 'turn.done');
+
+    // Bounding maxEvents sets truncated=true and renumbers seq 1..N.
+    const bounded = await readAgySubagentHistory(f.storeDirs, childId, { threadId: 'parent-t', maxEvents: 3 });
+    assert.equal(bounded.truncated, true);
+    assert.equal(bounded.events.length, 3);
+    assert.deepEqual(bounded.events.map(e => e.seq), [1, 2, 3]);
+  } finally {
+    f.close();
+  }
+});
+
+test('subagent history HTTP endpoint enforces ownership, rejects traversal, and returns read-only history', async () => {
+  const f = fixture();
+  const dataDir = join(f.root, 'daemon-data');
+  mkdirSync(dataDir, { recursive: true });
+  const threadId = 'thread-parent-history-001';
+  const unrelatedChildId = '00000000-0000-4000-8000-000000000099';
+  const token = 'synthetic-hub-token-history-0123';
+  let server: Server | undefined;
+  const store = new Store(dataDir);
+  const adapter = new AgyAdapter(['agy'], { LOOPX_WORKBENCH_AGY_HOME: f.storeDir });
+  const manager = new ThreadManager(
+    store,
+    new Map([['agy', adapter]]),
+    new Workdirs([f.workdir], join(dataDir, 'workdirs.json'), join(dataDir, 'scratch')),
+    new AttachmentStore(dataDir),
+  );
+  const linkTokens = new LinkTokens(dataDir);
+  try {
+    store.createThread({ id: threadId, agent: 'agy', cwd: f.workdir, title: 'Parent', permissionMode: 'full_access', model: null, effort: null });
+    store.updateThread(threadId, { agentSessionId: parentId });
+    // Parent observed childId and childId2, NOT unrelatedChildId.
+    writeRecords(f.transcript, [...invokeRecord(1, childId), ...invokeRecord(3, childId2, JSON.stringify('Missing Transcript'))]);
+
+    // Write transcript for childId AND for unrelatedChildId (to prove unrelated files on disk cannot be read).
+    for (const id of [childId, unrelatedChildId]) {
+      const dir = join(f.storeDir, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeRecords(join(dir, 'transcript.jsonl'), [
+        { step_index: 0, source: 'USER', type: 'USER_INPUT', created_at: stamp(1), content: `Prompt for ${id}` },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: stamp(2), content: `Reply from ${id}` },
+      ]);
+    }
+
+    const link = await linkTokens.issue(7, 'read');
+    server = createHttpServer({ manager, linkTokens, token, webDir: null, version: 'test' });
+    const get = (path: string, bearer: string) => new Promise<{ status: number; json: () => any }>(resolve => {
+      let status = 0;
+      const req = { url: path, method: 'GET', headers: { authorization: `Bearer ${bearer}` } } as unknown as IncomingMessage;
+      const res = {
+        req,
+        writeHead(code: number) { status = code; return this; },
+        end(body?: Buffer | string) { resolve({ status, json: () => JSON.parse(String(body ?? '{}')) }); return this; },
+      } as unknown as ServerResponse;
+      server!.emit('request', req, res);
+    });
+
+    // Authorized read with permanent token and read-only link token.
+    for (const bearer of [token, link.token]) {
+      const ok = await get(`/api/threads/${threadId}/subagents/${childId}/history`, bearer);
+      assert.equal(ok.status, 200);
+      const body = ok.json();
+      assert.equal(body.threadId, threadId);
+      assert.equal(body.conversationId, childId);
+      assert.equal(body.subagent.conversationId, childId);
+      assert.equal(body.subagent.status, 'running');
+      assert.equal(body.truncated, false);
+      assert.deepEqual(body.events.map((e: any) => e.type), ['turn.started', 'message.delta']);
+      assert.equal(body.events[0].data.text, `Prompt for ${childId}`);
+      assert.equal(body.events[1].data.text, `Reply from ${childId}`);
+    }
+
+    // Observed subagent with missing transcript returns 200 with structured empty events.
+    const noFile = await get(`/api/threads/${threadId}/subagents/${childId2}/history`, token);
+    assert.equal(noFile.status, 200);
+    assert.deepEqual(noFile.json().events, []);
+    assert.equal(noFile.json().unavailable, 'transcript_not_found');
+
+    // Unrelated conversationId (even though transcript exists on disk!) MUST be rejected with 404.
+    const unrelated = await get(`/api/threads/${threadId}/subagents/${unrelatedChildId}/history`, token);
+    assert.equal(unrelated.status, 404);
+
+    // Unknown parent threadId MUST be rejected with 404.
+    const badThread = await get(`/api/threads/nonexistent-thread/subagents/${childId}/history`, token);
+    assert.equal(badThread.status, 404);
+
+    // Path traversal / malformed conversationId MUST be rejected with 400 (HTTP + direct manager boundary).
+    for (const badId of ['..%2Fescape', '..%5Cescape', 'foo..bar-001', 'sub%2Fchild-001', 'sub%5Cchild-001', 'tiny']) {
+      const res = await get(`/api/threads/${threadId}/subagents/${badId}/history`, token);
+      assert.equal(res.status, 400, `expected 400 for ${badId}, got ${res.status}`);
+    }
+    for (const badId of ['..', '.', '../escape', '..\\escape', 'a..b-1234', 'bad\0id-1234']) {
+      await assert.rejects(() => manager.threadSubagentHistory(threadId, badId), { status: 400 });
+    }
+
+    // EACCES unreadable child transcript (while parent transcript remains readable):
+    // HTTP returns 200 with unavailable='transcript_unreadable', isolated Node subprocess does not crash,
+    // and restoring read permission lets subsequent retries succeed on the same session.
+    if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+      const childTranscriptPath = join(f.storeDir, 'brain', childId, '.system_generated', 'logs', 'transcript.jsonl');
+      chmodSync(childTranscriptPath, 0o000);
+      try {
+        const unreadableRes = await get(`/api/threads/${threadId}/subagents/${childId}/history`, token);
+        assert.equal(unreadableRes.status, 200);
+        assert.deepEqual(unreadableRes.json().events, []);
+        assert.equal(unreadableRes.json().unavailable, 'transcript_unreadable');
+
+        const adapterUrl = new URL('../src/adapters/agy-subagents.ts', import.meta.url).href;
+        const here = dirname(fileURLToPath(import.meta.url));
+        const sub = spawnSync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            '--input-type=module',
+            '-e',
+            `import { readAgySubagentHistory } from ${JSON.stringify(adapterUrl)};` +
+              `const res = await readAgySubagentHistory([${JSON.stringify(f.storeDir)}], ${JSON.stringify(childId)});` +
+              `process.stdout.write(JSON.stringify(res));`,
+          ],
+          { cwd: join(here, '..'), encoding: 'utf8' },
+        );
+        assert.equal(sub.status, 0, `isolated subprocess exited ${sub.status}: ${sub.stderr}`);
+        assert.deepEqual(JSON.parse(sub.stdout), {
+          events: [],
+          truncated: false,
+          unavailable: 'transcript_unreadable',
+        });
+      } finally {
+        chmodSync(childTranscriptPath, 0o600);
+      }
+      const recovered = await get(`/api/threads/${threadId}/subagents/${childId}/history`, token);
+      assert.equal(recovered.status, 200);
+      assert.equal(recovered.json().unavailable, undefined);
+      assert.equal(recovered.json().events.length, 2);
+    }
+  } finally {
+    if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
+    await manager.shutdown();
+    await linkTokens.flush();
+    store.close();
+    f.close();
+  }
 });

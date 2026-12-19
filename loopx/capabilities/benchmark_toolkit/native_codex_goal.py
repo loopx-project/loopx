@@ -18,7 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol
 
-from ...control_plane.turn_driver.codex_stdio import (
+from ...extensions.codex_stdio import (
     NativeGoalProtocolError, StdioNativeGoalTransport,
 )
 
@@ -472,21 +472,14 @@ def run_retained_decision_turn(
     timeout_sec: float | None,
 ) -> NativeGoalTurn:
     """Preserve exact captured bytes as tool data for one ephemeral Codex turn."""
-    from ...control_plane.turn_driver.decision_capture import read_context_capture_file
+    from ...extensions.turn_decision import read_private_turn_decision
 
     config.validate()
     if config.token_budget is not None or config.sandbox_policy is not None or config.required_skill_ids:
         raise ValueError("retained decision turns use the fixed read-only profile")
     if timeout_sec is not None and not 0 < timeout_sec < float("inf"):
         raise ValueError("turn timeout must be positive")
-    if not capture.is_absolute() or capture.name != "decision.json":
-        raise ValueError("retained decision requires an absolute original decision.json path")
-    # A single retained item leaves headroom under Codex's shared retention budget.
-    if capture.lstat().st_size > _RETAINED_DECISION_BYTES:
-        raise ValueError("decision capture exceeds the 48000-byte retained input budget")
-    _, raw, _ = read_context_capture_file(str(capture), digest, private=True)
-    if len(raw) > _RETAINED_DECISION_BYTES:
-        raise ValueError("decision capture exceeds the 48000-byte retained input budget")
+    raw = read_private_turn_decision(capture, digest, byte_budget=_RETAINED_DECISION_BYTES)
     transport.request("initialize", {"clientInfo": {"name": "loopx_retained_decision", "version": "0.1.0"},
                                      "capabilities": {"experimentalApi": True}})
     transport.notify("initialized", {})

@@ -17,6 +17,7 @@ from runpy import run_path
 REPOSITORY = Path(__file__).resolve().parents[2]
 CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
 CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
+CORE_ZCODE_IMAGES = "loopx/hosts/zcode_goal_mode/images/*.png"
 META_SOURCE_PACKAGE = "loopx-meta"
 CLI_COMPAT_DISTRIBUTION = "loopx-cli-compat"
 CLI_COMPAT_FILES = {
@@ -28,24 +29,28 @@ CLI_COMPAT_FILES = {
 }
 CLI_COMPAT_TREES = (Path("loopx/canary"), Path("loopx/control_plane/testing"))
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
+# Read the installer's stdlib-only manifest without importing the checkout.
+WORKSPACE_NATIVE_CHAT_MODULES = run_path(
+    str(REPOSITORY / "loopx/python_install_owner.py")
+)["WORKSPACE_NATIVE_CHAT_MODULES"]
 WORKSPACE_MODULES = {
     "loopx/chat.py",
-    # Native session adapters use the Workspace store and original conversation.
-    "loopx/capabilities/native_chat/managed_inbox_read.py",
-    "loopx/capabilities/native_chat/session_calendar_tasks.py",
-    "loopx/capabilities/native_chat/steward_managed_mode.py",
-    "loopx/capabilities/native_chat/steward_monitor.py",
-    "loopx/capabilities/native_chat/steward_reports.py",
-    "loopx/capabilities/native_chat/steward_turn.py",
-    "loopx/capabilities/native_chat/steward_turn_common.py",
-    "loopx/capabilities/native_chat/steward_turn_context.py",
-    "loopx/capabilities/native_chat/steward_turn_execution.py",
-    "loopx/capabilities/native_chat/steward_turn_recovery.py",
+    *(module.replace(".", "/") + ".py" for module in WORKSPACE_NATIVE_CHAT_MODULES),
     "loopx/dashboard_launcher.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
+    "loopx/attached_session.py",
+    "loopx/attached_session_api.py",
+    "loopx/cli_commands/worker_bridge.py",
     "loopx/control_plane/collaboration/steward_reports.ts",
     "loopx/extensions/lark/steward_reports.py",
+    # HTTP adapters that require the Workspace Chat package at import time.
+    "loopx/presentation/codex_attached_api.py",
+    "loopx/presentation/configuration_api.py",
+    "loopx/presentation/explore_results_api.py",
+    "loopx/presentation/goal_amendment_api.py",
+    "loopx/presentation/goal_direction_api.py",
+    "loopx/presentation/request_control_api.py",
     "loopx/presentation/research_analysis_api.py",
     "loopx/presentation/runtime_workspace.py",
 }
@@ -194,6 +199,7 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
                    path.suffix in SOURCE_SUFFIXES
                    or path == CORE_METER_WORKER
                    or path.is_relative_to(CORE_METER_ASSETS)
+                   or path.match(CORE_ZCODE_IMAGES)
                )
                and path not in optional
                and not _cli_compat_source(path)
@@ -255,6 +261,7 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         manifest += "graft loopx/web/chat\n"
     elif distribution == "loopx-core":
         manifest += f"include {CORE_METER_WORKER.as_posix()}\ngraft {CORE_METER_ASSETS.as_posix()}\n"
+        manifest += f"include {CORE_ZCODE_IMAGES}\n"
     elif distribution == CLI_COMPAT_DISTRIBUTION:
         manifest += "include VERSION requires-release.txt\n"
     (output / "MANIFEST.in").write_text(manifest, encoding="utf-8")

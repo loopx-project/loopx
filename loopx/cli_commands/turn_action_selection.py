@@ -159,7 +159,7 @@ def resolve_fresh_turn(
                 raise ValueError("The agent's choice no longer matches the current Turn")
             if native_selector and not native_selector.allows(selected):
                 choice.todo_id = None
-                raise TurnChoiceRequired(decision, args.turn_instance_id)
+                raise TurnChoiceRequired(decision, args.turn_instance_id, automatic=bool(native_selector.automatic_ids))
             # Retain a new agent thread before the claim can commit without
             # an acknowledgement. Never replace a prior or explicit fresh session.
             if codex_choice is not None and args.iteration_context == "resume" and codex_choice.previous_binding is None:
@@ -196,7 +196,7 @@ def _native_choice(
     except (TypeError, ValueError, RecursionError):
         # No task was bound. Preserve the same open-choice contract for a
         # bounded retry, without reflecting untrusted answers into diagnostics.
-        raise TurnChoiceRequired(decision, turn_instance_id) from None
+        raise TurnChoiceRequired(decision, turn_instance_id, automatic=bool(selector.automatic_ids)) from None
 
 
 def _selection_admission(
@@ -264,24 +264,13 @@ def _choice_prompt(
     ) if decision.get(key) is not None}
     facts.update(agent_id=args.agent_id, turn_instance_id=args.turn_instance_id)
     discovery = ""
-    if args.host == "ark-managed-agent":
-        # An observation in the remote sandbox has no local shell or capture reader.
-        local_member = False
-        horizon = facts.get("planning_horizon")
-        if isinstance(horizon, Mapping):
-            core = horizon.get("core_goal")
-            facts["planning_horizon"] = {
-                "objective": core.get("objective") if isinstance(core, Mapping) else None,
-                "work_items": horizon.get("work_items"),
-            }
-    else:
-        queue = managed_todo_read({
-            "agent_identity": {"agent_id": args.agent_id}, "goal_id": args.goal_id,
-            "registry": str(registry_path), "runtime_root": str(runtime_root),
-        }, goal_ref)
-        if queue:
-            facts["candidate_discovery_command"] = queue
-            discovery = "Use candidate_discovery_command if the suggestions miss better work. "
+    queue = managed_todo_read({
+        "agent_identity": {"agent_id": args.agent_id}, "goal_id": args.goal_id,
+        "registry": str(registry_path), "runtime_root": str(runtime_root),
+    }, goal_ref)
+    if queue:
+        facts["candidate_discovery_command"] = queue
+        discovery = "Use candidate_discovery_command if the suggestions miss better work. "
     if automatic_ids:
         facts["automatic_todo_ids"] = automatic_ids
         portfolio = decision.get("action_portfolio")

@@ -1,7 +1,7 @@
 """IO admission to the existing same-Session queue; Core owns source authority."""
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,7 +25,8 @@ def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
 
 def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, message: str,
                  attachments: list[dict[str, Any]] | None, work_dir: Path | None, objective: str,
-                 origin: str, external_agent_target: dict[str, Any] | None) -> tuple[dict[str, Any], bool]:
+                 origin: str, external_agent_target: dict[str, Any] | None,
+                 validate_session: Callable[[Mapping[str, object]], None] | None = None) -> tuple[dict[str, Any], bool]:
     session = controller.store.load_session(session_id)
     if session is None or session.get("status") == "closed":
         raise KeyError("chat session was not found")
@@ -75,6 +76,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
             message=message,
             attachments=attachments,
             origin=origin,
+            validate_session=validate_session,
         )
         controller.resume_session_queue(
             session_id=session_id,
@@ -175,7 +177,7 @@ def steer_queued_turn(
         active = controller.store.load_turn(session_id, str(session.get("active_turn_id") or "")) if session.get("active_turn_id") else None
 
         images, fingerprints = [], []
-        if local_web and turn.get("attachments") and supports_steering_images(session):
+        if local_web and turn.get("attachments") and supports_steering_images(session, controller):
             try:
                 images, fingerprints = steering_images(turn["attachments"])
             except ValueError:
@@ -215,6 +217,8 @@ def deliver_native_mention(
     controller, *, session_id: str, ingress_id: str, target_turn_id: str | None,
     binding_matches: bool, text_only: bool, may_deliver_new: bool,
     steering_text: str, queued_text: str, origin: str,
+    live_steering_supported: bool = True,
+    queue_attachments_supported: bool = True,
 ) -> dict[str, Any]:
     """Project Chat receipts through the shared mention ingress rule."""
     from ...control_plane.chat_turn_acceptance import plan_native_mention_ingress
@@ -228,6 +232,8 @@ def deliver_native_mention(
         message = queued_text if (receipt or {}).get("mode") == "session_queue" else steering_text
         return plan_native_mention_ingress(
             mentioned=True, binding_matches=binding_matches, text_only=text_only, may_deliver_new=may_deliver_new,
+            live_steering_supported=live_steering_supported,
+            queue_attachments_supported=queue_attachments_supported,
             target_turn_id=target_turn_id, queued_turn_exists=queued_turn_exists,
             receipt=({key: receipt.get(key) for key in ("mode", "status", "expected_turn_id", "active_turn_id", "error_code")}
                      if receipt is not None else None),

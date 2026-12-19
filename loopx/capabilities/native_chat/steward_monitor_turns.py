@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager
 import hashlib
 import json
 from pathlib import Path
+import time
 from typing import Literal, NoReturn, Protocol, overload
 
 from ...chat_store import ChatSessionStore, _atomic_write_json
@@ -14,7 +15,8 @@ from ...control_plane.runtime.time import timestamp_age_at_least
 from .steward_followup_reconcile import (
     classify_native_payload_effects,
     has_steward_delivery_output as _has_steward_delivery_output,
-    is_reconciled_zero_write_terminal_followup_turn as _is_reconciled_zero_write_terminal_followup_turn,
+    followup_interruption_code,
+    terminal_followup_outcome,
     resolve_followup_journal_runtime_root,
 )
 from .steward_monitor_scope import (
@@ -34,6 +36,7 @@ STEWARD_BACKGROUND_CHANNEL_PREFIX = "manager.external.steward.background."
 ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS = 60
 ADVANCEMENT_ADMISSION_RETRY_SUFFIX = ".admission-retry"
 ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX = ".precommit-retry"
+ADVANCEMENT_QUOTA_RETRY_PREFIX = ".quota-retry."
 
 
 class StewardTodoRecord(dict[str, object]):
@@ -521,6 +524,11 @@ def _is_precommit_retryable_advancement_turn(
     nl = _zero_write_advancement_response(turn, now=now)
     if nl is None:
         return False
+    from .managed_retry import quota_cooldown_due_ms
+    due_ms = quota_cooldown_due_ms(turn)
+    now_ms = int((now if now is not None else time.time()) * 1000)
+    if due_ms is not None and due_ms > now_ms:
+        return False
     effects = nl.get("effects")
     if nl.get("error_code") == "action_selection_required":
         choice = nl.get("agent_selection")
@@ -580,10 +588,10 @@ def resolve_advancement_attempt_id(
 
     def reconciled(token: str, turn: Mapping[str, object]) -> bool:
         root, failed = resolve_followup_journal_runtime_root(controller, actor)
-        return not failed and _is_reconciled_zero_write_terminal_followup_turn(
+        return not failed and terminal_followup_outcome(
             store, actor, token, turn, runtime_root=root,
             pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
-        )
+        ) == "zero_write"
 
     existing = _cached_turn_lookup(
         store, actor, base, cache, native_steward_client_id
@@ -638,6 +646,48 @@ ADVANCEMENT_ATTEMPT_SUFFIXES = (
 )
 
 
+def is_advancement_attempt_suffix(suffix: str) -> bool:
+    """Validate canonical advancement retry suffixes including numbered quota retries."""
+    if suffix in ADVANCEMENT_ATTEMPT_SUFFIXES:
+        return True
+    if not suffix.startswith(ADVANCEMENT_QUOTA_RETRY_PREFIX):
+        return False
+    ordinal = suffix[len(ADVANCEMENT_QUOTA_RETRY_PREFIX):]
+    return ordinal.isascii() and ordinal.isdecimal() and not ordinal.startswith("0")
+
+
+def latest_advancement_attempt(
+    store: StewardSessionStoreProtocol,
+    actor: Mapping[str, object],
+    operation: str,
+    cache: dict[str, Mapping[str, object] | None],
+) -> tuple[str, Mapping[str, object]] | None:
+    """Return the latest persisted attempt (including numbered .quota-retry.N) for one slot."""
+    from ...turn_identity import MANAGED_OPERATION_ID_RE
+    from .steward_turn import native_steward_client_id
+
+    latest_quota: tuple[str, Mapping[str, object]] | None = None
+    attempt = 1
+    while True:
+        token = f"{operation}{ADVANCEMENT_QUOTA_RETRY_PREFIX}{attempt}"
+        if not MANAGED_OPERATION_ID_RE.fullmatch(token):
+            break
+        expected_client = native_steward_client_id(actor, token)
+        turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+        if turn is None or turn.get("client_turn_id") != expected_client:
+            break
+        latest_quota = (token, turn)
+        attempt += 1
+    if latest_quota is not None:
+        return latest_quota
+    for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES):
+        token = operation + suffix
+        turn = cache.get(token)
+        if turn is not None:
+            return token, turn
+    return None
+
+
 def _open_monitor_followup_attempts(
     store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *, now: float | None = None,
 ) -> list[tuple[str, Mapping[str, object]]] | None:
@@ -650,43 +700,48 @@ def _open_monitor_followup_attempts(
     if resolve_advancement_attempt_id(store, actor, base, now=now, cache=cache) is not None:
         return None
     attempts = [(base + s, t) for s in ADVANCEMENT_ATTEMPT_SUFFIXES if (t := _cached_turn_lookup(store, actor, base + s, cache, native_steward_client_id)) is not None]
+    for token, turn in attempts:
+        if followup_interruption_code(turn) and (
+            turn.get("client_turn_id") != native_steward_client_id(actor, token)
+            or todo.get("claimed_by") != actor.get("agent_id")
+            or not todo.get("unblocks_todo_id")
+            or todo.get("target_key") != FOLLOWUP_TARGET_PREFIX + str(todo["unblocks_todo_id"])
+        ):
+            return None
     return attempts or None
 
 
 def is_exhausted_zero_write_followup_todo(
     store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *,
-    now: float | None = None, runtime_root: Path | None = None,
+    now: float | None = None, runtime_root: Path | None = None, allow_terminal_rearm: bool = False,
 ) -> bool:
-    """Return True when an open monitor follow-up exhausted its per-revision retries with reconciled zero writes."""
+    """Check the entire attempt chain once, including orphaned native attempts on an unchanged poll."""
     attempts = _open_monitor_followup_attempts(store, actor, todo, now=now)
-    return attempts is not None and all(
-        (
-            _is_precommit_retryable_advancement_turn(t, now=now)
-            or _is_zero_effect_selection_deferred_advancement_turn(t, now=now)
-            or _is_zero_write_wait_advancement_turn(t, now=now)
-        )
-        and _is_reconciled_zero_write_terminal_followup_turn(
-            store, actor, attempt_id, t,
-            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(t),
-            runtime_root=runtime_root,
-        )
-        for attempt_id, t in attempts
-    )
+    if not attempts:
+        return False
+    for token, turn in attempts:
+        if not allow_terminal_rearm and not (
+            _is_precommit_retryable_advancement_turn(turn, now=now)
+            or _is_zero_effect_selection_deferred_advancement_turn(turn, now=now)
+            or _is_zero_write_wait_advancement_turn(turn, now=now)
+            or (followup_interruption_code(turn) and _past_precommit_cooldown(turn, now))
+        ):
+            return False
+        if terminal_followup_outcome(
+            store, actor, token, turn, runtime_root=runtime_root, todo_id=str(todo["todo_id"]),
+            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
+        ) != "zero_write":
+            return False
+    return True
 
 
 def is_terminal_rearmable_followup_todo(
     store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *,
     now: float | None = None, runtime_root: Path | None = None,
 ) -> bool:
-    """Return True when an open follow-up has only reconciled terminal zero-write prior turns."""
-    attempts = _open_monitor_followup_attempts(store, actor, todo, now=now)
-    return attempts is not None and all(
-        _is_reconciled_zero_write_terminal_followup_turn(
-            store, actor, attempt_id, turn,
-            pre_dispatch_zero_write=_is_zero_effect_pre_dispatch_failed_turn(turn),
-            runtime_root=runtime_root,
-        )
-        for attempt_id, turn in attempts
+    """A fresh signal may also retry other terminal zero-write outcomes."""
+    return is_exhausted_zero_write_followup_todo(
+        store, actor, todo, now=now, runtime_root=runtime_root, allow_terminal_rearm=True,
     )
 
 

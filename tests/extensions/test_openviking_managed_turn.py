@@ -272,3 +272,48 @@ def test_private_profile_disallows_foreign_credentials_and_unscoped_destinations
         profiles.append(load_profile(tmp_path, "g", "a", None))
     assert profiles[0].namespace == profiles[1].namespace != profiles[2].namespace
     assert all("stub-" not in repr(p) for p in profiles)
+
+
+def test_provider_recall_deadline_allows_realistic_semantic_search_within_host_budget(
+    tmp_path, monkeypatch
+):
+    """Provider recall deadline stays under the 5s host cap while tolerating >1.5s semantic search."""
+    from loopx_openviking_turn_memory import provider
+
+    cfg = tmp_path / "configuration.json"
+    cfg.write_text(json.dumps({"space": "demo", "service_url": "http://127.0.0.1:1933"}))
+    cfg.chmod(0o600)
+
+    captured_deadlines: list[float] = []
+    base_now = 1000.0
+    monkeypatch.setattr(provider.time, "monotonic", lambda: base_now)
+
+    class _StubClient:
+        def __init__(self, profile, *, deadline):
+            captured_deadlines.append(deadline - base_now)
+
+        def check_scope(self):
+            return None
+
+        def recall(self, query):
+            return [{"source_ref": "sha256:" + "a" * 64, "text": f"hit:{query}"}]
+
+    monkeypatch.setattr(provider, "Client", _StubClient)
+    hex64 = "1" * 64
+    result = provider.run(
+        {
+            "schema_version": "turn_memory_provider_v1",
+            "operation": "recall",
+            "scope": {"goal_id": "g", "agent_id": "a", "goal_instance_id": None},
+            "session_key": hex64,
+            "event_id": hex64,
+            "request_id": hex64,
+            "content": {"query": "semantic lookup"},
+        },
+        directory=tmp_path,
+    )
+    assert result["ok"] is True
+    assert result["items"] == [{"source_ref": "sha256:" + "a" * 64, "text": "hit:semantic lookup"}]
+    assert len(captured_deadlines) == 1
+    assert 4.0 <= captured_deadlines[0] < 5.0
+    assert captured_deadlines[0] == pytest.approx(provider.RECALL_DEADLINE_SECONDS)

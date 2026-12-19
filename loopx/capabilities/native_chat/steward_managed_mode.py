@@ -473,7 +473,6 @@ MANAGED_SESSION_EXECUTOR_HOSTS: dict[str, str] = {
     "agy-cli": "oar",
     "pi": "oar",
     "opencode": "oar",
-    "ark-managed-agent": "ark-managed-agent",
 }
 
 
@@ -490,8 +489,6 @@ def managed_session_host_for_session(session: Mapping[str, Any]) -> str:
         and adapter_kind == "oar_runtime"
     ):
         return "oar"
-    if agent_id == "ark-managed-agent" and executor_id == "ark-managed-agent" and adapter_kind == "ark_managed_agent":
-        return "ark-managed-agent"
     return "codex-app-server"
 
 
@@ -505,7 +502,7 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
         return route
     if (controller.closed.is_set() or project_context is not None or steward_context is not None
             or is_manager_channel(channel_id) or executor not in MANAGED_SESSION_EXECUTOR_HOSTS or goal_id is None):
-        raise ValueError("registered managed Agents require a supported Goal managed host (codex, agy-cli, pi, opencode, or ark-managed-agent)")
+        raise ValueError("registered managed Agents require a supported Goal managed host (codex, agy-cli, pi, or opencode)")
     identity = managed_session_identity(controller, goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
     if channel_id not in (f"goal.{goal_id}", identity["channel_id"]):
         raise ValueError("the managed Agent channel cannot be substituted")
@@ -671,7 +668,7 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
-        from ...extensions.lark.joined_chat_speak_policy import JOINED_CHAT_WILDCARD_ROUTE
+        from ...extensions.managed_delivery import JOINED_CHAT_WILDCARD_ROUTE
 
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
@@ -1280,6 +1277,42 @@ def _compact_managed_monitor_entry(
     return entry
 
 
+def _monitor_followup_hold(
+    controller: Any, actor: Mapping[str, Any], todo: Mapping[str, Any],
+) -> dict[str, object] | None:
+    """Expose a blocked original dispatch separately from the last successful poll."""
+    from .steward_followup_reconcile import resolve_followup_journal_runtime_root, terminal_followup_outcome
+    from .steward_monitor_turns import advancement_turn_id, resolve_advancement_attempt_id
+    from .steward_turn_common import native_steward_client_id
+
+    # Follow the same bounded chain as the pump. Do not enumerate the session
+    # or inspect unrelated Turns, and never expose raw provider errors.
+    cache: dict[str, Mapping[str, object] | None] = {}
+    try:
+        pending = resolve_advancement_attempt_id(
+            controller.store, actor, advancement_turn_id(todo), cache=cache, controller=controller,
+        )
+        if pending is not None or not cache:
+            return None
+        token, turn = next(reversed(cache.items()))
+        if (not turn or turn.get("error_code") != "server_restarted"
+                or turn.get("client_turn_id") != native_steward_client_id(actor, token)):
+            return None
+        root, failed = resolve_followup_journal_runtime_root(controller, actor)
+        if failed or root is None:
+            return None
+        result = terminal_followup_outcome(
+            controller.store, actor, token, turn, runtime_root=root,
+            pre_dispatch_zero_write=False, todo_id=str(todo["todo_id"]),
+        )
+    except (OSError, KeyError, TypeError, RuntimeError, ValueError):
+        return None
+    if result != "host_outcome_unknown":
+        return None
+    return {"todo_id": todo["todo_id"], "error_code": "server_restarted",
+            "recovery_decision": {"action": "blocked", "reason": result}}
+
+
 def bound_steward_managed_monitors(
     controller: Any, session: Mapping[str, Any],
 ) -> dict[str, Any] | None:
@@ -1325,8 +1358,9 @@ def bound_steward_managed_monitors(
     from ...control_plane.runtime.time import chronology_key
     from .steward_monitor import FOLLOWUP_TARGET_PREFIX, StewardMonitor, read_steward_monitor_scope
 
+    service = StewardMonitor(controller)
     try:
-        raw_todos = StewardMonitor(controller).todos(actor)
+        raw_todos = service.todos(actor)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         raw_todos = []
     open_items = [
@@ -1350,6 +1384,10 @@ def bound_steward_managed_monitors(
     )
     runtime_root = getattr(controller, "coordination_runtime_root", controller.store.root.parent)
     protected_paths: list[Path] = [Path(controller.store.root), Path(runtime_root)]
+    followups = {
+        row.get("target_key"): row for row in service.runnable_advancement_todos(actor, todos=raw_todos)
+        if row.get("target_key") == FOLLOWUP_TARGET_PREFIX + str(row.get("unblocks_todo_id"))
+    }
     monitors: list[dict[str, Any]] = []
     for row in open_items[:16]:
         target_key = row.get("target_key")
@@ -1359,13 +1397,13 @@ def bound_steward_managed_monitors(
                 signal_scope = read_steward_monitor_scope(runtime_root, goal_id, target_key)
             except (OSError, ValueError, TypeError):
                 signal_scope = None
-        monitors.append(
-            _compact_managed_monitor_entry(
-                row,
-                signal_scope=signal_scope,
-                protected_paths=protected_paths,
-            )
-        )
+        entry = _compact_managed_monitor_entry(row, signal_scope=signal_scope, protected_paths=protected_paths)
+        followup = followups.get(FOLLOWUP_TARGET_PREFIX + str(row["todo_id"]))
+        if followup is not None:
+            hold = _monitor_followup_hold(controller, actor, followup)
+            if hold:
+                entry["followup"] = hold
+        monitors.append(entry)
     return {
         "available": True,
         "goal_id": goal_id,

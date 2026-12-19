@@ -54,8 +54,9 @@ def test_frontstage_share_run_helpers_default_job_selected_node(relpath: str) ->
 
 # --- Real child-process contrasts at the real exporter entry -----------------
 #
-# The behavioral test below copies the real exporter (and its two real
-# helper modules) into a minimal repository skeleton, so the actual
+# The behavioral test below copies the real exporter and its transitive
+# relative helper modules (plus enclosing package.json manifests for ESM
+# resolution) into a minimal repository skeleton, so the actual
 # `node examples/export-frontstage-share-bundle.mjs` entry runs its own
 # run() wrapper and spawns real children. The skeleton's first two spawn
 # targets (dashboard tsc and vite) record the LOOPX_NODE_BIN they received
@@ -64,6 +65,11 @@ def test_frontstage_share_run_helpers_default_job_selected_node(relpath: str) ->
 # recorded evidence is the assertion surface, not the build result.
 
 EXPORTER = "examples/export-frontstage-share-bundle.mjs"
+
+RELATIVE_MODULE_IMPORT = re.compile(
+    r"""^[ \t]*(?:(?:import|export)\b(?:\{[^}]*\}|[^;\n])*?\bfrom\s*|import\s+)["'](\.{1,2}/[^"']+)["']""",
+    re.MULTILINE,
+)
 
 TSC_STUB = r"""
 const fs = require("node:fs");
@@ -96,15 +102,48 @@ fs.writeFileSync(
 """
 
 
+def _copy_relative_file(skeleton: Path, relpath: Path) -> None:
+    dst = skeleton / relpath
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO_ROOT / relpath, dst)
+
+
+def _exporter_relative_module_graph(entry: str = EXPORTER) -> list[Path]:
+    repo_root = REPO_ROOT.resolve()
+    pending = [(repo_root / entry).resolve()]
+    visited: set[Path] = set()
+    relpaths: list[Path] = []
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        rel = current.relative_to(repo_root)
+        assert current.is_file(), f"missing exporter module dependency: {rel}"
+        visited.add(current)
+        relpaths.append(rel)
+        source = current.read_text(encoding="utf-8")
+        for match in RELATIVE_MODULE_IMPORT.finditer(source):
+            specifier = match.group(1)
+            target = (current.parent / specifier).resolve()
+            target.relative_to(repo_root)
+            pending.append(target)
+    return sorted(relpaths)
+
+
 def _build_exporter_skeleton(skeleton: Path) -> None:
-    (skeleton / "examples").mkdir(parents=True)
-    (skeleton / "scripts").mkdir()
-    for relpath in (
-        EXPORTER,
-        "examples/legacy-dashboard-paths.mjs",
-        "scripts/test-python.mjs",
-    ):
-        shutil.copy2(REPO_ROOT / relpath, skeleton / relpath)
+    repo_root = REPO_ROOT.resolve()
+    copied_manifests: set[Path] = set()
+    for relpath in _exporter_relative_module_graph():
+        _copy_relative_file(skeleton, relpath)
+        directory = (repo_root / relpath).parent
+        while True:
+            manifest = directory / "package.json"
+            if manifest.is_file() and manifest not in copied_manifests:
+                copied_manifests.add(manifest)
+                _copy_relative_file(skeleton, manifest.relative_to(repo_root))
+            if directory == repo_root:
+                break
+            directory = directory.parent
     dashboard = skeleton / "deprecated/dashboard/node_modules"
     (dashboard / "typescript/bin").mkdir(parents=True)
     (dashboard / "vite/bin").mkdir(parents=True)

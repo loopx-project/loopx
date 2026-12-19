@@ -79,7 +79,6 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
-from .ark_ma_chat_adapter import ARK_MA_CHAT_AGENT_ID, ArkMaChatAdapter
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -365,9 +364,8 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 def _supports_live_model_id(adapter: object) -> bool:
     from .oar_chat_adapter import OarChatAdapter
-    from .ark_ma_chat_adapter import ArkMaChatAdapter
 
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)) or (
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
 
@@ -545,6 +543,7 @@ class ChatSessionLifecycleMixin:
         loopx_tools: bool = False,
         check_preparation: bool = False,
         managed_read_default: bool = False,
+        managed_agent_id: str | None = None,
         executor_model: Mapping[str, str | None] | None = None,
         project_context: dict[str, str] | None = None,
         agent_config: dict[str, str] | None = None,
@@ -642,13 +641,6 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=kiro_cli_chat_command(self.kiro_cli_bin), work_dir=work_dir,
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
-        if agent_id == ARK_MA_CHAT_AGENT_ID:
-            return ArkMaChatAdapter.start(
-                work_dir=work_dir,
-                resume_thread_id=resume_thread_id,
-                context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
-                timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 600.0,
-            )
         endpoint = self.endpoint_registry.get(agent_id)
         if endpoint is not None:
             return self._start_acp_adapter(
@@ -929,6 +921,7 @@ class ChatSessionLifecycleMixin:
                 project_coordination=conversation_scope(selected_scope)["kind"] == "owner_goal",
                 check_preparation=managed_agent_id is not None,
                 managed_read_default=managed_agent_id is not None,
+                managed_agent_id=managed_agent_id,
                 manager_runtime=manager_runtime,
                 project_context=project_context,
                 executor_model=alloc.manager_executor_model(manager_executor_allocation),
@@ -1361,6 +1354,11 @@ class ChatSessionLifecycleMixin:
                 project_coordination=conversation_scope(session)["kind"] == "owner_goal",
                 loopx_tools=session.get("loopx_tools") is True,
                 managed_read_default=session.get("managed_agent_id") is not None,
+                managed_agent_id=(
+                    str(session["managed_agent_id"])
+                    if isinstance(session.get("managed_agent_id"), str) and session.get("managed_agent_id")
+                    else None
+                ),
                 executor_model=executor_model,
                 manager_runtime=manager_runtime, project_context=session.get("project_context"),
                 agent_config=agent_config or None,

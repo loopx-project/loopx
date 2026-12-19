@@ -16,8 +16,10 @@ function fixture(kind = "monitor_changed") {
     items: [waiting], source_items: [target],
   });
   const condition = (result.conditions as { condition: Record<string, unknown> }[])[0].condition;
+  const waitingWithCondition = { ...waiting, resume_condition: condition };
+  const todos: [typeof waitingWithCondition, typeof target] = [waitingWithCondition, target];
   return { schema_version: BLOCKED_WAIT_REQUEST_SCHEMA, todo_id: waiting.todo_id,
-    observed_at: "2026-01-01T00:00:00Z", todos: [{ ...waiting, resume_condition: condition }, target] };
+    observed_at: "2026-01-01T00:00:00Z", todos };
 }
 
 for (const kind of ["monitor_changed", "todo_done"]) {

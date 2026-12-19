@@ -15,7 +15,14 @@ from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
 from loopx.entrypoint import main
 from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-steward-turn-host-runtime"):
+        yield
 
 
 # Canonical stopped activation; the retired ``status: stopped`` field is now a
@@ -28,7 +35,6 @@ steward = steward_fixture
 
 def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validator=True,
                     validation_argv=None, legacy_command=None, candidate=None):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     sid, managed = original(steward)
     storage(steward[1], provider)
     binding = steward[4]
@@ -593,6 +599,46 @@ def test_local_managed_session_reuses_native_turn_and_declared_validation(
         service.submit(sid, agent_id=actor["agent_id"], operation_id="local-native-1", todo_id="todo_other")
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_goal_continuation_rejects_early_fold_before_host_dispatch(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+
+    service, session, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid, agent = session["session_id"], owner["agent_id"]
+    registry = json.loads(runtime.registry_path.read_text())
+    goal = next(row for row in registry["goals"] if row["id"] == owner["goal_id"])
+    field, value = ("min_net_savings_tokens", 4095) if provider == "file" else ("cold_prefill_amortization_tokens", 0)
+    goal.setdefault("policy", {})["turn_execution"] = {
+        "semantic_unit_fold": {"enabled": True, "workload_class": "routine_smoke", field: value},
+    }
+    runtime.registry_path.write_text(json.dumps(registry))
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    before = capture.stat().st_size
+    pending = continuation.advance_idle_session(service, actor)
+    assert pending
+    finish(runtime, pending)
+    result = next(row["payload"] for row in store.events_after(sid, pending["turn_id"], None)
+                  if row["kind"] == "native_loopx.result")
+    assert result["ok"] is False and field in result["error"]
+    assert result["effects"]["host_invoked"] is False and result["effects"]["quota_spent"] is False
+    # The adapter may reconnect to the thread before Core evaluates the policy.
+    methods = [json.loads(line)["method"] for line in capture.read_bytes()[before:].splitlines()]
+    assert not {"turn/start", "thread/start", "thread/inject_items", "thread/goal/set"}.intersection(methods)
+    assert cli(runtime, "todo", "list", "--goal-id", owner["goal_id"], "--todo-id", task)["todo"]["status"] == "open"
+
+    # An interactive Turn in the same session still uses the original explicit policy.
+    service.configure_continuation(sid, agent_id=agent, continue_goal=False)
+    turn, created = service.submit(sid, agent_id=agent, operation_id="interactive", todo_id=task)
+    assert created
+    receipt = finish(runtime, turn)["response"]["native_loopx"]
+    assert receipt["status"] == "committed" and receipt["effects"]["quota_spent"]
+    calls = [json.loads(line)["method"] for line in capture.read_bytes()[before:].splitlines()]
+    assert calls.count("turn/start") == 1
+    assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
+
+
 @pytest.mark.parametrize("explicit", [False, True], ids=["automatic", "selected"])
 def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monkeypatch, explicit):
     from loopx.configure_goal import configure_goal
@@ -630,14 +676,15 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", next_todo)["todo"]["status"] == "open"
 
 
-def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch, provider):
     """Use the real Quota, Chat and settlement. The synthetic host returns an inadmissible delivery."""
     from types import SimpleNamespace
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
     from loopx.configure_goal import configure_goal
     from loopx.control_plane.runtime.time import parse_timestamp
 
-    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, "sqlite")
+    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     sid = row["session_id"]
     assert configure_goal(registry_path=runtime.registry_path, goal_id=owner["goal_id"],
@@ -711,12 +758,38 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
     assert preview()["state"] == "eligible"
     assert continuation._pending_replan(service, actor, guard, obligation) == operation + ".review.2"
 
+    # The second wait survives a lost first Chat receipt. A cold scheduler
+    # must not offer the original operation again, even past both deadlines.
+    from loopx.chat_store import ChatSessionStore
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+    path = store._turn_path(sid, done["turn_id"])
+    assert tmp_path.resolve() in path.resolve().parents
+    original_bytes = path.read_bytes()
+    path.unlink()
+    remaining = set(path.parent.glob("*.json"))
+    saved = capture.read_bytes()
+    try:
+        for _ in range(2):
+            cold = ChatSessionStore(store.root.parent, startup_maintenance=False)
+            with monkeypatch.context() as patch_store:
+                patch_store.setattr(runtime, "store", cold)
+                restarted = ManagedSessionTurn(runtime)
+                assert continuation._pending_replan(restarted, actor, guard, obligation) is None
+                assert continuation.advance_idle_session(restarted, actor) is None
+                assert continuation.continuation_status(runtime, cold.load_session(sid))["state"] == "blocked"
+            assert set(path.parent.glob("*.json")) == remaining
+            assert capture.read_bytes() == saved
+    finally:
+        path.write_bytes(original_bytes)
+    assert continuation._pending_replan(service, actor, guard, obligation) == operation + ".review.2"
+
     # A valid last wait cannot erase an earlier conflicting effect.
     changed = {**receipt, "effects": {**receipt["effects"], "state_written": True}}
     broken = {**done, "response": {"native_loopx": changed}}
     reader = store.turn_for_client
     monkeypatch.setattr(store, "turn_for_client",
-                        lambda session, client: broken if client == pending["client_turn_id"] else reader(session, client))
+                        lambda session, client, **kw: broken if client == pending["client_turn_id"] else reader(session, client, **kw))
     assert continuation._pending_replan(service, actor, guard, obligation) is None
     assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "blocked"
     assert preview()["state"] == "blocked"
@@ -1031,7 +1104,6 @@ def cli(runtime, *args):
 
 
 def prepare(steward, provider, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)

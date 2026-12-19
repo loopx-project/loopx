@@ -79,7 +79,29 @@ def _stage_source_configuration(container, native, destination):
     return config
 
 
+def qualify_local_bundle(checkpoint_root: Path, expected_sha256: str, output_dir: Path) -> dict:
+    """Double independent clean restore + dual-mode isolation for local bench-ckpt bundles."""
+    from benchmark.runtime.bench_ckpt import qualify_local_bench_ckpt
+
+    return qualify_local_bench_ckpt(
+        checkpoint_root=checkpoint_root.resolve(),
+        expected_sha256=expected_sha256,
+        output_dir=output_dir.resolve(),
+    )
+
+
 def main():
+    if "--local-bundle" in sys.argv[1:]:
+        local_parser = argparse.ArgumentParser(description="Local bench-ckpt double clean restore qualification")
+        local_parser.add_argument("--local-bundle", type=Path, required=True)
+        local_parser.add_argument("--expected-sha256", required=True)
+        local_parser.add_argument("--output", type=Path, required=True)
+        local_args = local_parser.parse_args()
+        receipt = qualify_local_bundle(
+            local_args.local_bundle, local_args.expected_sha256, local_args.output
+        )
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-revision", required=True,
                         help="Exact immutable LoopX commit expected by the caller, not inferred from imports")

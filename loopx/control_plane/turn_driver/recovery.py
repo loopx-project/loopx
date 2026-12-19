@@ -378,7 +378,7 @@ def supplement_missing_gap(
             or result.get("completed_phases") != list(TRANSACTION_PHASES[:2])
             or result.get("delivery_outcome") != "outcome_gap"
             or result.get("progress_observation_json", "") != ""
-            or not result.get("validation_evidence")):
+            or not (result.get("work_evidence") or result.get("validation_evidence"))):
         return result
 
     from ..quota.execution_prompt_rules import PROGRESS_OBSERVATION_RULE

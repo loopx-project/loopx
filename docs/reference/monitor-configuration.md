@@ -101,6 +101,33 @@ Ordinary v0–v3 requests and the business receipt hash remain unchanged. Displa
 delivery may still report pending when its source needs repair; recovery does
 not overwrite unreadable prose or drain historical capture work.
 
+### Editing a claimed monitor in Chat
+
+For `monitor.update` with `operation=edit`, pass the `claim_operation_id`
+returned by the responsible Agent's `todo claim` alongside the same Goal, Todo
+and Agent IDs. Preview and apply use the existing Todo authority. Chat does
+not acquire a replacement lease. Missing proof retains the Goal's normal
+handoff rules. If the execution changes, read the current monitor and
+prepare a new preview with the current claim.
+
+To change only the signal filter, send its existing `target_key` and the new
+`signal_scope`. Omit `cadence` to preserve the next scheduled observation.
+The claim reference is unavailable for pause, resume, stop and run-now actions.
+
+### Steward PR inactivity thresholds
+
+For a scoped Steward monitor, set `signal_scope.pr_filter.min_stalled_hours_by_verdict`
+to a nonempty map of verdicts to positive hours. For example,
+`{"REQUEST_CHANGES": 2, "NONE": 24}` selects open PRs with an active
+change request stalled for two hours or no effective verdict and no PR update
+for a day. A change request uses the current head's `stalled_since` anchor.
+`NONE` and `APPROVE` use `updatedAt`. Incomplete review coverage preserves the
+previous observation. Existing author and draft filters still apply.
+
+Use this map in place of both `effective_verdicts` and `min_stalled_hours`.
+Existing filters retain their behavior. Changing scope causes one fresh
+evaluation. Restore the previous filter before rolling back to an older runtime.
+
 ## 中文
 
 Monitor 配置修改复用 `todo update`。TS 在同一个 canonical revision 上校验并提交
@@ -145,3 +172,24 @@ canonical authority；已选 provider 不可用时须恢复 provider，不能退
 恢复，复用同一 typed owner 的身份与回执校验；没有合法原回执就不能规划或提交，
 也不授予执行权限或 lease。旧 runtime 拒绝该 schema；原 v0–v3 请求和业务回执
 hash 不变。损坏展示仍可报告 pending，恢复不会覆盖不可读正文或 drain 旧 capture。
+
+### 在 Chat 编辑已认领的巡检
+
+使用 `monitor.update` 的 `operation=edit` 时，可随同一 Goal、Todo 和 Agent 的 ID
+传入执行者通过 `todo claim` 取得的 `claim_operation_id`。预览和应用均由原有
+Todo 权限规则校验。Chat 不代领租约，未传凭证时仍遵循 Goal 的交接策略。
+如果执行权发生改变，请回读当前巡检，用最新的认领凭证重新预览。
+
+只改信号筛选时，传入原有的 `target_key` 和新的 `signal_scope`，省略 `cadence`
+即可保留下次巡检时间。暂停、恢复、停止和立即运行均不接受此认领凭证。
+
+### 管家 PR 停滞时长
+
+在管家巡检的 `signal_scope.pr_filter.min_stalled_hours_by_verdict` 中按评审结论
+设置正数小时，至少填一项。例如 `{"REQUEST_CHANGES": 2, "NONE": 24}` 同时检查
+当前提交被要求修改并停滞满两小时的 PR，以及还没有有效结论且一天未更新的 PR。
+要求修改使用当前提交的 `stalled_since` 起算，`NONE` 和 `APPROVE` 使用
+`updatedAt`。评审覆盖不完整时保留上次观察结果。作者和草稿筛选仍然生效。
+
+使用这份映射时需移除 `effective_verdicts` 和 `min_stalled_hours`。原有配置行为
+不变。更换筛选条件会重新评估一次。回滚到旧版运行时前，先恢复原筛选条件。

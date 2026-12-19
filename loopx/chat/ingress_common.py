@@ -4,15 +4,61 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Set as AbstractSet
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Protocol, TypeAlias, TypeGuard, cast
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
+from .attachments import normalize_local_chat_attachments, validate_chat_turn_envelope
+
+if TYPE_CHECKING:
+    from ..chat_runtime import ChatRuntimeController
 
 LockFileFn: TypeAlias = Callable[..., AbstractContextManager[Path]]
 
 NONTERMINAL_TURN_STATES: frozenset[str] = frozenset(
     {"queued", "starting", "running", "completing", "interrupting"}
 )
+
+LIVE_STEERING_MANAGED_ADAPTER_KINDS: frozenset[str] = frozenset(
+    {"codex_app_server", "oar_runtime"}
+)
+
+
+def attached_live_steering_unavailable(session: Mapping[str, object]) -> bool:
+    """Attached hosts must explicitly advertise active-Turn delivery."""
+    capabilities = session.get("attached_capabilities")
+    return session.get("session_mode") == "attached_host" and (
+        not isinstance(capabilities, Mapping) or capabilities.get("live_steering") is not True
+    )
+
+
+def session_live_steering_supported(
+    session: Mapping[str, object] | None,
+    *,
+    live_adapter: object | None = None,
+    controller: object | None = None,
+) -> bool:
+    """Return True only when the Session's mode and adapter support mid-turn live steering."""
+    if not isinstance(session, Mapping) or session.get("status") == "closed":
+        return False
+    if session.get("session_mode") == "attached_host":
+        return not attached_live_steering_unavailable(session)
+    if live_adapter is None and controller is not None:
+        adapter_map = getattr(controller, "adapters", None)
+        sid = str(session.get("session_id") or "")
+        if isinstance(adapter_map, Mapping) and sid:
+            live_adapter = adapter_map.get(sid)
+    caps_fn = getattr(live_adapter, "capabilities", None)
+    if callable(caps_fn):
+        caps = caps_fn()
+        if isinstance(caps, Mapping) and "steering" in caps:
+            return caps.get("steering") is True
+    adapter_kind = str(session.get("adapter_kind") or "").strip()
+    if adapter_kind:
+        return adapter_kind in LIVE_STEERING_MANAGED_ADAPTER_KINDS
+    agent_id = str(session.get("agent_id") or "").strip()
+    if agent_id:
+        return agent_id in {"codex", "oar"}
+    return True
 
 
 QUEUED_TURN_ATTACHMENTS_INVALID_CODE = "queued_turn_attachments_invalid"
@@ -33,8 +79,11 @@ class ChatTurnPreconditionFailed(ValueError):
     """A different revision won admission before this message was sent."""
 
 
-def local_turn_input(session: Mapping[str, object], body: Mapping[str, object]) -> tuple[str, str | None]:
-    """Validate local turn routing and bind a direct submission to its optional revision."""
+def local_turn_input(
+    session: dict[str, object], body: dict[str, object], *, local_controller: ChatRuntimeController | None,
+) -> tuple[str, str | None, list[dict[str, object]]]:
+    """Validate the complete local submission before admission or durable queueing."""
+    validate_chat_turn_envelope(body)
     if set(body) - {"message", "client_turn_id", "attachments", "delivery", "if_session_updated_at"}:
         raise ValueError("unknown turn field")
     if body.get("delivery") not in (None, "queue"):
@@ -49,7 +98,8 @@ def local_turn_input(session: Mapping[str, object], body: Mapping[str, object]) 
     message = str(body.get("message") or "").strip()
     if not message:
         raise ValueError("message is required")
-    return message, version if isinstance(version, str) else None
+    attachments = normalize_local_chat_attachments(session, body.get("attachments"), local_controller=local_controller)
+    return message, version if isinstance(version, str) else None, attachments
 
 
 def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:

@@ -53,6 +53,7 @@ from loopx.control_plane.turn_driver.host_binding import managed_executor_bindin
 from loopx.control_plane.turn_driver.settlement import execute_turn_driver_settlement
 from loopx.control_plane.turn_driver.transaction import TRANSACTION_PHASES
 from loopx.file_lock import exclusive_cross_runtime_file_lock
+from loopx.hosts.errors import CodexChatAgentError
 
 
 INSTANCE_A = "ginst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -3875,6 +3876,38 @@ def test_retry_failed_validation_injects_remediation_instruction_for_private_wor
     assert "retry_remediation" not in seen_requests[0]
 
 
+def test_validation_evidence_is_ungated_and_auto_redacts_local_paths() -> None:
+    plan = _plan()
+    base = _host_result(plan, kind="validated_progress")
+    base["work_evidence"] = ["artifact:public-change"]
+
+    # Local absolute paths, empty strings, oversize lists, and null/omitted validation_evidence
+    # never reject Turn settlement, while local paths are automatically redacted in-place.
+    with_local_path = {
+        **base,
+        "validation_evidence": [
+            "uv run pytest passed",
+            "checked /Users/example/Developer/repo/out.json and /tmp/probe-run/log.txt",
+            "",
+            *[f"probe:{idx}" for idx in range(10)],
+        ],
+    }
+    verdict = validate_loopx_turn_host_result(plan, with_local_path)
+    assert verdict["ok"] is True, verdict["errors"]
+    cleaned = verdict["result"]["validation_evidence"]
+    assert len(cleaned) == 8
+    assert cleaned[0] == "uv run pytest passed"
+    assert "/Users/example" not in cleaned[1]
+    assert "/tmp/probe-run" not in cleaned[1]
+    assert "<local-path-redacted>" in cleaned[1]
+
+    for omitted_variant in (None, [], "not-a-list"):
+        variant = {**base, "validation_evidence": omitted_variant}
+        verdict_omitted = validate_loopx_turn_host_result(plan, variant)
+        assert verdict_omitted["ok"] is True, verdict_omitted["errors"]
+        assert "validation_evidence" not in verdict_omitted["result"]
+
+
 @pytest.mark.parametrize("code", ["goal_launch_not_allowed"])
 def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
     tmp_path: Path, code: str,
@@ -3942,6 +3975,60 @@ def test_predispatch_launch_rejection_settles_journal_and_allows_future_retry(
     recovered = run_loopx_turn_once(plan, retry_failed=True, **common)
     assert recovered["status"] == "committed", recovered
     assert calls == {"host": 3, "writeback": 1, "spend": 1, "scheduler": 1}
+
+
+@pytest.mark.parametrize(
+    "raised, reason, error_code",
+    [
+        (
+            CodexChatAgentError(
+                "执行器当前不支持会话所选的模型，本轮未完成。", gate=None, error_code="unsupported_model",
+            ),
+            "CodexChatAgentError:unsupported_model",
+            "unsupported_model",
+        ),
+        (CodexChatAgentError("generic fallback", gate=None), "CodexChatAgentError:host_gate", "host_gate"),
+        (RuntimeError("private provider diagnostic"), "RuntimeError", None),
+    ],
+)
+def test_an_in_process_host_exception_keeps_only_its_typed_code(
+    tmp_path: Path, raised: Exception, reason: str, error_code: str | None,
+) -> None:
+    from loopx.capabilities.native_chat.turn_feedback import incomplete_turn_feedback
+
+    plan = _plan()
+    runtime_root = tmp_path / "runtime"
+    calls = {"writeback": 0, "spend": 0, "scheduler": 0}
+    writeback, spend, scheduler = _callbacks(calls)
+
+    def host_runner(_request: Mapping[str, object]) -> dict[str, object]:
+        raise raised
+
+    failed = run_loopx_turn_once(
+        plan, host_runner=host_runner, project=tmp_path, runtime_root=runtime_root,
+        goal_id="fixture-goal", timeout_seconds=5, execute=True, task_validator=_passing_validator,
+        writeback=writeback, spend=spend, scheduler=scheduler,
+    )
+    assert failed["ok"] is False and failed["status"] == "failed"
+    assert failed["result_kind"] == "host_failure"
+    assert failed["reason"] == reason
+    assert failed.get("error_code") == error_code
+    assert "private provider" not in json.dumps(failed)
+    assert failed["effects"]["host_invoked"] is True and failed["effects"]["state_written"] is False
+    journal = _journal(runtime_root)
+    assert journal["status"] == "failed" and journal["reason"] == reason
+    assert journal["host_failure"] == {
+        "schema_version": "loopx_turn_host_failure_v0", "kind": "unknown", "attempt": 1, "retryable": False,
+    }
+    assert calls == {"writeback": 0, "spend": 0, "scheduler": 0}
+    # The Turn reply names a refused model; every other code keeps the recorded generic text.
+    reply = incomplete_turn_feedback(failed)
+    assert reply == (
+        "本轮执行失败。执行器当前不支持会话所选的模型。本次调用已调用执行器，未写回任务状态。"
+        "请为该执行器换一个当前账户可用的模型，或修正它的默认模型后再继续。"
+        if error_code == "unsupported_model" else
+        "本轮执行失败。本次调用已调用执行器，未写回任务状态。"
+    )
 
 
 @pytest.mark.parametrize("code", ["stale_goal_instance"])

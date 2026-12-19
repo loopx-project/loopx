@@ -13,12 +13,14 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
+import tempfile
 import threading
 from typing import Any, Callable
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
 from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
+from ..presentation.codex_activity import OarActivitySteps
 from ..hosts.oar_client import (
     DEFAULT_RPC_TIMEOUT_SECONDS,
     OAR_TERMINAL_SESSION_REJECTIONS,
@@ -104,6 +106,8 @@ class OarChatAdapter:
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
+    _accepts_images: bool = field(default=False, init=False, repr=False)
+    _accepts_steering_images: bool = field(default=False, init=False, repr=False)
     _turns: OarChatTurns = field(default_factory=OarChatTurns, init=False, repr=False)
     _unhealthy: bool = field(default=False, init=False, repr=False)
     context_generation: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
@@ -179,6 +183,14 @@ class OarChatAdapter:
         adapter._ensure_oar_session()
         return adapter
 
+    @property
+    def accepts_images(self) -> bool:
+        return self._accepts_images
+
+    @property
+    def accepts_steering_images(self) -> bool:
+        return self._accepts_steering_images
+
     def capabilities(self) -> dict[str, Any]:
         return {
             "adapter_kind": "oar_runtime",
@@ -221,6 +233,13 @@ class OarChatAdapter:
                     error_code=exc.failure_kind or exc.code,
                 ) from exc
             self._oar_session_key = str(opened["session_key"])
+            capabilities = opened.get("capabilities")
+            self._accepts_images = isinstance(capabilities, Mapping) and capabilities.get("images") is True
+            self._accepts_steering_images = (
+                self._accepts_images
+                and isinstance(capabilities, Mapping)
+                and capabilities.get("steer") is True
+            )
             self._unhealthy = False
             native_id = str(opened.get("native_session_id") or "")
             if native_id:
@@ -292,6 +311,17 @@ class OarChatAdapter:
         with self._turns.start() as turn:
             return self._run_turn(message, event_sink, turn, launch_guard=self._launch_guard)
 
+    def start_turn_with_attachments(
+        self, message: str, event_sink: EventSink | None, attachments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        from .attachments import materialize_oar_attachments
+
+        if self.permission_mode != "unrestricted_explicit":
+            raise ValueError("This endpoint does not allow local image input")
+        with self._turns.start() as turn, tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") as folder:
+            _, images = materialize_oar_attachments(attachments, Path(folder), images_only=True)
+            return self._run_turn(message, event_sink, turn, images=images, launch_guard=self._launch_guard)
+
     def start_native_task_turn(
         self,
         message: str,
@@ -323,6 +353,8 @@ class OarChatAdapter:
         message: str,
         expected_turn_id: str,
         client_message_id: str | None = None,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, str]:
         """Deliver steering input via ``OarSessionClient.steer_or_queue``.
 
@@ -330,10 +362,15 @@ class OarChatAdapter:
         (``landed="steered"``) or queued the input for the next turn
         (``landed="queued"``) without faking mid-turn interruption.
         """
+        from .attachments import materialize_oar_attachments
+
         text = str(message or "").strip()
         selected = str(expected_turn_id or "").strip()
-        if not text or not selected:
+        has_attachments = bool(attachments)
+        if (not text and not has_attachments) or not selected:
             raise ValueError("steering requires a message and expected active turn id")
+        if has_attachments and (self.permission_mode != "unrestricted_explicit" or not self._accepts_steering_images):
+            raise ValueError("This endpoint does not allow live image steering")
         if not self._turns.wait_for_prompt(selected, DEFAULT_RPC_TIMEOUT_SECONDS):
             raise _oar_chat_error(
                 self.display_name,
@@ -353,13 +390,25 @@ class OarChatAdapter:
                 action="Reconnect or start a new session before retrying.",
             )
         try:
-            response = client.steer_or_queue(
-                session_key,
-                text,
-                input_id=client_message_id,
-                expected_turn_id=selected,
-                require_steer=False,
-            )
+            if has_attachments:
+                with tempfile.TemporaryDirectory(prefix="loopx-oar-steer-") as folder:
+                    _, images = materialize_oar_attachments(attachments, Path(folder), images_only=True)
+                    response = client.steer_or_queue(
+                        session_key,
+                        text,
+                        input_id=client_message_id,
+                        expected_turn_id=selected,
+                        require_steer=True,
+                        images=images,
+                    )
+            else:
+                response = client.steer_or_queue(
+                    session_key,
+                    text,
+                    input_id=client_message_id,
+                    expected_turn_id=selected,
+                    require_steer=False,
+                )
         except OarHostError as exc:
             raise _oar_chat_error(
                 self.display_name,
@@ -399,11 +448,14 @@ class OarChatAdapter:
         turn: OarChatTurn,
         *,
         raw_prompt: bool = False,
+        images: list[dict[str, str]] | None = None,
         launch_guard: Callable[[], AbstractContextManager[object]] | None = None,
         sandbox_disclosure: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         emit: EventSink = event_sink if event_sink is not None else (lambda _kind, _payload: None)
         client, session_key = self._ensure_oar_session()
+        if images and not self.accepts_images:
+            raise ValueError("This runtime did not advertise image input. No message was sent.")
         started_payload: dict[str, Any] = {"upstream_turn_id": turn.id}
         if sandbox_disclosure is not None:
             started_payload["sandbox_policy"] = dict(sandbox_disclosure)
@@ -411,20 +463,35 @@ class OarChatAdapter:
         emit("agent.phase", {"label": f"正在连接 {self.display_name}"})
         parts: list[str] = []
         display_filter = VisibleResponseStreamFilter(protected_paths=[self.work_dir])
+        activity_steps = OarActivitySteps(protected_paths=[self.work_dir])
         visible_delta_count = 0
+
+        def emit_activity(items: list[tuple[str, dict[str, Any]]]) -> None:
+            for phase_kind, step in items:
+                label = (
+                    f"{self.display_name} 正在思考"
+                    if phase_kind == "reasoning"
+                    else f"{self.display_name} 正在调用工具"
+                )
+                emit("agent.phase", {"label": label, "step": step})
 
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
             kind = str(event.get("kind") or "")
             if kind == "turn_started" and is_oar_root_event(event, self.session_id):
                 turn.prompt_started()
-            elif kind == "tool_call_started":
-                emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
-            elif kind == "reasoning":
-                emit("agent.phase", {"label": f"{self.display_name} 正在思考"})
+            elif kind in {"tool_call_started", "tool_call_input", "tool_call_ended", "reasoning"}:
+                steps = activity_steps.consume(event)
+                if steps:
+                    emit_activity(steps)
+                elif kind == "tool_call_started":
+                    emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
+                elif kind == "reasoning":
+                    emit("agent.phase", {"label": f"{self.display_name} 正在思考"})
             elif kind in {"context_compaction", "contextCompaction", "compacted"}:
                 self.context_generation = uuid.uuid4().hex
             elif kind == "text_delta" and is_oar_root_event(event, self.session_id):
+                emit_activity(activity_steps.consume(event))
                 chunk = str(event.get("text") or "")
                 parts.append(chunk)
                 visible = display_filter.feed(chunk)
@@ -453,6 +520,7 @@ class OarChatAdapter:
                 session_key,
                 lambda: {
                     "sessionKey": session_key, "input": prompt,
+                    **({"images": images} if images else {}),
                     **({"expectedModel": self.requested_model} if raw_prompt and self.requested_model else {}),
                     **({"expectedEffort": self.requested_reasoning_effort}
                        if raw_prompt and self.requested_reasoning_effort else {}),
@@ -508,6 +576,13 @@ class OarChatAdapter:
                 with self.lock:
                     if self._oar_session_key == session_key:
                         self._unhealthy = True
+            if prompt_result.get("failure") == "input_too_large":
+                raise _oar_chat_error(
+                    self.display_name,
+                    f"{self.display_name} rejected the input before starting the turn.",
+                    error_code="input_too_large",
+                    action="Reduce the initial context and retry.",
+                )
             reason = str(prompt_result.get("reason") or code or "prompt rejected")
             raise _oar_chat_error(
                 self.display_name,
@@ -536,11 +611,13 @@ class OarChatAdapter:
                 error_code=failure_kind,
             )
         if run_kind != "ended" or outcome_kind != "completed":
+            emit_activity(activity_steps.finish_turn(completed=False))
             raise _oar_chat_error(
                 self.display_name,
                 f"{self.display_name} turn did not complete.",
                 error_code="protocol_error",
             )
+        emit_activity(activity_steps.finish_turn(completed=True))
 
         result_text = str(prompt_result.get("text") or "")
         streamed_response = "".join(parts)

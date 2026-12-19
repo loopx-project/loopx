@@ -81,15 +81,15 @@ from .unsettled_host_turn import (
     apply_unsettled_host_turn_recovery_if_required as apply_unsettled_host_turn_recovery_if_required,
 )
 
+_SchedulerContext = Mapping[str, object] | SchedulerExecutionContextResolution | None
+
 
 def _apply_retained_action_selection_reentry(
     payload: dict[str, object],
     *,
     retained_todo_id: str | None,
     available_capabilities: list[str] | None,
-    scheduler_execution_context: (
-        Mapping[str, object] | SchedulerExecutionContextResolution | None
-    ),
+    scheduler_execution_context: _SchedulerContext,
     turn_instance_id: str | None,
     registry_path: Path,
     runtime_root: Path,
@@ -164,9 +164,7 @@ def _project_turn_start_required_reads(
     dispatch: Mapping[str, object] | None,
     *,
     available_capabilities: list[str] | None,
-    scheduler_execution_context: (
-        Mapping[str, object] | SchedulerExecutionContextResolution | None
-    ),
+    scheduler_execution_context: _SchedulerContext,
     turn_instance_id: str | None,
     registry_path: Path,
     runtime_root: Path,
@@ -208,9 +206,7 @@ def _apply_pending_capability_intent_precedence(
     projection: Mapping[str, object] | None,
     *,
     available_capabilities: object = None,
-    scheduler_execution_context: (
-        Mapping[str, object] | SchedulerExecutionContextResolution | None
-    ) = None,
+    scheduler_execution_context: _SchedulerContext = None,
     turn_instance_id: str | None = None,
     registry_path: Path | None = None,
     runtime_root: Path | None = None,
@@ -324,14 +320,13 @@ def build_live_quota_should_run_decision(
     runtime_root: Path,
     host_observation_resolver: HostObservationResolver | None = None,
     route_source: str = "quota_cli_invocation",
-    scheduler_execution_context: Mapping[str, object]
-    | SchedulerExecutionContextResolution
-    | None = None,
+    scheduler_execution_context: _SchedulerContext = None,
     operator_inbox_urgency_projector: OperatorInboxUrgencyProjector | None = None,
     bounded_research_frontier_projector: BoundedResearchFrontierProjector | None = None,
     progress_review_context_reader: ProgressReviewContextReader | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
+    requires_separate_replan: bool = False,
     receipt_bound_replan_obligation_id: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     turn_instance_id: str | None = None,
@@ -445,6 +440,7 @@ def build_live_quota_should_run_decision(
             else operator_inbox_urgency_projector
         ),
         receipt_bound_todo_id=receipt_bound_todo_id,
+        requires_separate_replan=requires_separate_replan,
         requested_action_todo_id=requested_action_todo_id,
         retained_action_selection_todo_id=retained_action_selection_todo_id,
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,

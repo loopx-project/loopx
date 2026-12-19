@@ -49,7 +49,7 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
 import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { IconChevron, IconCheck } from './icons';
+import { IconChevron, IconCheck, IconCheckCircle } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
@@ -114,7 +114,7 @@ type View =
   | { kind: 'loading' }
   | { kind: 'error'; status?: number }
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
-  | ({ kind: 'history'; imagesEnabled: boolean } & ManagerHistoryReconcileResult);
+  | ({ kind: 'history'; imagesEnabled: boolean; steeringImages: boolean } & ManagerHistoryReconcileResult);
 
 type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'> & {
   steered: SteeringUpdate[];
@@ -439,6 +439,12 @@ function AgentConversations({
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [receipt, setReceipt] = useState<OriginalConversation>();
+  useEffect(() => {
+    if (!receipt) return;
+    const timer = setTimeout(() => setReceipt(undefined), 8_000);
+    return () => clearTimeout(timer);
+  }, [receipt]);
   const [techOpen, setTechOpen] = useState(false);
   const [observed, setObserved] = useState<OriginalConversation | null>(null);
   const [view, setView] = useState<View>({ kind: 'loading' });
@@ -622,7 +628,7 @@ function AgentConversations({
             setView(prev => {
               const current = prev.kind === 'history' && result.historyPage ? prev : null;
               return {
-                kind: 'history', imagesEnabled: result.imagesEnabled,
+                kind: 'history', imagesEnabled: result.imagesEnabled, steeringImages: result.steeringImages,
                 ...reconcileManagerSnapshot({
                   existing: current?.messages ?? null, currentHistoryPage: current?.historyPage ?? null,
                   gap: current?.gap ?? null, expandedOlder: current?.expandedOlder ?? false,
@@ -1118,9 +1124,15 @@ function AgentConversations({
         {runAction}
         {active && token && currentRoute && <ManagedExecutorHandoff key={currentRoute.sessionId}
           token={token} source={currentRoute} onPending={setHandoffPending}
+          continuation={<>
+            <span>{t(control.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
+              {control.continueGoal && source?.cadence && ' · ' + cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>
+            {notice && <span>{notice.text}</span>}
+          </>}
           blocked={controlBusy || !!activeTurn || refreshError} onRead={row => {
             handedOff.current = row;
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false } : prev);
+            setReceipt(row);
+            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steeringImages: false } : prev);
             select(row);
             setObserved(row);
             setControl(null);
@@ -1148,6 +1160,7 @@ function AgentConversations({
         target={selected}
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
+        steeringImages={view.steeringImages}
         messageReadOnly={control?.messageReadOnly}
         onHistory={messages => {
           setRefreshError(false);
@@ -1159,6 +1172,12 @@ function AgentConversations({
           setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turn.turnId)
             ? prev : { ...prev, messages: [...prev.messages, input] });
           attachTurn(turn);
+        }}
+        onTurnQueued={(turnId, input) => {
+          setRefreshError(false);
+          setControlError(null);
+          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turnId || item.id === input.id)
+            ? prev : { ...prev, messages: [...prev.messages, input] });
         }}
         onSteered={(turnId, update) => {
           setLiveTurn(prev => prev?.turnId === turnId ? {
@@ -1181,6 +1200,11 @@ function AgentConversations({
         </li>;
       })}
     </ul>}
+    {receipt && receipt === selected && canManage && !handoffPending && !refreshError &&
+      currentRoute?.executorId === receipt.executorId && currentRoute?.modelId === receipt.modelId &&
+      <div className="handoff-result" role="status"><IconCheckCircle size={16} />
+        {t('loopx.switch.done')} {[receipt.executorId, receipt.modelId, receipt.effort].filter(Boolean).join(' · ')}
+      </div>}
     {initial && (sourceTools || controls) && (
       <div className="attached-tools managed-session-tools" role="group" aria-label={t('loopx.handoff.managed')}>
         {controls || sourceTools}
@@ -1374,7 +1398,8 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
   const registerCtrlRef = useRef<AbortController | null>(null);
 
   const canRegister = Boolean(
-    agents && !goalStopped && (directReader || (binding?.permission === 'workspace_auto' && binding.goalId === goalId)),
+    agents && !goalStopped && (directReader
+      || ((binding?.permission === 'workspace_auto' || binding?.permission === 'full_access') && binding.goalId === goalId)),
   );
 
   // Invalidate the next write before a late response can start a session or arm continuation.

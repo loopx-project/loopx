@@ -607,7 +607,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         from .chat.attachments import steering_images, supports_steering_images
 
         if attachments and (origin != "web" or not expected_turn_id
-                            or not supports_steering_images(session)):
+                            or not supports_steering_images(session, self)):
             raise ValueError("steering images require a local managed Codex Turn")
         images, fingerprints = steering_images(attachments)
 
@@ -653,8 +653,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         from .chat.oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
-        if (not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
-                or (images and not isinstance(adapter, CodexAppServerAdapter)) or not adapter.healthcheck()):
+        if (
+            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+            or (
+                images
+                and not (
+                    isinstance(adapter, CodexAppServerAdapter)
+                    or (isinstance(adapter, OarChatAdapter) and adapter.accepts_steering_images)
+                )
+            )
+            or not adapter.healthcheck()
+        ):
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
         deadline = time.monotonic() + min(5.0, self.startup_timeout_sec)
@@ -687,13 +696,15 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         objective: str,
         origin: str = "external",
         external_agent_target: dict[str, Any] | None = None,
+        validate_session: Callable[[Mapping[str, object]], None] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Persist a bounded same-Session Turn and dispatch it in FIFO order."""
 
         from .capabilities.native_chat.queued_admission import enqueue_turn
         return enqueue_turn(self, session_id=session_id, client_turn_id=client_turn_id,
             message=message, attachments=attachments, work_dir=work_dir, objective=objective,
-            origin=origin, external_agent_target=external_agent_target)
+            origin=origin, external_agent_target=external_agent_target,
+            validate_session=validate_session)
 
     def retire_session_queues(self) -> SimpleQueue[str]:
         """Stop future FIFO claims while active Turns retain steering and stop."""
@@ -846,14 +857,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     self.turn_release_wakeup.notify()
                 return
             if managed_turn_recovery_allowed(session, turn, managed=managed, owner_dead=True):
-                code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
-                                 if state == LOCK_HOLDER_DEAD else (WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE))
-                statuses = {"starting", "running", "interrupting"}
-                if (session and session.get("steward_context") and turn and turn.get("status") == "starting"
-                        and turn.get("execution_dispatch") == "pending"):
-                    code, message = BEFORE_DISPATCH_CODE, BEFORE_DISPATCH_MESSAGE
-                    statuses = {"starting"}  # A concurrent stop must win over replay.
-                self._fail_turn(session_id, turn_id, code, message, status="failed", expected_statuses=statuses)
+                if state == LOCK_HOLDER_DEAD or (
+                    state == LOCK_HOLDER_RELEASED and not process_is_alive(current["pid"])
+                ):
+                    code, message = (("server_restarted", SERVER_RESTARTED_MESSAGE)
+                                     if state == LOCK_HOLDER_DEAD else (WORKER_EXITED_CODE, WORKER_EXITED_MESSAGE))
+                    statuses = {"starting", "running", "interrupting"}
+                    if (session and session.get("steward_context") and turn and turn.get("status") == "starting"
+                            and turn.get("execution_dispatch") == "pending"):
+                        code, message = BEFORE_DISPATCH_CODE, BEFORE_DISPATCH_MESSAGE
+                        statuses = {"starting"}  # A concurrent stop must win over replay.
+                    self._fail_turn(session_id, turn_id, code, message, status="failed", expected_statuses=statuses)
             else:
                 # An earlier recovery may have persisted the exact failed result
                 # and then lost its event, message or claim write. The typed
@@ -1695,14 +1709,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 pass
         return updated
 
-    def wait_for_turn(self, *, session_id: str, turn_id: str, timeout_sec: float = 920.0) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout_sec
+    def wait_for_turn(self, *, session_id: str, turn_id: str, timeout_sec: float | None = None) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_sec if timeout_sec is not None else None
         while True:
             if (turn := self.store.load_turn(session_id, turn_id)) is None:
                 raise KeyError("chat turn was not found")
             with self.lock:
                 done_event = self.turn_done_events.get((session_id, turn_id))
-            remaining = deadline - time.monotonic()
+            remaining = deadline - time.monotonic() if deadline is not None else None
             unconfirmed_hold = (
                 turn.get("status") == "interrupting"
                 and turn.get("error_code") == "oar_abort_unconfirmed"
@@ -1710,13 +1724,24 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             if turn.get("status") in TERMINAL_TURN_STATES or unconfirmed_hold:
                 if done_event is None or done_event.is_set():
                     return turn
-                if remaining <= 0:
+                if remaining is not None and remaining <= 0:
                     raise TimeoutError("chat turn wait timed out")
-                done_event.wait(remaining)
+                closed = getattr(self, "closed", None)
+                if closed is not None and closed.is_set():
+                    return turn
+                done_event.wait(remaining if remaining is not None else 0.5)
                 continue
-            if remaining <= 0:
+            if remaining is not None and remaining <= 0:
                 raise TimeoutError("chat turn wait timed out")
-            (done_event.wait if done_event else time.sleep)(remaining if done_event else min(0.02, remaining))
+            closed = getattr(self, "closed", None)
+            if closed is not None and closed.is_set():
+                raise RuntimeError("chat runtime closed while waiting for turn")
+            wait_budget = (
+                (remaining if done_event else min(0.02, remaining))
+                if remaining is not None
+                else (0.5 if done_event else 0.02)
+            )
+            (done_event.wait if done_event else time.sleep)(wait_budget)
 
     def close(self) -> None:
         self.closed.set()
@@ -1734,7 +1759,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         for event_buffer in event_buffers:
             event_buffer.close()
         for adapter in adapters:
-            adapter.close_session()
+            detach_fn = getattr(adapter, "detach_for_shutdown", None)
+            if callable(detach_fn):
+                detach_fn()
+            else:
+                adapter.close_session()
         for done_event in done_events:
             done_event.wait(timeout=1.0)
         for queue_thread in queue_threads:

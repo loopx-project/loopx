@@ -117,6 +117,8 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
         assert not (package / "capabilities/native_chat" / name).exists()
     for name in ("entrypoint.py", "chat_action_store.py", "control_plane/turn_driver/executor.py",
                  "control_plane/coordination/sqlite_authority_store.ts",
+                 "hosts/zcode_goal_mode/images/native-error-mobile.png",
+                 "hosts/zcode_goal_mode/images/native-quota-desktop.png",
                  "extensions/lark/extension.toml"):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
     assert not (staged / ".loopx").exists()
@@ -387,6 +389,11 @@ def _command(python, arguments):
         source += f"loaded_report_modules = set({report_modules!r}).intersection(sys.modules);"
         source += "assert not loaded_report_modules, sorted(loaded_report_modules);"
         source += "assert 'loopx.capabilities.change_quality.receipt' not in sys.modules;"
+    # Both fixture stores leave VerifyTree packs unconfigured. Inspection still
+    # needs their public descriptor, but neither path should load pack execution.
+    if any(arguments[i:i + 2] in (["turn", "run-once"], ["capability", "inspect"])
+           for i in range(len(arguments) - 1)):
+        source += "assert 'loopx.capabilities.machine_configuration.verify_tree_packs' not in sys.modules;"
     return [python, "-I", "-c", source + "raise SystemExit(code)", json.dumps(arguments)]
 
 
@@ -913,8 +920,8 @@ def test_installed_core_agent_onboard_lists_types_and_previews_setup(core_python
 
 def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):
     from loopx.skill_install_readback import (
-        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
         PACKAGED_HOST_SKILL_IDS,
+        REQUIRED_HOST_SKILL_IDS,
         SKILL_INSTALL_READBACK_FILENAME,
     )
 
@@ -946,7 +953,7 @@ def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_p
     assert repeated["entry"]["status"] == "unchanged"
 
     removed = workflow("--uninstall")
-    assert set(removed["result"]["removed"]) == set(ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS)
+    assert set(removed["result"]["removed"]) == set(REQUIRED_HOST_SKILL_IDS)
     assert not (skills / SKILL_INSTALL_READBACK_FILENAME).exists()
     assert not registry.exists() and not runtime.exists()
 

@@ -78,7 +78,7 @@ _BUILTIN_NAMESPACES = (
     ),
     (
         "verify_tree_packs",
-        "loopx.capabilities.machine_configuration.verify_tree_packs",
+        "loopx.capabilities.machine_configuration.verify_tree_config",
         "verify_tree_packs_machine_configuration_namespace",
     ),
 )

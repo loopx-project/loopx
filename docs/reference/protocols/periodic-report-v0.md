@@ -63,7 +63,8 @@ The corresponding subscription configuration is:
 ```
 
 The local evaluator accepts one daily or weekly occurrence, a real IANA
-timezone, and one weekday for weekly schedules. Unsupported recurrence fields
+timezone, and one or more distinct weekdays for weekly schedules (for example
+`BYDAY=FR` or `BYDAY=MO,TU,WE,TH,FR`). Unsupported recurrence fields
 and mismatched timezones are rejected before configuration is applied. A
 spring-forward time that does not exist is skipped; a repeated fall-back time
 occurs once, at its first offset.
