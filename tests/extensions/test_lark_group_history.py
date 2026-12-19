@@ -11,7 +11,7 @@ import pytest
 
 from loopx.cli_commands.lark_inbox import _render, _required_extension_permissions
 from loopx.extensions.lark import LARK_COLLECTOR_PERMISSION, LARK_INBOX_WRITE_PERMISSION
-from loopx.extensions.lark.bot_scopes import INBOX_BOT_SCOPES
+from loopx.extensions.lark.ts_bridge import INBOX_BOT_SCOPES
 from loopx.extensions.lark.event_inbox import (
     acknowledge_lark_event_inbox,
     local_capture_create_time_tz,

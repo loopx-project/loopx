@@ -13,8 +13,8 @@ from loopx.extensions.lark.outbound import (
     LARK_POST_REQUEST_MAX_BYTES,
     LarkOutboundTextError,
 )
-from loopx.extensions.lark.presentation import markdown_parts
-from loopx.extensions.lark.presentation.markdown_parts import (
+from loopx.extensions.lark import ts_bridge as markdown_parts
+from loopx.extensions.lark.ts_bridge import (
     split_lark_markdown_posts,
     post_request_bytes,
 )

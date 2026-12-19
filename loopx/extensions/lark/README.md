@@ -407,7 +407,7 @@ permission or silently enables an external write.
 
 每个新的 LoopX 企业自建应用（例如 Goal Channel 的发送 bot）应一次性申请
 推荐权限集，而不是边用边补。清单见
-[`bot_scopes.py`](bot_scopes.py)（`RECOMMENDED_BOT_SCOPES`），按用途分三档：
+[`packages/loopx-lark/src/bot-scopes.ts`](../../../packages/loopx-lark/src/bot-scopes.ts)（`RECOMMENDED_BOT_SCOPES`），按用途分三档：
 
 - 核心（Goal Channel / reviewer / kanban）：`im:message`、`im:chat:read`、
   `im:chat:create`、`im:chat:update`、`im:chat.members:read`、
@@ -574,7 +574,7 @@ provider 编辑次数耗尽也允许续接。关闭或创建结果不明时，�
 
 ## Built-in preset card templates
 
-[`presentation/card_templates.py`](presentation/card_templates.py) ships four
+[`packages/loopx-lark/src/card-templates.ts`](../../../packages/loopx-lark/src/card-templates.ts) ships four
 default interactive card presets for recurring human-in-the-loop workflows:
 
 | Preset ID | Header | Intended workflow |

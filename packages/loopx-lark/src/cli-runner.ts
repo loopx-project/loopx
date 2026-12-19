@@ -1,4 +1,7 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { accessSync, constants as fsConstants, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { SAFE_LARK_PROFILE_RE } from "./identities.ts";
 
 export { SAFE_LARK_PROFILE_RE };
@@ -73,6 +76,195 @@ export function buildSafeLarkCliArgv(
   return { profile, argv: [cliBin, "--profile", profile, ...subcommandArgs] };
 }
 
+const SEMVER_DIR_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/;
+const LARK_CLI_VERSION_RE = /(?:lark-cli\s+)?v?(\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9._-]+)?)/;
+const DEFAULT_SYSTEM_CLI_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] as const;
+
+export interface LarkCliResolutionResult {
+  readonly command: string | null;
+  readonly available: boolean;
+  readonly source: string;
+  readonly version: string | null;
+  readonly error_code: string | null;
+}
+
+function expandHomeDir(value: string, homeDir: string): string {
+  if (value === "~") return homeDir;
+  if (value.startsWith("~/")) return join(homeDir, value.slice(2));
+  return value;
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findOnPath(name: string, pathEnv: string): string | null {
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, name);
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+function nvmLarkCliCandidates(homeDir: string): string[] {
+  const versionRoot = join(homeDir, ".nvm", "versions", "node");
+  let entries: string[];
+  try {
+    entries = readdirSync(versionRoot);
+  } catch {
+    return [];
+  }
+  const ranked: Array<[[number, number, number], string]> = [];
+  for (const name of entries) {
+    const m = SEMVER_DIR_RE.exec(name);
+    if (m) {
+      ranked.push([[Number(m[1]), Number(m[2]), Number(m[3])], join(versionRoot, name, "bin", "lark-cli")]);
+    }
+  }
+  ranked.sort((a, b) => b[0][0] - a[0][0] || b[0][1] - a[0][1] || b[0][2] - a[0][2]);
+  return ranked.map((item) => item[1]);
+}
+
+export function buildLarkCliSubprocessEnv(
+  command: string | null | undefined,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  homeDir = homedir(),
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (command) {
+    const parent = dirname(expandHomeDir(command, homeDir));
+    const current = (env.PATH ?? "").split(delimiter).filter(Boolean);
+    env.PATH = [parent, ...current.filter((p) => p !== parent)].join(delimiter);
+  }
+  return env;
+}
+
+export function parseLarkCliVersion(stdout: string): string | null {
+  const rendered = String(stdout ?? "").replace(/\s+/g, " ").trim();
+  const m = LARK_CLI_VERSION_RE.exec(rendered);
+  return m ? m[1] : null;
+}
+
+function probeLarkCliVersion(command: string, env: NodeJS.ProcessEnv, homeDir: string): string | null {
+  try {
+    const res = spawnSync(command, ["--version"], {
+      env: buildLarkCliSubprocessEnv(command, env, homeDir),
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    if (res.status !== 0) return null;
+    return parseLarkCliVersion(res.stdout ?? "");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Canonical non-shell `lark-cli` executable discovery (migrated from Python `cli_resolution.py`).
+ * Searches explicit/target -> PATH -> NVM_BIN -> ~/.nvm -> user local -> Homebrew/system dirs.
+ */
+export function resolveLarkCliExecutable(options: {
+  explicit?: string | null;
+  targetCliBin?: string | null;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  systemDirs?: readonly string[];
+  probeVersion?: boolean;
+} = {}): LarkCliResolutionResult {
+  const env = { ...(options.env ?? process.env) };
+  const pathValue = env.PATH ?? "";
+  const homeDir = options.homeDir ? resolve(options.homeDir) : homedir();
+  const systemDirs = options.systemDirs ?? DEFAULT_SYSTEM_CLI_DIRS;
+  const doProbe = options.probeVersion !== false;
+
+  const availableResult = (cmd: string, source: string): LarkCliResolutionResult => ({
+    command: cmd,
+    available: true,
+    source,
+    version: doProbe ? probeLarkCliVersion(cmd, env, homeDir) : null,
+    error_code: null,
+  });
+
+  for (const [value, source] of [
+    [options.explicit, "explicit"],
+    [options.targetCliBin, "target"],
+  ] as const) {
+    if (value === undefined || value === null) continue;
+    const raw = String(value).trim();
+    if (!raw) {
+      return { command: null, available: false, source, version: null, error_code: "lark_cli_not_executable" };
+    }
+    const expanded = expandHomeDir(raw, homeDir);
+    const candidate =
+      isAbsolute(expanded) || dirname(expanded) !== "." ? expanded : (findOnPath(raw, pathValue) ?? expanded);
+    if (isExecutableFile(candidate)) return availableResult(candidate, source);
+    return { command: null, available: false, source, version: null, error_code: "lark_cli_not_executable" };
+  }
+
+  const fromPath = findOnPath("lark-cli", pathValue);
+  if (fromPath) return availableResult(fromPath, "path");
+
+  const nvmBin = String(env.NVM_BIN ?? "").trim();
+  if (nvmBin) {
+    const cand = join(expandHomeDir(nvmBin, homeDir), "lark-cli");
+    if (isExecutableFile(cand)) return availableResult(cand, "nvm");
+  }
+
+  for (const cand of nvmLarkCliCandidates(homeDir)) {
+    if (isExecutableFile(cand)) return availableResult(cand, "nvm");
+  }
+
+  for (const cand of [
+    join(homeDir, ".local", "bin", "lark-cli"),
+    join(homeDir, ".npm-global", "bin", "lark-cli"),
+  ]) {
+    if (isExecutableFile(cand)) return availableResult(cand, "user_local");
+  }
+
+  for (const dir of systemDirs) {
+    const cand = join(dir, "lark-cli");
+    if (isExecutableFile(cand)) {
+      const source = dir === "/opt/homebrew/bin" || dir === "/usr/local/bin" ? "homebrew" : "system";
+      return availableResult(cand, source);
+    }
+  }
+
+  return { command: null, available: false, source: "missing", version: null, error_code: "lark_cli_not_installed" };
+}
+
+export function cliResolutionRpcDispatch(payload: Record<string, unknown>): unknown {
+  const op = String(payload.op ?? "");
+  switch (op) {
+    case "resolve":
+      return resolveLarkCliExecutable({
+        explicit: payload.explicit === undefined ? null : (payload.explicit as string | null),
+        targetCliBin: payload.targetCliBin === undefined ? null : (payload.targetCliBin as string | null),
+        env:
+          payload.env && typeof payload.env === "object" && !Array.isArray(payload.env)
+            ? (payload.env as NodeJS.ProcessEnv)
+            : undefined,
+        homeDir: typeof payload.homeDir === "string" ? payload.homeDir : undefined,
+        systemDirs: Array.isArray(payload.systemDirs) ? payload.systemDirs.map(String) : undefined,
+        probeVersion: payload.probeVersion !== false,
+      });
+    case "parse_version":
+      return parseLarkCliVersion(String(payload.stdout ?? ""));
+    default: {
+      const err = new Error(`unsupported cli_resolution operation: ${op}`);
+      err.name = "ValueError";
+      throw err;
+    }
+  }
+}
+
 export interface LarkProcessOptions {
   executable?: string;
   env?: NodeJS.ProcessEnv;
@@ -83,10 +275,16 @@ export function resolveLarkProcess(options: LarkProcessOptions = {}): {
   env: NodeJS.ProcessEnv;
 } {
   const sourceEnv = options.env ?? process.env;
-  const executable =
-    options.executable ?? sourceEnv.LOOPX_WORKBENCH_LARK_CLI ?? sourceEnv.LOOCHAT_LARK_CLI ?? "lark-cli";
+  const explicitBin = options.executable ?? sourceEnv.LOOPX_WORKBENCH_LARK_CLI ?? sourceEnv.LOOCHAT_LARK_CLI;
+  let executable = explicitBin ?? "lark-cli";
+  if (!explicitBin) {
+    const discovered = resolveLarkCliExecutable({ env: sourceEnv, probeVersion: false });
+    if (discovered.available && discovered.command) executable = discovered.command;
+  }
   const env: NodeJS.ProcessEnv = {
-    ...sourceEnv,
+    ...(executable !== "lark-cli" && (isAbsolute(executable) || dirname(executable) !== ".")
+      ? buildLarkCliSubprocessEnv(executable, sourceEnv)
+      : sourceEnv),
     LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1",
     LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1",
   };

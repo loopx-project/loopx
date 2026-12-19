@@ -30,7 +30,7 @@ from .joined_chat_speak_policy import (
     consume_dynamic_joined_inbox_one_shot_grant,
     is_dynamic_joined_inbox_outbound_allowed,
 )
-from .presentation.markdown_post import (
+from .ts_bridge import (
     lark_markdown_post_content,
     lark_markdown_preview_matches,
     lark_markdown_readback_matches,
@@ -991,7 +991,7 @@ def _deliver_lark_inbox_outbound(
             body_bytes = len(json.dumps(call["body"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             if markdown and body_bytes > LARK_POST_REQUEST_MAX_BYTES:
                 from .post_delivery import deliver_post_parts
-                from .presentation.markdown_parts import split_lark_markdown_posts
+                from .ts_bridge import split_lark_markdown_posts
 
                 parts = split_lark_markdown_posts(reply_text, call["body"])
                 if len(parts) < 2:

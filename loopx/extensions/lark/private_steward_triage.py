@@ -20,8 +20,8 @@ from .card_callback import callback_timestamp, read_callback_card_content
 from .conversation_identity import identity_ref
 from .goal_channel_transport import call, find_first_string, json_payload, lark_args
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN, require_card_callback_identity
-from .presentation.message_card import build_lark_markdown_reply_card
-from .presentation.triage_card import (
+from .ts_bridge import build_lark_markdown_reply_card
+from .ts_bridge import (
     FOCUS_TITLES,
     build_steward_triage_card,
     build_steward_triage_menu,

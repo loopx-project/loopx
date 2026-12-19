@@ -6,11 +6,12 @@ import test from "node:test";
 
 import {
   FEISHU_CARD_MAX_BYTES, LARK_FORBIDDEN_CREDENTIAL_FLAGS, LARK_IDENTITY_SUCCESS_TTL_MS, LarkCliTransport, LarkInteractiveCardTracker,
-  acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildSafeLarkCliArgv,
-  cardActionOf, classifyLarkCliError, clipMarkdownSafe, detectBotEventBusConflict, doctorLarkTsProvider,
-  findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, larkReadbackMatchesOutbound, makeCard,
-  maskFeishuEmails, maskFeishuSecrets, mdElement, readVerifiedReplyReceipt, recordVerifiedReplyReceipt,
-  releaseBotEventBusLease, renewBotEventBusLease, splitLarkOutboundText,
+  acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
+  cardActionOf, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
+  exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
+  maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp, readVerifiedReplyReceipt,
+  recommendedBotScopeApplyUrl, recordVerifiedReplyReceipt, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
+  resolveLarkCliExecutable, sanitizeLarkMdText, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
@@ -207,4 +208,40 @@ test("@loopx/lark outbound-readback verifies mention identities, 0600 receipts, 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, cards, callbacks, contracts, explore & kanban", () => {
+  assert.ok(recommendedBotScopeApplyUrl("cli_a1").includes("clientID=cli_a1"));
+  assert.equal(normalizeLarkMarkdownEmphasis("**标题：**正文"), "**标题**：正文");
+  assert.ok(larkMarkdownPostContent("**a：**b").includes("**a**：b"));
+  assert.equal(sanitizeLarkMdText("<invoke>x</invoke> <at id=ou_1></at>"), "＜invoke＞x＜/invoke＞ <at id=ou_1></at>");
+  assert.equal(buildLarkMarkdownReplyCard({ markdown: "hello" }).header !== undefined, true);
+  const preset = renderPresetCardTemplate("approval_escalation_alert", {
+    title: "Gate",
+    blocker: "Waiting",
+    requested_action: "Approve",
+  });
+  assert.equal((preset.header as Record<string, unknown>).template, "red");
+  assert.equal(parseCallbackTimestamp("1700000000000", "op"), "2023-11-14T22:13:20Z");
+  const route = validateGoalChannelBindingRoute("goal-1", {
+    goal_id: "goal-1",
+    provider: "lark",
+    enabled: true,
+    channel: { chat_id: "oc_123" },
+    identity: {
+      mode: "project_bot",
+      sender_identity: "bot",
+      sender_profile: "bot_alpha",
+      bot_app_id: "cli_123",
+      bot_display_name: "Alpha",
+    },
+  });
+  assert.equal(route.chat_id, "oc_123");
+  assert.equal(exploreBoardStyle("semantic_lane_columns").input_format, "svg");
+  assert.equal(
+    sourceProjectionCoverageGuard({ local: {}, projection: { nodes: [], edges: [], findings: [] }, goalId: "g1" }).status,
+    "no_registered_baseline",
+  );
+  assert.equal(compactLarkKanbanSyncReceipt({ ok: true, records: [], commands: [] }).detail_level, "compact");
+  assert.equal(resolveLarkCliExecutable({ explicit: "/nonexistent/lark-cli", probeVersion: false }).available, false);
 });

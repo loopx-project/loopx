@@ -1,5 +1,12 @@
+import { recommendedBotScopeApplyUrl } from "./bot-scopes.ts";
+import { parseCallbackTimestamp } from "./card-callback.ts";
 import { fitsFeishuCardBudget, makeCard, mdElement } from "./card-kit.ts";
+import { buildLarkMarkdownReplyCard } from "./card-templates.ts";
 import { buildSafeLarkCliArgv } from "./cli-runner.ts";
+import { exploreBoardStyle } from "./explore-projection.ts";
+import { validateGoalIdForChannel } from "./goal-channel-contract.ts";
+import { compactLarkKanbanSyncReceipt } from "./kanban-receipt.ts";
+import { normalizeLarkMarkdownEmphasis } from "./markdown-post.ts";
 import { normalizeLarkOutboundText, splitLarkOutboundText } from "./outbound-readback.ts";
 import { PERIODIC_REPORT_LARK_SURFACE_VIEW_SCHEMA, buildPeriodicReportSourceReceipt } from "./periodic-report-source.ts";
 
@@ -38,13 +45,42 @@ export function doctorLarkTsProvider(): LarkTsProviderDoctorReport {
     },
   );
   if (!receipt.source_digest.startsWith("sha256:")) throw new Error("periodic_report_source self-check failed");
+  if (!recommendedBotScopeApplyUrl("cli_doctor").includes("clientID=cli_doctor")) {
+    throw new Error("bot_scopes self-check failed");
+  }
+  if (!buildLarkMarkdownReplyCard({ markdown: "ok" }).elements) {
+    throw new Error("card_templates self-check failed");
+  }
+  if (normalizeLarkMarkdownEmphasis("**a：**b") !== "**a**：b") {
+    throw new Error("markdown_post self-check failed");
+  }
+  if (!parseCallbackTimestamp("1700000000000", "doctor").endsWith("Z")) {
+    throw new Error("card_callback self-check failed");
+  }
+  if (validateGoalIdForChannel("goal-doctor") !== "goal-doctor") {
+    throw new Error("goal_channel_contract self-check failed");
+  }
+  if (exploreBoardStyle("auto_flow").renderer !== "mermaid") {
+    throw new Error("explore_projection self-check failed");
+  }
+  if (compactLarkKanbanSyncReceipt({ ok: true, records: [], commands: [] }).detail_level !== "compact") {
+    throw new Error("kanban_receipt self-check failed");
+  }
 
   return {
     ok: true,
     package: "@loopx/lark",
     verifiedSubsystems: [
+      "identities",
+      "bot-scopes",
       "cli-runner",
       "card-kit",
+      "card-templates",
+      "card-callback",
+      "markdown-post",
+      "goal-channel-contract",
+      "explore-projection",
+      "kanban-receipt",
       "event-bus-lease",
       "event-bus-guard",
       "event-consume-supervisor",
