@@ -4,7 +4,7 @@
 - Supersedes / closes: none
 - Proposed by: LoopX maintainers
 - Date: 2026-08-15
-- Last revised: 2026-10-21
+- Last revised: 2026-12-19
 - Scope: an incremental, replacement-first migration of the LoopX control-plane
   core from Python to TypeScript without maintaining two semantic
   implementations
@@ -2546,6 +2546,11 @@ from tests, fixtures, generated files, and docs. Moved code counts as deletion
 plus addition; bridge LOC must name the functions whose only purpose is
 cross-runtime transport or compatibility. Round trips are counted on one named
 public happy path and its retry/recovery path, not inferred from handler count.
+For a collection projection, exercise the caller with one item and then several
+within the same page. Count requests to the migrated projection on both inputs.
+If each additional item adds a round trip for the same predicate or formatting
+step, move that loop into the TypeScript owner before cutover. Keep pagination
+and calls to an external provider visible as separate counts.
 
 A PR that only relocates code, adds a handler, or increases bridge surface
 without deleting authority does not pass this phase. A temporary net increase
