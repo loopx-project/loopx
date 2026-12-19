@@ -296,6 +296,41 @@ package and split Core remain mutually exclusive in one environment; switching
 uses separate environments. All nine open PR heads and main still match the
 pinned revisions at final readback. No product PR has been merged.
 
+## Independent Research installation
+
+The same nine-PR source combination also qualifies the narrower Core + Research
+installation. A fresh offline environment contains only `loopx-core` 2.4.3,
+`loopx-capability-research` 2.4.3 and packaging 26.4. Dependency check and deep
+installation Doctor pass; all 6,234 runtime payloads match the same-source wheels.
+No Workspace or other optional capability can supply a missing dependency.
+
+Five unchanged installed cases from `tests/test_core_research_distribution.py`
+pass: passive inventory/help without Node, optional Turn planning, version and
+missing-file diagnosis, the primary Explore journey and evidence bridges, and
+continuation of an existing research ledger. Twenty-one observed installed CLI
+calls additionally check loaded-module origin. The ledger-continuation fixture
+uses two source CLI calls to create its original record; subsequent readback,
+resolution and report use the installation. The bridge cases retain Goal
+isolation, source sanitization, idempotence and no source-ledger backwrite.
+These fixtures use local evidence and no external research or model service.
+
+Two additional unchanged File/SQLite cases remove and reinstall Research in
+separate fresh environments. Original context references still read every
+confirmed/refuted finding across pages after removal; stale revisions and
+unregistered readers are rejected, and new writes require the companion.
+Reinstallation restores authoring while the original capture, registry and
+result-log bytes remain unchanged, with zero quota spends. Thirty-two observed
+installed CLI calls check loaded-module origin; both restored environments'
+6,234 payloads match the wheels before test cleanup. The first semantic run
+passed but the driver's post-session inventory failed after normal fixture
+cleanup removed the environments. That failed qualification is retained;
+verification moved before teardown and the same two cases passed on rerun.
+The rerun maintained the 2 GiB floor (minimum 2,404,204,544 bytes).
+
+This closes the selected independent Research installation/recovery evidence
+gap without product edits. It does not establish live research quality,
+real-model adoption, every optional package's independent closure or full D2/D5.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
