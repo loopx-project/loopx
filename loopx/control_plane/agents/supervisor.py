@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from enum import Enum
 import json
+import os
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from ...paths import validate_goal_id_path_segment
@@ -19,6 +22,16 @@ SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0"
 SUPERVISED_PEER_ALERTS_SCHEMA_VERSION = "supervised_peer_alerts_v0"
 MAX_SUPERVISED_PEER_ALERTS = 3
 _JOURNALS_PER_PEER = 12
+_TERMINAL_JOURNAL_STATUSES = frozenset({"failed", "committed", "scheduler_action_required"})
+_JOURNAL_SUMMARY_CACHE_MAX_ENTRIES = 16_384
+_JOURNAL_SUMMARY_CACHE_LOCK = Lock()
+_JOURNAL_SUMMARY_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any] | None] = OrderedDict()
+
+
+def clear_turn_journal_summary_cache() -> None:
+    """Clear the bounded in-process turn-journal summary cache (primarily for tests)."""
+    with _JOURNAL_SUMMARY_CACHE_LOCK:
+        _JOURNAL_SUMMARY_CACHE.clear()
 
 
 class SupervisorDecisionKind(str, Enum):
@@ -125,38 +138,81 @@ def build_supervisor_observation_packet(
     )
 
 
+def _parse_turn_journal_summary(path: Path) -> dict[str, Any] | None:
+    try:
+        doc = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("status") not in _TERMINAL_JOURNAL_STATUSES:
+        return None
+    receipt = doc.get("receipt")
+    lineage = receipt.get("lineage") if isinstance(receipt, dict) else None
+    if not isinstance(lineage, dict):
+        return None
+    goal_id = lineage.get("goal_id")
+    peer = normalize_todo_claimed_by(lineage.get("agent_id"))
+    if not isinstance(goal_id, str) or not goal_id or not peer:
+        return None
+    return {
+        "goal_id": goal_id,
+        "agent_id": peer,
+        "status": doc.get("status"),
+        "result_kind": doc.get("result_kind"),
+        "turn_key": doc.get("turn_key") or receipt.get("turn_key"),
+        "settlement_effect_id": receipt.get("settlement_effect_id"),
+    }
+
+
+def _read_turn_journal_summary(path: Path, mtime_ns: int, size: int) -> dict[str, Any] | None:
+    cache_key = (str(path), mtime_ns, size)
+    with _JOURNAL_SUMMARY_CACHE_LOCK:
+        if cache_key in _JOURNAL_SUMMARY_CACHE:
+            _JOURNAL_SUMMARY_CACHE.move_to_end(cache_key)
+            return _JOURNAL_SUMMARY_CACHE[cache_key]
+    summary = _parse_turn_journal_summary(path)
+    with _JOURNAL_SUMMARY_CACHE_LOCK:
+        _JOURNAL_SUMMARY_CACHE[cache_key] = summary
+        _JOURNAL_SUMMARY_CACHE.move_to_end(cache_key)
+        while len(_JOURNAL_SUMMARY_CACHE) > _JOURNAL_SUMMARY_CACHE_MAX_ENTRIES:
+            _JOURNAL_SUMMARY_CACHE.popitem(last=False)
+    return summary
+
+
 def _recent_peer_turn_journal_runs(root: Path, goal_id: str, peers: list[str]) -> list[dict[str, Any]]:
     """Read each supervised identity's own window before the policy merges durable outcomes."""
     turns = root / "goals" / validate_goal_id_path_segment(goal_id) / "turns"
-    snapshots = []
-    for path in turns.glob("*.json"):
-        try:
-            if not path.is_symlink():
-                snapshots.append((path.stat().st_mtime_ns, path))
-        except OSError:
-            continue
+    if not peers or not turns.is_dir():
+        return []
+    snapshots: list[tuple[int, int, Path]] = []
+    try:
+        with os.scandir(turns) as iterator:
+            for entry in iterator:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    stat_result = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                snapshots.append((stat_result.st_mtime_ns, stat_result.st_size, Path(entry.path)))
+    except OSError:
+        return []
     remaining = dict.fromkeys(peers, _JOURNALS_PER_PEER)
     rows = []
-    for stamp, path in sorted(snapshots, reverse=True):
+    for stamp, size, path in sorted(snapshots, key=lambda item: (item[0], item[2]), reverse=True):
         if not remaining:
             break
-        try:
-            doc = json.loads(path.read_bytes())
-        except (OSError, ValueError):
+        summary = _read_turn_journal_summary(path, stamp, size)
+        if summary is None or summary["goal_id"] != goal_id:
             continue
-        if not isinstance(doc, dict) or doc.get("status") not in ("failed", "committed", "scheduler_action_required"):
-            continue
-        receipt = doc.get("receipt")
-        lineage = receipt.get("lineage") if isinstance(receipt, dict) else None
-        if not isinstance(lineage, dict) or lineage.get("goal_id") != goal_id:
-            continue
-        peer = normalize_todo_claimed_by(lineage.get("agent_id"))
-        if not peer or peer not in remaining:
+        peer = summary["agent_id"]
+        if peer not in remaining:
             continue
         rows.append({
-            "agent_id": peer, "status": doc.get("status"), "result_kind": doc.get("result_kind"),
-            "turn_key": doc.get("turn_key") or receipt.get("turn_key"),
-            "settlement_effect_id": receipt.get("settlement_effect_id"),
+            "agent_id": peer, "status": summary["status"], "result_kind": summary["result_kind"],
+            "turn_key": summary["turn_key"],
+            "settlement_effect_id": summary["settlement_effect_id"],
             "_source": "turn_journal", "_recorded_at_ms": stamp // 1_000_000,
         })
         remaining[peer] -= 1
