@@ -160,6 +160,13 @@ def inspect_cli_compatibility_distribution(
         except (PackageNotFoundError, KeyError, OSError, ValueError):
             pass
         unavailable.append(f"{name}=={version}")
+    if not unavailable:
+        # Even unrelated fallback commands import the Chat server. Check its
+        # ownership here so discovery and direct dispatch see the same state.
+        from .cli_runtime import inspect_workspace_distribution
+
+        if not inspect_workspace_distribution(builtin_cli_present=False)["ready"]:
+            unavailable.append(f"{WORKSPACE_DISTRIBUTION}=={version}")
     if unavailable:
         state.update(
             ready=False, reason="release_dependency_unavailable", reasons=["release_dependency_unavailable"],

@@ -10,7 +10,7 @@ import { resolveTestPython } from "../scripts/test-python.mjs";
 const python = String.raw`
 import importlib.util, json, sys, tempfile, threading
 from pathlib import Path
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 spec = importlib.util.spec_from_file_location("builder", "scripts/chat_bundle.py")
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)

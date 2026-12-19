@@ -87,7 +87,7 @@ def session_base_home(base_home: Path, session: Mapping[str, Any]) -> Path:
 
 def require_session_home(base_home: Path, session: Mapping[str, Any]) -> None:
     """A managed upstream thread's store is identity, never a routing override."""
-    from ...chat_agent import CodexChatAgentError
+    from ...hosts.errors import CodexChatAgentError
     context = session.get("project_context")
     bound_home = session.get("codex_home")
     isolated = context is not None and context.get("filesystem_scope") == "workspace_only"

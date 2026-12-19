@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
-from ...chat_store import TERMINAL_TURN_STATES
+from ...chat.store import TERMINAL_TURN_STATES
 from ...control_plane.collaboration.goal_instance_scope import CollaborationGoalScope
 from ...file_lock import exclusive_file_lock
 from .conversation_binding_contracts import (

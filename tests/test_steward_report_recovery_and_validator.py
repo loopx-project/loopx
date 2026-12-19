@@ -49,7 +49,7 @@ def test_same_report_validator_command_tolerates_only_python_executable_drift():
 def test_pump_tolerates_report_validator_python_upgrade_and_still_rejects_target_drift(
     steward, tmp_path, monkeypatch, caplog,
 ):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
     store, runtime, *_ = steward
@@ -106,7 +106,7 @@ def test_pump_tolerates_report_validator_python_upgrade_and_still_rejects_target
 def test_owner_cancel_retires_mid_turn_failed_report_without_editorial_response_and_advances(
     steward, tmp_path, monkeypatch, provider,
 ):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
 
@@ -413,8 +413,8 @@ def test_steward_antigravity_report_timeout_recovers_once_in_isolated_cascade_wi
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
-    from loopx.chat_agent import CodexChatAgentError
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.agent import CodexChatAgentError
+    from loopx.chat.manager import steward_machine_defaults
 
     sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, "sqlite")
     store, runtime, _, transport, binding, capture, _ = steward
@@ -627,7 +627,7 @@ def _antigravity_steward_harness(steward, tmp_path, monkeypatch, *, provider="sq
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.steward_monitor import pump_steward_monitors
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.manager import steward_machine_defaults
 
     point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=3)
     clock = {"now": point}
@@ -834,7 +834,7 @@ def test_steward_antigravity_exhausted_timeout_recovery_advances_at_next_boundar
     from test_native_steward_reports import fake_report_model
     from loopx.capabilities.native_chat.report_failure_proof import REPORT_FAILURE_PROOF
     from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     calls: list[dict[str, object]] = []
     ls_holder: dict[str, dict] = {}
@@ -933,7 +933,7 @@ def test_steward_antigravity_initial_failure_keeps_next_boundary_and_advances_af
     from test_native_steward_private import finish
     from test_native_steward_reports import fake_report_model
     from loopx.capabilities.native_chat.report_failure_proof import REPORT_FAILURE_PROOF
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     calls = 0
     ls_holder: dict[str, dict] = {}
@@ -1009,7 +1009,7 @@ def test_steward_antigravity_report_failure_verification_fails_closed_on_running
         CONTRADICTED_REPORT_FAILURES,
         REPORT_FAILURE_PROOF,
     )
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     ls_holder: dict[str, dict] = {}
 
@@ -2557,7 +2557,7 @@ def test_followup_rearm_fails_closed_on_transient_goal_route_failure_with_separa
     )
     from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
     from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.effect_program import SettlementIdentity
 
     goal_id = "steward-agent-splitroute0000000000000000"

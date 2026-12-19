@@ -407,7 +407,7 @@ def test_recorded_continuation_returns_original_worker_result_once_and_rejects_t
     from datetime import datetime, timedelta, timezone
     from loopx.capabilities.manager_context import acknowledge
     from loopx.capabilities.manager_context.roundtrip import drain, report, reply_status
-    from loopx.chat_store import ChatSessionStore, _atomic_write_json, _read_json
+    from loopx.chat.store import ChatSessionStore, _atomic_write_json, _read_json
 
     sender, session, turn, route, row, provider, transport, replies = recorded_return_continuation
     controller = transport.core.controller
@@ -702,7 +702,7 @@ def test_turn_history_matches_full_history_collaboration_and_returns(flow):  # n
 
 def test_original_history_and_turn_pages_freeze_boundaries_and_scope_fences(ordinary, monkeypatch):  # noqa: F811
     from urllib.parse import urlencode
-    from loopx.chat_server import ChatHTTPServer
+    from loopx.chat.server import ChatHTTPServer
 
     store, runtime, contexts, request, capture, _, _ = ordinary
     monkeypatch.setattr(ChatHTTPServer, "runtime_root", store.root.parent, raising=False)
@@ -844,7 +844,7 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
 
     from loopx.capabilities.periodic_report.cli import handle_periodic_report_command
     from loopx.capabilities.periodic_report.review import read_report_review, request_report_review
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.collaboration.peers import request_local_chat_collaboration
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.capabilities.test_periodic_report_review import review_bundle
@@ -979,7 +979,7 @@ def test_calendar_review_delivers_to_default_steward_and_advances_original_windo
     from loopx.capabilities.periodic_report.review import report_review_inventory, request_steward_delivery
     from loopx.control_plane.capability_hooks import dispatch_interaction_projection_hooks
     from loopx.control_plane.quota.live_decision import _apply_pending_capability_intent_precedence
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.capabilities.test_periodic_report_pending_intent import _write_editorial_response
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
@@ -1049,7 +1049,7 @@ def test_calendar_review_delivers_to_default_steward_and_advances_original_windo
     bindings.select_app_steward(binding["binding_id"], expected_revision=bindings.read()["revision"])
     before = capture.read_bytes(), store.messages(sid)
     delivery_time = "2026-07-20T00:51:00Z"
-    monkeypatch.setattr("loopx.chat_store.utc_now", lambda: delivery_time)
+    monkeypatch.setattr("loopx.chat.store.utc_now", lambda: delivery_time)
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.registry_path = runtime.registry_path
@@ -1875,7 +1875,7 @@ def _bound_project(fixture):
 
 def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary, monkeypatch):  # noqa: F811
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
-    from loopx.chat_store import _atomic_write_json
+    from loopx.chat.store import _atomic_write_json
 
     store, runtime, contexts, request, capture, _fake, workspace = ordinary
     observation = {"transport_ref": "notes-app", "provider_ref": "c" * 24,
@@ -1892,7 +1892,7 @@ def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary
 
     with closing(runtime):
         with monkeypatch.context() as clock:
-            clock.setattr("loopx.chat_store.utc_now", lambda: "2026-02-03T10:00:00Z")
+            clock.setattr("loopx.chat.store.utc_now", lambda: "2026-02-03T10:00:00Z")
             older, _ = runtime.open_session(
                 goal_id=None, agent_id="codex", work_dir=workspace, objective="",
                 mode="resume_latest", conversation_binding_id=binding["binding_id"],
@@ -1904,7 +1904,7 @@ def test_bound_history_http_utc_ordering_and_key_reordered_continuation(ordinary
             ("session-later", "2026-02-03T10:00:00.000001Z"),
         ):
             with monkeypatch.context() as clock:
-                clock.setattr("loopx.chat_store.utc_now", lambda: timestamp)
+                clock.setattr("loopx.chat.store.utc_now", lambda: timestamp)
                 store.create_session(
                     goal_id=None, agent_id="codex", adapter_kind="codex_app_server",
                     upstream_thread_id=f"fixture-{session_id}", session_id=session_id,
@@ -2112,7 +2112,7 @@ def test_http_revoked_stop_recovery_survives_refresh_and_reopen_without_restorin
     import http.client
     import threading
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     import loopx.chat.lark_api as api
 
     store, runtime, contexts, _, _, _, workspace = ordinary
@@ -2223,8 +2223,8 @@ def test_revocation_in_attached_host_drops_only_its_work_and_reports_unavailable
 
 
 def test_explicit_project_write_reaches_native_host_and_resume_without_goal_and_revokes_old_session(ordinary):  # noqa: F811
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     store, runtime, contexts, _, capture, fake, workspace = ordinary
     observations = {profile: {"transport_ref": profile, "provider_ref": provider * 24,
@@ -2451,8 +2451,8 @@ def test_read_only_bound_project_rejects_write_scoped_executor_before_session_cr
 
 
 def test_external_transport_preserves_native_request_identity_and_session(ordinary, monkeypatch):  # noqa: F811
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
     store, runtime, contexts, _, capture, fake, workspace = ordinary
     observation = {"transport_ref": "external-owner", "provider_ref": "c" * 24,
@@ -2543,7 +2543,7 @@ def test_external_steward_reuses_machine_grant_and_original_delegation(steward, 
 def private_lobby_tail(steward):  # noqa: F811
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     store, runtime, provider, transport, binding, *_ = steward
     bindings = transport.bindings
@@ -2626,7 +2626,7 @@ def test_selected_steward_tail_follows_only_the_current_private_lobby(private_lo
 ])
 def test_private_steward_tail_rechecks_binding_after_projection(private_lobby_tail, monkeypatch, action, conditional):
     from unittest.mock import Mock
-    from loopx import chat_server
+    from loopx.chat import server as chat_server
 
     store, bindings, binding_id, sid, read = private_lobby_tail
     bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
@@ -2693,7 +2693,7 @@ def test_private_steward_open_can_include_one_verified_tail(private_lobby_tail, 
 
 @pytest.mark.parametrize("action", ["disconnect", "reselect", "wrong-channel"])
 def test_bound_open_drops_the_entire_page_if_authority_changes(private_lobby_tail, monkeypatch, action):
-    from loopx import chat_server
+    from loopx.chat import server as chat_server
 
     store, bindings, binding_id, sid, read = private_lobby_tail
     bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])

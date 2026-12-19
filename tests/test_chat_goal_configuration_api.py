@@ -646,7 +646,7 @@ def test_blocker_digest_goal_configuration_preview_apply_and_readback_preserves_
     """Goal settings forward blocker_digest options through preview/apply/readback and reject invalid inputs."""
     import threading
 
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from tests.capabilities.test_periodic_report_blocker_digest_delivery import (
         _SESSION_ID,
         _setup_blocker_digest_goal,
@@ -824,7 +824,7 @@ def test_blocker_digest_goal_configuration_api_pending_reconciliation_pause_rest
 
     from loopx.capabilities.native_chat.managed_blocker_digest import ManagedSessionBlockerDigest
     from loopx.capabilities.periodic_report.cadence_journal import read_cadence_journal
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
     from loopx.extensions.lark.blocker_digest_delivery import deliver_blocker_digest_to_goal_channel
     from tests.capabilities.test_periodic_report_blocker_digest_delivery import (

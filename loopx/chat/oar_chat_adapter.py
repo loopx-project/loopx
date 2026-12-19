@@ -19,7 +19,7 @@ from typing import Any, Callable
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
+from .agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..hosts.oar_client import (
     DEFAULT_RPC_TIMEOUT_SECONDS,
     OAR_TERMINAL_SESSION_REJECTIONS,

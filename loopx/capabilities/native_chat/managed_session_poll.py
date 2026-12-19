@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import logging
 from typing import Any
 
-from ...chat_store import scheduled_task_completion_request
+from ...chat.store import scheduled_task_completion_request
 from ...control_plane.runtime.time import parse_timestamp
 
 

@@ -398,7 +398,7 @@ def test_shared_listener_drains_group_inbox_when_private_workspace_changes(
     from pathlib import Path
 
     from extensions.test_lark_goal_topic_runtime import _reply_runner, _seed_legacy_topic
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark import goal_topic_runtime as runtime
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     from loopx.extensions.lark.conversation_identity import identity_ref
@@ -1117,7 +1117,7 @@ def test_fresh_grant_change_retains_same_source_coverage_without_replaying(sourc
 def test_real_native_binding_and_http_keep_a_missed_source_out_of_core(ordinary, monkeypatch, scenario):  # noqa: F811
     import http.client
     import time
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from test_lark_private_conversations import connect, finish_group_turn
 
     store, runtime, provider, transport = connect(ordinary)

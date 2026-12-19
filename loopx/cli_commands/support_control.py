@@ -123,7 +123,7 @@ def register_support_control_commands(
 
 
 def serve_chat(**options: Any) -> None:
-    from ..chat_server import serve_chat as start_chat
+    from ..chat.server import serve_chat as start_chat
 
     start_chat(**options)
 

@@ -54,8 +54,9 @@ export class ManagedSessions {
   }
 
   async executor(unrestrictedExecutor?: string) {
+    const capabilitiesPath = '/api/chat/capabilities';
     if (unrestrictedExecutor !== undefined) {
-      const cap = await this.request<{ adapters: Record<string, unknown>[] }>('/api/chat/capabilities');
+      const cap = await this.request<{ adapters: Record<string, unknown>[] }>(capabilitiesPath);
       const rows = cap.adapters?.filter(row => row.agent_id === unrestrictedExecutor);
       const row = rows?.[0];
       // Ordinary Chat is unavailable for a runtime without a read-only sandbox.
@@ -66,7 +67,7 @@ export class ManagedSessions {
         && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable')), 'executor');
       return;
     }
-    const cap = await this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>('/api/chat/capabilities');
+    const cap = await this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>(capabilitiesPath);
     this.require(cap.adapters?.some(a => a.agent_id === 'codex' && a.adapter_kind === 'codex_app_server'
       && a.available === true && a.tool_calls === true && a.trust_scope === 'read_only'), 'executor');
     return cap.adapters;

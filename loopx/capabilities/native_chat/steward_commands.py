@@ -693,7 +693,7 @@ class ExternalStewardCommissionMixin:
         No provider owns Goal authority or a second scheduler. Confirmation is
         persisted before the canonical action service performs any write.
         """
-        from ...chat_actions import ProtectedActionGate, goal_workspace_ref
+        from ...chat.actions import ProtectedActionGate, goal_workspace_ref
         from ...control_plane.effect_runtime import effect_runtime_result
         from . import external_conversations as _ext, steward_pr_merge
 

@@ -15,8 +15,8 @@ from loopx.capabilities.native_chat.steward_managed_mode import (
 )
 from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
 from loopx.capabilities.native_chat.turn_release import QueueClaimGate
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark import managed_inbox_steering as steering_mod
 from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
 

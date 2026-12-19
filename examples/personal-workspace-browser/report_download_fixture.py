@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "managed-research-t
 import research_team as demo
 from synthetic_fixture import fixture
 from acceptance import canonical_tasks
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 
 def main():

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ...capabilities.native_chat.steward_commands import native_goal_source
-from ...chat_store import session_live_steering_supported
+from ...chat.store import session_live_steering_supported
 from ...cli_commands.lark_inbox import _resolve_lark_activation
 from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
 from ...file_lock import exclusive_file_lock

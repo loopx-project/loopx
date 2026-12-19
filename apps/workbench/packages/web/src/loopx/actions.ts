@@ -134,7 +134,7 @@ const PREVIEW_READY_STATUSES = new Set<string>([
 
 /**
  * Derive the exact set of UI actions permitted by the real Core `ChatHTTPServer` state machine
- * (`chat_actions.py` / `chat_action_store.py` / `action_store_common.py`) and `availableTransitions`.
+ * (`chat/actions.py` / `control_plane/collaboration/action_store.py` / `action_store_common.py`) and `availableTransitions`.
  *
  * Guarantees zero guaranteed-409 buttons:
  * - `stale`: never exposes `cancel`/`apply`/`reject`/`defer` (Core returns 409 on stale cancel);

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -42,10 +42,6 @@ _LOG = logging.getLogger(__name__)
 _DEFAULT_POLL_INTERVAL_SECONDS = 60.0
 _MAX_FAILURE_BACKOFF_SECONDS = 3600.0
 _SAFE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-
-
-class _CancelCheck(Protocol):
-    def __call__(self) -> bool: ...
 
 
 class _BindingsReaderProtocol(Protocol):
@@ -648,12 +644,10 @@ def _process_managed_session(
 
 
 def pump_steward_monitors(
-    controller: StewardControllerProtocol,
-    *,
-    cancelled: _CancelCheck = lambda: False,
+    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] = lambda: False,
 ) -> list[dict[str, object]]:
     """One cheap frontier check in the existing host; never consume messages."""
-    from ...chat_runtime import ChatTurnAcceptanceUnavailableError
+    from ...chat.runtime import ChatTurnAcceptanceUnavailableError
     if controller.closed.is_set() or cancelled():
         return []
     changed = pump_managed_session_monitors(controller, cancelled=cancelled)
@@ -699,10 +693,10 @@ def pump_steward_monitors(
 
 
 def pump_managed_session_monitors(
-    controller: StewardControllerProtocol, *, cancelled: _CancelCheck = lambda: False,
+    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] = lambda: False,
 ) -> list[dict[str, object]]:
     """Advance enrolled Goals and explicit session watches on the existing host."""
-    from ...chat_runtime import ChatTurnAcceptanceUnavailableError
+    from ...chat.runtime import ChatTurnAcceptanceUnavailableError
     from .turn_release import session_owner
     changed: list[dict[str, object]] = []
     cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")

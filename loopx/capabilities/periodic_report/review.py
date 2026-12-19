@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
     from ..native_chat.conversation_bindings import ChatConversationBindings
 
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
@@ -138,7 +138,7 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
     from ...control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     source = read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
     if session_id is not None:
-        from ...chat_store import ChatSessionStore
+        from ...chat.store import ChatSessionStore
 
         _validate_managed_feedback_session(registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
                                            session_id=session_id,

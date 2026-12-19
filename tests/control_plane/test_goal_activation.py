@@ -11,8 +11,8 @@ import threading
 import pytest
 
 from loopx.chat import goal_lifecycle_actions
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.cli_commands import registry_admin
 from loopx.control_plane.goals import activation_service
 from loopx.control_plane.goals.activation import (
@@ -587,7 +587,7 @@ def test_http_resume_rejects_stale_confirmation_after_stop_or_upgrade(
     connected_registries: tuple[Path, Path], tmp_path: Path, interruption: str,
 ) -> None:
     import http.client
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.goals.activation_service import upgrade_goal_activation_registries
 
     source, shared = connected_registries
