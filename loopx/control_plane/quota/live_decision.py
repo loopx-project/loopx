@@ -56,7 +56,6 @@ from .live_decision_replan import (
     project_before_plan_agent_context,
 )
 from .live_decision_routes import (
-    _project_unbound_work_fields as _project_unbound_work_fields,
     _bind_followup_turn_argument as _bind_followup_turn_argument,
     _scheduler_fallback_launcher as _scheduler_fallback_launcher,
     bind_action_selection_cli_routes as bind_action_selection_cli_routes,
@@ -277,6 +276,35 @@ def _apply_pending_capability_intent_precedence(
         runtime_root=str(runtime_root) if runtime_root is not None else None,
     )
     return True
+
+
+def _project_unbound_work_fields(payload: dict[str, object]) -> None:
+    interaction = payload.get("interaction_contract")
+    cli = interaction.get("cli_channel") if isinstance(interaction, dict) else None
+    if not isinstance(cli, dict) or cli.get("turn_binding_required") is not True:
+        return
+    reason = cli["spend_policy"]
+    next_actions = cli["next_cli_actions"]
+    if not isinstance(next_actions, Sequence) or isinstance(
+        next_actions, (str, bytes, bytearray)
+    ):
+        raise TypeError(
+            "Expected sequence for cli_channel.next_cli_actions, "
+            f"got {type(next_actions).__name__}"
+        )
+    recommended = next_actions[0]
+    payload["normal_delivery_allowed"] = False
+    payload["recommended_action"] = recommended
+    payload.pop("agent_lane_next_action", None)
+    obligation = payload.get("execution_obligation")
+    if isinstance(obligation, dict):
+        obligation.update(must_attempt_work=False, delivery_allowed=False, reason=reason)
+    lane = payload.get("work_lane_contract")
+    if isinstance(lane, dict):
+        lane.update(must_attempt_work=False, action=recommended)
+    recommendation = payload.get("heartbeat_recommendation")
+    if isinstance(recommendation, dict):
+        recommendation["spend_policy"] = reason
 
 
 def build_live_quota_should_run_decision(
