@@ -437,7 +437,10 @@ def read_canonical_todo(
     ):
         raise LocalCoordinationAuthorityUnavailable(
             str(payload.get("reason") or "canonical Todo authority is unavailable"),
-            code=str(payload.get("reason_code") or "local_authority_todo_read_invalid_result"),
+            code=str(payload.get("reason_code") or (
+                "local_authority_todo_list_unavailable" if payload.get("status") == "missing"
+                else "local_authority_todo_read_invalid_result"
+            )),
             payload=payload,
         )
     return dict(todo) if isinstance(todo, Mapping) else None

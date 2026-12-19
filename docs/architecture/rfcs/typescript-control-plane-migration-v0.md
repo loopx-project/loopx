@@ -250,16 +250,18 @@ source-grant migration, installed adoption or live-provider qualification.
 
 ### Todo read transaction source checkpoint
 
-Todo update preparation now reuses the existing
-`coordination.local_authority.todo_read` owner for completion preflight,
-validation-revision CAS inputs, publication recovery and external-wait diagnostics.
+Todo mutation preparation now reuses the existing
+`coordination.local_authority.todo_read` owner for completion/supersession preflight,
+validation-revision CAS inputs, create-replay declaration recovery, update publication
+recovery and external-wait diagnostics.
 Python receives the full selected record instead of all Todo records; TS still
 loads and validates the complete provider snapshot. The adapter checks the source,
 target and revision envelope, distinguishes a missing target from unavailable
 authority, and uses the existing private snapshot transport for large records.
 No RPC, business-rule owner or write transaction is added. Revision receipts,
 expected digests, lease admission and replay semantics remain with their existing
-owners. File/SQLite source checks cover selected-record transport and records above
+owners. Complete Markdown delivery and archive revision reads still use full
+snapshots. File/SQLite source checks cover selected-record transport and records above
 the ordinary 8 MiB response limit; this is a transport reduction, not indexed
 provider access, installed qualification or an end-to-end latency claim.
 

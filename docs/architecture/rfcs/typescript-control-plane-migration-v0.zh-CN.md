@@ -206,12 +206,14 @@ Host fence 和真实 provider IO。有界扫描只提供读取提示，写入锁
 
 ### Todo 读取事务源码检查点
 
-Todo 更新准备现复用既有 `coordination.local_authority.todo_read` owner，
-用于 completion 预检、validation revision 的 CAS 输入、发布恢复及 external-wait 诊断。
+Todo 修改准备现复用既有 `coordination.local_authority.todo_read` owner，
+用于 completion／supersession 预检、validation revision 的 CAS 输入、创建重放时的声明恢复、
+更新发布恢复及 external-wait 诊断。
 Python 接收完整目标记录，不再接收全部 Todo 记录；TS 仍加载并校验完整 provider 快照。
 适配层检查来源、目标与 revision 信封，区分目标不存在和 authority 不可用，
 并为大记录沿用既有私有快照传输。不增加 RPC、业务规则 owner 或写事务。
 revision 回执、expected digest、租约准入及 replay 语义继续归既有 owner。
+完整 Markdown 交付和归档 revision 读取仍使用全量快照。
 File／SQLite 源码检查覆盖目标记录传输及超过普通 8 MiB 响应上限的记录；
 这只证明传输缩减，不代表 provider 索引读取、安装版资格或端到端延迟改善。
 

@@ -193,3 +193,114 @@ def test_exact_update_source_preserves_a_large_target_and_distinguishes_absence(
     assert read_canonical_todo(runtime_root=runtime, goal_id="goal-a", todo_id="todo_missing") is None
     with pytest.raises(CanonicalAuthorityRequired):
         read_canonical_todo(runtime_root=tmp_path / "absent", goal_id="goal-a", todo_id="todo_large")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("operation", ["create-replay", "complete", "supersede"])
+def test_canonical_mutation_preparation_transports_only_its_target(tmp_path, monkeypatch, provider, operation):
+    from canonical_authority_fixture import advance_canonical_fixture_authority
+    from loopx.control_plane.coordination import local_authority
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.todos import provider_create, provider_terminal_lifecycle
+    from loopx.todos import supersede_goal_todo
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
+    marker = tmp_path / "validator-calls"
+    command = [sys.executable, "-c", f"from pathlib import Path; p=Path({str(marker)!r}); p.write_text(p.read_text()+'x' if p.exists() else 'x')"]
+    create = dict(registry_path=registry, goal_id="goal-a", role="agent", agent_id="agent-a",
+                  text="Check the selected artifact", claimed_by="agent-a", operation_id="create-target",
+                  validation_command_json=json.dumps(command))
+    created = add_goal_todo(**create)
+    todo_id = created["todo_id"]
+    target = canonical(runtime)["todos"][0]
+    unrelated_note = "Retained unrelated evidence. " * 3000
+    others = [{"schema_version": "todo_item_v0", "todo_id": f"todo_other_{index:03}",
+               "role": "agent", "status": "open", "done": False, "text": f"Other work {index}",
+               "note": unrelated_note, "archive_state": "active", "source_section": "Agent Todo",
+               "index": index + 2} for index in range(39)]
+    projection = build_todo_runtime_shadow_projection(
+        goal_id="goal-a", todos=[target, *others], handoff_mode="soft_claim",
+    )
+    advance_canonical_fixture_authority(runtime, "goal-a", projection, operation_id="unrelated-evidence")
+    before = canonical(runtime)
+    responses = []
+    recording = True
+    rpc = local_authority.effect_runtime_result
+
+    def observed(method, params, **kwargs):
+        result = rpc(method, params, **kwargs)
+        if recording:
+            responses.append(json.dumps(result).encode())
+        return result
+
+    owner = provider_create if operation == "create-replay" else provider_terminal_lifecycle
+    settle = owner.settle_canonical_todo_projection
+
+    def settle_with_complete_source(*args, **kwargs):
+        nonlocal recording
+        # Markdown delivery still needs every record. Measure preparation only.
+        recording = False
+        return settle(*args, **kwargs)
+
+    def apply():
+        if operation == "create-replay":
+            return add_goal_todo(**create)
+        kwargs = dict(registry_path=registry, goal_id="goal-a", todo_id=todo_id,
+                      role="agent", agent_id="agent-a", completion_turn_key="target-transport")
+        if operation == "complete":
+            return complete_goal_todo(**kwargs, no_followup=True)
+        return supersede_goal_todo(**kwargs, reason="Use the existing successor", successor_todo_ids=[others[0]["todo_id"]])
+
+    with monkeypatch.context() as observation:
+        observation.setattr(local_authority, "effect_runtime_result", observed)
+        observation.setattr(owner, "settle_canonical_todo_projection", settle_with_complete_source)
+        result = apply()
+        assert responses and sum(map(len, responses)) < 16_384
+        assert all(b"Retained unrelated evidence." not in response for response in responses)
+    after = canonical(runtime)
+    if operation == "create-replay":
+        assert result["status"] == "replayed" and after == before
+    else:
+        assert result["status"] == "done"
+        assert next(row for row in after["todos"] if row["todo_id"] == todo_id)["status"] == "done"
+        assert all(row["note"] == unrelated_note for row in after["todos"] if row["todo_id"] != todo_id)
+        assert apply()["idempotent_replay"] is True
+        assert canonical(runtime) == after
+    assert marker.read_text() == "x" if operation == "complete" else not marker.exists()
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("operation", ["complete", "supersede"])
+def test_terminal_missing_provider_keeps_restore_diagnostic(tmp_path, monkeypatch, operation, provider):
+    from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+    from loopx.control_plane.effect_runtime import restart_effect_runtime
+    from loopx.todos import supersede_goal_todo
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider)
+    authority = canonical(runtime)
+    restart_effect_runtime(wait_for_exit=True)
+    backend = runtime / "authority" / f"{provider}-v0"
+    offline = backend.with_name(backend.name + "-offline")
+    backend.rename(offline)
+    before = state.read_bytes()
+    function = complete_goal_todo if operation == "complete" else supersede_goal_todo
+    try:
+        with pytest.raises(LocalCoordinationAuthorityUnavailable) as failure:
+            function(registry_path=registry, goal_id="goal-a", todo_id="todo_absent",
+                     role="agent", agent_id="agent-a")
+        if provider == "file":
+            assert failure.value.code == "local_authority_todo_list_unavailable"
+            assert failure.value.payload["recovery"]["action"] == "restore_canonical_authority"
+            assert failure.value.payload["recovery"]["legacy_markdown_fallback_allowed"] is False
+        else:
+            assert failure.value.code == "local_authority_provider_missing"
+            assert failure.value.payload["source_authority"] == "sqlite_v0"
+            assert failure.value.payload["decision_read_from_provider"] is False
+            assert failure.value.payload["legacy_fallback_used"] is False
+        assert state.read_bytes() == before
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
+        offline.rename(backend)
+    assert canonical(runtime) == authority
