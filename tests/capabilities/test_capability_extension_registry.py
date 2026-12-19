@@ -229,6 +229,32 @@ def test_external_evidence_catalog_preserves_receipt_observation_boundary() -> N
     assert "without claiming provider execution" in receipt_command["purpose"]
 
 
+def test_full_parser_failure_only_qualifies_the_entry_command(monkeypatch):
+    from loopx.capabilities import catalog
+
+    original = build_capability_detail_packet("material-lifecycle")["capability"]
+    assert "entry_command_unavailable_reason" not in original
+    monkeypatch.setattr(catalog, "monolithic_cli_available", lambda: False)
+    state = {"installed": True, "ready": False, "reason": "release_dependency_unavailable"}
+    monkeypatch.setattr(catalog, "inspect_cli_compatibility_distribution", lambda: state)
+
+    listing = build_capability_catalog_packet()
+    records = {item["id"]: item for item in listing["capabilities"]}
+    detail = build_capability_detail_packet("material-lifecycle")
+    for item in (records["material-lifecycle"], detail["capability"]):
+        assert item["entry_command_unavailable_reason"] == state["reason"]
+        assert item["provider_state"] == original["provider_state"]
+        assert item["entry_command"] == original["entry_command"]
+        assert "loopx doctor" in item["next_real_step"]
+        assert item["next_real_step"].endswith(original["next_real_step"])
+    assert "entry_command_unavailable_reason" not in records["performance-diagnosis"]
+    assert state["reason"] in catalog.render_capability_detail_markdown(detail)
+    assert state["reason"] in catalog.render_capability_catalog_markdown(listing)
+
+    state.update(ready=True, reason=None)
+    assert build_capability_detail_packet("material-lifecycle")["capability"] == original
+
+
 def test_material_lifecycle_catalog_exposes_managed_project_skill() -> None:
     capability = build_capability_detail_packet("material-lifecycle")["capability"]
 
