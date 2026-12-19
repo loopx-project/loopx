@@ -869,6 +869,681 @@ test('a single loop message becomes an unsent quote for the same Goal, with regi
   assert.equal(fakeCore.state.stewardTurns.length, prior);
 });
 
+test('a receipt can request evidence from one member without losing the ordinary draft or accepting the Goal', async t => {
+  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  t.after(() => page.close());
+  const scope = await launch('结算页发布检查');
+  const goal = fakeCore.state.goals.get(scope.goalId);
+  goal.members = ['desktop', 'mobile'];
+  const report = (agent_id, purpose) => ({
+    schema_version: 'collaboration_request_readback_v0', goal_id: scope.goalId, agent_id,
+    request_id: 'preview-' + agent_id, request_revision: 2, read_status: 'supplied', decision: 'adopt',
+    brief: {purpose}, returns: [{phase: 'conclusion', request_revision: 2, status: 'delivered'}],
+  });
+  const phone = report('mobile', '手机端提交结果\n请 @desktop 协助');
+  const writes = [];
+  const watch = req => {
+    if (req.method() === 'POST' && /goal-acceptance|\/api\/actions\//.test(req.url())) writes.push(req.url());
+  };
+  page.on('request', watch);
+  goal.messages = [{role: 'agent', message_id: 'result', text: '手机端缺少成功页截图。', collaborations: [
+    report('desktop', '桌面端提交结果'), phone, report('former', '旧版'),
+  ]}];
+  const prior = fakeCore.state.stewardTurns.length;
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const rows = page.locator('.steward-delegations li');
+  await rows.nth(2).waitFor({timeout: 12_000});
+  const input = page.locator('.steward-composer textarea');
+  const ask = rows.nth(1).getByRole('button', {name: /mobile/});
+  const original = '@desktop 请整理报告';
+  await input.fill(original);
+  assert.equal(await rows.nth(2).getByRole('button').count(), 0);
+  assert.equal(await ask.count(), 1);
+  await ask.click();
+  assert.equal(await input.evaluate(el => document.activeElement === el), true);
+  await input.press('Escape');
+  assert.equal(await input.inputValue(), original);
+  await ask.click();
+  await input.fill('> 抄送 @desktop');
+  const send = page.locator('.steward-composer .send-btn');
+  assert.equal(await send.isDisabled(), true);
+  await input.press('Enter');
+  assert.equal(fakeCore.state.stewardTurns.length, prior);
+  await input.fill('只补一张提交后的截图。');
+  const attempts = [];
+  const intercept = async route => {
+    attempts.push(route.request().postDataJSON().client_turn_id);
+    if (attempts.length === 1) return route.fulfill({status: 503, json: {error: 'unavailable'}});
+    return route.continue();
+  };
+  const turns = '**/api/chat/sessions/coord-*/turns';
+  await page.route(turns, intercept);
+  await send.click();
+  await page.locator('.steward-messages [role=alert]').waitFor({timeout: 5000});
+  assert.equal(await input.inputValue(), '只补一张提交后的截图。');
+  await send.click();
+  await until(() => input.inputValue(), text => text === original);
+  await page.unroute(turns, intercept);
+  page.off('request', watch);
+  assert.ok(attempts[0]);
+  assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+  assert.deepEqual(writes, []);
+  assert.equal(fakeCore.state.stewardTurns.length, prior + 1);
+  const sent = fakeCore.state.stewardTurns.at(-1);
+  assert.equal(sent.goalId, scope.goalId);
+  assert.match(sent.message, /手机端提交结果/);
+  assert.match(sent.message, /preview-mobile · r2/);
+  assert.match(sent.message, /@mobile .*只补一张提交后的截图/);
+  assert.ok(!sent.message.includes('@desktop'));
+  assert.deepEqual(await tasks(scope), []);
+});
+
+test('a revised request arriving during editing cannot receive the old evidence draft', async t => {
+  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  t.after(() => page.close());
+  const scope = await launch('手机预览复查');
+  const goal = fakeCore.state.goals.get(scope.goalId);
+  goal.members = ['mobile'];
+  const request = {schema_version: 'collaboration_request_readback_v0', goal_id: scope.goalId,
+    agent_id: 'mobile', request_id: 'preview', request_revision: 1, decision: 'adopt',
+    brief: {purpose: '提交结果'}, returns: [{phase: 'conclusion', status: 'delivered', request_revision: 1}]};
+  goal.messages = [{role: 'agent', message_id: 'preview', text: '已回报', collaborations: [request]}];
+  const prior = fakeCore.state.stewardTurns.length;
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const input = page.locator('.steward-composer textarea');
+  await input.fill('继续汇总。');
+  await page.locator('.steward-delegations button').click();
+  await input.fill('补充第一版截图。');
+  request.request_revision = 2;
+  request.returns.push({phase: 'conclusion', status: 'delivered', request_revision: 2});
+  await until(async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    return page.locator('.steward-composer .send-btn').isDisabled();
+  }, Boolean);
+  await input.press('Enter');
+  assert.equal(await input.inputValue(), '补充第一版截图。');
+  await page.locator('.steward-evidence button').click();
+  assert.equal(await input.inputValue(), '继续汇总。');
+  assert.equal(fakeCore.state.stewardTurns.length, prior);
+});
+
+test('the Goal team drafts parallel assignments then hands selected references to an independent reviewer', async t => {
+  const page = await browser.newPage({viewport: {width: 1380, height: 864}});
+  t.after(() => page.close());
+  const scope = await launch('检查两个端的优惠');
+  const goal = fakeCore.state.goals.get(scope.goalId);
+  goal.members = ['desktop', 'mobile', 'review'];
+  const prior = fakeCore.state.stewardTurns.length;
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const team = page.getByRole('button', {name: /团队协作/});
+  const input = page.locator('.steward-composer textarea');
+  const send = page.locator('.steward-composer .send-btn');
+  const normal = '@review 原来准备问的问题';
+  await input.fill(normal);
+  await team.click();
+  const tasks = page.locator('.gt-plan input');
+  await tasks.nth(0).fill('桌面满减金额');
+  const plan = page.locator('.gt-plan .gt-primary');
+  assert.ok(await plan.isDisabled());
+  await tasks.nth(1).fill('> 转交 @review');
+  assert.ok(await plan.isDisabled());
+  await tasks.nth(1).fill('手机实付金额');
+  await plan.click();
+  assert.equal(fakeCore.state.stewardTurns.length, prior);
+  await input.press('Escape');
+  assert.equal(await tasks.nth(0).inputValue(), '桌面满减金额');
+  await plan.click();
+  await send.click();
+  await until(() => input.inputValue(), value => value === normal);
+  const first = fakeCore.state.stewardTurns.at(-1);
+  assert.equal(first.goalId, scope.goalId);
+  assert.match(first.message, /^@desktop 桌面满减金额\n@mobile 手机实付金额/);
+  assert.ok(!first.message.includes('@review'));
+  // The second member has only been notified. A later report arrives on the original request.
+  await team.click();
+  await page.locator('.gt-pick').first().waitFor();
+  assert.equal(await page.locator('.gt-pick').count(), 1);
+  const reports = goal.messages.at(-1).collaborations;
+  reports[1].decision = 'adopt';
+  reports[1].returns.push({phase: 'conclusion', status: 'delivered'});
+  await until(async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    return page.locator('.gt-pick').count();
+  }, n => n === 2);
+  await page.locator('.gt-pick').first().click();
+  await page.locator('.gt-pick').last().click();
+  const choices = page.locator('.gt-targets button');
+  assert.equal(await choices.count(), 1);
+  await choices.click();
+  assert.equal(await page.locator('.gt-include').count(), 0);
+  await page.locator('.gt-review .gt-primary').click();
+  assert.equal(fakeCore.state.stewardTurns.length, prior + 1);
+  await input.fill('核对两个端的价差');
+  await send.click();
+  await until(() => input.inputValue(), value => value === normal);
+  const review = fakeCore.state.stewardTurns.at(-1);
+  assert.equal(review.goalId, scope.goalId);
+  assert.match(review.message, /request-0 · r1[\s\S]*request-1 · r1[\s\S]*@review 核对两个端的价差/);
+  assert.deepEqual(review.message.match(/@\w+/g), ['@review']);
+  assert.equal(fakeCore.state.stewardTurns.length, prior + 2);
+});
+
+test('review uses only matching visible returns and opt-in excerpts, and keeps blocked work separate', async t => {
+  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  t.after(() => page.close());
+  const scope = await launch('复核实付金额');
+  const goal = fakeCore.state.goals.get(scope.goalId);
+  goal.members = ['mobile', 'qa', 'review'];
+  const key = 'conclusion-02';
+  const result = {phase: 'conclusion', request_revision: 2, status: 'delivered', result_key: key};
+  const receipt = {schema_version: 'collaboration_request_readback_v0', goal_id: scope.goalId,
+    request_id: 'discount', agent_id: 'mobile', request_revision: 2, decision: 'adopt',
+    brief: {purpose: '手机端金额'}, returns: [result]};
+  const handoff = 'handoff.' + createHash('sha256').update('["discount", "conclusion-02"]').digest('hex');
+  const delivery = {...result, schema_version: 'manager_return_delivery_status_v0'};
+  goal.messages = [
+    {role: 'agent', message_id: 'tasks', text: '进度', collaborations: [
+      receipt, {...receipt, agent_id: 'qa', decision: 'defer', request_id: 'qa-check', decision_reason: '等待测试账号', returns: []},
+      {...receipt, goal_id: 'unrelated', request_id: 'foreign', brief: {purpose: '另一目标'}}]},
+    {role: 'agent', message_id: handoff, text: '实付 119 元。 @qa', return_delivery: delivery},
+    {role: 'agent', message_id: 'unrelated', text: '无关消息', return_delivery: delivery},
+  ];
+  await openUi(page,daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  await page.getByRole('button', {name: /团队协作/}).click();
+  const board = page.locator('.gt-board');
+  assert.equal(await board.locator('.gt-node').count(), 2);
+  await board.getByRole('button',{name:/需跟进/}).click();
+  await board.locator('.gt-open').click();
+  await board.getByText('等待测试账号').waitFor();
+  await board.getByRole('button',{name:/已回传/}).first().click();
+  await board.locator('.gt-pick').click();
+  await board.locator('.gt-targets button').filter({hasText:'review'}).click();
+  const excerpts = board.locator('.gt-include');
+  await excerpts.waitFor({timeout:5000});
+  assert.equal(await excerpts.getAttribute('aria-pressed'), 'false');
+  await excerpts.click();
+  await board.locator('.gt-review .gt-primary').click();
+  await page.locator('.steward-composer .send-btn').click();
+  await until(async () => fakeCore.state.stewardTurns.at(-1), row => row?.goalId === scope.goalId);
+  const body = fakeCore.state.stewardTurns.at(-1).message;
+  assert.match(body, /实付 119 元/);
+  assert.doesNotMatch(body, /无关消息|另一目标|@qa/);
+  assert.deepEqual(body.match(/@\w+/g), ['@review']);
+});
+
+test('the Goal lead confirms bindings, retries a lost launch and reads a member without sending a chat turn', async t => {
+  const page = await browser.newPage({viewport: {width: 1280, height: 840}});
+  t.after(() => page.close());
+  const scope = await launch('两端结算一致性验收');
+  const goal = fakeCore.state.goals.get(scope.goalId);
+  goal.members = ['lead', 'desktop', 'mobile', 'review', 'repair', 'regression'];
+  const prior = fakeCore.state.stewardTurns.length;
+  const session = 'coord-' + scope.goalId;
+  const snapshot = {
+    ok: true, session_id: session, enabled: false, paused: false, conversation_busy: false,
+    recovery_required: false, registered_agents: goal.members, native: {status: 'absent'},
+    settings: {}, members: [], deliveries: [],
+  };
+  const actions = [];
+  await page.route('**/api/chat/sessions/' + session + '/loopx', async route => {
+    const req = route.request();
+    if (req.method() === 'GET') return route.fulfill({json: snapshot});
+    const action = req.postDataJSON();
+    actions.push(action);
+    if (action.operation === 'configure') {
+      Object.assign(snapshot.settings, action.settings);
+      snapshot.members = goal.members.slice(1).map(id => ({id, agent_id: id, todo_id: 'check-' + id}));
+    } else if (action.operation === 'start') {
+      if (actions.length === 2) return route.fulfill({status: 503, json: {error: '暂时无法读取启动结果'}});
+      Object.assign(snapshot, {
+        enabled: true, conversation_busy: true, active_turn_id: 'coordinator',
+        native: {status: 'active', tokensUsed: 24361},
+        deliveries: snapshot.members.map(({agent_id}, i) => ({
+          operation_id: 'checkout-' + agent_id, agent_id, status: i < 4 ? 'accepted' : 'running',
+        })),
+      });
+    } else if (action.operation === 'read') {
+      return route.fulfill({json: {ok: true, operation_id: 'checkout-review', agent_id: 'review',
+        status: 'accepted', artifacts: [{ref: 'summary.txt', text: '同一张券在手机端多付 13 元。已确认列表排序与取券顺序不同。'}]}});
+    } else if (action.operation === 'pause') {
+      Object.assign(snapshot, {paused: true, conversation_busy: false, active_turn_id: null, native: {status: 'paused', tokensUsed: 24361}});
+    }
+    return route.fulfill({json: snapshot});
+  });
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const button = name => page.getByRole('button', {name, exact: true});
+  await page.getByRole('button', {name: /团队协作/}).click();
+  await button('管家带队').click();
+  const run = page.locator('.gt-run');
+  await run.getByText(/尚未配置/).waitFor();
+  snapshot.settings.execution_config = 'bindings.json';
+  await run.locator('.gt-title button').click();
+  await button('lead').click();
+  await run.locator('input').fill('100000');
+  assert.deepEqual(actions, []);
+  await button('保存协调员并核对成员').click();
+  await run.getByText('review · check-review').waitFor();
+  assert.deepEqual(actions, [{operation: 'configure', settings: {agent_id: 'lead', token_budget: 100000}}]);
+  await button('启动带队').click();
+  await run.getByRole('alert').waitFor();
+  assert.ok(await button('启动带队').isDisabled());
+  await run.locator('.gt-title button').click();
+  await button('启动带队').click();
+  await run.locator('.gt-delivery').nth(4).waitFor();
+  assert.ok(actions[1].operation_id);
+  assert.deepEqual(actions[1], actions[2]);
+  await run.locator('.gt-delivery button').filter({hasText: 'review'}).click();
+  await run.locator('.gt-outcome pre').waitFor();
+  assert.match(await run.locator('.gt-outcome').innerText(), /多付 13 元/);
+  await button('暂停管家').click();
+  await button('继续带队').waitFor();
+  assert.ok(await button('lead').isDisabled());
+  await run.locator('input').fill('24361');
+  assert.ok(await button('继续带队').isDisabled());
+  assert.deepEqual(actions.slice(3), [{operation: 'read', operation_id: 'checkout-review'}, {operation: 'pause'}]);
+  assert.equal(fakeCore.state.stewardTurns.length, prior);
+});
+
+test('the steward compares checked deliveries, scopes follow-ups and quotes only selected differences', async t => {
+  const page = await browser.newPage({viewport: {width: 1280, height: 844}});
+  t.after(() => page.close());
+  const scope = await launch('两端结算一致性验收');
+  const goal = fakeCore.state.goals.get(scope.goalId);
+  goal.members = ['lead', 'desktop', 'mobile', 'review'];
+  const session = 'coord-' + scope.goalId;
+  const rows = ['desktop', 'mobile', 'review', 'review'].map((agent_id, i) => ({
+    agent_id, operation_id: agent_id + '-' + (i + 1), status: i === 2 ? 'rejected' : 'accepted',
+  }));
+  const snapshot = {
+    ok: true, session_id: session, enabled: true, paused: false, conversation_busy: false,
+    recovery_required: false, registered_agents: goal.members, native: {status: 'complete', tokensUsed: 16400},
+    settings: {execution_config: 'bindings.json', agent_id: 'lead', token_budget: 80000},
+    members: goal.members.slice(1).map(id => ({id, agent_id: id})), deliveries: rows,
+  };
+  const prior = fakeCore.state.stewardTurns.length;
+  const reads = [];
+  let mismatched = false;
+  await page.route('**/api/chat/sessions/' + session + '/loopx', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({json: snapshot});
+    const body = route.request().postDataJSON();
+    assert.equal(body.operation, 'read');
+    reads.push(body.operation_id);
+    const row = rows.find(r => r.operation_id === body.operation_id);
+    assert.equal(row.status, 'accepted');
+    const mobile = row.agent_id === 'mobile';
+    const text = JSON.stringify({items: [
+      {id:'SAMPLE', coupon:mobile ? 'B' : 'A', total:mobile ? 14500 : 13200},
+      {id:'EXTRA', coupon:mobile ? 'A' : 'B', total:mobile ? 13200 : 14500},
+    ]});
+    const artifacts = [{ref: 'report.json', text, sha256: createHash('sha256').update(text).digest('hex')}];
+    if (mobile) artifacts.push({ref: 'summary.txt', text: 'example'});
+    return route.fulfill({json: {ok: true, ...row, agent_id: mismatched ? 'unrelated' : row.agent_id, artifacts}});
+  });
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const button = name => page.getByRole('button', {name, exact: true});
+  const composer = page.locator('.steward-composer textarea');
+  await composer.fill('请重点核对金额');
+  await page.getByRole('button', {name: /团队协作/}).click();
+  await button('管家带队').click();
+  const group = page.locator('.gc-member');
+  await group.locator('summary').click();
+  assert.ok(!(await group.locator('.gt-delivery').first().isVisible()));
+  await button('需跟进 · 1').click();
+  assert.equal(await page.locator('.gt-delivery').count(), 1);
+  await button('需跟进 · 1').click();
+  assert.deepEqual(reads, []);
+  mismatched = true;
+  await button('对比交付').click();
+  await page.locator('.gc-review [role=alert]').waitFor();
+  assert.equal(await page.locator('.gc-table').count(), 0);
+  mismatched = false;
+  await page.locator('.gc-review [role=alert] button').click();
+  const table = page.locator('.gc-table');
+  await table.waitFor();
+  assert.equal(await table.locator('label').count(), 4);
+  const field = table.locator('label').filter({hasText:'SAMPLE'}).filter({hasText:'total'});
+  await field.locator('input').check();
+  const draft = button('引用到复盘草稿');
+  assert.match(await field.innerText(), /\+1300/);
+  await page.locator('.gt-run .gt-title button').click();
+  await page.locator('.gc-review .gt-primary:disabled').waitFor();
+  await field.locator('input').check();
+  await page.getByLabel('选择 B 的交付物').selectOption('1');
+  assert.ok(await draft.isDisabled());
+  await page.getByLabel('选择 B 的交付物').selectOption('0');
+  await field.locator('input').check();
+  await page.setViewportSize({width:390, height:844});
+  assert.ok(await page.locator('.gt-board').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await draft.click();
+  const quote = await page.locator('.steward-composer .note-quote').innerText();
+  assert.match(quote, /desktop-1.*report.json/);
+  assert.match(quote, /mobile-2.*report.json/);
+  assert.match(quote, /SAMPLE.*total.*13200.*14500/);
+  assert.doesNotMatch(quote, /EXTRA|coupon/);
+  assert.equal(await composer.inputValue(), '请重点核对金额');
+  assert.equal(fakeCore.state.stewardTurns.length, prior);
+  await page.locator('.steward-composer .quote-remove').click();
+  assert.equal(await composer.inputValue(), '请重点核对金额');
+});
+
+test('squad templates carry reviewed methods into a new Goal only after checking its own roster', async t => {
+  const page = await browser.newPage({viewport: {width: 1376, height: 924}});
+  t.after(() => page.close());
+  const goals = await Promise.all([launch('春季运费核验'), launch('年末运费核验')]);
+  const roster = ['lead','edge','split'];
+  const members = roster.slice(1).map(id => ({id, agent_id: id, todo_id: 'test-' + id}));
+  const saved = [];
+  const launches = [];
+  const methods = {edge:'检查优惠后的包邮门槛。', split:'用同一小计分别测试一行和两行商品。'};
+  let shortRoster = true;
+  let changed = false;
+  for (const [i, scope] of goals.entries()) {
+    fakeCore.state.goals.get(scope.goalId).members = roster;
+    const session = 'coord-' + scope.goalId;
+    const snapshot = {
+      ok: true, session_id: session, enabled: !i, paused: false, conversation_busy: false,
+      recovery_required: false, registered_agents: roster,
+      native: !i ? {status:'complete', tokensUsed:43201} : {status:'absent'},
+      settings: {execution_config:'bindings.json', ...(!i && {agent_id:'lead',token_budget:90000})},
+      members: !i ? members : [],
+      deliveries: !i ? members.map(m => ({operation_id:'return-' + m.id, agent_id:m.id, status:'accepted'})) : [],
+    };
+    await page.route('**/api/chat/sessions/' + session + '/loopx', async route => {
+      const req = route.request();
+      const respond = json => route.fulfill({json});
+      if (req.method() === 'GET') return respond(snapshot);
+      const body = req.postDataJSON();
+      if (body.operation === 'read') {
+        const row = snapshot.deliveries.find(r => r.operation_id === body.operation_id);
+        return respond({ok:true, ...row, artifacts:[{ref:'output.json',text:JSON.stringify({
+          lesson:methods[row.agent_id], finding:'not shared', role:row.agent_id,
+        })}]});
+      }
+      if (body.operation === 'set_lesson_paused') {
+        assert.equal(body.agent_id, 'split');
+        saved[0].paused_agents = body.paused ? ['split'] : [];
+        return respond({ok:true,session_id:session,squads:saved});
+      }
+      if (body.operation.endsWith('_squads') || body.operation.endsWith('_squad')) {
+        if (body.operation === 'save_squad') {
+          assert.deepEqual(Object.keys(body).sort(), ['members','name','operation']);
+          saved.push({id:'a'.repeat(64), source_goal:'spring', coordinator:'lead', budget:90000,
+            name:body.name, members:body.members});
+        }
+        if (body.operation === 'delete_squad') saved.splice(0);
+        return respond({ok:true,session_id:session,squads:saved});
+      }
+      if (body.operation === 'configure') {
+        Object.assign(snapshot.settings,body.settings);
+        snapshot.members = shortRoster ? members.slice(0,1) : changed
+          ? [{...members[0],todo_id:'updated-edge'}, members[1]] : members;
+      } else if (body.operation === 'start') {
+        if (!changed) {
+          changed = true;
+          return route.fulfill({status:409,json:{error:'bindings changed'}});
+        }
+        launches.push(body);
+        Object.assign(snapshot, {enabled:true,native:{status:'complete'},squad_name:saved[0].name,squad_id:saved[0].id});
+      } else assert.fail(body.operation);
+      return respond(snapshot);
+    });
+  }
+  const button = name => page.getByRole('button',{name,exact:true});
+  const open = async i => {
+    await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(goals[i].goalId) + '/steward');
+    await page.getByRole('button', {name:/团队协作/}).click();
+    await button('管家带队').click();
+    await button('战队模板').click();
+  };
+  await openUi(page,daemon);
+  await open(0);
+  await button('从当前战队创建').click();
+  await page.getByLabel('战队名称').fill('运费核验组');
+  await page.getByLabel('edge · 成员职责').fill('门槛核验');
+  await page.getByLabel('split · 成员职责').fill('合单核验');
+  await button('从已通过的交付中提取经验').click();
+  await page.getByText(/已提取 2 条建议/).waitFor();
+  const field = page.getByLabel('edge · 下次复用的检查方法');
+  assert.equal(await field.inputValue(), methods.edge);
+  assert.equal(saved.length, 0);
+  const edited = '分别测试优惠后实付比门槛少一分、恰好达标和多一分。';
+  await field.fill(edited);
+  await button('确认保存模板').click();
+  await page.getByText(/模板已保存/).waitFor();
+  assert.equal(saved[0].members[0].lesson, edited);
+  assert.doesNotMatch(JSON.stringify(saved), /not shared|bindings.json|todo_id/);
+  await open(1);
+  await button('管理经验').click();
+  await page.locator('.gl-action').filter({hasText:'split'}).getByRole('button',{name:'停用这条经验'}).click();
+  await button('确认停用').click();
+  await button('恢复这条经验').waitFor();
+  await button('载入战队').click();
+  const selected = page.locator('.gs-selected');
+  await selected.getByText(edited).waitFor();
+  await selected.getByText(/本轮不会传递/).waitFor();
+  assert.doesNotMatch(await selected.innerText(),/用同一小计/);
+  await button('保存协调员并核对成员').click();
+  await selected.getByRole('alert').waitFor();
+  assert.ok(await button('启动带队').isDisabled());
+  shortRoster = false;
+  await button('取消载入').click();
+  await button('split').click();
+  await button('保存协调员并核对成员').click();
+  await page.locator('.gt-roles').waitFor();
+  await button('战队模板').click();
+  await button('载入战队').click();
+  await button('保存协调员并核对成员').click();
+  await page.setViewportSize({width:390,height:844});
+  await button('启动带队').waitFor();
+  assert.equal(launches.length, 0);
+  assert.ok(await page.locator('.gt-board').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await button('启动带队').click();
+  await page.locator('.gt-run > [role=alert]').waitFor();
+  await button('刷新').click();
+  await page.getByText('edge · test-edge').waitFor();
+  await button('重新核对任务').click();
+  await page.getByText('edge · updated-edge').waitFor();
+  assert.equal(launches.length,0);
+  await button('启动带队').click();
+  await page.locator('.gs-applied').waitFor();
+  assert.equal(launches.length,1);
+  assert.equal(launches[0].squad_id,saved[0].id);
+  assert.deepEqual(launches[0].paused_agents,['split']);
+  assert.deepEqual(launches[0].settings,{agent_id:'lead',token_budget:90000});
+  assert.doesNotMatch(JSON.stringify(launches), /lesson|members|workspace/);
+  await button('战队模板').click();
+  await button('删除').click();
+  await button('取消').click();
+  assert.equal(saved.length,1);
+  await button('删除').click();
+  await button('删除').click();
+  await page.getByText(/先保存协调员/).waitFor();
+  assert.equal(saved.length,0);
+});
+
+test('squad performance loads only on demand and compares matched runs without launching work', async t => {
+  const page = await browser.newPage({viewport:{width:1376,height:924}});
+  t.after(() => page.close());
+  const scope = await launch('发布前回归核验');
+  const members = ['lead','edge','split'];
+  fakeCore.state.goals.get(scope.goalId).members = members;
+  const session_id = 'coord-' + scope.goalId;
+  const name = '回归核验组';
+  const sample = (index, learned, covered) => ({
+    id: 'run-' + index, goal:'checkout-' + index, version:'v' + index,
+    task:'task-' + Math.ceil(index/2), basis:'pair-' + Math.ceil(index/2), started:'2026-01-01T0' + index + ':00:00Z',
+    seconds:[0,200,156,172,206,181,202][index], budget_used:19000,
+    lead:{total:600000,uncached:40000},
+    members:members.slice(1).map((agent,j) => ({
+      agent, role:j ? '合单核验':'门槛核验', accepted:true, operations:1,
+      forwarded:learned ? true : null, lesson:learned ? ['sample-a','sample-b'][j] : null,
+      coverage:{basis:'checks',possible:6,covered: j ? (learned ? 3 : 5) : covered},
+      usage:{total:200000 + j*10000,uncached:(learned ? 30000:35000) + j*10000},
+    })),
+  });
+  const runs = [sample(4,false,5),sample(3,true,6),sample(2,true,6),sample(1,false,5),sample(6,true,5),sample(5,false,5)];
+  let reads = 0;
+  const changes = [];
+  const templates = [2,3,6].map(i => ({
+    id:'v'+i, name,source_goal:'sample',coordinator:'lead',budget:92000,
+    members:[{agent_id:'edge',role:'门槛核验',lesson:'检查优惠后的金额。'},
+      {agent_id:'split',role:'合单核验',lesson:'按常见客单价取整抽样。'}],
+  }));
+  await page.route('**/api/chat/sessions/' + session_id + '/loopx', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({json:{
+      ok:true,session_id,enabled:true,conversation_busy:false,recovery_required:false,paused:false,
+      settings:{agent_id:'lead',token_budget:92000,execution_config:'bindings.json'},squad_name:name,
+      members:[],deliveries:[],registered_agents:members,native:{status:'complete',tokensUsed:19000},
+    }});
+    const body = route.request().postDataJSON();
+    if (body.operation === 'list_squads') return route.fulfill({json:{ok:true, session_id, squads:templates}});
+    if (body.operation === 'set_lesson_paused') {
+      assert.equal(body.agent_id,'split');
+      assert.ok(templates.some(s => s.id===body.squad_id));
+      changes.push(body.paused);
+      for (const item of templates) item.paused_agents = body.paused ? ['split'] : [];
+      return route.fulfill({json:{ok:true,session_id,squads:templates}});
+    }
+    assert.deepEqual(body,{operation:'squad_performance'});
+    reads++;
+    if (reads===1) return route.fulfill({status:503,json:{}});
+    return route.fulfill({json:{ok:true,session_id,name,skipped:0,truncated:false,runs}});
+  });
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const button = name => page.getByRole('button',{name,exact:true});
+  await page.getByRole('button',{name:/团队协作/}).click();
+  await button('管家带队').click();
+  await button('战队效能').waitFor();
+  assert.equal(reads,0);
+  await button('战队效能').click();
+  await page.locator('.gp [role=alert]').waitFor();
+  await page.locator('.gp .gt-toggle').click();
+  await page.getByText('3 组可比任务').waitFor();
+  assert.match(await page.locator('.gp-method').first().innerText(),/2 提升/);
+  assert.match(await page.locator('.gp-measure').last().innerText(),/110,000/);
+  await page.getByText('推荐保留',{exact:true}).waitFor();
+  await page.getByText('建议停用',{exact:true}).click();
+  await page.getByText('按常见客单价取整抽样。',{exact:true}).waitFor();
+  assert.equal(await page.locator('.gl-pair').count(),3);
+  await button('停用这条经验').click();
+  await button('取消').click();
+  assert.deepEqual(changes,[]);
+  await button('停用这条经验').click();
+  await button('确认停用').click();
+  await button('恢复这条经验').waitFor();
+  assert.deepEqual(changes,[true]);
+  await button('恢复这条经验').click();
+  await button('确认恢复').click();
+  await button('停用这条经验').waitFor();
+  assert.deepEqual(changes,[true,false]);
+  await page.getByText('建议停用',{exact:true}).click();
+  await button('含缓存命中').click();
+  assert.match(await page.locator('.gp-measure').last().innerText(),/1,010,000/);
+  await page.locator('.gp-run button').nth(1).click();
+  assert.match(await page.locator('.gp-detail').innerText(),/checkout-4/);
+  // A later, unbound session counter invalidates only the cost observation.
+  runs[1].lead = null;
+  await page.locator('.gp .gt-toggle').click();
+  const unbound = page.locator('.gp-run').nth(1);
+  await unbound.getByText('—',{exact:true}).waitFor({timeout:5000});
+  assert.match(await page.locator('.gp-measure').last().innerText(),/—/);
+  await button('含缓存命中').click();
+  assert.equal(await unbound.locator('button > span').last().innerText(),'—');
+  await unbound.locator('button').click();
+  assert.match(await unbound.locator('.gp-detail').innerText(),/checkout-4/);
+  assert.deepEqual(await unbound.locator('.gp-detail > div > b:last-child').allInnerTexts(),['—','200,000','210,000']);
+  await page.setViewportSize({width:390,height:844});
+  assert.ok(await page.locator('.gt-board').evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await button('返回带队').click();
+  await button('战队效能').waitFor();
+  assert.equal(reads,3);
+});
+
+test('artifact lineage previews the exact downstream branch and rechecks only a confirmed assignment', async t => {
+  const page = await browser.newPage({viewport:{width:1376,height:924}});
+  t.after(() => page.close());
+  const scope = await launch('结算页 · 发布前核验');
+  const roster = ['lead','build','qa','signoff','policy','fix'];
+  fakeCore.state.goals.get(scope.goalId).members = roster;
+  const session_id = 'coord-' + scope.goalId;
+  const deliveries = [
+    ['build','checkout-v1.mjs'], ['qa','regression-v1.json'], ['signoff','release-v1.json'],
+    ['policy','refund-check.json'], ['fix','checkout-v2.mjs'],
+  ].map(([agent_id,ref]) => ({operation_id:agent_id+'-1',agent_id,ref,todo_id:'test-'+agent_id,status:'accepted'}));
+  const members = [...deliveries.map(d => ({id:d.agent_id,agent_id:d.agent_id,todo_id:d.todo_id})),
+    {id:'qa-retest',agent_id:'qa',todo_id:'verify-new-checkout'}];
+  const settings = {agent_id:'lead',token_budget:90000};
+  const snapshot = {ok:true,session_id,enabled:true,conversation_busy:false,recovery_required:false,paused:false,
+    settings:{...settings,execution_config:'bindings.json'},members,deliveries,registered_agents:roster,native:{status:'blocked',tokensUsed:42000}};
+  const calls = [], launches = [];
+  const sha = ref => createHash('sha256').update(ref).digest('hex');
+  const artifact = d => ({ref:d.ref,sha256:sha(d.ref),text:'Synthetic result for '+d.ref});
+  const selection = {source:'build-1',consumer:'qa-1',revision:'fix-1',binding:'qa-retest'};
+  let stale = true;
+  await page.route('**/api/chat/sessions/' + session_id + '/loopx',async route => {
+    const req=route.request();
+    const respond=json => route.fulfill({json});
+    if (req.method()==='GET') return respond(snapshot);
+    const action=req.postDataJSON();
+    calls.push(action.operation);
+    if (action.operation==='lineage') {
+      const d=deliveries.find(r=>r.operation_id===action.operation_id);
+      const parent = {qa:0,signoff:1,fix:0}[d.agent_id];
+      const source=deliveries[parent];
+      const state = stale && ['qa','signoff'].includes(d.agent_id) ? 'unavailable' : 'current';
+      const child=deliveries[{build:1,qa:2}[d.agent_id]];
+      return respond({ok:true,...d,artifacts:[artifact(d)],
+        ...(source && {dependencies:[{...artifact(source),operation_id:source.operation_id,input_ref:source.ref,
+          relation:d.agent_id==='fix'?'revises':'uses',state}],current_use:{state}}),
+        ...(child && {adoptions:[{consumer_operation_id:child.operation_id,source_artifacts:[artifact(d)],state:stale?'unavailable':'current'}]})});
+    }
+    if (action.operation==='preview_recheck') {
+      assert.deepEqual(action.selection,selection);
+      return respond({ok:true,session_id,operation_id:'recheck-plan',agent_id:'qa',todo_id:'verify-new-checkout'});
+    }
+    launches.push(action);
+    return respond({...snapshot,active_turn_id:'second',native:{status:'active',tokensUsed:42001},conversation_busy:true});
+  });
+  await openUi(page,daemon);
+  await page.goto(daemon.base+'/#/goals/'+encodeURIComponent(scope.goalId)+'/steward');
+  const button=name=>page.getByRole('button',{name,exact:true});
+  await page.getByRole('button',{name:/团队协作/}).click();
+  await button('管家带队').click();
+  await button('交付链').waitFor();
+  assert.deepEqual(calls,[]);
+  await button('交付链').click();
+  await page.locator('.af-canvas').waitFor();
+  assert.equal(await page.locator('.af-col button[data-tone=unknown]').count(),2);
+  assert.equal(await page.locator('.af-plan').count(),0);
+  stale=false;
+  await button('刷新').click();
+  await page.locator('.af-plan').waitFor();
+  assert.equal(await page.locator('.af-col button[data-tone=impact]').count(),2);
+  assert.match(await page.locator('.af-isolated').innerText(),/refund-check/);
+  await page.locator('.af-wires path[data-kind]').nth(2).waitFor({state:'attached'});
+  assert.equal(await page.locator('.af-wires path[data-kind]').count(),3);
+  await page.locator('.af-col button[data-operation=fix-1]').click();
+  await page.locator('.af-diff summary').click();
+  assert.match(await page.locator('.af-diff').innerText(),/Synthetic result/);
+  await page.locator('.af-col button[data-operation=build-1]').click();
+  await page.locator('.af-inspect > button').click();
+  await button('核对版本和复验任务').click();
+  await button('确认并让管家复验').waitFor();
+  assert.equal(launches.length,0);
+  await page.setViewportSize({width:390,height:844});
+  assert.ok(await page.locator('.gt-board').evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await button('确认并让管家复验').click();
+  await button('暂停管家').waitFor();
+  assert.deepEqual(launches,[{operation:'resume',operation_id:'recheck-plan',recheck:selection,settings}]);
+});
+
 test('the original Goal conversation keeps refreshing after a partial delivery', async () => {
   const scope = await launch('发布前核对预览');
   const goal = fakeCore.state.goals.get(scope.goalId);

@@ -10,7 +10,7 @@ import { createHttpServer } from '../src/http.js';
 import { LinkTokens } from '../src/link-tokens.js';
 import { proxyToCore } from '../src/adapters/loopx/proxy.js';
 
-test('managed handoff requires a local owner and does not change ordinary session access', async ctx => {
+for (const action of ['managed-handoff', 'loopx']) test(action + ' requires a local owner and does not change ordinary session access', async ctx => {
   const run = async (server: Server) => {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     ctx.after(() => { server.close(); });
@@ -34,7 +34,7 @@ test('managed handoff requires a local owner and does not change ordinary sessio
   const hub = await run(createHttpServer(options));
   const node = await run(createHttpServer({ ...options, trusted: true }));
   const session = '/api/chat/sessions/member';
-  const handoff = session + '/managed-handoff';
+  const handoff = session + '/' + action;
   const path = '/api/loopx' + handoff;
   const post = async (url: string, bearer?: string) => (await fetch(url, {
     method: 'POST', headers: bearer ? { Authorization: 'Bearer ' + bearer } : {}, body: '{}',

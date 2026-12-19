@@ -1588,7 +1588,10 @@ class Delegations:
                 self._clear_delegation_bootstrap(row, binding)
         try:
             result = row["turn_result"]
-            needs_settlement = result.get("status") != "committed" or result.get("result_kind") != "validated_progress"
+            completed = delegation_validation.committed_todo_completion(self, row, binding)
+            needs_settlement = not completed and (
+                result.get("status") != "committed" or result.get("result_kind") != "validated_progress"
+            )
             if needs_settlement and delegation_validation.validated_turn_journal(self, row, binding) is None:
                 row["error"] = _result_error(
                     result, "delegation Turn rejected; inspect the original Turn before retrying",
@@ -1629,7 +1632,10 @@ class Delegations:
             with exclusive_file_lock(self._dispatch_lock(path)), source_guard:
                 self._raise_if_stop_requested(path)
                 self._bound(row, require_active=True, policy_locked=source_request_id is not None)
-                self._complete_delegated_todo(row, binding)
+                # A validated completion already wrote the exact Todo. Still
+                # recheck adoption, authority, dependencies and the artifacts.
+                if not completed:
+                    self._complete_delegated_todo(row, binding)
                 if needs_settlement:
                     self._settle_committed_turn(
                         path, row, binding, execution, already_locked=True,

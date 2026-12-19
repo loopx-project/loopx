@@ -1,3 +1,5 @@
+import { isArtifact, relationships, type Recheck } from './artifact-flow';
+import { isSquadReport } from './squad-performance';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { loopxApiPath } from './host-url';
 
@@ -17,6 +19,7 @@ export interface ChatImage {
 export interface ManagerMessage {
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
+  returnedResult?: { key: string; revision: number };
   images?: ChatImage[];
   id: string;
   role: 'user' | 'agent' | 'error';
@@ -35,6 +38,11 @@ export interface ManagerDelegation {
   readStatus: string;
   decision: string;
   returnStatus: string | null;
+  /** Only the current, final return can anchor a new evidence question. */
+  returnedRevision?: number;
+  resultKey?: string;
+  decisionReason?: string;
+  unavailable?: boolean;
   hasRemainingWork?: boolean;
   requestRevision?: number;
   requestCancelled?: boolean;
@@ -65,6 +73,13 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       && (row.request_revision === undefined
         ? reply.request_revision === undefined || reply.request_revision === 1
         : reply.request_revision === row.request_revision && Number.isInteger(row.request_revision))).at(-1);
+    const effectiveRevision = row.request_revision === undefined ? 1 : revision;
+    const route = objectRow(row.control_route);
+    const unavailable = row.control_route != null && (route.available !== true || route.goal_id !== row.goal_id
+      || route.agent_id !== row.agent_id || route.request_id !== row.request_id);
+    const open = row.request_control == null || (control.request_id === row.request_id
+      && control.revision === effectiveRevision && control.control_state === 'open');
+    const resultKey = conclusion?.result_key === undefined ? 'conclusion' : conclusion.result_key;
     out.set(row.request_id, {
       requestId: row.request_id, goalId: row.goal_id, agentId: row.agent_id,
       purpose: typeof purpose === 'string' ? purpose : '',
@@ -76,6 +91,12 @@ function readDelegations(message: Record<string, unknown>, goalId?: string): Man
       ...(conclusion?.status === 'admitted' || conclusion?.status === 'retry_pending'
         || conclusion?.status === 'verification_required' ? { awaitingReconciliation: true } : {}),
       ...(conclusion?.has_remaining_work === true && !conclusion.error ? { hasRemainingWork: true } : {}),
+      ...(typeof row.decision_reason === 'string' && row.decision_reason && {decisionReason: row.decision_reason}),
+      ...(!cancelled && (!open || unavailable) && {unavailable:true}),
+      ...(open && !unavailable && effectiveRevision !== undefined
+        && typeof resultKey === 'string' && resultKey.length > 0
+        && conclusion?.status === 'delivered' && !conclusion.error && !conclusion.has_remaining_work
+        ? {returnedRevision: effectiveRevision, resultKey} : {}),
       returnStatus: conclusion && !conclusion.error && typeof conclusion.status === 'string'
         ? conclusion.status : conclusion ? 'unavailable' : null,
     });
@@ -615,7 +636,7 @@ function reconcileDelegationControls(
       if (!control || !newerControl(control, item)) return item;
       // Cancellation does not settle a return that was already in flight.
       return control.requestRevision === (item.requestRevision ?? 1)
-        ? { ...item, requestCancelled: true }
+        ? { ...item, requestCancelled: true, returnedRevision: undefined, resultKey: undefined }
         : control;
     });
     return { ...message, delegations };
@@ -986,11 +1007,18 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
     const delivery = objectRow(record.return_delivery);
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
+    const revision = delivery.request_revision === undefined ? 1 : delivery.request_revision;
+    const key = delivery.result_key === undefined ? 'conclusion' : delivery.result_key;
+    const returnedResult = role === 'agent' && delivery.schema_version === 'manager_return_delivery_status_v0'
+      && delivery.phase === 'conclusion' && delivery.status === 'delivered' && !delivery.error
+      && typeof key === 'string' && typeof revision === 'number' && Number.isSafeInteger(revision)
+      ? {key, revision} : undefined;
     if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
       ...(delegations.length ? {delegations} : {}),
+      ...(returnedResult && {returnedResult}),
       ...(images.length ? { images } : {}),
       ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
@@ -1207,4 +1235,121 @@ export function parseSseFrame(frame: string): ManagerEvent | null {
     ...(createdAt ? { createdAt } : {}),
     ...(stepOutcomes ? { stepOutcomes } : {}),
   };
+}
+
+/** Chat execution belongs to the original local Codex Goal session. The browser
+ * selects a registered requester, never worker commands or a workspace. */
+export interface LeadMode {
+  squadName?: string;
+  squadId?: string;
+  enabled: boolean;
+  paused: boolean;
+  busy: boolean;
+  executing: boolean;
+  configured: boolean;
+  coordinator: string | null;
+  budget: number | null;
+  used: number;
+  status: string;
+  agents: string[];
+  members: {id: string; agent_id: string; todo_id?: string | null}[];
+  deliveries: {operation_id: string; agent_id: string; status: string; todo_id?: string | null}[];
+  recovery: boolean;
+}
+export type LeadAction =
+  | {operation: 'configure'; settings: {agent_id: string; token_budget: number}}
+  | {operation: 'start' | 'resume'; operation_id: string; recheck?: Recheck; squad_id?: string; paused_agents?: string[]; settings: {agent_id: string; token_budget: number}}
+  | {operation: 'pause'};
+
+export function parseLeadMode(raw: unknown, session: string): LeadMode {
+  const data = objectRow(raw);
+  const settings = objectRow(data.settings);
+  const native = objectRow(data.native);
+  const invalid = () => new ManagerError(502, 'invalid_lead_mode', 'Invalid Goal session readback');
+  if (data.ok !== true || data.session_id !== session || typeof data.enabled !== 'boolean'
+    || typeof data.paused !== 'boolean' || typeof data.conversation_busy !== 'boolean'
+    || typeof data.recovery_required !== 'boolean' || typeof native.status !== 'string'
+    || !['absent', 'active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'].includes(native.status)
+    || (native.tokensUsed != null && (!Number.isSafeInteger(native.tokensUsed) || Number(native.tokensUsed) < 0))
+    || (data.active_turn_id != null && typeof data.active_turn_id !== 'string')
+    || !Array.isArray(data.registered_agents) || !data.registered_agents.every(id => typeof id === 'string' && id)
+    || !Array.isArray(data.members) || !data.members.every(m => m && typeof m.id === 'string' && typeof m.agent_id === 'string'
+      && (m.todo_id == null || typeof m.todo_id === 'string'))
+    || !Array.isArray(data.deliveries) || !data.deliveries.every(d => d && typeof d.operation_id === 'string'
+      && typeof d.agent_id === 'string' && typeof d.status === 'string')) throw invalid();
+  return {
+    enabled: data.enabled, paused: data.paused, busy: data.conversation_busy, recovery: data.recovery_required,
+    executing: !!data.active_turn_id,
+    squadId: typeof data.squad_id === 'string' ? data.squad_id : undefined,
+    squadName: typeof data.squad_name === 'string' ? data.squad_name : undefined,
+    configured: typeof settings.execution_config === 'string' && !!settings.execution_config,
+    coordinator: typeof settings.agent_id === 'string' ? settings.agent_id : null,
+    budget: typeof settings.token_budget === 'number' ? settings.token_budget : null,
+    used: typeof native.tokensUsed === 'number' ? native.tokensUsed : 0,
+    agents: data.registered_agents, members: data.members, deliveries: data.deliveries, status: native.status,
+  };
+}
+
+export async function goalLeadMode(token: string | undefined, session: string, signal: AbortSignal, action?: LeadAction) {
+  const raw = await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    action ? {method:'POST', body:JSON.stringify(action), signal} : {signal}, null);
+  return parseLeadMode(raw, session);
+}
+
+export async function readLeadResult(token: string | undefined, session: string, operation: string, agent: string, signal: AbortSignal, lineage = false) {
+  const result = objectRow(await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    {method:'POST',signal,body:JSON.stringify({operation:lineage ? 'lineage' : 'read',operation_id:operation})}, null));
+  if (result.ok !== true || result.operation_id !== operation || result.agent_id !== agent || typeof result.status !== 'string') {
+    throw new ManagerError(502, 'invalid_operation', 'Invalid delegation readback');
+  }
+  const artifacts = result.status === 'accepted' && Array.isArray(result.artifacts)
+    ? result.artifacts.flatMap(item => typeof item?.ref === 'string' && typeof item.text === 'string'
+      ? [{ref:item.ref as string, text:item.text as string,
+          sha256: typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256) ? item.sha256 : undefined}] : []) : [];
+  const historical = lineage && result.status === 'unavailable' && Array.isArray(result.historical)
+    ? result.historical.filter(isArtifact) : undefined;
+  return {...(historical && {historical}), artifacts, ...relationships(result), failedCheck: !!result.task_failure, status:result.status,error:typeof result.error === 'string' ? result.error : null};
+}
+
+export interface SquadMember {agent_id: string; role: string; lesson: string}
+export interface Squad {
+  paused_agents?: string[];
+  id: string; name: string; coordinator: string; source_goal: string; budget: number; members: SquadMember[];
+}
+type SquadAction = {operation: 'list_squads'} | {operation: 'delete_squad'; squad_id: string}
+  | {operation: 'set_lesson_paused'; squad_id: string; agent_id: string; paused: boolean}
+  | {operation: 'save_squad'; name: string; members: SquadMember[]};
+
+export async function squadLibrary(token: string | undefined, session: string, action: SquadAction, signal: AbortSignal): Promise<Squad[]> {
+  const data = objectRow(await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    {method:'POST', signal, body:JSON.stringify(action)}, null));
+  if (data.ok !== true || data.session_id !== session || !Array.isArray(data.squads) ||
+    !data.squads.every(s => s && typeof s.id === 'string' && typeof s.name === 'string'
+      && typeof s.coordinator === 'string' && typeof s.source_goal === 'string' && Number.isSafeInteger(s.budget)
+      && Array.isArray(s.members)
+      && (s.paused_agents === undefined || (Array.isArray(s.paused_agents) &&
+        s.paused_agents.every((id: unknown) => typeof id === 'string' && s.members.some((m: SquadMember) => m?.agent_id === id && m.lesson))))
+      && s.members.every((m: SquadMember) => m && typeof m.agent_id === 'string'
+        && typeof m.role === 'string' && typeof m.lesson === 'string'))) {
+    throw new ManagerError(502, 'invalid_squads', 'Invalid squad library');
+  }
+  return data.squads;
+}
+
+export async function squadPerformance(token: string | undefined, session: string, name: string, signal: AbortSignal) {
+  const data = await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    {method: 'POST', signal, body: JSON.stringify({operation:'squad_performance'})}, null);
+  if (!isSquadReport(data, session, name)) throw new ManagerError(502, 'invalid_report', 'Invalid squad performance report');
+  return data;
+}
+
+export async function previewRecheck(token:string|undefined, session:string, selection:Recheck,
+  target: LeadMode['members'][number], signal:AbortSignal) {
+  const data = objectRow(await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    {method:'POST',signal,body:JSON.stringify({operation:'preview_recheck',selection})}, null));
+  if (data.ok!==true || data.session_id!==session || data.agent_id!==target.agent_id ||
+      data.todo_id!==target.todo_id || typeof data.operation_id!=='string' || !data.operation_id) {
+    throw new ManagerError(502,'invalid_recheck','Invalid recheck preview');
+  }
+  return data.operation_id;
 }
