@@ -125,7 +125,7 @@ test('the Goal context names the boundary and says so when the state could not b
   for (const permission of ['read_only', 'workspace_auto', 'full_access'] as const) {
     const context = goalContextBlock({ ...binding, permission }, null);
     assert.doesNotMatch(context, /main-dispatch|main-tasks|派工|督办|closeout/);
-    if (permission === 'full_access') assert.match(context, /完全访问（无沙盒）/);
+    if (permission === 'full_access') assert.match(context, /完全访问（无沙箱）/);
   }
   assert.match(withState, /- first/);
   const without = goalContextBlock(binding, null, 'loopx_unavailable');
