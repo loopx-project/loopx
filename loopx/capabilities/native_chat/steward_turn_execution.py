@@ -117,6 +117,27 @@ def _finalize_candidate_and_build_result(
     if kernel_candidate is not None and actor.get("schema_version") == "loopx_managed_session_actor_v0":
         kernel_candidate.pop("inbox_actions", None)
         kernel_candidate.pop("inbox_read", None)
+    if (managed_turn_active or steward_advancement or governance_work) and kernel_candidate is not None:
+        from .steward_turn_common import normalize_managed_turn_evidence_candidate
+
+        def _evidence_runtime_root() -> Path | None:
+            from .steward_commands import native_goal_source
+
+            controller = getattr(host, "controller", None)
+            goal_id = actor.get("goal_id") if isinstance(actor, Mapping) else None
+            if controller is None or not isinstance(goal_id, str) or not goal_id:
+                return None
+            try:
+                _, resolved_root = native_goal_source(controller, goal_id)
+                return resolved_root if isinstance(resolved_root, Path) else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        kernel_candidate = normalize_managed_turn_evidence_candidate(
+            kernel_candidate,
+            turn_key=str(native_request.get("turn_key") or ""),
+            runtime_root_resolver=_evidence_runtime_root,
+        )
     if steward_advancement and not governance_work and kernel_candidate is not None:
         steward_actions_state.update(host._normalize_steward_actions(kernel_candidate, context))
         kernel_candidate.pop("context_handoff", None)

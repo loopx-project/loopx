@@ -40,7 +40,7 @@ def _fixture_module():
     return module
 
 
-def _read_pinned_selection(command, selector):
+def _read_pinned_selection(command, selector, *, paginated=True):
     current = command
     data = bytearray()
     pin = command[command.index("--capture-sha256") + 1]
@@ -58,7 +58,8 @@ def _read_pinned_selection(command, selector):
         if page["eof"]:
             break
         current = shlex.split(page["next_command"])
-    assert i > 0 and page["eof"] and len(data) == page["total_bytes"]
+    assert (i > 0) == paginated
+    assert page["eof"] and len(data) == page["total_bytes"]
     assert hashlib.sha256(data).hexdigest() == digest
     selected = json.loads(data)["selections"][0]
     assert selected["pointer"] == selector
@@ -66,19 +67,22 @@ def _read_pinned_selection(command, selector):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
-def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("count", "gaps", "other"), [(34, 1, 0), (9, 2500, 110_000)])
+def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
+    tmp_path, monkeypatch, count, gaps, other,
+):
     from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
 
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     outcomes = [{"id": f"criterion-{n}", "objective": "核对" * 950, "revision": n}
-                for n in range(34)]
+                for n in range(count)]
     source = {"source": "goal_acceptance", "ordering": "before_work", "content": {
         "status": "loaded", "outcome_context": {"coverage_complete": False},
         "goal_acceptance_contract": {"goal_objective": "Do not publish.",
             "outcome_requirements": {"schema_version": "loopx_goal_outcomes_v0", "outcomes": outcomes,
-                                     "revision": 8, "acceptance_gaps": ["still open"]}}}}
+                                     "revision": 8, "acceptance_gaps": ["still open" * gaps]}}}}
     packet = {"turn_key": "example", "detail_ref": {"context_read": "read original"},
-        "task_context": {"selected_todo": {"todo_id": "one"},
+        "task_context": {"selected_todo": {"todo_id": "one", "text": "x" * other},
         "interaction_contract": {"agent_channel": {"work_context": {"sources": [
             {"source": "selected_todo", "content": {"text": "Check status only."}}, source]}}}}}
     before = copy.deepcopy(packet)
@@ -96,7 +100,7 @@ def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
 
     for host, epoch in (("oar", "start"), ("codex", "start"), ("oar", "reset")):
         shown = deliver(host, epoch=epoch)
-        assert len(shown.encode()) < 10000
+        assert len(shown.encode()) < 10_000 + other + 10 * gaps
         wire = json.loads(shown.split("Turn request:\n", 1)[1])
         sources = wire["task_context"]["interaction_contract"]["agent_channel"]["work_context"]["sources"]
         requirements = sources[1]["content"]["goal_acceptance_contract"]["outcome_requirements"]
@@ -112,7 +116,8 @@ def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
         assert "before work" in requirements.pop("read_instruction")
         selector = args[args.index("--select") + 1]
         requirements["outcomes"] = (
-            _read_pinned_selection(args, selector) if (host, epoch) == ("oar", "start") else outcomes
+            _read_pinned_selection(args, selector, paginated=count == 34)
+            if (host, epoch) == ("oar", "start") else outcomes
         )
         assert packet == before == wire
         warm = deliver(host, epoch=epoch, capture="next")
