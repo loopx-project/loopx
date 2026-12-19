@@ -1268,7 +1268,7 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
 
     def inspect_workspace(*, builtin_cli_present: bool) -> dict[str, bool]:
         assert builtin_cli_present is False
-        assert assembly in {"complete", "normalized-pins", "unowned-workspace"}
+        assert reason is None or assembly == "unowned-workspace"
         return {"ready": assembly != "unowned-workspace"}
 
     monkeypatch.setattr(cli_runtime, "inspect_workspace_distribution", inspect_workspace)
