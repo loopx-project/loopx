@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+import time
 from collections.abc import Callable, Mapping
 from itertools import islice
 from pathlib import Path
@@ -37,10 +39,49 @@ if TYPE_CHECKING:
 
 ADVANCEMENT_PROGRESS_STEP_PREFIX = ".progress."
 Recover = Callable[[str, Mapping[str, Any]], bool]
+_QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600
+_QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000
+_QUOTA_RESET_RE = re.compile(
+    r"Resets in\s+(?=\d)(?:(?P<h>\d{1,3})h)?(?:(?P<m>\d{1,2})m)?(?:(?P<s>\d{1,4})s)?\b"
+)
+
+
+def _is_quota_exhausted_native(native: Mapping[str, Any]) -> bool:
+    if native.get("error_code") == "quota_exhausted":
+        return True
+    failure = native.get("host_failure")
+    if isinstance(failure, Mapping) and failure.get("kind") == "quota_exhausted":
+        return True
+    return native.get("error_code") is None and "Individual quota reached" in str(native.get("error") or "")
+
+
+def quota_cooldown_due_ms(turn: Mapping[str, Any]) -> int | None:
+    """Return epoch ms when a quota-exhausted turn is eligible for retry, or None if not quota-exhausted."""
+    native = completed_native_execution(turn)
+    if not native or not _is_quota_exhausted_native(native):
+        return None
+    completed = parse_timestamp(turn.get("completed_at"))
+    if completed is None:
+        return None
+    cooldown = _QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS
+    error_text = str(native.get("error") or "")
+    match = _QUOTA_RESET_RE.search(error_text)
+    if match is not None:
+        parsed = (
+            int(match.group("h") or 0) * 3600
+            + int(match.group("m") or 0) * 60
+            + int(match.group("s") or 0)
+        )
+        if parsed > 0:
+            cooldown = max(_QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS, min(_QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS, parsed))
+    return int((completed.timestamp() + cooldown) * 1000)
 
 
 def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
-    return execution.get("result_kind") in ("validation_failed", "writeback_failed")
+    return (
+        execution.get("result_kind") in ("validation_failed", "writeback_failed")
+        or (execution.get("result_kind") == "host_failure" and _is_quota_exhausted_native(execution))
+    )
 
 
 def _retry_across_executors(
@@ -63,9 +104,14 @@ def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
         return False
     native = completed_native_execution(turn) or {}
     return (turn.get("status") == "interrupted" or (
-        native.get("ok") is False and native.get("error_code") in (None, "action_selection_required")
+        native.get("ok") is False and native.get("error_code") in (None, "action_selection_required", "quota_exhausted")
         and isinstance(native.get("agent_selection"), Mapping)
         and native["agent_selection"].get("todo_id") is None))
+
+
+def _quota_exhausted_unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
+    native = completed_native_execution(turn) or {}
+    return _unbound_choice(operation, turn) and _is_quota_exhausted_native(native)
 
 
 def retry_candidate(
@@ -121,8 +167,13 @@ def retry_candidate(
         # A handoff can consume the first retry before the receiver has
         # picked a Todo. Both attempts must independently pass admission.
         auth_failed = existing.get("status") == "failed" and existing.get("error_code") == "model_auth_unavailable"
+        quota_selection = (
+            selecting and receiver_choice
+            and _quota_exhausted_unbound_choice(operation, previous)
+            and _quota_exhausted_unbound_choice(retry, existing)
+        )
         if suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX and (
-                (receiver_choice and across) or auth_failed):
+                (receiver_choice and across) or auth_failed or quota_selection):
             attempts.append((retry, existing))
             continue
         existing_native = completed_native_execution(existing) or {}
@@ -280,6 +331,11 @@ def recovery_probe(
         # A watch folds several windows. Report only its final disposition.
         if watch is None:
             record_check(service.controller, sid, "admission_failed")
+        due_ms = quota_cooldown_due_ms(prior)
+        if due_ms is not None and due_ms > time.time_ns() // 1_000_000:
+            if watch is None:
+                record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
+            return False
         if (not timestamp_age_at_least(prior.get("completed_at"), ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, now=None)
                 or has_steward_delivery_output(prior) or not prior.get("turn_id")):
             return False
@@ -318,7 +374,7 @@ def recovery_probe(
             "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
             "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
             "action_portfolio",
-        } and native.get("error_code") in (None, "action_selection_required"))
+        } and native.get("error_code") in (None, "action_selection_required", "quota_exhausted"))
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
         # A missing/extra event or any upstream start leaves the original attempt in place.
@@ -396,6 +452,7 @@ def recovery_probe(
         ) if k in native}
         observed["response"] = None if preparing or interrupted else {"native_loopx": projected}
         source = None
+        selection_quota_recovery = False
         if selection_only and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
             source_operation = operation.removesuffix(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
             first = service.store.turn_for_client(sid, "managed." + source_operation)
@@ -403,8 +460,13 @@ def recovery_probe(
                 return False
             source = {k: first.get(k) for k in (
                 "session_id", "client_turn_id", "origin", "loopx_request", "completed_at")}
+            selection_quota_recovery = (
+                _quota_exhausted_unbound_choice(source_operation, first)
+                and _quota_exhausted_unbound_choice(operation, prior)
+            )
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
             **({"selection_source": source} if source else {}),
+            **({"selection_quota_recovery": True} if selection_quota_recovery else {}),
             **({"selection_event": projected} if selection_only else {}),
             **({"refused_launch": launch, "observation": native.get("journal_observation")} if launch else {}),
             "before_start": True, "journal": journal, "inspection": inspection, "obligation": obligation,
@@ -589,6 +651,42 @@ def owned_choice_execution(
     return _owned_execution(owner, turn, operation, choices)
 
 
+def _open_writeback_lock_timeout_unsettled(
+    registry: Path | None, root: Path, request: Mapping[str, Any], tid: str, key: str,
+) -> bool:
+    """Confirm a timed-out durable_writeback journal recorded zero durable effects."""
+    from ...cli_commands.turn_settlement_probes import read_original_settlement
+    from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
+    from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+
+    if registry is None:
+        return False
+    actor = request["actor"]
+    goal, agent = actor["goal_id"], actor["agent_id"]
+    try:
+        journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
+        if (not journal or journal.get("turn_key") != key or journal.get("status") != "in_progress"
+                or journal.get("settlement_result") is not None):
+            return False
+        plan = journal["plan"]
+        bound = SettlementIdentity(goal, agent, tid, request["turn_instance_id"])
+        if plan["transaction"]["settlement_plan"]["identity"] != bound.as_dict():
+            return False
+        readback = read_original_settlement(
+            runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=bound,
+        )
+        return (
+            readback.identity.value == bound
+            and readback.replay_phase == ReceiptBoundReplayPhase.OPEN
+            and all(row is None for row in (
+                readback.writeback_run, readback.writeback_event, readback.spend_run, readback.spend_event,
+                readback.completion_event, readback.supersede_event,
+            ))
+        )
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+        return False
+
+
 def progress_after_failed_choice(
     controller: Any, store: Any, actor: Mapping[str, Any], choices: Mapping[str, str], operation: str,
     turn: Mapping[str, Any], following: Mapping[str, Any] | None,
@@ -597,31 +695,48 @@ def progress_after_failed_choice(
     failed = owned_choice_execution(store, actor, turn, operation, choices)
     selection, effects = failed.get("agent_selection"), failed.get("effects")
     key = failed.get("resume_turn_key")
+    obs = failed.get("journal_observation")
+    absent_journal = obs == {"scope": "original_turn", "status": "unavailable"}
+    recovery = obs.get("recovery_decision") if isinstance(obs, Mapping) else None
+    recorded = obs.get("recorded_effects") if isinstance(obs, Mapping) else None
+    open_lock_timeout = (
+        failed.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+        and isinstance(obs, Mapping) and obs.get("scope") == "original_turn"
+        and obs.get("status") == "observed" and obs.get("journal_consistent") is True
+        and obs.get("journal_status") == "in_progress"
+        and isinstance(recovery, Mapping) and recovery.get("resume_from") == "durable_writeback"
+        and isinstance(recorded, Mapping) and recorded.get("quota_spent") is False
+        and recorded.get("scheduler_acknowledged") is False
+    )
     if (turn.get("_automatic_continuation") is not True or not turn.get("turn_id")
             or failed.get("ok") is not False or failed.get("schema_version") != "loopx_turn_execution_v0"
             or failed.get("mode") != "run_once" or failed.get("effects_scope") != "current_invocation"
-            or failed.get("journal_observation") != {"scope": "original_turn", "status": "unavailable"}
+            or not (absent_journal or open_lock_timeout)
             or any(k in failed for k in ("receipt", "result_kind", "settlement_result", "status"))
             or not isinstance(selection, Mapping) or selection.get("host_invoked") is not True
             or not isinstance(effects, Mapping) or effects.get("host_invoked") is not True
             or (effects.get("state_written", False) is not None and effects.get("state_written") is not True)
             or effects.get("quota_spent", False) is not None or effects.get("scheduler_acknowledged", False) is not None
-            or turn.get("upstream_turn_id") or turn.get("delta_count") != 0 or not isinstance(key, str)):
+            or (absent_journal and turn.get("upstream_turn_id")) or turn.get("delta_count") != 0
+            or not isinstance(key, str)):
         return None
     tid = selection.get("todo_id")
     if not isinstance(tid, str) or tid not in choices:
         return None
-    _, root = native_goal_source(controller, actor["goal_id"])
+    registry, root = native_goal_source(controller, actor["goal_id"])
     if root is None:
         return None
     # Do the inexpensive temporal and direct receipt checks before an
     # instance lookup. Missing evidence alone never lets this work proceed.
     progress = direct_progress_in_gap(store, actor, tid, turn, following, runtime_root=root)
-    if (not progress or progress.get("resume_turn_key") == key
-            or not _settled_selection_events(store, turn, failed, following=following,
-                                             actor=actor, choices=choices, root=root)):
+    if not progress or progress.get("resume_turn_key") == key:
         return None
     request = turn["loopx_request"]
+    if open_lock_timeout:
+        return progress if _open_writeback_lock_timeout_unsettled(registry, root, request, tid, key) else None
+    if not _settled_selection_events(store, turn, failed, following=following,
+                                     actor=actor, choices=choices, root=root):
+        return None
     actual = _inspect_turn_native_journals(
         root, actor=request["actor"], turn=turn, attempt_turn_instance_id=request["turn_instance_id"],
         primary_resume_keys=[key], replan_resume_keys=[], exact_attempt=True,
