@@ -1104,3 +1104,22 @@ def test_promoted_claim_protocol_failures_stay_unavailable(
         assert not isinstance(exc_info.value, ValueError)
         if failure_kind is not None:
             assert exc_info.value.code == reason_code
+
+
+@pytest.mark.parametrize("corruption", [
+    {"schema_version": "wrong"}, {"source_authority": "legacy"},
+    {"decision_read_from_provider": False}, {"legacy_fallback_used": True},
+    {"todo_id": "other"}, {"provider_revision": None}, {"cursor": ""},
+    {"status": "missing"}, {"todo": {"todo_id": "other"}}, {"todo": None},
+])
+def test_exact_todo_read_refuses_unproven_identity(monkeypatch, tmp_path, corruption):
+    from loopx.control_plane.coordination.coordination_state_contract_generated import (
+        LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA,
+    )
+    response = {"schema_version": LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA,
+                "status": "found", "todo_id": "todo_a", "todo": {"todo_id": "todo_a"},
+                "source_authority": "file_v0", "decision_read_from_provider": True,
+                "legacy_fallback_used": False, "provider_revision": "file:1", "cursor": "1"}
+    monkeypatch.setattr(local_authority_module, "effect_runtime_result", lambda *args, **kwargs: {**response, **corruption})
+    with pytest.raises(LocalCoordinationAuthorityUnavailable):
+        local_authority_module.read_canonical_todo(runtime_root=tmp_path, goal_id="goal-a", todo_id="todo_a")

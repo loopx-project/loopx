@@ -127,3 +127,69 @@ def test_first_binding_recovers_lost_private_publication_with_same_operation(
     assert canonical(runtime) == committed
     assert sidecar.exists()
     assert read_completion_validation_declaration(runtime_root=runtime, goal_id="goal-a", todo_id=todo_id) is not None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_validation_revision_transports_only_its_target(tmp_path, monkeypatch, provider):
+    from canonical_authority_fixture import initialize_canonical_authority
+    from loopx.control_plane.coordination import local_authority
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime, state = tmp_path / "runtime", tmp_path / "state.md"
+    state.write_text("# Goal\n\n## Agent Todo\n")
+    records = [{"schema_version": "todo_item_v0", "todo_id": f"todo_{index:03}",
+                "role": "agent", "status": "open", "done": False,
+                "text": f"Original work {index}", "note": "Retained unrelated evidence. " * 3000,
+                "archive_state": "active", "source_section": "Agent Todo", "index": index + 1}
+               for index in range(40)]
+    records[-1]["note"] = "The selected record retains its complete validation history."
+    projection = build_todo_runtime_shadow_projection(goal_id="goal-a", todos=records)
+    initialize_canonical_authority(runtime, "goal-a", projection, state_path=state, provider=provider)
+    before = canonical(runtime)
+    responses = []
+    rpc = local_authority.effect_runtime_result
+
+    def observed(method, params, **kwargs):
+        result = rpc(method, params, **kwargs)
+        responses.append(json.dumps(result).encode())
+        return result
+
+    with monkeypatch.context() as observation:
+        observation.setattr(local_authority, "effect_runtime_result", observed)
+        request = provider_update._completion_validation_revision_request(
+            runtime_root=runtime, goal_id="goal-a", todo_id="todo_039",
+            operation_id="first-binding", declaration={"label": "Independent validation"},
+        )
+    assert request["schema_version"] == "loopx_todo_completion_validation_revision_v1"
+    assert request["expected_declaration_sha256"] is None
+    assert responses and sum(map(len, responses)) < 16_384
+    assert all(b"Retained unrelated evidence." not in response for response in responses)
+    assert canonical(runtime) == before
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_exact_update_source_preserves_a_large_target_and_distinguishes_absence(tmp_path, monkeypatch, provider):
+    from canonical_authority_fixture import initialize_canonical_authority
+    from loopx.control_plane.coordination.local_authority import (
+        CanonicalAuthorityRequired, read_canonical_todo,
+    )
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.effect_runtime import MAX_RESPONSE_BYTES
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime, state = tmp_path / "runtime", tmp_path / "state.md"
+    state.write_text("# Goal\n\n## Agent Todo\n")
+    fragment = "完整证据🙂"
+    note = fragment * (MAX_RESPONSE_BYTES // len(fragment.encode()) + 1)
+    assert len(note.encode()) > MAX_RESPONSE_BYTES
+    projection = build_todo_runtime_shadow_projection(goal_id="goal-a", todos=[{
+        "schema_version": "todo_item_v0", "todo_id": "todo_large", "role": "agent", "status": "open",
+        "done": False, "text": "Keep the complete target", "note": note,
+        "archive_state": "active", "source_section": "Agent Todo", "index": 1,
+    }])
+    initialize_canonical_authority(runtime, "goal-a", projection, state_path=state, provider=provider)
+    assert read_canonical_todo(runtime_root=runtime, goal_id="goal-a", todo_id="todo_large") == projection["todos"][0]
+    assert read_canonical_todo(runtime_root=runtime, goal_id="goal-a", todo_id="todo_missing") is None
+    with pytest.raises(CanonicalAuthorityRequired):
+        read_canonical_todo(runtime_root=tmp_path / "absent", goal_id="goal-a", todo_id="todo_large")
