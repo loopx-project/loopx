@@ -38,9 +38,11 @@ from .scenarios import (
     prepare_m1_fixture,
     prepare_m2_fixture,
     prepare_m3_fixture,
+    prepare_m4_fixture,
     run_m1_deterministic_arm,
     run_m2_deterministic_arm,
     run_m3_deterministic_arm,
+    run_m4_deterministic_arm,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -315,7 +317,120 @@ def run_tier0_differential(
                 "comparison": m3_cmp,
             }
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        def _run_m4_pair() -> dict[str, Any]:
+            base_has_tree = bool(
+                base_source_root is not None
+                and (base_source_root / "loopx" / "control_plane" / "goals" / "acceptance_tree.ts").is_file()
+            )
+            eff_base_root = base_source_root if base_has_tree else None
+            m4_base_fix = prepare_m4_fixture(
+                temp_root / "m4_base",
+                source_root=eff_base_root,
+            )
+            m4_head_fix = prepare_m4_fixture(
+                temp_root / "m4_head",
+                source_root=None,
+            )
+            m4_base = run_m4_deterministic_arm(
+                m4_base_fix,
+                arm="base",
+                source_root=eff_base_root,
+                context_delivery=None if context_delivery == "auto" else context_delivery,
+                force_unscoped=(False if base_has_tree else True),
+            )
+            m4_head = run_m4_deterministic_arm(
+                m4_head_fix,
+                arm="head",
+                source_root=None,
+                context_delivery=None if context_delivery == "auto" else context_delivery,
+                force_unscoped=False,
+            )
+            m4_cmp = compare_base_vs_head_efficiency(
+                m4_base["efficiency"],
+                m4_head["efficiency"],
+                base_behavior=m4_base["behavior_constraint"],
+                head_behavior=m4_head["behavior_constraint"],
+            )
+            m4_arms_ok = bool(
+                m4_base["behavior_constraint"].passed and m4_head["behavior_constraint"].passed
+            )
+            m4_deltas = m4_cmp["deltas"]
+            wire_delta = m4_deltas.get("wire_bytes") if isinstance(m4_deltas, Mapping) else None
+            tok_delta = m4_deltas.get("prompt_tokens") if isinstance(m4_deltas, Mapping) else None
+            # When context_delivery=="on" against #10923 external base, Head shrinks underlying
+            # capture & 64-point tree_wire_bytes_step64 by ~94% while adding actionable turn_guidance
+            # to first_read; in auto/off modes, delivered wire_bytes & prompt_tokens shrink directly.
+            tree_step64_delta = int(m4_head["tree_wire_bytes_step64"]) - int(m4_base["tree_wire_bytes_step64"])
+            if context_delivery in {"auto", "off"}:
+                eff_improved = (
+                    isinstance(wire_delta, int)
+                    and wire_delta < 0
+                    and isinstance(tok_delta, int)
+                    and tok_delta < 0
+                    and tree_step64_delta < 0
+                )
+            else:
+                eff_improved = tree_step64_delta < 0
+            head_ok = bool(m4_arms_ok and m4_cmp["behavior_preserved"] and eff_improved)
+            if base_has_tree:
+                m4_kind = (
+                    "cross_commit_differential"
+                    if context_delivery == "auto"
+                    else "cross_commit_same_config"
+                )
+                m4_note = None
+            elif base_source_root is not None:
+                m4_kind = "same_commit_mechanism_verification"
+                m4_note = (
+                    "External base checkout predates Goal AcceptanceTree (PR #10917); "
+                    "evaluated unscoped vs turn-scoped AcceptanceTree contrast on candidate_head "
+                    "and excluded from cross-commit claims."
+                )
+            else:
+                m4_kind = (
+                    "same_commit_arm_contrast"
+                    if context_delivery == "auto"
+                    else "same_commit_mechanism_verification"
+                )
+                m4_note = (
+                    "Same-commit M4 contrast: base arm exercises unscoped 64-point AcceptanceTree "
+                    "(--include-detail goal_acceptance) while head arm exercises turn_scoped_v0 "
+                    "projection + progressive first_read turn_guidance; excluded from cross-commit claims."
+                )
+            return {
+                "scenario_id": "m4_acceptance_tree_usage_and_efficiency",
+                "passed": head_ok,
+                "context_delivery_mode": context_delivery,
+                "tree_wire_bytes_step64": {
+                    "base": m4_base["tree_wire_bytes_step64"],
+                    "head": m4_head["tree_wire_bytes_step64"],
+                    "delta": tree_step64_delta,
+                },
+                "sys5_prefix_stability": {
+                    "base_promoting_ratio": m4_base["promoting_prefix_ratio"],
+                    "head_promoting_ratio": m4_head["promoting_prefix_ratio"],
+                    "base_steady_byte_identical": m4_base["steady_byte_identical"],
+                    "head_steady_byte_identical": m4_head["steady_byte_identical"],
+                },
+                "source_attribution": build_scenario_source_attribution(
+                    base_source="external_base_checkout" if base_has_tree else "candidate_head",
+                    head_source="candidate_head",
+                    comparison_kind=m4_kind,
+                    production_hot_path_covered=m4_arms_ok,
+                    note=m4_note,
+                ),
+                "base": {
+                    "behavior_constraint": m4_base["behavior_constraint"].to_dict(),
+                    "efficiency": m4_base["efficiency"].to_dict(),
+                },
+                "head": {
+                    "behavior_constraint": m4_head["behavior_constraint"].to_dict(),
+                    "efficiency": m4_head["efficiency"].to_dict(),
+                },
+                "comparison": m4_cmp,
+            }
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
             f_m1_base = (
                 pool.submit(_run_m1_arm_pair, "base", base_source_root)
                 if "m1_envelope_scoped_recovery" in selected
@@ -336,10 +451,16 @@ def run_tier0_differential(
                 if "m3_claim_block_settle_invariants" in selected
                 else None
             )
+            f_m4 = (
+                pool.submit(_run_m4_pair)
+                if "m4_acceptance_tree_usage_and_efficiency" in selected
+                else None
+            )
             m1_base = f_m1_base.result() if f_m1_base is not None else None
             m1_head = f_m1_head.result() if f_m1_head is not None else None
             m2_res = f_m2.result() if f_m2 is not None else None
             m3_res = f_m3.result() if f_m3 is not None else None
+            m4_res = f_m4.result() if f_m4 is not None else None
 
         if m1_base is not None and m1_head is not None:
             m1_cmp = compare_base_vs_head_efficiency(
@@ -416,6 +537,8 @@ def run_tier0_differential(
             results.append(m2_res)
         if m3_res is not None:
             results.append(m3_res)
+        if m4_res is not None:
+            results.append(m4_res)
 
     cli_diff_summary: dict[str, Any] | None = None
     if probe_base_rows and probe_head_rows:

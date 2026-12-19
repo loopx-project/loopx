@@ -7,7 +7,8 @@ import test from "node:test";
 import { FileAuthorityStore } from "../../loopx/control_plane/coordination/file_authority_store.ts";
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import { mutateGoalAcceptanceTree } from "../../loopx/control_plane/goals/acceptance_authority.ts";
-import { projectGoalAcceptance } from "../../loopx/control_plane/goals/acceptance_contract.ts";
+import { hasGoalAcceptanceContent, projectGoalAcceptance } from "../../loopx/control_plane/goals/acceptance_contract.ts";
+import { projectCanonicalTodoFields } from "../../loopx/control_plane/todos/read_projection.ts";
 import {
   METRIC_POINT_STATUSES as BFQ_METRIC_POINT_STATUSES,
   METRIC_RUNNER_STRATEGIES as BFQ_METRIC_RUNNER_STRATEGIES,
@@ -1514,4 +1515,47 @@ test("AcceptanceTree converges onto self-calibrating plateau, theoretical_bound 
 test("benchmark_frontier_qualification reuses AcceptanceTree single-owner metric vocabularies", () => {
   assert.strictEqual(BFQ_METRIC_RUNNER_STRATEGIES, METRIC_RUNNER_STRATEGIES);
   assert.strictEqual(BFQ_METRIC_POINT_STATUSES, METRIC_POINT_STATUSES);
+});
+
+test("hasGoalAcceptanceContent and projectCanonicalTodoFields project AcceptanceTree-only contracts while keeping empty Goals quiet", async () => {
+  assert.equal(hasGoalAcceptanceContent(null), false);
+  assert.equal(hasGoalAcceptanceContent({}), false);
+  assert.equal(hasGoalAcceptanceContent({ outcome_requirements: {} }), false);
+
+  const tree = bootstrapAcceptanceTree({
+    goal_id: "tree-only-goal",
+    objective: "Maximize recall under P99 <= 15ms",
+    gates: [{ id: "gate.p99", title: "P99 <= 15ms", threshold: { operator: "<=", value: 15, unit: "ms" } }],
+    metrics: [{ id: "metric.recall", title: "Recall", unit: "ratio", higher_is_better: true, primary: true }],
+  });
+  assert.equal(hasGoalAcceptanceContent({ acceptance_tree: tree }), true);
+
+  const todoRow = todoFixtureRecord({
+    todo_id: "todo_112233445566",
+    role: "agent",
+    done: false,
+    status: "open",
+    archive_state: "active",
+    priority: "P0",
+    text: "[P0] Build index",
+    title: "Build index",
+  }, "native");
+  const emptyProjected = await projectCanonicalTodoFields({
+    kind: "source",
+    todos: [todoRow],
+    goal_acceptance_contract: {},
+    observed_at: 1_765_497_600,
+  });
+  assert.equal((emptyProjected.fields as Record<string, Record<string, unknown>>).agent_todos?.goal_acceptance_contract, undefined);
+
+  const treeProjected = await projectCanonicalTodoFields({
+    kind: "source",
+    todos: [todoRow],
+    goal_acceptance_contract: { acceptance_tree: tree },
+    observed_at: 1_765_497_600,
+  });
+  const agentTodos = (treeProjected.fields as Record<string, Record<string, unknown>>).agent_todos!;
+  const projectedContract = agentTodos.goal_acceptance_contract as Record<string, unknown>;
+  assert.ok(projectedContract);
+  assert.equal((projectedContract.acceptance_tree as Record<string, unknown>).schema_version, "loopx_goal_acceptance_tree_v0");
 });

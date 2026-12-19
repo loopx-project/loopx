@@ -24,7 +24,7 @@ from .tier1 import run_tier1_dual_model_suite
 
 def render_microbench_markdown(payload: dict[str, Any]) -> str:
     """Render concise Behavior Constraint x Efficiency table without leaking private details."""
-    lines = ["## Dual-Model Microbenchmark (M1/M2/M3)", ""]
+    lines = ["## Dual-Model Microbenchmark (M1/M2/M3/M4)", ""]
     tier0 = payload.get("tier0")
     if isinstance(tier0, dict):
         raw_base = str(tier0["base_ref"])
@@ -98,7 +98,7 @@ def _positive_finite_float(raw: str) -> float:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run LoopX Dual-Model Behavior Constraint x Efficiency Microbenchmark (M1/M2/M3)."
+        description="Run LoopX Dual-Model Behavior Constraint x Efficiency Microbenchmark (M1/M2/M3/M4)."
     )
     parser.add_argument(
         "--tier",
@@ -111,7 +111,7 @@ def _parser() -> argparse.ArgumentParser:
         action="append",
         choices=MICROBENCH_SCENARIO_IDS,
         default=None,
-        help="Filter specific scenario(s). Defaults to all M1/M2/M3 scenarios.",
+        help="Filter specific scenario(s). Defaults to all M1/M2/M3/M4 scenarios.",
     )
     parser.add_argument(
         "--base-ref",

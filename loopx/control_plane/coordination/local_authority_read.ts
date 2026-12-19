@@ -1,4 +1,4 @@
-import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {configuredGoalChecks, hasGoalAcceptanceContent} from "../goals/acceptance_contract.ts";
 /** Canonical Todo reads and projection confirmation share one provider snapshot. */
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
@@ -192,7 +192,7 @@ export async function readLocalCoordinationTodoSource(
       provider_revision: revision, cursor, store_identity: identity.store_identity,
       todos: projection.todo_ids.map((todoId) => projection.todos.get(todoId)!),
       todo_ids: projection.todo_ids, todo_read_model: todoReadModel,
-      ...(!configuredGoalChecks(acceptance) && !acceptance.outcome_requirements && !acceptance.goal_objective ? {} : {
+      ...(!hasGoalAcceptanceContent(acceptance) ? {} : {
         goal_acceptance_contract: acceptance,
         goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids),
       }),
@@ -333,7 +333,7 @@ export async function listLocalCoordinationTodos(
       todos: projection.todo_ids.map((todoId) => projection.todos.get(todoId)!),
       todo_ids: projection.todo_ids,
       todo_read_model: todoReadModel,
-      ...(!configuredGoalChecks(acceptance) && !acceptance.outcome_requirements && !acceptance.goal_objective ? {} : {goal_acceptance_contract: acceptance,
+      ...(!hasGoalAcceptanceContent(acceptance) ? {} : {goal_acceptance_contract: acceptance,
         goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids)}),
       ...(oracleObservationBasis === null ? {} : {goal_acceptance_oracle_observation_basis: oracleObservationBasis}),
       ...(leaseIndex === null ? {} : {

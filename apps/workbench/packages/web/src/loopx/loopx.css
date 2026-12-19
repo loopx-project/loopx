@@ -302,7 +302,6 @@
 .goal-accept-plan h3 { margin-top: 0; }
 .goal-accept-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .goal-accept-gap { padding: 8px 0; border-top: 1px solid var(--border); }
-
 .acceptance-tree-card {
   display: grid;
   gap: 12px;
@@ -314,6 +313,7 @@
   background: var(--surface);
 }
 .acceptance-tree-card.is-compact { gap: 10px; margin: 8px 0; padding: 12px 14px; }
+.loopx-card .acceptance-tree-card.is-compact { margin: 6px 0 4px; padding: 8px 10px; }
 .acceptance-tree-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .acceptance-tree-bar .gs-title { margin: 0; }
 .acceptance-tree-failed-count { color: var(--danger); font-size: 12.5px; font-weight: 500; }

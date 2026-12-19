@@ -771,11 +771,12 @@ export async function mutateGoalAcceptanceTree(
       "metrics",
       "sealed_holdout_ref",
       "workspace_provider",
+      "remaining_budget",
     ]);
     for (const key of Object.keys(doc)) {
       treeAuthorityRequire(
         allowedBootstrapKeys.has(key),
-        "bootstrap-tree document contains an unsupported top-level field; allowed fields: objective, gates, metrics, sealed_holdout_ref, workspace_provider",
+        "bootstrap-tree document contains an unsupported top-level field; allowed fields: objective, gates, metrics, sealed_holdout_ref, workspace_provider, remaining_budget",
       );
     }
     if (doc.gates !== undefined) {
@@ -824,6 +825,9 @@ export async function mutateGoalAcceptanceTree(
           ? "explicit_opt_in_sandbox"
           : "local_git_worktree",
       default_origin: explicitOwnerDefinition ? "owner" : "cold_start",
+      ...(doc.remaining_budget !== undefined
+        ? { remaining_budget: doc.remaining_budget as AcceptanceTreeState["remaining_budget"] ?? null }
+        : {}),
     });
     nextTree =
       existingTree === null
@@ -883,7 +887,29 @@ export async function mutateGoalAcceptanceTree(
       (Array.isArray(doc.metric_readings) && doc.metric_readings.length > 0) ||
       (Array.isArray(doc.external_attestations) && doc.external_attestations.length > 0);
     nextTree = hasObservations
-      ? evaluateAcceptanceTree(baseTree, doc as AcceptanceTreeEvaluationInput)
+      ? evaluateAcceptanceTree(baseTree, {
+          ...(doc.candidate_ref !== undefined
+            ? { candidate_ref: doc.candidate_ref as string }
+            : {}),
+          ...(doc.turn_index !== undefined
+            ? { turn_index: doc.turn_index as number }
+            : {}),
+          ...(doc.gate_results !== undefined
+            ? { gate_results: doc.gate_results as AcceptanceTreeEvaluationInput["gate_results"] }
+            : {}),
+          ...(doc.metric_readings !== undefined
+            ? { metric_readings: doc.metric_readings as AcceptanceTreeEvaluationInput["metric_readings"] }
+            : {}),
+          ...(doc.external_attestations !== undefined
+            ? { external_attestations: doc.external_attestations as readonly unknown[] }
+            : {}),
+          ...(Object.hasOwn(doc, "remaining_budget")
+            ? { remaining_budget: doc.remaining_budget as AcceptanceTreeEvaluationInput["remaining_budget"] }
+            : {}),
+          ...(doc.recorded_at !== undefined
+            ? { recorded_at: doc.recorded_at as string }
+            : {}),
+        })
       : baseTree;
     executionReceipt = {
       auto_bootstrapped: autoBootstrapped,
