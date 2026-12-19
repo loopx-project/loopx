@@ -35,21 +35,56 @@ def source_number_tokens(value: object) -> list[list[object]]:
     Fractional doubles and safe integers keep their existing object transport.
     """
     tokens: list[list[object]] = []
+    path: list[object] = []
+    max_safe_int = 9007199254740991  # 2**53 - 1
 
-    def visit(item: object, path: list[object]) -> None:
-        if isinstance(item, float) and not math.isfinite(item):
-            raise ValueError("Context source numbers must be finite")
-        if (isinstance(item, float) and item.is_integer()
-                or type(item) is int and abs(item) > 2**53 - 1):
-            tokens.append([path, json.dumps(item, allow_nan=False)])
+    def visit(item: object) -> None:
+        item_type = type(item)
+        if item_type is str or item_type is bool or item is None:
+            return
+        if item_type is int:
+            if abs(item) > max_safe_int:
+                tokens.append([list(path), json.dumps(item, allow_nan=False)])
+            return
+        if item_type is dict:
+            for key, child in item.items():
+                child_type = type(child)
+                if child_type is str or child_type is bool or child is None:
+                    continue
+                if child_type is int and abs(child) <= max_safe_int:
+                    continue
+                path.append(key)
+                visit(child)
+                path.pop()
+            return
+        if item_type is list:
+            for index, child in enumerate(item):
+                child_type = type(child)
+                if child_type is str or child_type is bool or child is None:
+                    continue
+                if child_type is int and abs(child) <= max_safe_int:
+                    continue
+                path.append(index)
+                visit(child)
+                path.pop()
+            return
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("Context source numbers must be finite")
+            if item.is_integer():
+                tokens.append([list(path), json.dumps(item, allow_nan=False)])
         elif isinstance(item, Mapping):
             for key, child in item.items():
-                visit(child, [*path, key])
+                path.append(key)
+                visit(child)
+                path.pop()
         elif isinstance(item, (list, tuple)):
             for index, child in enumerate(item):
-                visit(child, [*path, index])
+                path.append(index)
+                visit(child)
+                path.pop()
 
-    visit(value, [])
+    visit(value)
     return tokens
 
 _MAX_IDLE_PER_ENDPOINT = 8

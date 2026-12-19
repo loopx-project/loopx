@@ -111,23 +111,53 @@ def canonical_todo_source_reference(value: dict[str, Any]) -> dict[str, Any] | N
     current = todo_read_source(value)
     original = json.loads(value.basis)
     changes: list[dict[str, Any]] = []
+    path: list[Any] = []
+    scalar_types = (str, int, bool, float, type(None))
 
-    def diff(before: Any, after: Any, path: list[Any]) -> None:
-        if isinstance(before, dict) and isinstance(after, dict):
+    def diff(before: Any, after: Any) -> None:
+        before_type = type(before)
+        after_type = type(after)
+        if before_type is dict and after_type is dict:
             for key in before.keys() - after.keys():
                 changes.append({"path": [*path, key], "delete": True})
             for key, child in after.items():
                 if key not in before:
                     changes.append({"path": [*path, key], "value": child})
                 else:
-                    diff(before[key], child, [*path, key])
+                    left = before[key]
+                    left_type = type(left)
+                    if left_type is type(child) and left_type in scalar_types and left == child:
+                        continue
+                    path.append(key)
+                    diff(left, child)
+                    path.pop()
+        elif before_type is list and after_type is list and len(before) == len(after):
+            for index, (left, right) in enumerate(zip(before, after, strict=True)):
+                left_type = type(left)
+                if left_type is type(right) and left_type in scalar_types and left == right:
+                    continue
+                path.append(index)
+                diff(left, right)
+                path.pop()
+        elif isinstance(before, dict) and isinstance(after, dict):
+            for key in before.keys() - after.keys():
+                changes.append({"path": [*path, key], "delete": True})
+            for key, child in after.items():
+                if key not in before:
+                    changes.append({"path": [*path, key], "value": child})
+                else:
+                    path.append(key)
+                    diff(before[key], child)
+                    path.pop()
         elif isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
             for index, (left, right) in enumerate(zip(before, after, strict=True)):
-                diff(left, right, [*path, index])
-        elif type(before) is not type(after) or before != after:
-            changes.append({"path": path, "value": after})
+                path.append(index)
+                diff(left, right)
+                path.pop()
+        elif before_type is not after_type or before != after:
+            changes.append({"path": list(path), "value": after})
 
-    diff(original, current["record"], [])
+    diff(original, current["record"])
     if (any(change["path"][0] in value.source_row_fields or
             change["path"][0] in original and change["path"][0] != "goal_acceptance_contract"
             for change in changes) or any(fact[0] and fact[0][0] in original
