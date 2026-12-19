@@ -42,5 +42,6 @@
   "goals.goal_channel_projection.policy",
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
-  "agents.scope.evaluate"
+  "agents.scope.evaluate",
+  "status.diagnose_projection.project"
 ]
