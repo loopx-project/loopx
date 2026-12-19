@@ -6559,6 +6559,52 @@ div.file-card:hover { background: var(--surface); }
   color: var(--muted);
 }
 
+.dispatch-receipt-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 8px 8px 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--hover);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dispatch-receipt-banner > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.dispatch-receipt-banner > button {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.dispatch-receipt-banner > button:hover {
+  background: var(--active);
+  color: var(--text);
+}
+
+.dispatch-receipt-banner > .dispatch-receipt-open {
+  width: auto;
+  padding: 0 8px;
+  color: var(--text);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .pop > .pop-panel.composer-add-menu {
   display: flex;
   flex-direction: column;

@@ -16,6 +16,7 @@ export function goalMenuActions(goal: GoalCapability, running: boolean, plan: bo
 
 interface Props {
   commands: SlashCommand[];
+  dispatchMode?: DispatchMode;
   planMode?: { active: boolean; disabled: boolean; onChange: (active: boolean) => void };
   writingMode?: WritingMode;
   goal?: GoalCapability;
@@ -24,6 +25,8 @@ interface Props {
   attachDisabled?: boolean;
   onAttach: () => void;
   onReference?: () => void;
+  onStewardDispatch?: () => void;
+  stewardDispatchDisabled?: boolean;
   onBrowse: (section: 'actions' | 'skills') => void;
   onGoal: (action: GoalAction) => void;
   collaboration?: { active: boolean; open: () => void };
@@ -32,9 +35,12 @@ interface Props {
 
 /** Writing mode belongs to the hub, so every agent has it. */
 export interface WritingMode { active: boolean; disabled: boolean; onChange: (active: boolean) => void }
+/** One explicit task send in a Goal member conversation; ordinary sends stay chat messages. */
+export interface DispatchMode { active: boolean; disabled: boolean; hint?: string; onChange: (active: boolean) => void }
 
 export function ComposerMenu({
   commands,
+  dispatchMode,
   planMode,
   writingMode,
   goal,
@@ -43,6 +49,8 @@ export function ComposerMenu({
   attachDisabled,
   onAttach,
   onReference,
+  onStewardDispatch,
+  stewardDispatchDisabled,
   onBrowse,
   onGoal,
   collaboration,
@@ -73,7 +81,22 @@ export function ComposerMenu({
       <span className="pop-item-icon"><IconAgents size={18} /></span><span className="pop-item-label">{t('app.collab')}</span>
       {collaboration.active && <span className="pop-item-check"><IconCheck size={16} /></span>}
     </button>}
-    {(planMode || writingMode || goal) && <div className="pop-divider" />}
+    {(dispatchMode || onStewardDispatch || planMode || writingMode || goal) && <div className="pop-divider" />}
+    {dispatchMode && <button type="button" role="menuitemcheckbox" aria-checked={dispatchMode.active} className="pop-item"
+      data-testid="composer-menu-dispatch" disabled={dispatchMode.disabled}
+      title={dispatchMode.disabled ? dispatchMode.hint : t('composerMenu.dispatchHint')}
+      onClick={() => pick(() => dispatchMode.onChange(!dispatchMode.active))}>
+      <span className="pop-item-icon"><IconTarget size={18} /></span>
+      <span className="pop-item-text"><span className="pop-item-label">{t('composerMenu.dispatch')}</span>
+        {dispatchMode.disabled && dispatchMode.hint && <small className="pop-item-hint">{dispatchMode.hint}</small>}</span>
+      {dispatchMode.active && <span className="pop-item-check"><IconCheck size={16} /></span>}
+    </button>}
+    {onStewardDispatch && <button type="button" role="menuitem" className="pop-item" data-testid="composer-menu-steward-dispatch"
+      disabled={stewardDispatchDisabled} title={stewardDispatchDisabled ? t('composerMenu.stewardDispatchFiles') : t('composerMenu.stewardDispatchHint')}
+      onClick={() => pick(onStewardDispatch)}>
+      <span className="pop-item-icon"><IconSparkle size={18} /></span>
+      <span className="pop-item-text"><span className="pop-item-label">{t('composerMenu.stewardDispatch')}</span></span>
+    </button>}
     {planMode && <button type="button" role="menuitemcheckbox" aria-checked={planMode.active} className="pop-item" disabled={planMode.disabled}
       title={planMode.disabled ? t('composerMenu.planAfterTurn') : planMode.active ? t('composerMenu.planOff') : t('composerMenu.planOn')}
       onClick={() => pick(() => planMode.onChange(!planMode.active))}>
