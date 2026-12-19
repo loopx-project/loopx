@@ -8,6 +8,7 @@ from enum import Enum
 import json
 import os
 from pathlib import Path
+import re
 from threading import Lock
 from typing import Any
 
@@ -24,6 +25,20 @@ MAX_SUPERVISED_PEER_ALERTS = 3
 _JOURNALS_PER_PEER = 12
 _TERMINAL_JOURNAL_STATUSES = frozenset({"failed", "committed", "scheduler_action_required"})
 _JOURNAL_SUMMARY_CACHE_MAX_ENTRIES = 16_384
+_JOURNAL_FAST_PARSE_MIN_BYTES = 16_384
+_JOURNAL_HEAD_WINDOW_BYTES = 512
+_JOURNAL_TAIL_WINDOW_BYTES = 16_384
+_CANONICAL_JOURNAL_HEAD_RE = re.compile(
+    rb'^\{\r?\n'
+    rb'  "schema_version": "loopx_turn_journal_v0",\r?\n'
+    rb'  "turn_key": "([^"\\]*)",\r?\n'
+    rb'  "goal_id": "([^"\\]*)",\r?\n'
+    rb'  "status": "([^"\\]+)",\r?\n'
+)
+_TOP_LEVEL_RESULT_KIND_MARKER = b'\n  "result_kind": '
+_TOP_LEVEL_RECEIPT_MARKER = b'\n  "receipt": {'
+_FAST_PARSE_FALLBACK = object()
+_JSON_DECODER = json.JSONDecoder()
 _JOURNAL_SUMMARY_CACHE_LOCK = Lock()
 _JOURNAL_SUMMARY_CACHE: OrderedDict[tuple[str, int, int], dict[str, Any] | None] = OrderedDict()
 
@@ -138,9 +153,91 @@ def build_supervisor_observation_packet(
     )
 
 
+def _try_parse_large_canonical_journal(fh: Any, file_size: int) -> Any:
+    """Read only header/tail windows of large canonical turn journals; fall back on any mismatch."""
+    head = fh.read(_JOURNAL_HEAD_WINDOW_BYTES)
+    header_match = _CANONICAL_JOURNAL_HEAD_RE.match(head)
+    if header_match is None:
+        return _FAST_PARSE_FALLBACK
+    top_turn_key_b, _top_goal_b, status_b = header_match.groups()
+    try:
+        top_turn_key = top_turn_key_b.decode("utf-8")
+        status = status_b.decode("utf-8")
+    except UnicodeDecodeError:
+        return _FAST_PARSE_FALLBACK
+    if status not in _TERMINAL_JOURNAL_STATUSES:
+        fh.seek(max(0, file_size - 16))
+        if fh.read(16).rstrip().endswith(b"}"):
+            return None
+        return _FAST_PARSE_FALLBACK
+    tail_offset = max(0, file_size - _JOURNAL_TAIL_WINDOW_BYTES)
+    fh.seek(tail_offset)
+    tail = fh.read(file_size - tail_offset)
+    receipt_pos = tail.rfind(_TOP_LEVEL_RECEIPT_MARKER)
+    if receipt_pos < 0:
+        return _FAST_PARSE_FALLBACK
+    try:
+        receipt_text = tail[receipt_pos + len(_TOP_LEVEL_RECEIPT_MARKER) - 1 :].decode("utf-8")
+        receipt, end_idx = _JSON_DECODER.raw_decode(receipt_text)
+    except (UnicodeDecodeError, ValueError):
+        return _FAST_PARSE_FALLBACK
+    if not isinstance(receipt, dict):
+        return _FAST_PARSE_FALLBACK
+    tail_after = receipt_text[end_idx:].strip()
+    if tail_after == "}":
+        after_receipt: dict[str, Any] = {}
+    elif tail_after.startswith(","):
+        try:
+            parsed_after = json.loads("{" + tail_after[1:])
+        except ValueError:
+            return _FAST_PARSE_FALLBACK
+        if not isinstance(parsed_after, dict):
+            return _FAST_PARSE_FALLBACK
+        after_receipt = parsed_after
+    else:
+        return _FAST_PARSE_FALLBACK
+    lineage = receipt.get("lineage")
+    if not isinstance(lineage, dict):
+        return None
+    goal_id = lineage.get("goal_id")
+    peer = normalize_todo_claimed_by(lineage.get("agent_id"))
+    if not isinstance(goal_id, str) or not goal_id or not peer:
+        return None
+    if "result_kind" in after_receipt:
+        result_kind = after_receipt["result_kind"]
+    else:
+        rk_pos = tail.rfind(_TOP_LEVEL_RESULT_KIND_MARKER, 0, receipt_pos)
+        if rk_pos < 0:
+            return _FAST_PARSE_FALLBACK
+        try:
+            rk_slice = tail[rk_pos + len(_TOP_LEVEL_RESULT_KIND_MARKER) : receipt_pos].decode("utf-8")
+            result_kind, rk_end = _JSON_DECODER.raw_decode(rk_slice)
+        except (UnicodeDecodeError, ValueError):
+            return _FAST_PARSE_FALLBACK
+        if not rk_slice[rk_end:].lstrip().startswith(","):
+            return _FAST_PARSE_FALLBACK
+    return {
+        "goal_id": goal_id,
+        "agent_id": peer,
+        "status": status,
+        "result_kind": result_kind,
+        "turn_key": top_turn_key or receipt.get("turn_key"),
+        "settlement_effect_id": receipt.get("settlement_effect_id"),
+    }
+
+
 def _parse_turn_journal_summary(path: Path) -> dict[str, Any] | None:
     try:
-        doc = json.loads(path.read_bytes())
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            fh.seek(0)
+            if file_size > _JOURNAL_FAST_PARSE_MIN_BYTES:
+                fast = _try_parse_large_canonical_journal(fh, file_size)
+                if fast is not _FAST_PARSE_FALLBACK:
+                    return fast
+                fh.seek(0)
+            doc = json.loads(fh.read())
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict) or doc.get("status") not in _TERMINAL_JOURNAL_STATUSES:
