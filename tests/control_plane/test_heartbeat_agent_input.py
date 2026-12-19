@@ -471,15 +471,30 @@ def test_app_loader_reuses_only_the_observed_cold_body(tmp_path, monkeypatch, wr
     observe(moved_cold, cwd=moved, turn_id="moved-turn-1")
     present(json.dumps(moved_cold))
     assert load("--permission-rule", "Keep evidence private.") == moved_cold
-    enter(moved, root="moved-turn-2", turn="moved-turn-2")
-    observe(moved_cold, cwd=moved, turn_id="moved-turn-2")
-    with transcript.open("a") as stream:
-        stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+
+    def boundary(kind, turn):
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {
+                "type": kind, "turn_id": turn, "root_turn_id": turn,
+            }}) + "\n")
+
+    # A completed root cannot vouch for a late hook in a moved workspace.
+    enter(moved, root="ended", turn="ended")
+    boundary("task_completed", "ended")
+    observe(moved_cold, cwd=moved, turn_id="ended")
     present(json.dumps(moved_cold))
     assert load("--permission-rule", "Keep evidence private.") == moved_cold
+    for kind in ("task_started", "task_complete", "task_completed", "turn_aborted"):
+        turn = f"before-{kind}"
+        enter(moved, root=turn, turn=turn)
+        observe(moved_cold, cwd=moved, turn_id=turn)
+        boundary(kind, "next" if kind == "task_started" else turn)
+        present(json.dumps(moved_cold))
+        assert load("--permission-rule", "Keep evidence private.") == moved_cold, kind
     enter(moved, root="moved-turn-3", turn="moved-turn-3")
     observe(moved_cold, cwd=moved, turn_id="moved-turn-3")
     present(json.dumps(moved_cold))
+    boundary("task_completed", "moved-turn-3")
     assert load("--permission-rule", "Keep evidence private.") == warm
 
 
