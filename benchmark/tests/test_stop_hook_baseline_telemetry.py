@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1287,6 +1288,45 @@ def _write_synthetic_rollout(
         )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize("owner", ["same", "other", "missing", "mode", "model", "no_config"])
+def test_budget_stop_checks_existing_session_owner_without_binding(tmp_path, owner):
+    rollout = _write_synthetic_rollout(
+        tmp_path / "rollout.jsonl",
+        snapshots=[{"input_tokens": 1500, "output_tokens": 200, "total_tokens": 1700}],
+    )
+    env = worker_env(tmp_path, session_text=rollout.read_text())
+    assert run_once(env)["ok"]
+    logs = tmp_path / "logs"
+    prior_wakes = list((logs / "wakes").iterdir())
+    assert summarize_trial_telemetry(logs)["total_tokens"] == 1700
+    binding = tmp_path / "logs/.codex-home.sha256"
+    history = tmp_path / "logs/sessions/session-0.jsonl"
+    original = history.read_bytes()
+    if owner == "missing":
+        binding.unlink()
+    if owner == "other":
+        env["LOOPX_CODEX_HOME"] = str(tmp_path / "other-home")
+    if owner == "mode":
+        env.update(LOOPX_EXECUTION_MODE="turn", LOOPX_VALIDATION_COMMAND_JSON='["true"]')
+    if owner == "model":
+        env["MODEL_NAME"] = "other-fixture-model"
+    config = Path(env["LOOPX_CODEX_HOME"]) / "config.toml"
+    if owner == "no_config":
+        config.unlink()
+    sealed = config.read_bytes() if config.exists() else None
+    before = binding.read_bytes() if binding.exists() else None
+    receipt = run_once(env | {"LOOPX_PHASE_DEADLINE_EPOCH": str(int(time.time()) + 60)})
+    assert receipt["ok"] and receipt["budget_exhausted"] and not receipt["host_invoked"]
+    usage = summarize_trial_telemetry(logs, exclude_wake_dirs=prior_wakes)
+    assert usage["wake_count"] == 1 and usage["missing_wake_receipts"] == 0
+    expected_usage = (True, 1700) if owner == "same" else (False, None)
+    assert (usage["usage_verified"], usage["total_tokens"]) == expected_usage
+    assert receipt.get("session_log_unverified", False) is (owner != "same")
+    assert (binding.read_bytes() if binding.exists() else None) == before
+    assert history.read_bytes() == original
+    assert (config.read_bytes() if config.exists() else None) == sealed
 
 
 def test_read_wake_receipts_handles_exclusions_symlinks_and_corrupt_entries(tmp_path):
