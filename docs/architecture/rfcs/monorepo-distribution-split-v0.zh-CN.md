@@ -326,6 +326,11 @@ Worker 目录之外、无需参数的单个可执行程序。Turn 绑定原验�
 
 ### 职责与安装验收
 
+普通发行包与 Core 共享运行时文件，必须使用不同环境。安装 Doctor 在两个安装顺序下
+都拒绝所有权重叠，同版本也不例外；仅含元数据的 Meta 与 Core 组合仍受支持。
+恢复时使用干净环境，因为卸载任一重叠包都可能删除共享文件。这项诊断不代表原地
+迁移通过验收，也不改变任务状态。
+
 参考领域包使用一个受支持的 Python 模块 `loopx.domain_packs.operator_runtime`。
 Core 在调用进程内检查 BYOC 隔离状态，并提供受支持的 Node 命令和算子模块 URI。
 该模块导出 `validateDomainPackManifest` 与 `runDomainPackOperator`。

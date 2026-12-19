@@ -477,6 +477,13 @@ distribution, verify clean minimal installation, optional-package absence,
 upgrade and rollback through its supported commands. Use the TS migration
 payoff table for cross-runtime cost; do not introduce a parallel scorecard.
 
+The ordinary distribution and Core share runtime files and must use separate
+environments. Installation Doctor rejects overlapping ownership in either install
+order, including equal versions; metadata-only Meta plus Core remains supported.
+Recovery uses a clean environment, since uninstalling either overlapping package
+can delete shared files. This diagnosis does not qualify in-place migration or
+change any task state.
+
 The file-count ratchet remains an architectural guard, not the optimization
 objective. Moving a file while retaining its shim does not reduce that count;
 combining unrelated responsibilities to meet it is not a successful refactor.
