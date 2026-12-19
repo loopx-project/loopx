@@ -54,25 +54,27 @@ export function ManagedExecutorHandoff(props: Props) {
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
   }, [eligible, attempt, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId, source.requiredMode]);
+  const hasActionChange = Boolean(onActionChange);
   useLayoutEffect(() => {
-    if (!onActionChange) return;
-    if (!eligible) { onActionChange(null); return; }
+    const notify = onActionChangeRef.current;
+    if (!hasActionChange || !notify) return;
+    if (!eligible) { notify(null); return; }
     if (source.requiredMode === null) {
-      onActionChange({ label: '', disabled: true, error: t('loopx.switch.permissionChanged') });
+      notify({ label: '', disabled: true, error: t('loopx.switch.permissionChanged') });
       return;
     }
     if (failed) {
-      onActionChange({ label: t('loopx.switch.retry'), disabled: blocked, retry: true });
+      notify({ label: t('loopx.switch.retry'), disabled: blocked, retry: true });
       return;
     }
-    if (!destinations.length) { onActionChange(null); return; }
+    if (!destinations.length) { notify(null); return; }
     const available = destinations.some(option => option.available);
-    onActionChange({
+    notify({
       label: title(destinations),
       disabled: blocked || !available,
       reason: !available ? t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported') : undefined,
     });
-  }, [onActionChange, eligible, source.requiredMode, failed, destinations, blocked]);
+  }, [hasActionChange, eligible, source.requiredMode, failed, destinations, blocked]);
   useLayoutEffect(() => () => { onActionChangeRef.current?.(null); }, []);
   useLayoutEffect(() => {
     const next = openSignal ?? 0;

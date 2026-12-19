@@ -1069,8 +1069,9 @@ function AgentConversations({
   );
   const hasUnrestrictedBadge = Boolean(view.kind === 'history' && observed?.sessionId === selected?.sessionId && observed?.unrestricted);
   const hasManagedMenu = Boolean(view.kind === 'history' && selected && canManage && control);
-  const showLinkedMeta = Boolean(linked && initial && (notice || source?.onSource));
-  const showSessionNav = Boolean(selected && (!initial || hasUnrestrictedBadge || hasManagedMenu || showLinkedMeta));
+  const showLinkedNotice = Boolean(linked && initial && notice);
+  const showInlineSource = Boolean(!hasManagedMenu && initial && source?.onSource);
+  const showSessionNav = Boolean(selected && (!initial || hasUnrestrictedBadge || hasManagedMenu || showLinkedNotice || showInlineSource));
   const hasMenuMeta = Boolean(hasManagedMenu && control && (
     (notice && !notice.retry)
     || control.replyRoutes.length > 0
@@ -1146,12 +1147,12 @@ function AgentConversations({
             {observed.unrestricted.confirmed && !refreshError
               ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
           </span>}
-        {showLinkedMeta && notice && (
+        {showLinkedNotice && notice && (
           <div className="original-continuation-note" role="status">
             <span>{notice.text}</span>
           </div>
         )}
-        {showLinkedMeta && source?.onSource && (
+        {showInlineSource && source?.onSource && (
           <button className="text-btn original-nav-link" type="button" onClick={source.onSource}>
             {t('loopx.attached.source')}
           </button>

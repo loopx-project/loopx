@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
@@ -296,6 +297,60 @@ test('a recent native reply ends its long submission without renewing unrelated 
     [{ ...prompt, createdAt: new Date(checkedAt + 10).toISOString() }, reply],
     [prompt, { ...reply, createdAt: new Date(checkedAt - 10).toISOString() }],
   ]) assert.deepEqual(continuationNotice(check, now, messages), stale);
+});
+
+test('an owner keeps the inline source link when history errors or turn controls are unavailable', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  const { t: tr } = await import('../src/i18n');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  let mode: 'error' | 'no-control' = 'error';
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('native-turn?')) return new Response(null, { status: 503 });
+    if (mode === 'error') return new Response(null, { status: 503 });
+    if (path.endsWith('?goal_id=book&managed_agent_id=editor&session_id=received')) return Response.json({
+      ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+      managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [session],
+    });
+    assert.equal(path, '/api/loopx/api/chat/sessions/received');
+    return Response.json({ ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+      { role: 'agent', turn_id: 'later', message_id: 'm1', text: 'History loaded without controls' },
+    ] });
+  });
+  for (const currentMode of ['error', 'no-control'] as const) {
+    mode = currentMode;
+    let opened = false;
+    let ui!: ReactTestRenderer;
+    await act(async () => {
+      ui = create(React.createElement(ManagedConversation, {
+        handoff, active: true, token: 'test', onSource: () => { opened = true; },
+      }));
+    });
+    try {
+      const nav = ui.root.findByProps({ className: 'original-session-nav' });
+      assert.equal(ui.root.findAllByProps({ 'data-managed-controls': 'true' }).length, 0);
+      assert.equal(nav.findAllByProps({ className: 'original-continuation-note' }).length, 0);
+      const sourceBtn = nav.findByProps({ className: 'text-btn original-nav-link' });
+      assert.ok(sourceBtn.children.includes(tr('loopx.attached.source')));
+      sourceBtn.props.onClick();
+      assert.equal(opened, true, currentMode);
+      if (currentMode === 'error') assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+      else assert.match(JSON.stringify(ui.toJSON()), /History loaded without controls/);
+    } finally {
+      await act(async () => ui.unmount());
+    }
+  }
+});
+
+test('original-session-nav stays sticky and clears the glass topbar in attached history', () => {
+  const css = readFileSync(new URL('../src/loopx/loopx.css', import.meta.url), 'utf8');
+  assert.match(css, /\.original-session-nav\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;[^}]*z-index:\s*2;[^}]*background:\s*var\(--bg\);/);
+  assert.match(css, /\.main:has\(>\s*\.composer-slot\)\s*>\s*\.scroller\s+\.attached-history\s+\.original-session-nav\s*\{\s*top:\s*var\(--chat-top-overlap,\s*0px\);\s*\}/);
+  assert.match(css, /@media\s*\(max-height:\s*390px\)\s*\{\s*\.original-session-nav\s*\{\s*position:\s*static;\s*\}\s*\}/);
 });
 
 test('a link needs one completed receiver in the same Goal lifetime, including older AGY imports', () => {
