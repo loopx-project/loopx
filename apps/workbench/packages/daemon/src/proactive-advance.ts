@@ -16,6 +16,8 @@ export function transientError(code: string | null, text: string): boolean {
   const detail = [code, text].join(' ').replace(/[_-]/g, ' ');
   if (/\b(?:invalid api key|invalid grant|login required|permission denied|unauthori[sz]ed|forbidden|auth|authentication|authorization|oauth)\b|认证/i.test(detail)) return false;
   if (/\b(?:quota|credits?|billing|(?:plan|resource) exhausted|(?:usage|weekly|daily) limit|insufficient|token limit|context (?:window|length|limit|too long|exceeded))\b|余额|额度|上下文(?:过长|超限|长度|窗口)/i.test(detail)) return false;
+  // Account limits can name any window; temporary rate limits alone remain retryable.
+  if (/\bexhausted\b[^.!?\r\n]*\blimits?\b|\blimits?\b[^.!?\r\n]*\bexhausted\b/i.test(detail)) return false;
   return status !== undefined || /overloaded|rate.?limit|Connection error|timed out|ECONNRESET|fetch failed|socket hang up/i.test(text);
 }
 export function parseAdvance(text: string, answer: string): AdvanceDecision {
