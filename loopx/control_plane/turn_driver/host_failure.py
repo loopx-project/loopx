@@ -4,9 +4,61 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+import re
 from typing import Any
 
 from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
+
+
+QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600
+QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000
+_QUOTA_RESET_DURATION_RE = re.compile(
+    r"(?:resets?\s+(?:in|after)|retry[\s-]+after:?|try\s+again\s+in)\s+"
+    r"(?=\d)(?:(?P<h>\d{1,3})h\s*)?(?:(?P<m>\d{1,3})m\s*)?(?:(?P<s>\d{1,5})s)?\b",
+    re.IGNORECASE,
+)
+
+
+def extract_quota_reset_seconds(
+    text: str | None,
+    *,
+    min_seconds: int = QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS,
+    max_seconds: int = QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS,
+) -> int | None:
+    """Extract a clamped numeric quota reset duration without leaking provider prose."""
+    if not text:
+        return None
+    match = _QUOTA_RESET_DURATION_RE.search(text)
+    if match is None:
+        return None
+    if not any(match.group(unit) for unit in ("h", "m", "s")):
+        return None
+    parsed = (
+        int(match.group("h") or 0) * 3600
+        + int(match.group("m") or 0) * 60
+        + int(match.group("s") or 0)
+    )
+    if parsed <= 0:
+        return None
+    return max(min_seconds, min(max_seconds, parsed))
+
+
+def chat_agent_error_host_observation(exc: BaseException, error_code: str) -> dict[str, Any]:
+    """Build a bounded, public-safe host observation from a typed CodexChatAgentError."""
+    failure_kind = classify_host_runner_exception(exc)[1]
+    reset_seconds: int | None = None
+    if error_code == "quota_exhausted" or failure_kind == "quota_exhausted":
+        reset_seconds = extract_quota_reset_seconds(str(exc))
+        if reset_seconds is None and exc.__cause__ is not None:
+            reset_seconds = extract_quota_reset_seconds(str(exc.__cause__))
+    return {
+        "ok": False,
+        "reason": "CodexChatAgentError:" + error_code,
+        "returncode": None,
+        "error_code": error_code,
+        "failure_kind": failure_kind,
+        **({"quota_reset_seconds": reset_seconds} if reset_seconds is not None else {}),
+    }
 
 
 PRE_DISPATCH_RE_RAISED_LAUNCH_CODES = frozenset(

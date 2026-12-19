@@ -39,6 +39,7 @@ _GOVERNANCE_CONTRACT_REMINDER = (
 
 _STEWARD_ADVANCEMENT_INSTRUCTIONS = (
     "\nSteward advancement instructions: Evaluate the monitor prompt and signal snapshot against authorized recipients (`context_delegation.targets`), prior receipts (`prior_handoff_receipts`, avoid duplicate delivery for unchanged PR@headRefOid), and open user todos (`open_user_todos`). "
+    "A PR@headRefOid counts as already handed off only when a delivered receipt (`prior_handoff_receipts[*].subject`) or an exact-head Inbox record proves it. Earlier report prose, failed or unsettled turns, and claims that `main` already covers the change are not delivery; a stalled open PR that `main` supersedes still needs one handoff asking its owner to close or rebase it. "
     "When `signal_snapshot.repository_snapshot.items` is present, each PR carries `mergeable`, `checks_summary`, `bypassed_gates`, `stalled_since`, `author_replied_after_request_changes`, optional `stalled_bucket` (`awaiting_maintainer_reply` | `under_24h` | `24h_to_72h` | `72h_plus` | `7d_plus`), and `review_summary` (`effective_verdict`, `has_review_conflict`, `stale_review_count`, `latest_request_changes_review_id`, `stalled_since`, `author_replied_after_request_changes`, `approval_sources` including `independent_review` for exact-head OWNER/MEMBER/COLLABORATOR/CONTRIBUTOR non-author non-bot approvals alongside model-declared approvals, and `exact_head_reviews` with `author_association`, `author_is_bot`, `independent_review`, `reviewer_declaration`, `valid_verdict_review`, `author_owned_fallback`). Keep triage read-only; never execute merges here. "
     "You may include optional top-level JSON fields alongside the normal kernel fields: "
     "`context_handoff` (single object or array <=32 of {goal_id, agent_id, brief} with `schema_version='collaboration_brief_v0'` and `inputs=[]` when referencing URLs/PRs, restricted to `context_delegation.targets`), "
@@ -135,10 +136,50 @@ def steward_followup_context(
         single = as_optional_dict(resp.get("context_handoff_receipt"))
         if single is not None:
             receipts.append(single)
-        for receipt in receipts:
-            prior.append({k: receipt.get(k) for k in ("goal_id", "agent_id", "source_id", "request_id", "delivered_at")})
+        subjects = _receipt_subjects(resp.get("context_handoff"), receipts)
+        for receipt, subject in zip(receipts, subjects):
+            row = {k: receipt.get(k) for k in ("goal_id", "agent_id", "source_id", "request_id", "delivered_at")}
+            if subject is not None:
+                row["subject"] = subject
+            prior.append(row)
     payload["prior_handoff_receipts"] = prior[:40]
     return payload
+
+
+_GITHUB_PR_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
+
+
+def _receipt_subjects(
+    requests: object, receipts: Sequence[Mapping[str, object]],
+) -> list[dict[str, object] | None]:
+    """Pair delivered receipts with the brief each one delivered, when the pairing is exact.
+
+    The persisted turn response keeps the requested handoffs next to receipts for
+    the recipients that were delivered. Subjects are attached only when every
+    request produced a receipt for the same recipient, so a partial delivery can
+    never lend a failed request's subject to a different receipt.
+    """
+    rows = [requests] if isinstance(requests, Mapping) else requests
+    if not isinstance(rows, list) or len(rows) != len(receipts):
+        return [None] * len(receipts)
+    subjects: list[dict[str, object] | None] = []
+    for request, receipt in zip(rows, receipts):
+        request_row = as_mapping(request)
+        if any(request_row.get(key) != receipt.get(key) for key in ("goal_id", "agent_id")):
+            return [None] * len(receipts)
+        brief = as_mapping(request_row.get("brief"))
+        purpose = as_str(brief.get("purpose")).strip()
+        raw_inputs = brief.get("inputs")
+        inputs = [item for item in raw_inputs if isinstance(item, str)] if isinstance(raw_inputs, list) else []
+        text = " ".join([as_str(brief.get("purpose")), as_str(brief.get("context")), *inputs])
+        pull_requests = list(dict.fromkeys(_GITHUB_PR_URL.findall(text)))[:8]
+        subject: dict[str, object] = {}
+        if purpose:
+            subject["purpose"] = purpose[:160]
+        if pull_requests:
+            subject["pull_requests"] = pull_requests
+        subjects.append(subject or None)
+    return subjects
 
 
 def _review_deferred(view: Mapping[str, object], agent_id: object) -> dict[str, object]:
@@ -285,6 +326,43 @@ def governance_replan_context(
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return payload
+
+
+def resolve_steward_validation_context(
+    host: StewardTurnHostProtocol,
+    *,
+    session_id: str,
+    turn_id: str,
+    adapter: object,
+    context: Mapping[str, object],
+) -> dict[str, object]:
+    """Preserve authoritative context_delegation.targets when prompt delta elided it."""
+    delegation = as_mapping(context.get("context_delegation"))
+    if isinstance(delegation.get("targets"), list):
+        return as_dict(context)
+    if "unchanged_since_snapshot" not in delegation and "read_reference" not in delegation:
+        return as_dict(context)
+    pending = getattr(adapter, "_pending_context_delta_state", None)
+    full_offloaded = as_mapping(getattr(pending, "full_offloaded_context", None))
+    full_delegation = as_mapping(full_offloaded.get("context_delegation"))
+    if isinstance(full_delegation.get("targets"), list) and (
+        not delegation.get("source_id") or full_delegation.get("source_id") == delegation.get("source_id")
+    ):
+        return {**as_dict(context), "context_delegation": as_dict(full_delegation)}
+    controller = getattr(host, "controller", None)
+    registry_path = getattr(controller, "registry_path", None)
+    runtime_root = getattr(controller, "coordination_runtime_root", None)
+    if isinstance(registry_path, Path) and isinstance(runtime_root, Path):
+        from ..manager_context import authority
+
+        session = as_dict(host.store.load_session(session_id) or {})
+        turn = as_dict(host.store.load_turn(session_id, turn_id) or {})
+        live_grant = authority(runtime_root, registry_path, session, turn)
+        if isinstance(live_grant.get("targets"), list) and (
+            not delegation.get("source_id") or live_grant.get("source_id") == delegation.get("source_id")
+        ):
+            return {**as_dict(context), "context_delegation": live_grant}
+    return as_dict(context)
 
 
 def normalize_steward_actions(

@@ -376,3 +376,63 @@ for raw in sys.stdin:
         assert "example value" not in logs and "/opt/example" not in logs and "/etc/example" not in logs
     finally:
         session.close()
+
+
+def test_oar_activity_steps_project_redacted_commands_files_tools_and_safe_reasoning():
+    from loopx.presentation.codex_activity import OarActivitySteps, public_activity_event, terminal_step_outcome
+
+    now = 10.0
+    activity = OarActivitySteps(protected_paths=["/work/project"], clock=lambda: now)
+
+    # 1. Raw reasoning never persists private thought text; public_activity_event keeps empty title.
+    r_events = activity.consume({"kind": "reasoning", "content": {"kind": "text", "text": "Secret internal thought /etc/passwd"}})
+    assert len(r_events) == 1
+    phase_kind, r_step = r_events[0]
+    assert phase_kind == "reasoning" and r_step["kind"] == "reasoning" and r_step["state"] == "running"
+    assert r_step["title"] == "" and "detail" not in r_step
+    assert "Secret" not in json.dumps(public_activity_event({"kind": "agent.phase", "payload": {"step": r_step}}))
+
+    # 2. Tool call started -> tool_call_input -> tool_call_ended keeps pinned kind/id and redacts secrets & paths.
+    now = 11.25
+    started = activity.consume({"kind": "tool_call_started", "callId": "call-cmd-1", "tool": "run_command"})
+    assert [row[0] for row in started] == ["reasoning", "tool"]
+    assert started[0][1]["state"] == "completed" and started[0][1]["duration_ms"] == 1250
+    assert started[1][1]["kind"] == "command" and started[1][1]["state"] == "running"
+
+    updated = activity.consume({
+        "kind": "tool_call_input",
+        "callId": "call-cmd-1",
+        "input": {"CommandLine": "pytest /work/project/tests/test_app.py --token 'secret-12345' /etc/private"},
+    })
+    assert len(updated) == 1
+    assert updated[0][1]["id"] == started[1][1]["id"]
+    assert updated[0][1]["kind"] == "command"
+    assert "tests/test_app.py" in updated[0][1]["title"]
+    assert "secret-12345" not in json.dumps(updated) and "/etc/private" not in json.dumps(updated)
+    assert "***" in updated[0][1]["title"] and "[local-path]" in updated[0][1]["title"]
+
+    now = 13.75
+    ended = activity.consume({"kind": "tool_call_ended", "callId": "call-cmd-1", "result": "failed", "exitCode": 2})
+    assert len(ended) == 1
+    cmd_done = ended[0][1]
+    assert cmd_done["state"] == "failed" and cmd_done["exit_code"] == 2 and cmd_done["duration_ms"] == 2500
+    assert terminal_step_outcome(cmd_done) == {"id": "call-cmd-1", "kind": "command", "state": "failed", "exit_code": 2}
+
+    # 3. File edit tool omits raw Content/Replacement while projecting relative project file paths.
+    activity.consume({"kind": "tool_call_started", "callId": "call-edit-1", "tool": "edit_file",
+                      "input": {"Path": "/work/project/src/view.tsx", "Replacement": "PRIVATE_BODY_DO_NOT_LOG"}})
+    now = 14.0
+    edit_done = activity.consume({
+        "kind": "tool_call_ended",
+        "callId": "call-edit-1",
+        "result": "ok",
+        "fileChanges": [{"path": "/work/project/src/view.tsx", "kind": "modify"}],
+    })[0][1]
+    assert edit_done["kind"] == "file_change" and edit_done["state"] == "completed"
+    assert edit_done["title"] == "src/view.tsx" and edit_done["count"] == 1
+    assert "PRIVATE_BODY_DO_NOT_LOG" not in json.dumps(edit_done)
+
+    # 4. Unconfirmed turn failure leaves in-flight tool steps uncompleted instead of faking completion.
+    activity.consume({"kind": "tool_call_started", "callId": "call-open", "tool": "read_file",
+                      "input": {"Path": "/work/project/README.md"}})
+    assert activity.finish_turn(completed=False) == []

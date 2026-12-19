@@ -27,7 +27,7 @@ import {
   stageAgySessionToCli,
 } from './agy-history.js';
 import { agyLiveUsage } from './session-usage.js';
-import { observeAgySubagents } from './agy-subagents.js';
+import { observeAgySubagents, readAgySubagentHistory } from './agy-subagents.js';
 import { agyImageTool } from './agy-image.js';
 import { agyBrowserTool, agySearchTool } from './agy-web.js';
 import { commandExists } from '../util.js';
@@ -466,10 +466,8 @@ export class AgyAdapter extends AcpAdapter {
     return { rows, complete: true };
   }
 
-  async loadSubagentHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
-    const found = await findAgyTranscript(agyStoreDirs(this.env, cwd), agentSessionId, true);
-    if (!found) return [];
-    return readAgyHistory(found.transcriptPath, found.brainDir, { includeSystemTurns: true });
+  async readSubagentHistory(conversationId: string, cwd: string, opts?: { threadId?: string; maxEvents?: number; running?: boolean }) {
+    return readAgySubagentHistory(agyStoreDirs(this.env, cwd), conversationId, opts);
   }
 
   override async loadHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {

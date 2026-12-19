@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Api } from '../src/api';
-import { canContinueLaunch } from '../src/loopx/launch';
+import { canContinueLaunch, canContinueLaunchPermission, isReviewedLaunchLimits } from '../src/loopx/launch';
 import { setLocale, t } from '../src/i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from '../src/loopx/discovery';
 import { goalDraftInput, type GoalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
@@ -407,7 +407,105 @@ test('the managed choice survives review and confirmation, but not an edited des
   assert.equal(canContinueLaunch(launchLimits, 'workspace_auto', false, 'a'.repeat(1001)), false);
   assert.equal(canContinueLaunch(launchLimits, 'workspace_auto', true, 'photo'), false);
   assert.equal(canContinueLaunch(launchLimits, 'full_access', false, 'task'), false);
+  assert.equal(canContinueLaunch(launchLimits, 'read_only', false, 'task'), false);
   assert.equal(canContinueLaunch(undefined, 'workspace_auto', false, 'task'), false);
+  // Reviewed OAR executors (agy/pi/opencode) allow both workspace_auto and full_access, while still rejecting read_only, media, and oversized drafts.
+  for (const executorId of ['agy-cli', 'pi', 'opencode']) {
+    const reviewedLimits = { ...launchLimits, executorId };
+    assert.equal(isReviewedLaunchLimits(reviewedLimits), true);
+    assert.equal(canContinueLaunchPermission(reviewedLimits, 'workspace_auto'), true);
+    assert.equal(canContinueLaunchPermission(reviewedLimits, 'full_access'), true);
+    assert.equal(canContinueLaunchPermission(reviewedLimits, 'read_only'), false);
+    assert.equal(canContinueLaunch(reviewedLimits, 'workspace_auto', false, 'task'), true);
+    assert.equal(canContinueLaunch(reviewedLimits, 'full_access', false, 'a'.repeat(1000)), true);
+    assert.equal(canContinueLaunch(reviewedLimits, 'full_access', false, 'a'.repeat(1001)), false);
+    assert.equal(canContinueLaunch(reviewedLimits, 'full_access', true, 'photo'), false);
+    assert.equal(canContinueLaunch(reviewedLimits, 'read_only', false, 'task'), false);
+  }
+  assert.equal(isReviewedLaunchLimits(launchLimits), false);
+  assert.equal(isReviewedLaunchLimits({ ...launchLimits, executorId: '   ' }), false);
+  assert.equal(canContinueLaunch({ ...launchLimits, executorId: '' }, 'full_access', false, 'task'), false);
+});
+
+test('LoopStarters routes eligible unscheduled discovery candidates to GoalConfirm when reviewedLimits is active, keeping scheduled starters one-click', async context => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { LoopStarters } = await import('../src/components/LoopStarters');
+  Object.assign(globalThis, { React });
+  const unscheduled = { ...candidate, id: 'cand-unscheduled', schedule: null, suggestedPermission: undefined };
+  const scheduled = { ...candidate, id: 'cand-scheduled', suggestedPermission: 'workspace_auto' as const };
+  const readOnlyUnscheduled = { ...candidate, id: 'cand-readonly', schedule: null, suggestedPermission: 'read_only' as const };
+  const tooLongUnscheduled = { ...candidate, id: 'cand-long', schedule: null, suggestedPermission: 'workspace_auto' as const, objective: 'x'.repeat(1001) };
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const status = {
+    id: 'scan-1', state: 'ready' as const, cwd: '/home/me/work', steps: [],
+    candidates: [unscheduled, scheduled, readOnlyUnscheduled, tooLongUnscheduled],
+  };
+  const api = {
+    ...h.api,
+    demo: false,
+    loopDiscovery: async () => status,
+    discoverLoops: async () => status,
+    dismissLoopCandidate: async (id: string) => ({ ok: true as const, dismissed: id }),
+  } as unknown as Api;
+  const customized: Array<Record<string, unknown>> = [];
+  const created: Array<Record<string, unknown>> = [];
+  const reviewedLimits = { executorId: 'agy-cli', maxLength: 1000, detailOverhead: 22 };
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const renderStarters = (props: Partial<React.ComponentProps<typeof LoopStarters>> = {}) => React.createElement(LoopStarters, {
+    api, cwd: '/home/me/work', token: 'test-token', agent: 'agy', model: null, effort: null,
+    reviewedLimits,
+    permissionFor: prefill => prefill.initialPermission ?? 'full_access',
+    onCreated: item => { created.push(item as unknown as Record<string, unknown>); },
+    onCustomize: prefill => { customized.push(prefill as unknown as Record<string, unknown>); },
+    ...props,
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(renderStarters()); await flush(); });
+  context.after(() => act(() => ui.unmount()));
+  // Open discovery panel and expand all 4 candidates.
+  await act(async () => { ui.root.findByProps({ className: 'loop-starter-card loop-starter-discover' }).props.onClick(); await flush(); });
+  const moreBtn = ui.root.findAllByProps({ className: 'loop-discovery-action' }).find(btn => String(btn.children.join('')).includes('1'));
+  if (moreBtn) await act(async () => { moreBtn.props.onClick(); await flush(); });
+  const createBtns = () => ui.root.findAllByProps({ className: 'loop-discovery-create' });
+  assert.equal(createBtns().length, 4);
+
+  // 1. Unscheduled candidate with full_access (resolved from composer) routes to onCustomize (GoalConfirm) with resolved initialPermission.
+  await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
+  assert.equal(customized.length, 1);
+  assert.equal(customized[0]!.text, unscheduled.objective);
+  assert.equal(customized[0]!.initialPermission, 'full_access');
+  assert.equal(h.calls.length, 0, 'reviewed candidate must not silently downgrade via one-click create');
+
+  // 2. Scheduled candidate still uses one-click create directly (unchanged).
+  await act(async () => { createBtns()[1]!.props.onClick(); await flush(); });
+  assert.equal(customized.length, 1);
+  assert.equal(created.length, 1);
+
+  // 3. Unscheduled read_only candidate is ineligible for reviewed auto-continue -> goes straight to one-click local create.
+  h.calls.length = 0;
+  await act(async () => { createBtns()[2]!.props.onClick(); await flush(); });
+  assert.equal(customized.length, 1);
+  assert.equal(created.length, 2);
+
+  // 4. Unscheduled candidate exceeding maxLength is ineligible -> goes straight to one-click local create.
+  await act(async () => { createBtns()[3]!.props.onClick(); await flush(); });
+  assert.equal(customized.length, 1);
+  assert.equal(created.length, 3);
+
+  // 5. When reviewedLimits is undefined (e.g. draftContinue=false or non-owner), unscheduled candidate goes straight to one-click create.
+  await act(async () => { ui.update(renderStarters({ reviewedLimits: undefined })); await flush(); });
+  await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
+  assert.equal(customized.length, 1);
+  assert.equal(created.length, 4);
+
+  // 6. Scheduled starter template pills remain one-click even when reviewedLimits is set.
+  await act(async () => { ui.update(renderStarters({ reviewedLimits })); await flush(); });
+  const templateCard = ui.root.findAllByProps({ className: 'loop-starter-card' })[0]!;
+  await act(async () => { templateCard.props.onClick(); await flush(); });
+  assert.equal(customized.length, 1);
+  assert.equal(created.length, 5);
 });
 
 test('an old daemon that ignores the managed destination cannot confirm a local Turn', async context => {

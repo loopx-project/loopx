@@ -358,7 +358,7 @@ export async function reconcileOrCleanupEmptyThread(
 }
 
 export interface OptimisticMainSendArgs {
-  api: Pick<Api, 'demo' | 'createThread' | 'setWriting' | 'dispatchTeam' | 'startTurn' | 'uploadVideo' | 'deleteThread' | 'thread' | 'historyPage'>;
+  api: Pick<Api, 'demo' | 'createThread' | 'setWriting' | 'dispatchTeam' | 'startTurn' | 'uploadVideo' | 'deleteThread' | 'thread' | 'historyPage'> & Partial<Pick<Api, 'sendQueuedNow'>>;
   selectedId: string | null;
   selected: Thread | null;
   running: boolean;
@@ -386,6 +386,7 @@ export interface OptimisticMainSendArgs {
   mentions?: AgentMention[];
   videos: PreparedVideo[];
   references: string[];
+  mode?: 'send' | 'queue' | 'steer';
   teamAttachmentsError: string;
   setThreads: Dispatch<SetStateAction<Thread[]>>;
   setSelectedId: (id: string | null) => void;
@@ -445,10 +446,16 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       setSelectedId(id); setDraftSectionId(null); setDraftWorktree(false);
     }
     stickToBottom.current = true;
-    await api.startTurn(id, text, outgoingImages, {
+    const result = await api.startTurn(id, text, outgoingImages, {
       queue: true, mentions, references,
       videos: await Promise.all(videos.map(async video => (await api.uploadVideo(id!, video.file)).id)),
     });
+    if ('queued' in result && args.mode === 'steer' && api.sendQueuedNow) {
+      await api.sendQueuedNow(id, result.id).catch(err => {
+        if (err instanceof ApiError && err.status === 404) return;
+        throw err;
+      });
+    }
     refreshThreads();
     return;
   }
@@ -627,7 +634,14 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       }
     } else if ('queued' in result) {
       if (optTurn) optimistic.remove(optTurn.localId);
-      setThreads(prev => appendQueuedToThreads(prev, id!, createQueuedPreview(result.id, text, images, videos, mentions)));
+      if (args.mode === 'steer' && api.sendQueuedNow) {
+        await api.sendQueuedNow(id!, result.id).catch(err => {
+          if (err instanceof ApiError && err.status === 404) return;
+          throw err;
+        });
+      } else {
+        setThreads(prev => appendQueuedToThreads(prev, id!, createQueuedPreview(result.id, text, images, videos, mentions)));
+      }
     }
     refreshThreads();
   } catch (error) {

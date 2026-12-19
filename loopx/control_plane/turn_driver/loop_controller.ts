@@ -6,7 +6,7 @@ import { settlementIdentityFromPlan } from "../effect_program.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 import { COMPLETE_TURN_DECISION_VERSION, completePlanningFacts,
   turnEnvelopeRoute as typedTurnRoute } from "../quota/turn_envelope.ts";
-import { replanFollowup } from "../quota/run_decision.ts";
+import { quotaCooldownSeconds, replanFollowup } from "../quota/run_decision.ts";
 import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
@@ -634,6 +634,32 @@ function failedBeforeTaskValidation(result: JsonObject, observed: JsonObject): b
     && !has(observed, "task_validation") && result.validation == null;
 }
 
+function provenReplanQuotaExhaustion(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
+  const recovery = object(observed.recovery);
+  const receipt = object(result.receipt), eligibility = object(receipt.commit_eligibility);
+  const effects = object(result.effects), binding = unspentBinding(result, observed);
+  const failureKind = object(result.host_failure).kind;
+  const quotaFailure = failureKind === "quota_exhausted"
+    || (result.error_code === "quota_exhausted" && failureKind === "unknown");
+  const host = object(result.host).kind;
+  return quotaFailure && result.status === "failed" && result.result_kind === "host_failure"
+    && result.mode === "run_once" && result.resume_turn_key === receipt.turn_key
+    && result.agent_selection == null && result.quota_slot_spend_count === 0
+    && unspentStateWritten(result) && effects.quota_spent === false && effects.scheduler_acknowledged === false
+    && eligibility.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
+    && observed.automatic === true && object(observed.route).kind === "replan_required"
+    && object(observed.route).selected_todo == null
+    && binding?.binding_kind === "autonomous_replan" && binding.replan_obligation_id === obligation
+    && failedBeforeTaskValidation(result, observed) && observed.attempt === 1
+    && typeof host === "string" && !!host.trim()
+    && object(result.scheduler).completed !== true && isDeepStrictEqual(result.admission, observed.admission)
+    && !has(observed, "cited") && !has(observed, "cited_obligation") && !has(observed, "host_kind")
+    && !has(observed, "validation") && observed.settlement_matches === false && result.settlement_result == null
+    && recovery.schema_version === "loopx_turn_recovery_decision_v0"
+    && recovery.retry_failed === true && recovery.can_continue === true && recovery.action === "continue"
+    && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
+}
+
 function provenReplanRejection(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
   const recovery = object(observed.recovery);
   const receipt = object(result.receipt), eligibility = object(receipt.commit_eligibility);
@@ -736,14 +762,19 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || decision.effective_action !== EffectiveAction.NORMAL_RUN) return {};
     return exhaustedRecovery(result, params.recovered_progress, actor);
   }
-  const rejected = fresh.route === "replan_required"
-    && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed");
+  const quotaExhaustedReplan = fresh.route === "replan_required"
+    && result.result_kind === "host_failure"
+    && (result.error_code === "quota_exhausted" || object(result.host_failure).kind === "quota_exhausted");
+  const rejected = (fresh.route === "replan_required"
+    && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed"))
+    || quotaExhaustedReplan;
   const failedChoice = fresh.route !== "replan_required"
     && result.status === "failed"
     && result.ok === false
     && (result.result_kind === "host_failure" || result.result_kind === "validation_failed")
     && (result.result_kind !== "host_failure"
-      || (!text(result.error_code) && object(result.host_failure).kind !== "contract_rejected"))
+      || ((!text(result.error_code) || result.error_code === "quota_exhausted")
+        && object(result.host_failure).kind !== "contract_rejected"))
     && object(result.agent_selection).host_invoked === true
     && object(result.effects).host_invoked === true
     && object(result.effects).quota_spent === false
@@ -759,6 +790,10 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || requestedObligation !== obligation) return {};
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
+    if (quotaExhaustedReplan && provenReplanQuotaExhaustion(result, observed, obligation)) {
+      const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
+      return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
+    }
     if (!provenReplanRejection(result, observed, obligation)) return {};
     return replanFollowup(decision, waitCount, {
       obligation: observed.obligation, deliveredObligation: observed.delivered_obligation,

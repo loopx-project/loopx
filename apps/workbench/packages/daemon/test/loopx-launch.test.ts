@@ -1566,3 +1566,107 @@ test('disabling auto-title while Core goal.update preview is in flight cancels t
   assert.equal(service.binding(done.threadId)?.goalTitle, preview.title);
   assert.equal(recorded.length, 0);
 });
+
+test('reviewed OAR executors allow full_access auto-continue while codex, read_only, non-owner and consent mismatches stay rejected', async () => {
+  for (const [agent, goalAgentId] of [['agy', 'agy-cli'], ['pi', 'pi'], ['opencode', 'opencode']] as const) {
+    mode = 'confirmed';
+    receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false };
+    const dataDir = mkdtempSync(join(tmpdir(), `loopx-full-access-${agent}-`));
+    const manager = fakeManager();
+    const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), 'registry.json');
+    writeFileSync(registry, JSON.stringify({ goals: [] }));
+    const makeService = () => {
+      const svc = new LoopxService({
+        dataDir, core,
+        adapters: new Map([
+          [agent, { id: agent, capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+          [`${agent}-other`, { id: agent, capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+          ['codex', { id: 'codex', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+          ['claude', { id: 'claude', capabilities: { permissionModes: ['ask', 'auto_edit', 'full_access'] } }],
+        ]) as never,
+        dirs: { all: () => [root] } as never,
+        cli: { command: [process.execPath, fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url))], registry },
+      });
+      svc.attach(manager.api as never);
+      return svc;
+    };
+    const service = makeService();
+    const request = {
+      agent, cwd: granted, permission: 'full_access', objective: `Run ${agent} with full access`,
+      executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId, model: 'gemini',
+    };
+    // Security guards still fail closed for non-owner, missing consent, named account, read_only, and oversized objective.
+    await rejects(service.preview(request), 403);
+    for (const patch of [
+      { unrestrictedExecutor: undefined },
+      { unrestrictedExecutor: 'codex' },
+      { agent: `${agent}-other` },
+      { permission: 'read_only' },
+      { objective: 'a'.repeat(1001) },
+    ]) {
+      await rejects(service.preview({ ...request, ...patch }, undefined, true), 400);
+    }
+    // Critical invariant: codex and unsupported agents must NEVER allow full_access managed launch,
+    // even for owner or with a forged unrestrictedExecutor ID.
+    for (const isOwner of [false, true]) {
+      await rejects(service.preview({
+        agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex task',
+        executionOwner: 'core_turn',
+      }, undefined, isOwner), 400);
+      await rejects(service.preview({
+        agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex forged',
+        executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId,
+      }, undefined, isOwner), 400);
+      await rejects(service.preview({
+        agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex same-id forged',
+        executionOwner: 'core_turn', unrestrictedExecutor: 'codex',
+      }, undefined, isOwner), 400);
+      await rejects(service.preview({
+        agent: 'claude', cwd: granted, permission: 'full_access', objective: 'Claude forged',
+        executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId,
+      }, undefined, isOwner), 400);
+      await rejects(service.preview({
+        agent: 'claude', cwd: granted, permission: 'full_access', objective: 'Claude same-id forged',
+        executionOwner: 'core_turn', unrestrictedExecutor: 'claude-code',
+      }, undefined, isOwner), 400);
+    }
+    // Wrong OAR executor/agent pairing is rejected with launch_owner_mismatch.
+    await rejects(service.preview({
+      ...request,
+      unrestrictedExecutor: goalAgentId === 'pi' ? 'agy-cli' : 'pi',
+    }, undefined, true), 400);
+    const preview = await service.preview(request, undefined, true);
+    assert.equal(preview.permission, 'full_access');
+    assert.equal(preview.executionOwner, 'core_turn');
+    assert.equal(preview.unrestrictedExecutor, goalAgentId);
+    assert.equal(proposals.get(preview.proposalId)?.normalized_parameters?.permission, 'workspace_write_on_confirmation');
+    const confirm = { ...request, proposalId: preview.proposalId };
+    // Apply must fail closed on non-owner, permission mismatch, or missing consent.
+    await rejects(service.apply(confirm), 403);
+    await rejects(service.apply({ ...confirm, permission: 'workspace_auto' }, true), 409);
+    await rejects(service.apply({ ...confirm, permission: undefined }, true), 409);
+    await rejects(service.apply({ ...confirm, unrestrictedExecutor: undefined }, true), 409);
+
+    const opened = await service.apply(confirm, true);
+    const binding = service.binding(opened.threadId);
+    assert.equal(binding?.permission, 'full_access');
+    assert.equal(binding?.goalAgentId, goalAgentId);
+    assert.equal(binding?.managedAgentId, goalAgentId);
+    assert.equal(binding?.managedLaunch?.confirmed, true);
+    assert.equal(manager.threads[0]?.permissionMode, 'full_access');
+    assert.equal(receiver.opens, 1);
+    assert.equal(receiver.enables, 1);
+    assert.deepEqual(manager.turns, []);
+
+    // Restart replay keeps permission, owner, and consent guards intact.
+    const restart = makeService();
+    await rejects(restart.apply(confirm), 403);
+    await rejects(restart.apply({ ...confirm, permission: 'workspace_auto' }, true), 409);
+    await rejects(restart.apply({ ...confirm, permission: undefined }, true), 409);
+    await rejects(restart.apply({ ...confirm, unrestrictedExecutor: undefined }, true), 409);
+    const replay = await restart.apply(confirm, true);
+    assert.equal(replay.threadId, opened.threadId);
+    assert.equal(replay.reused, true);
+    assert.equal('delivery' in replay && replay.delivery === 'uncertain', false);
+  }
+});
