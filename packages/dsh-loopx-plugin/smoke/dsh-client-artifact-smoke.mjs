@@ -54,6 +54,8 @@ const packedStaticEntries = new Set([
   'package/lib/types/client/locale.d.ts',
   'package/lib/types/client/rpc.d.ts',
   'package/lib/types/client/useGoalBar.d.ts',
+  'package/lib/types/driver-diagnostics.d.ts',
+  'package/lib/types/driver-error-pause.d.ts',
   'package/lib/types/driver.d.ts',
   'package/lib/types/goalbar/connection-rpc.d.ts',
   'package/lib/types/goalbar/events.d.ts',
