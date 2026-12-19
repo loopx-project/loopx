@@ -66,7 +66,7 @@ PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_RESULT_SCHEMA = (
     "loopx_prior_host_turn_closeout_preflight_result_v0"
 )
 UNSETTLED_HOST_TURN_RECOVERY_METHOD = "quota.unsettled_host_turn_recovery.read"
-UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA = (
+UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA = (
     "loopx_prior_host_turn_recovery_read_request_v0"
 )
 UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA = (
@@ -355,7 +355,7 @@ def _unsettled_host_turn_recovery(
             "project": str(project) if project else None}
     try:
         verdict = effect_runtime_result(UNSETTLED_HOST_TURN_RECOVERY_METHOD, {
-            "schema_version": UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA, "goal_id": goal_id, "agent_id": agent_id,
+            "schema_version": UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA, "goal_id": goal_id, "agent_id": agent_id,
             "candidate": selected, "missing_receipts": preflight.missing_receipts,
             "todo_source": todo_source, "committed_monitor_poll": preflight.monitor_poll,
             "recovery_admissions": preflight.admissions,
