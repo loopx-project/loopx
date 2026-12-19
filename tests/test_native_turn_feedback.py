@@ -306,14 +306,20 @@ def test_legacy_error_row_backfills_error_code_from_turn_without_rereading_typed
 
     def load_turn(session_id: str, turn_id: str):
         reads.append((session_id, turn_id))
+        if turn_id == "t3":
+            return {"session_id": session_id, "turn_id": turn_id, "error_code": "bad\x00code\n" + "x" * 100}
         return {"session_id": session_id, "turn_id": turn_id, "error_code": "host_tool_gate"}
 
     legacy = {"message_id": "err-1", "turn_id": "t1", "role": "error", "text": "Antigravity requested native permission."}
+    legacy_dup = {"message_id": "err-1-dup", "turn_id": "t1", "role": "error", "text": "Duplicate row."}
     already_typed = {"message_id": "err-2", "turn_id": "t2", "role": "error", "text": "Blocked.", "error_code": "host_tool_gate"}
-    projected = project_native_turn_feedback([legacy, already_typed], "s1", load_turn)
-    assert reads == [("s1", "t1")]
+    long_ctrl = {"message_id": "err-3", "turn_id": "t3", "role": "error", "text": "Long."}
+    projected = project_native_turn_feedback([legacy, legacy_dup, already_typed, long_ctrl], "s1", load_turn)
+    assert reads == [("s1", "t1"), ("s1", "t3")]
     assert projected[0]["error_code"] == "host_tool_gate"
     assert projected[1]["error_code"] == "host_tool_gate"
+    assert projected[2]["error_code"] == "host_tool_gate"
+    assert projected[3]["error_code"] == ("badcode" + "x" * 100)[:80]
 
 
 def test_chat_store_append_message_persists_error_code_and_gate_only_for_errors(tmp_path):
@@ -332,8 +338,8 @@ def test_chat_store_append_message_persists_error_code_and_gate_only_for_errors(
         role="error",
         text="Antigravity requested native permission.",
         turn_id="t1",
-        error_code="host_tool_gate",
-        gate={"kind": "host_tool_gate", "summary": "Needs permission", "next_action": "Allow it", "extra": "dropped"},
+        error_code="host_tool_gate\x00\n",
+        gate={"kind": "host_tool_gate\x07", "summary": "Needs\npermission\x00", "next_action": "Allow\tit\x1b", "extra": "dropped"},
     )
     user = store.append_message(
         session["session_id"],

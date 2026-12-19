@@ -902,16 +902,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         """
         session_dir = self._session_dir(session_id)
         path = session_dir / "messages.jsonl"
-        normalized_error_code = (
-            str(error_code).strip()[:80]
-            if role == "error" and isinstance(error_code, str) and error_code.strip()
-            else None
-        )
+        def _clean_error_text(value: object, *, limit: int, preserve_breaks_as_space: bool = False) -> str | None:
+            if not isinstance(value, str):
+                return None
+            if preserve_breaks_as_space:
+                value = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+            cleaned = "".join(ch for ch in value if ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F)).strip()[:limit]
+            return cleaned or None
+
+        normalized_error_code = _clean_error_text(error_code, limit=80) if role == "error" else None
         normalized_gate = (
             {
-                key: str(gate[key]).strip()[:400]
+                key: cleaned
                 for key in ("kind", "summary", "next_action")
-                if isinstance(gate.get(key), str) and gate[key].strip()
+                if (cleaned := _clean_error_text(gate.get(key), limit=400, preserve_breaks_as_space=key != "kind")) is not None
             }
             if role == "error" and isinstance(gate, dict)
             else None

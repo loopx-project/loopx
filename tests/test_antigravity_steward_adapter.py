@@ -757,8 +757,23 @@ def test_waiting_permission_target_is_redacted_and_mode_aware(tmp_path):
     }) == "storage.download"
     assert _waiting_permission_target({
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-        "metadata": {"toolCall": {"name": "cmd --token=secret"}},
-    }) is None
+        "metadata": {"toolCall": {"name": "mcp/list_items"}},
+    }) == "mcp/list_items"
+    for unsafe_name in (
+        "cmd --token=secret",
+        "/Users/alice/repo/deploy.sh",
+        "C:/Users/alice/secret",
+        "https://internal.corp/v1",
+        "user:secret_token",
+        "foo/../bar",
+        "a/b/c",
+        "sk-1234567890abcdef",
+        "ghp_1234567890abcdef",
+    ):
+        assert _waiting_permission_target({
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "metadata": {"toolCall": {"name": unsafe_name}},
+        }) is None, unsafe_name
 
     with pytest.raises(CodexChatAgentError) as exc_info:
         _process_turn_steps(

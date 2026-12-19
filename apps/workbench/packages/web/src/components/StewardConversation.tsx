@@ -16,10 +16,13 @@ import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconShie
 import {
   EscalationReceiptBar,
   groupStewardMessages,
+  isBackgroundStewardMessage,
   partitionStewardSurfaceCards,
   StewardInlineCards,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
+import { readManagerRuntimeProfile, saveManagerRuntimeProfile, type ManagerRuntimeProfile } from '../loopx/executor-model';
+import { getLoopxHostId } from '../loopx/host-url';
 import { useStewardSurface, type StewardBoardLaneId, type StewardBoardModel } from '../loopx/steward-board';
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/scope-paths';
 import { StewardWorkSteps } from './StewardWorkSteps';
@@ -28,7 +31,7 @@ import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
   classifyHostToolGate, hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
-  restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
+  selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   managerAdapterBlock, streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerErrorGate, type ManagerEvent,
@@ -75,6 +78,22 @@ function Delegations({ message, inGoal }: { message: ManagerMessage; inGoal: boo
   </ul>;
 }
 
+/** Return the original user text for the exact failing turn, excluding background rounds and image turns. */
+export function retryTextForTurn(
+  messages: readonly ManagerMessage[] | null | undefined,
+  turnId: string | null | undefined,
+): string | null {
+  if (!messages || !turnId) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role !== 'user' || m.turnId !== turnId) continue;
+    if (m.hasAttachments || (m.images && m.images.length > 0)) return null;
+    if (isBackgroundStewardMessage(m)) return null;
+    return m.text.trim() ? m.text : null;
+  }
+  return null;
+}
+
 function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly ManagerMessage[]): boolean {
   if (!a || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -86,6 +105,11 @@ function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly Ma
       left.text !== right.text ||
       left.turnId !== right.turnId ||
       left.createdAt !== right.createdAt ||
+      left.errorCode !== right.errorCode ||
+      left.hasAttachments !== right.hasAttachments ||
+      left.gate?.kind !== right.gate?.kind ||
+      left.gate?.summary !== right.gate?.summary ||
+      left.gate?.nextAction !== right.gate?.nextAction ||
       JSON.stringify(left.delegations) !== JSON.stringify(right.delegations)
     ) {
       return false;
@@ -186,6 +210,7 @@ export function StewardConversation({
   onDelegationsObserved,
   editor: { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost },
   token,
+  hostId,
   failure,
   deferSessionOpen = false,
   onOpened,
@@ -201,6 +226,8 @@ export function StewardConversation({
   onOpenGoal,
   onOpenThread,
   onOpenSettings,
+  configuredRuntimeProfile,
+  onRuntimeSaved,
   onRuntimeObserved,
   runtimeRefreshKey,
   noteTargetKey,
@@ -209,6 +236,7 @@ export function StewardConversation({
   onNotesChange,
 }: {
   token: string | undefined;
+  hostId?: string | null;
   failure: LoopxStatusFailure | null;
   editor: ReturnType<typeof useStewardDraft>;
   onDelegationsObserved?: (delegations: ManagerDelegation[]) => void;
@@ -232,7 +260,9 @@ export function StewardConversation({
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
   onOpenSettings?: () => void;
-  onRuntimeObserved?: (state: { profile: 'trusted_owner' | 'restricted' | null; adapterKind: string | null }) => void;
+  configuredRuntimeProfile?: ManagerRuntimeProfile | null;
+  onRuntimeSaved?: (profile: ManagerRuntimeProfile, configuredEndpoint?: string | null) => void;
+  onRuntimeObserved?: (state: { configuredProfile: ManagerRuntimeProfile | null; adapterKind: string | null }) => void;
   runtimeRefreshKey?: number;
   onOpenGoalsOverview?: () => void;
   noteTargetKey?: string;
@@ -257,27 +287,66 @@ export function StewardConversation({
   const [error, setError] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<ManagerCapabilities | null>(null);
   const [switchingAgent, setSwitchingAgent] = useState<string | null>(null);
-  const [runtimeState, setRuntimeState] = useState<{ profile: 'trusted_owner' | 'restricted' | null; adapterKind: string | null }>({
-    profile: null,
+  const [runtimeState, setRuntimeState] = useState<{
+    configuredProfile: ManagerRuntimeProfile | null;
+    sessionProfile: ManagerRuntimeProfile | null;
+    adapterKind: string | null;
+  }>({
+    configuredProfile: null,
+    sessionProfile: null,
     adapterKind: null,
   });
-  const [gateActionBusy, setGateActionBusy] = useState(false);
-  const [gateNotice, setGateNotice] = useState<string | null>(null);
-  const [gateError, setGateError] = useState<string | null>(null);
+  const [gateCardState, setGateCardState] = useState<Record<string, {
+    busy?: boolean;
+    switchedTrusted?: boolean;
+    notice?: string | null;
+    error?: string | null;
+  }>>({});
   const runtimeObservedRef = useRef(onRuntimeObserved);
   runtimeObservedRef.current = onRuntimeObserved;
-  const recordRuntime = React.useCallback((next: { profile?: 'trusted_owner' | 'restricted' | null; adapterKind?: string | null }) => {
+  const recordRuntime = React.useCallback((next: {
+    configuredProfile?: ManagerRuntimeProfile | null;
+    sessionProfile?: ManagerRuntimeProfile | null;
+    adapterKind?: string | null;
+  }) => {
     setRuntimeState(prev => {
       const merged = {
-        profile: next.profile !== undefined ? next.profile : prev.profile,
+        configuredProfile: next.configuredProfile !== undefined ? next.configuredProfile : prev.configuredProfile,
+        sessionProfile: next.sessionProfile !== undefined ? next.sessionProfile : prev.sessionProfile,
         adapterKind: next.adapterKind !== undefined ? next.adapterKind : prev.adapterKind,
       };
-      if (merged.profile !== prev.profile || merged.adapterKind !== prev.adapterKind) {
-        runtimeObservedRef.current?.(merged);
+      if (merged.configuredProfile !== prev.configuredProfile || merged.adapterKind !== prev.adapterKind) {
+        runtimeObservedRef.current?.({
+          configuredProfile: merged.configuredProfile,
+          adapterKind: merged.adapterKind,
+        });
       }
       return merged;
     });
   }, []);
+  useEffect(() => {
+    if (!configuredRuntimeProfile) return;
+    setRuntimeState(prev => (
+      prev.configuredProfile === configuredRuntimeProfile
+        ? prev
+        : { ...prev, configuredProfile: configuredRuntimeProfile }
+    ));
+  }, [configuredRuntimeProfile]);
+  useEffect(() => {
+    setGateCardState({});
+  }, [hostId]);
+  const switchToTrustedOwner = async () => {
+    const activeHostId = hostId === undefined ? getLoopxHostId() : hostId;
+    if (getLoopxHostId() !== activeHostId) throw new Error(t('loopx.bridge.modelStale'));
+    const current = await readManagerRuntimeProfile(token, activeHostId);
+    if (getLoopxHostId() !== activeHostId) throw new Error(t('loopx.bridge.modelStale'));
+    if (current.configuredEndpoint && !TRUSTED_OWNER_ENDPOINTS.has(current.configuredEndpoint)) {
+      throw new Error(t('loopx.stewardRuntime.unsupportedEndpoint', current.configuredEndpoint));
+    }
+    const saved = await saveManagerRuntimeProfile(token, current, 'trusted_owner');
+    if (getLoopxHostId() !== activeHostId) return null;
+    return saved;
+  };
   const [turn, setTurn] = useState<ManagerTurn | null>(null);
   const notesRef = useRef<DraftNote[]>([]);
   notesRef.current = notes;
@@ -507,7 +576,7 @@ export function StewardConversation({
         setSessionId(opened.sessionId);
         setMessages(opened.messages);
         recordRuntime({
-          profile: opened.managerRuntime?.runtimeProfile ?? null,
+          sessionProfile: opened.managerRuntime?.runtimeProfile ?? null,
           adapterKind: opened.adapterKind ?? null,
         });
         updateHistoryPage(opened.historyPage);
@@ -524,7 +593,7 @@ export function StewardConversation({
       }
     }
     setCapabilities(caps);
-    if (caps.runtimeProfile) recordRuntime({ profile: caps.runtimeProfile });
+    if (caps.runtimeProfile) recordRuntime({ configuredProfile: caps.runtimeProfile });
     setError(managerErrorText(cause, caps));
     return null;
   };
@@ -557,9 +626,8 @@ export function StewardConversation({
       setLoadOlderError(null);
       selectedAgentRef.current = undefined;
       autoRecoveredRef.current = false;
-      setRuntimeState({ profile: null, adapterKind: null });
-      setGateNotice(null);
-      setGateError(null);
+      setRuntimeState({ configuredProfile: null, sessionProfile: null, adapterKind: null });
+      setGateCardState({});
       updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
@@ -586,7 +654,7 @@ export function StewardConversation({
         setSessionId(id);
         setMessages(history);
         recordRuntime({
-          profile: opened.managerRuntime?.runtimeProfile ?? null,
+          sessionProfile: opened.managerRuntime?.runtimeProfile ?? null,
           adapterKind: opened.adapterKind ?? null,
         });
         updateHistoryPage(page);
@@ -675,7 +743,7 @@ export function StewardConversation({
     rememberTail(id, snapshot.managerTail);
     if (snapshot.managerRuntime || snapshot.adapterKind !== undefined) {
       recordRuntime({
-        ...(snapshot.managerRuntime ? { profile: snapshot.managerRuntime.runtimeProfile } : {}),
+        ...(snapshot.managerRuntime ? { sessionProfile: snapshot.managerRuntime.runtimeProfile } : {}),
         ...(snapshot.adapterKind !== undefined ? { adapterKind: snapshot.adapterKind } : {}),
       });
     }
@@ -1006,9 +1074,10 @@ export function StewardConversation({
   };
   attachActiveTurnRef.current = attachActiveTurn;
 
-  const sendInSession = async (text: string) => {
+  const sendInSession = async (text: string, options?: { isRetry?: boolean }) => {
+    const isRetry = options?.isRetry === true;
     const trimmed = text.trim();
-    const pendingNotes = notesRef.current;
+    const pendingNotes = isRetry ? [] : notesRef.current;
     const body = pendingNotes.length > 0 ? withNotes(pendingNotes, trimmed) : trimmed;
     const active = turnRef.current;
     const activeBusy = active !== null && active.state !== 'idle';
@@ -1030,10 +1099,10 @@ export function StewardConversation({
     const startedAtMs = Date.now();
     const localId = `local-${startedAtMs}-${attempt}`;
     const previous = unconfirmedPost.current;
-    const retry = previous?.sessionId === id && previous.message === body ? previous : null;
+    const retry = !isRetry && previous?.sessionId === id && previous.message === body ? previous : null;
     const clientTurnId = retry?.clientTurnId ?? (crypto.randomUUID?.() ?? `${startedAtMs}-${attempt}`);
     // The directory can disappear before fetch settles. Only an acknowledgement consumes the draft.
-    unconfirmedPost.current = { sessionId: id, message: body, clientTurnId };
+    if (!isRetry) unconfirmedPost.current = { sessionId: id, message: body, clientTurnId };
     const startedAt = new Date(startedAtMs).toISOString();
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', startedAt, steps: [], answer: '', error: null });
     if (isTouch) {
@@ -1046,23 +1115,28 @@ export function StewardConversation({
     try {
       const { turnId, eventsPath } = await sendManagerTurn(token, id, body, clientTurnId, postController.signal);
       if (!ownsAttempt()) return;
-      unconfirmedPost.current = null;
-      setDraft('');
-      updateNotes([]);
+      if (!isRetry) {
+        unconfirmedPost.current = null;
+        setDraft('');
+        updateNotes([]);
+      }
+      setMessages(current => current ? current.map(m => m.id === localId ? { ...m, turnId } : m) : current);
       showTurn({ turnId, eventsPath, state: 'streaming', startedAt, steps: [], answer: '', error: null });
       await runStream(id, turnId, eventsPath, attempt);
     } catch (cause) {
       if (postController.signal.aborted || !ownsAttempt()) return;
       // A definite rejection applies to this attempt, never to an earlier ambiguous POST.
-      if (cause instanceof ManagerError && cause.status < 500 && cause.status !== 408) {
+      if (!isRetry && cause instanceof ManagerError && cause.status < 500 && cause.status !== 408) {
         unconfirmedPost.current = retry;
       }
       if (cause instanceof ManagerError && cause.status === 409 && typeof cause.body.active_turn_id === 'string') {
         // A turn is already running (this page or the dashboard opened it); show it instead of failing.
         // This message was not sent: it goes back to the draft for after that turn.
         setMessages(current => (current ?? []).filter(m => m.id !== localId));
-        setDraft(trimmed);
-        updateNotes(pendingNotes);
+        if (!isRetry) {
+          setDraft(trimmed);
+          updateNotes(pendingNotes);
+        }
         const turnId = cause.body.active_turn_id;
         const eventsPath = buildManagerTurnEventsPath(id, turnId);
         showTurn({ turnId, eventsPath, state: 'streaming', startedAt: new Date(Date.now()).toISOString(), steps: [], answer: '', error: null });
@@ -1073,18 +1147,21 @@ export function StewardConversation({
       const message = managerErrorText(cause);
       setError(message);
       setMessages(current => (current ?? []).filter(m => m.id !== localId));
-      setDraft(trimmed);
-      updateNotes(pendingNotes);
+      if (!isRetry) {
+        setDraft(trimmed);
+        updateNotes(pendingNotes);
+      }
     } finally {
       if (sendAbort.current === postController) sendAbort.current = null;
     }
   };
 
   /** Goal-reader entry does not create a chat session until the person actually sends. */
-  const send = async (text: string) => {
+  const send = async (text: string, options?: { isRetry?: boolean }) => {
+    const isRetry = options?.isRetry === true;
     const active = turnRef.current;
-    if ((!text.trim() && notesRef.current.length === 0) || failure || openingSession.current || (active && active.state !== 'idle')) return;
-    if (sessionRef.current ?? sessionId) { await sendInSession(text); return; }
+    if ((!text.trim() && (isRetry || notesRef.current.length === 0)) || failure || openingSession.current || (active && active.state !== 'idle')) return;
+    if (sessionRef.current ?? sessionId) { await sendInSession(text, options); return; }
     if (!deferSessionOpen) return;
     const controller = new AbortController();
     openingSession.current = controller;
@@ -1098,7 +1175,7 @@ export function StewardConversation({
         if (controller.signal.aborted) return;
         const recovered = await recordOpenFailure(cause, controller.signal, { deferActiveTurnAttach: true });
         if (!recovered || controller.signal.aborted) {
-          if (!controller.signal.aborted && text.trim()) setDraft(text.trim());
+          if (!controller.signal.aborted && !isRetry && text.trim()) setDraft(text.trim());
           return;
         }
         opened = recovered;
@@ -1111,14 +1188,18 @@ export function StewardConversation({
       historyGapRef.current = null;
       setSessionId(opened.sessionId);
       setMessages(opened.messages);
+      recordRuntime({
+        sessionProfile: opened.managerRuntime?.runtimeProfile ?? null,
+        adapterKind: opened.adapterKind ?? null,
+      });
       updateHistoryPage(opened.historyPage);
       setLoadOlderError(null);
       if (opened.activeTurn) {
-        if (text.trim()) setDraft(text.trim());
+        if (!isRetry && text.trim()) setDraft(text.trim());
         attachActiveTurn(opened.sessionId, opened.activeTurn);
         return;
       }
-      await sendInSession(text);
+      await sendInSession(text, options);
     } finally {
       if (openingSession.current === controller) { openingSession.current = null; setSessionOpening(false); }
     }
@@ -1129,7 +1210,7 @@ export function StewardConversation({
     const controller = new AbortController();
     void readManagerCapabilities(token, null, controller.signal).then(caps => {
       if (!controller.signal.aborted && caps?.runtimeProfile) {
-        recordRuntime({ profile: caps.runtimeProfile });
+        recordRuntime({ configuredProfile: caps.runtimeProfile });
       }
     });
     return () => controller.abort();
@@ -1185,13 +1266,17 @@ export function StewardConversation({
         {isRestricted && (
           <button type="button" disabled={switchingAgent !== null} onClick={() => {
             setSwitchingAgent('restore-profile');
-            restoreTrustedOwnerProfile(token)
-              .then(() => readManagerCapabilities(token, null))
-              .then(caps => {
-                if (caps) {
-                  setCapabilities(caps);
-                  if (caps.runtimeProfile) recordRuntime({ profile: caps.runtimeProfile });
-                }
+            void switchToTrustedOwner()
+              .then(saved => {
+                if (!saved) return;
+                recordRuntime({ configuredProfile: saved.profile });
+                onRuntimeSaved?.(saved.profile, saved.configuredEndpoint);
+                return readManagerCapabilities(token, null).then(caps => {
+                  if (caps) {
+                    setCapabilities(caps);
+                    if (caps.runtimeProfile) recordRuntime({ configuredProfile: caps.runtimeProfile });
+                  }
+                });
               })
               .catch(cause => recordOpenFailure(cause))
               .finally(() => setSwitchingAgent(null));
@@ -1208,7 +1293,8 @@ export function StewardConversation({
             <button key={alt.agentId} type="button" disabled={switchingAgent !== null} onClick={() => {
               setSwitchingAgent(alt.agentId); setError(null); setMessages(null);
               switchManagerAgent(token, alt.agentId, capabilities)
-                .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
+                .then((opened) => {
+                  const { sessionId: id, messages: history, activeTurn, historyPage: page, managerTail } = opened;
                   selectedAgentRef.current = alt.agentId;
                   sessionRef.current = id;
                   rememberTail(id, managerTail);
@@ -1218,6 +1304,10 @@ export function StewardConversation({
                   setCapabilities(null);
                   setSessionId(id);
                   setMessages(history);
+                  recordRuntime({
+                    sessionProfile: opened.managerRuntime?.runtimeProfile ?? null,
+                    adapterKind: opened.adapterKind ?? null,
+                  });
                   updateHistoryPage(page);
                   setLoadOlderError(null);
                   if (activeTurn) attachActiveTurn(id, activeTurn);
@@ -1253,18 +1343,23 @@ export function StewardConversation({
   const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
   const groupedMessages = messages ? groupStewardMessages(managerCardMessages(messages)) : null;
+  const effectiveRuntimeProfile = runtimeState.configuredProfile ?? runtimeState.sessionProfile;
+  const anyGateBusy = Object.values(gateCardState).some(s => s.busy);
   const renderGateCard = (input: {
+    cardKey: string;
     text: string;
     errorCode?: string | null;
     gate?: ManagerErrorGate | null;
     retryText?: string | null;
   }) => {
-    const gateKind = classifyHostToolGate({
+    const cardState = gateCardState[input.cardKey];
+    const classified = classifyHostToolGate({
       errorCode: input.errorCode,
       gate: input.gate,
-      runtimeProfile: runtimeState.profile,
+      runtimeProfile: effectiveRuntimeProfile,
       adapterKind: runtimeState.adapterKind,
     });
+    const gateKind = cardState?.switchedTrusted ? 'restricted_profile' : classified;
     if (gateKind === 'none') return null;
     const title = gateKind === 'restricted_profile'
       ? t('loopx.stewardRuntime.gateRestrictedTitle')
@@ -1276,6 +1371,7 @@ export function StewardConversation({
       : gateKind === 'native_permission'
         ? t('loopx.stewardRuntime.gateNativeHint')
         : (input.gate?.nextAction ?? '');
+    const showSwitchButton = gateKind === 'restricted_profile' && !goalScope && !cardState?.switchedTrusted;
     return (
       <div className="steward-gate-card" role="alert" data-gate-kind={gateKind}>
         <div className="steward-gate-head">
@@ -1284,25 +1380,50 @@ export function StewardConversation({
         </div>
         {hint ? <p className="steward-gate-hint">{hint}</p> : null}
         <p className="steward-gate-detail">{input.text}</p>
-        {gateNotice ? <p className="steward-gate-notice" role="status">{gateNotice}</p> : null}
-        {gateError ? <p className="steward-gate-error" role="alert">{gateError}</p> : null}
+        {cardState?.notice ? <p className="steward-gate-notice" role="status">{cardState.notice}</p> : null}
+        {cardState?.error ? <p className="steward-gate-error" role="alert">{cardState.error}</p> : null}
         <div className="steward-gate-actions">
-          {gateKind === 'restricted_profile' && !goalScope && (
+          {showSwitchButton && (
             <button
               type="button"
               className="primary"
-              disabled={gateActionBusy}
+              disabled={anyGateBusy}
               onClick={() => {
-                setGateActionBusy(true);
-                setGateError(null);
-                setGateNotice(null);
-                void restoreTrustedOwnerProfile(token)
-                  .then(() => {
-                    recordRuntime({ profile: 'trusted_owner' });
-                    setGateNotice(t('loopx.stewardRuntime.switchedTrusted'));
+                setGateCardState(prev => ({
+                  ...prev,
+                  [input.cardKey]: { ...prev[input.cardKey], busy: true, error: null, notice: null },
+                }));
+                void switchToTrustedOwner()
+                  .then(saved => {
+                    if (!saved) {
+                      setGateCardState(prev => ({
+                        ...prev,
+                        [input.cardKey]: { ...prev[input.cardKey], busy: false },
+                      }));
+                      return;
+                    }
+                    recordRuntime({ configuredProfile: saved.profile });
+                    onRuntimeSaved?.(saved.profile, saved.configuredEndpoint);
+                    setGateCardState(prev => ({
+                      ...prev,
+                      [input.cardKey]: {
+                        busy: false,
+                        switchedTrusted: true,
+                        notice: t('loopx.stewardRuntime.switchedTrusted'),
+                        error: null,
+                      },
+                    }));
                   })
-                  .catch(cause => setGateError(cause instanceof Error ? cause.message : String(cause)))
-                  .finally(() => setGateActionBusy(false));
+                  .catch(cause => {
+                    setGateCardState(prev => ({
+                      ...prev,
+                      [input.cardKey]: {
+                        ...prev[input.cardKey],
+                        busy: false,
+                        error: cause instanceof Error ? cause.message : String(cause),
+                      },
+                    }));
+                  });
               }}
             >
               {t('loopx.stewardRuntime.switchAndRetry')}
@@ -1311,12 +1432,14 @@ export function StewardConversation({
           {input.retryText && !busy && sessionId && (
             <button
               type="button"
-              className={gateKind === 'restricted_profile' && !goalScope ? 'ghost' : 'primary'}
-              disabled={gateActionBusy}
+              className={showSwitchButton ? 'ghost' : 'primary'}
+              disabled={anyGateBusy}
               onClick={() => {
-                setGateNotice(null);
-                setGateError(null);
-                void send(input.retryText!);
+                setGateCardState(prev => ({
+                  ...prev,
+                  [input.cardKey]: { ...prev[input.cardKey], notice: null, error: null },
+                }));
+                void send(input.retryText!, { isRetry: true });
               }}
             >
               {t('loopx.stewardRuntime.retryLast')}
@@ -1335,9 +1458,6 @@ export function StewardConversation({
     ? groupedMessages.reduce((acc, entry, idx) => (entry.kind === 'message' && entry.message.role === 'error' ? idx : acc), -1)
     : -1;
   const lastErrorIsLatest = lastErrorIndex >= 0 && groupedMessages !== null && lastErrorIndex === groupedMessages.length - 1;
-  const lastUserText = messages
-    ? ([...messages].reverse().find(m => m.role === 'user' && m.text.trim())?.text ?? null)
-    : null;
   const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd);
   const handleEntityOpen = (target: EntityTarget) => {
     if (onOpenEntity) {
@@ -1428,10 +1548,13 @@ export function StewardConversation({
               <div key={entry.message.id} className="row assistant" data-message-key={entry.message.id}>
                 {processFor(entry.message)}
                 {renderGateCard({
+                  cardKey: entry.message.id || `turn-${entry.message.turnId ?? idx}`,
                   text: entry.message.text,
                   errorCode: entry.message.errorCode,
                   gate: entry.message.gate,
-                  retryText: lastErrorIsLatest && idx === lastErrorIndex && !turn ? lastUserText : null,
+                  retryText: lastErrorIsLatest && idx === lastErrorIndex && !turn
+                    ? retryTextForTurn(messages, entry.message.turnId)
+                    : null,
                 }) ?? <p className="goal-failure"><strong>{t('status.error')}</strong> · {entry.message.text}</p>}
               </div>
             ) : entry.message.role === 'user'
@@ -1496,10 +1619,11 @@ export function StewardConversation({
         </div> : null}
         {turn.error ? (
           renderGateCard({
+            cardKey: `live-${turn.turnId}`,
             text: turn.error,
             errorCode: turn.errorCode,
             gate: turn.gate,
-            retryText: lastUserText,
+            retryText: retryTextForTurn(messages, turn.turnId),
           }) ?? <div className="row channel-note"><span role="alert">{turn.error}</span></div>
         ) : null}
       </> : null}

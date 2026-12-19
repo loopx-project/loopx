@@ -39,7 +39,7 @@ export function classifyHostToolGate(input: {
   runtimeProfile?: 'trusted_owner' | 'restricted' | null;
   adapterKind?: string | null;
 }): HostToolGateKind {
-  if (input.errorCode !== 'host_tool_gate' && input.gate?.kind !== 'host_tool_gate') return 'none';
+  if (input.errorCode !== 'host_tool_gate') return 'none';
   if (input.runtimeProfile === 'restricted') return 'restricted_profile';
   if (input.adapterKind === 'antigravity_ls') return 'native_permission';
   return 'other_gate';
@@ -50,6 +50,7 @@ export interface ManagerMessage {
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
   images?: ChatImage[];
+  hasAttachments?: boolean;
   errorCode?: string;
   gate?: ManagerErrorGate;
   id: string;
@@ -1055,13 +1056,14 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
     const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
+    const hasAttachments = role === 'user' && Array.isArray(record.attachments) && record.attachments.length > 0;
     const delivery = objectRow(record.return_delivery);
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
     const errorCode = role === 'error' && typeof record.error_code === 'string' && record.error_code.trim()
       ? record.error_code.trim() : undefined;
     const gate = role === 'error' ? parseErrorGate(record.gate) : null;
-    if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
+    if (!role || (!text.trim() && !delegations.length && !images.length && !hasAttachments)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
@@ -1069,6 +1071,7 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
       ...(gate ? { gate } : {}),
       ...(delegations.length ? {delegations} : {}),
       ...(images.length ? { images } : {}),
+      ...(hasAttachments ? { hasAttachments: true } : {}),
       ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,

@@ -658,12 +658,30 @@ _WAITING_PERMISSION_STEP_LABELS = {
 }
 
 
+_WAITING_PERMISSION_NAME_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?"
+)
+_WAITING_PERMISSION_TOKEN_PREFIX_RE = re.compile(
+    r"^(?:gh[pousr]_|sk-|AKIA|AIza|xox[baprs]-|ya29\.|eyJ)"
+)
+
+
 def _waiting_permission_target(step: JsonMap) -> str | None:
     """Return a short redacted tool or step label from verified step fields."""
     meta_call = _subdict(_subdict(step, "metadata"), "toolCall")
     name = meta_call.get("name")
-    if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,64}", name.strip()):
-        return name.strip()
+    if isinstance(name, str):
+        candidate = name.strip()
+        if (
+            len(candidate) <= 64
+            and not candidate.startswith("/")
+            and ".." not in candidate
+            and ":" not in candidate
+            and "://" not in candidate
+            and _WAITING_PERMISSION_NAME_RE.fullmatch(candidate)
+            and not _WAITING_PERMISSION_TOKEN_PREFIX_RE.match(candidate)
+        ):
+            return candidate
     step_type = str(step.get("type") or "")
     return _WAITING_PERMISSION_STEP_LABELS.get(step_type)
 

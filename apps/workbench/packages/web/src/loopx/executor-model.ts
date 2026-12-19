@@ -34,24 +34,54 @@ export async function readManagerRuntimeProfile(
   const data = await callBridge<{
     revision?: unknown;
     status?: unknown;
+    invalid_namespaces?: unknown;
     machine_configuration?: {
       namespaces?: {
         manager_runtime?: { schema_version?: unknown; runtime_profile?: unknown };
         steward_executor?: { executor_endpoint?: unknown };
       };
-    };
+    } | null;
   }>(token, '/api/chat/machine-configuration', { signal }, hostId);
   const revision = typeof data.revision === 'string' ? data.revision : '';
+  if (!revision) throw new Error(t('loopx.bridge.modelStale'));
+  const invalidNamespaces = Array.isArray(data.invalid_namespaces)
+    ? data.invalid_namespaces.filter((ns): ns is string => typeof ns === 'string')
+    : [];
+  const docInvalid = data.status === 'invalid';
   const stored = data.machine_configuration?.namespaces?.manager_runtime;
   const rawProfile = stored?.runtime_profile;
   const rawEndpoint = data.machine_configuration?.namespaces?.steward_executor?.executor_endpoint;
-  const configuredEndpoint = typeof rawEndpoint === 'string' && rawEndpoint.trim() ? rawEndpoint.trim() : null;
-  const invalid = data.status === 'invalid'
-    || (stored !== undefined && (rawProfile !== 'restricted' && rawProfile !== 'trusted_owner'));
-  if (!revision) throw new Error(t('loopx.bridge.modelStale'));
+  let configuredEndpoint = typeof rawEndpoint === 'string' && rawEndpoint.trim() ? rawEndpoint.trim() : null;
+  const invalid = (docInvalid && (invalidNamespaces.length === 0 || invalidNamespaces.includes('manager_runtime')))
+    || (stored !== undefined && rawProfile !== 'restricted' && rawProfile !== 'trusted_owner');
+  let fallbackProfile: ManagerRuntimeProfile | null = null;
+  if (docInvalid && (!configuredEndpoint || (!invalid && stored === undefined))) {
+    try {
+      const caps = await callBridge<{
+        manager?: {
+          runtime?: { runtime_profile?: unknown };
+          channel_binding?: { configured_endpoint?: unknown; executor_endpoint?: unknown };
+        };
+      }>(token, '/api/chat/capabilities', { signal }, hostId);
+      const binding = caps.manager?.channel_binding;
+      if (!configuredEndpoint) {
+        configuredEndpoint = typeof binding?.configured_endpoint === 'string' && binding.configured_endpoint.trim()
+          ? binding.configured_endpoint.trim()
+          : (typeof binding?.executor_endpoint === 'string' && binding.executor_endpoint.trim()
+            ? binding.executor_endpoint.trim()
+            : null);
+      }
+      const rp = caps.manager?.runtime?.runtime_profile;
+      if (rp === 'restricted' || rp === 'trusted_owner') fallbackProfile = rp;
+    } catch {
+      // Best-effort lookup only; invalid configuration repair must remain accessible.
+    }
+  }
   const profile: ManagerRuntimeProfile = invalid
     ? 'restricted'
-    : (rawProfile === 'restricted' || rawProfile === 'trusted_owner' ? rawProfile : 'trusted_owner');
+    : (rawProfile === 'restricted' || rawProfile === 'trusted_owner'
+      ? rawProfile
+      : (fallbackProfile ?? 'trusted_owner'));
   return { profile, stored: stored !== undefined, invalid, revision, hostId, configuredEndpoint };
 }
 
@@ -60,6 +90,13 @@ export async function saveManagerRuntimeProfile(
   source: ManagerRuntimeConfigSnapshot,
   profile: ManagerRuntimeProfile,
 ): Promise<ManagerRuntimeConfigSnapshot> {
+  if (!source.invalid && source.stored && source.profile === profile) {
+    const after = await readManagerRuntimeProfile(token, source.hostId);
+    if (after.invalid || after.profile !== profile) {
+      throw new Error(t('loopx.bridge.modelStale'));
+    }
+    return after;
+  }
   const transaction = await applyMachineNamespace(
     token,
     'manager_runtime',

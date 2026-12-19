@@ -163,6 +163,22 @@ def project_native_turn_feedback(
 ) -> list[dict[str, object]]:
     projected = []
     settled: set[str] | None = None
+    turn_cache: dict[str, Mapping[str, object] | None] = {}
+
+    def read_turn(tid: str) -> Mapping[str, object] | None:
+        nonlocal load_turn
+        if tid in turn_cache:
+            return turn_cache[tid]
+        reader = load_turn if load_turn is not None else getattr(store, "load_turn", None)
+        if not callable(reader):
+            return None
+        load_turn = reader
+        try:
+            loaded = reader(session_id, tid)
+        except (OSError, ValueError):
+            loaded = None
+        turn_cache[tid] = loaded
+        return loaded
 
     def already_shown(tid: str) -> bool:
         # A page can split the answers. Index the source only if a journal
@@ -187,20 +203,12 @@ def project_native_turn_feedback(
             and row.get("message_id") != f"managed.{turn_id}.completed"
             and row.get("session_id", session_id) == session_id
         ):
-            reader = load_turn if load_turn is not None else getattr(store, "load_turn", None)
-            if callable(reader):
-                try:
-                    turn = reader(session_id, turn_id)
-                except (OSError, ValueError):
-                    turn = None
-                if (
-                    turn
-                    and turn.get("session_id") == session_id
-                    and turn.get("turn_id") == turn_id
-                    and isinstance(turn.get("error_code"), str)
-                    and turn["error_code"].strip()
-                ):
-                    projected[-1] = {**row, "error_code": turn["error_code"].strip()}
+            turn = read_turn(turn_id)
+            raw_code = turn.get("error_code") if turn and turn.get("session_id") == session_id and turn.get("turn_id") == turn_id else None
+            if isinstance(raw_code, str):
+                cleaned_code = "".join(ch for ch in raw_code if ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F)).strip()[:80]
+                if cleaned_code:
+                    projected[-1] = {**row, "error_code": cleaned_code}
             continue
         if (row.get("role") != "agent" or not isinstance(turn_id, str) or not turn_id or not isinstance(text, str)
                 or row.get("session_id", session_id) != session_id):
@@ -211,14 +219,7 @@ def project_native_turn_feedback(
         original = row.get("message_id") == f"managed.{turn_id}.completed" and row.get("origin") is None
         if text != LEGACY_FALLBACK and not (original and text in _FAILURE_COPIES):
             continue
-        if load_turn is None:
-            load_turn = getattr(store, "load_turn", None)
-            if not callable(load_turn):
-                continue
-        try:
-            turn = load_turn(session_id, turn_id)
-        except (OSError, ValueError):
-            continue
+        turn = read_turn(turn_id)
         if not turn or turn.get("session_id") != session_id or turn.get("turn_id") != turn_id:
             continue
         update = _feedback(turn, text, store=store if original else None, controller=controller,
