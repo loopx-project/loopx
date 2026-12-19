@@ -75,11 +75,13 @@ SPLIT_PINS = tuple(f"{name}=={SPLIT_VERSION}" for name in SPLIT_PACKAGES[1:])
 
 def _write_split_artifact(
     path, name, *, pins=(), version=SPLIT_VERSION, archive_version=SPLIT_VERSION, dynamic=(), metadata_version="2.4",
+    requires_python=(),
 ):
     prefix = f"{name.replace('-', '_')}-{archive_version}"
     headers = [
         f"Metadata-Version: {metadata_version}", f"Name: {name}", f"Version: {version}",
         *(f"Requires-Dist: {pin}" for pin in pins), *(f"Dynamic: {field}" for field in dynamic),
+        *(f"Requires-Python: {value}" for value in requires_python),
     ]
     payload = ("\n".join(headers) + "\n\n").encode()
     if path.suffix == ".whl":
@@ -175,6 +177,7 @@ def test_split_artifacts_refuse_conflicting_companion_pins(split_artifacts, exte
     [
         ("2.4", ("Requires-Dist",), ()),
         ("2.4", ("Description", "requires-dist"), (f"loopx-core=={SPLIT_VERSION}",)),
+        ("2.4", ("Description", "requires-python"), ()),
         ("2.1", (), (f"loopx-core=={SPLIT_VERSION}",)),
     ],
 )
@@ -206,6 +209,49 @@ def test_split_artifacts_allow_same_release_pins_with_extras_and_markers(split_a
     result = command("write-checksums", "--output", checksums)
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("name", ["loopx", "loopx-core"])
+@pytest.mark.parametrize("operation", ["normalize-sdist", "write-checksums", "verify-checksums"])
+@pytest.mark.parametrize("requires_python", [(), (">=99",), (">=3.11", ">=99")])
+def test_split_python_support_cannot_change_between_builds(split_artifacts, name, operation, requires_python):
+    packages, checksums, command = split_artifacts
+    prefix = f"{name.replace('-', '_')}-{SPLIT_VERSION}"
+    pins = SPLIT_PINS if name == "loopx" else ()
+    source = packages / f"{prefix}.tar.gz"
+    wheel = packages / f"{prefix}-py3-none-any.whl"
+    _write_split_artifact(source, name, pins=pins, requires_python=(">=3.11",))
+    _write_split_artifact(wheel, name, pins=pins, requires_python=requires_python)
+    # Even a freshly recomputed hash manifest cannot qualify different interpreter requirements.
+    checksums.write_text(owner.render_manifest(tuple(packages.iterdir())), encoding="ascii")
+    before = {path: path.read_bytes() for path in [*packages.iterdir(), checksums]}
+    args = {
+        "normalize-sdist": ["--source-date-epoch", "1700000000"],
+        "write-checksums": ["--output", checksums],
+        "verify-checksums": ["--checksum-file", checksums],
+    }
+    result = command(operation, *args[operation])
+    assert result.returncode == 2, result.stderr
+    assert "Requires-Python" in result.stderr and wheel.name in result.stderr
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_split_python_support_checks_every_platform_without_using_host_version(split_artifacts):
+    packages, checksums, command = split_artifacts
+    prefix = f"loopx_core-{SPLIT_VERSION}"
+    source = packages / f"{prefix}.tar.gz"
+    wheel = packages / f"{prefix}-py3-none-any.whl"
+    # A consistent future requirement is valid metadata even on this older verifier host.
+    for artifact in (source, wheel):
+        _write_split_artifact(artifact, "loopx-core", requires_python=(">=99",), dynamic=("Description",))
+    windows = packages / f"{prefix}-py3-none-win_amd64.whl"
+    _write_split_artifact(windows, "loopx-core", requires_python=(">=99",))
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 0, result.stderr
+    _write_split_artifact(windows, "loopx-core", requires_python=(">=3.11",))
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2, result.stderr
+    assert "Requires-Python differs" in result.stderr and windows.name in result.stderr
 
 
 @pytest.mark.parametrize(

@@ -1133,7 +1133,12 @@ diaries in this RFC.
    platform-condition and requested-extra drift fail before checksum or archive
    writes. Package/extra names and pin spelling are normalized; marker text is
    compared conservatively, without evaluating it on the build host or proving
-   semantic equivalence. Optional companion inventory remains a separate gap.
+   semantic equivalence. Each Meta and companion wheel must also retain its
+   sdist's static `Requires-Python` declaration. Omitting or changing that
+   declaration, duplicate headers, or a dynamic source declaration fail before
+   writes. Ranges are compared as text, not by compatibility with the verifier's
+   interpreter or semantic equivalence. Optional companion
+   inventory remains a separate gap.
 
    For option (c), consider a same-release platform companion with a private
    executable selected explicitly through `LOOPX_NODE_BIN`. Keep the Node

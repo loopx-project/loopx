@@ -132,11 +132,12 @@ def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
             # Before Metadata 2.2, an sdist's dependencies have no static guarantee.
             static_version = len(versions) == 1 and re.fullmatch(r"2\.(?:[2-9]|[1-9][0-9]+)", versions[0].strip())
             if not static_version or any(
-                field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])
+                field.strip().lower() in {"requires-dist", "requires-python"}
+                for field in metadata.get_all("Dynamic", [])
             ):
                 raise ReleaseArtifactError(
                     f"split sdist must declare static dependencies (Metadata-Version 2.2+, "
-                    f"Requires-Dist cannot be Dynamic): {artifact.name}"
+                    f"Requires-Dist and Requires-Python cannot be Dynamic): {artifact.name}"
                 )
     except (BadZipFile, EOFError, OSError, RuntimeError, tarfile.TarError) as exc:
         raise ReleaseArtifactError(f"cannot read split artifact metadata from {artifact.name}: {exc}") from exc
@@ -145,11 +146,12 @@ def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
         raise ReleaseArtifactError(
             f"split artifact metadata identity does not match {identity.name} {identity.version}: {artifact.name}"
         )
+    if len(metadata.get_all("Requires-Python", [])) > 1:
+        raise ReleaseArtifactError(f"split artifact must declare at most one Requires-Python: {artifact.name}")
     return metadata
 
 
-def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[str]:
-    metadata = _read_split_metadata(artifact, identity)
+def _split_dependency_names(metadata: Message, artifact: Path, identity: ReleaseIdentity) -> set[str]:
     # The split preparer emits unconditional, exact pins for packages on this release train.
     pin = re.compile(rf"({_DISTRIBUTION_NAME})\s*==\s*{re.escape(identity.version)}")
     names: set[str] = set()
@@ -170,9 +172,8 @@ def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[st
 
 
 def _split_artifact_release_pins(
-    artifact: Path, identity: ReleaseIdentity, release_names: set[str],
+    metadata: Message, artifact: Path, identity: ReleaseIdentity, release_names: set[str],
 ) -> set[str]:
-    metadata = _read_split_metadata(artifact, identity)
     pins: set[str] = set()
     version = re.escape(identity.version)
     exact_version = re.compile(
@@ -209,6 +210,15 @@ def _split_artifact_release_pins(
     return pins
 
 
+def _require_matching_python(source: Message, wheel: Message, source_path: Path, wheel_path: Path) -> None:
+    # Compare static metadata, not compatibility with the verifier's interpreter.
+    # Keep absent fields distinct from a declared range; do not solve specifier equivalence.
+    if source.get("Requires-Python") != wheel.get("Requires-Python"):
+        raise ReleaseArtifactError(
+            f"split Requires-Python differs between {wheel_path.name} and {source_path.name}"
+        )
+
+
 def distribution_files(
     dist_dir: Path, identity: ReleaseIdentity, *, split: bool = False,
 ) -> tuple[Path, ...]:
@@ -220,16 +230,22 @@ def distribution_files(
     wheel, sdist = _distribution_artifacts(dist_dir, identity)
     expected = [wheel, sdist]
     if split:
-        names = _split_dependency_names(wheel, identity)
-        if names != _split_dependency_names(sdist, identity):
+        wheel_metadata = _read_split_metadata(wheel, identity)
+        source_metadata = _read_split_metadata(sdist, identity)
+        names = _split_dependency_names(wheel_metadata, wheel, identity)
+        if names != _split_dependency_names(source_metadata, sdist, identity):
             raise ReleaseArtifactError("split metapackage wheel and sdist declare different dependencies")
+        _require_matching_python(source_metadata, wheel_metadata, sdist, wheel)
         release_names = names | {identity.name}
         for name in sorted(names):
             dependency = ReleaseIdentity(name, identity.version)
             *wheels, source = _distribution_artifacts(dist_dir, dependency, allow_wheel_variants=True)
-            source_pins = _split_artifact_release_pins(source, dependency, release_names)
+            source_metadata = _read_split_metadata(source, dependency)
+            source_pins = _split_artifact_release_pins(source_metadata, source, dependency, release_names)
             for variant in wheels:
-                pins = _split_artifact_release_pins(variant, dependency, release_names)
+                metadata = _read_split_metadata(variant, dependency)
+                _require_matching_python(source_metadata, metadata, source, variant)
+                pins = _split_artifact_release_pins(metadata, variant, dependency, release_names)
                 if pins != source_pins:
                     differing = ", ".join(sorted(pins ^ source_pins))
                     raise ReleaseArtifactError(
