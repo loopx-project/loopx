@@ -829,6 +829,28 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
       'worker_session_retrieval_turns',
       'worker_session_retrieval_watermarks',
     ]);
+
+    const indexRows = () => ({
+      turns: h.store.db.prepare('SELECT * FROM worker_session_retrieval_turns').all(),
+      watermarks: h.store.db.prepare('SELECT * FROM worker_session_retrieval_watermarks').all(),
+    });
+    const indexed = indexRows();
+    assert.ok(indexed.turns.length && indexed.watermarks.length);
+    appendTurnEvents(h.store, 'worker-off', 'turn-2', {
+      ask: 'Check the new rollback marker', tools: [], answer: 'ROLLBACK_PROBE',
+    });
+    const search = ['session', 'search', 'alpha', '--query', 'ROLLBACK_PROBE'];
+    const assertNoRead = async (args: string[], status: string, reason: string) => {
+      const result = await h.runMainCli('goal-off-main', args);
+      assert.equal(result.receipt.status, status);
+      assert.equal(result.receipt.reason_code, reason);
+      assert.equal(result.receipt.provider_call_count, 0);
+      assert.deepEqual(indexRows(), indexed);
+    };
+    await assertNoRead(search, 'preview', 'preview_only');
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: false });
+    await assertNoRead(search, 'preview', 'provider_not_configured');
+    await assertNoRead([...search, '--execute'], 'provider_unavailable', 'provider_not_configured');
   } finally {
     await h.close();
   }
