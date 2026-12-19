@@ -33,6 +33,16 @@ Node 24.24.0, using isolated local state and offline wheel installation.
 | Core + Standard | Unmodified `tests/test_core_standard_distribution.py` | 3 passed: both storage backends retain the original task through capability installation/removal and replay; doctor, command discovery, fingerprint and damaged-package refusal remain consistent. |
 | Complete split `loopx` metapackage | The clean split-release assertions from `.github/workflows/package-smoke.yml` | All nine LoopX distributions match 2.4.3; dependency check, deep installation doctor, preset listing and CLI-compat file ownership pass. An unreadable release manifest is rejected without release mutation. All 6,564 installed runtime payloads match their wheels. |
 
+The fixed standalone Core also passes all 62 registered command help entries
+without Node, with process/network/write rejection and installed-module origin
+checks. The advertised standalone Python scanner help passes separately. The
+unchanged installed-context regression passes partial delivery, lost ACK,
+source revisions, compaction recovery and corrupt-capture refusal; revised stop
+constraints and an integer above JavaScript's safe range survive exact readback.
+These qualify command discovery and the context protocol, not every command's
+execution, model retention or complete V3/V5. An initial probe incorrectly routed
+the Python-module entry through `loopx`; its failure remains recorded separately.
+
 The handoff suite initially passed 10 cases; four stopped during setup at the
 unchanged 2 GiB free-space gate. After removing verified, reproducible old build
 artifacts, only those four were rerun: 4 passed, 10 deselected. Preserve the
