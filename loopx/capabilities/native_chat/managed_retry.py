@@ -494,11 +494,14 @@ def quota_recovery_probe(
         from .managed_goal_continuation import record_check
 
         sid = actor["session_id"]
-        if (prior.get("status") != "completed" or has_steward_delivery_output(prior)
-                or not prior.get("turn_id") or not prior.get("completed_at")):
+        if has_steward_delivery_output(prior) or not prior.get("turn_id") or not prior.get("completed_at"):
             return False
+        pre_dispatch = (
+            ADVANCEMENT_QUOTA_RETRY_PREFIX in operation
+            and _is_zero_effect_pre_dispatch_failed_turn(prior)
+        )
         native = completed_native_execution(prior)
-        if not native or not _is_quota_exhausted_native(native):
+        if not pre_dispatch and (prior.get("status") != "completed" or not native or not _is_quota_exhausted_native(native)):
             return False
         request = service._request(sid, actor["agent_id"], operation, todo_id)
         if choices is not None:
@@ -508,6 +511,38 @@ def quota_recovery_probe(
         registry, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:
             return False
+        observed = {k: prior.get(k) for k in (
+            "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
+            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code", "completed_at",
+        )}
+        observed["has_error"] = prior.get("error") is not None
+        if "_automatic_continuation" in prior:
+            observed["automatic_advancement"] = prior["_automatic_continuation"] is True
+        if pre_dispatch:
+            journal = _inspect_turn_native_journals(
+                root, actor=actor, turn=prior,
+                attempt_turn_instance_id=request["turn_instance_id"],
+                primary_resume_keys=[], replan_resume_keys=[], exact_attempt=True,
+            )
+            if journal != "absent":
+                return False
+            observed["response"] = None
+            result = service.admit(request, continuation_retry={
+                "quota_recovery": True,
+                "pre_dispatch_recovery": True,
+                "quota_attempt": quota_attempt,
+                "now_ms": time.time_ns() // 1_000_000,
+                "prior": observed,
+                "journal": journal,
+                "inspection": None,
+            })
+            if result.get("retry_allowed") is True:
+                return True
+            due_ms = result.get("next_eligible_at_ms")
+            if isinstance(due_ms, int):
+                record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
+            return False
+        assert native is not None
         selection_only = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
         key = native.get("resume_turn_key")
         journal = _inspect_turn_native_journals(
@@ -525,13 +560,6 @@ def quota_recovery_probe(
             )
         elif journal != "absent":
             return False
-        observed = {k: prior.get(k) for k in (
-            "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
-            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code", "completed_at",
-        )}
-        observed["has_error"] = prior.get("error") is not None
-        if "_automatic_continuation" in prior:
-            observed["automatic_advancement"] = prior["_automatic_continuation"] is True
         projected_keys = (
             "ok", "schema_version", "mode", "effects", "effects_scope", "agent_selection",
             "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id",
@@ -572,10 +600,14 @@ def quota_retry_candidate(
     """Resolve the next numbered .quota-retry.<N> operation once TS authorizes recovery."""
     if quota_recover is None or latest_operation == slot_operation:
         return None
-    native = completed_native_execution(latest_turn)
-    if not native or not _is_quota_exhausted_native(native):
-        return None
     suffix = latest_operation[len(slot_operation):] if latest_operation.startswith(slot_operation) else ""
+    native = completed_native_execution(latest_turn)
+    pre_dispatch = (
+        suffix.startswith(ADVANCEMENT_QUOTA_RETRY_PREFIX)
+        and _is_zero_effect_pre_dispatch_failed_turn(latest_turn)
+    )
+    if not pre_dispatch and (not native or not _is_quota_exhausted_native(native)):
+        return None
     if suffix.startswith(ADVANCEMENT_QUOTA_RETRY_PREFIX):
         ordinal_text = suffix[len(ADVANCEMENT_QUOTA_RETRY_PREFIX):]
         if not (ordinal_text.isascii() and ordinal_text.isdecimal() and not ordinal_text.startswith("0")):

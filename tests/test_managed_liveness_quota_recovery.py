@@ -623,3 +623,114 @@ def test_quota_retry_chain_and_history_progress_across_multiple_waves() -> None:
     history.observe_attempt("managed." + cand2, None)
     assert history.missing_attempt_is_gap("advancement." + "b" * 40, 4, cand1) is True
     assert history.missing_attempt_is_gap("advancement." + "b" * 40, 4, slot_op + ".quota-retry.3") is False
+
+
+def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot() -> None:
+    session_id = "00000000000000000000000000000006"
+    worktree = "/tmp/loopx-wt-fixture-predispatch"
+    workspace = "/tmp/loopx-repo-fixture-predispatch"
+    todo_id = "todo_fixture_bound_02"
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "goal-alpha",
+        "goal_instance_id": None,
+        "session_id": session_id,
+        "agent_id": "worker-a",
+        "workspace_path": worktree,
+    }
+    quota_op = "advancement." + "c" * 40 + ".quota-retry.1"
+    req = {
+        "operation": "native_turn",
+        "host": "oar",
+        "actor": actor,
+        "turn_instance_id": "managed-session." + quota_op,
+        "todo_id": todo_id,
+        "work_kind": "native_turn",
+        "validation_command": None,
+    }
+    completed_at = "2026-01-15T10:00:00Z"
+    completed_ms = int(datetime(2026, 1, 15, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def make_params(
+        *,
+        now_ms: int,
+        op: str = quota_op,
+        error_code: str = "resume_failed",
+        journal: str = "absent",
+        upstream_turn_id: str | None = None,
+    ) -> dict[str, Any]:
+        cur_req = {**req, "turn_instance_id": "managed-session." + op}
+        return {
+            "session": {
+                "session_id": session_id,
+                "status": "ready",
+                "active_turn_id": None,
+                "goal_id": "goal-alpha",
+                "goal_instance_id": None,
+                "managed_agent_id": "worker-a",
+                "channel_id": "agent.worker-a",
+                "agent_id": "agy-cli",
+                "executor_endpoint_id": "agy-cli",
+                "adapter_kind": "oar_runtime",
+                "session_mode": "managed_runtime",
+                "upstream_mode": "default",
+                "continue_goal": True,
+                "managed_workspace_path": workspace,
+                "managed_worktree": worktree,
+                "managed_worktree_registration": "d" * 64,
+            },
+            "goal": {
+                "goal_id": "goal-alpha",
+                "goal_instance_id": None,
+                "workspace_path": workspace,
+                "registered_agents": ["worker-a", "worker-b"],
+            },
+            "goal_active": True,
+            "observed_worktree": worktree,
+            "queued_turn_count": 0,
+            "request": cur_req,
+            "continuation_retry": {
+                "quota_recovery": True,
+                "pre_dispatch_recovery": True,
+                "quota_attempt": 3,
+                "now_ms": now_ms,
+                "prior": {
+                    "session_id": session_id,
+                    "client_turn_id": "managed." + op,
+                    "origin": "native_loopx",
+                    "loopx_execution": True,
+                    "status": "failed",
+                    "loopx_request": cur_req,
+                    "delta_count": 0,
+                    "upstream_turn_id": upstream_turn_id,
+                    "started_at": None,
+                    "first_event_at": None,
+                    "error_code": error_code,
+                    "completed_at": completed_at,
+                    "has_error": True,
+                    "automatic_advancement": True,
+                    "response": None,
+                },
+                "journal": journal,
+                "inspection": None,
+            },
+        }
+
+    # Attempt 3 backoff = 60 * 2^2 = 240s
+    early = effect_runtime_result("collaboration.session.managed_turn.admit", make_params(now_ms=completed_ms + 60_000))
+    assert early["retry_allowed"] is False
+    assert early["next_eligible_at_ms"] == completed_ms + 240_000
+
+    ready = effect_runtime_result("collaboration.session.managed_turn.admit", make_params(now_ms=completed_ms + 240_000))
+    assert ready["retry_allowed"] is True
+
+    # Non-quota-retry slot, non-absent journal, upstream started, or protocol_error MUST fail closed.
+    for bad in [
+        make_params(now_ms=completed_ms + 10_000_000, op="advancement." + "c" * 40 + ".precommit-retry"),
+        make_params(now_ms=completed_ms + 10_000_000, error_code="protocol_error"),
+        make_params(now_ms=completed_ms + 10_000_000, journal="zero_write"),
+        make_params(now_ms=completed_ms + 10_000_000, upstream_turn_id="upstream-1"),
+    ]:
+        denied = effect_runtime_result("collaboration.session.managed_turn.admit", bad)
+        assert denied["retry_allowed"] is False
+        assert "next_eligible_at_ms" not in denied

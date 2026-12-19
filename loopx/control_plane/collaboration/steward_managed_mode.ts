@@ -786,12 +786,7 @@ function quotaRecoveryAttempt(
       || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true
-      || prior.status !== "completed" || prior.error_code != null || prior.has_error === true
-      || !isDeepStrictEqual(prior.loopx_request, request)
-      || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
-      || result.mode !== "run_once" || (result.replayed != null && result.replayed !== false)
-      || !effects || effects.state_written !== false || effects.quota_spent !== false
-      || effects.scheduler_acknowledged !== false) {
+      || !isDeepStrictEqual(prior.loopx_request, request)) {
     return {allowed: false};
   }
   const completedMicros = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
@@ -799,6 +794,31 @@ function quotaRecoveryAttempt(
   const quotaAttempt = typeof basis.quota_attempt === "number" && Number.isSafeInteger(basis.quota_attempt)
     && basis.quota_attempt >= 1 ? basis.quota_attempt : null;
   if (completedMicros === null || nowMs === null || quotaAttempt === null) {
+    return {allowed: false};
+  }
+  // A .quota-retry.<N> attempt can transiently fail before model dispatch
+  // (e.g. cold OAR resume_failed) with zero effects; recover with backoff.
+  const preDispatchCodes = new Set(["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"]);
+  if (basis.pre_dispatch_recovery === true) {
+    const quotaSlotPattern = /^advancement\.(?:choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?\.quota-retry\.[1-9][0-9]*$/u;
+    const validTarget = request.advancement_choices !== undefined
+      ? request.todo_id === null
+      : typeof request.todo_id === "string" && !!request.todo_id;
+    const preDispatchQualified = validTarget && quotaSlotPattern.test(operation)
+      && prior.status === "failed" && typeof prior.error_code === "string" && preDispatchCodes.has(prior.error_code)
+      && prior.response === null && prior.upstream_turn_id === null && prior.delta_count === 0
+      && prior.first_event_at === null && basis.journal === "absent";
+    if (!preDispatchQualified) return {allowed: false};
+    const backoffSeconds = Math.min(3600, 60 * (2 ** Math.min(quotaAttempt - 1, 6)));
+    const dueMs = Number(completedMicros / 1000n) + backoffSeconds * 1000;
+    if (nowMs < dueMs) return {allowed: false, next_eligible_at_ms: dueMs};
+    return {allowed: true};
+  }
+  if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
+      || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
+      || result.mode !== "run_once" || (result.replayed != null && result.replayed !== false)
+      || !effects || effects.state_written !== false || effects.quota_spent !== false
+      || effects.scheduler_acknowledged !== false) {
     return {allowed: false};
   }
   const suffix = "(?:\\.precommit-retry|\\.admission-retry|\\.precommit-retry\\.admission-retry|\\.quota-retry\\.[1-9][0-9]*)?";
