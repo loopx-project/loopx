@@ -1391,6 +1391,74 @@ details[open] > summary > .vt-chevron { transform: rotate(45deg); }
 .goal-task-preview-box { padding: 8px 10px; border: 1px solid var(--loopx-blue); border-radius: 8px; background: var(--loopx-blue-soft); display: grid; gap: 8px; font-size: 12.5px; }
 .goal-task-preview-box p { margin: 0; }
 
+.goal-task-start-option { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.goal-task-start-option label { display: inline-flex; align-items: center; gap: 7px; color: var(--text); font-size: 12.5px; cursor: pointer; }
+.goal-task-start-option input { width: 15px; height: 15px; margin: 0; accent-color: var(--text); }
+.goal-task-start-option small { color: var(--muted); font-size: 12px; }
+.goal-task-dispatch-receipt { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); }
+.goal-task-dispatch-receipt p { margin: 0; color: var(--text); font-size: 13px; line-height: 1.45; }
+.goal-task-dispatch-receipt .goal-task-btn { flex: none; }
+.goal-task-session { display: inline-flex; align-items: center; gap: 5px; margin-inline-end: auto; color: var(--muted); white-space: nowrap; }
+button.goal-task-session { padding-inline: 7px; }
+.goal-task-session.is-running { color: var(--loopx-blue); }
+.goal-task-session.is-failed { color: var(--danger); }
+.goal-task-session.is-completed { color: var(--muted); }
+.goal-task-session.is-unstarted { padding-block: 4px; font-size: 12px; }
+.goal-task-session-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.goal-task-session-dot.is-running { box-shadow: 0 0 0 3px color-mix(in srgb, var(--loopx-blue) 14%, transparent); }
+
+.goal-task-dialog-scrim { z-index: 80; padding: 20px; }
+.goal-task-dialog {
+  --task-gutter: clamp(20px, 4vw, 34px);
+  width: min(780px, 100%); height: min(780px, calc(100dvh - 40px)); min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden;
+  border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface);
+  box-shadow: var(--shadow-pop);
+}
+.goal-task-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 18px var(--task-gutter) 8px; }
+.goal-task-dialog-heading { min-width: 0; display: grid; gap: 5px; }
+.goal-task-dialog-heading h2 { margin: 0; color: var(--text); font-size: 16.5px; line-height: 1.45; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.goal-task-dialog-state { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; line-height: 16px; }
+.goal-task-state-separator { color: var(--faint); }
+.goal-task-dialog-state .sidebar-ws-dot { width: 5px; height: 5px; }
+.goal-task-dialog-head .icon-btn { flex: none; width: 32px; height: 32px; margin-top: -3px; margin-right: -7px; color: var(--muted); }
+.goal-task-dialog-messages { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px var(--task-gutter) 8px; display: flex; flex-direction: column; gap: 20px; }
+.goal-task-dialog-empty { margin: auto; color: var(--muted); font-size: 13px; }
+.goal-task-message { min-width: 0; max-width: 100%; font-size: 14.5px; line-height: 1.7; overflow-wrap: anywhere; }
+.goal-task-message p { margin: 0; }
+.goal-task-message.is-user { align-self: flex-end; max-width: min(78%, 600px); padding: 10px 15px; border-radius: 18px 18px 6px 18px; background: var(--user-bg); color: var(--text); line-height: 1.6; white-space: pre-wrap; }
+.goal-task-message.is-agent { align-self: stretch; color: var(--text); }
+.goal-task-markdown { font-size: 14.5px; line-height: 1.7; }
+.goal-task-markdown > :first-child { margin-top: 0; }
+.goal-task-markdown > :last-child { margin-bottom: 0; }
+.goal-task-message-meta { display: flex; align-items: center; gap: 4px; min-height: 24px; margin: 3px 0 -5px -7px; opacity: 0.72; }
+.goal-task-message-meta:hover, .goal-task-message-meta:focus-within { opacity: 1; }
+.goal-task-copy.quiet-btn { width: 26px; height: 26px; color: var(--muted); }
+.goal-task-message-meta time { color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.goal-task-running { display: flex; align-items: center; gap: 8px; margin: -4px 0 0 2px; color: var(--muted); font-size: 12px; line-height: 18px; }
+.goal-task-running-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: pulse 1.8s ease-in-out infinite; }
+.goal-task-dialog-error { margin: 0; padding: 8px var(--task-gutter) 0; font-size: 12.5px; }
+.goal-task-dialog-composer { flex: none; padding: 10px var(--task-gutter) 18px; }
+.goal-task-dialog-queue { display: block; margin: 0 0 7px 8px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.goal-task-dialog-input { display: flex; align-items: flex-end; gap: 8px; padding: 7px 7px 7px 15px; border: 1px solid var(--border); border-radius: 21px; background: var(--surface-2); transition: border-color 0.14s ease, box-shadow 0.14s ease; }
+.goal-task-dialog-input:focus-within { border-color: var(--border-strong); box-shadow: 0 0 0 3px color-mix(in srgb, var(--text) 5%, transparent); }
+.goal-task-dialog-input textarea { flex: 1 1 auto; min-width: 0; max-height: 160px; padding: 6px 0; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; font-size: 15px; line-height: 1.5; }
+.goal-task-dialog-input textarea::placeholder { color: var(--faint); }
+.goal-task-dialog-input .send-btn { flex: none; width: 36px; height: 36px; margin-left: 0; }
+@media (max-width: 640px) {
+  .goal-task-dialog-scrim { padding: 0; }
+  .goal-task-dialog { --task-gutter: 18px; width: 100vw; height: 100dvh; max-height: none; border: 0; border-radius: 0; }
+  .goal-task-dialog-head { padding: max(14px, env(safe-area-inset-top)) var(--task-gutter) 7px; }
+  .goal-task-dialog-messages { padding: 12px var(--task-gutter) 6px; gap: 18px; }
+  .goal-task-dialog-composer { padding: 8px var(--task-gutter) max(12px, env(safe-area-inset-bottom)); }
+  .goal-task-message.is-user { max-width: 88%; }
+  .goal-task-message-meta { opacity: 1; }
+  .goal-task-session { margin-inline-end: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .goal-task-running-dot { animation: none; }
+}
+
 .goal-task-history { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); display: grid; gap: 8px; }
 .goal-task-history-toggle { justify-self: start; padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--muted); font-size: 12.5px; cursor: pointer; }
 .goal-task-history-toggle:hover { color: var(--text); background: var(--surface-2); }
@@ -1516,6 +1584,9 @@ details[open] > summary > .vt-chevron { transform: rotate(45deg); }
 .original-selection small { overflow-wrap: anywhere; }
 .original-messages { list-style: none; padding: 0; margin: 16px 0; display: grid; gap: 16px; }
 .original-messages .message-time { margin: 4px 0 0; }
+/* Under an answer, as in any conversation: copy beside the time. */
+.original-messages .row.message-actions { margin-top: 0; }
+.original-messages .row.message-actions .message-time { margin: 0 0 0 6px; }
 .original-messages .goal-failure { margin: 0; }
 .original-fail-card {
   display: grid; gap: 6px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--border));
@@ -1529,22 +1600,17 @@ details[open] > summary > .vt-chevron { transform: rotate(45deg); }
 .turn-result-source pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
 
 .original-composer { display: grid; gap: 8px; width: 100%; margin-top: .75rem; }
-.original-composer textarea, .original-task select {
+.original-task select {
   box-sizing: border-box; max-width: 100%; min-width: 0; font: inherit; color: var(--text);
   background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px;
 }
-.original-composer-pill {
-  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 44px; box-sizing: border-box;
-  padding: 4px 6px 4px 12px; border: 1px solid var(--border-strong); border-radius: 22px;
-  background: var(--surface-2); transition: border-color .14s ease, box-shadow .14s ease;
-}
-.original-composer-pill:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent); }
-.original-composer-pill textarea {
-  flex: 1 1 auto; width: 0; min-height: 30px; max-height: 140px; padding: 5px 0; resize: none;
-  border: 0; border-radius: 0; outline: 0; background: transparent; line-height: 1.4;
-}
-.original-composer-pill textarea:focus { box-shadow: none; }
-.original-composer-image { flex: none; width: 32px; height: 32px; border: 0; }
+/* The member conversation uses the shared composer: the message above a compact toolbar, Send at the lower right. */
+.original-composer .composer-box textarea { min-height: 44px; max-height: 180px; padding: 12px 16px 0; }
+.original-composer-image, .original-composer-discard { flex: none; }
+.original-dispatch-receipt { margin: 0; color: var(--text); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+/* A state that changes what Send does keeps its word beside the icon. */
+.send-btn.labelled { width: auto; gap: 6px; padding: 0 14px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+/* Queue/steer controls from the managed composer share that toolbar without changing its layout. */
 .original-composer-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .original-composer-swap {
   flex: none; width: 28px; height: 28px; border: 1px solid transparent; border-radius: 999px;
@@ -1556,9 +1622,11 @@ details[open] > summary > .vt-chevron { transform: rotate(45deg); }
 .original-composer-secondary {
   flex: none; min-height: 30px; padding: 4px 10px; border-radius: 999px; font-size: 13px; white-space: nowrap;
 }
-.original-composer-submit { flex: none; min-height: 34px; padding: 5px 13px; border-radius: 999px; white-space: nowrap; }
-.original-composer-submit:disabled { background: var(--hover); color: var(--muted); opacity: 1; }
-.original-composer-pill.is-drag-over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface-2)); }
+.original-composer .original-composer-submit { flex: none; margin-left: 0; border-radius: 999px; white-space: nowrap; }
+.original-composer .original-composer-submit:disabled { background: var(--hover); color: var(--muted); }
+.original-composer .composer-box.is-drag-over {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
 .original-composer-discard { flex: none; min-height: 30px; padding: 4px 8px; white-space: nowrap; }
 .original-composer .attachments { width: 100%; padding: 2px 0 0; }
 .original-task { margin-top: .5rem; }
@@ -1566,6 +1634,54 @@ details[open] > summary > .vt-chevron { transform: rotate(45deg); }
 .original-task select { display: block; width: 100%; margin: .5rem 0; }
 .original-task p { overflow-wrap: anywhere; }
 .original-composer .goal-failure, .original-composer .original-steer-notice { margin: 0; overflow-wrap: anywhere; }
+
+/* A conversation opened in the Goal reader keeps the page's height under the Goal tabs: the transcript
+   scrolls and the composer stays at the bottom, as in any other conversation. */
+.scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer),
+.scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer) :is(.managed-goal-page, .goal-details, .goal-details > div:not([hidden])) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding-bottom: 0;
+}
+.scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer) { overflow: hidden; }
+/* The page keeps the Goal page's width whatever the conversation holds: a column flex item with auto margins
+   would otherwise shrink to its content. */
+.scroller:has(:is(.managed-goal-page, .goal-details > div:not([hidden])) > .goal-files-reader > .original-composer) > .managed-goal-page { width: 100%; }
+.goal-details > .managed-goal-sections { flex: none; }
+.goal-files-reader:has(> .original-composer) { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.goal-files-reader:has(> .original-composer) > .original-transcript {
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
+}
+/* Technical details open from the page menu; closed, they leave no row above the composer. */
+.original-selection-from-menu:not(:has(.original-tech-fold[open])) { display: none; }
+/* Earlier turns fade out under the member line instead of being cut off. */
+.goal-files-reader:has(> .original-composer) > .original-transcript.is-scrolled::before {
+  content: ''; position: sticky; top: 0; z-index: 1; display: block; height: 16px; margin-bottom: -16px;
+  background: linear-gradient(var(--bg), transparent); pointer-events: none;
+}
+.goal-files-reader:has(> .original-composer) > .original-selection { margin-top: 12px; }
+.goal-files-reader:has(> .original-composer) > .original-composer { margin-bottom: calc(14px + var(--safe-bottom)); }
+/* A conversation without messages yet says so where the first one will appear. */
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> :is(.goal-empty, .original-empty):last-child) { display: flex; flex-direction: column; }
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> :is(.goal-empty, .original-empty):last-child) > :not(.goal-empty, .original-empty) { flex: none; }
+.goal-files-reader:has(> .original-composer) > .original-transcript:has(> :is(.goal-empty, .original-empty):last-child) > :is(.goal-empty, .original-empty) { margin: auto; text-align: center; }
+/* An empty conversation says what this place is for, and starts a first message in one step. */
+.original-empty { display: grid; justify-items: center; gap: 4px; padding: 28px 16px; text-align: center; }
+.original-empty-mark {
+  display: grid; place-items: center; width: 40px; height: 40px; margin-bottom: 8px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); color: var(--muted);
+}
+.original-empty h2 { margin: 0; color: var(--text); font-size: 15px; font-weight: 600; }
+.original-empty p { margin: 0; max-width: 46ch; color: var(--faint); font-size: 12px; }
+.original-empty-starters { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-width: 520px; margin-top: 14px; }
+.original-empty-starters .ghost {
+  min-height: 28px; padding: 3px 12px; border-color: var(--border); background: var(--surface);
+  font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.goal-files-reader:has(> .original-composer) .original-tech-fold[open] { max-height: 45dvh; overflow-y: auto; }
 
 /* Managed LoopX turn control bar, route tags, launcher, and live SSE turn surface */
 .original-managed-bar {
@@ -1682,13 +1798,14 @@ details[open] > summary > .vt-chevron { transform: rotate(45deg); }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
 }
 
 .original-register-trigger {
   font-size: 12px;
+  /* Members sit beside the line that names them; adding one stays at the row's end. */
+  margin-inline-start: auto;
 }
 
 .original-register-panel {

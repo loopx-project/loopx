@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { coerceImageFile, prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
-import { IconClose, IconImage } from './icons';
+import { IconClose, IconImage, IconRefresh, IconSend, IconTarget } from './icons';
 import {
   originalHistory,
   readOriginalHistory,
@@ -18,6 +18,7 @@ import {
   type ManagerMessage,
 } from '../loopx/manager';
 import { loopxApiPath } from '../loopx/host-url';
+import { dispatchInlineTask, inlineDispatchErrorMessage } from '../loopx/inline-dispatch';
 
 export const SWAP_QUEUE_STEER_KEY = 'loopx.original.swapQueueSteer';
 export const SWAP_QUEUE_STEER_EVENT = 'loopx:original-swap-queue-steer';
@@ -32,6 +33,8 @@ type Attempt = {
   imageKey?: string;
 };
 export type SteeringUpdate = { id: string; messageId?: string; message: string; images?: ChatImage[] };
+/** A first message picked for an empty conversation: its words, or a switch to dispatching a task. */
+export type ConversationStarter = { text?: string; dispatch?: boolean };
 
 const HTML_DATA_IMAGE_RE = /<img\b[^>]*\bsrc=["'](data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+))["']/i;
 const MAX_CLIPBOARD_BASE64_LEN = Math.ceil((5 * 1024 * 1024) / 3) * 4 + 4;
@@ -135,6 +138,7 @@ export function OriginalConversationComposer({
   activeTurn = null,
   messageReadOnly = false,
   imagesEnabled = false,
+  starter = null,
   steeringImages = imagesEnabled,
   onHistory,
   onTurnStarted,
@@ -147,6 +151,7 @@ export function OriginalConversationComposer({
   activeTurn?: ManagerActiveTurn | null;
   messageReadOnly?: boolean;
   imagesEnabled?: boolean;
+  starter?: ConversationStarter | null;
   steeringImages?: boolean;
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
@@ -165,12 +170,25 @@ export function OriginalConversationComposer({
   const [swapQueueSteer, setSwapQueueSteer] = useState<boolean>(readSwapQueueSteer);
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
+  const [dispatchActive, setDispatchActive] = useState(false);
+  const [dispatchReceipt, setDispatchReceipt] = useState<string | null>(null);
   const [images, setImages] = useState<ChatImage[]>([]);
   const [pasteBlocked, setPasteBlocked] = useState(false);
   useEffect(() => setPasteBlocked(false), [imagesEnabled]);
   const [preparing, setPreparing] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const preparedImageKey = useRef<string | null>(null);
   const [storageFailed, setStorageFailed] = useState(false);
+
+  // A picked starter fills the composer, or switches it to dispatching; a pending attempt keeps its own words.
+  useEffect(() => {
+    if (!starter || busy || accepted || storageFailed || retry) return;
+    setError(null);
+    if (starter.dispatch && !messageReadOnly && !steeringActive) setDispatchActive(true);
+    if (starter.text) setDraft(starter.text);
+    input.current?.focus();
+  }, [starter]);
 
   useEffect(() => {
     setSwapQueueSteer(readSwapQueueSteer());
@@ -188,6 +206,7 @@ export function OriginalConversationComposer({
   }, []);
 
   useEffect(() => {
+    preparedImageKey.current = null;
     try {
       const raw = sessionStorage.getItem(storageKey);
       if (raw) {
@@ -205,11 +224,16 @@ export function OriginalConversationComposer({
   }, [storageKey]);
 
   useEffect(() => {
+    if (activeTurn?.turnId) setDispatchActive(false);
+  }, [activeTurn?.turnId]);
+
+  useEffect(() => {
     if (!activeTurn) setQueuedNotice(false);
   }, [activeTurn]);
 
   const accepted = Boolean(retry?.turnId);
   const hasActiveTurn = Boolean(activeTurn);
+  const steeringActive = Boolean(retry ? retry.steerTarget : activeTurn);
   const primaryMode: ComposerSubmitMode = retry
     ? (retry.steerTarget ? 'steer' : retry.queued ? 'queue' : 'send')
     : hasActiveTurn
@@ -219,7 +243,7 @@ export function OriginalConversationComposer({
     ? (swapQueueSteer ? 'queue' : 'steer')
     : null;
   const canEditImages = (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed && !preparing;
-  const canPick = imagesEnabled && canEditImages;
+  const canPick = imagesEnabled && canEditImages && !dispatchActive;
   const missingImages = Boolean(retry?.imageKey && !images.length && !accepted);
   const steerImageBlocked = !steeringImages && images.length > 0 && !accepted;
   // A fresh or queued image turn works without a live image-steering channel.
@@ -257,12 +281,14 @@ export function OriginalConversationComposer({
     setQueuedNotice(false);
     try {
       const next = await Promise.all(files.map(prepareChatImage));
-      const bytes = [...images, ...next].reduce((sum, img) => {
+      const nextImages = [...images, ...next];
+      const bytes = nextImages.reduce((sum, img) => {
         const encoded = img.data_url.split(',')[1]!;
         return sum + encoded.length * 3 / 4 - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0);
       }, 0);
       if (bytes > 12 * 1024 * 1024) return setError(t('loopx.original.imageBudget'));
-      setImages(previous => [...previous, ...next]);
+      preparedImageKey.current = await imageKey(nextImages) ?? null;
+      setImages(nextImages);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t('composer.imageFailed'));
     } finally { setPreparing(false); }
@@ -272,6 +298,7 @@ export function OriginalConversationComposer({
     sessionStorage.removeItem(storageKey);
     setRetry(null);
     setImages([]);
+    preparedImageKey.current = null;
     setPasteBlocked(false);
     setDraft('');
     setError(null);
@@ -281,6 +308,7 @@ export function OriginalConversationComposer({
     const mode: ComposerSubmitMode = retry ? primaryMode : (requestedMode ?? primaryMode);
     const message = draft.trim();
     if (!canSubmitMode(mode) || controller.current) return;
+    const dispatchTask = mode === 'send' && dispatchActive && !steeringActive && !retry;
     setPasteBlocked(false);
     const action = new AbortController();
     controller.current = action;
@@ -289,7 +317,26 @@ export function OriginalConversationComposer({
     setSteeredNotice(null);
     setQueuedNotice(false);
     try {
-      const key = await imageKey(images);
+      if (dispatchTask) {
+        if (images.length) throw new Error(t('dispatch.textOnly'));
+        const result = await dispatchInlineTask({
+          token, text: message, signal: action.signal,
+          binding: {
+            goalId: target.goalId, managedAgentId: target.agentId, goalInstanceId: target.instance,
+            permission: messageReadOnly ? 'read_only' : 'workspace',
+            managedLaunch: { sessionId: target.sessionId },
+          },
+        });
+        if (action.signal.aborted) return;
+        setDraft('');
+        setDispatchReceipt(result.todoId);
+        return;
+      }
+      // Paste preparation has usually computed this already; avoid another async boundary before sending.
+      const key = images.length
+        ? (preparedImageKey.current ?? await imageKey(images))
+        : undefined;
+      preparedImageKey.current = key ?? null;
       if (action.signal.aborted) return;
       if (retry?.imageKey && !retry.turnId && retry.imageKey !== key) throw new Error(t('loopx.original.reselectImages'));
       const streamPath = (turnId: string) =>
@@ -391,7 +438,11 @@ export function OriginalConversationComposer({
       if (action.signal.aborted) return;
       onHistory(latest);
       forgetAttempt();
-      if (failed) { setDraft(message); setImages(images); }
+      if (failed) {
+        preparedImageKey.current = key ?? null;
+        setDraft(message);
+        setImages(images);
+      }
       setError(failed ? t('loopx.original.sendError') : null);
     } catch (cause) {
       if (!action.signal.aborted) {
@@ -399,7 +450,8 @@ export function OriginalConversationComposer({
           sessionStorage.removeItem(storageKey);
           setRetry(null);
         }
-        setError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'));
+        setError(dispatchTask ? inlineDispatchErrorMessage(cause)
+          : cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'));
       }
     } finally {
       controller.current = null;
@@ -407,13 +459,16 @@ export function OriginalConversationComposer({
     }
   }
 
-  const placeholderText = !hasActiveTurn && !retry?.steerTarget && !retry?.queued
-    ? t('loopx.original.message')
-    : primaryMode === 'queue'
-      ? t('loopx.original.queuePlaceholder')
-      : !unsupportedPrimarySteer
-        ? t('loopx.original.steerPrimaryPlaceholder')
-        : t('loopx.original.message');
+  const dispatchPlaceholder = dispatchActive && !steeringActive && !retry;
+  const placeholderText = dispatchPlaceholder
+    ? t('dispatch.placeholder')
+    : !hasActiveTurn && !retry?.steerTarget && !retry?.queued
+      ? t('loopx.original.message')
+      : primaryMode === 'queue'
+        ? t('loopx.original.queuePlaceholder')
+        : !unsupportedPrimarySteer
+          ? t('loopx.original.steerPrimaryPlaceholder')
+          : t('loopx.original.message');
 
   const primaryLabel = busy
     ? t('composer.sendingEllipsis')
@@ -440,23 +495,29 @@ export function OriginalConversationComposer({
       ? t('loopx.original.queueShortcutHint', false)
       : undefined;
 
+  // The shared composer keeps its arrow for a plain send; queue/steer/retry states keep their words.
+  const action = primaryLabel;
+  const labelled = accepted || Boolean(retry) || hasActiveTurn || messageReadOnly;
+
   return <form className="original-composer" data-original-composer-mode={composerModeAttr}
     data-original-composer-swapped={swapQueueSteer ? 'true' : 'false'}
     onSubmit={e => { e.preventDefault(); return submit(); }}>
     <ConversationImages images={images} remove={index => {
       if (canEditImages) {
+        preparedImageKey.current = null;
         setImages(prev => prev.filter((_, i) => i !== index));
         setError(null);
       }
     }} />
     {(!imagesEnabled || (unsupportedPrimarySteer && retry)) && images.length > 0 &&
       <p role="status" className="original-steer-notice">{t('loopx.original.imagesUnavailable')}</p>}
-    {imagesEnabled && <>
+    {imagesEnabled && !dispatchActive && <>
       <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
+    {/* The shared composer keeps the message above a compact toolbar; queue/steer actions stay beside Send. */}
     <div
-      className={`original-composer-pill${dragOver ? ' is-drag-over' : ''}`}
+      className={`composer-box original-composer-box${dragOver ? ' is-drag-over drag-over' : ''}`}
       onDragOver={event => {
         if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
         event.preventDefault();
@@ -486,10 +547,8 @@ export function OriginalConversationComposer({
         setPasteBlocked(true);
       }}
     >
-      {imagesEnabled && <button type="button" className="icon-btn original-composer-image" disabled={!canPick || images.length >= 4}
-        aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
-        onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
       <textarea
+        ref={input}
         rows={1}
         onKeyDown={event => {
           if (event.key !== 'Enter') return;
@@ -529,42 +588,62 @@ export function OriginalConversationComposer({
         readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
         onChange={e => { setDraft(e.target.value); setPasteBlocked(false); setSteeredNotice(null); setQueuedNotice(false); }}
       />
-      <div className="original-composer-actions">
-        {secondaryMode && !accepted && <>
-          <button
-            type="button"
-            className="icon-btn original-composer-swap"
-            data-original-composer-swap="true"
-            aria-pressed={swapQueueSteer}
-            aria-label={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
-            title={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
-            disabled={busy || storageFailed}
-            onClick={toggleSwapQueueSteer}
-          >
-            ⇄
-          </button>
-          <button
-            type="button"
-            className="ghost original-composer-secondary"
-            {...(secondaryMode === 'steer'
-              ? { 'data-original-composer-steer': 'true' }
-              : { 'data-original-composer-queue': 'true' })}
-            title={secondaryTitle}
-            disabled={secondaryDisabled}
-            onClick={() => void submit(secondaryMode)}
-          >
-            {secondaryLabel}
-          </button>
-        </>}
-        <button type="submit" className={`${messageReadOnly ? 'ghost' : 'primary'} original-composer-submit`}
-          title={primaryTitle} disabled={disabled}>
-          {primaryLabel}
-        </button>
-        {retry && !busy && !accepted && <button type="button" className="ghost original-composer-discard" onClick={forgetAttempt}>
+      <div className="composer-bar original-composer-bar">
+        {!messageReadOnly && !steeringActive && !retry && <button type="button"
+          className={`original-dispatch-toggle ${dispatchActive ? 'plan-pill dispatch-pill' : 'tool-btn'}`}
+          aria-pressed={dispatchActive}
+          aria-label={dispatchActive ? t('composerMenu.dispatchExit') : t('composerMenu.dispatch')}
+          title={dispatchActive ? t('composerMenu.dispatchExit') : t('composerMenu.dispatchHint')}
+          disabled={busy}
+          onClick={() => { setDispatchActive(value => !value); setError(null); }}>
+          <IconTarget size={15} /><span>{t('composerMenu.dispatchPill')}</span>
+          {dispatchActive && <IconClose size={13} />}
+        </button>}
+        {imagesEnabled && !dispatchActive && <button type="button" className="tool-btn icon-only original-composer-image" disabled={!canPick || images.length >= 4}
+          aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
+          onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
+        {retry && !busy && !accepted && <button type="button" className="tool-btn original-composer-discard" onClick={forgetAttempt}>
           {t('loopx.original.discardAttempt')}
         </button>}
+        <div className="spacer" />
+        <div className="original-composer-actions">
+          {secondaryMode && !accepted && <>
+            <button
+              type="button"
+              className="icon-btn original-composer-swap"
+              data-original-composer-swap="true"
+              aria-pressed={swapQueueSteer}
+              aria-label={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
+              title={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
+              disabled={busy || storageFailed}
+              onClick={toggleSwapQueueSteer}
+            >
+              ⇄
+            </button>
+            <button
+              type="button"
+              className="ghost original-composer-secondary"
+              {...(secondaryMode === 'steer'
+                ? { 'data-original-composer-steer': 'true' }
+                : { 'data-original-composer-queue': 'true' })}
+              title={secondaryTitle}
+              disabled={secondaryDisabled}
+              onClick={() => void submit(secondaryMode)}
+            >
+              {secondaryLabel}
+            </button>
+          </>}
+          <button type="submit"
+            className={`send-btn original-composer-submit${labelled ? ' labelled' : ''}${busy ? ' sending' : ''}`}
+            data-original-composer-submit="true"
+            disabled={disabled} aria-label={action} title={primaryTitle ?? action}>
+            {busy ? <span className="send-spinner" aria-hidden="true" /> : accepted ? <IconRefresh size={16} /> : <IconSend size={16} />}
+            {labelled && action}
+          </button>
+        </div>
       </div>
     </div>
+    {dispatchReceipt && <p role="status" className="original-dispatch-receipt">{t('dispatch.receiptStarted', dispatchReceipt)}</p>}
     {waitForImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.waitForImages')}</p>}
     {pasteBlocked && !imagesEnabled && <p role="alert" className="goal-failure">{t('loopx.original.pasteUnavailable')}</p>}
     {pasteBlocked && imagesEnabled && <p role="status" className="original-steer-notice">{t('loopx.original.pasteAgain')}</p>}

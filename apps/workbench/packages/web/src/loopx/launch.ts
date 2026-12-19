@@ -39,7 +39,7 @@ export interface AgentHandoffPreview {
 }
 
 export type GoalBinding = Pick<LoopxBinding,
-  'goalId' | 'goalAgentId' | 'managedAgentId' | 'goalInstanceId' | 'workspace' | 'permission' | 'goalTitle' | 'basis' | 'source' | 'canHandoff' | 'nativeHistory' | 'attachedAgentId' | 'managedLaunch'> & {
+  'goalId' | 'goalAgentId' | 'managedAgentId' | 'goalInstanceId' | 'workspace' | 'permission' | 'goalTitle' | 'goalMissing' | 'basis' | 'source' | 'canHandoff' | 'nativeHistory' | 'attachedAgentId' | 'managedLaunch'> & {
   handoff?: AgentHandoff;
 };
 
@@ -96,7 +96,10 @@ const SENSITIVE_MATERIAL_RE = /^([A-Za-z0-9_.\[\]-]+)\s+contains sensitive mater
  */
 export function formatLoopxErrorMessage(raw: string, code?: string): string {
   if (code === 'managed_launch_unconfirmed') return t('loopx.goal.checkManagedLaunch');
-  if (code === 'managed_executor' || code === 'managed_launch_unavailable' || code === 'launch_owner_mismatch') return t('loopx.goal.noManagedLaunch');
+  if (code === 'managed_executor' || code === 'managed_launch_unavailable' || code === 'launch_owner_mismatch' || code === 'managed_local_only') return t('loopx.goal.noManagedLaunch');
+  if (code === 'handoff_busy') return t('loopx.handoff.busy');
+  if (code === 'managed_receiver') return t('loopx.handoff.conflict');
+  if (code === 'agent_not_registered') return t('loopx.goal.activateNotRegistered');
   const text = raw.trim();
   if (!text) return code === 'loopx_core_unavailable' ? t('loopx.goal.coreDown') : raw;
   const boundedMatch = BOUNDED_VISIBLE_TEXT_RE.exec(text);
@@ -179,10 +182,33 @@ export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): 
   return coreGranted.length > 0 ? coreGranted : withPath;
 }
 
+export type ContinueLaunchLimits =
+  | NonNullable<GoalAgentCapability['managedLaunch']>
+  | NonNullable<GoalAgentCapability['reviewedLaunch']>;
+
+export function isReviewedLaunchLimits(
+  limits: ContinueLaunchLimits | undefined,
+): limits is NonNullable<GoalAgentCapability['reviewedLaunch']> {
+  return Boolean(limits && 'executorId' in limits && typeof limits.executorId === 'string' && limits.executorId.trim());
+}
+
+/**
+ * Reviewed OAR executors run without a sandbox and support both workspace_auto and full_access.
+ * Sandboxed managed launches (Codex) stay restricted to workspace_auto so full_access is never silently downgraded.
+ */
+export function canContinueLaunchPermission(
+  limits: ContinueLaunchLimits | undefined,
+  permission: GoalPermission,
+): boolean {
+  if (!limits) return false;
+  if (permission === 'workspace_auto') return true;
+  return permission === 'full_access' && isReviewedLaunchLimits(limits);
+}
+
 // Core works from the reviewed Goal. A scheduled, longer or media-bearing first message needs its own dispatcher.
-export function canContinueLaunch(limits: GoalAgentCapability['managedLaunch'], permission: GoalPermission,
+export function canContinueLaunch(limits: ContinueLaunchLimits | undefined, permission: GoalPermission,
     hasMedia: boolean, objective: string, ...details: string[]) {
-  if (!limits || permission !== 'workspace_auto' || hasMedia) return false;
+  if (!limits || !canContinueLaunchPermission(limits, permission) || hasMedia) return false;
   return details.reduce((n, text) => n + (text.trim() ? text.trim().length + limits.detailOverhead : 0),
     objective.trim().length) <= limits.maxLength;
 }
@@ -229,6 +255,75 @@ export async function applyGoal(token: string | undefined, input: ApplyInput) {
   }
   if (input.unrestrictedExecutor && (getLoopxHostId() || typeof done?.threadId !== 'string' || !done.threadId.trim()
       || typeof done.goalId !== 'string' || !done.goalId.trim() || (done.delivery !== undefined && done.delivery !== 'uncertain'))) {
+    throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
+  }
+  return done;
+}
+
+export type CoreAutoContinueUpgrade =
+  | { kind: 'managed' }
+  | { kind: 'reviewed'; executorId: string };
+
+/** Whether an existing local Workbench Goal conversation can bind & start Core auto-continue. */
+export function coreAutoContinueUpgrade(
+  binding: GoalBinding | null | undefined,
+  agent: string | undefined,
+  activationState: string | undefined,
+  goalCaps: readonly GoalAgentCapability[] | undefined,
+  ownerView: boolean,
+): CoreAutoContinueUpgrade | null {
+  if (!ownerView || !binding || !agent) return null;
+  if (binding.basis !== 'workbench' || binding.managedLaunch || binding.handoff || binding.goalMissing) return null;
+  if (activationState !== 'active') return null;
+  const cap = goalCaps?.find((c) => c.agent === agent);
+  if (!cap) return null;
+  if (cap.managedLaunch && binding.permission === 'workspace_auto') {
+    return { kind: 'managed' };
+  }
+  if (cap.reviewedLaunch && cap.reviewedLaunch.executorId === binding.goalAgentId
+    && (binding.permission === 'workspace_auto' || binding.permission === 'full_access')) {
+    return { kind: 'reviewed', executorId: cap.reviewedLaunch.executorId };
+  }
+  return null;
+}
+
+export interface ActivateAutoContinueInput {
+  unrestrictedExecutor?: string;
+  model?: string | null;
+  effort?: string | null;
+}
+
+export interface ActivateAutoContinueResult {
+  threadId: string;
+  goalId: string;
+  managedAgentId?: string;
+  sessionId?: string;
+  reused?: boolean;
+  delivery?: 'uncertain';
+}
+
+export async function activateGoalAutoContinue(
+  token: string | undefined,
+  threadId: string,
+  input: ActivateAutoContinueInput = {},
+): Promise<ActivateAutoContinueResult> {
+  if (input.unrestrictedExecutor && getLoopxHostId()) {
+    throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  }
+  const body = {
+    ...(input.unrestrictedExecutor ? { unrestrictedExecutor: input.unrestrictedExecutor } : {}),
+    ...(input.model ? { model: input.model } : {}),
+    ...(input.effort ? { effort: input.effort } : {}),
+  };
+  const done = await call<ActivateAutoContinueResult>(
+    token,
+    `/api/loopx/launch/activate/${encodeURIComponent(threadId)}`,
+    body,
+  );
+  if (input.unrestrictedExecutor && (getLoopxHostId()
+    || typeof done?.threadId !== 'string' || !done.threadId.trim()
+    || typeof done.goalId !== 'string' || !done.goalId.trim()
+    || (done.delivery !== undefined && done.delivery !== 'uncertain'))) {
     throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
   }
   return done;
