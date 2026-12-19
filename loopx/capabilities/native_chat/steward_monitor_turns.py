@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager
 import hashlib
 import json
 from pathlib import Path
+import time
 from typing import Literal, NoReturn, Protocol, overload
 
 from ...chat_store import ChatSessionStore, _atomic_write_json
@@ -35,6 +36,7 @@ STEWARD_BACKGROUND_CHANNEL_PREFIX = "manager.external.steward.background."
 ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS = 60
 ADVANCEMENT_ADMISSION_RETRY_SUFFIX = ".admission-retry"
 ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX = ".precommit-retry"
+ADVANCEMENT_QUOTA_RETRY_PREFIX = ".quota-retry."
 
 
 class StewardTodoRecord(dict[str, object]):
@@ -522,6 +524,11 @@ def _is_precommit_retryable_advancement_turn(
     nl = _zero_write_advancement_response(turn, now=now)
     if nl is None:
         return False
+    from .managed_retry import quota_cooldown_due_ms
+    due_ms = quota_cooldown_due_ms(turn)
+    now_ms = int((now if now is not None else time.time()) * 1000)
+    if due_ms is not None and due_ms > now_ms:
+        return False
     effects = nl.get("effects")
     if nl.get("error_code") == "action_selection_required":
         choice = nl.get("agent_selection")
@@ -637,6 +644,48 @@ ADVANCEMENT_ATTEMPT_SUFFIXES = (
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX + ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
 )
+
+
+def is_advancement_attempt_suffix(suffix: str) -> bool:
+    """Validate canonical advancement retry suffixes including numbered quota retries."""
+    if suffix in ADVANCEMENT_ATTEMPT_SUFFIXES:
+        return True
+    if not suffix.startswith(ADVANCEMENT_QUOTA_RETRY_PREFIX):
+        return False
+    ordinal = suffix[len(ADVANCEMENT_QUOTA_RETRY_PREFIX):]
+    return ordinal.isascii() and ordinal.isdecimal() and not ordinal.startswith("0")
+
+
+def latest_advancement_attempt(
+    store: StewardSessionStoreProtocol,
+    actor: Mapping[str, object],
+    operation: str,
+    cache: dict[str, Mapping[str, object] | None],
+) -> tuple[str, Mapping[str, object]] | None:
+    """Return the latest persisted attempt (including numbered .quota-retry.N) for one slot."""
+    from ...turn_identity import MANAGED_OPERATION_ID_RE
+    from .steward_turn import native_steward_client_id
+
+    latest_quota: tuple[str, Mapping[str, object]] | None = None
+    attempt = 1
+    while True:
+        token = f"{operation}{ADVANCEMENT_QUOTA_RETRY_PREFIX}{attempt}"
+        if not MANAGED_OPERATION_ID_RE.fullmatch(token):
+            break
+        expected_client = native_steward_client_id(actor, token)
+        turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+        if turn is None or turn.get("client_turn_id") != expected_client:
+            break
+        latest_quota = (token, turn)
+        attempt += 1
+    if latest_quota is not None:
+        return latest_quota
+    for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES):
+        token = operation + suffix
+        turn = cache.get(token)
+        if turn is not None:
+            return token, turn
+    return None
 
 
 def _open_monitor_followup_attempts(

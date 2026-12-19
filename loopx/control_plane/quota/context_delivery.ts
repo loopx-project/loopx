@@ -2,6 +2,7 @@
  * Confirmed final input and explicit native-hook continuity assumptions remain
  * distinct; successful capture handoff alone is never retained-input proof. */
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
+import {TURN_ENVELOPE_BUDGET_BYTES} from "./turn_envelope_budget.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
@@ -657,8 +658,8 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
   return contextProjectionChanges(source, result, values);
 }
 
-/** An oversized mandatory list can move to a pinned read, never to optional
- * history. Incomplete coverage still requires every outcome before work. */
+/** Budget the whole requirement block, including open gaps. Keep small lists
+ * inline. Larger lists can move to a pinned read, always before work. */
 function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
   const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
   const sources = jsonObject(channel?.work_context)?.sources;
@@ -670,7 +671,7 @@ function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
         || content?.status !== "loaded" || content.ok === false || content.read_complete === false
         || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
         || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
-        || bytes(requirements.outcomes) <= 64_000) return [];
+        || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES || bytes(requirements) <= 64_000) return [];
     const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/"
       + index + "/content/goal_acceptance_contract/outcome_requirements/outcomes";
     return [{index, selector}];
@@ -768,6 +769,10 @@ function budgetedOpeningSections(
           || Object.hasOwn(content, "read_before_work_command") || content.offloaded === true) {
         return;
       }
+      // A required outcome read already replaced this source's mandatory list
+      // with a pinned reader. Replacing the entire source here would erase that
+      // more precise contract while saving the same bytes twice.
+      if (requiredOutcomeSourceSaved.has(index)) return;
       const effectiveSize = bytes(content) - (requiredOutcomeSourceSaved.get(index) ?? 0);
       if (effectiveSize < MANAGED_OPENING_MIN_SECTION_BYTES || effectiveSize <= MANAGED_OPENING_STUB_OVERHEAD_BYTES) {
         return;

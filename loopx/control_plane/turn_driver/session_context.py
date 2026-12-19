@@ -13,19 +13,6 @@ from typing import Any
 from .codex_context import NativeContextPreparation, captured_file_context_directory, prepare_codex_context
 
 
-REMOTE_CONTEXT_RECOVERY_CLASSIFICATION = "remote_context_recovery_required"
-
-
-def requires_remote_context_recovery(candidate: Mapping[str, Any] | None) -> bool:
-    """Return True only for an explicit typed remote context-recovery wait/stop signal."""
-    if not isinstance(candidate, Mapping):
-        return False
-    return (
-        str(candidate.get("result_kind") or "").strip() in {"wait", "user_action_required"}
-        and str(candidate.get("classification") or "").strip() == REMOTE_CONTEXT_RECOVERY_CLASSIFICATION
-    )
-
-
 def prepare_session_file_context(
     payload: dict[str, Any], *, root: Path, host: str, session_scope: str,
     native_session: str, identity: Mapping[str, Any], surface: str, capture_id: str,
@@ -50,13 +37,12 @@ def prepare_session_file_context(
     return prepared, offer
 
 
-def _file_delta_wire(delta: Mapping[str, Any], *, remote_sandbox: bool) -> dict[str, Any]:
+def _file_delta_wire(delta: Mapping[str, Any]) -> dict[str, Any]:
     wire = {key: delta[key] for key in ("schema_version", "mode", "continuity_basis", "ancestry")}
     for side in ("target", "base"):
         wire[side] = {key: delta[side][key] for key in ("capture_id", "context_digest")}
     wire["changes"] = delta["changes"]
-    if not remote_sandbox:
-        wire["recovery"] = {"command": delta["recovery"]["command"]}
+    wire["recovery"] = {"command": delta["recovery"]["command"]}
     return wire
 
 
@@ -107,7 +93,7 @@ def managed_session_inbox_delivery(
         recovery = delivery["recovery"]
         if delivery.get("mode") != "delta" or delivery.get("continuity_basis") != "captured_file":
             return recovery, None
-        wire = _file_delta_wire(delivery, remote_sandbox=False)
+        wire = _file_delta_wire(delivery)
         wire["base"]["sha256"] = delivery["baseline_reference"]["sha256"]
         wire["recovery"]["sha256"] = recovery["sha256"]
         wire["instruction"] = (
@@ -232,9 +218,16 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
             f"Read all {count} outcomes before work. Follow next_command through EOF. "
             "If the pinned read fails, stop dependent work and report the missing evidence."
         )
+    required_source_indices = {
+        read.get("index") for read in required
+        if isinstance(read, Mapping) and isinstance(read.get("index"), int)
+    }
     for section in budgeted:
-        if isinstance(section, Mapping):
-            _apply_budgeted_opening_section(task, section, command)
+        if not isinstance(section, Mapping):
+            continue
+        if section.get("kind") == "work_context_source" and section.get("index") in required_source_indices:
+            continue
+        _apply_budgeted_opening_section(task, section, command)
     shown = instructions + "Turn request:\n" + json.dumps(
         opening, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return shown if len(shown.encode()) < len(full.encode()) else full
@@ -244,7 +237,6 @@ def managed_session_model_delivery(
     *, root: Path, host: str, native_session: str, session_id: str, identity: Mapping[str, Any],
     policy: Mapping[str, Any], capture_id: str, epoch: str,
     prune_root: Callable[[Path], None] | None = None,
-    remote_sandbox: bool = False,
 ) -> Callable[[str, Mapping[str, Any], str], str]:
     """Render warm Turns from quota's exact saved-file delta, with current controls inline."""
     from ..quota.error_codes import QuotaDecisionTransportError
@@ -256,13 +248,13 @@ def managed_session_model_delivery(
             not private_capture_supported()
             or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off"
             or not isinstance(detail, Mapping)
-            or (not remote_sandbox and not detail.get("context_read"))
+            or not detail.get("context_read")
         ):
             return full
         # A new grant, prompt contract, session, or detected compaction starts cold.
         scope = json.dumps([session_id, native_session])
         generation = sha256(
-            json.dumps([epoch, policy, instructions, remote_sandbox], sort_keys=True).encode()
+            json.dumps([epoch, policy, instructions], sort_keys=True).encode()
         ).hexdigest()
         try:
             prepared, _ = prepare_session_file_context(
@@ -272,32 +264,20 @@ def managed_session_model_delivery(
                 prune_root=prune_root)
             delta = prepared.delivery
             if delta.get("mode") != "delta" or delta.get("continuity_basis") != "captured_file":
-                return full if remote_sandbox else _managed_opening(prepared, instructions, packet, full)
-            wire = _file_delta_wire(delta, remote_sandbox=remote_sandbox)
-            if remote_sandbox:
-                warm_header = (
-                    "Continue governed Turn; unchanged fields match the prior in-session Turn. "
-                    "Current controls/deltas are in changes. "
-                    "The remote managed sandbox cannot access control-plane host files or local LoopX CLI readers; "
-                    "do not rely on host-local capture paths. If prior context was compacted or required evidence "
-                    "is missing, hold dependent work and return result_kind=\"wait\" with "
-                    f"classification=\"{REMOTE_CONTEXT_RECOVERY_CLASSIFICATION}\" so the control plane rotates "
-                    "continuity and re-sends the full validated context on the next Turn. "
-                    "Return the required result JSON.\n"
-                )
-            else:
-                warm_header = (
-                    "Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
-                    "For missing facts use recovery.command with --select /instructions, "
-                    "--select /request/detail_ref or the specific /request/task_context child. "
-                    "Use only this Turn's readers for offloaded sources and staged review. "
-                    "Return the required result JSON.\n"
-                )
+                return _managed_opening(prepared, instructions, packet, full)
+            wire = _file_delta_wire(delta)
+            warm_header = (
+                "Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
+                "For missing facts use recovery.command with --select /instructions, "
+                "--select /request/detail_ref or the specific /request/task_context child. "
+                "Use only this Turn's readers for offloaded sources and staged review. "
+                "Return the required result JSON.\n"
+            )
             required = [
                 *(read["selector"] for read in ((prepared.initial_read_plan or {}).get("required_outcomes") or [])),
                 *(sec["selector"] for sec in ((prepared.initial_read_plan or {}).get("budgeted_sections") or []) if isinstance(sec, Mapping) and isinstance(sec.get("selector"), str)),
             ]
-            if not remote_sandbox and required:
+            if required:
                 selectors = ", ".join("--select " + sel for sel in required)
                 warm_header = warm_header.rstrip() + (
                     " Before work, recover any missing required outcomes or offloaded sections with recovery.command "
@@ -305,8 +285,7 @@ def managed_session_model_delivery(
                 )
             # Compare a delta against the same pinned opening as a cold start.
             # A changed pointer list can dwarf that opening on its own.
-            if not remote_sandbox:
-                full = _managed_opening(prepared, instructions, packet, full)
+            full = _managed_opening(prepared, instructions, packet, full)
             warm = warm_header + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
             return warm if len(warm.encode()) < len(full.encode()) else full
         except (OSError, ValueError, KeyError, QuotaDecisionTransportError):

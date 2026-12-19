@@ -864,7 +864,7 @@ def execute_turn_run_once(
                 turn_start_hook_dispatch=turn_start_hook_dispatch, goal_ref=goal_ref,
                 fresh_dispatch=dispatch_operation is not None,
                 native_in_process_host=bool(
-                    args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+                    args.host == "oar" and native_host_runner is not None
                 ),
             )
             if dispatch_operation is not None:
@@ -896,19 +896,12 @@ def execute_turn_run_once(
         )
         dispatch_operation = wiring.dispatch_operation
 
-        from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
+        from .turn_host_request import resolve_turn_argument_config
 
         resolved_exec_config = (
             dict(turn_execution_config)
             if isinstance(turn_execution_config, Mapping)
-            else resolve_turn_execution_config_for_goal(
-                cli_fold_mode=getattr(args, "fold_mode", None),
-                cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
-                cli_research_mode=getattr(args, "research_mode", None),
-                cli_research_mode_json=getattr(args, "research_mode_json", None),
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-            )
+            else resolve_turn_argument_config(args, registry_path, decision)
         )
         effective_semantic_unit_fold = resolved_exec_config.get("semantic_unit_fold")
         effective_research_mode = resolved_exec_config.get("research_mode")
@@ -968,7 +961,7 @@ def execute_turn_run_once(
             adopt_session_candidate=(partial(
                 adopt_native_session_candidate, runtime_root, goal_admission=goal_admission, host=args.host,
             ) if args.host in {"codex-cli", "dsh"} else None),
-            epoch_prefetch=getattr(args, "epoch_prefetch_json", None),
+            epoch_prefetch=resolved_exec_config.get("epoch_prefetch", getattr(args, "epoch_prefetch_json", None)),
             quiet_turn=wiring.quiet_turn_option,
             semantic_unit_fold=(
                 effective_semantic_unit_fold

@@ -157,11 +157,28 @@ function quotaEffectiveAction(facts: RunFacts, decision: RunDecision): string {
   return EffectiveAction.QUOTA_SKIP;
 }
 
+export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600;
+export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000;
+export const QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS = 3600;
+
+/** Single authority for quota-exhausted retry cooldown and multi-wave backoff. */
+export function quotaCooldownSeconds(result: JsonObject | null | undefined, quotaAttempt = 1): number {
+  const explicit = result?.quota_reset_seconds;
+  if (typeof explicit === "number" && Number.isSafeInteger(explicit) && explicit > 0) {
+    return Math.max(QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS, Math.min(QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS, explicit));
+  }
+  const normalizedAttempt = Number.isSafeInteger(quotaAttempt) && quotaAttempt >= 1 ? quotaAttempt : 1;
+  return Math.min(
+    QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS,
+    QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS * (2 ** Math.min(normalizedAttempt - 1, 3)),
+  );
+}
+
 /** Narrow an already admitted Quota decision using a qualified prior attempt.
  * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
 export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
   obligation: unknown; deliveredObligation: unknown; context: unknown; deliveredContext: unknown;
-} | null): JsonObject {
+} | null, minDelaySeconds = 0): JsonObject {
   if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
       || decision.should_run !== true || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
       || jsonObject(decision.scheduler_hint)?.action !== "run_now") return {};
@@ -179,7 +196,9 @@ export function replanFollowup(decision: JsonObject, attempt: number | null, rej
     // back off, even if its context keeps changing on each attempt.
     if (attempt === 1) return {recheck_after_seconds: 0};
   }
-  return {recheck_after_seconds: 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6))};
+  const baseDelay = 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
+  const boundedMin = Number.isInteger(minDelaySeconds) && minDelaySeconds > 0 ? minDelaySeconds : 0;
+  return {recheck_after_seconds: Math.max(boundedMin, baseDelay)};
 }
 
 // A periodic replan can share a Turn with a chosen Todo. The replan still needs

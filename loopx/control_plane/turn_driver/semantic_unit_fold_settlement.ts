@@ -17,6 +17,8 @@ import {
   computeTurnParentPrefixDigest,
   evaluateHostHistoryErasureSafety,
   indexSourceNumberTokens,
+  isLongHorizonWorkload,
+  longHorizonSavingsFloor,
   partitionExploratoryContextForFold,
   partitionForCoveredFoldSpan,
   resolveHostCapabilitiesForFold,
@@ -106,13 +108,18 @@ export function decodeSemanticUnitFoldOption(rawInput: JsonObject): JsonObject {
   if (!SUPPORTED_TOKENIZER_ENCODINGS.has(encoding)) {
     throw new EffectRuntimeRequestError(`unsupported tokenizer_encoding ${encoding}`);
   }
-  const minNetSavingsTokens = optionalBoundedInt(obj.min_net_savings_tokens, "min_net_savings_tokens", 1, 1_000_000);
+  let minNetSavingsTokens = optionalBoundedInt(obj.min_net_savings_tokens, "min_net_savings_tokens", 1, 1_000_000);
   const coldPrefillAmortizationTokens = optionalBoundedInt(
     obj.cold_prefill_amortization_tokens,
     "cold_prefill_amortization_tokens",
     0,
     1_000_000,
   );
+  if (isLongHorizonWorkload(obj.workload_class)) {
+    minNetSavingsTokens = longHorizonSavingsFloor(
+      minNetSavingsTokens, coldPrefillAmortizationTokens, obj.debug_allow_early_fold,
+    );
+  }
   const minNetSavingsBytes = optionalBoundedInt(obj.min_net_savings_bytes, "min_net_savings_bytes", 0, 100_000_000);
   const replaceExploratory =
     obj.replace_exploratory_context === undefined

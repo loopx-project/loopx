@@ -25,8 +25,8 @@ from .turn_dsh_options import register_dsh_turn_options
 # Explicit host choices stay per-command: planning may name any host the Turn
 # driver routes, while run-once ships built-in adapters for codex-cli, dsh,
 # unified OAR runtimes, and generic-cli.
-PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "ark-managed-agent", "generic-cli"]
-RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "ark-managed-agent", "generic-cli"]
+PLANNED_TURN_HOST_CHOICES = ["codex-cli", "claude-code", "dsh", "oar", "generic-cli"]
+RUN_ONCE_TURN_HOST_CHOICES = ["codex-cli", "dsh", "oar", "generic-cli"]
 
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
@@ -36,7 +36,7 @@ def turn_cli_execution_mode(host: str, requested: str | None) -> str:
     if requested is None:
         return (
             "isolated-headless"
-            if host in (MANAGED_TURN_HOST, "oar", "ark-managed-agent", "generic-cli")
+            if host in (MANAGED_TURN_HOST, "oar", "generic-cli")
             else "interactive-visible"
         )
     if (requested == "isolated-headless" and host in PLANNED_TURN_HOST_CHOICES
@@ -443,43 +443,12 @@ def _add_turn_decision_arguments(
     selection = selection_group if selection_group is not None else parser
     context = context_group if context_group is not None else parser
     recovery = recovery_group if recovery_group is not None else parser
-    adapters = adapters_group if adapters_group is not None else parser
     selection.add_argument("--goal-id", required=True)
     selection.add_argument("--agent-id", required=True)
     selection.add_argument(
         "--host",
-        choices=host_choices or ["codex-cli", "claude-code", "oar", "ark-managed-agent", "generic-cli"],
+        choices=host_choices or ["codex-cli", "claude-code", "oar", "generic-cli"],
         default=default_host,
-    )
-    adapters.add_argument(
-        "--ark-ma-agent-id",
-        help="Ark Managed Agent ID to execute when --host ark-managed-agent is selected.",
-    )
-    adapters.add_argument(
-        "--ark-ma-environment-id",
-        help="Optional Ark Managed Agent environment ID.",
-    )
-    adapters.add_argument(
-        "--ark-ma-env",
-        help="Optional Ark Managed Agent control-plane environment token.",
-    )
-    adapters.add_argument(
-        "--ark-ma-profile",
-        help="Optional managed-agent CLI profile name for --host ark-managed-agent.",
-    )
-    adapters.add_argument(
-        "--ark-ma-base-url",
-        help="Optional Ark Managed Agent data-plane base URL.",
-    )
-    adapters.add_argument(
-        "--ark-ma-vault-id",
-        action="append",
-        default=[],
-        help="Optional Ark MA credential vault ID (repeatable).",
-    )
-    adapters.add_argument(
-        "--ark-ma-cli",
-        help="Managed-agent CLI executable name/path for --host ark-managed-agent (or LOOPX_ARK_MA_CLI).",
     )
     selection.add_argument(
         "--oar-runtime",

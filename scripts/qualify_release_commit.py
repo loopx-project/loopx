@@ -388,6 +388,20 @@ def _isolated_env(
             "HYPOTHESIS_STORAGE_DIRECTORY": str(hypothesis_dir),
         }
     )
+    if "TIKTOKEN_CACHE_DIR" not in env and "DATA_GYM_CACHE_DIR" not in env:
+        # Isolated workers lose the caller's implicit tokenizer cache. Seed only
+        # the pinned public vocabulary, keeping all subsequent writes local.
+        from loopx.control_plane.turn_driver.tiktoken_bundled_cache import (
+            DEFAULT_TOKENIZER_ENCODING, read_verified_tiktoken_cache, tiktoken_cache_filename,
+        )
+
+        for source in (Path.home() / ".cache" / "tiktoken", Path(tempfile.gettempdir()) / "data-gym-cache"):
+            data = read_verified_tiktoken_cache(source)
+            if data is not None:
+                cache = tmp / "data-gym-cache"
+                cache.mkdir(mode=0o700)
+                (cache / tiktoken_cache_filename(DEFAULT_TOKENIZER_ENCODING)).write_bytes(data)
+                break
     if env.get("NODE_DISABLE_COMPILE_CACHE") != "1" and not env.get("NODE_V8_COVERAGE"):
         node_compile_cache = root / "node-compile-cache"
         node_compile_cache.mkdir(parents=True, exist_ok=True)
