@@ -331,6 +331,39 @@ This closes the selected independent Research installation/recovery evidence
 gap without product edits. It does not establish live research quality,
 real-model adoption, every optional package's independent closure or full D2/D5.
 
+## Other independent capability installations
+
+The current combined-source wheels are also checked as separate minimal
+installations. Each non-Toolkit environment first contains only Core,
+packaging 26.4 and the selected companion, if any; dependency check, deep
+Doctor and full wheel-payload comparison precede its unchanged installed tests.
+Test helpers prepare isolated stores; exercised CLI operations use installed
+Python in isolated mode. Each environment is verified before test cleanup.
+
+| Installation | Cases passed | Qualified behavior |
+| --- | --- | --- |
+| Core, without these companions | 7 | Missing Review/Issue Fix/Recall stays explicit; File/SQLite bound PR waits observe once and reuse the result, and bound memory reports unavailable without external writes. |
+| Core + PR Review | 2 | Passive discovery and exact-head queue continuation; replay retains the candidate and never grants write authority. |
+| Core + Issue Fix | 2 | Quiet ordinary startup and explicit workflow selection; the existing local Git-branch fixture proves failed reproduction before the fix and successful validation after it, without an external remote. |
+| Core + Recall | 4 | File/SQLite recall and capture, disabled calls without provider requests, consent-bound use and deduplication retain original accounting; local provider fixtures observe no duplicate external calls. |
+| Core + Benchmark Toolkit | 9 (8 installed, 1 wheel ownership) | File/SQLite checked-task replay and original-analysis readback survive removal/reinstallation. Missing files, omitted RECORD members and a changed initializer are rejected before activation; restoring bytes restores discovery and runtime identity. A damaged Toolkit does not prevent the checked Core task. |
+
+The 23 installed cases observe 209 CLI calls with loaded-module origin checks.
+Core/Review/Issue Fix/Recall/Toolkit payload counts are respectively
+6,201/6,223/6,243/6,204/6,252. Each Toolkit case creates its own Core installation,
+adds only the matching toolkit, and verifies the restored payloads before
+teardown; the separate wheel-ownership case creates no installed environment.
+All stages retain the 2 GiB disk floor, with minimum free space of
+2,327,937,024 bytes. The original test assertions and product code are unchanged.
+GitHub, model-host and memory-provider responses use local fixtures; no live
+review, external research, model invocation or remote mutation is exercised.
+
+Together with the Research follow-up, all five packaged built-in capability
+distributions now have selected same-source independent installation evidence.
+This supports the optional-package boundary; it does not qualify every feature
+path, public package resolution, rendered workflows, real-provider behavior,
+whole-task performance or full D2/D5 acceptance.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
