@@ -547,6 +547,48 @@ test('Codex subagent HTTP endpoints accept hub and read-link tokens and exclude 
       assert.equal(direct.status, 200);
       assert.equal(direct.json().subagents[0].status, 'running');
     }
+
+    // Populate child rollout on disk and verify read-only subagent history readback without spawning app-server.
+    const childRollout = rolloutFile(f.configDir, childId);
+    writeRollout(childRollout, [
+      { type: 'session_meta', payload: { id: childId } },
+      { timestamp: stamp(2), type: 'event_msg', payload: { type: 'user_message', message: 'Audit PR exact head and verify boundaries' } },
+      { timestamp: stamp(3), type: 'event_msg', payload: { type: 'agent_reasoning', text: 'Inspecting changed files.' } },
+      { timestamp: stamp(4), type: 'response_item', payload: { type: 'function_call', call_id: 'call_cmd_1', name: 'exec_command', arguments: JSON.stringify({ cmd: 'npm test' }) } },
+      { timestamp: stamp(5), type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_cmd_1', output: 'PASS' } },
+      { timestamp: stamp(6), type: 'event_msg', payload: { type: 'agent_message', message: 'All boundary checks passed.' } },
+    ]);
+    for (const bearer of [token, link.token]) {
+      const historyRes = await get(`/api/threads/${threadId}/subagents/history?conversationId=${childId}`, bearer);
+      assert.equal(historyRes.status, 200);
+      const body = historyRes.json();
+      assert.equal(body.threadId, threadId);
+      assert.equal(body.subagent.conversationId, childId);
+      assert.equal(body.subagent.status, 'running');
+      assert.equal(body.events[0]?.type, 'turn.started');
+      assert.equal(body.events[0]?.data.text, 'Audit PR exact head and verify boundaries');
+      assert.ok(body.events.some((ev: any) => ev.type === 'reasoning.delta' && ev.data.text === 'Inspecting changed files.'));
+      assert.ok(body.events.some((ev: any) => ev.type === 'tool.start' && ev.data.title === 'npm test'));
+      assert.ok(body.events.some((ev: any) => ev.type === 'tool.end' && ev.data.output === 'PASS'));
+      assert.ok(body.events.some((ev: any) => ev.type === 'message.delta' && ev.data.text === 'All boundary checks passed.'));
+    }
+
+    // Foreign rollout on disk must not be readable through a parent thread that never spawned it.
+    writeRollout(rolloutFile(f.configDir, childId2), [
+      { type: 'session_meta', payload: { id: childId2 } },
+      { timestamp: stamp(2), type: 'event_msg', payload: { type: 'user_message', message: 'FOREIGN_CHILD_SECRET' } },
+    ]);
+    const foreignRes = await get(`/api/threads/${threadId}/subagents/history?conversationId=${childId2}`, token);
+    assert.equal(foreignRes.status, 404);
+    assert.doesNotMatch(JSON.stringify(foreignRes.json()), /FOREIGN_CHILD_SECRET/);
+
+    // Also verify fake-codex-collab app-server fallback when no on-disk child rollout exists.
+    rmSync(childRollout, { force: true });
+    const liveAdapter = new CodexAppServerAdapter([process.execPath, join(here, 'fixtures/fake-codex-collab.mjs')], { CODEX_HOME: f.configDir });
+    const fallbackTurns = await liveAdapter.loadSubagentHistory(childId, f.workdir);
+    assert.equal(fallbackTurns.length, 1);
+    assert.equal(fallbackTurns[0]?.text, 'Inspect exact PR head and verify test coverage');
+    assert.ok(fallbackTurns[0]?.events.some(ev => ev.type === 'message.delta' && ev.data.text === 'Verified exact head diff and unit test coverage cleanly.'));
   } finally {
     if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
     await manager.shutdown();

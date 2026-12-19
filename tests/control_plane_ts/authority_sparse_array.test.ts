@@ -6,6 +6,7 @@ import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {applyAuthorityStateDelta, authorityStateDelta} from "../../loopx/control_plane/coordination/authority_state_log.ts";
 import {canonicalAuthorityBytes} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
+import type {AuthorityStoreCommit, AuthorityStoreCommitResult} from "../../loopx/control_plane/coordination/authority_store.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 
@@ -47,12 +48,12 @@ for (const provider of ["file", "sqlite"]) {
       {items: [null, , "returned"]},
     ];
     let revision: string | null = null;
-    const commits = [];
-    const receipts = [];
+    const commits: AuthorityStoreCommit[] = [];
+    const receipts: AuthorityStoreCommitResult[] = [];
     for (const [index, next_projection] of projections.entries()) {
-      const commit = {expected_provider_revision: revision,
+      const commit: AuthorityStoreCommit = {expected_provider_revision: revision,
         operation_id: `array-${index}`, events: [{index}], receipts: [{index}], next_projection};
-      const receipt = await store.commitAuthority(commit);
+      const receipt: AuthorityStoreCommitResult = await store.commitAuthority(commit);
       assert.equal(receipt.status, "applied", JSON.stringify(receipt));
       if (receipt.status !== "applied") throw new Error("commit failed");
       revision = receipt.provider_revision;

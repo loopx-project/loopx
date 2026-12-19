@@ -27,7 +27,6 @@ from .control_plane.heartbeat.budget import (
     prompt_budget_text,
 )
 from .control_plane.heartbeat.host import (
-    uses_ark_managed_agent_goal_host,
     uses_native_goal_host_loop,
 )
 from .control_plane.heartbeat.rules import (
@@ -86,7 +85,6 @@ __all__ = [
     "normalize_agent_scopes",
     "prompt_budget_text",
     "project_heartbeat_agent_input",
-    "render_ark_managed_agent_goal_task_body",
     "render_brief_heartbeat_task_body",
     "render_compact_heartbeat_task_body",
     "render_heartbeat_generator_inputs_markdown",
@@ -97,7 +95,6 @@ __all__ = [
     "render_thin_heartbeat_task_body",
     "render_traex_visible_goal_task_body",
     "render_visible_goal_task_body",
-    "uses_ark_managed_agent_goal_host",
     "uses_native_goal_host_loop",
     "validate_visible_goal_policy_rule",
 ]
@@ -140,11 +137,6 @@ def render_traex_visible_goal_task_body(**kwargs: object) -> str:
 
 def _render_goal_task_body(**kwargs: object) -> str:
     from .control_plane.heartbeat.task_body import _render_goal_task_body as _impl
-    return cast(Callable[..., str], _impl)(**kwargs)
-
-
-def render_ark_managed_agent_goal_task_body(**kwargs: object) -> str:
-    from .control_plane.heartbeat.task_body import render_ark_managed_agent_goal_task_body as _impl
     return cast(Callable[..., str], _impl)(**kwargs)
 
 

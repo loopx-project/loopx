@@ -5,6 +5,17 @@ import {admitStewardManagedTurn, bindStewardManagedActor, observeStewardNativeEx
   observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
 import {planConversationBinding} from "../../loopx/control_plane/collaboration/conversation_binding.ts";
 
+interface ScopedRepositoryItem {
+  number?: number;
+  stalled_threshold_met?: boolean;
+  stalled_bucket?: string;
+}
+
+function scopedItems(observation: Record<string, unknown>): ScopedRepositoryItem[] {
+  assert.ok(Array.isArray(observation.scoped_repository_items));
+  return observation.scoped_repository_items as ScopedRepositoryItem[];
+}
+
 function fixture() {
   const binding = {schema_version: "loopx_chat_conversation_binding_v0", binding_id: "b".repeat(24),
     transport_ref: "steward-app", provider_ref: "c".repeat(24), operator_ref: "d".repeat(24),
@@ -294,7 +305,8 @@ test("publication changes only the native actor reference; scope configuration r
     binding: {...prepared, goal_scope: "selected"}, observation: params.observation,
     available_projects: [{kind: "project_workspace", project_ref: prepared.project_ref,
       workspace_path: "/authorized/workspace", audience: "local_owner", grant: "workspace_read"}]});
-  assert.deepEqual((configured.state as typeof next).bindings[0].managed_actor, prepared.managed_actor);
+  const configuredBinding = (configured.state as typeof next).bindings[0] as typeof prepared;
+  assert.deepEqual(configuredBinding.managed_actor, prepared.managed_actor);
   assert.throws(() => planConversationBinding({current: next, expected_revision: 5, operation: "configure",
     binding: {...prepared, context_kind: "project", grant: "workspace_read"}, observation: params.observation}));
 });
@@ -718,7 +730,7 @@ test("observeStewardSignalMonitor preserves feature-off parity and isolates scop
     repository_snapshot: sampleRepo,
     observed_at: "2026-11-21T08:00:00Z",
   });
-  assert.deepEqual(mergeableObs.scoped_repository_items.map((row: {number: number}) => row.number), [101]);
+  assert.deepEqual(scopedItems(mergeableObs).map((row) => row.number), [101]);
 
   // Changing portfolio_observation and inbox_items is ignored when include_portfolio/include_inbox are false.
   const mergeableObsPortfolioMutated = observeStewardSignalMonitor({
@@ -747,8 +759,8 @@ test("observeStewardSignalMonitor preserves feature-off parity and isolates scop
     repository_snapshot: sampleRepo,
     observed_at: "2026-11-21T08:00:00Z", // #101 is 23h old -> only #102 matches
   });
-  assert.deepEqual(at23h.scoped_repository_items.map((row: {number: number}) => row.number), [102]);
-  assert.equal(at23h.scoped_repository_items[0].stalled_threshold_met, true);
+  assert.deepEqual(scopedItems(at23h).map((row) => row.number), [102]);
+  assert.equal(scopedItems(at23h)[0].stalled_threshold_met, true);
 
   const at24h = observeStewardSignalMonitor({
     signal_scope: internalStalledScope,
@@ -756,7 +768,7 @@ test("observeStewardSignalMonitor preserves feature-off parity and isolates scop
     repository_snapshot: sampleRepo,
     observed_at: "2026-11-21T09:00:00Z", // #101 reaches 24h -> flips once
   });
-  assert.deepEqual(at24h.scoped_repository_items.map((row: {number: number}) => row.number), [101, 102]);
+  assert.deepEqual(scopedItems(at24h).map((row) => row.number), [101, 102]);
   assert.equal(at24h.material_change, true);
 
   const at25h = observeStewardSignalMonitor({
@@ -773,7 +785,7 @@ test("observeStewardSignalMonitor preserves feature-off parity and isolates scop
     repository_snapshot: sampleRepo,
     observed_at: "2026-11-21T08:00:00Z",
   });
-  assert.deepEqual(externalObs.scoped_repository_items.map((row: {number: number}) => row.number), [103]);
+  assert.deepEqual(scopedItems(externalObs).map((row) => row.number), [103]);
   assert.notEqual(mergeableObs.result_hash, at24h.result_hash);
   assert.notEqual(at24h.result_hash, externalObs.result_hash);
 
@@ -901,9 +913,9 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     observed_at: "2026-11-21T09:00:00Z",
   });
   assert.equal(at24h.material_change, true);
-  assert.equal(at24h.scoped_repository_items[0].number, 201);
-  assert.equal(at24h.scoped_repository_items[0].stalled_threshold_met, true);
-  assert.equal(at24h.scoped_repository_items[0].stalled_bucket, "24h_to_72h");
+  assert.equal(scopedItems(at24h)[0].number, 201);
+  assert.equal(scopedItems(at24h)[0].stalled_threshold_met, true);
+  assert.equal(scopedItems(at24h)[0].stalled_bucket, "24h_to_72h");
 
   // Bot comment bumping updatedAt at 71h produces zero hash change in the same bucket.
   const at71hBotBump = observeStewardSignalMonitor({
@@ -923,7 +935,7 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     observed_at: "2026-11-23T09:00:00Z",
   });
   assert.equal(at72h.material_change, true);
-  assert.equal(at72h.scoped_repository_items[0].stalled_bucket, "72h_plus");
+  assert.equal(scopedItems(at72h)[0].stalled_bucket, "72h_plus");
 
   const at73h = observeStewardSignalMonitor({
     signal_scope: stalledInternalScope,
@@ -940,7 +952,7 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     observed_at: "2026-11-27T09:00:00Z",
   });
   assert.equal(at7d.material_change, true);
-  assert.equal(at7d.scoped_repository_items[0].stalled_bucket, "7d_plus");
+  assert.equal(scopedItems(at7d)[0].stalled_bucket, "7d_plus");
 
   // External monitor prioritizes awaiting_maintainer_reply immediately (<24h) and drops stale-commit RC (#203).
   const externalObs = observeStewardSignalMonitor({
@@ -948,9 +960,9 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     repository_snapshot: makeRepo("2026-11-21T08:30:00Z"),
     observed_at: "2026-11-21T09:00:00Z",
   });
-  assert.deepEqual(externalObs.scoped_repository_items.map((row: {number: number}) => row.number), [202]);
-  assert.equal(externalObs.scoped_repository_items[0].stalled_threshold_met, false);
-  assert.equal(externalObs.scoped_repository_items[0].stalled_bucket, "awaiting_maintainer_reply");
+  assert.deepEqual(scopedItems(externalObs).map((row) => row.number), [202]);
+  assert.equal(scopedItems(externalObs)[0].stalled_threshold_met, false);
+  assert.equal(scopedItems(externalObs)[0].stalled_bucket, "awaiting_maintainer_reply");
 
   // Scoped monitor WITHOUT min_stalled_hours retains updatedAt sensitivity even when items carry stalled_since.
   const noAgeScope = {
@@ -995,9 +1007,9 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     repository_snapshot: makeRepo("2026-11-20T15:00:00Z"),
     observed_at: "2026-11-20T16:00:00Z",
   });
-  assert.equal(at7h.scoped_repository_items.length, 1);
-  assert.equal(at7h.scoped_repository_items[0].stalled_threshold_met, true);
-  assert.equal(at7h.scoped_repository_items[0].stalled_bucket, "under_24h");
+  assert.equal(scopedItems(at7h).length, 1);
+  assert.equal(scopedItems(at7h)[0].stalled_threshold_met, true);
+  assert.equal(scopedItems(at7h)[0].stalled_bucket, "under_24h");
   const at24hFromSixHour = observeStewardSignalMonitor({
     signal_scope: sixHourScope,
     previous_hash: at7h.result_hash,
@@ -1005,7 +1017,7 @@ test("observeStewardSignalMonitor uses stalled_since, author-reply bypass, and s
     observed_at: "2026-11-21T09:00:00Z",
   });
   assert.equal(at24hFromSixHour.material_change, true);
-  assert.equal(at24hFromSixHour.scoped_repository_items[0].stalled_bucket, "24h_to_72h");
+  assert.equal(scopedItems(at24hFromSixHour)[0].stalled_bucket, "24h_to_72h");
 });
 
 test("stalled PR eligibility and buckets retain microsecond boundary precision", () => {
@@ -1015,7 +1027,7 @@ test("stalled PR eligibility and buckets retain microsecond boundary precision",
     updatedAt: stalledSince, stalled_since: stalledSince,
     review_summary: {effective_verdict: "REQUEST_CHANGES", latest_request_changes_review_id: "PRR_201"},
   }]};
-  const observe = (hours: number, observedAt: string) => observeStewardSignalMonitor({
+  const observe = (hours: number, observedAt: string): ScopedRepositoryItem[] => scopedItems(observeStewardSignalMonitor({
     signal_scope: {
       schema_version: "steward_signal_monitor_scope_v0", include_portfolio: false, include_inbox: false,
       pr_filter: {
@@ -1025,7 +1037,7 @@ test("stalled PR eligibility and buckets retain microsecond boundary precision",
     },
     repository_snapshot: repository,
     observed_at: observedAt,
-  }).scoped_repository_items;
+  }));
 
   assert.deepEqual(observe(24, "2026-11-21T09:00:00Z"), []);
   assert.equal(observe(24, "2026-11-21T17:00:00.000001+08:00")[0].stalled_bucket, "24h_to_72h");
@@ -1109,7 +1121,7 @@ test("observeStewardSignalMonitor fails closed on comments_coverage_incomplete o
     observed_at: "2026-11-21T09:00:00Z",
   });
   assert.equal(baseline.observation_incomplete, false);
-  assert.equal(baseline.scoped_repository_items[0].stalled_bucket, "awaiting_maintainer_reply");
+  assert.equal(scopedItems(baseline)[0].stalled_bucket, "awaiting_maintainer_reply");
 
   // Truncated comment suffix (<24h and >=24h) fails closed and preserves previous_hash,
   // whether comments_coverage_incomplete is surfaced at top-level or inside review_summary.
@@ -1209,7 +1221,7 @@ test("observeStewardSignalMonitor fails closed on comments_coverage_incomplete o
     observed_at: "2026-11-21T11:00:00Z",
   });
   assert.equal(noAgeObs.observation_incomplete, false);
-  assert.equal(noAgeObs.scoped_repository_items.length, 1);
+  assert.equal(scopedItems(noAgeObs).length, 1);
 
   const internalObs = observeStewardSignalMonitor({
     signal_scope: internalStalledScope,
@@ -2022,7 +2034,7 @@ test("observeStewardSignalMonitor classifies independent_review approvals, block
     observed_at: "2026-12-07T11:30:00Z",
   });
   assert.deepEqual(
-    lifetimeObs.scoped_repository_items.map((item) => item.number),
+    scopedItems(lifetimeObs).map((item) => item.number),
     [10295],
   );
   assert.deepEqual(lifetimeObs.approval_source_buckets, {
@@ -2053,11 +2065,11 @@ test("a single PR watch admits each verdict on its own clock without broadening 
   const early = observation("2026-01-01T02:59:59.999999Z");
   assert.deepEqual(early.scoped_repository_items, []);
   const requested = observation("2026-01-01T03:00:00Z", early.result_hash);
-  assert.deepEqual(requested.scoped_repository_items.map((row: {number: number}) => row.number), [1]);
+  assert.deepEqual(scopedItems(requested).map((row) => row.number), [1]);
   assert.equal(requested.material_change, true);
   assert.equal(observation("2026-01-01T23:59:59Z", requested.result_hash).material_change, false);
   const unattended = observation("2026-01-02T00:00:00Z", requested.result_hash);
-  assert.deepEqual(unattended.scoped_repository_items.map((row: {number: number}) => row.number), [1, 2]);
+  assert.deepEqual(scopedItems(unattended).map((row) => row.number), [1, 2]);
   assert.equal(unattended.material_change, true);
   assert.equal(observation("2026-01-02T00:03:00Z", unattended.result_hash, {
     min_stalled_hours_by_verdict: {NONE: 24, REQUEST_CHANGES: 2},

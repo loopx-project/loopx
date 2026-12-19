@@ -29,25 +29,29 @@ CLI_COMPAT_FILES = {
 }
 CLI_COMPAT_TREES = (Path("loopx/canary"), Path("loopx/control_plane/testing"))
 WORKSPACE_DISTRIBUTION = "loopx-workspace"
+# Read the installer's stdlib-only manifest without importing the checkout.
+WORKSPACE_NATIVE_CHAT_MODULES = run_path(
+    str(REPOSITORY / "loopx/python_install_owner.py")
+)["WORKSPACE_NATIVE_CHAT_MODULES"]
 WORKSPACE_MODULES = {
     "loopx/chat.py",
-    # Native session adapters use the Workspace store and original conversation.
-    "loopx/capabilities/native_chat/managed_inbox_read.py",
-    "loopx/capabilities/native_chat/session_calendar_tasks.py",
-    "loopx/capabilities/native_chat/steward_managed_mode.py",
-    "loopx/capabilities/native_chat/steward_monitor.py",
-    "loopx/capabilities/native_chat/steward_reports.py",
-    "loopx/capabilities/native_chat/steward_turn.py",
-    "loopx/capabilities/native_chat/steward_turn_common.py",
-    "loopx/capabilities/native_chat/steward_turn_context.py",
-    "loopx/capabilities/native_chat/steward_turn_execution.py",
-    "loopx/capabilities/native_chat/steward_turn_recovery.py",
+    *(module.replace(".", "/") + ".py" for module in WORKSPACE_NATIVE_CHAT_MODULES),
     "loopx/dashboard_launcher.py",
     "loopx/cli_commands/support_control.py",
     "loopx/cli_commands/support_control_chat.py",
     "loopx/cli_commands/support_control_chat_endpoint.py",
+    "loopx/attached_session.py",
+    "loopx/attached_session_api.py",
+    "loopx/cli_commands/worker_bridge.py",
     "loopx/control_plane/collaboration/steward_reports.ts",
     "loopx/extensions/lark/steward_reports.py",
+    # HTTP adapters that require the Workspace Chat package at import time.
+    "loopx/presentation/codex_attached_api.py",
+    "loopx/presentation/configuration_api.py",
+    "loopx/presentation/explore_results_api.py",
+    "loopx/presentation/goal_amendment_api.py",
+    "loopx/presentation/goal_direction_api.py",
+    "loopx/presentation/request_control_api.py",
     "loopx/presentation/research_analysis_api.py",
     "loopx/presentation/runtime_workspace.py",
 }

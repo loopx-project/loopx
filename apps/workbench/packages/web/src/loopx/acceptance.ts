@@ -59,6 +59,71 @@ export function gateCounts(tree: AcceptanceTreeView) {
   const total = tree.gates.length;
   return { total, passed, failed, unverified: total - passed - failed };
 }
+
+export interface AcceptanceTreeReadAttempt {
+  readonly id: number;
+  readonly actionEpoch: number;
+}
+
+/**
+ * Orders the empty responses that can clear a tree. Non-empty trees are separately
+ * monotonic by native revision, so a slow older response can never regress the card.
+ * An empty response clears only while it is still the latest read and no write began
+ * or finished after that read started.
+ */
+export interface AcceptanceTreeReadArbiter {
+  beginRead(): AcceptanceTreeReadAttempt;
+  beginAction(): void;
+  endAction(): void;
+  canClear(attempt: AcceptanceTreeReadAttempt): boolean;
+  actionChanged(attempt: AcceptanceTreeReadAttempt): boolean;
+}
+
+export function createAcceptanceTreeReadArbiter(): AcceptanceTreeReadArbiter {
+  let latestReadId = 0;
+  let actionEpoch = 0;
+  let actionsInFlight = 0;
+  return {
+    beginRead: () => ({ id: ++latestReadId, actionEpoch }),
+    beginAction: () => { actionsInFlight++; actionEpoch++; },
+    endAction: () => { actionsInFlight = Math.max(0, actionsInFlight - 1); actionEpoch++; },
+    canClear: attempt => actionsInFlight === 0
+      && attempt.id === latestReadId
+      && attempt.actionEpoch === actionEpoch,
+    actionChanged: attempt => attempt.actionEpoch !== actionEpoch,
+  };
+}
+
+/** Keep the newest native tree when concurrent reads/actions resolve out of order. */
+export function mergeAcceptanceReadback(
+  previous: Readback | null,
+  incoming: Readback,
+  options: { allowEmptyTree?: boolean; discardStaleRead?: boolean } = {},
+): Readback {
+  const previousTree = previous?.contract?.acceptanceTree;
+  const nextTree = incoming.contract?.acceptanceTree;
+  // A GET launched before a write may resolve after that write returned. If its tree
+  // is not strictly newer, none of its provider/contract fields may replace the write basis.
+  if (options.discardStaleRead && previous && (!previousTree
+    ? !nextTree
+    : !nextTree || nextTree.revision <= previousTree.revision)) {
+    return previous;
+  }
+  const keepPrevious = Boolean(previousTree) && (
+    (!nextTree && options.allowEmptyTree !== true)
+    || (nextTree !== undefined && previousTree!.revision > nextTree.revision)
+  );
+  if (!keepPrevious) return incoming;
+  const base = incoming.contract ?? previous?.contract;
+  if (!base || !previousTree) return incoming;
+  return {
+    ...incoming,
+    // The preserved tree and its write revision stay one consistent basis. A late older
+    // provider revision must not become the expected revision for the next Owner action.
+    providerRevision: previous.providerRevision,
+    contract: { ...base, acceptanceTree: previousTree },
+  };
+}
 export interface Gap { reason: string | null; resolutionHint: string | null; evidenceRequired: string | null; owner: string | null; failedChecks: number }
 export interface Guard { reason: string | null; evidenceRequired: string | null; scope: string | null; todoId: string | null }
 export interface Observation {
