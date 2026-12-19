@@ -341,6 +341,34 @@ tree 为 `14bf1440dc88296c9039340a7f4a522e01829814`。
 旅程、公开包发布或合并，不宣称完整 RFC 验收通过。此前可选包与普通安装验证
 继续保留其原版本与范围。
 
+## Core 运行时与最小依赖边界
+
+同一最终组合与 Core wheel 在另一个全新离线环境中验证，整个测试过程只安装
+`loopx-core==2.4.3` 与 `packaging==26.4`。依赖检查、深度 Doctor 与全部
+6,201 个运行时文件哈希检查通过。外部测试进程驱动未修改的安装测试，Core
+环境不安装 pytest 及其依赖。**11 项用例全部通过**；26 次安装版 CLI 调用
+检查已加载模块来源，测试后全部文件哈希仍一致。
+
+- 缺少 Node 时，已配置与未配置的空状态均保留只读发现能力，并报告
+  `node_unavailable`；projection cache 写入被拒绝。可执行但不是 Node
+  的程序仍报告 `node_probe_invalid_version`。
+- Connect 在创建 registry 前拒绝；已有 Goal 的 status 与 quota 在缺少
+  Node 时同样拒绝执行。
+- Generic CLI 与 fake Codex 首任务 fixture 均覆盖冷、热后台运行时。
+  调用方缺少 Node 或版本过旧时，在创建 Goal、调用 host 前拒绝。
+  恢复 Node 后独立验证通过；重放保留原 Turn、一次 host 调用和一次 quota 结算。
+- 未安装五个可选能力 wheel 时，选定的保留接口仍可导入。缺少 tiktoken
+  时默认计数不返回测量结果、不启动运行时；显式启用 fold fallback 后使用
+  打包 tokenizer，将 `hello world` 计为两个 token，并拒绝超过 1 MiB 的输入。
+
+同样的 11 项用例先在含测试依赖的既有 Core 环境通过，该结果单独保留。
+新的纯生产依赖安装支持更严格的依赖边界结论；其安装与测试阶段可用空间始终
+不低于 2,813,321,216 字节，继续遵守 2 GiB 下限。没有修改产品源码或测试断言。
+
+这些结果支持 RFC 按需加载边界：缺少 Node 时基础发现仍可用，有副作用的执行
+在写入前拒绝。验证使用本地合成 host 与实际安装的 Python/Node，不代表真实
+模型、全部 CLI 路径、渲染界面或完整 RFC 验收通过。
+
 ## 剩余验收
 
 R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript

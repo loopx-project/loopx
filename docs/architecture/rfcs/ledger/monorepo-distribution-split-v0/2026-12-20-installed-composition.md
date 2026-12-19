@@ -436,6 +436,41 @@ journey, public package publication, merge or complete RFC acceptance is
 claimed. The earlier optional-package and ordinary-installation results retain
 their original revisions and scopes.
 
+## Core runtime and minimal-dependency boundary
+
+The same final combination and Core wheel are checked in another fresh offline
+environment containing only `loopx-core==2.4.3` and `packaging==26.4` throughout
+the run. Dependency check, deep Doctor and all 6,201 runtime payload hashes pass.
+An external test process drives the unchanged installed tests; pytest and its
+dependencies are not installed into Core. All **11 cases pass**, with 26
+observed installed CLI calls checking loaded-module origin and the payload
+hashes matching again after the tests.
+
+- With no Node, configured and unconfigured empty status retain read-only
+  discovery and report `node_unavailable`; projection-cache writes are refused.
+  A runnable non-Node executable retains `node_probe_invalid_version`.
+- Connect refuses before creating a registry. With an existing Goal, status
+  and quota also refuse when Node is unavailable.
+- Generic CLI and fake Codex first-task fixtures cover both cold and warm
+  background runtimes. Missing or outdated caller Node refuses before Goal
+  creation or host invocation. Restoring Node completes independent validation;
+  replay keeps the original Turn, one host invocation and one quota settlement.
+- Selected retained interfaces still import without the five optional
+  capability wheels. Without tiktoken, default token counting returns no
+  measurement and starts no runtime. Explicit fold fallback uses the packaged
+  tokenizer, counts `hello world` as two tokens, and refuses inputs over 1 MiB.
+
+The same 11 cases first passed in the earlier Core environment with test
+dependencies; that result is retained separately. The fresh production-only
+installation establishes the narrower dependency claim. Its installation and
+test stages keep at least 2,813,321,216 bytes free under the unchanged 2 GiB
+floor. No product source or test assertion changes were needed.
+
+This supports the RFC's demand-loading boundary: basic discovery remains
+available without Node while effectful execution fails before writes. It uses
+local synthetic hosts and real installed Python/Node, and does not qualify
+real-model execution, all CLI paths, rendered workflows or full RFC acceptance.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
