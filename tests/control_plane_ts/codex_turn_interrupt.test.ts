@@ -296,3 +296,45 @@ test("projectSchedulerHint maps host_turn_interrupted to stop_until_explicit_res
   assert.equal(app.no_spend_for_host_action, true);
   assert.equal(app.resume_trigger, "explicit user message or heartbeat resume");
 });
+
+test("progressive header and tail windows preserve exact classification across large rollouts", async (t) => {
+  const oversizedHeader = JSON.stringify({
+    type: "session_meta",
+    payload: {id: "thread-1", padding: "h".repeat(24 * 1024)},
+  });
+  const hugeToolOutput = JSON.stringify({
+    type: "response_item",
+    payload: {type: "function_call_output", output: "p".repeat(400 * 1024)},
+  });
+
+  // Escalates beyond the initial 16 KiB header and 256 KiB tail to find turn_aborted.
+  const escalated = await fixture(t, [
+    oversizedHeader,
+    abortedTurn("turn-1", "interrupted"),
+    hugeToolOutput,
+    startTurn("turn-2", "automation_heartbeat_scheduled"),
+    hugeToolOutput,
+  ]);
+  assert.deepEqual(await readCodexHeartbeatInterruptObservation(escalated), {
+    status: "interrupted",
+    reason: "preceding_turn_user_interrupted",
+    abort_reason: "interrupted",
+    aborted_at: T1,
+    current_turn_trigger: "automation_heartbeat_scheduled",
+  });
+
+  // Resolves within the initial 256 KiB tail even on multi-megabyte rollouts.
+  const multiMegabyte = await fixture(t, [
+    meta("thread-1"),
+    ...Array.from({length: 12}, () => hugeToolOutput),
+    abortedTurn("turn-9", "interrupted"),
+    startTurn("turn-10", "automation_heartbeat_scheduled"),
+  ]);
+  assert.deepEqual(await readCodexHeartbeatInterruptObservation(multiMegabyte), {
+    status: "interrupted",
+    reason: "preceding_turn_user_interrupted",
+    abort_reason: "interrupted",
+    aborted_at: T1,
+    current_turn_trigger: "automation_heartbeat_scheduled",
+  });
+});

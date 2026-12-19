@@ -31,8 +31,17 @@ export type CodexHeartbeatInterruptObservation =
     reason: string;
   };
 
+const INITIAL_HEADER_BYTES = 16 * 1024;
 const MAX_HEADER_BYTES = 2 * 1024 * 1024;
 const MAX_TAIL_BYTES = 8 * 1024 * 1024;
+const TAIL_WINDOW_STEPS: readonly number[] = [256 * 1024, 1024 * 1024, MAX_TAIL_BYTES];
+
+function needsLargerTailWindow(observation: CodexHeartbeatInterruptObservation): boolean {
+  return (
+    (observation.status === "unavailable" && observation.reason === "active_turn_start_not_in_tail")
+    || (observation.status === "not_interrupted" && observation.reason === "no_preceding_turn_in_tail")
+  );
+}
 
 const unavailable = (reason: string): CodexHeartbeatInterruptObservation => ({
   status: "unavailable",
@@ -178,10 +187,18 @@ export async function readCodexHeartbeatInterruptObservation(
     const file = await open(source, "r");
     try {
       const start = await file.stat();
-      const header = Buffer.alloc(Math.min(start.size, MAX_HEADER_BYTES));
-      const read = await file.read(header, 0, header.length, 0);
-      const opening = header.subarray(0, read.bytesRead);
-      const lf = opening.indexOf(10);
+      let headerLimit = Math.min(start.size, INITIAL_HEADER_BYTES);
+      let header = Buffer.alloc(headerLimit);
+      let read = await file.read(header, 0, header.length, 0);
+      let opening = header.subarray(0, read.bytesRead);
+      let lf = opening.indexOf(10);
+      if (lf < 0 && start.size > headerLimit) {
+        headerLimit = Math.min(start.size, MAX_HEADER_BYTES);
+        header = Buffer.alloc(headerLimit);
+        read = await file.read(header, 0, header.length, 0);
+        opening = header.subarray(0, read.bytesRead);
+        lf = opening.indexOf(10);
+      }
       if (lf < 0) return unavailable("session_header_incomplete_or_oversized");
       const meta: unknown = JSON.parse(opening.subarray(0, lf).toString("utf8"));
       if (
@@ -192,16 +209,22 @@ export async function readCodexHeartbeatInterruptObservation(
       ) {
         return unavailable("session_identity_mismatch");
       }
-      const offset = Math.max(0, start.size - MAX_TAIL_BYTES);
-      const tail = Buffer.alloc(start.size - offset);
-      const count = await file.read(tail, 0, tail.length, offset);
-      if (count.bytesRead !== tail.length) return unavailable("source_changed_during_read");
-      const lines = tail.toString("utf8").split("\n");
-      // Discard an empty trailing element after the final newline, or a line
-      // currently being appended by the host without a newline yet.
-      lines.pop();
-      if (offset > 0) lines.shift();
-      const observation = classifyCodexHeartbeatInterruptLines(lines);
+      let observation: CodexHeartbeatInterruptObservation = unavailable("active_turn_start_not_in_tail");
+      for (const windowBytes of TAIL_WINDOW_STEPS) {
+        const offset = Math.max(0, start.size - windowBytes);
+        const tail = Buffer.alloc(start.size - offset);
+        const count = await file.read(tail, 0, tail.length, offset);
+        if (count.bytesRead !== tail.length) return unavailable("source_changed_during_read");
+        const lines = tail.toString("utf8").split("\n");
+        // Discard an empty trailing element after the final newline, or a line
+        // currently being appended by the host without a newline yet.
+        lines.pop();
+        if (offset > 0) lines.shift();
+        observation = classifyCodexHeartbeatInterruptLines(lines);
+        if (offset === 0 || !needsLargerTailWindow(observation)) {
+          break;
+        }
+      }
       const end = await file.stat();
       if (end.ino !== start.ino || end.size < start.size) {
         return unavailable("source_changed_during_read");
