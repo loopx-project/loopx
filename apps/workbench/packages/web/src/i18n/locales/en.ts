@@ -4046,6 +4046,7 @@ export const en: Messages = {
   'loopx.acceptClose.moreTodos': (n: number) => `+${n} more`,
   'loopx.acceptClose.hiddenTodos': (n: number) => `${n} more open task(s) are outside this snapshot and remain in Tasks.`,
   'loopx.acceptClose.skippedTodos': (n: number) => `${n} user task(s) have no registered agent and will stay open in Tasks.`,
+  'loopx.acceptClose.skippedMonitors': (n: number) => `${n} standing monitor(s) are not marked done during closeout and remain in Tasks.`,
   'loopx.acceptClose.todosUnavailable': 'Could not load open tasks. You can still stop the Goal.',
   'loopx.acceptClose.clearReviewThreads': (n: number) => `Also clear the review state on ${n} conversation(s).`,
   'loopx.acceptClose.todoProgress': (done: number, total: number) => `Closing tasks ${done}/${total}…`,

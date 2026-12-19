@@ -12,6 +12,8 @@ export interface GoalContextOptions {
   sessionRetrievalEnabled?: boolean;
   sessionRetrievalPromptMode?: SessionRetrievalPromptMode;
   sessionRetrievalGatedHints?: GoalContextRetrievalHints;
+  stopped?: boolean;
+  stoppedTitle?: string;
 }
 
 const PERMISSION_TEXT: Record<LoopxBinding['permission'], string> = {
@@ -36,20 +38,24 @@ export function goalContextBlock(
   unavailable?: string,
   opts: GoalContextOptions = {},
 ): string {
+  const isStopped = state?.activation === 'stopped' || opts.stopped === true;
+  const displayTitle = state?.title ?? (isStopped ? opts.stoppedTitle : undefined) ?? binding.goalId;
   const lines = [
     '<loopx-context kind="loop">',
     '这是 LoopX Goal 的执行会话。沿用当前 Goal 的待办和回传路径。',
-    `Goal：${state?.title ?? binding.goalId}（${binding.goalId}）`,
+    `Goal：${displayTitle}（${binding.goalId}）`,
     `权限：${PERMISSION_TEXT[binding.permission]}`,
     `工作目录：${binding.workspace}`,
   ];
   if (state) {
     lines.push(`状态：${state.status}${state.waitingOn ? `，等待 ${state.waitingOn}` : ''}`);
-    if (state.activation === 'stopped') {
+    if (isStopped) {
       lines.push('激活状态：已停止/结项');
     }
     if (state.summary) lines.push(`下一步建议：${state.summary}`);
     lines.push(...todoLines('Agent 待办', state.agentTodos), ...todoLines('用户待办', state.userTodos));
+  } else if (isStopped) {
+    lines.push('激活状态：已停止/结项');
   } else {
     lines.push(`Goal 状态暂时读不到（${unavailable ?? '未知原因'}）。不要凭记忆说明进度，需要时请用户刷新。`);
   }
@@ -77,7 +83,7 @@ export function goalContextBlock(
     }
   }
   lines.push(
-    state?.activation === 'stopped'
+    isStopped
       ? 'Goal 当前已停止。除非用户明确要求恢复，否则不要继续推进、不要重复催用户验收或输出 [进度] 待验收。'
       : 'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。用户已确认验收时，不要重复催验或重复输出 [进度] 待验收，提示用户在 Goal 页或对话底部点击「验收结项」即可。',
     '</loopx-context>',

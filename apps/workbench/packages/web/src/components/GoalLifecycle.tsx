@@ -34,6 +34,10 @@ export function GoalLifecycle({ token, goal, onChanged, placement = 'above', rev
     return () => { trigger.current?.focus({ preventScroll: true }); };
   }, [pending?.proposal.proposalId]);
 
+  useEffect(() => {
+    setAcceptCloseOpen(false);
+  }, [goal.goalId]);
+
   const stopped = goal.activationState !== 'active';
 
   const start = async (operation: LifecycleOperation) => {
@@ -136,6 +140,7 @@ export function GoalLifecycle({ token, goal, onChanged, placement = 'above', rev
     </Dialog></div> : null}
     {acceptCloseOpen ? (
       <GoalAcceptCloseDialog
+        key={goal.goalId}
         token={token}
         goal={goal}
         reviewThreadIds={reviewThreadIds}

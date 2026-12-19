@@ -34,6 +34,7 @@ export function LoopxGoalGroup({
   ownerView = false,
   goalCaps,
   onActivateUncertain,
+  readOnlySession = false,
   onMarkThreadsDone,
 }: {
   token: string | undefined;
@@ -51,6 +52,7 @@ export function LoopxGoalGroup({
   goalCaps?: readonly GoalAgentCapability[];
   /** Optional hook to surface uncertain managed launch activation in the conversation banner. */
   onActivateUncertain?: (message: string) => void;
+  readOnlySession?: boolean;
   onMarkThreadsDone?: (threadIds: readonly string[]) => Promise<void>;
 }) {
   const info = thread.loopxInfo;
@@ -194,7 +196,7 @@ export function LoopxGoalGroup({
             {activateNotice && <p className="loopx-group-note" role="status">{activateNotice}</p>}
             {activateError && !confirmReviewed && <p className="loopx-group-note goal-failure" role="alert">{activateError}</p>}
             <div className="overview-goal-actions loopx-card-actions">
-              {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
+              {!readOnlySession && goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
                 <GoalLifecycle
                   token={token}
                   goal={goal}

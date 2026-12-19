@@ -31,7 +31,8 @@ import {
   type EscalationApprovalCardData,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import { GoalAcceptCloseButton } from './GoalAcceptClose';
+import { goalConversations } from '../loopx/goal-navigation';
+import { GoalAcceptCloseButton, reviewGoalThreadIds } from './GoalAcceptClose';
 import { AgentMark, IconChevron, IconClose } from './icons';
 import { clockLabel } from '../timeline';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
@@ -770,6 +771,13 @@ export function MainConversationDock({
     [scopeKey],
   );
 
+  const reviewThreadIds = useMemo(() => {
+    const candidates = localThreads && localThreads.length > 0
+      ? (localThreads.some((item) => item.id === thread.id) ? [...localThreads] : [thread, ...localThreads])
+      : [thread];
+    return reviewGoalThreadIds(goalConversations(goalId, candidates));
+  }, [goalId, localThreads, thread]);
+
   const showReviewCloseout = Boolean(
     !readOnlySession
     && goal?.goalId === goalId
@@ -1333,7 +1341,7 @@ export function MainConversationDock({
           <GoalAcceptCloseButton
             token={token}
             goal={goal}
-            reviewThreadIds={[thread.id]}
+            reviewThreadIds={reviewThreadIds}
             onMarkThreadsDone={onMarkThreadsDone}
             onChanged={onChanged}
             className="wb-review-closeout-btn"

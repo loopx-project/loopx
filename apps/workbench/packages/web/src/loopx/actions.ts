@@ -459,8 +459,13 @@ function parseLifecycleProposal(raw: unknown): LifecycleProposal {
   };
 }
 
-async function call<T>(token: string | undefined, path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(loopxApiPath(path), {
+async function call<T>(
+  token: string | undefined,
+  path: string,
+  init: RequestInit = {},
+  hostId?: string | null,
+): Promise<T> {
+  const res = await fetch(loopxApiPath(path, hostId), {
     ...init,
     headers: {
       Authorization: `Bearer ${token ?? ''}`,
@@ -761,14 +766,39 @@ export async function renameGoal(token: string | undefined, goalId: string, titl
   }
 }
 
+const LINE_BREAK_OR_SPACE_CTRL = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
+const NON_VISIBLE_CTRL = /[\u0000-\u001F\u007F-\u009F]/g;
+const LONE_SURROGATE = /(?:[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF])/g;
+const LIFECYCLE_REASON_MAX = 600;
+
+function normalizeLifecycleReason(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(LONE_SURROGATE, '')
+    .replace(LINE_BREAK_OR_SPACE_CTRL, ' ')
+    .replace(NON_VISIBLE_CTRL, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length <= LIFECYCLE_REASON_MAX) return cleaned;
+  let out = '';
+  let len = 0;
+  for (const ch of cleaned) {
+    if (len + ch.length > LIFECYCLE_REASON_MAX) break;
+    out += ch;
+    len += ch.length;
+  }
+  return out.trimEnd() || undefined;
+}
+
 /** Preview one lifecycle transition. Nothing changes on the Goal until the apply. */
 export async function previewLifecycle(
   token: string | undefined,
   goalId: string,
   operation: LifecycleOperation,
-  options: { summary: string; reason?: string; signal?: AbortSignal; sourceFingerprint?: string },
+  options: { summary: string; reason?: string; signal?: AbortSignal; sourceFingerprint?: string; hostId?: string | null },
 ): Promise<LifecycleProposal> {
-  const reason = options.reason?.trim().slice(0, 600);
+  const reason = normalizeLifecycleReason(options.reason);
   const envelope = await call<{ proposal?: unknown }>(token, '/api/loopx/api/actions/preview', {
     method: 'POST',
     signal: options.signal,
@@ -784,16 +814,21 @@ export async function previewLifecycle(
       },
       idempotency_key: makeIdempotencyKey(),
     }),
-  });
+  }, options.hostId);
   return parseLifecycleProposal(envelope.proposal);
 }
 
 /** Apply a previewed transition. A stale or gated proposal comes back as an error, never as success. */
-export async function applyLifecycle(token: string | undefined, proposalId: string): Promise<LifecycleProposal> {
+export async function applyLifecycle(
+  token: string | undefined,
+  proposalId: string,
+  options: { signal?: AbortSignal; hostId?: string | null } = {},
+): Promise<LifecycleProposal> {
   const envelope = await call<{ proposal?: unknown }>(
     token,
     `/api/loopx/api/actions/${encodeURIComponent(proposalId)}/apply`,
-    { method: 'POST', body: '{}' },
+    { method: 'POST', body: '{}', signal: options.signal },
+    options.hostId,
   );
   return parseLifecycleProposal(envelope.proposal);
 }

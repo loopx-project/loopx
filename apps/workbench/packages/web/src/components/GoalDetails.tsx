@@ -431,7 +431,7 @@ export function goalTasksReadOnly(bound: boolean, directReader?: boolean, readOn
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader unless opened in the full operator route. */
-export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, readOnlySession = false, hideAcceptClose = false, onMarkThreadsDone, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, readOnlySession = false, onMarkThreadsDone, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
@@ -448,8 +448,6 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   directReader?: boolean;
   /** A read-only share link must not expose Todo writes or task follow-up. */
   readOnlySession?: boolean;
-  /** Suppresses the accept-close trigger when a parent header already renders one. */
-  hideAcceptClose?: boolean;
   onMarkThreadsDone?: (threadIds: readonly string[]) => Promise<void>;
   /** The section a link named, open from the start. */
   original?: import('../loopx/original-conversations').OriginalConversation;
@@ -736,7 +734,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     </button>
   );
   const reviewThreadIds = reviewGoalThreadIds(conversations);
-  const acceptCloseControl = directReader && !readOnlySession && !hideAcceptClose && goal?.goalId === goalId && goal.activationState === 'active'
+  const acceptCloseControl = directReader && !readOnlySession && goal?.goalId === goalId && goal.activationState === 'active'
     ? (
       <GoalAcceptCloseButton
         token={token}

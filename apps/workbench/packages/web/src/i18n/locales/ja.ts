@@ -4042,6 +4042,7 @@ export const ja: Messages = {
   'loopx.acceptClose.moreTodos': (n: number) => `ほか ${n} 件`,
   'loopx.acceptClose.hiddenTodos': (n: number) => `現在の表示外に未完了タスクが ${n} 件あります。タスク画面で処理できます。`,
   'loopx.acceptClose.skippedTodos': (n: number) => `実行メンバー未設定のユーザータスク ${n} 件はタスク画面に残ります。`,
+  'loopx.acceptClose.skippedMonitors': (n: number) => `常駐モニター ${n} 件は完了にせずタスク画面に残ります。`,
   'loopx.acceptClose.todosUnavailable': '未完了タスクを取得できませんでした。Goal の停止は続けられます。',
   'loopx.acceptClose.clearReviewThreads': (n: number) => `確認待ちの会話 ${n} 件も完了として閉じます。`,
   'loopx.acceptClose.todoProgress': (done: number, total: number) => `タスクを完了処理中 ${done}/${total}…`,

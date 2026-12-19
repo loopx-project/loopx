@@ -44,6 +44,7 @@ export interface GoalDetailPanelProps extends GoalConversationActions, GoalDispa
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
   onOpenManagedSession?: () => void;
+  readOnlySession?: boolean;
   onMarkThreadsDone?: (threadIds: readonly string[]) => Promise<void>;
   onChanged: () => void;
 }
@@ -83,6 +84,7 @@ export function GoalDetailPanel({
   onBrowseFiles,
   onOpenConversation,
   onOpenManagedSession,
+  readOnlySession = false,
   onMarkThreadsDone,
   onChanged,
 }: GoalDetailPanelProps) {
@@ -185,7 +187,7 @@ export function GoalDetailPanel({
                 {t('loopx.original.openManaged')}
               </button>
             ) : null}
-            {goal && goal.activationState === 'active' && !missing && (
+            {!readOnlySession && goal && goal.activationState === 'active' && !missing && (
               <GoalAcceptCloseButton
                 token={token}
                 goal={goal}
@@ -194,7 +196,7 @@ export function GoalDetailPanel({
                 onChanged={handleChanged}
               />
             )}
-            {goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
+            {!readOnlySession && goal && (goal.activationState === 'active' || goal.activationState === 'stopped') && (
               <GoalLifecycle
                 token={token}
                 goal={goal}
@@ -271,7 +273,7 @@ export function GoalDetailPanel({
                 goalTurns={goalTurns}
                 section={section ?? (!missing && !reportId ? 'overview' : null)}
                 reportId={reportId}
-                hideAcceptClose={Boolean(goal && goal.activationState === 'active' && !missing)}
+                readOnlySession={readOnlySession}
                 onMarkThreadsDone={onMarkThreadsDone}
                 onChanged={handleChanged}
                 compactOverview={{

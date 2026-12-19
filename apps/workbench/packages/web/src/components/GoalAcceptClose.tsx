@@ -8,6 +8,7 @@ import {
   type LifecycleProposal,
 } from '../loopx/actions';
 import { goalDisplayTitle } from '../loopx/goal-summary';
+import { getLoopxHostId } from '../loopx/host-url';
 import type { LoopxGoal } from '../loopx/status';
 import {
   defaultTodoActorAgent,
@@ -36,6 +37,7 @@ interface CloseableTodo {
 interface LoadedTasks {
   closable: CloseableTodo[];
   skippedCount: number;
+  skippedMonitorCount: number;
   hiddenOpen: number;
 }
 
@@ -76,9 +78,16 @@ export function GoalAcceptCloseDialog({
   const [actionError, setActionError] = useState<string | null>(null);
   const [completedTodoIds, setCompletedTodoIds] = useState<string[]>([]);
   const [closedThreadWarning, setClosedThreadWarning] = useState<string | null>(null);
+  const [needsRePreview, setNeedsRePreview] = useState(false);
   const mutatedTodosRef = useRef(false);
+  const anyTodoMutatedRef = useRef(false);
+  const needsRePreviewRef = useRef(false);
   const mountedRef = useRef(true);
-  const abortRef = useRef<AbortController | null>(null);
+  const originGoalIdRef = useRef(goal.goalId);
+  const originHostIdRef = useRef(getLoopxHostId());
+  const originTokenRef = useRef(token);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const runAbortRef = useRef<AbortController | null>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
 
   const title = goalDisplayTitle(goal.title || goal.goalId);
@@ -90,11 +99,26 @@ export function GoalAcceptCloseDialog({
   summaryRef.current = summary;
   reasonRef.current = reason;
 
+  const isCurrentLoad = (controller: AbortController, loadGoalId: string, loadHostId: string | null) =>
+    mountedRef.current
+    && !controller.signal.aborted
+    && loadAbortRef.current === controller
+    && originGoalIdRef.current === loadGoalId
+    && getLoopxHostId() === loadHostId;
+
+  const isCurrentRun = (controller: AbortController, runGoalId: string, runHostId: string | null) =>
+    mountedRef.current
+    && !controller.signal.aborted
+    && runAbortRef.current === controller
+    && originGoalIdRef.current === runGoalId
+    && getLoopxHostId() === runHostId;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      abortRef.current?.abort();
+      loadAbortRef.current?.abort();
+      runAbortRef.current?.abort();
       returnFocusRef?.current?.focus({ preventScroll: true });
     };
   }, [returnFocusRef]);
@@ -104,29 +128,63 @@ export function GoalAcceptCloseDialog({
   }, [loading, closedThreadWarning]);
 
   useEffect(() => {
+    if (originGoalIdRef.current === goal.goalId && originTokenRef.current === token) return;
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    originGoalIdRef.current = goal.goalId;
+    originHostIdRef.current = getLoopxHostId();
+    originTokenRef.current = token;
+    mutatedTodosRef.current = false;
+    anyTodoMutatedRef.current = false;
+    needsRePreviewRef.current = false;
+    setNeedsRePreview(false);
+    setTasksState(null);
+    setTasksError(false);
+    setCloseTodos(true);
+    setBusy(false);
+    setProgressText(null);
+    setActionError(null);
+    setCompletedTodoIds([]);
+    setClosedThreadWarning(null);
+    setProposal(null);
+    setPreviewError(null);
+  }, [goal.goalId, token]);
+
+  useEffect(() => {
+    const loadGoalId = goal.goalId;
+    const loadHostId = getLoopxHostId();
+    originGoalIdRef.current = loadGoalId;
+    originHostIdRef.current = loadHostId;
     const controller = new AbortController();
-    abortRef.current?.abort();
-    abortRef.current = controller;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = controller;
+    needsRePreviewRef.current = false;
+    setNeedsRePreview(false);
     setLoading(true);
     setProposal(null);
     setPreviewError(null);
     setTasksError(false);
 
-    const loadPreview = previewLifecycle(token, goal.goalId, 'stop', {
+    const loadPreview = previewLifecycle(token, loadGoalId, 'stop', {
       summary: summaryRef.current,
       reason: reasonRef.current,
       signal: controller.signal,
+      hostId: loadHostId,
     }).then(
       (next) => {
-        if (controller.signal.aborted || !mountedRef.current) return;
+        if (!isCurrentLoad(controller, loadGoalId, loadHostId)) return;
         if (next.status !== 'preview_ready') {
+          setProposal(null);
           setPreviewError(t('loopx.lifecycle.notReady', next.error ?? next.status));
         } else {
           setProposal(next);
         }
       },
       (cause) => {
-        if (controller.signal.aborted || !mountedRef.current) return;
+        if (!isCurrentLoad(controller, loadGoalId, loadHostId)) return;
+        setProposal(null);
         setPreviewError(
           cause instanceof ActionError && cause.status === 502
             ? t('loopx.coreDown')
@@ -135,34 +193,46 @@ export function GoalAcceptCloseDialog({
       },
     );
 
-    const loadTasks = fetchGoalTasks(token, goal.goalId, controller.signal).then(
+    const loadTasks = fetchGoalTasks(token, loadGoalId, controller.signal, loadHostId).then(
       (data) => {
-        if (controller.signal.aborted || !mountedRef.current) return;
+        if (!isCurrentLoad(controller, loadGoalId, loadHostId)) return;
         const actorAgents = knownAgents(data);
         const hasExplicitAgents = data.registeredAgents !== undefined;
-        const openTasks = [...data.user.tasks, ...data.agent.tasks].filter((task) => task.state !== 'done');
+        const openTasks = [...data.user.tasks, ...data.agent.tasks].filter((task) => task.state !== 'done' && !task.archived);
         const closable: CloseableTodo[] = [];
         let skippedCount = 0;
+        let skippedMonitorCount = 0;
         for (const task of openTasks) {
-          const agentId = defaultTodoActorAgent(task, actorAgents, hasExplicitAgents);
+          if (task.taskClass === 'continuous_monitor') {
+            skippedMonitorCount += 1;
+            continue;
+          }
+          // Core's ownerConfirmedUnclaimedTerminalOverride requires actor_agent_id === null
+          // when closing an unclaimed agent Todo.
+          const agentId = task.role === 'agent' && !task.owner
+            ? ''
+            : defaultTodoActorAgent(task, actorAgents, hasExplicitAgents);
           if (task.role === 'user' && !agentId) skippedCount += 1;
           else closable.push({ task, agentId });
         }
+        setCompletedTodoIds([]);
+        setTasksError(false);
         setTasksState({
           closable,
           skippedCount,
+          skippedMonitorCount,
           hiddenOpen: data.user.hiddenOpen + data.agent.hiddenOpen,
         });
       },
       () => {
-        if (controller.signal.aborted || !mountedRef.current) return;
+        if (!isCurrentLoad(controller, loadGoalId, loadHostId)) return;
         setTasksState(null);
         setTasksError(true);
       },
     );
 
     void Promise.allSettled([loadPreview, loadTasks]).finally(() => {
-      if (!controller.signal.aborted && mountedRef.current) setLoading(false);
+      if (isCurrentLoad(controller, loadGoalId, loadHostId)) setLoading(false);
     });
 
     return () => controller.abort();
@@ -173,25 +243,53 @@ export function GoalAcceptCloseDialog({
   const shownTodos = remainingTodos.slice(0, MAX_SHOWN_TODOS);
   const moreTodosCount = Math.max(0, remainingTodos.length - shownTodos.length);
 
-  const stopGoalWithRetry = async (initial: LifecycleProposal | null): Promise<boolean> => {
-    let candidate = initial;
+  const stopGoalWithRetry = async (
+    initial: LifecycleProposal | null,
+    controller: AbortController,
+    runGoalId: string,
+    runHostId: string | null,
+    runSummary: string,
+    runReason: string,
+  ): Promise<boolean> => {
+    let candidate = needsRePreviewRef.current ? null : initial;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (!candidate || mutatedTodosRef.current) {
-        const refreshed = await previewLifecycle(token, goal.goalId, 'stop', {
-          summary,
-          reason,
-          signal: abortRef.current?.signal,
+      if (!isCurrentRun(controller, runGoalId, runHostId)) return false;
+      if (!candidate || mutatedTodosRef.current || needsRePreviewRef.current) {
+        needsRePreviewRef.current = true;
+        setNeedsRePreview(true);
+        setProposal(null);
+        const refreshed = await previewLifecycle(token, runGoalId, 'stop', {
+          summary: runSummary,
+          reason: runReason,
+          signal: controller.signal,
+          hostId: runHostId,
         });
+        if (!isCurrentRun(controller, runGoalId, runHostId)) return false;
         if (refreshed.status !== 'preview_ready') {
+          setProposal(null);
+          needsRePreviewRef.current = true;
+          setNeedsRePreview(true);
           setPreviewError(t('loopx.lifecycle.notReady', refreshed.error ?? refreshed.status));
           return false;
         }
         candidate = refreshed;
         mutatedTodosRef.current = false;
-        if (mountedRef.current) setProposal(refreshed);
+        needsRePreviewRef.current = false;
+        setNeedsRePreview(false);
+        setProposal(refreshed);
+        setPreviewError(null);
       }
+      if (!isCurrentRun(controller, runGoalId, runHostId)) return false;
+      // Once apply is dispatched, treat this proposalId as consumed until it returns 'applied'.
+      needsRePreviewRef.current = true;
+      setNeedsRePreview(true);
+      setProposal(null);
       try {
-        const applied = await applyLifecycle(token, candidate.proposalId);
+        const applied = await applyLifecycle(token, candidate.proposalId, {
+          signal: controller.signal,
+          hostId: runHostId,
+        });
+        if (!isCurrentRun(controller, runGoalId, runHostId)) return false;
         if (applied.stale && attempt === 0) {
           candidate = null;
           continue;
@@ -200,8 +298,11 @@ export function GoalAcceptCloseDialog({
           setActionError(t('loopx.lifecycle.notReady', applied.error ?? applied.status));
           return false;
         }
+        needsRePreviewRef.current = false;
+        setNeedsRePreview(false);
         return true;
       } catch (cause) {
+        if (!isCurrentRun(controller, runGoalId, runHostId)) return false;
         if (attempt === 0 && cause instanceof ActionError && cause.isStale) {
           candidate = null;
           continue;
@@ -217,22 +318,32 @@ export function GoalAcceptCloseDialog({
       onClose();
       return;
     }
-    if (busy || loading || !proposal) return;
+    const runGoalId = originGoalIdRef.current;
+    const runHostId = originHostIdRef.current;
+    if (busy || loading || previewError || (!proposal && !needsRePreviewRef.current)) return;
+    if (goal.goalId !== runGoalId || getLoopxHostId() !== runHostId) return;
+    const controller = new AbortController();
+    runAbortRef.current?.abort();
+    runAbortRef.current = controller;
+    const runSummary = summary;
+    const runReason = reason;
+    const runReviewThreadIds = [...clearableThreadIds];
     setBusy(true);
     setActionError(null);
     setProgressText(null);
     const doneNow = [...completedTodoIds];
     try {
       if (closeTodos && remainingTodos.length > 0) {
-        const total = tasksState?.closable.length ?? remainingTodos.length;
-        for (const item of remainingTodos) {
-          if (!mountedRef.current) return;
-          setProgressText(t('loopx.acceptClose.todoProgress', doneNow.length + 1, total));
+        const total = remainingTodos.length;
+        for (let idx = 0; idx < remainingTodos.length; idx += 1) {
+          const item = remainingTodos[idx]!;
+          if (!isCurrentRun(controller, runGoalId, runHostId)) return;
+          setProgressText(t('loopx.acceptClose.todoProgress', idx + 1, total));
           const isGate = item.task.role === 'user' && isUserGateTask(item.task.taskClass);
           const result = await executeTodoMutationOneClick(
             token,
             {
-              goalId: goal.goalId,
+              goalId: runGoalId,
               todoId: item.task.id,
               role: item.task.role,
               taskClass: item.task.taskClass,
@@ -240,48 +351,49 @@ export function GoalAcceptCloseDialog({
               ...(isGate ? { decision: 'approve' as const } : {}),
               summary: isGate ? `Approve user gate ${item.task.id}` : `Complete task ${item.task.id}`,
               agentId: item.agentId || undefined,
-              note: reason,
+              note: runReason,
             },
-            abortRef.current?.signal,
+            controller.signal,
+            runHostId,
           );
+          if (!isCurrentRun(controller, runGoalId, runHostId)) return;
           if (result.stale || result.error || result.status === 'failed' || result.status === 'gated') {
-            if (mountedRef.current) {
-              setCompletedTodoIds(doneNow);
-              const detail = `${goalDisplayTitle(item.task.title)}: ${result.error ?? result.gate?.summary ?? result.status}`;
-              setActionError(
-                doneNow.length > 0
-                  ? t('loopx.acceptClose.todoPartialFailure', doneNow.length, detail)
-                  : t('loopx.lifecycle.failed', detail),
-              );
-            }
+            setCompletedTodoIds(doneNow);
+            const detail = `${goalDisplayTitle(item.task.title)}: ${result.error ?? result.gate?.summary ?? result.status}`;
+            setActionError(
+              doneNow.length > 0
+                ? t('loopx.acceptClose.todoPartialFailure', doneNow.length, detail)
+                : t('loopx.lifecycle.failed', detail),
+            );
             return;
           }
           mutatedTodosRef.current = true;
+          anyTodoMutatedRef.current = true;
           doneNow.push(item.task.id);
-          if (mountedRef.current) setCompletedTodoIds([...doneNow]);
+          setCompletedTodoIds([...doneNow]);
         }
       }
 
-      if (!mountedRef.current) return;
+      if (!isCurrentRun(controller, runGoalId, runHostId)) return;
       setProgressText(null);
-      const stopped = await stopGoalWithRetry(proposal);
-      if (!stopped || !mountedRef.current) return;
+      const stopped = await stopGoalWithRetry(proposal, controller, runGoalId, runHostId, runSummary, runReason);
+      if (!stopped || !isCurrentRun(controller, runGoalId, runHostId)) return;
 
-      if (clearableThreadIds.length > 0 && onMarkThreadsDone) {
+      if (runReviewThreadIds.length > 0 && onMarkThreadsDone) {
         try {
-          await onMarkThreadsDone(clearableThreadIds);
+          await onMarkThreadsDone(runReviewThreadIds);
         } catch (cause) {
+          if (!isCurrentRun(controller, runGoalId, runHostId)) return;
           onChanged();
-          if (mountedRef.current) {
-            setClosedThreadWarning(t('loopx.acceptClose.threadClearFailed', formatError(cause)));
-          }
+          setClosedThreadWarning(t('loopx.acceptClose.threadClearFailed', formatError(cause)));
           return;
         }
       }
+      if (!isCurrentRun(controller, runGoalId, runHostId)) return;
       onChanged();
-      if (mountedRef.current) onClose();
+      onClose();
     } catch (cause) {
-      if (!mountedRef.current) return;
+      if (!isCurrentRun(controller, runGoalId, runHostId)) return;
       const errText = cause instanceof ActionError && cause.status === 502
         ? t('loopx.coreDown')
         : t('loopx.lifecycle.failed', formatError(cause));
@@ -291,11 +403,22 @@ export function GoalAcceptCloseDialog({
           : errText,
       );
     } finally {
-      if (mountedRef.current) {
-        setBusy(false);
-        setProgressText(null);
+      if (runAbortRef.current === controller) {
+        runAbortRef.current = null;
+        if (mountedRef.current && originGoalIdRef.current === runGoalId && getLoopxHostId() === runHostId) {
+          setBusy(false);
+          setProgressText(null);
+        }
       }
     }
+  };
+
+  const handleCancel = () => {
+    if (busy) return;
+    if (completedTodoIds.length > 0 || anyTodoMutatedRef.current) {
+      onChanged();
+    }
+    onClose();
   };
 
   return (
@@ -310,10 +433,10 @@ export function GoalAcceptCloseDialog({
               : t('loopx.acceptClose.confirm')
         }
         hideCancel={Boolean(closedThreadWarning)}
-        confirmDisabled={!closedThreadWarning && (loading || busy || !proposal)}
+        confirmDisabled={!closedThreadWarning && (loading || busy || Boolean(previewError) || (!proposal && !needsRePreview))}
         cancelDisabled={busy}
         onConfirm={() => void handleConfirm()}
-        onCancel={() => { if (!busy) onClose(); }}
+        onCancel={handleCancel}
       >
         <div className="goal-lifecycle-confirm goal-accept-close-body">
           {closedThreadWarning ? (
@@ -335,6 +458,7 @@ export function GoalAcceptCloseDialog({
                     className="ghost"
                     disabled={busy}
                     onClick={() => {
+                      if (busy) return;
                       setActionError(null);
                       setPreviewAttempt((n) => n + 1);
                     }}
@@ -372,6 +496,9 @@ export function GoalAcceptCloseDialog({
               {!loading && tasksState && tasksState.skippedCount > 0 && (
                 <p className="goal-accept-close-note">{t('loopx.acceptClose.skippedTodos', tasksState.skippedCount)}</p>
               )}
+              {!loading && tasksState && tasksState.skippedMonitorCount > 0 && (
+                <p className="goal-accept-close-note">{t('loopx.acceptClose.skippedMonitors', tasksState.skippedMonitorCount)}</p>
+              )}
               {!loading && tasksState && tasksState.hiddenOpen > 0 && (
                 <p className="goal-accept-close-note">{t('loopx.acceptClose.hiddenTodos', tasksState.hiddenOpen)}</p>
               )}
@@ -406,6 +533,10 @@ export function GoalAcceptCloseButton({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
+  useEffect(() => {
+    setOpen(false);
+  }, [goal.goalId]);
+
   return (
     <>
       <button
@@ -421,6 +552,7 @@ export function GoalAcceptCloseButton({
       </button>
       {open && (
         <GoalAcceptCloseDialog
+          key={goal.goalId}
           token={token}
           goal={goal}
           reviewThreadIds={reviewThreadIds}

@@ -4044,6 +4044,7 @@ export const zh = {
   'loopx.acceptClose.moreTodos': (n: number) => `另有 ${n} 项`,
   'loopx.acceptClose.hiddenTodos': (n: number) => `另有 ${n} 项未在当前列表展开，可在任务页继续处理。`,
   'loopx.acceptClose.skippedTodos': (n: number) => `${n} 项用户待办缺少可执行成员，结项时保留在任务页。`,
+  'loopx.acceptClose.skippedMonitors': (n: number) => `${n} 项常驻监控不随结项标记完成，保留在任务页。`,
   'loopx.acceptClose.todosUnavailable': '暂时读不到待办列表，仍可直接停止 Goal。',
   'loopx.acceptClose.clearReviewThreads': (n: number) => `同时收起 ${n} 条待验收对话。`,
   'loopx.acceptClose.todoProgress': (done: number, total: number) => `正在处理待办 ${done}/${total}…`,
