@@ -1176,13 +1176,13 @@ class ManagedSessionTurn:
             if fresh != basis:
                 raise ValueError("the observed original task or its acceptance changed")
             return
-        # Write-authorized undeclared turns may update Todo lifecycle state directly
-        # via LoopX CLI (aligned with `loopx quota`); still guard immutable task
+        # Write-authorized undeclared turns may update Todo lifecycle state,
+        # priority tags (`[P0]` -> `[P2]`), and progress wording directly via
+        # LoopX CLI (aligned with `loopx quota`); still guard immutable task
         # identity and acceptance declaration fields against drift or tampering.
         immutable_keys = (
             "todo_id",
             "role",
-            "text",
             "plan",
             "completion_validation_required",
             "completion_validation_sha256",
