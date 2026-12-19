@@ -587,7 +587,9 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
             assert item["available_scopes"] == ["machine"]
             assert item["machine_namespace"] == capability_id
             expected_writable = (
-                [] if capability_id in {"turn_memory", "verify_tree_packs"} else ["machine"]
+                []
+                if capability_id in {"turn_memory", "verify_tree_packs"}
+                else ["machine"]
             )
             assert item["configuration_editor"]["writable_scopes"] == expected_writable
         elif capability_id not in {

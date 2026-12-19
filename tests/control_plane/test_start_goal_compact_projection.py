@@ -176,7 +176,7 @@ def _invoke_start_goal_for_host(
     return exit_code, payload
 
 
-def _invoke_ark_start_goal_cli(
+def _invoke_start_goal_cli(
     project: Path,
     *goal_input_args: str,
 ) -> tuple[int, dict[str, Any]]:
@@ -195,7 +195,7 @@ def _invoke_ark_start_goal_cli(
                 "--agent-id",
                 AGENT_ID,
                 "--host-surface",
-                "ark-managed-agent",
+                "codex-ide-plugin",
                 *goal_input_args,
             ]
         )
@@ -438,7 +438,7 @@ def test_issue_fix_goal_projects_capability_guard_without_todo_fields(
         goal_id=GOAL_ID,
         agent_id=AGENT_ID,
         cli_bin="loopx",
-        host_surface="ark-managed-agent",
+        host_surface="codex-ide-plugin",
         goal_text=(
             "Autonomously deliver review-ready fixes for two distinct open "
             "repository issues in one long-running Goal."
@@ -665,7 +665,7 @@ def test_goal_text_never_selects_capability_route_without_switch(
             goal_id=GOAL_ID,
             agent_id=AGENT_ID,
             cli_bin="loopx",
-            host_surface="ark-managed-agent",
+            host_surface="codex-ide-plugin",
             goal_text=goal_text,
             available_capabilities=["network", "issue-fix"],
         )
@@ -683,7 +683,7 @@ def test_goal_text_never_selects_capability_route_without_switch(
         goal_id=GOAL_ID,
         agent_id=AGENT_ID,
         cli_bin="loopx",
-        host_surface="ark-managed-agent",
+        host_surface="codex-ide-plugin",
         goal_text="Improve the public onboarding documentation.",
         capability_route="issue-fix",
     )
@@ -1252,7 +1252,7 @@ def test_start_goal_keeps_the_requested_linked_worktree(
         goal_id=None,
         agent_id=None,
         cli_bin="loopx",
-        host_surface="ark-managed-agent",
+        host_surface="codex-ide-plugin",
         goal_text=GOAL_TEXT,
         available_capabilities=["network"],
     )
@@ -1312,11 +1312,11 @@ def test_cli_without_host_returns_read_only_host_selection_gate(
     ]
     gate = payload["host_surface_selection_gate"]
     assert gate["choice_projection"] == "compact"
-    assert gate["omitted_choice_count"] == 14
+    assert gate["omitted_choice_count"] == 13
     assert "--include-command-pack-detail" in gate["full_choices_detail_command"]
     assert payload["packet_summary"]["compatibility"]["compact_projection_default"] is True
     assert "Choose Where This Agent Runs" in payload["message"]
-    assert "Need another host (14 more)?" in payload["message"]
+    assert "Need another host (13 more)?" in payload["message"]
 
     detailed_output = io.StringIO()
     with contextlib.redirect_stdout(detailed_output):
@@ -1343,7 +1343,6 @@ def test_cli_without_host_returns_read_only_host_selection_gate(
         "kiro-cli",
         "deepseek-harness",
         "deepseek-harness-native",
-        "ark-managed-agent",
         "shell",
         "other-agent",
     ]
@@ -1385,7 +1384,7 @@ def test_cli_rejects_ambiguous_or_unsupported_slash_route_input(
     expected_error: str,
 ) -> None:
     project = _write_connected_project(tmp_path)
-    exit_code, payload = _invoke_ark_start_goal_cli(
+    exit_code, payload = _invoke_start_goal_cli(
         project,
         "--slash-command-arguments",
         raw_arguments,
@@ -1397,7 +1396,7 @@ def test_cli_rejects_ambiguous_or_unsupported_slash_route_input(
     assert expected_error in payload["error"]
 
 
-def test_ark_managed_agent_plans_todos_before_one_shot_goal_activation(
+def test_codex_ide_plugin_plans_todos_before_goal_activation(
     tmp_path: Path,
 ) -> None:
     project = _write_connected_project(tmp_path)
@@ -1406,7 +1405,7 @@ def test_ark_managed_agent_plans_todos_before_one_shot_goal_activation(
         goal_id=GOAL_ID,
         agent_id=AGENT_ID,
         cli_bin="loopx",
-        host_surface="ark-managed-agent",
+        host_surface="codex-ide-plugin",
         goal_text=GOAL_TEXT,
         available_capabilities=["network"],
     )
@@ -1423,7 +1422,7 @@ def test_ark_managed_agent_plans_todos_before_one_shot_goal_activation(
     )
     assert inspect_step["command_source"] == "#/command_pack/canonical_cli_command"
     inspect_command = payload["command_pack"]["canonical_cli_command"]
-    assert "--host-surface ark-managed-agent" in inspect_command
+    assert "--host-surface codex-ide-plugin" in inspect_command
     assert "--available-capability network" in inspect_command
     assert f"--goal-text '{GOAL_TEXT}'" in inspect_command
     connect_command = connect_step["command"]
@@ -1439,12 +1438,11 @@ def test_ark_managed_agent_plans_todos_before_one_shot_goal_activation(
     )
     assert actionable_connect_command in payload["message"]
     assert "preview the issue-fix route before todo writeback" not in payload["message"]
-    assert activation["agent_type"] == "ark-managed-agent"
-    assert activation["host_surface"] == "ark_managed_agent_goal_mode"
-    assert activation["activation_method"] == "submit_goal_once"
-    assert activation["host_mutation"]["transport_contract"] == "goal_prompt_v0"
-    assert activation["host_mutation"]["prompt_field"] == "task_body"
-    assert "--runtime-profile ark_managed_agent_goal" in (
+    assert activation["agent_type"] == "codex-ide-plugin"
+    assert activation["host_surface"] == "codex_ide_visible_goal_mode"
+    assert activation["activation_method"] == "set_visible_goal"
+    assert activation["host_mutation"]["host_command"] == "/goal <task_body>"
+    assert "--runtime-profile codex_cli" in (
         activation["commands"]["heartbeat_prompt"]
     )
 

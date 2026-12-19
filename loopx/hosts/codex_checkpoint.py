@@ -24,7 +24,7 @@ from contextlib import contextmanager, nullcontext, redirect_stdout, redirect_st
 from typing import Any
 
 from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
-from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport, native_checkpoint_reader
+from loopx.extensions.codex_stdio import StdioNativeGoalTransport, native_checkpoint_reader
 
 
 def _retained_history(request, session_id: str) -> list[dict[str, Any]]:

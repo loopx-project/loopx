@@ -91,15 +91,19 @@ def packet(monkeypatch, *, seconds=120, user_class="user_action", newer=False, r
                         elif retry_mismatch == "canonical_wait":
                             row["resume_when"] = "todo_done:todo_dependency"
     result = build_quota_should_run(projected, goal_id="goal-a", agent_id="agent-a",
-        scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
-            runtime or SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT))
+        scheduler_execution_context=(
+            runtime if isinstance(runtime, dict)
+            else scheduler_execution_context_for_runtime_profile(
+                runtime or SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT)))
     if floor:
         from tests.control_plane.scheduler_arbitration_fixture import build_native_scheduler_hint as build_scheduler_hint
         result["automation_cadence"] = {"schema_version": "automation_cadence_result_v1",
             "ok": True, "enabled": True, "min_interval_minutes": floor}
         result["scheduler_hint"] = build_scheduler_hint(result,
-            scheduler_execution_context=scheduler_execution_context_for_runtime_profile(
-                runtime or SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT))
+            scheduler_execution_context=(
+                runtime if isinstance(runtime, dict)
+                else scheduler_execution_context_for_runtime_profile(
+                    runtime or SchedulerRuntimeProfile.CODEX_APP_HEARTBEAT)))
     assert raw == before, "wait projection must not write canonical Todo or Run facts"
     return result
 
@@ -197,7 +201,14 @@ def test_owner_floor_clamps_retry_recheck(monkeypatch):
 
 
 def test_goal_runtime_uses_same_retry_clock(monkeypatch):
-    result = packet(monkeypatch, runtime=SchedulerRuntimeProfile.ARK_MANAGED_AGENT_GOAL)
+    result = packet(
+        monkeypatch,
+        runtime={
+            "host_surface": "generic_cli",
+            "scheduler_owner": "goal_runtime",
+            "execution_mode": "interactive",
+        },
+    )
     hint = result["scheduler_hint"]
     assert hint["goal_runtime_continuation"]["recheck_after_seconds"] == 180
     assert hint["pending_retry"]["due_at"] == DUE

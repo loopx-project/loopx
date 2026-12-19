@@ -29,6 +29,7 @@ import shlex
 from typing import Any
 
 from ...file_lock import exclusive_file_lock
+from ..managed_delivery import JOINED_CHAT_WILDCARD_ROUTE as JOINED_CHAT_WILDCARD_ROUTE
 from .event_inbox import (
     inspect_lark_event_inbox,
     lark_event_mentions_bot,
@@ -40,7 +41,6 @@ from .private_json import write_private_json_atomic
 JOINED_CHAT_SPEAK_POLICY_SCHEMA_VERSION = "lark_joined_chat_speak_policy_v0"
 JOINED_CHAT_MODE_EXPLICIT = "explicit_routes_only"
 JOINED_CHAT_MODE_OBSERVE_ALL = "observe_all_joined"
-JOINED_CHAT_WILDCARD_ROUTE = "joined:*"
 SUPPORTED_JOINED_CHAT_MODES = frozenset(
     {JOINED_CHAT_MODE_EXPLICIT, JOINED_CHAT_MODE_OBSERVE_ALL}
 )
@@ -964,6 +964,27 @@ def is_joined_chat_reply_authorized(
     return False
 
 
+def is_dynamic_joined_inbox_mention(
+    inbox_config: Mapping[str, Any],
+    *,
+    source_event: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when the captured event explicitly mentions or replies to the bot."""
+    if not isinstance(source_event, Mapping):
+        return False
+    reply_config = inbox_config.get("reply") or {}
+    return bool(
+        source_event.get("addressed_to_bot") is True
+        or source_event.get("reply_to_bot") is True
+        or lark_event_mentions_bot(
+            source_event,
+            bot_display_name=str(reply_config.get("bot_display_name") or ""),
+            bot_app_id=str(reply_config.get("bot_app_id") or "") or None,
+            bot_open_id=str(reply_config.get("bot_open_id") or "") or None,
+        )
+    )
+
+
 def is_dynamic_joined_inbox_outbound_allowed(
     inbox_config: Mapping[str, Any],
     *,
@@ -981,18 +1002,7 @@ def is_dynamic_joined_inbox_outbound_allowed(
     policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
     if not policy_store.is_file():
         return False
-    is_mention = False
-    if isinstance(source_event, Mapping):
-        is_mention = bool(
-            source_event.get("addressed_to_bot") is True
-            or source_event.get("reply_to_bot") is True
-            or lark_event_mentions_bot(
-                source_event,
-                bot_display_name=str(reply_config.get("bot_display_name") or ""),
-                bot_app_id=str(reply_config.get("bot_app_id") or "") or None,
-                bot_open_id=str(reply_config.get("bot_open_id") or "") or None,
-            )
-        )
+    is_mention = is_dynamic_joined_inbox_mention(inbox_config, source_event=source_event)
     return is_joined_chat_reply_authorized(
         policy_store,
         chat_id=chat_id,
@@ -1001,13 +1011,18 @@ def is_dynamic_joined_inbox_outbound_allowed(
     )
 
 
-def list_authorized_joined_chat_routes(
+def list_joined_chat_routes(
     *,
     project: str | Path,
     config_path: str | Path,
-    include_ack_pending: bool = False,
 ) -> list[dict[str, Any]]:
-    """Discover dynamically materialized joined chats with active speak authorization."""
+    """Discover all dynamically materialized joined chats for read-side inbox observation.
+
+    Includes ``observe_only``, ``read_only_alert``, ``reply_on_mention``, and
+    ``full_participant`` chats so every non-excluded joined group message enters
+    the inbox and surfaces on the next turn-start inbox hook while outbound
+    speech remains separately gated by per-chat speak policy.
+    """
     from .event_collector import load_lark_event_collector_config
 
     config = load_lark_event_collector_config(project=project, config_path=config_path)
@@ -1017,22 +1032,123 @@ def list_authorized_joined_chat_routes(
     root = Path(config["project"]).expanduser().resolve()
     inbox_root_ref = str(joined["inbox_root"]).strip().rstrip("/")
     store_path = joined_chat_policy_store_path(root, inbox_root_ref)
-    if not store_path.is_file():
-        return []
-    state = _load_store(store_path)
+    state = _load_store(store_path) if store_path.is_file() else _empty_store()
     excluded = {str(x) for x in (joined.get("exclude_chat_ids") or ())}
     alert_locked = {str(x) for x in (joined.get("read_only_alert_chat_ids") or ())}
-    authorized_routes: list[dict[str, Any]] = []
+    allow_proactive = joined.get("allow_proactive_speak_requests", True) is True
+    static_chat_ids = {str(r["chat_id"]) for r in config.get("routes") or () if r.get("chat_id")}
+    static_route_keys = {str(r["route_key"]) for r in config.get("routes") or () if r.get("route_key")}
+
+    discovered_routes: list[dict[str, Any]] = []
+    seen_chat_ids: set[str] = set()
+    seen_route_keys: set[str] = set()
+
     for cid, row in sorted(state["chats"].items()):
-        if cid in excluded or cid in alert_locked:
+        if cid in excluded or cid in static_chat_ids:
             continue
-        policy = str(row.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
+        route_key = str(row.get("route_key") or joined_chat_route_key(cid))
+        if not is_joined_chat_route_key(route_key) or route_key in static_route_keys:
+            continue
+        config_rel = f"{inbox_root_ref}/{route_key}/inbox.json"
+        inbox_cfg_path = (root / config_rel).resolve()
+        if not inbox_cfg_path.is_relative_to(root) or not inbox_cfg_path.is_file():
+            continue
+        raw_policy = str(row.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
+        effective_policy = (
+            SPEAK_POLICY_READ_ONLY_ALERT
+            if cid in alert_locked or raw_policy == SPEAK_POLICY_READ_ONLY_ALERT
+            else raw_policy
+        )
         approved_ids = [
             str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str) and m
         ]
         ack_pending_ids = [
             str(m) for m in (row.get("ack_pending_message_ids") or []) if isinstance(m, str) and m
         ]
+        if effective_policy == SPEAK_POLICY_READ_ONLY_ALERT:
+            approved_ids = []
+            ack_pending_ids = []
+        seen_chat_ids.add(cid)
+        seen_route_keys.add(route_key)
+        discovered_routes.append(
+            {
+                "route_key": route_key,
+                "chat_id": cid,
+                "event_inbox_config_ref": config_rel,
+                "event_inbox_config_path": inbox_cfg_path,
+                "speak_policy": effective_policy,
+                "allow_proactive_speak_requests": allow_proactive,
+                "approved_message_ids": approved_ids,
+                "ack_pending_message_ids": ack_pending_ids,
+                "dynamic_joined": True,
+            }
+        )
+
+    # Also recover any materialized joined-<hash>/inbox.json written on disk before
+    # a policy store row existed (e.g. crash between ingest and policy evaluation);
+    # always fails closed to observe_only / read_only_alert for outbound speech.
+    inbox_root_path = (root / inbox_root_ref).resolve()
+    if inbox_root_path.is_relative_to(root) and inbox_root_path.is_dir():
+        for child in sorted(inbox_root_path.iterdir()):
+            if not child.is_dir() or not is_joined_chat_route_key(child.name):
+                continue
+            route_key = child.name
+            if route_key in seen_route_keys or route_key in static_route_keys:
+                continue
+            config_rel = f"{inbox_root_ref}/{route_key}/inbox.json"
+            inbox_cfg_path = (root / config_rel).resolve()
+            if not inbox_cfg_path.is_relative_to(root) or not inbox_cfg_path.is_file():
+                continue
+            try:
+                inbox_cfg = load_lark_event_inbox_config(project=root, config_path=config_rel)
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+            reply_cfg = inbox_cfg.get("reply") or {}
+            cid = str(reply_cfg.get("chat_id") or "").strip()
+            if (
+                not LARK_CHAT_ID_PATTERN.fullmatch(cid)
+                or joined_chat_route_key(cid) != route_key
+                or cid in excluded
+                or cid in static_chat_ids
+                or cid in seen_chat_ids
+            ):
+                continue
+            effective_policy = (
+                SPEAK_POLICY_READ_ONLY_ALERT
+                if cid in alert_locked
+                else SPEAK_POLICY_OBSERVE_ONLY
+            )
+            seen_chat_ids.add(cid)
+            seen_route_keys.add(route_key)
+            discovered_routes.append(
+                {
+                    "route_key": route_key,
+                    "chat_id": cid,
+                    "event_inbox_config_ref": config_rel,
+                    "event_inbox_config_path": inbox_cfg_path,
+                    "speak_policy": effective_policy,
+                    "allow_proactive_speak_requests": allow_proactive,
+                    "approved_message_ids": [],
+                    "ack_pending_message_ids": [],
+                    "dynamic_joined": True,
+                }
+            )
+    discovered_routes.sort(key=lambda item: (str(item["chat_id"]), str(item["route_key"])))
+    return discovered_routes
+
+
+def list_authorized_joined_chat_routes(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    include_ack_pending: bool = False,
+) -> list[dict[str, Any]]:
+    """Discover dynamically materialized joined chats with active speak authorization."""
+    authorized_routes: list[dict[str, Any]] = []
+    for route in list_joined_chat_routes(project=project, config_path=config_path):
+        policy = str(route.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
+        approved_ids = list(route.get("approved_message_ids") or [])
+        ack_pending_ids = list(route.get("ack_pending_message_ids") or [])
         if policy == SPEAK_POLICY_READ_ONLY_ALERT:
             continue
         if (
@@ -1041,24 +1157,7 @@ def list_authorized_joined_chat_routes(
             and not (include_ack_pending and ack_pending_ids)
         ):
             continue
-        route_key = str(row.get("route_key") or joined_chat_route_key(cid))
-        if not is_joined_chat_route_key(route_key):
-            continue
-        config_rel = f"{inbox_root_ref}/{route_key}/inbox.json"
-        inbox_cfg_path = (root / config_rel).resolve()
-        if not inbox_cfg_path.is_relative_to(root) or not inbox_cfg_path.is_file():
-            continue
-        authorized_routes.append(
-            {
-                "route_key": route_key,
-                "chat_id": cid,
-                "event_inbox_config_ref": config_rel,
-                "event_inbox_config_path": inbox_cfg_path,
-                "speak_policy": policy,
-                "approved_message_ids": approved_ids,
-                "ack_pending_message_ids": ack_pending_ids,
-            }
-        )
+        authorized_routes.append(route)
     return authorized_routes
 
 

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type Api, type WorkdirsConfig } from '../api';
 import { folderName } from '../paths';
 import { projectPath, type ProjectOption } from '../projects';
+import { DirectoryPicker } from './DirectoryPicker';
 import { IconCheck, IconComputer, IconGlobe, IconChevron, IconClose, IconFolder, IconPlus, IconSearch, IconSettings } from './icons';
 import { Popover } from './Popover';
 import { t } from '../i18n';
@@ -278,6 +279,7 @@ export function RootsDialog({ api, roots, machine, onChange, onCancel }: RootsPr
   const [path, setPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [browsing, setBrowsing] = useState(false);
 
   const run = async (fn: () => Promise<WorkdirsConfig>) => {
     setBusy(true);
@@ -296,6 +298,25 @@ export function RootsDialog({ api, roots, machine, onChange, onCancel }: RootsPr
     if (!path.trim() || busy) return;
     if (await run(() => api.addWorkdir(path.trim()))) setPath('');
   };
+
+  // The tree stands in for this form while browsing, the way it does from the project menu:
+  // the picker adds a folder outside the roots itself and hands the new list back, and a
+  // folder already listed closes without another add. The typed path stays as the fallback
+  // for places the tree cannot reach.
+  if (browsing) {
+    return (
+      <DirectoryPicker
+        api={api}
+        roots={roots.map((root) => root.path)}
+        selected=""
+        machine={machine ?? ''}
+        onRootsChange={onChange}
+        onManageRoots={() => setBrowsing(false)}
+        onSelect={() => onCancel()}
+        onClose={() => setBrowsing(false)}
+      />
+    );
+  }
 
   return (
     <Frame title={t('dir.available')} machine={machine} onCancel={onCancel}>
@@ -318,6 +339,7 @@ export function RootsDialog({ api, roots, machine, onChange, onCancel }: RootsPr
         ))}
       </div>
       <div className="roots-add">
+        <button type="button" className="ghost" disabled={busy} onClick={() => setBrowsing(true)}>{t('projects.rootsBrowse')}</button>
         <input
           value={path}
           placeholder={t('projects.pathPlaceholder')}

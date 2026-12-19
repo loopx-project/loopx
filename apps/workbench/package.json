@@ -11,7 +11,7 @@
     "postinstall": "node scripts/prepare-node-pty.mjs",
     "dev:daemon": "npm run dev -w @loopx/workbench-daemon",
     "dev:web": "npm run dev -w @loopx/workbench-web",
-    "build": "npm run build -w @loopx/workbench-daemon && npm run build -w @loopx/workbench-web && npm run build -w @calli/ext-loopx",
+    "build": "node scripts/build-workspaces.mjs && npm run build -w @calli/ext-loopx",
     "test": "npm test -w @loopx/workbench-daemon && npm test -w @loopx/workbench-web && npm test -w @calli/ext-board && npm test -w @calli/ext-loopx && npm run test:runner -w @calli/e2e",
     "test:e2e": "node packages/e2e/run.mjs",
     "setup": "node scripts/setup.mjs",

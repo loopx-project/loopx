@@ -62,8 +62,6 @@ until their documented migration is qualified.
 
 ## Runtime And Host Integration
 
-- [`ark_managed_agent_goal_continuity_qualification_v0`](ark-managed-agent-goal-continuity-qualification-v0.md): Ark Managed Agent goal continuity qualification v0
-- [`ark_managed_agent_issue_fix_qualification_v0`](ark-managed-agent-issue-fix-qualification-v0.md): Ark Managed Agent issue-fix qualification v0
 - [`codex_app_host_command_registry_v0`](codex-app-host-command-registry-v0.md): Codex App host command registry v0
 - [`decision_context_advisory_provider_v0`](decision-context-advisory-provider-v0.md): extension-backed, read-only advisory recall for Decision Context
 - [`computer_use_runtime_v0`](computer-use-runtime-v0.md): Computer-use runtime v0

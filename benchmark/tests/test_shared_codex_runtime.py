@@ -224,10 +224,18 @@ def test_non_heartbeat_wakes_do_not_import_checkpoint_control_plane(tmp_path, mo
     assert receipt.get("error_kind") is None and "checkpoint" not in receipt
 
 
+def test_native_transport_compatibility_preserves_protocol_identity():
+    from loopx.control_plane.turn_driver import codex_stdio as legacy
+    from loopx.extensions import codex_stdio
+
+    assert legacy.NativeGoalProtocolError is codex_stdio.NativeGoalProtocolError
+    assert legacy.StdioNativeGoalTransport is codex_stdio.StdioNativeGoalTransport
+    assert legacy.native_checkpoint_reader is codex_stdio.native_checkpoint_reader
+
+
 def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp_path):
     # Non-LoopX workers receive only NATIVE_GOAL_SOURCE_PATHS from `git archive`;
-    # a new loopx-internal import in native_codex_goal.py must be staged too,
-    # or a native-goal trial dies with ModuleNotFoundError before the model runs.
+    # the native transport must be self-contained without a Turn driver.
     from benchmark.runtime.codex import write_native_model_route
     from benchmark.runtime.source import NATIVE_GOAL_SOURCE_PATHS, archive_source
     repo = Path(__file__).resolve().parents[2]
@@ -237,6 +245,7 @@ def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp
     staged = tmp_path / "staged"
     staged.mkdir()
     subprocess.run(["tar", "-xf", str(archive), "-C", str(staged)], check=True)
+    assert not (staged / "loopx" / "control_plane").exists()
     route = write_native_model_route(staged / "benchmark/runtime", {
         "MODEL_NAME": "gpt-5", "REASONING_EFFORT": "high",
     })
@@ -936,7 +945,7 @@ for line in sys.stdin:
 
 
 def test_official_stop_discovery_preserves_a_protocol_rejection(tmp_path):
-    from loopx.control_plane.turn_driver.codex_stdio import NativeGoalProtocolError
+    from loopx.extensions.codex_stdio import NativeGoalProtocolError
 
     env = worker_env(tmp_path)
     binary = Path(env["CODEX_BIN"])
@@ -961,8 +970,8 @@ print(json.dumps({"id": request["id"], "error": {"code": -32603, "message": "rej
 @pytest.mark.parametrize("case", ["ok", "timeout_initialize", "timeout_hooks_list", "protocol_error", "expired"])
 def test_official_stop_hook_supports_split_pinned_two_arg_transport(tmp_path, monkeypatch, case):
     from collections.abc import Mapping
-    from loopx.control_plane.turn_driver import codex_stdio
-    from loopx.control_plane.turn_driver.codex_stdio import NativeGoalProtocolError, StdioNativeGoalTransport
+    from loopx.extensions import codex_stdio
+    from loopx.extensions.codex_stdio import NativeGoalProtocolError, StdioNativeGoalTransport
 
     class LegacyTwoArgTransport(StdioNativeGoalTransport):
         def request(self, method: str, params: Mapping[str, object]) -> Mapping[str, object]:
@@ -1860,7 +1869,7 @@ def test_context_setup_preserves_unsafe_or_unowned_inputs(tmp_path, kind):
 def test_context_discovery_keeps_solver_configuration_and_unrelated_hooks(tmp_path, monkeypatch, provider, mutation):
     from contextlib import contextmanager
     from benchmark.runtime.context_delivery import prepare_context_delivery
-    from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport
+    from loopx.extensions.codex_stdio import StdioNativeGoalTransport
 
     home = tmp_path / "home"
     home.mkdir()

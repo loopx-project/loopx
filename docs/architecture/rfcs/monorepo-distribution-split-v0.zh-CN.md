@@ -250,7 +250,19 @@ Ark 和 MemT 通过这两个公开模块接入，import ratchet 分别记录两�
 
 Finance 价值发现通过[公开的展示接口](../../reference/extensions.md#presentation-surfaces)
 查找校验器、识别本地路径，并按版本和摘要读取已发布的投影。渲染器在生成卡片前核对目标 Goal。
-JEV 仍直接依赖进展评审、验收和 Effect 运行时的私有模块。
+
+Benchmark Toolkit 和原生检查点读取方共同使用
+`loopx.extensions.codex_stdio` 的 `StdioNativeGoalTransport`、
+`NativeGoalProtocolError` 和 `native_checkpoint_reader`。该接口负责 app-server
+通信和进程清理，不授予 Goal 或 Turn 权限。原生对照组只需装配传输实现，
+无需携带控制面。原 Turn 驱动路径继续导出同一组对象，保持兼容。
+
+需要保留原始决策时，`loopx.extensions.turn_decision.read_private_turn_decision`
+复用 Turn 读取逻辑，核验文件身份、权限、大小、摘要和 JSON 结构后，返回私有
+`decision.json` 的原始字节。调用方只能收紧传输预算，读取不授予执行权限。
+采集卡片证据时，`loopx.extensions.chat_receipts.read_card_decisions` 按单个
+Goal 和时间窗口读取已有 Chat 快照，不创建或修改存储。核对投递与确认身份后只返回
+决策事实。人员标识、回调载荷和消息内容留在 Chat，注意力指标和引用仍由 Toolkit 负责。
 
 独立安装的 Codex provider-routing host 通过
 `loopx.extensions.chat_service_guard` 接入其已有、已获授权的托管 Chat consumer
@@ -264,6 +276,16 @@ import ratchet 只记录这一条受支持公开边；它不授予停止服务�
 拒绝继续。待处理的入口收据是在 provider 投递之前预留的外部输入，因此还不是
 Turn，而该栅栏也不读取入口收据账本。于是只有一条待处理的 `loopx_queue` 或
 `loopx_inbox` 收据会被放行，而 queued Turn 会以 `chat_work_pending` 被拒绝。
+
+JEV 声明的安装依赖是 `loopx` 发行包。其评审适配器通过公开的 `loopx.extensions.progress_review` 接口调用类型化
+触发判断、写入回执、读取完成要求、查询验收标准依据并校验证据范围。Core
+保留既有回执和 TypeScript 决策职责。观察行为不授予结算 Turn 或确认义务的
+权限。仅当 Core 尚未提供公开接口时，JEV 才能使用集中在 `loopx_jev._review`
+的七项已登记私有导入。当前 Core 在 `loopx.extensions.PROGRESS_REVIEW_EXPORTS`
+中声明必需的导出项。只要该声明或当前安装的 RECORD 标明应有此接口，
+模块缺失就会导致导入失败。即使删除对应的 RECORD 条目，深度诊断仍会检查
+模块能否加载及必需的导出项是否齐全。停止支持接口引入前的版本后，
+同步移除这些私有导入及其登记。
 
 stdio relay 在父进程 EOF、SIGTERM 或 SIGINT 时取消所持进程组，并等待已有
 监督器完成回收再退出。POSIX 进程组行为与 Windows 尽力而为的进程树回收仍沿用

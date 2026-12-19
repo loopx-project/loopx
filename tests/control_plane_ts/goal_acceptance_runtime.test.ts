@@ -75,7 +75,7 @@ async function seeded(t: TestContext, provider: "file" | "sqlite", state: "bound
     ? new SqliteAuthorityStore(join(root, "authority", "sqlite-v0"), "goal-a")
     : new FileAuthorityStore(join(root, "authority", "file-v0"), "goal-a");
   const records = [todo(extra)];
-  const head = {...projection(records, state === "off" ? undefined : acceptance(records, state === "bound")),
+  const head: JsonObject = {...projection(records, state === "off" ? undefined : acceptance(records, state === "bound")),
     handoff_mode: mode};
   assert.equal((await store.commitAuthority({operation_id: "seed", expected_provider_revision: null,
     next_projection: head, events: [], receipts: []})).status, "applied");
@@ -309,7 +309,7 @@ for (const provider of (sqliteQualified ? ["file", "sqlite"] : ["file"]) as ("fi
     assert.equal(stored.sha256, descriptor.sha256);
     assert.equal(stored.producer_agent_id, "agent-a");
     assert.equal(stored.todo_id, "todo_work");
-    assert.equal(stored.acceptance_contract_digest, (await loaded(store)).head.goal_acceptance?.digest);
+    assert.equal(stored.acceptance_contract_digest, ((await loaded(store)).head.goal_acceptance as JsonObject | undefined)?.digest);
     assert.equal(acceptanceWorkGuard((await loaded(store)).head, "goal-a", "todo_work")?.state, "ready");
     assert.equal((await executeCoordinationTodoTerminalLifecycle(store, attempt)).status, "replayed");
     assert.notEqual((await executeCoordinationTodoTerminalLifecycle(store, {...attempt,

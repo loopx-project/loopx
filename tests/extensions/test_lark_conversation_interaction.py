@@ -1046,9 +1046,9 @@ def test_managed_turn_admit_allows_inbox_steer_only_for_active_inbox_mention_tur
         "goal_id": "goal-demo",
         "managed_agent_id": "agent-demo",
         "managed_workspace_path": str(workspace),
-        "agent_id": "ark-managed-agent",
-        "adapter_kind": "ark_managed_agent",
-        "executor_endpoint_id": "ark-managed-agent",
+        "agent_id": "pi",
+        "adapter_kind": "oar_runtime",
+        "executor_endpoint_id": "pi",
         "session_mode": "managed_runtime",
         "channel_id": "agent.agent-demo",
         "status": "busy",
@@ -1065,7 +1065,7 @@ def test_managed_turn_admit_allows_inbox_steer_only_for_active_inbox_mention_tur
     }
     request = {
         "operation": "native_turn",
-        "host": "ark-managed-agent",
+        "host": "oar",
         "actor": actor,
         "turn_instance_id": "managed-session.inbox-steer",
         "todo_id": None,
@@ -1108,6 +1108,7 @@ def test_managed_turn_admit_allows_inbox_steer_only_for_active_inbox_mention_tur
         (session, request, {**active_inbox_turn, "origin": "web"}),
         (session, request, {**active_inbox_turn, "status": "completed"}),
         (session, request, {**active_inbox_turn, "turn_id": "turn-other"}),
+        (session, request, {**active_inbox_turn, "session_id": "3" * 32}),
         (session, {**request, "turn_instance_id": "managed-session.advancement"}, active_inbox_turn),
         ({**session, "continue_goal": False}, request, active_inbox_turn),
     ]
@@ -1166,14 +1167,14 @@ def test_steer_running_inbox_passes_active_inbox_turn_to_admit(
         "origin": "lark",
         "client_turn_id": "inbox." + ("b" * 64),
         "started_at": started.isoformat().replace("+00:00", "Z"),
-        "upstream_turn_id": "arkma:sesn-1:sevt-1",
+        "upstream_turn_id": "oar:sesn-1:sevt-1",
         "loopx_request": None,
     }
     session = {
         "session_id": "sess-inbox-follow",
         "goal_id": "g1",
         "managed_agent_id": "agent-1",
-        "adapter_kind": "ark_managed_agent",
+        "adapter_kind": "oar_runtime",
         "active_turn_id": "turn-inbox-1",
         "continue_goal": True,
         "continuation_reply_routes": ["group_a"],
@@ -1199,7 +1200,13 @@ def test_steer_running_inbox_passes_active_inbox_turn_to_admit(
         def __init__(self) -> None:
             self.store = _FakeStore()
             self.runtime_root = runtime
-            self.adapters = {}
+            self.adapters = {
+                session["session_id"]: type(
+                    "_QueueOnlyAdapter",
+                    (),
+                    {"capabilities": staticmethod(lambda: {"steering": False})},
+                )()
+            }
 
         def enqueue_turn(self, **kwargs: Any) -> tuple[dict[str, Any], bool]:
             row = {"turn_id": "turn-inbox-2", "status": "queued", **kwargs}

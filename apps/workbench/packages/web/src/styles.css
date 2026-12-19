@@ -4025,6 +4025,7 @@ a.pop-item {
 
 .attached-records { max-width: var(--content-w); margin: 12px auto; }
 .attached-tools, .attached-tools form { display: flex; align-items: center; gap: 4px; }
+.attached-history > .attached-tools { flex-wrap: wrap; }
 .attached-tools {
   position: sticky;
   top: 0;
@@ -4094,11 +4095,42 @@ a.pop-item {
 .original-prior-error summary { cursor: pointer; font-size: 13px; }
 .original-prior-error summary { color: var(--muted); }
 .handoff-details pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
-.agent-handoff { max-height: 92dvh; overflow: auto; }
+.agent-handoff { width: min(460px, 100%); max-height: 92dvh; display: flex; flex-direction: column; }
+.agent-handoff .dialog-actions { flex-wrap: wrap; margin-top: 14px; }
+.agent-handoff .dialog-actions > button { min-height: 40px; height: auto; white-space: normal; }
 .original-continuation-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .original-continuation-note button { text-decoration: underline; }
-.agent-handoff-content { min-height: 164px; }
-.agent-handoff-content[aria-busy='true'] { display: grid; place-items: center; color: var(--muted); font-size: 14px; }
+.agent-handoff-content { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 2px; margin: 0 -2px; }
+.handoff-origin {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; margin: 6px 0 10px;
+  padding-bottom: 13px; border-bottom: 1px solid var(--border); color: var(--muted);
+  font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.handoff-origin strong { font-size: 14px; font-weight: 550; color: var(--text); }
+.handoff-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 5px 0; font-size: 14px; }
+.handoff-options > span { flex-basis: 5.6em; color: var(--muted); }
+.handoff-options > div {
+  display: flex; flex: 1 1 auto; flex-wrap: wrap; gap: 2px; background: var(--sidebar);
+  padding: 3px; border-radius: 12px;
+}
+.handoff-options button {
+  flex: 1 0 auto; max-width: 100%; padding: 6px 8px; min-height: 32px; color: var(--muted);
+  font: inherit; font-size: 13px; border: 0; border-radius: 9px; overflow-wrap: anywhere;
+  background: transparent; cursor: pointer;
+}
+.handoff-options button:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.handoff-options button:disabled { cursor: default; }
+.handoff-options button[aria-pressed='true'] { background: var(--surface); color: var(--text); box-shadow: var(--shadow-selected); font-weight: 550; }
+.handoff-permission { border-top: 1px solid var(--border); margin-top: 10px; }
+.handoff-warning { display: flex; align-items: flex-start; gap: 7px; margin: 0 0 8px; font-size: 13px; line-height: 1.5; }
+.handoff-warning svg { color: var(--danger); flex-shrink: 0; margin-top: 2px; }
+.handoff-reader { border-block: 1px solid var(--border); margin: 10px 0 5px; }
+.handoff-reader summary { padding: 11px 0; cursor: pointer; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.handoff-reader summary span { margin-inline-start: 8px; color: var(--text); }
+.handoff-schedule { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 13px; line-height: 1.5; margin: 12px 0 4px; }
+.handoff-result { display: flex; gap: 6px; align-items: center; color: var(--positive); font-size: 13px; padding: 6px 0; overflow-wrap: anywhere; }
+.handoff-result svg { flex-shrink: 0; }
+.agent-handoff-content[aria-busy='true'] { min-height: 120px; display: grid; place-items: center; color: var(--muted); font-size: 14px; }
 .agent-handoff-row,
 .agent-handoff-source {
   display: flex;
@@ -4108,14 +4140,18 @@ a.pop-item {
   min-height: 41px;
   font-size: 14px;
 }
-.agent-handoff-row > span, .agent-handoff-source > span { color: var(--muted); flex-shrink: 0; }
+.agent-handoff-row > span, .agent-handoff-source > span { color: var(--muted); }
+.agent-handoff-row > span { min-width: 0; overflow-wrap: anywhere; }
 .agent-handoff-row > strong { font-weight: 550; overflow-wrap: anywhere; text-align: end; }
 .agent-handoff-row > time { text-align: end; font-variant-numeric: tabular-nums; }
-.agent-handoff-row .ghost { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; margin-inline-end: -8px; }
-.agent-handoff-row:nth-child(2) { border-bottom: 1px solid var(--border); padding-bottom: 6px; margin-bottom: 6px; }
+.agent-handoff-row .pop { min-width: 0; max-width: 73%; }
+.agent-handoff-row .ghost { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.agent-handoff-row .ghost svg { flex-shrink: 0; }
+.agent-handoff-row .ghost[role='switch'] { padding: 4px; flex-shrink: 0; border: 0; }
 .agent-handoff-cadence { color: var(--muted); font-size: 13px; line-height: 1.5; }
-.agent-handoff-content > .agent-handoff-cadence { margin-top: -4px; }
-.agent-handoff-note, .agent-handoff p[role='alert'] { margin: 12px 0 16px; font-size: 13px; line-height: 1.55; color: var(--muted); }
+.agent-handoff-row .agent-handoff-cadence { display: block; }
+.agent-handoff-note, .agent-handoff p[role='alert'] { margin: 6px 0; font-size: 13px; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
+.handoff-reader .agent-handoff-note { margin-top: 0; }
 .agent-handoff p[role='alert'] { color: var(--danger); }
 .agent-handoff-source { justify-content: center; flex-wrap: wrap; padding: 14px 8px max(14px, env(safe-area-inset-bottom)); }
 
@@ -7395,6 +7431,8 @@ div.file-card:hover { background: var(--surface); }
     flex: 1;
     min-height: 44px;
   }
+  .agent-handoff .dialog-actions > button { min-height: 44px; }
+  .handoff-options button { min-height: 38px; }
 
   .tool-btn,
   .context-btn {
@@ -11721,6 +11759,9 @@ div.file-card:hover { background: var(--surface); }
 .field-static { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; color: var(--text); }
 .field-hint { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--muted); }
 .field-hint.bad { color: var(--danger); }
+.sched-binding-status { flex-wrap: wrap; }
+.sched-binding-status svg { flex: none; }
+
 
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: var(--surface); font: inherit; font-size: 12.5px; font-weight: 550; color: var(--text); cursor: pointer; transition: background 0.12s; }
