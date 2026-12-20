@@ -763,6 +763,9 @@ def restart_effect_runtime(*, timeout: float = 5.0, wait_for_exit: bool = False)
     fingerprint = _runtime_fingerprint()
     info_path = _runtime_info_path(fingerprint)
     info = _runtime_info_for_request(info_path, fingerprint=fingerprint)
+    if info is None and _should_avoid_publishing_shared_runtime():
+        close_stale_cleanup_sweeps(runtime_dir=info_path.parent)
+        return _restart_stdio_runtime(timeout, fingerprint=fingerprint)
     return _stop_effect_runtime(info_path, info, timeout=timeout, wait_for_process_exit=wait_for_exit)
 
 
@@ -1670,7 +1673,7 @@ def _start_stdio_runtime(fingerprint: str) -> _StdioRuntime:
     try:
         pipe = EffectRuntimeStdio(
             _runtime_command(str(_control_plane_root() / "effect_runtime_stdio.ts"), fingerprint),
-            _runtime_environment(token),
+            {**_runtime_environment(token), "LOOPX_EFFECT_RUNTIME_TRANSPORT": "stdio"},
         )
     except PermissionError as exc:
         raise EffectRuntimeHostPermissionError() from exc
@@ -1754,10 +1757,12 @@ def _request_stdio_runtime(
         return response
 
 
-def _restart_stdio_runtime(timeout: float) -> dict[str, object]:
+def _restart_stdio_runtime(timeout: float, *, fingerprint: str | None = None) -> dict[str, object]:
     global _stdio_runtime
     with _stdio_runtime_access(timeout):
         runtime = _stdio_runtime
+        if fingerprint is not None and (runtime is None or runtime.fingerprint != fingerprint):
+            return _restart_result("not_running", stopped=False, identity=None, info_path=None, transport="stdio")
         _stdio_runtime = None
         was_running = runtime is not None and runtime.pipe.alive
         stopped = runtime is not None and runtime.pipe.close(
@@ -1962,6 +1967,7 @@ def collect_effect_runtime_readiness(*, deep: bool = False) -> dict[str, object]
         _EffectReadinessHooks(
             probe_node=lambda: _probe_node(timeout=STARTUP_READY_TIMEOUT_SECONDS),
             uses_stdio=_uses_stdio_runtime,
+            avoid_shared_start=_should_avoid_publishing_shared_runtime,
             runtime_fingerprint=_runtime_fingerprint,
             stdio_identity=_stdio_identity_snapshot,
             stdio_alive=_stdio_alive_snapshot,

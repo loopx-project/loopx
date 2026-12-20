@@ -22,8 +22,9 @@ def test_should_avoid_publishing_shared_runtime_detects_nice_and_idle_ioprio(
 ) -> None:
     monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
     monkeypatch.setattr(process_priority.os, "name", "posix")
+    monkeypatch.setattr(process_priority.os, "PRIO_PROCESS", 0, raising=False)
     monkeypatch.setattr(process_priority, "_linux_ioprio_class", lambda _pid=0: 0)
-    monkeypatch.setattr(process_priority.os, "getpriority", lambda _which, _who: 0)
+    monkeypatch.setattr(process_priority.os, "getpriority", lambda _which, _who: 0, raising=False)
     assert process_priority.should_avoid_publishing_shared_runtime() is False
 
     monkeypatch.setattr(process_priority.os, "getpriority", lambda _which, _who: 19)
@@ -169,3 +170,72 @@ def test_ionice_idle_subprocess_succeeds_without_publishing_shared_locator(tmp_p
     assert payload.get("ready") is True
     published_locators = list(tmp_path.rglob("runtime-*.json"))
     assert published_locators == [], f"unexpected shared daemon locator(s): {published_locators}"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+@pytest.mark.parametrize("pinned", [False, True], ids=["automatic", "explicit"])
+def test_private_runtime_readiness_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned: bool,
+) -> None:
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
+    monkeypatch.setattr(process_priority, "_caller_is_deprioritized", lambda: True)
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    if pinned:
+        monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "stdio")
+    try:
+        deep = effect_runtime.collect_effect_runtime_readiness(deep=True)
+        assert deep["semantic_probe"] == "passed", deep
+        ping = effect_runtime.effect_runtime_result("runtime.ping", {})
+        identity = effect_runtime.runtime_identity_from_info(ping)
+        assert identity and identity["node_version"]
+        for snapshot in (deep, effect_runtime.collect_effect_runtime_readiness()):
+            assert snapshot["runtime_identity"] == identity
+            lifecycle = snapshot["runtime_lifecycle"]
+            assert lifecycle["transport"] == "stdio"
+            assert lifecycle["state"] == "running"
+            assert lifecycle["recorded_pid_alive"] is True
+            assert lifecycle["idle_shutdown"] is False
+        child = effect_runtime._stdio_runtime
+        assert child and child.pipe.pid == ping["pid"]
+        if not pinned:
+            with monkeypatch.context() as other:
+                other.setattr(effect_runtime, "_runtime_fingerprint", lambda: "a" * 64)
+                assert effect_runtime.collect_effect_runtime_readiness()["runtime_identity"] is None
+                assert effect_runtime.restart_effect_runtime()["status"] == "not_running"
+                assert child.pipe.alive
+        result = effect_runtime.restart_effect_runtime()
+        assert result["status"] == "stopped"
+        assert result["transport"] == "stdio"
+        assert result["previous_runtime_identity"] == identity
+        assert not child.pipe.alive
+        assert effect_runtime.collect_effect_runtime_readiness()["runtime_lifecycle"]["state"] == "stopped"
+        assert effect_runtime.restart_effect_runtime()["status"] == "not_running"
+    finally:
+        monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "stdio")
+        effect_runtime.restart_effect_runtime()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipes")
+def test_shared_runtime_takes_precedence_over_live_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
+    monkeypatch.setattr(process_priority, "_caller_is_deprioritized", lambda: True)
+    monkeypatch.delenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", raising=False)
+    try:
+        private = effect_runtime.effect_runtime_result("runtime.ping", {})
+        with monkeypatch.context() as tcp:
+            tcp.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
+            shared = effect_runtime.effect_runtime_result("runtime.ping", {})
+        assert shared["pid"] != private["pid"]
+        assert effect_runtime.effect_runtime_result("runtime.ping", {}) == shared
+        snapshot = effect_runtime.collect_effect_runtime_readiness(deep=True)
+        assert snapshot["runtime_lifecycle"]["idle_shutdown"] is True
+        assert snapshot["runtime_lifecycle"]["locator_state"] == "valid"
+        assert effect_runtime.restart_effect_runtime(wait_for_exit=True)["status"] == "stopped"
+        assert effect_runtime.effect_runtime_result("runtime.ping", {}) == private
+        assert effect_runtime.restart_effect_runtime()["status"] == "stopped"
+    finally:
+        for transport in ("tcp", "stdio"):
+            monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
+            effect_runtime.restart_effect_runtime(wait_for_exit=True)
