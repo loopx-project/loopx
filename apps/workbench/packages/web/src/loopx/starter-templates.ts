@@ -14,14 +14,11 @@ export interface GoalPrefill {
 export function starterTemplates() {
   return [
     { id: 'feedback', title: t('loopStarter.feedback.title'), summary: t('loopStarter.feedback.summary'),
-      objective: t('loopStarter.feedback.objective'), completion: t('loopStarter.feedback.completion'), boundary: t('loopStarter.feedback.boundary'),
-      suggestedPermission: 'read_only' },
+      objective: t('loopStarter.feedback.objective'), completion: t('loopStarter.feedback.completion'), boundary: t('loopStarter.feedback.boundary') },
     { id: 'ui', title: t('loopStarter.ui.title'), summary: t('loopStarter.ui.summary'),
-      objective: t('loopStarter.ui.objective'), completion: t('loopStarter.ui.completion'), boundary: t('loopStarter.ui.boundary'),
-      suggestedPermission: 'workspace_auto' },
+      objective: t('loopStarter.ui.objective'), completion: t('loopStarter.ui.completion'), boundary: t('loopStarter.ui.boundary') },
     { id: 'launch', title: t('loopStarter.launch.title'), summary: t('loopStarter.launch.summary'),
-      objective: t('loopStarter.launch.objective'), completion: t('loopStarter.launch.completion'), boundary: t('loopStarter.launch.boundary'),
-      suggestedPermission: 'read_only' },
+      objective: t('loopStarter.launch.objective'), completion: t('loopStarter.launch.completion'), boundary: t('loopStarter.launch.boundary') },
   ] satisfies Array<Pick<LoopDiscoveryCandidate, 'title' | 'summary' | 'objective' | 'completion' | 'boundary' | 'suggestedPermission'> & { id: 'feedback' | 'ui' | 'launch' }>;
 }
 

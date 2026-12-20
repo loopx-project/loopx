@@ -772,8 +772,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const draftCaps = agents.find(agent => agent.id === draftAgent)?.capabilities;
   const goalCap = goalCaps.find(cap => cap.agent === draftAgent);
   const launchCap = launchGoalCapability(goalCap);
-  const chosenLevel = draftGoalPermission && launchCap?.permissions.some(p => p.id === draftGoalPermission && p.available)
-    ? draftGoalPermission : undefined;
+  const retainedPermission = (level?: GoalPermission | null) =>
+    level && (level === 'read_only' || launchCap?.permissions.some(p => p.id === level && p.available))
+      ? level : undefined;
+  const chosenLevel = retainedPermission(draftGoalPermission);
   /** An agent the Goal answer says can carry a Goal. */
   const goalAgent = useCallback((agent: AgentInfo) => goalCaps.some((cap) => cap.agent === agent.id && cap.available), [goalCaps]);
   /**
@@ -2868,7 +2870,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             throw new Error(t('loopx.controller.profile.launch.review_changed'));
           }
         }
-        if (launchCap && (!launchCap.available || Boolean(goalCap?.reviewedLaunch))) {
+        if (draftGoalLevel === 'read_only' || (launchCap && (!launchCap.available || Boolean(goalCap?.reviewedLaunch)))) {
           return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
         }
         return await createGoalNow(text, images, videos, created);
@@ -5176,7 +5178,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   <span className="empty-main-mark" aria-hidden="true"><LoopCycleIcon state="running" size={40} /></span>
                   <h2>{t('mainConv.emptyHeadingShort')}</h2>
                   <LoopStarters continueGoal={draftContinue} reviewedLaunch={goalCap?.reviewedLaunch} api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
-                    permissionFor={prefill => prefill.initialPermission && launchCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftLevel()}
+                    permissionFor={prefill => retainedPermission(prefill.initialPermission) ?? draftLevel()}
                     onCreated={created => {
                       if (created.unconfirmed) setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: created.threadId });
                       else setCreatedLoop({ ...created, nonce: Date.now() });

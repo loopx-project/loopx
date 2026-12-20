@@ -10,16 +10,16 @@ import { IconCheck, IconChevron } from './icons';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { notifyLoopDefaultsChanged } from '../loopx/launch';
 import { applyMachineNamespace } from '../loopx/manager';
-import { modes, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
-import { permissionLabel } from './HandoffPicker';
+import type { PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
+import { loopAccessOptions, permissionLabel } from './HandoffPicker';
 import { Dialog } from './Dialog';
 import { Popover } from './Popover';
 
 type Option = { value: string; label: string; hint?: string; disabled?: boolean };
-function Field({ label, options, value, select, disabled, note }: {
-  label: string; options: Option[]; value: string; select: (next: string) => void; disabled?: boolean; note?: string;
+function Field({ label, options, value, select, disabled, note, displayValue }: {
+  label: string; options: Option[]; value: string; select: (next: string) => void; disabled?: boolean; note?: string; displayValue?: string;
 }) {
-  const display = options.find(item => item.value === value)?.label ?? value;
+  const display = displayValue ?? options.find(item => item.value === value)?.label ?? value;
   return <div className="bridge-model-field">
     <span>{label}</span>
     <Popover label={label} triggerLabel={label + ' · ' + display} triggerClassName="bridge-model-choice"
@@ -78,10 +78,11 @@ function LocalLoopDefault({ token, source, onSaved }: { token?: string; source: 
     finally { setBusy(false); }
   };
   return <>
-    <Field label={t('loopx.switch.default')} note={current.codexOnly ? t('loopx.switch.codexOnly') : undefined} options={modes.map(value => ({ value, label: permissionLabel(value) }))}
+    <Field label={t('loopx.switch.default')} note={current.codexOnly ? t('loopx.switch.codexOnly') : undefined} options={loopAccessOptions().map(value => ({ value, label: permissionLabel(value) }))}
+      displayValue={permissionLabel(current.mode)}
       value={current.mode} disabled={busy} select={value => {
         setFailed(false);
-        setNext(modes.find(item => item === value && (current.codexOnly || item !== current.mode)));
+        setNext(loopAccessOptions().find(item => item === value && (current.codexOnly || item !== current.mode)));
       }} />
     {next && <Dialog title={t('loopx.switch.default')} danger={full} confirmDisabled={busy || failed}
       confirmLabel={t(full ? 'loopx.switch.allowFull' : 'loopx.switch.saveAccess')} cancelDisabled={busy}

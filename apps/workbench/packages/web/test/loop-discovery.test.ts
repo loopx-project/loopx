@@ -54,11 +54,10 @@ test('three starters and candidate prefill preserve complete editable fields in 
         assert.ok(!('schedule' in row));
         assert.deepEqual(goalPrefill(row, '/workspace'), {
           text: row.objective, initialTitle: row.title, initialCompletion: row.completion, initialBoundary: row.boundary,
-          initialPermission: row.suggestedPermission, initialCwd: '/workspace',
+          initialPermission: undefined, initialCwd: '/workspace',
         });
       }
-      assert.equal(templates[0].suggestedPermission, 'read_only');
-      assert.equal(templates[1].suggestedPermission, 'workspace_auto');
+      assert.ok(templates.every(row => !('suggestedPermission' in row)));
     }
     setLocale('zh');
     assert.equal(goalPrefill({ ...candidate, cwd: '/candidate-workspace' }, '/draft').initialCwd, '/candidate-workspace');

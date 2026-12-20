@@ -450,7 +450,6 @@ function SupervisedTaskRow({
   const [selectedGoalId, setSelectedGoalId] = useState<string>(() => goals[0]?.goalId ?? '');
   const [titleDraft, setTitleDraft] = useState<string>(item.title);
   const [completionDraft, setCompletionDraft] = useState<string>(item.task?.doneWhen.join('; ') ?? '');
-  const [permission, setPermission] = useState<'workspace_auto' | 'read_only'>('workspace_auto');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -476,7 +475,7 @@ function SupervisedTaskRow({
               mode: 'create' as const,
               title: titleDraft.trim() || item.title,
               completion: completionDraft.trim() || undefined,
-              permission,
+              permission: 'workspace_auto' as const,
             };
       const res = await api.stewardPromoteTask(taskId, payload);
       setPanelOpen(false);
@@ -638,17 +637,10 @@ function SupervisedTaskRow({
                   onChange={(ev) => setCompletionDraft(ev.target.value)}
                 />
               </label>
-              <label className="steward-promote-field">
+              <div className="steward-promote-field">
                 <span>{t('loopx.promote.permissionLabel')}</span>
-                <select
-                  className="goal-confirm-select"
-                  value={permission}
-                  onChange={(ev) => setPermission(ev.target.value === 'read_only' ? 'read_only' : 'workspace_auto')}
-                >
-                  <option value="workspace_auto">{t('loopx.promote.permissionWrite')}</option>
-                  <option value="read_only">{t('loopx.promote.permissionRead')}</option>
-                </select>
-              </label>
+                <span>{t('loopx.promote.permissionWrite')}</span>
+              </div>
             </>
           )}
 
