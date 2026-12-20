@@ -7,12 +7,12 @@ from collections.abc import Callable
 import hashlib
 from pathlib import Path
 import sys
+from typing import TYPE_CHECKING
 
-from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityRejection,
-    LocalCoordinationAuthorityUnavailable,
-)
-from ..control_plane.todos.mutation_api import update_goal_todo
+if TYPE_CHECKING:
+    from ..control_plane.coordination.local_authority import (
+        LocalCoordinationAuthorityRejection,
+    )
 
 
 def todo_path_args(args: argparse.Namespace) -> dict[str, Path | None]:
@@ -60,6 +60,11 @@ def _recover_todo_execution_once(
     Recovery that requires reconciliation/inspection
     remains visible to the caller instead of being silently rebased.
     """
+    from ..control_plane.coordination.local_authority import (
+        LocalCoordinationAuthorityRejection,
+        LocalCoordinationAuthorityUnavailable,
+    )
+    from ..control_plane.todos.mutation_api import update_goal_todo
 
     recovery_claim_operation_id = _recovery_claim_operation_id(
         args,

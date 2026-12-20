@@ -4,37 +4,7 @@ import argparse
 import json
 from collections.abc import Callable
 from pathlib import Path
-
-from ..agent_registry import load_goal_from_registry, require_registered_agent_id
-from ..control_plane.agents.execution_facts import collect_agent_execution_facts
-from ..control_plane.agents.management_projection import build_agent_management_projection
-from ..control_plane.agents.supervisor import (
-    build_supervisor_observation_packet,
-    build_supervisor_prompt,
-    peer_supervisor_for_goal,
-    render_supervisor_observation_markdown,
-    render_supervisor_prompt_markdown,
-)
-from ..control_plane.agents.supervisor_events import (
-    load_supervisor_event_projection,
-    record_supervisor_proposal,
-    record_supervisor_receipt,
-    render_supervisor_event_markdown,
-    supervisor_event_log_path,
-)
-from ..control_plane.runtime.agent_evidence_history import (
-    build_agent_scoped_evidence_log,
-    goal_history_runs,
-)
-from ..history import collect_history, load_registry
-from ..paths import resolve_runtime_root, validate_goal_id_path_segment
-from ..rollout_event_log import load_rollout_events, rollout_event_log_path
-from ..status import collect_status
-from .support_control_registry import (
-    fallback_global_registry,
-    resolve_heartbeat_active_state,
-)
-
+from typing import Any
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -85,7 +55,16 @@ def _hydrate_supervised_agent_projection(
     }
     if target_ids.issubset(initial_seen):
         return status_payload
-    execution_facts = collect_agent_execution_facts(
+    from ..control_plane.agents.management_projection import (
+        build_agent_management_projection,
+    )
+
+    facts_collector = globals().get("collect_agent_execution_facts")
+    if facts_collector is None:
+        from ..control_plane.agents.execution_facts import (
+            collect_agent_execution_facts as facts_collector,
+        )
+    execution_facts = facts_collector(
         runtime_root=runtime_root,
         status_payload=status_payload,
     )
@@ -213,6 +192,9 @@ def _configured_supervisor(
     agent_id: str,
     disabled_message: str = "peer supervisor is disabled for this goal",
 ) -> tuple[str, dict[str, object]]:
+    from ..agent_registry import load_goal_from_registry, require_registered_agent_id
+    from ..control_plane.agents.supervisor import peer_supervisor_for_goal
+
     normalized_agent_id = require_registered_agent_id(
         registry_path=registry_path,
         goal_id=goal_id,
@@ -240,6 +222,32 @@ def handle_supervisor_control_command(
 ) -> int | None:
     if args.command not in SUPERVISOR_CONTROL_COMMANDS:
         return None
+
+    from ..control_plane.agents.supervisor import (
+        build_supervisor_observation_packet,
+        build_supervisor_prompt,
+        render_supervisor_observation_markdown,
+        render_supervisor_prompt_markdown,
+    )
+    from ..control_plane.agents.supervisor_events import (
+        load_supervisor_event_projection,
+        record_supervisor_proposal,
+        record_supervisor_receipt,
+        render_supervisor_event_markdown,
+        supervisor_event_log_path,
+    )
+    from ..control_plane.runtime.agent_evidence_history import (
+        build_agent_scoped_evidence_log,
+        goal_history_runs,
+    )
+    from ..history import collect_history, load_registry
+    from ..paths import resolve_runtime_root, validate_goal_id_path_segment
+    from ..rollout_event_log import load_rollout_events, rollout_event_log_path
+    from ..status import collect_status
+    from .support_control_registry import (
+        fallback_global_registry,
+        resolve_heartbeat_active_state,
+    )
 
     if args.command == "supervisor-prompt":
         goal_id = args.goal_id
@@ -412,3 +420,13 @@ def handle_supervisor_control_command(
         )
     print_payload(payload, output_format(args), renderer)
     return 0 if payload.get("ok") else 1
+
+
+def __getattr__(name: str) -> Any:
+    if name == "collect_agent_execution_facts":
+        from ..control_plane.agents.execution_facts import (
+            collect_agent_execution_facts,
+        )
+
+        return collect_agent_execution_facts
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
