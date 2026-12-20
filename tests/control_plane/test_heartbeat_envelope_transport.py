@@ -1,4 +1,5 @@
 """Qualify the real worker -> renderer -> guard/selection/settlement boundary."""
+import contextlib
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ import pytest
 from benchmark.runtime.codex import Execution
 from benchmark.runtime.worker import heartbeat_body
 from loopx.heartbeat_prompt import build_heartbeat_prompt
-from tests.control_plane.cli_output_fixture import stable_budget_fixture_root
+from tests.control_plane.cli_output_fixture import budget_fixture_parent
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, ALTERNATIVE_TODO_ID, REPO_ROOT,
     _write_fixture, _configure_selectable_alternative, _run_cli,
@@ -136,17 +137,26 @@ def test_captured_scheduler_ack_is_inline_and_failure_detail_stays_on_original_s
     assert _heartbeat_receipt_count(runtime, TURN_ID) == before
 
 
+@pytest.fixture
+def route_parent(tmp_path_factory):
+    # The worker's Effect temp and the per-test runtime may already exceed
+    # the fixed path widths or AF_UNIX limit. Use only qualified temp roots.
+    roots = (budget_fixture_parent().resolve(), tmp_path_factory.getbasetemp().resolve())
+    return min(roots, key=lambda root: len(os.fsencode(root)))
+
+
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
 @pytest.mark.parametrize('scope_chars', [0, 320])
 def test_bound_captured_prompt_fits_budget_without_reward_memory(
-    tmp_path, monkeypatch, provider, scope_chars,
+    tmp_path, monkeypatch, provider, scope_chars, route_parent,
 ):
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     # Match the public budget workload independently of pytest/runner path length.
     # Both runtime and capture routes remain present and count toward the body.
-    with stable_budget_fixture_root(tmp_path) as base:
+    with tempfile.TemporaryDirectory(prefix='', dir=route_parent) as directory:
+        base = Path(directory)
         root = (base / ('p' * (128 - len(str(base.resolve())) - 1))).resolve()
         assert len(str(root)) == 128
         project, runtime, registry = _write_fixture(root)
@@ -185,39 +195,47 @@ def test_incompatible_worker_rejected(mode):
         Execution(mode=mode, turn_envelope=True)
 
 
+@contextlib.contextmanager
+def _bound_handoff(route_parent):
+    # Keep the physical AF_UNIX address short even in a sandbox. Each
+    # listener still owns a fresh, private directory until the context exits.
+    with tempfile.TemporaryDirectory(prefix="", dir=route_parent) as directory:
+        endpoint = str(Path(directory).resolve() / "s")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(endpoint)
+            yield endpoint, listener
+
+
 @pytest.fixture
-def private_handoff(request):
+def private_handoff(request, route_parent):
     if not request.param:
         yield None
         return
     if os.name != 'posix':
         pytest.skip('Requires a private Unix socket')
-    with tempfile.TemporaryDirectory(prefix='hb-capture-', dir='/tmp') as directory:
-        endpoint = str(Path(directory).resolve() / 'host.sock')
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            listener.bind(endpoint)
-            listener.listen()
-            listener.settimeout(.1)
-            stopped = threading.Event()
+    with _bound_handoff(route_parent) as (endpoint, listener):
+        listener.listen()
+        listener.settimeout(.1)
+        stopped = threading.Event()
 
-            def release():
-                while not stopped.is_set():
-                    try:
-                        channel, _ = listener.accept()
-                    except TimeoutError:
-                        continue
-                    with channel, channel.makefile('rb') as stream:
-                        message = json.loads(stream.readline())
-                        channel.sendall(json.dumps({'released': True, 'sha256': message['sha256']}).encode() + b'\n')
+        def release():
+            while not stopped.is_set():
+                try:
+                    channel, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with channel, channel.makefile('rb') as stream:
+                    message = json.loads(stream.readline())
+                    channel.sendall(json.dumps({'released': True, 'sha256': message['sha256']}).encode() + b'\n')
 
-            thread = threading.Thread(target=release, daemon=True)
-            thread.start()
-            try:
-                yield endpoint
-            finally:
-                stopped.set()
-                thread.join(timeout=5)
-                assert not thread.is_alive()
+        thread = threading.Thread(target=release, daemon=True)
+        thread.start()
+        try:
+            yield endpoint
+        finally:
+            stopped.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])
@@ -229,6 +247,10 @@ def test_real_worker_generated_guard_selection_reentry_and_settle_once(
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
     isolate_sqlite_runtime(tmp_path, monkeypatch)
+    # A disposable project inside a checkout must not inherit the enclosing
+    # repository's worktree when the generated CLI probes its own authority.
+    ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path) + (os.pathsep + ceiling if ceiling else ""))
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selectable_alternative(project)
     state = project / f'.codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md'
@@ -365,25 +387,20 @@ def test_native_worker_and_stable_bootstrap_cannot_use_capture(tmp_path):
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Requires a private Unix socket')
-def test_renderer_retains_owned_handoff_without_enabling_it_by_default(tmp_path):
-    import socket
-    import tempfile
+def test_renderer_retains_owned_handoff_without_enabling_it_by_default(tmp_path, route_parent):
     args = dict(goal_id=GOAL_ID, agent_id=AGENT_ID, runtime_profile='generic_cli',
                 turn_instance_id=TURN_ID, thin=True)
     assert build_heartbeat_prompt(**args) == build_heartbeat_prompt(**args, decision_handoff_socket=None)
-    with tempfile.TemporaryDirectory(prefix='hb-handoff-', dir='/tmp') as directory:
-        endpoint = str(Path(directory).resolve() / 'host.sock')
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            listener.bind(endpoint)
-            packet = build_heartbeat_prompt(**args, decision_output_root=tmp_path,
-                                            decision_handoff_socket=endpoint)
-            for field in ('quota_guard_command', 'thin_prompt_command'):
-                argv = shlex.split(packet[field])
-                assert argv[argv.index('--decision-handoff-socket') + 1] == endpoint
-                assert '--turn-envelope' not in argv
-            assert 'Use TurnEnvelope:' not in packet['task_body']
-            with pytest.raises(ValueError, match='capture root'):
-                build_heartbeat_prompt(**args, decision_handoff_socket=endpoint)
+    with _bound_handoff(route_parent) as (endpoint, _):
+        packet = build_heartbeat_prompt(**args, decision_output_root=tmp_path,
+                                        decision_handoff_socket=endpoint)
+        for field in ('quota_guard_command', 'thin_prompt_command'):
+            argv = shlex.split(packet[field])
+            assert argv[argv.index('--decision-handoff-socket') + 1] == endpoint
+            assert '--turn-envelope' not in argv
+        assert 'Use TurnEnvelope:' not in packet['task_body']
+        with pytest.raises(ValueError, match='capture root'):
+            build_heartbeat_prompt(**args, decision_handoff_socket=endpoint)
     with pytest.raises(ValueError, match='invalid decision handoff socket'):
         build_heartbeat_prompt(**args, decision_output_root=tmp_path, decision_handoff_socket=endpoint)
 
@@ -400,7 +417,7 @@ def test_native_context_prompt_rejects_unqualified_on_and_keeps_off_inert(tmp_pa
     assert list(tmp_path.iterdir()) == []
 
 
-def test_native_context_prompt_keeps_capture_on_reentry(tmp_path, monkeypatch):
+def test_native_context_prompt_keeps_capture_on_reentry(tmp_path, monkeypatch, route_parent):
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "on")
     monkeypatch.setenv("LOOPX_EXECUTION_MODE", "heartbeat")
     args = dict(goal_id=GOAL_ID, agent_id=AGENT_ID, runtime_profile="generic_cli",
@@ -416,16 +433,13 @@ def test_native_context_prompt_keeps_capture_on_reentry(tmp_path, monkeypatch):
         build_heartbeat_prompt(**(args | {"decision_output_root": None}), context_delivery="on", codex_context_dir=context)
     with pytest.raises(ValueError, match="invalid decision handoff socket"):
         build_heartbeat_prompt(**args, context_delivery="on", codex_context_dir=context, decision_handoff_socket="unused")
-    with tempfile.TemporaryDirectory(prefix="context-handoff-", dir="/tmp") as short:
-        endpoint = str(Path(short).resolve() / "host.sock")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            listener.bind(endpoint)
-            packet = build_heartbeat_prompt(**args, context_delivery="on", codex_context_dir=context, decision_handoff_socket=endpoint)
-            for field in ("quota_guard_command", "thin_prompt_command"):
-                argv = shlex.split(packet[field])
-                assert argv[argv.index("--decision-output-root") + 1] == str(tmp_path)
-                assert argv[argv.index("--decision-handoff-socket") + 1] == endpoint
-                assert argv[argv.index("--codex-context-dir") + 1] == context
+    with _bound_handoff(route_parent) as (endpoint, _):
+        packet = build_heartbeat_prompt(**args, context_delivery="on", codex_context_dir=context, decision_handoff_socket=endpoint)
+        for field in ("quota_guard_command", "thin_prompt_command"):
+            argv = shlex.split(packet[field])
+            assert argv[argv.index("--decision-output-root") + 1] == str(tmp_path)
+            assert argv[argv.index("--decision-handoff-socket") + 1] == endpoint
+            assert argv[argv.index("--codex-context-dir") + 1] == context
 
 
 def test_ssh_goal_capture_keeps_native_begin_turn_and_off_boundary(tmp_path):
@@ -446,11 +460,13 @@ def test_ssh_goal_capture_keeps_native_begin_turn_and_off_boundary(tmp_path):
 
 
 @pytest.mark.parametrize("path_width,cli_width", [(160, 140), (133, 180)])
-def test_ssh_goal_capture_fits_host_with_full_command_paths(tmp_path, path_width, cli_width):
+def test_ssh_goal_capture_fits_host_with_full_command_paths(route_parent, path_width, cli_width):
     # Fixed physical path width qualifies the shipped command workload on every
     # OS; the native cases also retain their actual, unshortened pytest paths.
-    with stable_budget_fixture_root(tmp_path) as base:
+    with tempfile.TemporaryDirectory(prefix='', dir=route_parent) as directory:
+        base = Path(directory)
         root = (base / ("p" * (path_width - len(str(base.resolve())) - 1))).resolve()
+        assert len(str(root)) == path_width
         root.mkdir()
         # Fix both dimensions, rather than inheriting this checkout's path.
         # The second profile reproduces the installed executable's width.
