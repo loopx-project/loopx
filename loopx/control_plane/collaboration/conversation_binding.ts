@@ -1552,6 +1552,11 @@ function planRuntimePreparationRecovery(recovery: JsonObject, row: JsonObject, c
     ["model_auth_unavailable", ["Native account API transport is unavailable."]],
     ["resume_failed", [
       "The previous Agent conversation could not be restored.",
+      // Keep exact parity with session_open.OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE.
+      "The previous Agent conversation could not be restored. Its saved directory does not match "
+        + "or could not be confirmed for this Session's verified workspace; Core will not bypass that "
+        + "safety check or silently start a fresh upstream session and discard conversation history. "
+        + "Use Handoff to continue the work in a new Agent session.",
       ...(current.agent_id === "antigravity"
         ? ["The original Antigravity conversation is still active. Stop it in Antigravity before retrying."]
         : []),
