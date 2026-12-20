@@ -808,6 +808,20 @@ floor remain recorded. Physical-path retry and task-owned temporary cleanup
 precede the successful runs; no limit was raised. Readable history still leaves
 capture consistency and other saved state unknown, and grants no activation.
 
+## Installed storage migration and settings scope
+
+At #11671 `7afdcba021`, the shared Goal-settings backend reuses the package-origin
+owner. Bare source startup fails before repair; 36 provenance/HTTP cases pass after.
+Installed Core + Workspace passes original File/SQLite cold import: unsettled lease
+and outbox refusal, preserved Markdown, explicit confirmation, lost-response receipt
+recovery without reapply, fresh-context recovery and durable dismissal. Scope tests
+perform nine reads and zero writes, covering explicit target, reload, missing/zero,
+foreign and late projections. Discovery/hostile responses remain synthetic; storage
+HTTP and typed owners are real. Final import captures had reset to desktop after a
+fresh context; explicit 390px and overflow checks now pass for both providers.
+All 6,349 payload hashes remain unchanged; no checkout product execution occurs.
+The initial mislabeled captures remain recorded; no product authority or limit changes.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
