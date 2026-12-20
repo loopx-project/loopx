@@ -141,6 +141,7 @@ if fault == "conflict":
 Path(args.release_evidence_out).write_text(raw)
 print("private-output", file=sys.stderr)
 if fault == "interrupt":
+    print("private-output" * 6000)
     raise SystemExit(1)
 if fault == "move":
     (root / "changed").touch()
@@ -162,12 +163,13 @@ if fault == "move":
     invocations = tmp_path / "invocations"
     packs = ["loopx-core-deep", "loopx-held-out-eval", "loopx-held-out-bench"]
 
-    def run(revision: str | None, success: bool, *, attempts: int = 0) -> None:
+    def run(revision: str | None, success: bool, *, attempts: int = 0, logs: Path | None = None) -> None:
         invocations.unlink(missing_ok=True)
         outcome = subprocess.run([
             sys.executable, str(ROOT / "scripts/qualify_release_commit.py"),
             "--repo-root", str(core), "--output-dir", str(output),
             "--only-verify-tree", "--verify-tree-repo", str(pack),
+            *(["--verify-tree-diagnostics-dir", str(logs)] if logs else []),
             *(["--verify-tree-revision", revision] if revision is not None else []),
         ], capture_output=True, text=True,
            env={**os.environ, "LOOPX_VERIFY_BIN": "other", "PYTEST_ADDOPTS": "-k nothing"})
@@ -193,7 +195,16 @@ if fault == "move":
             assert "verify_tree" in checked["completed_qualification_ids"]
             assert not checked["ready_for_release"]  # Other release evidence is still required.
 
-    run(pin, True)
+    private = tmp_path / "private"
+    run(pin, True, logs=private)
+    assert not list(private.iterdir())
+    for unsafe in (private, output / "logs", core / "logs", pack / "logs"):
+        run(pin, False, logs=unsafe)
+    for protected in (output, core, pack):
+        alias = protected.with_name(protected.name.upper())
+        if alias.exists() and alias.samefile(protected):
+            run(pin, False, logs=alias / "logs")
+            assert not (protected / "logs").exists()
     # Never turn whatever is checked out into the reviewed release pin.
     run(None, False)
     run("", False)
@@ -204,4 +215,13 @@ if fault == "move":
         (pack / "fault").write_text(fault, encoding="utf-8")
         if fault == "conflict":
             run(pin, False, attempts=0)  # Dirty pack checkout.
-        run(seal(pack), False, attempts=attempts)
+        revision = seal(pack)
+        run(revision, False, attempts=attempts)
+        if fault == "interrupt":
+            logs = tmp_path / "failure"
+            run(revision, False, attempts=1, logs=logs)
+            log, = logs.iterdir()
+            assert log.name == "loopx-core-deep.log"
+            assert log.stat().st_size == 65536 and b"private-output" in log.read_bytes()
+            if os.name == "posix":
+                assert (logs.stat().st_mode | log.stat().st_mode) & 0o077 == 0
