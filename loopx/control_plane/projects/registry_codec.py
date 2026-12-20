@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -10,10 +11,12 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 from typing import Any, TypeVar
 
 from ..content_digest import ENVELOPED_SHA256_PATTERN
 from ..goals.activation import require_current_registry_goal_activation
+from ..runtime.json_clone import clone_json_value
 from ..runtime.private_permissions import protect_private_path, require_private_path
 from ...file_lock import exclusive_cross_runtime_file_lock
 from ...paths import GLOBAL_REGISTRY_FILENAME
@@ -29,6 +32,9 @@ _STRICT_HEADER_KEYS = {
     "minimum_writer_protocol",
     "payload_sha256",
 }
+_REGISTRY_READ_CACHE_MAX_ENTRIES = 128
+_REGISTRY_READ_CACHE_LOCK = threading.Lock()
+_REGISTRY_READ_CACHE: OrderedDict[tuple[str, str, int, int, int, int, int], dict[str, Any]] = OrderedDict()
 
 T = TypeVar("T")
 
@@ -198,8 +204,29 @@ def _require_current_goal_activation(payload: dict[str, Any]) -> None:
 def load_project_registry(path: Path) -> dict[str, Any]:
     """Load either supported project-registry wire format."""
 
-    payload = _read_document(path.expanduser()).payload
+    expanded = path.expanduser()
+    st = expanded.stat()
+    cache_key = (
+        "project_registry",
+        str(expanded),
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+    )
+    with _REGISTRY_READ_CACHE_LOCK:
+        cached = _REGISTRY_READ_CACHE.get(cache_key)
+        if cached is not None:
+            _REGISTRY_READ_CACHE.move_to_end(cache_key)
+            return clone_json_value(cached)
+    payload = _read_document(expanded).payload
     _require_current_goal_activation(payload)
+    with _REGISTRY_READ_CACHE_LOCK:
+        _REGISTRY_READ_CACHE[cache_key] = clone_json_value(payload)
+        _REGISTRY_READ_CACHE.move_to_end(cache_key)
+        while len(_REGISTRY_READ_CACHE) > _REGISTRY_READ_CACHE_MAX_ENTRIES:
+            _REGISTRY_READ_CACHE.popitem(last=False)
     return payload
 
 
@@ -249,9 +276,31 @@ def load_registry(
             source_snapshots[route] = source_snapshots[source]
         raw = source_snapshots[route]
         return {} if raw is None else decode_registry_snapshot(expanded, raw)
-    if not expanded.exists():
+    try:
+        st = expanded.stat()
+    except FileNotFoundError:
         return {}
-    return decode_registry_snapshot(expanded, expanded.read_bytes())
+    cache_key = (
+        "registry",
+        str(expanded),
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+    )
+    with _REGISTRY_READ_CACHE_LOCK:
+        cached = _REGISTRY_READ_CACHE.get(cache_key)
+        if cached is not None:
+            _REGISTRY_READ_CACHE.move_to_end(cache_key)
+            return clone_json_value(cached)
+    payload = decode_registry_snapshot(expanded, expanded.read_bytes())
+    with _REGISTRY_READ_CACHE_LOCK:
+        _REGISTRY_READ_CACHE[cache_key] = clone_json_value(payload)
+        _REGISTRY_READ_CACHE.move_to_end(cache_key)
+        while len(_REGISTRY_READ_CACHE) > _REGISTRY_READ_CACHE_MAX_ENTRIES:
+            _REGISTRY_READ_CACHE.popitem(last=False)
+    return payload
 
 
 def require_runtime_compatible_project_registry(
