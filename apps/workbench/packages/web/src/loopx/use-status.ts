@@ -1,3 +1,4 @@
+import { randomUuid } from '../random-id';
 import type { Api, StewardLedgerSnapshot } from '../api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -141,7 +142,7 @@ export function useLoopxStatus(token: string | undefined, refreshMs = 15000, hos
       try {
         // Pair the local background ledger with this read only. A retry or a
         // different host must never borrow a pre-mutation directory.
-        current.directoryRead = hostId === null ? globalThis.crypto?.randomUUID?.() : undefined;
+        current.directoryRead = hostId === null ? randomUuid() : undefined;
         const status = await fetchLoopxStatus({
           token, hostId, signal, directoryRead: current.directoryRead,
           onDirectory: rows => { current.directoryRead = undefined; publish(rows, true); },

@@ -371,7 +371,12 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
     assert.equal(ui.root.findByType('img').props.alt, 'plan.png');
     assert.match(JSON.stringify(ui.toJSON()), /Stored message/);
   };
+  const openMenu = async () => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) await act(async () => { trigger.props.onClick(); });
+  };
   const open = async () => {
+    await openMenu();
     await act(async () => ui.root.findByProps({ 'data-managed-handoff': 'true' }).props.onClick());
     const picker = ui.root.findByType(HandoffChoice).props;
     act(() => picker.onChange(picker.items[0].id));
@@ -404,7 +409,8 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
   checkDraft();
   assert.match(JSON.stringify(ui.toJSON()), /carbon/);
   assert.match(JSON.stringify(ui.toJSON()), new RegExp(t('loopx.switch.done')));
-  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
+  await openMenu();
+  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).findByProps({ className: 'pop-item-label' }).children.join(''), t('loopx.switch.open', 'codex'));
   const send = () => ui.root.findByProps({ type: 'submit' });
   assert.equal(send().props.disabled, true);
   act(() => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());

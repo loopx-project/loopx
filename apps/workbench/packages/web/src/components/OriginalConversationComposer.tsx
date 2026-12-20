@@ -18,6 +18,7 @@ import {
   type ManagerMessage,
 } from '../loopx/manager';
 import { loopxApiPath } from '../loopx/host-url';
+import { randomUuid } from '../random-id';
 
 export const SWAP_QUEUE_STEER_KEY = 'loopx.original.swapQueueSteer';
 export const SWAP_QUEUE_STEER_EVENT = 'loopx:original-swap-queue-steer';
@@ -299,7 +300,7 @@ export function OriginalConversationComposer({
         const steerTarget = retry?.steerTarget ?? activeTurn?.turnId;
         if (!steerTarget) return;
         const attempt: Attempt = retry ?? {
-          message, id: crypto.randomUUID(), steerTarget, imageKey: key,
+          message, id: randomUuid(), steerTarget, imageKey: key,
         };
         setRetry(attempt);
         sessionStorage.setItem(storageKey, JSON.stringify(attempt));
@@ -313,7 +314,7 @@ export function OriginalConversationComposer({
 
       if (mode === 'queue') {
         let attempt: Attempt = retry ?? {
-          message, id: crypto.randomUUID(), queued: true, imageKey: key,
+          message, id: randomUuid(), queued: true, imageKey: key,
         };
         setRetry(attempt);
         sessionStorage.setItem(storageKey, JSON.stringify(attempt));
@@ -349,7 +350,7 @@ export function OriginalConversationComposer({
       }
 
       let attempt: Attempt = retry ?? {
-        message, id: crypto.randomUUID(), imageKey: key,
+        message, id: randomUuid(), imageKey: key,
       };
       if (!attempt.turnId) {
         const fresh = await readOriginalHistory(target, token, action.signal);

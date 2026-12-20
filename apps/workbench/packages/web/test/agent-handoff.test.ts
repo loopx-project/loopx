@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
@@ -63,39 +64,48 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   t.after(async () => { await act(async () => ui.unmount()); });
   const text = () => JSON.stringify(ui.toJSON());
   assert.match(text(), /Finished proofing/);
+  const openMenu = async () => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) await act(async () => { trigger.props.onClick(); });
+  };
+  await openMenu();
   const toggle = ui.root.findByProps({ 'data-managed-continue': 'true' });
   assert.equal(toggle.props['aria-checked'], false);
-  assert.equal(toggle.props['aria-label'], tr('loopx.handoff.managedContinue'));
-  assert.equal(toggle.props.className, 'personal-switch');
+  assert.equal(toggle.props.role, 'menuitemcheckbox');
   assert.doesNotMatch(text(), /HANDOFF_READ/);
   assert.equal(ui.root.findAllByProps({ className: 'handoff-details' }).length, 1);
   assert.equal(ui.root.findAllByType('textarea').length, 1);
-  ui.root.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();
+  ui.root.findByProps({ 'data-managed-source': 'true' }).props.onClick();
   assert.ok(opened);
   enabled = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
   assert.match(text(), /Finished proofing/);
   assert.equal(reads.filter(url => url.endsWith('/received')).length, 1);
-  const retry = ui.root.findByProps({ className: 'original-continuation-note' });
+  // Actionable retry notices remain visible inline without opening the menu.
+  const retry = ui.root.findByProps({ className: 'original-continuation-note original-nav-alert' });
   assert.ok(retry.findByType('span').children.includes(tr('loopx.handoff.workspaceError')));
   await act(async () => retry.findByType('button').props.onClick());
   assert.deepEqual(rechecks, [{ agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] }]);
   pendingAccount = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
-  const waiting = ui.root.findByProps({ className: 'original-continuation-note' });
+  const waiting = ui.root.findByProps({ className: 'original-continuation-note original-nav-alert' });
   assert.ok(waiting.findByType('span').children.includes(tr('loopx.handoff.loginWait')));
   assert.doesNotMatch(text(), /model_auth_unavailable/);
+  // Routine continuation status lives inside the overflow menu to keep the header compact.
   readOnlyWait = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
+  assert.equal(ui.root.findAllByProps({ className: 'original-continuation-note original-nav-alert' }).length, 0);
+  await openMenu();
   const retained = ui.root.findByProps({ className: 'original-continuation-note' });
   assert.ok(retained.findByType('span').children.includes(tr('loopx.handoff.readOnlyWait')));
   assert.equal(retained.findAllByType('button').length, 0);
   turnLimit = 5;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
+  await openMenu();
   const capped = ui.root.findByProps({ className: 'original-continuation-note' });
   assert.ok(capped.findByType('span').children.includes(tr('loopx.handoff.turnLimit', 5)));
   assert.equal(capped.findAllByType('button').length, 0);
@@ -106,6 +116,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   turnLimit = '5';
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
+  await openMenu();
   assert.ok(!text().includes(tr('loopx.handoff.turnLimit', 5)));
   assert.equal(rechecks.length, 1);
   current = false;
@@ -234,11 +245,13 @@ test('the managed reader keeps the receiver status and its actions together outs
     }));
   });
   t.after(async () => { await act(async () => ui.unmount()); });
-  const bar = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
-  assert.ok(bar.findAllByType('button').some(item => item.children.includes(tr('loopx.attached.source'))));
-  assert.equal(bar.findByProps({ role: 'switch' }).props['aria-checked'], true);
-  assert.ok(bar.findByProps({ 'data-managed-advance': 'true' }));
-  assert.equal(bar.findAllByType('ol').length, 0);
+  const openMenu = async () => {
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-session-menu' });
+    if (trigger.props['aria-expanded'] !== true) await act(async () => { trigger.props.onClick(); });
+  };
+  assert.equal(ui.root.findAllByProps({ className: 'original-managed-bar' }).length, 0);
+  const nav = ui.root.findByProps({ className: 'original-session-nav' });
+  assert.equal(nav.findAllByType('ol').length, 0);
   assert.equal(ui.root.findByProps({ className: 'original-messages' }).findAllByType('li').length, 32);
   const older = ui.root.findAllByProps({ className: 'original-prior-error' });
   assert.equal(older.length, 1);
@@ -247,14 +260,20 @@ test('the managed reader keeps the receiver status and its actions together outs
   const latest = ui.root.findByProps({ className: 'original-messages' }).findAllByType('li').at(-1)!;
   assert.equal(latest.findAllByType('details').length, 0);
   assert.ok(latest.findByProps({ className: 'goal-failure' }).children.includes('Delivery 31'));
+  await openMenu();
+  assert.ok(ui.root.findByProps({ 'data-managed-source': 'true' }));
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
+  assert.ok(ui.root.findByProps({ 'data-managed-advance': 'true' }));
   const hours = new Intl.NumberFormat(localeTag(), { style: 'unit', unit: 'hour', unitDisplay: 'long' });
-  assert.equal(bar.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
-  const schedule = () => bar.findByProps({ role: 'status' }).findByType('span').children.join('');
+  assert.equal(ui.root.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
+  const schedule = () => ui.root.findByProps({ className: 'original-session-menu-meta' }).findByProps({ role: 'status' }).findByType('span').children.join('');
   assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
   // Older Core responses can omit the preparation flag. A fresh check still follows re-enabling.
-  await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
-  assert.equal(bar.findAllByProps({ role: 'status' }).length, 0);
-  await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
+  await act(async () => { ui.root.findByProps({ 'data-managed-continue': 'true' }).props.onClick(); });
+  await openMenu();
+  assert.equal(ui.root.findAllByProps({ className: 'original-continuation-note' }).length, 0);
+  await act(async () => { ui.root.findByProps({ 'data-managed-continue': 'true' }).props.onClick(); });
+  await openMenu();
   assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
 });
 
@@ -278,6 +297,60 @@ test('a recent native reply ends its long submission without renewing unrelated 
     [{ ...prompt, createdAt: new Date(checkedAt + 10).toISOString() }, reply],
     [prompt, { ...reply, createdAt: new Date(checkedAt - 10).toISOString() }],
   ]) assert.deepEqual(continuationNotice(check, now, messages), stale);
+});
+
+test('an owner keeps the inline source link when history errors or turn controls are unavailable', async t => {
+  const { ManagedConversation } = await import('../src/components/OriginalConversations');
+  const { t: tr } = await import('../src/i18n');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  let mode: 'error' | 'no-control' = 'error';
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('native-turn?')) return new Response(null, { status: 503 });
+    if (mode === 'error') return new Response(null, { status: 503 });
+    if (path.endsWith('?goal_id=book&managed_agent_id=editor&session_id=received')) return Response.json({
+      ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
+      managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [session],
+    });
+    assert.equal(path, '/api/loopx/api/chat/sessions/received');
+    return Response.json({ ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+      { role: 'agent', turn_id: 'later', message_id: 'm1', text: 'History loaded without controls' },
+    ] });
+  });
+  for (const currentMode of ['error', 'no-control'] as const) {
+    mode = currentMode;
+    let opened = false;
+    let ui!: ReactTestRenderer;
+    await act(async () => {
+      ui = create(React.createElement(ManagedConversation, {
+        handoff, active: true, token: 'test', onSource: () => { opened = true; },
+      }));
+    });
+    try {
+      const nav = ui.root.findByProps({ className: 'original-session-nav' });
+      assert.equal(ui.root.findAllByProps({ 'data-managed-controls': 'true' }).length, 0);
+      assert.equal(nav.findAllByProps({ className: 'original-continuation-note' }).length, 0);
+      const sourceBtn = nav.findByProps({ className: 'text-btn original-nav-link' });
+      assert.ok(sourceBtn.children.includes(tr('loopx.attached.source')));
+      sourceBtn.props.onClick();
+      assert.equal(opened, true, currentMode);
+      if (currentMode === 'error') assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+      else assert.match(JSON.stringify(ui.toJSON()), /History loaded without controls/);
+    } finally {
+      await act(async () => ui.unmount());
+    }
+  }
+});
+
+test('original-session-nav stays sticky and clears the glass topbar in attached history', () => {
+  const css = readFileSync(new URL('../src/loopx/loopx.css', import.meta.url), 'utf8');
+  assert.match(css, /\.original-session-nav\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;[^}]*z-index:\s*2;[^}]*background:\s*var\(--bg\);/);
+  assert.match(css, /\.main:has\(>\s*\.composer-slot\)\s*>\s*\.scroller\s+\.attached-history\s+\.original-session-nav\s*\{\s*top:\s*var\(--chat-top-overlap,\s*0px\);\s*\}/);
+  assert.match(css, /@media\s*\(max-height:\s*390px\)\s*\{\s*\.original-session-nav\s*\{\s*position:\s*static;\s*\}\s*\}/);
 });
 
 test('a link needs one completed receiver in the same Goal lifetime, including older AGY imports', () => {
@@ -357,8 +430,8 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.equal(accessOpened, true);
   assert.doesNotMatch(text(), /internal-route|private-slot|Initial preparation|Receiver instructions|HANDOFF_READ|data-managed-(continue|advance)/);
   assert.equal(ui.root.findAllByType('textarea').length, 0);
-  const sourceButton = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
-  sourceButton.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();
+  const sourceNav = ui.root.findByProps({ className: 'original-session-nav' });
+  sourceNav.findAllByType('button').find(b => b.children.includes(tr('loopx.attached.source')))!.props.onClick();
   assert.equal(opened, true);
 
   // Pointer-only sources have no local transcript. They must not open an empty journal.

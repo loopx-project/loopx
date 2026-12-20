@@ -12,6 +12,14 @@ export const ManagedHandoffOwner = createContext(false);
 
 const title = (options: HandoffDestination[]) => options.length === 1
   ? t('loopx.switch.open', options[0].label) : t('loopx.switch.choose');
+export interface ManagedHandoffMenuAction {
+  label: string;
+  disabled: boolean;
+  reason?: string;
+  error?: string;
+  retry?: boolean;
+}
+
 type Props = {
   source: OriginalConversation;
   token: string;
@@ -19,15 +27,20 @@ type Props = {
   continuation?: ReactNode;
   onPending: (active: boolean) => void;
   onRead: (row: OriginalConversation) => void;
+  openSignal?: number;
+  onActionChange?: (action: ManagedHandoffMenuAction | null) => void;
 };
 
 export function ManagedExecutorHandoff(props: Props) {
   const owner = useContext(ManagedHandoffOwner);
-  const { source, token, blocked } = props;
+  const { source, token, blocked, openSignal, onActionChange } = props;
   const [destinations, setDestinations] = useState<HandoffDestination[]>([]);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [review, setReview] = useState<OriginalConversation>();
+  const onActionChangeRef = useRef(onActionChange);
+  onActionChangeRef.current = onActionChange;
+  const lastOpenSignalRef = useRef(openSignal ?? 0);
   const eligible = owner && managedHandoffSource(source);
   useLayoutEffect(() => {
     setDestinations([]);
@@ -41,6 +54,40 @@ export function ManagedExecutorHandoff(props: Props) {
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
   }, [eligible, attempt, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId, source.requiredMode]);
+  const hasActionChange = Boolean(onActionChange);
+  useLayoutEffect(() => {
+    const notify = onActionChangeRef.current;
+    if (!hasActionChange || !notify) return;
+    if (!eligible) { notify(null); return; }
+    if (source.requiredMode === null) {
+      notify({ label: '', disabled: true, error: t('loopx.switch.permissionChanged') });
+      return;
+    }
+    if (failed) {
+      notify({ label: t('loopx.switch.retry'), disabled: blocked, retry: true });
+      return;
+    }
+    if (!destinations.length) { notify(null); return; }
+    const available = destinations.some(option => option.available);
+    notify({
+      label: title(destinations),
+      disabled: blocked || !available,
+      reason: !available ? t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported') : undefined,
+    });
+  }, [hasActionChange, eligible, source.requiredMode, failed, destinations, blocked]);
+  useLayoutEffect(() => () => { onActionChangeRef.current?.(null); }, []);
+  useLayoutEffect(() => {
+    const next = openSignal ?? 0;
+    if (next === lastOpenSignalRef.current) return;
+    lastOpenSignalRef.current = next;
+    if (!eligible) return;
+    if (failed) { if (!blocked) setAttempt(n => n + 1); return; }
+    if (destinations.some(option => option.available) && !blocked) setReview(source);
+  }, [openSignal, eligible, failed, destinations, blocked, source]);
+  if (onActionChange) {
+    return review ? createPortal(<ManagedHandoffReview {...props} source={review} destinations={destinations}
+      blocked={blocked || review.updatedAt !== source.updatedAt} close={() => setReview(undefined)} />, document.body) : null;
+  }
   if (eligible && source.requiredMode === null) return <span role="alert">{t('loopx.switch.permissionChanged')}</span>;
   if (eligible && failed) return <button type="button" className="ghost" disabled={blocked}
     onClick={() => setAttempt(n => n + 1)}>{t('loopx.switch.retry')}</button>;

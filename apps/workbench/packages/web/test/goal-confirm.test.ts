@@ -416,7 +416,7 @@ test('a local initial member never follows a host switch or accepts an incomplet
   await assert.rejects(applyGoal('fixture', input), { code: 'managed_launch_unconfirmed' });
 });
 
-test('GoalPermissionPicker hosts auto-continue progressively inside its menu and respects availability', async ctx => {
+test('GoalPermissionPicker only renders permission options without a manual auto-continue toggle', async ctx => {
   installMinimalDom(ctx);
   const capability: GoalAgentCapability = {
     agent: 'agy',
@@ -428,63 +428,66 @@ test('GoalPermissionPicker hosts auto-continue progressively inside its menu and
     ],
   };
 
-  let toggles = 0;
+  let picked: string | null = null;
   let ui!: ReturnType<typeof create>;
-  const renderPicker = (autoContinue?: Parameters<typeof GoalPermissionPicker>[0]['autoContinue']) => (
-    React.createElement(GoalPermissionPicker, {
+  await act(async () => {
+    ui = create(React.createElement(GoalPermissionPicker, {
       capability,
       value: 'workspace_auto',
-      onChange: () => {},
-      autoContinue,
-    })
-  );
-
-  // Without autoContinue option (e.g. named account / existing Goal), no execution-mode row appears.
-  await act(async () => { ui = create(renderPicker(undefined)); });
-  ctx.after(() => act(() => ui.unmount()));
-  const openMenu = async () => {
-    const trigger = ui.root.findByProps({ 'aria-haspopup': 'menu' });
-    await act(async () => trigger.props.onClick());
-  };
-  await openMenu();
-  assert.equal(ui.root.findAllByProps({ 'data-goal-continue-menu-item': 'true' }).length, 0);
-
-  // With reviewed auto-continue ON, menu shows checked item and toggles on click.
-  await act(async () => {
-    ui.update(renderPicker({ checked: true, available: true, reviewed: true, onChange: () => { toggles++; } }));
-  });
-  const item = ui.root.findByProps({ 'data-goal-continue-menu-item': 'true' });
-  assert.equal(item.props.role, 'menuitemcheckbox');
-  assert.equal(item.props['aria-checked'], true);
-  assert.equal(item.props.disabled, false);
-  await act(async () => item.props.onClick());
-  assert.equal(toggles, 1);
-
-  // When unavailable (e.g. read-only permission), the item stays visible but disabled with its reason.
-  await openMenu();
-  await act(async () => {
-    ui.update(renderPicker({
-      checked: true,
-      available: false,
-      disabledReason: 'Requires workspace write permission',
-      onChange: () => { toggles++; },
+      onChange: p => { picked = p; },
     }));
   });
-  const disabledItem = ui.root.findByProps({ 'data-goal-continue-menu-item': 'true' });
-  assert.equal(disabledItem.props['aria-checked'], false);
-  assert.equal(disabledItem.props.disabled, true);
-  assert.equal(disabledItem.props.title, 'Requires workspace write permission');
+  ctx.after(() => act(() => ui.unmount()));
+  const trigger = ui.root.findByProps({ 'aria-haspopup': 'menu' });
+  await act(async () => trigger.props.onClick());
+  assert.equal(ui.root.findAllByProps({ 'data-goal-continue-menu-item': 'true' }).length, 0);
+  const items = ui.root.findAllByProps({ role: 'menuitemradio' });
+  assert.equal(items.length, 2);
+  await act(async () => items[0]!.props.onClick());
+  assert.equal(picked, 'workspace_auto');
+  await act(async () => ui.unmount());
+});
 
-  // Default fallback hint distinguishes reviewed OAR read-only restriction from codex workspace-write restriction.
-  const { t } = await import('../src/i18n');
-  await act(async () => {
-    ui.update(renderPicker({ checked: true, available: false, reviewed: true, onChange: () => {} }));
+test('GoalConfirm re-gates preview when continueGoal flips from false to true before capabilities load', async ctx => {
+  installMinimalDom(ctx);
+  const agyCap: GoalAgentCapability = {
+    agent: 'agy', goalAgentId: 'agy-cli', available: true,
+    permissions: [{ id: 'workspace_auto', available: true }],
+    reviewedLaunch: { executorId: 'agy-cli', maxLength: 1000, detailOverhead: 10 },
+  };
+  let resolveCaps!: (res: Response) => void;
+  const previews: Record<string, unknown>[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/capabilities')) return await new Promise<Response>(resolve => { resolveCaps = resolve; });
+    if (path.endsWith('/workspaces')) return Response.json({ workspaces: [] });
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    previews.push(body);
+    return Response.json({ ...body, goalId: 'g1', goalAgent: body.unrestrictedExecutor ?? body.agent, title: 'T', proposalId: 'p-' + previews.length });
   });
-  assert.equal(ui.root.findByProps({ 'data-goal-continue-menu-item': 'true' }).props.title, t('loopx.goal.autoContinueReadOnlyHint'));
-  await act(async () => {
-    ui.update(renderPicker({ checked: true, available: false, reviewed: false, onChange: () => {} }));
+  const { api } = makeStubApi({ agy: [] });
+  const render = (continueGoal: boolean) => React.createElement(GoalConfirm, {
+    api, token: 'tok', agent: 'agy', agentLabel: id => id, cwd: '/workspace/loopx',
+    permission: 'workspace_auto', text: 'Ship it', model: null, effort: null,
+    continueGoal, initialCapabilities: [],
+    onCreated: () => {}, onCancel: () => {},
   });
-  assert.equal(ui.root.findByProps({ 'data-goal-continue-menu-item': 'true' }).props.title, t('loopx.goal.autoContinuePermissionHint'));
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(false)); await flush(); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0]!.executionOwner, undefined);
+
+  await act(async () => { ui.update(render(true)); await flush(); });
+  // Must stay paused until /capabilities resolves rather than previewing a local fallback.
+  await act(async () => { await new Promise(r => setTimeout(r, 260)); await flush(); });
+  assert.equal(previews.length, 1);
+
+  await act(async () => { resolveCaps(Response.json({ agents: [agyCap] })); await flush(); await flush(); });
+  await act(async () => { await new Promise(r => setTimeout(r, 260)); await flush(); });
+  assert.equal(previews.length, 2);
+  assert.equal(previews[1]!.executionOwner, 'core_turn');
+  assert.equal(previews[1]!.unrestrictedExecutor, 'agy-cli');
   await act(async () => ui.unmount());
 });
 
@@ -585,5 +588,168 @@ test('GoalConfirm enables reviewed auto-continue for agy full_access, blocks rea
   assert.equal(applies[0]!.permission, 'full_access');
   assert.equal(applies[0]!.executionOwner, 'core_turn');
   assert.equal(applies[0]!.unrestrictedExecutor, 'agy-cli');
+  await act(async () => ui.unmount());
+});
+
+test('GoalConfirm auto-arms reviewed OAR consent when becoming eligible or after auth resolves, without overriding opt-out', async ctx => {
+  installMinimalDom(ctx);
+  const capabilities: GoalAgentCapability[] = [
+    {
+      agent: 'agy', goalAgentId: 'agy-cli', available: true,
+      permissions: [
+        { id: 'read_only', available: true },
+        { id: 'workspace_auto', available: true },
+        { id: 'full_access', available: true },
+      ],
+      reviewedLaunch: { executorId: 'agy-cli', maxLength: 1000, detailOverhead: 13 },
+    },
+    {
+      agent: 'codex', goalAgentId: 'codex', available: true,
+      permissions: [
+        { id: 'read_only', available: true },
+        { id: 'workspace_auto', available: true, sandboxed: true },
+      ],
+      managedLaunch: { maxLength: 1000, detailOverhead: 13 },
+    },
+  ];
+  const previews: Record<string, unknown>[] = [];
+  const applies: Record<string, unknown>[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith('/capabilities')) return Response.json({ agents: capabilities });
+    if (path.endsWith('/workspaces')) return Response.json({ workspaces: [] });
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    if (path.endsWith('/preview')) {
+      previews.push(body);
+      return Response.json({ ...body, goalId: 'g-arm', goalAgent: body.unrestrictedExecutor ?? body.agent, title: 'Armed Goal', proposalId: `p-${previews.length}` });
+    }
+    applies.push(body);
+    return Response.json({ goalId: 'g-arm', threadId: 't-arm' });
+  });
+  const { api } = makeStubApi({ agy: [], codex: [] });
+  const settle = async () => act(async () => { await new Promise(r => setTimeout(r, 260)); await flush(); });
+
+  // 1. Starts read_only -> switching to workspace_auto arms reviewed consent automatically and sends core_turn.
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(GoalConfirm, {
+      api, token: 'tok', agent: 'agy', agentLabel: id => id, cwd: '/workspace/loopx',
+      permission: 'read_only', text: 'Inspect workflow', model: null, effort: null,
+      continueGoal: true, initialCapabilities: capabilities,
+      onCreated: () => {}, onCancel: () => {},
+    }));
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(ui.root.findAllByProps({ role: 'switch' }).length, 0);
+  await act(async () => { ui.root.findByType(GoalPermissionPicker).props.onChange('workspace_auto'); await flush(); });
+  await settle();
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], true);
+  assert.equal(previews.at(-1)!.executionOwner, 'core_turn');
+  assert.equal(previews.at(-1)!.unrestrictedExecutor, 'agy-cli');
+  await act(async () => { ui.root.findByProps({ className: 'primary' }).props.onClick(); await flush(); });
+  assert.equal(applies.length, 1);
+  assert.equal(applies[0]!.executionOwner, 'core_turn');
+  assert.equal(applies[0]!.unrestrictedExecutor, 'agy-cli');
+  await act(async () => ui.unmount());
+
+  // 2. Starts scheduled -> unchecking schedule arms reviewed consent automatically.
+  previews.length = 0;
+  await act(async () => {
+    ui = create(React.createElement(GoalConfirm, {
+      api, token: 'tok', agent: 'agy', agentLabel: id => id, cwd: '/workspace/loopx',
+      permission: 'workspace_auto', text: 'Track rollout',
+      prefill: { text: 'Track rollout', suggestedSchedule: { cron: '0 10 * * 1-5', prompt: 'Track rollout', maxRuns: 5, endAt: null } },
+      model: null, effort: null, continueGoal: true, initialCapabilities: capabilities,
+      onCreated: () => {}, onCancel: () => {},
+    }));
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ role: 'switch' }).length, 0);
+  const checkbox = ui.root.find(n => n.type === 'input' && n.props.type === 'checkbox');
+  await act(async () => { checkbox.props.onChange({ target: { checked: false } }); await flush(); });
+  await settle();
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], true);
+  assert.equal(previews.at(-1)!.executionOwner, 'core_turn');
+  assert.equal(previews.at(-1)!.unrestrictedExecutor, 'agy-cli');
+  await act(async () => ui.unmount());
+
+  // 3. Starts >1000 chars -> shortening text arms reviewed consent automatically.
+  previews.length = 0;
+  await act(async () => {
+    ui = create(React.createElement(GoalConfirm, {
+      api, token: 'tok', agent: 'agy', agentLabel: id => id, cwd: '/workspace/loopx',
+      permission: 'workspace_auto', text: 'x'.repeat(1001), model: null, effort: null,
+      continueGoal: true, initialCapabilities: capabilities,
+      onCreated: () => {}, onCancel: () => {},
+    }));
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ role: 'switch' }).length, 0);
+  await act(async () => { ui.root.findAllByType('textarea')[0]!.props.onChange({ target: { value: 'Short objective' } }); await flush(); });
+  await settle();
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], true);
+  assert.equal(previews.at(-1)!.executionOwner, 'core_turn');
+  assert.equal(previews.at(-1)!.unrestrictedExecutor, 'agy-cli');
+  await act(async () => ui.unmount());
+
+  // 4. Starts with continueGoal=undefined (auth loading) -> transitions to true -> arms consent automatically.
+  previews.length = 0;
+  await act(async () => {
+    ui = create(React.createElement(GoalConfirm, {
+      api, token: 'tok', agent: 'agy', agentLabel: id => id, cwd: '/workspace/loopx',
+      permission: 'workspace_auto', text: 'Auth late', model: null, effort: null,
+      continueGoal: undefined, initialCapabilities: capabilities,
+      onCreated: () => {}, onCancel: () => {},
+    }));
+    await flush();
+  });
+  assert.equal(ui.root.findAllByProps({ role: 'switch' }).length, 0);
+  await act(async () => {
+    ui.update(React.createElement(GoalConfirm, {
+      api, token: 'tok', agent: 'agy', agentLabel: id => id, cwd: '/workspace/loopx',
+      permission: 'workspace_auto', text: 'Auth late', model: null, effort: null,
+      continueGoal: true, initialCapabilities: capabilities,
+      onCreated: () => {}, onCancel: () => {},
+    }));
+    await flush();
+  });
+  await settle();
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], true);
+  assert.equal(previews.at(-1)!.executionOwner, 'core_turn');
+  assert.equal(previews.at(-1)!.unrestrictedExecutor, 'agy-cli');
+
+  // 5. Negative: manual opt-out stays off across permission changes.
+  await act(async () => { ui.root.findByProps({ role: 'switch' }).props.onClick(); await flush(); });
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], false);
+  await act(async () => { ui.root.findByType(GoalPermissionPicker).props.onChange('full_access'); await flush(); });
+  await settle();
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], false);
+  assert.equal(previews.at(-1)!.executionOwner, undefined);
+  await act(async () => ui.unmount());
+
+  // 6. Negative: continueGoal transitioning undefined -> false on codex keeps auto-continue off.
+  previews.length = 0;
+  await act(async () => {
+    ui = create(React.createElement(GoalConfirm, {
+      api, token: 'tok', agent: 'codex', agentLabel: id => id, cwd: '/workspace/loopx',
+      permission: 'workspace_auto', text: 'Opted out', model: null, effort: null,
+      continueGoal: undefined, initialCapabilities: capabilities,
+      onCreated: () => {}, onCancel: () => {},
+    }));
+    await flush();
+  });
+  await act(async () => {
+    ui.update(React.createElement(GoalConfirm, {
+      api, token: 'tok', agent: 'codex', agentLabel: id => id, cwd: '/workspace/loopx',
+      permission: 'workspace_auto', text: 'Opted out', model: null, effort: null,
+      continueGoal: false, initialCapabilities: capabilities,
+      onCreated: () => {}, onCancel: () => {},
+    }));
+    await flush();
+  });
+  await settle();
+  assert.equal(ui.root.findByProps({ role: 'switch' }).props['aria-checked'], false);
+  assert.equal(previews.at(-1)!.executionOwner, undefined);
   await act(async () => ui.unmount());
 });

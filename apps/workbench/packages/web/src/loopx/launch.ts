@@ -213,6 +213,40 @@ export function canContinueLaunch(limits: ContinueLaunchLimits | undefined, perm
     objective.trim().length) <= limits.maxLength;
 }
 
+export type ComposerGoalLaunchPlan =
+  | { kind: 'loading' }
+  | { kind: 'confirm' }
+  | { kind: 'direct'; executionOwner?: 'core_turn' };
+
+/**
+ * Decides how a composer new-Goal send should launch without silently falling back to a local
+ * attached thread while auth/capabilities are still resolving or skipping OAR consent review.
+ */
+export function resolveComposerGoalLaunch(input: {
+  localView: boolean;
+  authLoading: boolean;
+  capabilitiesPending: boolean;
+  capabilitiesFailed?: boolean;
+  ownerView: boolean;
+  goalCap?: GoalAgentCapability;
+  permission: GoalPermission;
+  continueGoal: boolean;
+  hasMedia: boolean;
+  objective: string;
+}): ComposerGoalLaunchPlan {
+  if (input.localView && (input.authLoading || input.capabilitiesPending || input.capabilitiesFailed)) {
+    return { kind: 'loading' };
+  }
+  const reviewedLimits = input.ownerView ? input.goalCap?.reviewedLaunch : undefined;
+  if (input.goalCap && (!input.goalCap.available
+    || (input.continueGoal && canContinueLaunch(reviewedLimits, input.permission, input.hasMedia, input.objective)))) {
+    return { kind: 'confirm' };
+  }
+  const launchLimits = input.ownerView ? input.goalCap?.managedLaunch : undefined;
+  const automatic = input.continueGoal && canContinueLaunch(launchLimits, input.permission, input.hasMedia, input.objective);
+  return { kind: 'direct', ...(automatic ? { executionOwner: 'core_turn' as const } : {}) };
+}
+
 interface ReviewedLaunch {
   managedAgentId?: string;
   unrestrictedExecutor?: string;
