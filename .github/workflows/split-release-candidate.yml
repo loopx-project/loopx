@@ -109,7 +109,7 @@ jobs:
               tests/test_core_distribution.py::test_installed_core_lists_benchmark_as_unavailable -q
           LOOPX_STANDARD_TEST_WHEELHOUSE="$wheelhouse" \
             python -m pytest tests/test_core_standard_distribution.py -q
-      - name: Qualify installed Workspace readback and replay from the split candidate
+      - name: Qualify installed Workspace distribution from the split candidate
         shell: bash
         env:
           LOOPX_USAGE_PING: "0"
@@ -120,8 +120,7 @@ jobs:
           LOOPX_CORE_TEST_WHEEL="$wheelhouse/loopx_core-$version-py3-none-any.whl" \
           LOOPX_WORKSPACE_TEST_WHEEL="$wheelhouse/loopx_workspace-$version-py3-none-any.whl" \
           UV_FIND_LINKS="$wheelhouse" \
-            python -m pytest \
-              tests/test_core_workspace_distribution.py::test_workspace_reads_the_original_task_and_core_replays_after_removal -q
+            python -m pytest tests/test_core_workspace_distribution.py -q
       - name: Qualify an isolated installation from the verified metapackage
         shell: bash
         env:

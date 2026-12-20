@@ -955,10 +955,11 @@ capability wheels, preserves a pending task across companion removal and replay,
 distinguishes Doctor fingerprints and commands, and rejects tampered files or
 invalid companion metadata.
 
-The workflow also runs the installed File and SQLite Workspace journey: a Core
-task is accepted, `loopx-workspace` reads the original task, and removing
-Workspace preserves Core replay without repeated effects. The broader Workspace
-bundle, Doctor and broker coverage remains in package-smoke.
+The workflow also runs the installed Workspace distribution suite: Doctor and
+bundle ownership, peer context, the attached-session broker, and the File and
+SQLite readback/replay journey where a Core task is accepted, `loopx-workspace`
+reads the original task, and removing Workspace preserves Core replay without
+repeated effects.
 
 The metapackage installation step verifies the compatibility CLI: `loopx canary
 release-qualification` is present and refuses an unreadable manifest without
