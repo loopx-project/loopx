@@ -21,9 +21,9 @@ from test_external_scheduler_worker import _args, worker
 acceptance_goal = acceptance_fixture.acceptance_goal
 
 
-def _quota(run):
+def _quota(run, *extra):
     code, packet = run("quota", "should-run", "--goal-id", "goal-acceptance",
-                       "--agent-id", "agent-a")
+                       "--agent-id", "agent-a", *extra)
     assert code == 0, packet
     return packet
 
@@ -52,7 +52,8 @@ def test_todo_no_followup_cannot_replace_current_goal_verification(acceptance_go
         {"criterion_id": "export", "exit_code": 0, "passed": True}]
     assert cli("inspect")[1]["goal_acceptance_contract"]["status"] == "unverified"
 
-    before = _quota(run)
+    before = _quota(run, "--record-host-poll")
+    assert before["host_poll_receipt"]["expected_continuation"] is True
     # A task's successful criterion does not create the independent Goal-level
     # verification receipt; no-follow-up describes this task's continuation.
     assert before["goal_frontier_projection"].get("terminal_state") is None
@@ -65,7 +66,8 @@ def test_todo_no_followup_cannot_replace_current_goal_verification(acceptance_go
     current = verified["goal_acceptance_contract"]
     assert current["revision"] == configured["goal_acceptance_contract"]["revision"]
     assert current["status"] == "accepted" and current["verification"]["todo_id"] is None
-    after = _quota(run)
+    after = _quota(run, "--record-host-poll")
+    assert after["host_poll_receipt"]["expected_continuation"] is False
     assert after["should_run"] is False
     assert after["interaction_contract"]["mode"] == "terminal_no_followup"
     assert after["goal_frontier_projection"]["terminal_state"]["kind"] == "no_followup"
