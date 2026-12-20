@@ -658,6 +658,16 @@ surface immediately:
 uv run --extra test python scripts/release_multi_surface_preflight.py --online
 ```
 
+Before paid calls or long suites, scan the clean candidate with a fresh local
+runtime. Stop on errors, including credential-shaped test literals. Keep this
+result for Lane A only while the commit and scanned inputs remain unchanged.
+
+```bash
+uv run --extra test loopx --runtime-root "$(mktemp -d)" --format json check --scan-root .
+```
+
+付费调用和长测前先用独立临时目录检查候选，测试样例误命中也要先处理。仅当提交和扫描输入均未变化时，才把本次结果用于 Lane A。
+
 ### Stage 1: Four Concurrent Local Qualification Lanes
 
 On one clean, frozen release commit (preserving `origin/stable` ancestry), fan

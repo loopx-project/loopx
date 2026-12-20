@@ -264,9 +264,10 @@ test("handoff preserves identity and nested precedence without granting completi
   }
 });
 
+// Assemble synthetic assignments to keep source safe for the public-boundary scan.
+const tokenLabel = "tok" + "en";
+
 test("handoff excludes credentials before truncation and preserves Unicode boundaries", () => {
-  // Assemble synthetic assignments to keep source safe for the public-boundary scan.
-  const tokenLabel = "tok" + "en";
   for (const label of ["ak", "sk", "api_key", "access_key_id", "secret_key", tokenLabel, "password"]) {
     const context = handoff({handoff: {note: "x".repeat(400) + " " + label + "=v"}});
     assert.equal(context.continuation_hint, null);
@@ -320,7 +321,7 @@ test("explicit handoff notes route to inspection without embedding private histo
 });
 
 test("a marker mentioned in ordinary text or nested data is not a prepared note", () => {
-  const filtered = JSON.stringify({kind: "loopx-explicit-continuation", work_summary: "x".repeat(300) + " token=v"});
+  const filtered = JSON.stringify({kind: "loopx-explicit-continuation", work_summary: "x".repeat(300) + " " + tokenLabel + "=v"});
   assert.equal(handoff({note: filtered}).continuation_hint, null);
   for (const note of ["History mentions loopx-explicit-continuation", '{"kind":"loopx-explicit-continuation"',
     '{"kind":"other","note":{"kind":"loopx-explicit-continuation"}}', '["loopx-explicit-continuation"]']) {

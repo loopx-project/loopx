@@ -10,13 +10,14 @@ import { setLoopxHostId } from '../src/loopx/host-url';
 import { t } from '../src/i18n';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+const fixtureToken = 'test';
 const source = { sessionId: 'session+one', goalId: 'book', agentId: 'editor', instance: 'first', executorId: 'codex',
   updatedAt: '2026-01-02T01:02:03Z', status: 'ready' };
 const original = { goal_id: 'book', agent_id: 'editor', provider_revision: 'read-a' };
 const preview = { ...original, todo_id: 'task-a', claimed_by: 'editor', note_state: 'current', failed_attempt_count: 2 };
 const result = { ...original, ok: true, goal_instance_id: 'first', claimed_count: 1, preview };
 const managed = (blocked = false, row = source, owner = true) => <ManagedHandoffOwner.Provider value={owner}>
-  <ManagedHandoffReview source={row} token="test" blocked={blocked} destinations={[]} close={assert.fail}
+  <ManagedHandoffReview source={row} token={fixtureToken} blocked={blocked} destinations={[]} close={assert.fail}
     onPending={() => assert.fail()} onRead={() => assert.fail()} />
 </ManagedHandoffOwner.Provider>;
 const text = (ui: ReactTestRenderer) => ui.root.findByProps({ className: 'handoff-tasks' }).children.join('');
@@ -38,7 +39,7 @@ test('attached review pins the selected transcript and abandons the read without
     return new Promise<Response>(resolve => replies.push(resolve));
   });
   const view = (owner: boolean) => <ManagedHandoffOwner.Provider value={owner}>
-    <AgentHandoffDialog thread={{ id: 'one/two', title: 'Book' } as Thread} token="test" onOpen={() => {}} onClose={assert.fail} />
+    <AgentHandoffDialog thread={{ id: 'one/two', title: 'Book' } as Thread} token={fixtureToken} onOpen={() => {}} onClose={assert.fail} />
   </ManagedHandoffOwner.Provider>;
   let ui!: ReactTestRenderer;
   await act(async () => { ui = create(view(false)); });
