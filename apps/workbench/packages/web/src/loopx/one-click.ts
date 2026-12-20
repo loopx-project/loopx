@@ -44,6 +44,12 @@ const usable = (value: unknown): value is GoalDraftResult => {
     && typeof result.completion === 'string' && typeof result.boundary === 'string';
 };
 
+// Keep the proposal (and its upload cache) across continuation changes. The daemon
+// can reconcile an applied proposal or reject a change to an unconfirmed preview.
+function retryFor(attempt: OneClickAttempt | undefined, { agent, permission, cwd }: Pick<LaunchInput, 'agent' | 'permission' | 'cwd'>) {
+  return attempt?.launch.agent === agent && attempt.launch.permission === permission && attempt.launch.cwd === cwd ? attempt : undefined;
+}
+
 /** Keep the card's goal and permission boundary if the configured drafter is unavailable. */
 export async function createLoopOneClick(input: {
   api: Pick<Api, 'goalDraft'>;
@@ -64,11 +70,10 @@ export async function createLoopOneClick(input: {
   const { row } = input.source;
   const cwd = row.cwd ?? input.source.cwd;
   if (!cwd) throw new OneClickError(t('loopx.goal.workspaceMissing'));
-  // The attempt belongs to the agent, permission and workspace it was reviewed for; when the composer or the workspace has changed since, the click starts anew.
-  const retry = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission && input.retry.launch.cwd === cwd ? input.retry : undefined;
+  const retry = retryFor(input.retry, { agent: input.agent, permission: input.permission, cwd });
   let reviewed: Pick<OneClickAttempt, 'launch' | 'generatedBy'>;
   if (retry) {
-    reviewed = retry;
+    reviewed = { generatedBy: retry.generatedBy, launch: { ...retry.launch, continueGoal: input.continueGoal } };
   } else {
     const draft = goalDraftInput(row, cwd, input.source.template);
     let generated: GoalDraftResult = { ...draft.draft, generatedBy: 'rules' };
@@ -130,7 +135,7 @@ async function confirmGoal(input: {
       const done = await applyGoal(input.token, {
         ...input.apply,
         ...(stagedUploads ? { stagedUploads } : {}),
-        ...(attempt.launch.continueGoal === false ? { continueGoal: false } : {}),
+        ...(input.launch.continueGoal === false ? { continueGoal: false } : {}),
         proposalId: attempt.proposalId,
       });
       return { attempt, done };
@@ -139,7 +144,7 @@ async function confirmGoal(input: {
       if (reviewed > 0 || !(error instanceof LoopxError) || error.code !== 'preview_expired') throw unconfirmed(error, attempt);
       try {
         const preview = await previewGoal(input.token, input.launch, input.signal);
-        attempt = { ...attempt, proposalId: preview.proposalId, title: preview.title };
+        attempt = { ...attempt, launch: input.launch, proposalId: preview.proposalId, title: preview.title };
         input.onAttempt?.(attempt);
       } catch (error) { throw unconfirmed(error); }
     }
@@ -149,7 +154,7 @@ async function confirmGoal(input: {
 /**
  * A Goal from what the person wrote in the composer, created at once with the agent, permission and
  * directory chosen there, without another question. The pictures attached go with its first message.
- * A failed send's proposal is continued only for the same words and settings; an edit starts anew.
+ * Editing the objective, agent, permission or workspace starts a new proposal.
  */
 export async function createGoalFromComposer(input: {
   token: string | undefined;
@@ -166,13 +171,7 @@ export async function createGoalFromComposer(input: {
   onAttempt?: (attempt: OneClickAttempt) => void;
 }): Promise<{ attempt: OneClickAttempt; done: Awaited<ReturnType<typeof applyGoal>> }> {
   const launch = input.launch;
-  const retry = input.retry?.launch.agent === launch.agent
-    && input.retry.launch.permission === launch.permission
-    && (input.retry.launch.continueGoal ?? true) === (launch.continueGoal ?? true)
-    && input.retry.launch.cwd === launch.cwd
-    && input.retry.launch.objective === launch.objective
-    ? input.retry
-    : undefined;
+  const retry = input.retry?.launch.objective === launch.objective ? retryFor(input.retry, launch) : undefined;
   return confirmGoal({
     videos: input.videos,
     token: input.token,

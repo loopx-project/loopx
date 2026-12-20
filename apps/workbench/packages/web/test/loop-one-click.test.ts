@@ -219,7 +219,7 @@ test('a kept proposal the daemon no longer knows is reviewed again from the same
   context.mock.method(globalThis, 'fetch', fetch_);
   const attempt = { launch: { agent: 'draft-agent', cwd: '/candidate-workspace', permission: 'read_only' as const, executionOwner: 'core_turn' as const, continueGoal: false, objective: 'Concrete objective for the project', title: 'Synthetic launch task', completion: 'Concrete completion', boundary: 'Concrete boundary' },
     proposalId: 'proposal-gone', title: 'Title: Synthetic launch task', generatedBy: 'model' as const };
-  const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', retry: attempt });
+  const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', continueGoal: false, retry: attempt });
   assert.deepEqual(confirms, ['proposal-gone', 'proposal-1-34'], 'the kept proposal first, then the one reviewed again');
   assert.equal(reviews, 1);
   assert.deepEqual(h.calls[1].body, attempt.launch, 'the same content is reviewed again, not a new draft');
@@ -229,7 +229,7 @@ test('a kept proposal the daemon no longer knows is reviewed again from the same
   reviews = 0; confirms.length = 0;
   context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => String(input).endsWith('/launch/preview')
     ? Response.json({ error: 'loopx core unavailable' }, { status: 502 }) : fetch_(input, init));
-  const failed = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', retry: attempt }).catch((error: unknown) => error);
+  const failed = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', continueGoal: false, retry: attempt }).catch((error: unknown) => error);
   assert.ok(failed instanceof OneClickError && failed.message === 'loopx core unavailable');
   assert.equal(failed.attempt, undefined, 'an expired proposal is not kept');
 });
@@ -269,6 +269,32 @@ test('without a workspace nothing is created and the dialog is the way', async c
 });
 
 const composer = { agent: 'draft-agent', cwd: '/home/me/loop', permission: 'read_only' as const, objective: '把登录页的图标换成新的' };
+
+for (const source of ['starter', 'composer']) {
+  test(`${source} retries a lost response with the original proposal and the current continuation choice`, async ctx => {
+    const h = core(() => modelReply());
+    let loseReply = true;
+    ctx.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+      const reply = await h.fetch_(url, init);
+      if (loseReply && String(url).endsWith('/launch/apply')) throw new TypeError('Failed to fetch');
+      return reply;
+    });
+    const send = (continueGoal: boolean, retry?: OneClickError['attempt']) => source === 'starter'
+      ? createLoopOneClick({ ...input, api: h.api, token: undefined, continueGoal, retry })
+      : createGoalFromComposer({ token: undefined, launch: { ...composer, continueGoal }, retry });
+    for (const initial of [true, false]) {
+      loseReply = true;
+      const error = await send(initial).catch((e: unknown) => e);
+      assert.ok(error instanceof OneClickError && error.attempt);
+      loseReply = false;
+      const start = h.calls.length;
+      await send(!initial, error.attempt);
+      const retry = h.calls.slice(start);
+      assert.deepEqual(retry.map(c => [c.url.endsWith('/launch/apply'), c.body?.proposalId, c.body?.continueGoal ?? true]),
+        [[true, error.attempt.proposalId, !initial]]);
+    }
+  });
+}
 
 test('a Goal from the composer is reviewed and confirmed at once, with the agent, permission, directory, model and effort chosen there and no cadence; its pictures ride on the confirmation', async context => {
   const h = core(() => modelReply());
@@ -383,7 +409,7 @@ test('all composer and capability launches stay on Core managed_runtime across l
   const result = await createGoalFromComposer({ token: 'test-token', launch });
   assert.deepEqual(h.calls.map(call => call.body?.executionOwner), ['core_turn', 'core_turn']);
   await createGoalFromComposer({ token: 'test-token', launch: { ...launch, continueGoal: false }, retry: result.attempt });
-  assert.equal(h.calls.length, 4);
+  assert.equal(h.calls.length, 3);
   assert.equal(h.calls.at(-1)?.body?.executionOwner, 'core_turn');
   assert.equal(h.calls.at(-1)?.body?.continueGoal, false);
 

@@ -1069,7 +1069,11 @@ test('a paused Loop stays paused and only the owner can select a Codex subscript
   const pausedPreview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', continueGoal: false });
   assert.equal(pausedPreview.continueGoal, false);
   await rejects(service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto' }), 409, 'launch_owner_mismatch');
-  await service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto', continueGoal: false });
+  const paused = await service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto', continueGoal: false });
+  const retry = await service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  assert.equal(retry.threadId, paused.threadId);
+  assert.equal(retry.reused, true);
+  assert.ok('delivery' in retry && retry.delivery === 'uncertain');
   assert.equal(receiver.opens, 1);
   assert.equal(receiver.enables, 0, 'a paused Loop does not enable automatic continuation');
   assert.deepEqual(turns, []);
