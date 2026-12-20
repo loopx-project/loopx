@@ -36,7 +36,10 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     collect_release_source_identity,
     validate_release_verify_tree,
 )
-from loopx.control_plane.testing.release_metadata import read_release_json  # noqa: E402
+from loopx.control_plane.testing.release_metadata import (  # noqa: E402
+    read_release_json,
+    release_payload_digest as _canonical_sha256,
+)
 from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_bytes_atomic  # noqa: E402
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
@@ -83,11 +86,6 @@ def _pytest_layout(shards: int | None, max_workers: int | None) -> tuple[int, in
     if shards is None:
         shards = min(default, limit)
     return shards, min(shards, limit)
-
-
-def _canonical_sha256(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
 def _is_direct_test_path(rel_path: str) -> bool:
@@ -856,7 +854,8 @@ def _parser() -> argparse.ArgumentParser:
                              "Retain only the last 64 KiB of a failed pack's output locally.")
     parser.add_argument("--only-verify-tree", action="store_true",
                         help="Write only the required VerifyTree release receipt, without running pytest shards.")
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume matching successful pytest shards and complete offline VerifyTree packs.")
     parser.add_argument("--durations-path", type=Path, default=None)
     parser.add_argument("--durations-out", type=Path, default=None)
     parser.add_argument("--no-pytest-split", action="store_true")
@@ -957,6 +956,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             summary = run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
                 expected_revision=reviewed_revision, diagnostics=diagnostics,
+                output_dir=output_dir, resume=args.resume,
             )
             digest = _canonical_sha256(summary)
             issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)
