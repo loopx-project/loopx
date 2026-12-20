@@ -1168,6 +1168,53 @@ test('renderMarkdownElements keeps 4-space-indented code blocks and setext headi
   assert.equal(realHr.filter(el => el.tag === 'hr').length, 1);
 });
 
+test('renderMarkdownElements treats space-plus-tab indentation as an indented code block', () => {
+  for (const indent of [' \t', '  \t', '   \t']) {
+    const indented = [
+      '说明：',
+      '',
+      `${indent}---`,
+      `${indent}| A | B |`,
+      `${indent}| --- | --- |`,
+      `${indent}| 1 | 2 |`,
+      '',
+      '结束。',
+    ].join('\n');
+    const els = renderMarkdownElements(indented);
+    assert.equal(els.filter(el => el.tag === 'hr').length, 0, `space-plus-tab ${JSON.stringify(indent)} --- must stay code`);
+    assert.equal(els.filter(el => el.tag === 'table').length, 0, `space-plus-tab ${JSON.stringify(indent)} table must stay code`);
+    assert.equal(els.length, 1);
+    assert.equal(els[0].tag, 'markdown');
+    assert.ok(String(els[0].content).includes(`${indent}---`));
+    assert.ok(String(els[0].content).includes(`${indent}| --- | --- |`));
+  }
+});
+
+test('renderMarkdownElements keeps list-contained setext headings and thematic breaks as Markdown', () => {
+  const markdown = [
+    '- Heading',
+    '  ---',
+    '',
+    '1. Ordered Heading',
+    '   ---',
+    '',
+    '- item',
+    '  ***',
+    '',
+    'Outside',
+    '',
+    '---',
+    '',
+    'After',
+  ].join('\n');
+  const els = renderMarkdownElements(markdown);
+  assert.equal(els.filter(el => el.tag === 'hr').length, 1, 'only the top-level thematic break becomes a native hr');
+  const text = els.filter(el => el.tag === 'markdown').map(el => String(el.content)).join('\n');
+  assert.ok(text.includes('- Heading\n  ---'), 'a list-contained setext heading stays Markdown');
+  assert.ok(text.includes('1. Ordered Heading\n   ---'), 'an ordered-list setext heading stays Markdown');
+  assert.ok(text.includes('- item\n  ***'), 'a list-contained thematic break stays Markdown');
+});
+
 test('a >6-question card keeps the question list when the body degrades to plain Markdown', () => {
   const questions = Array.from({ length: 9 }, (_, idx) => ({
     id: `q${idx}`,
@@ -1225,4 +1272,38 @@ test('a 500-option card returns a valid minimal fallback instead of an oversize 
   assert.equal(approval.tier, 3);
   // The textual fallback still surfaces every option so the user can answer by reply.
   assert.ok(approval.fallbackMarkdown.includes('500. Choice 499'), 'the fallback reply guide lists all 500 choices');
+});
+
+test('oversize option lists keep the cancel and open-in-LoopX actions in the minimal fallback', () => {
+  const threadUrl = 'https://example.invalid/#/thread/many-options';
+  const input = buildInputCard({
+    inputId: 'inp-500-actions',
+    threadId: 't-1',
+    threadTitle: '海量选项',
+    title: '海量选项',
+    threadUrl,
+    questions: [{
+      id: 'q500-actions',
+      question: '请选择一项',
+      options: Array.from({ length: 500 }, (_, idx) => ({ value: `v-${idx}`, label: `选项${idx}` })),
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(input.card), true, `500-option input must fit: ${cardByteLength(input.card)} bytes`);
+  assert.ok(collectCallbackValues(input.card.body.elements).some(value => value.a === 'input_cancel'), 'the cancel action survives the minimal fallback');
+  assert.ok(input.cardJson.includes('"type":"open_url"') && input.cardJson.includes(threadUrl), 'the supplied open-in-LoopX link survives the minimal fallback');
+
+  const approval = buildApprovalCard({
+    approvalId: 'appr-500-actions',
+    threadId: 't-1',
+    threadTitle: '海量审批',
+    title: 'Choose one',
+    threadUrl,
+    options: Array.from({ length: 500 }, (_, idx) => ({
+      optionId: `a-${idx}`,
+      name: `Choice ${idx}`,
+      kind: 'allow_once',
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(approval.card), true, `500-option approval must fit: ${cardByteLength(approval.card)} bytes`);
+  assert.ok(approval.cardJson.includes('"type":"open_url"') && approval.cardJson.includes(threadUrl), 'the open-in-LoopX link survives the approval minimal fallback');
 });

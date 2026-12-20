@@ -459,8 +459,9 @@ const TABLE_CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u0
 const HR_LINE_RE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 // A run of `=` or `-` at top level directly under a paragraph is a setext heading underline, not an hr.
 const SETEXT_UNDERLINE_RE = /^ {0,3}(?:=+|-+)[ \t]*$/;
-// Four leading spaces (or a tab) open a CommonMark indented code block, never a top-level table / hr.
-const INDENTED_CODE_RE = /^(?: {4}|\t)/;
+// Four leading columns of indent (spaces, or 0-3 spaces followed by a tab to a 4-column
+// tab stop) open a CommonMark indented code block, never a top-level table / hr.
+const INDENTED_CODE_RE = /^(?: {4}| {0,3}\t)/;
 const NON_PARAGRAPH_PREFIX_RE = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:[-+*]|\d{1,9}[.)])[ \t])/;
 
 function isIndentedCodeLine(line: string): boolean {
@@ -517,6 +518,78 @@ function sanitizeTableCell(text: string): string {
   return maskFeishuEmails(text).replace(TABLE_CONTROL_CHAR_RE, "").trim();
 }
 
+interface MarkdownContainerState {
+  listContentIndents: number[];
+  blockquoteActive: boolean;
+}
+
+const LIST_MARKER_LINE_RE = /^( *)([-+*]|\d{1,9}[.)])([ \t]+|$)/;
+
+function leadingMarkdownIndentColumns(line: string): number {
+  let cols = 0;
+  for (const ch of line) {
+    if (ch === " ") cols += 1;
+    else if (ch === "\t") cols += 4 - (cols % 4);
+    else break;
+  }
+  return cols;
+}
+
+function stripBlockquotePrefix(line: string): { quoted: boolean; content: string } {
+  let content = line;
+  let quoted = false;
+  for (;;) {
+    const match = /^ {0,3}> ?/.exec(content);
+    if (!match) break;
+    quoted = true;
+    content = content.slice(match[0].length);
+  }
+  return { quoted, content };
+}
+
+function updateMarkdownContainerContext(
+  state: MarkdownContainerState,
+  line: string,
+): { inList: boolean; inBlockquote: boolean } {
+  if (!line.trim()) {
+    state.blockquoteActive = false;
+    return { inList: false, inBlockquote: false };
+  }
+  const { quoted, content } = stripBlockquotePrefix(line);
+  if (quoted) state.blockquoteActive = true;
+  else if (state.blockquoteActive && leadingMarkdownIndentColumns(line) === 0) state.blockquoteActive = false;
+  const marker = LIST_MARKER_LINE_RE.exec(content);
+  if (marker) {
+    const markerIndent = leadingMarkdownIndentColumns(marker[1]!);
+    const afterMarker = markerIndent + marker[2]!.length;
+    const spacing = marker[3] ?? "";
+    let spacingColumns = 0;
+    for (const ch of spacing) {
+      spacingColumns += ch === " " ? 1 : 4 - ((afterMarker + spacingColumns) % 4);
+    }
+    const contentIndent = afterMarker + (!spacing ? 1 : spacingColumns >= 5 ? 1 : spacingColumns);
+    while (
+      state.listContentIndents.length > 0 &&
+      state.listContentIndents[state.listContentIndents.length - 1]! > markerIndent
+    ) {
+      state.listContentIndents.pop();
+    }
+    state.listContentIndents.push(contentIndent);
+  } else {
+    const indent = leadingMarkdownIndentColumns(content);
+    while (
+      state.listContentIndents.length > 0 &&
+      indent < state.listContentIndents[state.listContentIndents.length - 1]!
+    ) {
+      state.listContentIndents.pop();
+    }
+  }
+  return {
+    inList: state.listContentIndents.length > 0,
+    inBlockquote: state.blockquoteActive,
+  };
+}
+
 /**
  * Minimal-adaptation Markdown → native Card 2.0 converter.
  * Leaves ordinary Markdown (and everything inside fenced code blocks) intact as Card 2.0 `markdown`,
@@ -529,6 +602,7 @@ export function renderMarkdownElements(markdown: string): Array<Record<string, u
   const elements: Array<Record<string, unknown>> = [];
   let mdBuffer: string[] = [];
   let openFence: FenceState | null = null;
+  const containerState: MarkdownContainerState = { listContentIndents: [], blockquoteActive: false };
 
   const flushMd = () => {
     const text = mdBuffer.join("\n").trim();
@@ -546,12 +620,20 @@ export function renderMarkdownElements(markdown: string): Array<Record<string, u
     }
 
     const indentedCode = isIndentedCodeLine(line);
+    const containerContext = updateMarkdownContainerContext(containerState, line);
 
     // Top-level horizontal rule -> native Card 2.0 hr (avoid leading/duplicate hr).
-    // `---` directly under a paragraph is a setext heading underline, not an hr.
+    // `---` directly under a paragraph is a setext heading underline, not an hr; a rule
+    // inside a list item or blockquote container is likewise not a top-level hr.
     const previousLine = mdBuffer.length > 0 ? mdBuffer[mdBuffer.length - 1]! : "";
     const setextUnderline = SETEXT_UNDERLINE_RE.test(line) && isTopLevelParagraphLine(previousLine);
-    if (!indentedCode && !setextUnderline && HR_LINE_RE.test(line)) {
+    if (
+      !indentedCode &&
+      !containerContext.inList &&
+      !containerContext.inBlockquote &&
+      !setextUnderline &&
+      HR_LINE_RE.test(line)
+    ) {
       flushMd();
       if (elements.length > 0 && elements[elements.length - 1]!.tag !== "hr") {
         elements.push(hrElement());
