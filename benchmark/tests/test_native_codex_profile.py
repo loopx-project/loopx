@@ -19,7 +19,7 @@ from loopx.capabilities.benchmark_toolkit.native_codex_profile import (
 )
 
 
-def _fake_profile(tmp_path: Path, *, bind_cli: bool = True) -> NativeCodexProfile:
+def _fake_profile(tmp_path: Path, *, bind_cli: bool = True, padding: int = 0) -> NativeCodexProfile:
     root = tmp_path / "profile"
     cli = root / "bin" / "loopx"
     cli.parent.mkdir(parents=True)
@@ -33,7 +33,7 @@ def _fake_profile(tmp_path: Path, *, bind_cli: bool = True) -> NativeCodexProfil
         "import json\n"
         "import sys\n"
         "cli = sys.argv[sys.argv.index('--cli-bin') + 1]\n"
-        f"task_body = {task_body}\n"
+        f"task_body = {task_body} + 'x' * {padding}\n"
         "print(json.dumps({\n"
         "    'ok': True,\n"
         "    'runtime_profile': 'codex_app_ssh_goal',\n"
@@ -154,6 +154,33 @@ def test_installed_cli_renders_and_rebinds_the_real_goal_prompt(tmp_path: Path) 
     assert receipt["installed_cli_bound"] is True
     assert receipt["runtime_registry_bound"] is True
     assert str(tmp_path) not in rendered
+
+
+@pytest.mark.parametrize("excess", [0, 1])
+def test_rebound_goal_enforces_final_host_limit(tmp_path: Path, excess: int) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    registry = project / ".loopx/runtime/registry.global.json"
+    # The installed CLI measured the legacy token. The host sees the longer
+    # explicit registry instead, even when the original receipt was in budget.
+    cli = tmp_path / "profile/bin/loopx"
+    bound = f'Use {cli} with "{registry.resolve()}".'
+    padding = 4000 + excess - len(bound)
+    assert padding > 0
+    profile = _fake_profile(tmp_path, padding=padding)
+
+    def render() -> NativeCodexGoalPrompt:
+        return render_native_codex_goal_prompt(
+            profile, project_root=project, goal_id="goal-1", agent_id="agent-1",
+            runtime_registry_path=registry, base_env={"PATH": "/usr/bin:/bin"},
+        )
+
+    if excess:
+        with pytest.raises(NativeCodexProfileError, match="goal_prompt_host_budget_exceeded") as error:
+            render()
+        assert str(tmp_path) not in str(error.value)
+    else:
+        assert render().task_body == bound + "x" * padding
 
 
 def test_goal_prompt_fails_when_output_does_not_bind_installed_cli(
