@@ -8,7 +8,7 @@ import {
   FEISHU_CARD_MAX_BYTES, LARK_FORBIDDEN_CREDENTIAL_FLAGS, LARK_IDENTITY_SUCCESS_TTL_MS, LarkCliTransport, LarkEventConsumeSupervisor, LarkInteractiveCardTracker,
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
   cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
-  exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
+  exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
@@ -16,6 +16,37 @@ import {
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
+
+test("reply receipts distinguish missing parents, conflicts and recalled bodies in either view", () => {
+  const observed = {
+    chatId: "oc_chat", messageId: "om_reply", threadId: "omt_topic", rootId: "om_root",
+    position: "1", parents: ["om_source"],
+  };
+  const message = {
+    chat_id: "oc_chat", message_id: "om_reply", sender: { sender_type: "app" },
+    msg_type: "post", body: { content: larkMarkdownPostContent("Draft") },
+  };
+  const receipt: Parameters<typeof verifyLarkReplyReadback>[0] = {
+    message, markdown: true, text: "Final", previousText: "Draft", editing: true,
+    attachmentKeys: [], attachmentNames: [], imageKeys: [], verifiedBotAliases: null,
+    route: { mode: "source_thread", chatId: "oc_chat", sourceId: "om_source", source: { root_id: "om_root" }, observed },
+  };
+  const read = (row: typeof receipt.route.observed) => verifyLarkReplyReadback({
+    ...receipt, route: { ...receipt.route, observed: row },
+  }).placement;
+  assert.deepEqual(verifyLarkReplyReadback(receipt), { placement: true, matches: false, previous: true });
+  assert.equal(read(null), null);
+  assert.equal(read({ ...observed, parents: [] }), null);
+  assert.equal(read({ ...observed, parents: ["om_source", "om_other"] }), false);
+  assert.equal(read({ ...observed, deleted: true }), false);
+  assert.equal(read({ ...observed, deleted: "false" }), null);
+  for (const markdown of [true, false]) {
+    const body = { content: markdown ? larkMarkdownPostContent("Final") : JSON.stringify({ text: "Final" }) };
+    const recalled = { ...message, msg_type: markdown ? "post" : "text", body, deleted: true };
+    assert.deepEqual(verifyLarkReplyReadback({ ...receipt, editing: false, markdown, message: recalled }),
+      { placement: false, matches: true, previous: false });
+  }
+});
 
 test("Steward verifies opaque buttons strictly and recalled messages cannot prove delivery", () => {
   const title = { tag: "plain_text", content: "🚀" };

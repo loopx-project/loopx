@@ -11,10 +11,11 @@ from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
 from time import monotonic, time
-from typing import Any
+from typing import Any, NamedTuple
 
 from ...file_lock import exclusive_file_lock
 from ..external_connector_runtime import external_event_ref
+from ..ts_runtime import invoke_ts_module_export
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _captured_events_for_ids,
@@ -33,7 +34,6 @@ from .joined_chat_speak_policy import (
 from .ts_bridge import (
     lark_markdown_post_content,
     lark_markdown_preview_matches,
-    lark_markdown_readback_matches,
 )
 
 from .outbound import (
@@ -43,7 +43,6 @@ from .outbound import (
     expected_lark_mention_identities,
     lark_member_identities,
     lark_provider_preview_matches_outbound,
-    lark_readback_matches_outbound,
     normalize_lark_outbound_text,
     prepare_lark_reply,
     validate_lark_text_request_size,
@@ -488,10 +487,7 @@ def _verified_sender_and_source(
 
 def _readback_publisher_matches(message: Mapping[str, Any], publisher: Mapping[str, object]) -> bool | None:
     sender = message.get("sender")
-    deleted = message.get("deleted", False)
-    if deleted is True:
-        return False
-    if deleted is not False or not publisher.get("app_id") or not isinstance(sender, Mapping):
+    if not publisher.get("app_id") or not isinstance(sender, Mapping):
         return None
     if sender.get("sender_type") != "app":
         return False if sender.get("sender_type") == "user" else None
@@ -552,24 +548,6 @@ def _result(
     return packet
 
 
-def _private_root_readback_matches(message: Mapping[str, Any], chat_id: str) -> bool | None:
-    """A new result must be visible in its authorized main chat."""
-    if not message.get("chat_id"):
-        return None
-    parents = reply_parent_observations(message)
-    if message.get("chat_id") != chat_id or parents or message.get("root_id") not in (None, "", message.get("message_id")):
-        return False
-    if parents is None:
-        return None
-    raw_pos = message.get("thread_message_position")
-    position = "" if raw_pos is None else str(raw_pos).strip()
-    if position == "-1":
-        return True
-    if re.fullmatch(r"[0-9]+", position):
-        return False
-    return None if position or message.get("thread_id") not in (None, "") else True
-
-
 def _captured_source_event(config: Mapping[str, Any], source_message_id: str) -> Mapping[str, Any] | None:
     inbox = config.get("inbox_path")
     if not source_message_id or not isinstance(inbox, Path):
@@ -597,91 +575,46 @@ def _read_placement_message(
     return original if isinstance(original, Mapping) and original.get("message_id") == locator else None
 
 
-def _source_thread_readback_matches(
-    message: Mapping[str, Any],
-    *,
-    chat_id: str,
-    source_message_id: str,
-    source_event: Mapping[str, Any] | None,
-) -> bool | None:
-    source = source_event or {}
-    expected_thread = source.get("thread_id")
-    expected_root = source.get("root_id")
-    if not expected_root and not expected_thread and not source.get("parent_id"):
-        # A reply can promote a top-level source into a thread.
-        expected_root = source_message_id
-    if (not source_message_id or message.get("chat_id") != chat_id
-            or message.get("message_id") in (source_message_id, expected_root)
-            or (expected_root and message.get("root_id") not in (None, "", expected_root))):
-        return False
-    if expected_thread and message.get("thread_id") not in (None, "", expected_thread):
-        return False
-    raw_position = message.get("thread_message_position")
-    position = "" if raw_position is None else str(raw_position).strip()
-    if position == "-1":
-        return False
-    parents = reply_parent_observations(message)
-    if parents and any(parent != source_message_id for parent in parents):
-        return False
-    if not parents or (position and re.fullmatch(r"[0-9]{1,12}", position) is None):
-        return None
-    if not expected_root and (not expected_thread or message.get("thread_id") != expected_thread):
-        return None
-    return True
+class _ReplyReadback(NamedTuple):
+    placement: bool | None
+    matches: bool
+    previous: bool
 
 
-def _verify_explicit_placement_readback(
-    message: Mapping[str, Any] | None,
-    *,
-    chat_id: str,
-    reply_placement: str | None,
-    source_message_id: str,
-    source_event: Mapping[str, Any] | None,
-) -> bool | None:
-    if message is None or not message.get("chat_id"):
-        return None
-    if reply_placement is None:
-        if message.get("chat_id") != chat_id:
-            return False
-        parents = reply_parent_observations(message)
-        if parents is None:
-            return None
-        return not any(parent != source_message_id for parent in parents)
-    if reply_placement == "chat_root":
-        locator = message.get("message_id")
-        if not isinstance(locator, str) or not MESSAGE_ID_PATTERN.fullmatch(locator):
-            return None
-        source = source_event or {}
-        if locator in (source_message_id, source.get("root_id"), source.get("parent_id")):
-            return False
-        return _private_root_readback_matches(message, chat_id)
-    if reply_placement == "source_thread":
-        return _source_thread_readback_matches(
-            message,
-            chat_id=chat_id,
-            source_message_id=source_message_id,
-            source_event=source_event,
-        )
-    return False
-
-
-def _explicit_placement_readback_matches(
-    message: Mapping[str, Any],
-    *,
-    chat_id: str,
-    reply_placement: str | None,
-    source_message_id: str,
-    source_event: Mapping[str, Any] | None,
-) -> bool:
-    return bool(
-        _verify_explicit_placement_readback(
-            message,
-            chat_id=chat_id,
-            reply_placement=reply_placement,
-            source_message_id=source_message_id,
-            source_event=source_event,
-        )
-    )
+def _reply_readback(
+    *, message: Mapping[str, Any], placement_message: Mapping[str, Any] | None,
+    chat_id: str, reply_placement: str | None, source_message_id: str,
+    source_event: Mapping[str, Any] | None, text: str, markdown: bool,
+    attachment_keys: tuple[str, ...] = (), attachment_names: tuple[str, ...] = (),
+    image_keys: tuple[str, ...] = (), bot_aliases: Mapping[str, str] | None = None,
+    editing: bool = False, previous_text: str | None = None,
+) -> _ReplyReadback:
+    # Keep ID parsing with the other transport observations. Never copy the
+    # source body, thread history or a second provider body into the request.
+    observed = None
+    if placement_message is not None:
+        row = placement_message
+        locator = row.get("message_id")
+        position = row.get("thread_message_position")
+        observed = {
+            "messageId": locator if isinstance(locator, str) and MESSAGE_ID_PATTERN.fullmatch(locator) else None,
+            "chatId": row.get("chat_id"), "threadId": row.get("thread_id"), "rootId": row.get("root_id"),
+            "parents": reply_parent_observations(row), "deleted": row.get("deleted", False),
+            "position": "" if position is None else str(position).strip(),
+        }
+    result = invoke_ts_module_export("packages/loopx-lark/src/markdown-post.ts", "verifyLarkReplyReadback", {
+        "route": {
+            "mode": reply_placement, "chatId": chat_id, "sourceId": source_message_id, "observed": observed,
+            "source": {key: (source_event or {}).get(key) for key in ("root_id", "thread_id", "parent_id")},
+        },
+        "message": {key: message[key] for key in (
+            "message_id", "chat_id", "msg_type", "message_type", "body", "content", "mentions", "sender", "deleted",
+        ) if key in message},
+        "text": text, "markdown": markdown, "editing": editing,
+        "previousText": previous_text, "attachmentKeys": attachment_keys, "attachmentNames": attachment_names,
+        "imageKeys": image_keys, "verifiedBotAliases": dict(bot_aliases or {}),
+    })
+    return _ReplyReadback(result["placement"], result["matches"], result["previous"])
 
 
 def _deliver_lark_inbox_outbound(
@@ -1138,32 +1071,19 @@ def _deliver_lark_inbox_outbound(
     )
     readback_payload = _json_object(readback.get("stdout"))
     readback_message = _message(readback_payload, reply_message_id)
-    placement_ok = (
-        _verify_explicit_placement_readback(
-            _read_placement_message(readback_message, reply_placement, runner, base),
-            chat_id=chat_id,
-            reply_placement=reply_placement,
-            source_message_id=source_message_id,
-            source_event=source_event,
+    verified = False
+    if readback.get("returncode") == 0 and readback_message is not None:
+        proof = _reply_readback(
+            message=readback_message, placement_message=_read_placement_message(readback_message, reply_placement, runner, base),
+            chat_id=chat_id, reply_placement=reply_placement, source_message_id=source_message_id,
+            source_event=source_event, text=reply_text, markdown=markdown, attachment_keys=attachment_keys,
+            attachment_names=attachment_names, image_keys=image_keys, bot_aliases=bot_aliases,
         )
-        if readback.get("returncode") == 0 and readback_message is not None
-        else False
-    )
-    verified = bool(
-        readback.get("returncode") == 0
-        and readback_message is not None
-        and placement_ok is True
-        and (publisher_attempt_recorder is None or _readback_publisher_matches(readback_message, original_publisher) is True)
-        and (lark_markdown_readback_matches(text=reply_text, message=readback_message, attachment_keys=attachment_keys,
-                                          attachment_names=attachment_names, image_keys=image_keys)
-             if markdown else lark_readback_matches_outbound(
-            outbound_text=reply_text,
-            message=readback_message,
-            # mget may report a bot's app_id instead of its member_id. Only
-            # accept an unambiguous mapping verified for the mention's declared kind.
-            verified_bot_aliases=bot_aliases or {},
-        ))
-    )
+        verified = (
+            proof.placement is True and proof.matches is True
+            and (publisher_attempt_recorder is None
+                 or _readback_publisher_matches(readback_message, original_publisher) is True)
+        )
     receipt_persisted: bool | None = None
     receipt_persist_error: str | None = None
     if (
@@ -1511,41 +1431,23 @@ def verify_lark_inbox_reply(
             "reply_verified": False,
             "blocker": "provider_message_missing",
         }
-    verified = (
-        lark_markdown_readback_matches(text=reply_text, message=message, attachment_keys=attachment_keys,
-                                      attachment_names=attachment_names, image_keys=image_keys)
-        if markdown
-        else lark_readback_matches_outbound(
-            outbound_text=reply_text,
-            message=message,
-            verified_bot_aliases=bot_aliases or {},
-        )
-    )
-    if not verified:
-        return {
-            "ok": False,
-            "verification_performed": True,
-            "reply_verified": False,
-            "blocker": "provider_delivery_mismatch",
-        }
     source_message_id = str(message_id or "").strip()
     source_event = _captured_source_event(config, source_message_id) if source_message_id else None
-    placement_ok = _verify_explicit_placement_readback(
-        _read_placement_message(message, reply_placement, runner, base),
-        chat_id=chat_id,
-        reply_placement=reply_placement,
-        source_message_id=source_message_id,
-        source_event=source_event,
+    proof = _reply_readback(
+        message=message, placement_message=_read_placement_message(message, reply_placement, runner, base),
+        chat_id=chat_id, reply_placement=reply_placement, source_message_id=source_message_id,
+        source_event=source_event, text=reply_text, markdown=markdown, attachment_keys=attachment_keys,
+        attachment_names=attachment_names, image_keys=image_keys, bot_aliases=bot_aliases,
     )
     publisher_ok = True if original_publisher is None else _readback_publisher_matches(message, original_publisher)
-    if placement_ok is False or publisher_ok is False:
+    if proof.matches is not True or proof.placement is False or publisher_ok is False:
         return {
             "ok": False,
             "verification_performed": True,
             "reply_verified": False,
             "blocker": "provider_delivery_mismatch",
         }
-    if placement_ok is None or publisher_ok is None:
+    if proof.placement is not True or publisher_ok is not True:
         return {
             "ok": False,
             "verification_performed": False,
@@ -1688,33 +1590,35 @@ def update_lark_inbox_reply(
         return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}
     ref = str(attempt["message_ref"])
     read_args = [*base, "im", "+messages-mget", "--message-ids", ref, "--as", "bot", "--no-reactions", "--format", "json"]
-    readback = _call(runner, read_args)
-    message = _message(_json_object(readback.get("stdout")), ref)
-    if readback.get("returncode") != 0 or message is None:
-        return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}
     source_message_id = str(message_id or "").strip()
     source_event = _captured_source_event(config, source_message_id) if reply_placement is not None else None
-    if message.get("chat_id") != chat_id:
-        return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_intent_conflict"}
-    placement_ok = _verify_explicit_placement_readback(
-        _read_placement_message(message, reply_placement, runner, base),
-        chat_id=chat_id,
-        reply_placement=reply_placement,
-        source_message_id=source_message_id,
-        source_event=source_event,
-    )
-    if placement_ok is None:
-        return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}
-    if (placement_ok is not True
-            or not isinstance(message.get("sender"), Mapping)
-            or message["sender"].get("sender_type") != "app"):
-        return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_intent_conflict"}
+
+    def read_current(*, previous: str | None = None) -> _ReplyReadback:
+        readback = _call(runner, read_args)
+        message = _message(_json_object(readback.get("stdout")), ref)
+        if readback.get("returncode") != 0 or message is None:
+            return _ReplyReadback(None, False, False)
+        return _reply_readback(
+            message=message, placement_message=_read_placement_message(message, reply_placement, runner, base),
+            chat_id=chat_id, reply_placement=reply_placement, source_message_id=source_message_id,
+            source_event=source_event, text=text, markdown=True, editing=True, previous_text=previous,
+        )
+
+    def invalid_target(proof: _ReplyReadback) -> dict[str, Any] | None:
+        if proof.placement is True:
+            return None
+        blocker = "provider_verification_unavailable" if proof.placement is None else "provider_delivery_intent_conflict"
+        return {"ok": False, "reply_verified": False, "blocker": blocker}
+
+    proof = read_current(previous=previous_text if require_previous_text_match else None)
+    if error := invalid_target(proof):
+        return error
     receipt = str(desired["idempotency_key"])
     updated_attempt = {**attempt, "provider_receipt": receipt,
                        "intent_digest": _intent_digest(profile, chat_id, receipt)}
     edit_limit_reached = False
-    if not lark_markdown_readback_matches(text=text, message=message):
-        if require_previous_text_match and not lark_markdown_readback_matches(text=previous_text, message=message):
+    if proof.matches is not True:
+        if require_previous_text_match and proof.previous is not True:
             return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_mismatch"}
         edit_args = [*base, "im", "+messages-edit", "--message-id", ref,
                      "--msg-type", "post", "--content", content, "--as", "bot", "--format", "json"]
@@ -1732,17 +1636,16 @@ def update_lark_inbox_reply(
             and error.get("type") == "api" and error.get("code") == 230072
             for channel in ("stdout", "stderr")
         )
-        # An error or timeout may follow an applied edit. Readback, not the
-        # command return code, decides whether this exact body reached Lark.
-        readback = _call(runner, read_args)
-        message = _message(_json_object(readback.get("stdout")), ref)
+    # The provider may have applied an edit before losing the acknowledgement.
+    # Keep the attempt even when a fresh read cannot prove the same live target.
     delivery_attempt_recorder(updated_attempt)
-    if readback.get("returncode") != 0 or message is None:
-        return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}
-    if not lark_markdown_readback_matches(text=text, message=message):
-        if edit_limit_reached:
-            return {"ok": False, "reply_verified": False, "blocker": "provider_update_edit_limit"}
-        return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_mismatch"}
+    if proof.matches is not True:
+        proof = read_current()
+        if error := invalid_target(proof):
+            return error
+        if proof.matches is not True:
+            blocker = "provider_update_edit_limit" if edit_limit_reached else "provider_delivery_mismatch"
+            return {"ok": False, "reply_verified": False, "blocker": blocker}
     return _verified_reply_result(project=project, config_path=config_path, message_id=message_id,
                                   runner=runner, finalize_reactions=finalize_reactions)
 

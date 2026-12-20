@@ -36,6 +36,28 @@ def test_historical_raw_markdown_text_receipt_still_recovers_without_resending(t
     assert not any("+messages-send" in call or "+messages-reply" in call for call in recovery.calls)
 
 
+def test_recalled_reply_with_matching_text_cannot_confirm_send_or_recovery(tmp_path):
+    config, _, project = _fixture(tmp_path, lifecycle=False)
+    provider = ReplyRunner(readback_text="Matching reply")
+    attempts = []
+
+    def recalled(args):
+        result = provider(args)
+        if "+messages-mget" in args:
+            payload = json.loads(result["stdout"])
+            payload["items"][0]["deleted"] = True
+            result["stdout"] = json.dumps(payload)
+        return result
+
+    request = dict(project=project, config_path=config, message_id="om_reaction_fixture", text="Matching reply")
+    first = reply_lark_event_inbox(**request, execute=True, runner=recalled, delivery_attempt_recorder=attempts.append)
+    assert first["status"] == "sent_unverified"
+    retry = verify_lark_inbox_reply(**request, attempt=attempts[0], runner=recalled)
+    assert not retry["reply_verified"] and retry["blocker"] == "provider_delivery_mismatch"
+    assert verify_lark_inbox_reply(**request, attempt=attempts[0], runner=provider)["reply_verified"]
+    assert sum(("+messages-reply" in a or "+messages-send" in a) and "--dry-run" not in a for a in provider.calls) == 1
+
+
 def test_rich_parts_recheck_native_source_authority_instead_of_using_legacy_membership(tmp_path):
     config, _, project = _fixture(tmp_path, lifecycle=False)
     text = "**完整内容**\n" * 2000

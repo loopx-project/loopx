@@ -625,11 +625,13 @@ def test_auto_forked_source_thread_recovers_using_original_message_readback(  # 
 
 
 def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_thread_shapes():
-    from loopx.extensions.lark.inbox_reply import (
-        _explicit_placement_readback_matches,
-        _private_root_readback_matches,
-        _verify_explicit_placement_readback,
-    )
+    from loopx.extensions.lark.inbox_reply import _reply_readback
+
+    def placement(message, chat_id, reply_placement="chat_root", source_message_id="om_other", source_event=None):
+        return _reply_readback(
+            message=message, placement_message=message, text="", markdown=True, chat_id=chat_id,
+            reply_placement=reply_placement, source_message_id=source_message_id, source_event=source_event,
+        ).placement
 
     chat_id = "oc_test_chat"
     src_id = "om_source_root"
@@ -638,27 +640,27 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
 
     # chat_root accepts unthreaded root and a root message promoted to thread_message_position="-1",
     # A child position is a conflict and an omitted position leaves the placement unknown.
-    assert _private_root_readback_matches({"chat_id": chat_id, "message_id": "om_top"}, chat_id) is True
-    assert _private_root_readback_matches(
+    assert placement({"chat_id": chat_id, "message_id": "om_top"}, chat_id) is True
+    assert placement(
         {"chat_id": chat_id, "message_id": src_id, "thread_id": thread_id, "thread_message_position": "-1"},
         chat_id,
     ) is True
-    assert _private_root_readback_matches(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_child", "thread_id": thread_id, "thread_message_position": "0"},
         chat_id,
     ) is False
-    assert _private_root_readback_matches(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_child", "thread_id": thread_id},
         chat_id,
     ) is None
 
     # source_thread fails closed on top-level chat_root leak (no thread_id), root self-reference,
     # non-numeric position, foreign thread_id, and explicit parent_id/root_id mismatch.
-    assert _explicit_placement_readback_matches(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_leaked_root"},
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
-    ) is False
-    assert _explicit_placement_readback_matches(
+    ) is None
+    assert placement(
         {
             "chat_id": chat_id, "message_id": src_id, "thread_id": thread_id,
             "thread_message_position": "-1",
@@ -666,15 +668,15 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
         },
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
     ) is False
-    assert _explicit_placement_readback_matches(
+    assert placement(
         {
             "chat_id": chat_id, "message_id": "om_reply", "thread_id": thread_id,
             "thread_message_position": "bad-pos",
             "thread_replies": [{"chat_id": chat_id, "message_id": src_id, "thread_id": thread_id}],
         },
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
-    ) is False
-    assert _explicit_placement_readback_matches(
+    ) is None
+    assert placement(
         {
             "chat_id": chat_id, "message_id": "om_reply", "thread_id": "omt_wrong",
             "thread_message_position": "0",
@@ -684,7 +686,7 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
         source_event={"root_id": src_id, "thread_id": thread_id},
     ) is False
     # Explicit root_id/parent_id mismatch must never fall through even when thread_replies has a matching thread_id.
-    assert _explicit_placement_readback_matches(
+    assert placement(
         {
             "chat_id": chat_id, "message_id": "om_reply", "parent_id": other_root, "root_id": other_root,
             "thread_id": thread_id, "thread_message_position": "0",
@@ -693,13 +695,13 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
     ) is False
     # Thread and root membership do not identify the direct parent.
-    assert _verify_explicit_placement_readback(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_reply", "root_id": src_id, "thread_id": thread_id},
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id,
         source_event={"root_id": src_id, "thread_id": thread_id},
     ) is None
 
-    assert _verify_explicit_placement_readback(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_reply", "root_id": src_id, "thread_id": thread_id, "parent_id": src_id},
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
     ) is True
