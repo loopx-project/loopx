@@ -6,9 +6,9 @@ import threading
 
 import pytest
 
-from loopx.chat_actions import ChatActionService
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.todos import add_goal_todo, update_goal_todo
 from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
