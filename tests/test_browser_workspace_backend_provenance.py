@@ -85,10 +85,11 @@ def test_installed_profile_missing_package_cannot_borrow_checkout(bare_python: P
     ("attention-notifications-live", "attentionNotificationsLiveScenario"),
     ("goal-workspace-create", "goalWorkspaceCreateScenario"),
     ("conversation-image-request", "conversationImageRequestScenario"),
+    ("goal-outcome-recovery", None),
 ])
 @pytest.mark.parametrize("installed", [False, True])
 def test_live_scenario_backend_package_origin(
-    bare_python: Path, tmp_path: Path, scenario: str, export: str, installed: bool,
+    bare_python: Path, tmp_path: Path, scenario: str, export: str | None, installed: bool,
 ) -> None:
     # Exercise each actual caller's command and environment. Substitute only
     # the backend body with an import probe, avoiding servers and model hosts.
@@ -102,7 +103,8 @@ const backend = ['first-goal-home-live', 'goal-draft-live'].includes(process.arg
   ? 'fresh-install' : process.argv[1] === 'runtime-readiness-live'
     ? 'runtime-readiness' : 'goal-workspace-todo';
 const script = resolve('examples/personal-workspace-browser', process.argv[1] === 'conversation-image-request'
-  ? 'confirmed-operation-fixtures.py' : `${backend}-backend.py`);
+  ? 'confirmed-operation-fixtures.py' : process.argv[1] === 'goal-outcome-recovery'
+    ? 'goal-outcome-backend.py' : `${backend}-backend.py`);
 const probe = process.argv[3];
 const stop = new Error('captured backend');
 let observed;
@@ -115,15 +117,17 @@ cp.spawn = (command, args, options) => {
 };
 cp.execFileSync = cp.spawn;
 syncBuiltinESMExports();
-const module = await import(`./examples/personal-workspace-browser/${process.argv[1]}.mjs`);
-try {await module[process.argv[2]].run({});} catch (error) {if (error !== stop) throw error;}
+try {
+  const module = await import(`./examples/personal-workspace-browser/${process.argv[1]}.mjs`);
+  if (process.argv[2]) await module[process.argv[2]].run({});
+} catch (error) {if (error !== stop) throw error;}
 if (!observed) throw new Error('No backend was launched');
 console.log(JSON.stringify({status:observed.status, stdout:observed.stdout, stderr:observed.stderr}));
 """
     env = environment(bare_python, tmp_path, installed=installed)
     env["PYTHONPATH"] = str(ROOT)
     result = subprocess.run(
-        [NODE, "--input-type=module", "-e", runner, scenario, export, str(probe)],
+        [NODE, "--input-type=module", "-e", runner, scenario, export or "", str(probe)],
         cwd=ROOT, env=env, capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, result.stderr
@@ -296,3 +300,49 @@ console.log(JSON.stringify({status:response.status, body, goal_ids:owner.goal_id
     assert observed["body"]["history_reads"] == 0
     assert list(observed["body"]["fixtures"]) == observed["goal_ids"]
     assert observed["closed"] is True
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_blocked_backend_and_nested_cli_keep_the_same_package(bare_python: Path, tmp_path: Path, installed: bool) -> None:
+    # Probe the actual parent and nested command plans, not the server body.
+    # An installed package stub makes a checkout fallback observable in the child.
+    probe = subprocess.run([str(bare_python), "-I", "-c",
+        "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        check=True, capture_output=True, text=True)
+    package = Path(probe.stdout.strip()) / "loopx"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    runner = """
+import cp from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+const stop = new Error('captured backend');
+let observed;
+cp.spawn = (command, args, options) => {
+  const selected = [...args];
+  const index = selected.indexOf('-c') + 1;
+  selected[index] = selected[index].split('import json, os, runpy, signal, subprocess, sys')[0] + `
+import json, subprocess
+nested = json.loads(sys.argv[3])
+nested[nested.index('-c') + 1] = nested[nested.index('-c') + 1].replace('from loopx.entrypoint import main; main()', 'print(loopx.__file__)')
+child = subprocess.run(nested, capture_output=True, text=True)
+assert child.returncode == 0, child.stderr
+print(json.dumps({'parent':loopx.__file__, 'child':child.stdout.strip()}))
+`;
+  observed = cp.spawnSync(command, selected, {...options, stdio:'pipe', encoding:'utf8', timeout:10000});
+  throw stop;
+};
+syncBuiltinESMExports();
+const {blockedReasonReadbackScenario} = await import('./examples/personal-workspace-browser/blocked-reason-readback.mjs');
+try {await blockedReasonReadbackScenario.run({});} catch (error) {if (error !== stop) throw error;}
+if (!observed || observed.status !== 0) throw new Error(observed?.stderr ?? 'Backend not launched');
+process.stdout.write(observed.stdout);
+"""
+    env = environment(bare_python, tmp_path, installed=installed)
+    env["PYTHONPATH"] = str(ROOT)
+    result = subprocess.run([NODE, "--input-type=module", "-e", runner], cwd=ROOT,
+        env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(result.stdout)
+    expected = (package if installed else ROOT / "loopx") / "__init__.py"
+    assert Path(observed["parent"]).resolve() == expected.resolve()
+    assert Path(observed["child"]).resolve() == expected.resolve()
