@@ -17,6 +17,8 @@ const {
   detectStewardHostContainer,
   openManagerSession,
   readManagerSessionSnapshot,
+  readManagerCapabilities,
+  restoreTrustedOwnerProfile,
   refreshManagerTail,
   selectUnconfiguredStewardAutoRecovery,
   switchManagerAgent,
@@ -147,6 +149,29 @@ test('a pending turn submission holds synchronous ownership and late acceptance 
   }
 });
 
+test('a selected or unverified original steward cannot enter local Agent recovery or change the machine profile', async t => {
+  let selection: unknown;
+  const otherCalls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/app-steward')) return json(selection);
+    otherCalls.push(path);
+    return json({ ok: true, manager: { runtime: { runtime_profile: 'restricted' } } });
+  });
+  const local = { ok: true, binding_id: null, session_id: null };
+  selection = local;
+  const stale = await readManagerCapabilities('test');
+  assert.ok(stale);
+  otherCalls.length = 0;
+  for (selection of [{ ok: true, binding_id: 'private', session_id: 'original' },
+    { ...local, session_id: 'original' }, { ...local, binding_id: 'private' }, { ok: true }, { ...local, ok: false }]) {
+    assert.equal(await readManagerCapabilities('test'), null);
+    await assert.rejects(restoreTrustedOwnerProfile('test'), ManagerError);
+    await assert.rejects(switchManagerAgent('test', 'claude-code', { ...stale, runtimeProfile: 'trusted_owner' }), ManagerError);
+    assert.deepEqual(otherCalls, []);
+  }
+});
+
 test('when the steward default endpoint is missing, the failure view offers available agents and switches on click', async () => {
   const originalFetch = globalThis.fetch;
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
@@ -157,6 +182,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
   const configCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     if (path.endsWith('/api/chat/sessions')) {
       sessionBodies.push(body);
@@ -233,6 +259,7 @@ test('when an alternate steward session fails to open, the restricted manager_ru
   const rollbacks: Array<Record<string, unknown>> = [];
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     if (path.endsWith('/api/chat/sessions')) {
       const agent = typeof body.agent_id === 'string' ? body.agent_id : 'codex';
@@ -302,6 +329,7 @@ test('when apply encounters a transport failure without a transaction receipt, s
   let applyCalls = 0;
   globalThis.fetch = async (input) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/capabilities')) {
       return json({
         ok: true,
@@ -359,6 +387,7 @@ test('when prior profile was restricted and fallback session fails, concurrent t
   let applyCalls = 0;
   globalThis.fetch = async (input) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       // While session open is in flight, user concurrently saved trusted_owner in Settings:
       runtimeProfile = 'trusted_owner';
@@ -401,6 +430,7 @@ test('when fallback session fails but configuration was updated concurrently, ro
   let rollbackExecuteCalls = 0;
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     if (path.endsWith('/api/chat/machine-configuration/preview')) {
       return json({ ok: true, plan_revision: 'sha256:plan-restrict' });
@@ -455,6 +485,7 @@ test('when apply receives 409 conflict because Settings updated concurrently, sw
   let applyCalls = 0;
   globalThis.fetch = async (input) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/capabilities')) {
       return json({
         ok: true,
@@ -1618,6 +1649,7 @@ test('StewardConversation auto-recovers unconfigured missing Codex to ready Anti
   const openContainers: Array<string | null> = [];
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       openBodies.push(body);
@@ -1688,6 +1720,7 @@ test('StewardConversation never silently overrides an explicitly configured miss
   let openCalls = 0;
   globalThis.fetch = async (input) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       openCalls++;
       return new Response(JSON.stringify({
@@ -1748,6 +1781,7 @@ test('StewardConversation deferred open sends the first prompt once after auto-r
   let streamCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       if (!body.agent_id) {
@@ -1829,6 +1863,7 @@ test('StewardConversation deferred open preserves prompt in draft when auto-reco
   let streamCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       if (!body.agent_id) {

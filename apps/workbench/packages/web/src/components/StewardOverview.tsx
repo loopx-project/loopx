@@ -6,6 +6,7 @@ import {
   fetchLarkBridgeSnapshot,
   isBridgeListenerLive,
   isStandardStewardMonitor,
+  resolveAppSteward,
   resolveBoundStewardGoalId,
   summarizeStewardMonitorSchedule,
   type LarkBridgeSnapshot,
@@ -200,9 +201,10 @@ export function StewardOverview({
   const cannotJoin = !defaultAgent && [...needs, ...active].some(goal => !goalConversation(goal.goalId, threads));
   const canOpenBoard = !failure && hasGoalConversations(goals, threads);
   const attachableGoals = goals.filter(g => !g.activationState || g.activationState === 'active');
+  const localGoalId = hasParentBridge || shouldFetchLocalBridge ? resolveBoundStewardGoalId(bridgeSnap) : undefined;
   const stewardMonitorGoal = hasParentMonitorGoal
     ? parentStewardMonitorGoal
-    : (localBridgePending ? null : resolveStewardMonitorGoal(goals, resolveBoundStewardGoalId(bridgeSnap)));
+    : (localBridgePending ? null : resolveStewardMonitorGoal(goals, localGoalId));
 
   const row = (goal: LoopxGoal, waiting = false) => {
     const inlineExpanded = !onOpenGoalDetail && expandedGoalId === goal.goalId;
@@ -880,9 +882,7 @@ function StewardBridgeStrip({
 }) {
   const total = snap.connections.length;
   const live = snap.connections.filter(c => isBridgeListenerLive(c.listenerStatus)).length;
-  const stewardConn = snap.connections.find(c => c.bindingId === snap.appStewardBindingId)
-    ?? snap.connections.find(c => c.contextKind === 'steward')
-    ?? null;
+  const stewardConn = resolveAppSteward(snap);
   const steward = stewardConn?.managedSteward;
   const nextDueAt = steward ? summarizeStewardMonitorSchedule(steward).nextDueAt : null;
   const ownerAttn = stewardConn?.ownerAttention ?? null;

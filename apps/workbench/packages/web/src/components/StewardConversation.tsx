@@ -450,16 +450,12 @@ export function StewardConversation({
       setError(t('loopx.goalSteward.unavailable'));
       return null;
     }
+    setCapabilities(null);
     setError(managerErrorText(cause, null));
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
       ? parseUnavailableEndpoint(cause)?.agentId ?? null
       : null;
-    let caps: ManagerCapabilities | null = null;
-    try {
-      caps = await readManagerCapabilities(token, failedAgent, signal);
-    } catch {
-      return null;
-    }
+    const caps = await readManagerCapabilities(token, failedAgent, signal);
     if (signal?.aborted || !caps) return null;
     const autoTarget = !autoRecoveredRef.current
       ? selectUnconfiguredStewardAutoRecovery(cause, caps, selectedAgentRef.current)
@@ -467,7 +463,6 @@ export function StewardConversation({
     if (autoTarget) {
       autoRecoveredRef.current = true;
       setError(null);
-      setCapabilities(null);
       try {
         const opened = await openManagerSession(token, signal, autoTarget.agentId);
         if (signal?.aborted) return null;
@@ -1130,7 +1125,7 @@ export function StewardConversation({
             setSwitchingAgent('restore-profile');
             restoreTrustedOwnerProfile(token)
               .then(() => readManagerCapabilities(token, null))
-              .then(caps => { if (caps) setCapabilities(caps); })
+              .then(setCapabilities)
               .catch(cause => recordOpenFailure(cause))
               .finally(() => setSwitchingAgent(null));
           }}>{t('loopx.stewardRestoreTrustedOwner')}</button>
