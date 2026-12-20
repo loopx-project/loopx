@@ -1460,6 +1460,55 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"
 
 
+def test_verify_tree_shared_ledger_preserves_each_active_mirror(tmp_path: Path) -> None:
+    script = """
+      import assert from "node:assert/strict";
+      import { writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import { evaluateVerifyTreeDrift, LOOPX_VERIFY_TREE_PACK } from "./loopx/control_plane/verify_tree/index.ts";
+
+      const root = process.argv[1];
+      const active = { englishPath: "checkpoint.md", chinesePath: "checkpoint.zh.md", lifecycle: "active" };
+      const pending = { ...active, englishPath: "./checkpoint.md", lifecycle: "pending_pr_reservation" };
+      const base = LOOPX_VERIFY_TREE_PACK;
+      const rfcPair = ["spec.md", "spec.zh.md"];
+      for (const file of rfcPair) writeFileSync(join(root, file), "A B C");
+      writeFileSync(join(root, "suite.py"), "");
+      const check = (...bindings) => evaluateVerifyTreeDrift({
+        repoRoot: root, checkRepoFilesystem: true,
+        pack: {
+          ...base, rootOutcome: { ...base.rootOutcome, domainIds: [] }, rfcPair,
+          domains: [], journeys: [], benchmarks: [], subsystemBranches: [], externalPackBindings: [],
+          systemInvariants: bindings.map((ledger, i) => ({
+            ...base.systemInvariants[0], id: "ABC"[i], ledgerRefs: [ledger],
+            leafBindings: [{ ...base.systemInvariants[0].leafBindings[0], path: "suite.py" }],
+          })),
+        },
+      });
+      const codes = (report) => report.findings.map(f => f.code).sort();
+      for (const order of [[active, pending], [pending, active], [pending, active, pending]]) {
+        assert.deepEqual(codes(check(...order)), ["LEDGER_MIRROR_MISMATCH", "MISSING_ACTIVE_FILE"]);
+      }
+      assert.ok(check(pending, pending).ok);
+      for (const file of [active.englishPath, active.chinesePath]) writeFileSync(join(root, file), "checkpoint");
+      assert.ok(check(active, active).ok);
+      assert.deepEqual(check(pending, pending).autoPromotedReservationPaths, [active.englishPath, active.chinesePath]);
+      for (const order of [[active, pending], [pending, active]]) {
+        const report = check(...order);
+        assert.deepEqual(codes(report), ["LEDGER_MIRROR_MISMATCH"]);
+        assert.deepEqual(report.autoPromotedReservationPaths, []);
+      }
+      const missing = { ...active, chinesePath: "missing.zh.md" };
+      for (const order of [[missing, active], [active, missing]]) {
+        assert.deepEqual(codes(check(...order)), ["LEDGER_MIRROR_MISMATCH", "MISSING_ACTIVE_FILE"]);
+      }
+    """
+    subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", script, str(tmp_path)],
+        cwd=REPO_ROOT, check=True, timeout=15,
+    )
+
+
 def test_verify_tree_rejects_one_sided_subsystem_links() -> None:
     script = """
       import assert from "node:assert/strict";
