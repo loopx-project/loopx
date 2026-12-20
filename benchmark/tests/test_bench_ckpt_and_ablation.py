@@ -304,6 +304,11 @@ def test_abba_ablation_smoke_switches_compute_guard_and_fault_policy(tmp_path: P
     assert summary["driver_kind"] == "deterministic_smoke"
     assert summary["driver_name"] == "deterministic_smoke_arm_driver"
     assert summary["all_arms_control_plane_under_5pct"] is True
+    assert not summary["all_arms_three_dim_control_plane_verified"]
+    for arm in summary["arms"].values():
+        assert arm["three_dim_overhead_status"] == "partial_wrapper_only"
+        assert arm["tool_call_efficiency"]["total_tool_steps"] is None
+        assert arm["context_occupancy_efficiency"]["cumulative_token_steps"] is None
     assert set(summary["arms"]) == {
         "arm0_baseline",
         "arm1_auto_fold",
@@ -521,6 +526,8 @@ def test_simulated_driver_cannot_emit_real_subscription_evidence_tier(tmp_path: 
 
     # Positive control: an explicit non-smoke driver may emit long_horizon_real_subscription and is named in reports.
     def custom_local_subscription_driver(slot: dict, clone_info: dict, checkpoint_info: dict) -> dict:
+        assert slot["slot_budget_policy"]["active_compute_seconds"] == 7200
+        assert slot["score_direction"] == "higher_is_better"
         return {
             "status": "completed",
             "stop_reason": "completed_budget",
