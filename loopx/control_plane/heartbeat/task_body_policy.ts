@@ -582,6 +582,35 @@ export function renderObservedAppWake(
   });
 }
 
+// Keep the selected command copyable. Only describe a variant when the
+// displayed edit reproduces its complete command, including transport flags.
+function regenerationLines(payload: JsonObject, mode: unknown): string[] {
+  const source = payload.compact === true ? "compact_prompt_command" : "expanded_prompt_command";
+  const base = payload[source];
+  const selected = payload.compact === true ? "compact" : "full";
+  const original = `heartbeat-prompt --${selected}`;
+  const canShare = payload.ok === true && mode === selected
+    && typeof base === "string" && !/[`\r\n]/.test(base)
+    && base.includes(` ${original} --goal-id `) && base.split("heartbeat-prompt").length === 2;
+
+  return ["full", "compact", "brief", "thin"].map((target) => {
+    const key = target === "full" ? "expanded_prompt_command" : `${target}_prompt_command`;
+    const command = payload[key];
+    const literal = `- ${key}: \`${pyStr(command)}\``;
+    if (!canShare || target === selected) return literal;
+
+    const replacement = `heartbeat-prompt --${target}`;
+    const variant = base.replace(original, replacement);
+    let hint = `- ${key}: in \`${source}\`, replace \`${original}\` with \`${replacement}\``;
+    if (target === "thin" && command === variant + " --context-delivery auto") {
+      hint += " and append `--context-delivery auto`";
+    } else if (command !== variant) {
+      return literal;
+    }
+    return hint.length < literal.length ? hint : literal;
+  });
+}
+
 export function renderHeartbeatGeneratorInputsMarkdown(payload: JsonObject): string {
   const rawBudget = payload.interface_budget;
   const interfaceBudget: JsonObject = isPlainObject(rawBudget) ? rawBudget : {};
@@ -596,7 +625,16 @@ export function renderHeartbeatGeneratorInputsMarkdown(payload: JsonObject): str
     && activeState !== undefined
     && activeState === resolvedActiveState
   ) {
-    stateLines[0] = `- active_state = resolved_active_state: \`${pyStr(activeState)}\``;
+    // Only point at an exact route already printed by the standard thin prompt.
+    const opening = renderTemplate(templates.thin_standard.split("\n", 1)[0], {
+      goal_id: pyStr(payload.goal_id),
+      active_state: pyStr(activeState),
+    });
+    const inBody = payload.ok === true && payload.thin === true &&
+      typeof activeState === "string" && activeState.length > 0 && opening.includes(activeState) &&
+      typeof payload.task_body === "string" && payload.task_body.split("\n", 1)[0] === opening;
+    const route = inBody ? "in task body (first line)" : `\`${pyStr(activeState)}\``;
+    stateLines[0] = `- active_state = resolved_active_state: ${route}`;
   } else {
     stateLines.push(`- resolved_active_state: \`${pyStr(resolvedActiveState)}\``);
   }
@@ -619,12 +657,7 @@ export function renderHeartbeatGeneratorInputsMarkdown(payload: JsonObject): str
   } else if (payload.brief === true) {
     lines.push(`- brief_prompt_command: \`${pyStr(payload.brief_prompt_command)}\``);
   } else {
-    lines.push(
-      `- expanded_prompt_command: \`${pyStr(payload.expanded_prompt_command)}\``,
-      `- compact_prompt_command: \`${pyStr(payload.compact_prompt_command)}\``,
-      `- brief_prompt_command: \`${pyStr(payload.brief_prompt_command)}\``,
-      `- thin_prompt_command: \`${pyStr(payload.thin_prompt_command)}\``,
-    );
+    lines.push(...regenerationLines(payload, interfaceBudget.mode));
   }
   const taskBody = payload.task_body;
   const bodyLines =

@@ -429,6 +429,30 @@ rather than hand-editing the automation body.
 and `within_budget`; generator diagnostics and duplicate commands stay out of
 the recurring Agent hot path. Human-readable Markdown and non-thin JSON modes
 retain the richer generator packet, including `char_count` and `line_count`.
+
+The ordinary, successful, unversioned CLI JSON for `--brief`, `--compact`
+and `--full` uses `active_state` for an identical explicit
+`resolved_active_state`. Registry resolutions remain separate. Compact and
+full keep the complete selected command in `compact_prompt_command` or
+`expanded_prompt_command`. For another mode, first use its literal command
+when present. Otherwise look up the target mode in `prompt_variants`. Replace
+the unique `heartbeat-prompt --compact` or `heartbeat-prompt --full` in the
+selected command with the target mode and append the recorded suffix verbatim,
+including any leading space. An empty suffix means only the mode changes.
+A missing entry grants no substitution. With variants present, absent
+`runtime_profile`, `scheduler_execution_context` and
+`pr_review_pre_quota_command` mean null. Error recovery commands, explicit
+transport overrides, the task body and quota commands retain their full text.
+
+常规 CLI 成功返回的无版本 brief、compact 和 full JSON 中，显式指定的状态路径
+与解析结果相同时只保留 `active_state`。注册表解析结果单独保留。compact 和 full
+保留当前模式完整命令。切换模式优先取对应的完整命令。若该模式列在
+`prompt_variants`，将当前命令中唯一的 `heartbeat-prompt --compact` 或
+`heartbeat-prompt --full` 改为目标模式，再原样追加后缀（含前导空格）。
+空后缀只换模式，缺少对应条目时不能推断命令。有此映射时，省略的运行配置、
+调度上下文和评审预检命令均为 null。错误恢复、显式传输覆盖、正文及配额命令
+保留完整内容。
+
 The recurring Codex App JSON loader can reuse standing instructions in the same
 native session and workspace. A successful shell hook supplies a private
 transcript cursor. At the next wake the loader checks at most 128 KiB from the
