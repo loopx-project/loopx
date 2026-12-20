@@ -1229,6 +1229,28 @@ diaries in this RFC.
    recovery. This closes a D1 diagnosis gap without deciding runtime packaging
    or qualifying more platforms.
 
+   **Optional runtime package producer.** The existing
+   [split source preparer](../../../packages/loopx-core/prepare.py) now prepares
+   [`loopx-node-runtime`](../../../packages/loopx-node-runtime/README.md).
+   Its same-release sdist carries build sources and reuses the Desktop owner's
+   official Node pins, hash verification and safe extraction without importing
+   Core. Platform wheels keep the executable, full upstream license and payload
+   hashes inside `loopx_node_runtime`; they install no shared `node` command.
+   `python -m loopx_node_runtime` prints the private path for the existing
+   explicit `LOOPX_NODE_BIN` selection. Installation does not activate it or
+   restart an existing service. Node and package versions remain separate.
+   The macOS arm64 Node 24.23.0 wheel is 39.54 MB. Its sdist rebuild, clean
+   installation, explicit activation, package-version upgrade/rollback and
+   removal pass with the existing Core payload and command preserved. The
+   predecessor is a local version fixture using the same Node, not an older
+   published release. Six-target synthetic wheel tests cover tags, payload
+   ownership and missing/duplicate/symlink license rejection; only macOS arm64
+   has real execution evidence here. macOS wheels conservatively require 14+
+   because wheel tags cannot express Node's 13.5 floor. Bare Core and Meta
+   retain their existing dependencies. Core's `runtime` extra, optional-package
+   production in the candidate workflow, other native platforms and public
+   release qualification remain open; this producer does not close D1.
+
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep
    only capabilities that the Turn driver, quota or heartbeat prompt require at

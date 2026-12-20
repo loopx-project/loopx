@@ -885,6 +885,23 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    运行中的服务身份与 PID 都保持不变，直到显式停止／重启，并覆盖无运行实例回读与恢复。
    这关闭 D1 的诊断缺口，不决定运行时打包，也不扩大平台资格。
 
+   **可选运行时包生产器。** 现有
+   [拆包源码准备器](../../../packages/loopx-core/prepare.py) 现在支持
+   [`loopx-node-runtime`](../../../packages/loopx-node-runtime/README.md)。
+   同版 sdist 携带构建源码，复用 Desktop owner 的官方 Node pin、哈希校验和
+   安全解包，无需导入 Core。平台 wheel 将可执行文件、完整上游许可证及载荷哈希
+   放在 `loopx_node_runtime` 内，不安装共享 `node` 命令。
+   `python -m loopx_node_runtime` 输出私有路径，供已有 `LOOPX_NODE_BIN`
+   显式选择；安装不会启用它或重启已有服务，Node 与包版本保持独立。
+   macOS arm64 的 Node 24.23.0 wheel 为 39.54 MB；sdist 重建、干净安装、
+   显式启用、包版本升级/回退和卸载通过，既有 Core 载荷及命令保留。
+   前驱包是使用相同 Node 的本地版本夹具，并非已发布的旧版本。
+   六目标合成 wheel 测试覆盖标签、文件归属及许可证缺失/重复/符号链接拒绝；
+   本轮仅 macOS arm64 有真实执行证据。wheel 标签无法表达 Node 的 13.5 下限，
+   因此 macOS wheel 保守要求 14+。裸 Core 和 Meta 依赖保持原状；
+   Core 的 `runtime` extra、候选流水线的可选包生产、其他原生平台及公开发布
+   资格仍待完成，此生产器不关闭 D1。
+
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
    默认关闭的 context strategy 解析相同配置时不加载会话交接与结算执行代码；
    选择 `auto` 或请求公开执行导出后，才加载既有 owner。这缩小 Core 的 Python
