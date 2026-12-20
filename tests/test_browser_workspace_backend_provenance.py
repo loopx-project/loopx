@@ -362,8 +362,9 @@ def test_chat_runtime_fixture_preserves_selected_import_path(bare_python: Path, 
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("scenario", ["configuration-backup", "goal-settings-backend"])
 @pytest.mark.parametrize("installed", [False, True])
-def test_configuration_backend_package_origin(bare_python: Path, tmp_path: Path, installed: bool) -> None:
+def test_inline_backend_package_origin(bare_python: Path, tmp_path: Path, installed: bool, scenario: str) -> None:
     runner = """
 import cp from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
@@ -372,21 +373,26 @@ let observed;
 cp.spawn = (command, args, options) => {
   const selected = [...args];
   const index = selected.indexOf('-c') + 1;
-  const marker = selected[index].indexOf('import json,pathlib,sys,loopx,subprocess,os');
+  const marker = selected[index].indexOf(process.argv[1] === 'configuration-backup'
+    ? 'import json,pathlib,sys,loopx,subprocess,os'
+    : 'from loopx.chat.server import ChatHTTPServer, ChatRequestHandler');
   if(marker < 0) throw new Error('Backup backend not found');
   selected[index] = selected[index].slice(0, marker) + 'import loopx; print(loopx.__file__)';
   observed = cp.spawnSync(command, selected, {...options, stdio:'pipe', encoding:'utf8', timeout:10000});
   throw stop;
 };
 syncBuiltinESMExports();
-const {configurationBackupScenario} = await import('./examples/personal-workspace-browser/configuration-backup.mjs');
-try {await configurationBackupScenario.run({});} catch(error) {if(error !== stop) throw error;}
+const module = await import(`./examples/personal-workspace-browser/${process.argv[1]}.mjs`);
+try {
+  if(process.argv[1] === 'configuration-backup') await module.configurationBackupScenario.run({});
+  else await module.startAuthority();
+} catch(error) {if(error !== stop) throw error;}
 if(!observed) throw new Error('No backup backend launched');
 console.log(JSON.stringify({status:observed.status, stdout:observed.stdout, stderr:observed.stderr}));
 """
     env = environment(bare_python, tmp_path, installed=installed)
     env["PYTHONPATH"] = str(ROOT)
-    result = subprocess.run([NODE, "--input-type=module", "-e", runner], cwd=ROOT,
+    result = subprocess.run([NODE, "--input-type=module", "-e", runner, scenario], cwd=ROOT,
         env=env, capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
