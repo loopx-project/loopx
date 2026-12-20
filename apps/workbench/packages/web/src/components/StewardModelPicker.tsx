@@ -80,6 +80,19 @@ export function nextModelEffort(levels: readonly string[], current: string): str
   return levels.includes(current) ? current : levels[0] ?? '';
 }
 
+/** Collapse legacy Antigravity LS when agy-cli is ready, unless the user explicitly selected it. */
+export function visibleStewardExecutors<T extends Pick<ExecutorOption, 'value' | 'available'>>(
+  rows: readonly T[],
+  activeEndpoint: string,
+): T[] {
+  const ready = rows.filter(row => row.available || row.value === activeEndpoint);
+  const hasAgyCli = ready.some(row => row.value === 'agy-cli' && (row.available || row.value === activeEndpoint));
+  if (hasAgyCli && activeEndpoint !== 'antigravity') {
+    return ready.filter(row => row.value !== 'antigravity');
+  }
+  return ready;
+}
+
 /**
  * Compact Steward composer control. Machine defaults remain the source of truth for future
  * turns; Codex managed sessions can additionally apply model/effort to the current session.
@@ -306,12 +319,12 @@ export function StewardModelPicker({
   const optionById = new Map(executors.map(row => [row.value, row]));
   const ids = catalogEndpoints.length ? catalogEndpoints : executors.filter(row => row.available).map(row => row.value);
   if (!ids.includes(choice.endpoint)) ids.unshift(choice.endpoint);
-  const availableExecutors = ids.map(id => optionById.get(id) ?? {
+  const availableExecutors = visibleStewardExecutors(ids.map(id => optionById.get(id) ?? {
     value: id,
     label: id,
     available: false,
     managedGoalOnly: false,
-  } as ExecutorOption).filter(row => row.available || row.value === choice.endpoint);
+  } as ExecutorOption), choice.endpoint);
   const models = modelsByEndpoint[choice.endpoint] ?? [];
   const selectedModel = models.find(row => row.value === choice.model);
   const levels = selectedModel?.efforts ?? [];

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
-import { StewardModelPicker, nextModelEffort, type StewardModelChange } from '../src/components/StewardModelPicker';
+import { StewardModelPicker, nextModelEffort, visibleStewardExecutors, type StewardModelChange } from '../src/components/StewardModelPicker';
 import { IconCheck } from '../src/components/icons';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import { t } from '../src/i18n';
@@ -343,4 +343,17 @@ test('empty effort catalogs resolve to an explicit empty value without undefined
   assert.equal(nextModelEffort([], 'high'), '');
   assert.equal(nextModelEffort(['low', 'high'], 'high'), 'high');
   assert.equal(nextModelEffort(['low', 'high'], 'medium'), 'low');
+});
+
+test('deduplicates antigravity LS when agy-cli is ready unless antigravity is active', () => {
+  const base = [
+    { value: 'agy-cli', label: 'Antigravity CLI', available: true, managedGoalOnly: false },
+    { value: 'antigravity', label: 'Antigravity', available: true, managedGoalOnly: false },
+    { value: 'codex', label: 'Codex', available: true, managedGoalOnly: false },
+  ];
+  assert.deepEqual(visibleStewardExecutors(base, 'agy-cli').map(row => row.value), ['agy-cli', 'codex']);
+  assert.deepEqual(visibleStewardExecutors(base, 'codex').map(row => row.value), ['agy-cli', 'codex']);
+  assert.deepEqual(visibleStewardExecutors(base, 'antigravity').map(row => row.value), ['agy-cli', 'antigravity', 'codex']);
+  const noCli = base.map(row => row.value === 'agy-cli' ? { ...row, available: false } : row);
+  assert.deepEqual(visibleStewardExecutors(noCli, 'codex').map(row => row.value), ['antigravity', 'codex']);
 });
