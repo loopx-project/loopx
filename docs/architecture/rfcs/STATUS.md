@@ -25,7 +25,7 @@ appendix may keep dated history, but no dated log heading may precede it.
 | [RFC: Agent IM, LoopX, And OpenViking Collaboration v0](agent-im-openviking-collaboration-v0.md) | Accepted | none | — |
 | [RFC: Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.md) | Accepted | none | — |
 | [RFC: Agent Session Execution Modes (v0)](agent-session-execution-modes-v0.md) | Accepted | none | — |
-| [RFC: LoopX Anti-Entropy Governance Architecture and Three-Tier Closed-Loop Contract (v0)](anti-entropy-governance-v0.md) | Accepted | none | — |
+| [RFC: LoopX Anti-Entropy Governance — General-Purpose TypeScript SDLC Capability and Unified Convergence Route (v0)](anti-entropy-governance-v0.md) | Accepted | none | — |
 | [App conversations and reusable asynchronous work delivery](app-conversation-and-async-inbox-v0.md) | Accepted | none | — |
 | [RFC: Automatic Execution Admission (v0)](automatic-execution-admission-v0.md) | Accepted | none | — |
 | [RFC: Benchmark Study Upload and Dashboard Projection v0](benchmark-study-upload-dashboard-v0.md) | Accepted | none | — |

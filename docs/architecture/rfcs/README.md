@@ -368,16 +368,20 @@ Paired diffs do not certify translation accuracy.
     orphan resolution and product acceptance remain held. A codec or partial
     owner inventory grants no activation, and R6 and D1–D3 retain their own gates.
 
-- [LoopX Anti-Entropy Governance Architecture and Three-Tier Closed-Loop Contract v0](anti-entropy-governance-v0.md)
+- [LoopX Anti-Entropy Governance — General-Purpose TypeScript SDLC Capability and Unified Convergence Route v0](anti-entropy-governance-v0.md)
   ([中文版](anti-entropy-governance-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal only; M0 offline evidence is complete, with no
-    runtime gate or governance loop shipped.
-  - **Current boundary:** Defines a zero-new-species anti-entropy governance
-    architecture across deterministic gates, `pr-review slow_lane`, and a native
-    Governance `Loop`, locking 88 hotspot-module watermarks and a retirement
-    ledger without adding a new authority or weakening `Never Cut` safety cores.
-    M1–M3 require separate admission; the TS lexer must be upgraded to the TS
-    Compiler API before TS blocking.
+    runtime gate or governance loop shipped and no blind test executed.
+  - **Current boundary:** Positions anti-entropy governance as a general-purpose
+    TypeScript `SDLC Capability` unifying `anti_entropy`, `change_quality`, and
+    pre-work deduplication through one engine plus project-configurable
+    architecture boundaries. `loopx` is the first pilot in shadow/observe-only
+    mode; Tier 2 semantic architecture review and shift-left requirement, design,
+    and pre-work checks roll out first, with architecture violations primary and
+    LOC secondary (anti-gaming red line: never cut tests, security checks, or
+    permission constraints). TypeScript deterministic checks stay experimental
+    shadow telemetry, not a blocking gate; promotion requires the §12 independent
+    blind-test protocol and its Maintainer Decision Checklist, both still open.
 
 ## Planning, Research, And Adaptive Intelligence
 

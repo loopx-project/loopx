@@ -22,7 +22,7 @@
 | [RFC: Agent IM, LoopX, And OpenViking Collaboration v0](agent-im-openviking-collaboration-v0.md) | 已接受 | none | — |
 | [RFC：Agent Loop Effect Interpreter（v0）](agent-loop-effect-interpreter-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Agent 会话执行模式（v0）](agent-session-execution-modes-v0.zh-CN.md) | 已接受 | 无 | — |
-| [RFC：LoopX 反熵增治理架构与三层闭环契约（v0）](anti-entropy-governance-v0.zh-CN.md) | 已接受 | 无 | — |
+| [RFC：LoopX 反熵增治理——通用 TypeScript SDLC Capability 与统一收敛路线（v0）](anti-entropy-governance-v0.zh-CN.md) | 已接受 | 无 | — |
 | [App 会话与可复用的异步工作投递](app-conversation-and-async-inbox-v0.zh-CN.md) | 已接受 | none | — |
 | [RFC：自动执行准入（v0）](automatic-execution-admission-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC: Benchmark Study Upload and Dashboard Projection v0](benchmark-study-upload-dashboard-v0.md) | 已接受 | none | — |
