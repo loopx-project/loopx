@@ -693,8 +693,11 @@ help 与空状态查询成功，`connect` 在写入 registry 前报告 `node_una
 工作流还运行已安装的 File 与 SQLite Workspace 旅程：Core 接受任务后，
 `loopx-workspace` 读取原任务；移除 Workspace 后 Core 仍可按原 Turn 重放且不重复副作用。
 更完整的 Workspace bundle、Doctor 与 broker 覆盖仍保留在 package-smoke。
-这些验证证明拆分候选上的确定性 Core 首次任务/恢复、最小关闭态、Standard 与 Workspace
-安装旅程；原生执行中断、真实模型 Session、完整 R1、完整 R2 与公开发布仍保持开放。
+
+metapackage 安装步骤还验证兼容 CLI：`loopx canary release-qualification` 可用，
+并在不触发发布变更的前提下拒绝不可读的 manifest。这些验证证明拆分候选上的确定性
+Core 首次任务/恢复、最小关闭态、Standard 与 Workspace 安装旅程；原生执行中断、
+真实模型 Session、完整 R1、完整 R2 与公开发布仍保持开放。
 
 ## 10. 运维契约
 
