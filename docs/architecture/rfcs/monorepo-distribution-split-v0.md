@@ -939,9 +939,10 @@ and process-loss recovery tests with a synthetic generic-cli host and independen
 validator. The first task checks Todo readback, one host invocation and one
 settlement, original-Turn replay without repeated effects, and refusal of an
 unrelated continuation. The recovery cases kill the owning CLI after a confirmed
-host result is durable and during validation; original-Turn retry with a
-validator resumes without another host invocation, settles once, and replays
-without repeated effects, while lease changes refuse settlement.
+host result is durable and during validation; a resume without a validator
+refuses before writes and preserves the journal, an original-Turn resume with
+the validator settles once without another host invocation and replays without
+repeated effects, and lease changes refuse settlement.
 
 The same clean Core environment verifies the minimal-kernel off-state
 boundaries: without Node or a running Effect runtime, help and empty status

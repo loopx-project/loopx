@@ -679,8 +679,8 @@ Split Release Candidate 工作流从已校验 wheelhouse 安装干净的 `loopx-
 使用合成 generic-cli 宿主与独立校验器运行现有首次受检任务与进程丢失恢复测试。
 首次任务检查 Todo 回读、一次宿主调用与一次结算、按原 Turn 重放不重复副作用，
 以及拒绝无关续接。恢复用例在确认的宿主结果落盘后且校验进行中强杀所属 CLI；
-带独立校验器的原 Turn 重试无需再次调用宿主即可恢复，只结算一次，重放不重复副作用；
-租约变化则拒绝结算。
+缺少校验器时在写入前拒绝并保留 journal，携带校验器的原 Turn 恢复无需再次调用
+宿主即可结算一次，重放不重复副作用；租约变化则拒绝结算。
 
 同一干净 Core 环境还验证最小内核的关闭态边界：无 Node 或运行中的 Effect runtime 时，
 help 与空状态查询成功，`connect` 在写入 registry 前报告 `node_unavailable`，
