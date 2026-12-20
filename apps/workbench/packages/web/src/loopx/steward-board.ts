@@ -151,16 +151,6 @@ export interface StewardBoardCounts {
   monitorCount: number;
 }
 
-export interface StewardQuietPill {
-  lane: 'needs_you' | 'in_progress' | 'pending_review';
-  count: number;
-  tone: 'attention' | 'live' | 'neutral';
-  labelKey:
-    | 'loopx.stewardBoard.laneNeedsYou'
-    | 'loopx.stewardBoard.laneInProgress'
-    | 'loopx.stewardBoard.lanePendingReview';
-}
-
 export interface StewardBoardTopbarBadge {
   lane: StewardBoardLaneId;
   count: number;
@@ -177,9 +167,6 @@ export interface StewardBoardModel {
   };
   /** Lane IDs that currently have visible content (empty lanes are omitted). */
   visibleLanes: StewardBoardLaneId[];
-  /** At most 2 quiet pills rendered above the Steward composer (empty when all counts are 0). */
-  quietPills: StewardQuietPill[];
-  /** Single authoritative topbar badge consistent with quietPills and board headers. */
   topbarBadge: StewardBoardTopbarBadge | null;
   hasLedgerContent: boolean;
   generatedAt: string | null;
@@ -617,33 +604,6 @@ export function buildStewardBoardModel(input: BuildStewardBoardInput): StewardBo
   if (counts.pendingReviewTotalCount > 0) visibleLanes.push('pending_review');
   if (hasLedgerContent) visibleLanes.push('ledger_monitors');
 
-  // Quiet bottom pills: at most 2 pills (0 when nothing urgent/active/recent-review).
-  const quietPills: StewardQuietPill[] = [];
-  if (counts.needsYouCount > 0) {
-    quietPills.push({
-      lane: 'needs_you',
-      count: counts.needsYouCount,
-      tone: 'attention',
-      labelKey: 'loopx.stewardBoard.laneNeedsYou',
-    });
-  }
-  if (counts.inProgressCount > 0) {
-    quietPills.push({
-      lane: 'in_progress',
-      count: counts.inProgressCount,
-      tone: 'live',
-      labelKey: 'loopx.stewardBoard.laneInProgress',
-    });
-  } else if (counts.pendingReviewRecentCount > 0) {
-    quietPills.push({
-      lane: 'pending_review',
-      count: counts.pendingReviewRecentCount,
-      tone: 'neutral',
-      labelKey: 'loopx.stewardBoard.lanePendingReview',
-    });
-  }
-
-  // Single authoritative topbar badge matching the leading quiet pill & board lane header.
   let topbarBadge: StewardBoardTopbarBadge | null = null;
   if (counts.needsYouCount > 0) {
     topbarBadge = { lane: 'needs_you', count: counts.needsYouCount, tone: 'attention' };
@@ -661,7 +621,6 @@ export function buildStewardBoardModel(input: BuildStewardBoardInput): StewardBo
     inProgress,
     pendingReview: { recent, staleBacklog },
     visibleLanes,
-    quietPills,
     topbarBadge,
     hasLedgerContent,
     generatedAt: surface?.generatedAt ?? null,
