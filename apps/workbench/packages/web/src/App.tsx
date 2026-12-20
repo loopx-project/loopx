@@ -2816,6 +2816,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     const images: LaunchImage[] = pictures.map(image => ({ data: image.data, mimeType: image.mimeType }));
     try {
       const draftGoalLevel = draftLevel(text, !!(images.length || videos.length));
+      const unrestrictedExecutor = goalCap?.reviewedLaunch?.executorId;
       const { done } = await createGoalFromComposer({
         token,
         launch: {
@@ -2823,6 +2824,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           cwd: draftCwd,
           permission: draftGoalLevel,
           objective: text,
+          ...(unrestrictedExecutor ? { unrestrictedExecutor, model: draftModel, effort: draftEffort } : {}),
           ...(draftContinue ? {} : { continueGoal: false }),
         },
         model: draftModel,
@@ -2857,8 +2859,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     try {
       // Restored drafts can predate the binding. Keep their per-member text editable.
       if (loopComposer && mentions?.length) throw new Error(t('loopx.goalSteward.moveMentions'));
-      // Every new Loop launches on Core managed_runtime. Unsandboxed OAR executors or unavailable
-      // agents open the review dialog so the user confirms their explicit disclosure in one step.
+      // Every new Loop launches on Core managed_runtime. Available OAR reviewedLaunch executors use the
+      // permissions, model, effort and auto-continue already chosen in the composer and preview/apply directly.
+      // Only read-only intent, an unavailable agent, or an ungranted workspace opens the review dialog.
       if (!id && draftMain && !draftTeam) {
         const hasMedia = !!(images.length || videos.length);
         const draftGoalLevel = draftLevel(text, hasMedia);
@@ -2870,7 +2873,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             throw new Error(t('loopx.controller.profile.launch.review_changed'));
           }
         }
-        if (draftGoalLevel === 'read_only' || (launchCap && (!launchCap.available || Boolean(goalCap?.reviewedLaunch)))) {
+        if (draftGoalLevel === 'read_only' || (launchCap && !launchCap.available)) {
           return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
         }
         return await createGoalNow(text, images, videos, created);
