@@ -156,6 +156,25 @@ task needs executor separation.
 Dashboards may render this projection. Writes still go through LoopX todo,
 gate, lease, quota, reward, and refresh commands.
 
+## Changing responsibilities
+
+Start with `loopx status --goal-id <goal> --agent-id <peer>`. Choose an
+eligible method within your current assignment. For a lasting routing preference,
+preview `configure-goal --agent-profile-json` without `--execute`. Preserve the
+fields you still need because the command replaces the peer's whole profile.
+Only an authorized registry writer may apply it.
+
+To transfer work, check `agent_member.lease_projection`. In `hard_lease` mode,
+inspect `loopx task-lease inspect --goal-id <goal> --todo-id <todo>` even when
+the Todo lists your claim. An unknown mode has null enforcement flags. Recheck
+the Goal boundary before proceeding. Use `handoff prepare`, `inspect` and
+`adopt` for the receiver's handoff and verify ownership and lease transitions
+before the receiver writes.
+
+For a shared objective change grounded in direct user intent, use
+`goal-acceptance prepare-objective`. The objective owner reviews and applies
+the proposal. Each peer runs `goal-acceptance adopt-objective` for itself.
+
 ## Migration
 
 The v0.1-to-peer migration treats `agent_profile_v0` as legacy input. After the
