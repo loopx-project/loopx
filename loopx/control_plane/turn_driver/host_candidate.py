@@ -10,6 +10,8 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from hashlib import sha256
 import json
+from pathlib import Path
+import re
 from typing import Any, cast
 
 from ..quota.execution_prompt_rules import (
@@ -118,6 +120,9 @@ def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]
 
     if configured_native_child_limit(request) is not None:
         request["turn_instance_id"] = transaction.get("turn_instance_id") or turn_key
+    handoff_orientation = plan.get("executor_handoff_orientation")
+    if isinstance(handoff_orientation, str) and handoff_orientation.strip():
+        request["executor_handoff_orientation"] = handoff_orientation.strip()
     return request
 
 
@@ -272,6 +277,7 @@ def extract_turn_authority(
         # Keep the old detached authority value without echoing its complete
         # bytes through the checked-source RPC.
         decision = deepcopy(_mapping(request["work_contract"]))
+        orientation = request.get("executor_handoff_orientation")
         return {**decision, "primary_action": primary_action,
             "execution_profile": _mapping(decision.get("execution_profile")),
             "replan_action_packet": decision.get("replan_action_packet") if checked["replan_admitted"] else None,
@@ -279,6 +285,8 @@ def extract_turn_authority(
             "_owner_blocker_guidance": checked.get("owner_blocker_guidance") is True,
             "_work_identity": dict(checked["work_identity"]),
             **({"_session_lineage": dict(checked["session_lineage"])} if include_session_lineage else {}),
+            **({"_executor_handoff_orientation": orientation.strip()}
+               if isinstance(orientation, str) and orientation.strip() else {}),
             "_model_input": projected_host_model_input(request, checked)}
 
     envelope = _mapping(request.get("turn_envelope"))
@@ -397,6 +405,9 @@ def extract_turn_authority(
     retry_remediation = request.get("retry_remediation")
     if isinstance(retry_remediation, str) and retry_remediation.strip():
         authority["retry_remediation"] = retry_remediation.strip()
+    orientation = request.get("executor_handoff_orientation")
+    if isinstance(orientation, str) and orientation.strip():
+        authority["_executor_handoff_orientation"] = orientation.strip()
     return authority
 
 
@@ -454,8 +465,13 @@ def render_prompt(
                 f"failure_facts={json.dumps(raw_fold.get('preserved_failure_facts', []), ensure_ascii=False, sort_keys=True)}; "
                 f"open_obligations={json.dumps(raw_fold.get('preserved_open_obligations', []), ensure_ascii=False, sort_keys=True)}).\n\n"
             )
+    authority_payload = (
+        model_input
+        if model_input is not None
+        else {k: v for k, v in authority.items() if k != "_executor_handoff_orientation"}
+    )
     authority_json = json.dumps(
-        model_input if model_input is not None else dict(authority),
+        authority_payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -529,7 +545,13 @@ def render_prompt(
             + output_schema_rules
             + "\n\n"
         )
-        instructions = static_prefix + retry_text + fold_instruction
+        handoff_orientation = str(
+            authority.get("_executor_handoff_orientation")
+            or authority.get("executor_handoff_orientation")
+            or ""
+        ).strip()
+        orientation_prefix = f"{handoff_orientation}\n\n" if handoff_orientation else ""
+        instructions = static_prefix + orientation_prefix + retry_text + fold_instruction
         full = f"{instructions}Turn request:\n{authority_json}"
         return deliver_model_input(instructions, model_input, full) if deliver_model_input else full
 
@@ -593,7 +615,13 @@ def render_prompt(
         f"{fold_instruction}"
         f"Turn authority JSON:\n{authority_json}\n\n"
     )
-    return input_prompt + output_schema_rules
+    handoff_orientation = str(
+        authority.get("_executor_handoff_orientation")
+        or authority.get("executor_handoff_orientation")
+        or ""
+    ).strip()
+    orientation_prefix = f"{handoff_orientation}\n\n" if handoff_orientation else ""
+    return orientation_prefix + input_prompt + output_schema_rules
 
 
 def _repair_minor_json_delimiters(raw: str) -> str | None:
@@ -848,3 +876,160 @@ def build_result(
             limit=TEXT_LIMITS["vision_unchanged_reason"],
         )
     return result
+
+
+def split_evidence_text_chunks(text: str, max_item_chars: int) -> list[str]:
+    """Split a normalized evidence string cleanly at natural boundaries."""
+    if len(text) <= max_item_chars:
+        return [text]
+    chunks, rest, delimiters = [], text, ("; ", ". ", "；", "。", ", ", "，", " ")
+    while len(rest) > max_item_chars:
+        split_at, matched = next(((p, d) for d in delimiters if (p := rest.rfind(d, 1, max_item_chars)) > 0), (-1, ""))
+        if split_at <= 0:
+            chunks.append(rest[:max_item_chars])
+            rest = rest[max_item_chars:].lstrip()
+        elif matched in ("；", "。", "，"):
+            end = min(split_at + len(matched), max_item_chars)
+            chunks.append(rest[:end].strip())
+            rest = rest[end:].lstrip()
+        else:
+            head = rest[:split_at].rstrip()
+            if matched == ". " and len(head) + 1 <= max_item_chars:
+                head += "."
+            chunks.append(head)
+            rest = rest[split_at + len(matched):].lstrip()
+    if rest:
+        chunks.append(rest)
+    return [c for c in chunks if c]
+
+
+def append_bounded_ellipsis(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if limit <= 3:
+        return text[:limit]
+    if len(text) + 3 <= limit and not text.endswith("..."):
+        return text + "..."
+    return (text[: max(1, limit - 3)].rstrip() or text[: max(1, limit - 3)]) + "..."
+
+
+def _prepare_public_safe_evidence_chunks(
+    raw: object, *, field: str, max_items: int, max_item_chars: int,
+) -> tuple[list[str], list[str]] | None:
+    from ...authority import validate_public_safe_text
+
+    if not isinstance(raw, list) or not raw or not all(isinstance(i, str) and i.strip() for i in raw):
+        return None
+    normalized_items: list[str] = []
+    for idx, item in enumerate(raw):
+        cleaned = " ".join(cast(str, item).split()).strip()
+        try:
+            validate_public_safe_text(f"host_result.{field}[{idx}]", cleaned)
+        except ValueError:
+            return None
+        normalized_items.append(cleaned)
+    chunks = [c for item in normalized_items for c in split_evidence_text_chunks(item, max_item_chars)]
+    if len(chunks) > max_items:
+        merged: list[str] = []
+        for chunk in chunks:
+            if merged and len(merged[-1]) + 2 + len(chunk) <= max_item_chars:
+                merged[-1] = f"{merged[-1]}; {chunk}"
+            else:
+                merged.append(chunk)
+        chunks = merged
+    return normalized_items, chunks
+
+
+def _bound_evidence_chunks(
+    chunks: list[str], *, max_items: int, max_item_chars: int, max_total_chars: int,
+    recovery_sha256: str | None = None,
+) -> list[str]:
+    if len(chunks) <= max_items and sum(len(c) for c in chunks[:max_items]) <= max_total_chars:
+        return list(chunks)
+    candidates = chunks[:max_items]
+    if recovery_sha256 and re.fullmatch(r"[a-f0-9]{64}", recovery_sha256):
+        suffix = f"... (sha256:{recovery_sha256})"
+        if len(suffix) < min(max_item_chars, max_total_chars):
+            text_budget, tail_cap, bounded_d, used = max_total_chars - len(suffix), max_item_chars - len(suffix), [], 0
+            for chunk in candidates:
+                rem = text_budget - used
+                if rem <= 0:
+                    break
+                if len(chunk) > rem or len(chunk) > max_item_chars:
+                    prefix = chunk[: max(1, min(tail_cap, rem))].rstrip() or chunk[: max(1, min(tail_cap, rem))]
+                    if len(prefix) <= rem:
+                        return [*bounded_d, prefix + suffix]
+                    break
+                bounded_d.append(chunk)
+                used += len(chunk)
+            if bounded_d:
+                last = bounded_d[-1]
+                bounded_d[-1] = (
+                    (last.rstrip() if len(last) + len(suffix) <= max_item_chars and used + len(suffix) <= max_total_chars
+                     else (last[: max(1, tail_cap)].rstrip() or last[: max(1, tail_cap)])) + suffix
+                )
+                return bounded_d
+            first = candidates[0]
+            return [(first[: max(1, min(tail_cap, text_budget))].rstrip() or first[:1]) + suffix]
+    bounded, used = [], 0
+    for chunk in candidates:
+        rem = max_total_chars - used
+        if rem <= 0:
+            break
+        if len(chunk) > rem or len(chunk) > max_item_chars:
+            bounded.append(append_bounded_ellipsis(chunk, min(max_item_chars, rem)))
+            used += len(bounded[-1])
+            break
+        bounded.append(chunk)
+        used += len(chunk)
+    if bounded and not bounded[-1].endswith("..."):
+        bounded[-1] = append_bounded_ellipsis(bounded[-1], min(max_item_chars, len(bounded[-1]) + (max_total_chars - used)))
+    return bounded
+
+
+def split_bounded_evidence_items(
+    raw: object, *, field: str = "evidence", recovery_sha256: str | None = None,
+    max_items: int = 8, max_item_chars: int = 240, max_total_chars: int = 1_200,
+) -> object:
+    prepared = _prepare_public_safe_evidence_chunks(raw, field=field, max_items=max_items, max_item_chars=max_item_chars)
+    return raw if prepared is None else _bound_evidence_chunks(
+        prepared[1], max_items=max_items, max_item_chars=max_item_chars,
+        max_total_chars=max_total_chars, recovery_sha256=recovery_sha256,
+    )
+
+
+def normalize_turn_evidence_candidate(
+    candidate: Mapping[str, object], *, turn_key: str = "",
+    runtime_root_resolver: Callable[[], Path | None] | None = None,
+    max_items: int = 8, max_item_chars: int = 240, max_total_chars: int = 1_200,
+) -> dict[str, object]:
+    """Split over-limit evidence items and pin overflow privately by SHA-256 across all Turn hosts."""
+    normalized = dict(candidate)
+    if normalized.get("result_kind") not in {"validated_progress", "validated_completion", "replan_required"}:
+        return normalized
+    prepared_by_field: dict[str, tuple[list[str], list[str]]] = {}
+    overflow_fields: dict[str, list[str]] = {}
+    for field in HOST_RESULT_EVIDENCE_LIMITS:
+        if field in normalized and (
+            prepared := _prepare_public_safe_evidence_chunks(
+                normalized[field], field=field, max_items=max_items, max_item_chars=max_item_chars,
+            )
+        ) is not None:
+            prepared_by_field[field] = prepared
+            if len(prepared[1]) > max_items or sum(len(c) for c in prepared[1][:max_items]) > max_total_chars:
+                overflow_fields[field] = prepared[0]
+    recovery_sha256: str | None = None
+    if overflow_fields and runtime_root_resolver is not None and (runtime_root := runtime_root_resolver()) is not None:
+        from .decision_capture import capture_context_recovery
+
+        digest = capture_context_recovery(
+            {"turn_key": turn_key, "evidence": overflow_fields}, runtime_root=runtime_root, index_and_select=False,
+        ).get("sha256")
+        if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+            recovery_sha256 = digest
+    for field, (_, chunks) in prepared_by_field.items():
+        normalized[field] = _bound_evidence_chunks(
+            chunks, max_items=max_items, max_item_chars=max_item_chars, max_total_chars=max_total_chars,
+            recovery_sha256=recovery_sha256 if field in overflow_fields else None,
+        )
+    return normalized

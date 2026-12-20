@@ -1566,3 +1566,69 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
     {periodic_review: {...periodic_review, review: "false"}}, {periodic_review: {...periodic_review, reason: "extra"}},
   ]) assert.throws(() => run({agent_vision: {...continuing, ...change}}), /periodic_review/);
 });
+
+test("an executor-handoff review retains its admitted frontier revision and uses progress semantic exits", () => {
+  const selected = "replan-0000000000000009";
+  const kind = "executor_handoff_replan_required";
+  const oldRevision = "b".repeat(64);
+  const newRevision = "c".repeat(64);
+  const source = {
+    schema_version: "autonomous_replan_obligation_v0",
+    required: true,
+    obligation_id: selected,
+    agent_id: "reviewer",
+    trigger_count: 1,
+    triggers: [{kind, frontier_revision: oldRevision}],
+    stop_condition: "Stay in scope.",
+  };
+  assert.ok(requiredSemanticOutcomes(source).includes("new_runnable_successor"));
+  assert.ok(requiredSemanticOutcomes(source).includes("coverage_backed_no_followup"));
+  assert.ok(requiredSemanticOutcomes(source).includes("fresh_vision_path_outcome"));
+  assert.equal(requiredSemanticOutcomes(source).includes("capability_evidence_observed"), false);
+
+  const receipt = projectReplanSemantics({operation: "receipt_review_source", agent_id: "reviewer", obligation: source});
+  assert.deepEqual(receipt.review_source, {
+    kind,
+    trigger_checkpoints: oldRevision,
+    stop_condition: source.stop_condition,
+  });
+
+  const live = {
+    ...source,
+    obligation_id: "replan-000000000000000a",
+    triggers: [{kind, frontier_revision: newRevision}],
+  };
+  const request = {
+    operation: "receipt_bound_obligation",
+    guard_scoped: true,
+    selected_obligation_id: selected,
+    agent_id: "reviewer",
+    replay_phase: "open",
+    current_obligation: live,
+    transition_candidates: [],
+  };
+  const restored = projectReplanSemantics({...request, receipt_review: receipt.review_source});
+  assert.equal((restored.obligation as JsonObject).obligation_id, selected);
+  assert.deepEqual((restored.obligation as JsonObject).triggers, source.triggers);
+
+  const successor = {
+    operation: "receipt_bound_successor_review",
+    agent_id: "reviewer",
+    selected_obligation_id: selected,
+  };
+  assert.deepEqual(projectReplanSemantics({...successor, receipt_review: receipt.review_source}), restored);
+
+  for (const invalidRevision of ["not-a-sha256", "B".repeat(64), "b".repeat(64) + ":1"]) {
+    assert.throws(
+      () => projectReplanSemantics({
+        ...request,
+        receipt_review: {
+          kind,
+          stop_condition: source.stop_condition,
+          trigger_checkpoints: invalidRevision,
+        },
+      }),
+      /identity conflicts/,
+    );
+  }
+});

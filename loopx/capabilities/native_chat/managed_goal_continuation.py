@@ -25,7 +25,7 @@ from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
     _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, quota_retry_candidate,
+    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     stopped_turn_observation, owned_choice_execution,
 )
@@ -216,38 +216,23 @@ def _record_material_review_recovery_exhausted_notice(
     controller = getattr(service, "controller", None)
     if controller is not None and getattr(controller, "registry_path", None) is not None and goal_id:
         try:
-            from ...cli_commands.lark_inbox import (
-                material_review_page,
-                material_review_page_existing_receipts,
-                resolve_goal_lark_inbox_scope,
-            )
+            from ...cli_commands.lark_inbox import capture_material_review_work_lane
 
             registry_path, _ = native_goal_source(controller, goal_id)
-            inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
-                registry_path=registry_path,
-                goal_id=goal_id,
-                agent_id=agent_id,
+            captured = capture_material_review_work_lane(
+                registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
+                page_ref=page_ref, limit=bounded_limit,
             )
-            if inbox_config:
-                page = material_review_page(
-                    project=inbox_project,
-                    config_path=inbox_config,
-                    limit=bounded_limit,
-                    expected=page_ref,
-                )
-                for item in page.get("items") or []:
-                    if isinstance(item, dict) and item.get("message_id"):
-                        pending_ids.append(str(item["message_id"]))
-                existing_receipts = material_review_page_existing_receipts(
-                    project=inbox_project,
-                    config_path=inbox_config,
-                    page=page,
-                )
-                for row in existing_receipts:
-                    if isinstance(row, dict) and row.get("message_id") and not row.get("acknowledged"):
-                        mid = str(row["message_id"])
-                        verified_unacked_ids.append(mid)
-                        receipt_rows.append(f"{mid} ({row.get('receipt_kind') or 'verified'})")
+            page = captured.get("page") if isinstance(captured.get("page"), dict) else {}
+            pending_ids = [
+                str(item["message_id"]) for item in (page.get("items") or [])
+                if isinstance(item, dict) and item.get("message_id")
+            ]
+            for row in captured.get("unacked") or []:
+                if isinstance(row, Mapping) and row.get("message_id"):
+                    mid = str(row["message_id"])
+                    verified_unacked_ids.append(mid)
+                    receipt_rows.append(f"{mid} ({row.get('receipt_kind') or 'verified'})")
         except (OSError, ValueError):
             pass
     verified_set = set(verified_unacked_ids)
@@ -450,12 +435,15 @@ def _bound_continuation_decision(
     todo_id: str,
     turn_instance_id: str,
     allowed_reply_routes: Sequence[str],
+    include_goal_ref: bool = False,
+    host_override: str | None = None,
 ) -> Mapping[str, Any] | None:
     """Build a read-only Turn-scoped native admission decision for the candidate next step."""
     if getattr(controller, "registry_path", None) is None:
         return None
     from ...cli_commands.quota_context import live_admission_inputs
     from ...cli_commands.turn_decision import TURN_DECISION_ROUTE_SOURCE
+    from ...control_plane.goals.first_party_host_admission import capture_first_party_host_goal_ref
     from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
     from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
     from ...status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
@@ -483,19 +471,23 @@ def _bound_continuation_decision(
     )
     return build_live_quota_should_run_decision(
         status,
-        inline_goal_source=True,
+        inline_goal_source=not include_goal_ref,
         available_capabilities=None,
         include_scheduler_detail=False,
         codex_app_current_rrule=None,
-        route_source=TURN_DECISION_ROUTE_SOURCE,
-        operator_inbox_urgency_projector=_scoped_inbox_projector(
-            controller, goal_id, allowed_reply_routes=allowed_reply_routes
-        ),
+        **({} if include_goal_ref else {
+            "route_source": TURN_DECISION_ROUTE_SOURCE,
+            "operator_inbox_urgency_projector": _scoped_inbox_projector(
+                controller, goal_id, allowed_reply_routes=allowed_reply_routes,
+            ),
+        }),
+        **({"goal_ref": capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=goal_id)}
+           if include_goal_ref else {}),
         requested_action_todo_id=todo_id,
         turn_instance_id=turn_instance_id,
         workspace_path=workspace_path,
         scheduler_execution_context=scheduler_execution_context_for_turn(
-            host=managed_session_host_for_session(session), execution_mode="isolated-headless"
+            host=host_override or managed_session_host_for_session(session), execution_mode="isolated-headless"
         ),
         **live_admission_inputs(
             registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
@@ -620,9 +612,7 @@ def _next_advancement(
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
         if latest is not None and latest_op != operation and quota_recover is not None:
             past = index is not None and index.has_later_attempt(base, step)
-            quota_retry = None if past else quota_retry_candidate(
-                store, actor, operation, latest_op, latest, quota_recover,
-            )
+            quota_retry = None if past else quota_recover(operation, latest_op, latest)
             if quota_retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
                     return None

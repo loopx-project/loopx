@@ -2613,3 +2613,30 @@ test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes ab
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+test("normalizeOarError maps ResumeCwdError and cwd UnsupportedOptionError reasons to distinct codes", () => {
+  for (const [reason, expectedCode] of [
+    ["not_listed", "oar_resume_cwd_unlisted"],
+    ["listing_unavailable", "oar_resume_cwd_unverified"],
+    ["cwd_unreported", "oar_resume_cwd_unverified"],
+    ["other_cwd", "oar_resume_cwd_mismatch"],
+  ] as const) {
+    const resumeErr = Object.assign(new Error(`resume failed: ${reason}`), {
+      name: "ResumeCwdError",
+      reason,
+    });
+    assert.equal(normalizeOarError(resumeErr).code, expectedCode);
+
+    const legacyUnsupported = Object.assign(new Error(`unsupported cwd: ${reason}`), {
+      name: "UnsupportedOptionError",
+      option: "cwd",
+      reason,
+    });
+    assert.equal(normalizeOarError(legacyUnsupported).code, expectedCode);
+  }
+  const nonCwdUnsupported = Object.assign(new Error("unsupported sandbox"), {
+    name: "UnsupportedOptionError",
+    option: "sandbox",
+  });
+  assert.equal(normalizeOarError(nonCwdUnsupported).code, "oar_unsupported_session_option");
+});

@@ -601,10 +601,11 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
     && event.ok === false && event.schema_version === "loopx_turn_execution_v0" && event.mode === "run_once"
     && event.effects_scope === "current_invocation" && choice?.host_invoked === true && choice.todo_id === null
     && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && validEffects
+    && validEffects && (event.replayed == null || event.replayed === false)
     && Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
-      "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id"].includes(k))
-    && ((event.error_code === undefined || event.error_code === "quota_exhausted")
+      "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id", "replayed"].includes(k))
+    && ((event.error_code === undefined || event.error_code === "quota_exhausted"
+        || (interrupted && event.error_code === "interrupted"))
         && event.selection_required === undefined && event.turn_instance_id === undefined
       || event.error_code === "action_selection_required" && event.selection_required === true
         && event.turn_instance_id === request.turn_instance_id);
@@ -794,7 +795,7 @@ function quotaRecoveryAttempt(
   session: JsonObject,
   request: JsonObject,
   basis: JsonObject,
-): {allowed: boolean; next_eligible_at_ms?: number} {
+): {retry_allowed: true; retry_operation: string} | {retry_allowed: false; next_eligible_at_ms?: number} {
   const prior = jsonObject(basis.prior);
   const response = jsonObject(prior?.response);
   const result = jsonObject(response?.native_loopx);
@@ -809,53 +810,60 @@ function quotaRecoveryAttempt(
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true
       || !isDeepStrictEqual(prior.loopx_request, request)) {
-    return {allowed: false};
+    return {retry_allowed: false};
   }
   const completedMicros = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
   const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
-  const quotaAttempt = typeof basis.quota_attempt === "number" && Number.isSafeInteger(basis.quota_attempt)
-    && basis.quota_attempt >= 1 ? basis.quota_attempt : null;
-  if (completedMicros === null || nowMs === null || quotaAttempt === null) {
-    return {allowed: false};
-  }
+  // Derive the next slot and backoff from the exact recorded attempt. A caller
+  // cannot restart the exponential delay by submitting a smaller ordinal.
+  const attempt = /^(advancement\.(choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?)\.(precommit-retry(?:\.admission-retry)?|admission-retry|quota-retry\.([1-9][0-9]*))$/u.exec(operation);
+  if (!attempt || Boolean(attempt[2]) !== (request.advancement_choices !== undefined)
+      || completedMicros === null || nowMs === null) return {retry_allowed: false};
+  const [, slot, , suffix, sequence] = attempt;
+  const ordinal = Number(sequence ?? 0);
+  const quotaAttempt = suffix === "precommit-retry.admission-retry" ? 3 : ordinal + 2;
+  if (!Number.isSafeInteger(quotaAttempt)
+      || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
+  const retryOperation = `${slot}.quota-retry.${ordinal + 1}`;
+  const afterDelay = (seconds: number) => {
+    const dueMs = Number(completedMicros / 1000n) + seconds * 1000;
+    return nowMs < dueMs
+      ? {retry_allowed: false as const, next_eligible_at_ms: dueMs}
+      : {retry_allowed: true as const, retry_operation: retryOperation};
+  };
   // A .quota-retry.<N> attempt can transiently fail before model dispatch
   // (e.g. cold OAR resume_failed) with zero effects; recover with backoff.
   const preDispatchCodes = new Set(["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"]);
   if (basis.pre_dispatch_recovery === true) {
-    const quotaSlotPattern = /^advancement\.(?:choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?\.quota-retry\.[1-9][0-9]*$/u;
     const validTarget = request.advancement_choices !== undefined
       ? request.todo_id === null
       : typeof request.todo_id === "string" && !!request.todo_id;
-    const preDispatchQualified = validTarget && quotaSlotPattern.test(operation)
+    const preDispatchQualified = validTarget && ordinal > 0
       && prior.status === "failed" && typeof prior.error_code === "string" && preDispatchCodes.has(prior.error_code)
       && prior.response === null && prior.upstream_turn_id === null && prior.delta_count === 0
       && prior.first_event_at === null && basis.journal === "absent";
-    if (!preDispatchQualified) return {allowed: false};
+    if (!preDispatchQualified) return {retry_allowed: false};
     const backoffSeconds = Math.min(3600, 60 * (2 ** Math.min(quotaAttempt - 1, 6)));
-    const dueMs = Number(completedMicros / 1000n) + backoffSeconds * 1000;
-    if (nowMs < dueMs) return {allowed: false, next_eligible_at_ms: dueMs};
-    return {allowed: true};
+    return afterDelay(backoffSeconds);
   }
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
       || result.mode !== "run_once" || (result.replayed != null && result.replayed !== false)
       || !effects || effects.state_written !== false || effects.quota_spent !== false
       || effects.scheduler_acknowledged !== false) {
-    return {allowed: false};
+    return {retry_allowed: false};
   }
   let qualified = false;
   if (request.advancement_choices !== undefined) {
-    const choicePattern = /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry|\.admission-retry|\.precommit-retry\.admission-retry|\.quota-retry\.[1-9][0-9]*)?$/u;
     const event = jsonObject(basis.selection_event);
-    qualified = request.todo_id === null && choicePattern.test(operation) && basis.journal === "absent"
+    qualified = request.todo_id === null && basis.journal === "absent"
       && unboundSelection(prior, request, basis, false)
       && (event?.error_code === "quota_exhausted" || basis.selection_quota_exhausted === true);
   } else if (typeof request.todo_id === "string" && !!request.todo_id) {
-    const boundPattern = /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry|\.admission-retry|\.precommit-retry\.admission-retry|\.quota-retry\.[1-9][0-9]*)?$/u;
     const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
     const eligibility = jsonObject(receipt?.commit_eligibility);
     const inspection = jsonObject(basis.inspection), recorded = jsonObject(inspection?.recorded_effects);
-    qualified = boundPattern.test(operation) && isQuotaExhaustedHostFailure(result)
+    qualified = isQuotaExhaustedHostFailure(result)
       && result.quota_slot_spend_count === 0 && result.agent_selection == null
       && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
       && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed"
@@ -870,11 +878,8 @@ function quotaRecoveryAttempt(
       && isDeepStrictEqual(inspection.completed_phases, [])
       && recorded?.state_written === false && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
   }
-  if (!qualified) return {allowed: false};
-  const cooldownSeconds = quotaCooldownSeconds(result, quotaAttempt);
-  const dueMs = Number(completedMicros / 1000n) + cooldownSeconds * 1000;
-  if (nowMs < dueMs) return {allowed: false, next_eligible_at_ms: dueMs};
-  return {allowed: true};
+  if (!qualified) return {retry_allowed: false};
+  return afterDelay(quotaCooldownSeconds(result, quotaAttempt));
 }
 
 function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {
@@ -1101,11 +1106,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     const retry = requireJsonObject(params.continuation_retry, "prior attempt");
     if (retry.quota_recovery === true) {
       if (turn || params.workspace_repair !== undefined) return {retry_allowed: false};
-      const outcome = quotaRecoveryAttempt(session, request, retry);
-      return {
-        retry_allowed: outcome.allowed,
-        ...(outcome.next_eligible_at_ms === undefined ? {} : {next_eligible_at_ms: outcome.next_eligible_at_ms}),
-      };
+      return quotaRecoveryAttempt(session, request, retry);
     }
     return {retry_allowed: !turn && params.workspace_repair === undefined
       && retryBeforeStart(session, request, retry)};
