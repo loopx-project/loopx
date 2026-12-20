@@ -4,6 +4,7 @@ import { randomUuid } from '../random-id';
 import { coerceImageFile, prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
 import { Popover } from './Popover';
+import { SplitSendButton } from './SplitSendButton';
 import { IconClose, IconImage, IconPlus, IconSend } from './icons';
 import {
   originalHistory,
@@ -11,6 +12,7 @@ import {
   OriginalSteerRefused,
   steerOriginalTurn,
   sendManagedInstruction,
+  supportsManagedQueueSteering,
   type OriginalConversation,
 } from '../loopx/original-conversations';
 import {
@@ -123,6 +125,7 @@ export function OriginalConversationComposer({
   stopSlot,
   imagesEnabled = false,
   steeringImages = imagesEnabled,
+  steeringSupported,
   onHistory,
   onTurnStarted,
   onTurnQueued,
@@ -139,6 +142,8 @@ export function OriginalConversationComposer({
   stopSlot?: ReactNode;
   imagesEnabled?: boolean;
   steeringImages?: boolean;
+  /** Exact executor capability; omitted in isolated composer tests/fallback callers. */
+  steeringSupported?: boolean;
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
   onTurnQueued?: (turnId: string, input: ManagerMessage) => void;
@@ -156,6 +161,8 @@ export function OriginalConversationComposer({
   const [dragOver, setDragOver] = useState(false);
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  // Never persist or globalize this choice. A new session or active turn starts safely queued.
+  const [sendMode, setSendMode] = useState<'queue' | 'steer'>('queue');
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
   const [images, setImages] = useState<ChatImage[]>([]);
@@ -188,6 +195,10 @@ export function OriginalConversationComposer({
     if (!activeTurn) setQueuedNotice(false);
   }, [activeTurn]);
 
+  useEffect(() => {
+    setSendMode('queue');
+  }, [target.sessionId, activeTurn?.turnId]);
+
   const accepted = Boolean(retry?.turnId);
   const hasActiveTurn = Boolean(activeTurn);
 
@@ -205,16 +216,18 @@ export function OriginalConversationComposer({
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
   }, [draft, busy, accepted]);
+  const hasDraftContent = Boolean(draft.trim() || images.length > 0);
+  const steerImageBlocked = !steeringImages && images.length > 0 && !accepted;
+  const executorCanSteer = steeringSupported ?? supportsManagedQueueSteering(target.executorId);
+  const canSteerActive = !retry && hasActiveTurn && executorCanSteer && !steerImageBlocked;
   const primaryMode: ComposerSubmitMode = retry
     ? (retry.steerTarget ? 'steer' : retry.queued ? 'queue' : 'send')
-    : hasActiveTurn ? 'queue' : 'send';
-  // The visible action is always the ordinary queue during a turn. Cmd/Ctrl+Enter retains the
-  // existing steering API as an undisclosed power shortcut; there is no secondary button.
-  const secondaryMode: ComposerSubmitMode | null = !retry && hasActiveTurn ? 'steer' : null;
+    : hasActiveTurn
+      ? (canSteerActive ? sendMode : 'queue')
+      : 'send';
   const canEditImages = (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed && !preparing;
   const canPick = imagesEnabled && canEditImages;
   const missingImages = Boolean(retry?.imageKey && !images.length && !accepted);
-  const steerImageBlocked = !steeringImages && images.length > 0 && !accepted;
   // A fresh or queued image turn works without a live image-steering channel.
   // Block only mid-turn steering when the runtime lacks live image steering.
   const unsupportedPrimarySteer = primaryMode === 'steer' && steerImageBlocked;
@@ -389,8 +402,11 @@ export function OriginalConversationComposer({
             : t('common.send');
 
   const primaryTitle = !retry && hasActiveTurn
-    ? (primaryMode === 'queue' ? t('loopx.original.queueShortcutHint', true) : t('loopx.original.steerShortcutHint', true))
+    ? canSteerActive
+      ? t(sendMode === 'steer' ? 'composer.split.steerTitle' : 'composer.split.queueTitle')
+      : t('composer.split.strictTitle')
     : undefined;
+  const splitLabel = primaryMode === 'steer' ? t('composer.split.steer') : t('composer.split.queue');
 
   // Empty and unfocused, the whole composer is one quiet pill. Focus, a draft, an attachment,
   // recovery, or an open + menu expands it into the full composer card.
@@ -399,6 +415,7 @@ export function OriginalConversationComposer({
     ? t('loopx.original.queueCollapsedPlaceholder')
     : t('loopx.original.speakPlaceholder');
   const showStop = Boolean(activeTurn && !draft && images.length === 0 && !retry && stopSlot);
+  const showSplit = Boolean(!retry && activeTurn && hasDraftContent);
 
   return <form className="original-composer" data-original-composer-mode={composerModeAttr}
     onSubmit={e => { e.preventDefault(); return submit(); }}>
@@ -466,7 +483,10 @@ export function OriginalConversationComposer({
           if (event.shiftKey) return;
           if (event.metaKey || event.ctrlKey) {
             event.preventDefault();
-            return submit(retry ? undefined : (secondaryMode ?? primaryMode));
+            if (retry) return submit();
+            if (!hasActiveTurn) return submit('send');
+            if (!canSteerActive) return submit('queue');
+            return submit(sendMode === 'queue' ? 'steer' : 'queue');
           }
           const fine = typeof window === 'undefined' || typeof window.matchMedia !== 'function'
             || window.matchMedia('(pointer: fine)').matches;
@@ -528,11 +548,28 @@ export function OriginalConversationComposer({
           </Popover>}
         </div>
         <div className="original-composer-actions">
-          {showStop ? stopSlot : <button type="submit"
+          {showStop ? stopSlot : showSplit ? <SplitSendButton
+            mode={primaryMode === 'steer' ? 'steer' : 'queue'}
+            canSteer={canSteerActive}
+            disabled={disabled}
+            busy={busy}
+            label={splitLabel}
+            ariaLabel={primaryTitle ?? splitLabel}
+            title={primaryTitle ?? splitLabel}
+            primaryClassName="original-composer-submit"
+            submit
+            onModeChange={setSendMode}
+            primaryData={{
+              'data-original-composer-submit': 'true',
+              'data-original-composer-queue': primaryMode === 'queue' ? 'true' : undefined,
+              'data-original-composer-steer': primaryMode === 'steer' ? 'true' : undefined,
+            }}
+          /> : <button type="submit"
             className={`primary original-composer-submit${retry ? ' has-label' : ''}`}
             data-original-composer-submit="true"
             data-original-composer-queue={primaryMode === 'queue' ? 'true' : undefined}
             data-original-composer-steer={primaryMode === 'steer' ? 'true' : undefined}
+            data-send-mode={primaryMode}
             title={primaryTitle ?? primaryLabel} aria-label={primaryLabel} disabled={disabled}>
             {retry ? primaryLabel : busy
               ? <span className="original-composer-spinner" aria-hidden="true" />

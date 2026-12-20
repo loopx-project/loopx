@@ -105,16 +105,17 @@ test('queued and active steer helpers preserve ingress and optional message_id',
   assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/session-synthetic/turns/turn-active/steer');
 });
 
-test('Codex gets immediate insertion; agy-cli/OAR remain strict FIFO', () => {
+test('Codex gets immediate insertion; strict-FIFO executors and OAR do not', () => {
   assert.equal(supportsManagedQueueSteering('codex', {
     id: 'codex', label: 'Codex', available: true, steering: true,
     managedUnrestrictedAvailable: false, reason: null,
   }), true);
   assert.equal(supportsManagedQueueSteering('codex'), true);
-  assert.equal(supportsManagedQueueSteering('agy-cli', {
-    id: 'agy-cli', label: 'Antigravity', available: true, steering: true,
-    managedUnrestrictedAvailable: true, reason: null,
-  }), false);
-  assert.equal(supportsManagedQueueSteering('oar'), false);
+  for (const executor of ['agy-cli', 'claude-code', 'pi', 'opencode', 'oar']) {
+    assert.equal(supportsManagedQueueSteering(executor, {
+      id: executor, label: executor, available: true, steering: true,
+      managedUnrestrictedAvailable: true, reason: null,
+    }), false, `${executor} must not expose live steering`);
+  }
   assert.equal(supportsManagedQueueSteering('unknown-executor'), false);
 });

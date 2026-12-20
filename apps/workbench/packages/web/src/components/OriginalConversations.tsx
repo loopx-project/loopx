@@ -1647,6 +1647,7 @@ function AgentConversations({
         stopSlot={stopAction}
         imagesEnabled={view.imagesEnabled}
         steeringImages={view.steeringImages}
+        steeringSupported={steeringSupported}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionButton key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn} blocked={controlBusy || refreshError}

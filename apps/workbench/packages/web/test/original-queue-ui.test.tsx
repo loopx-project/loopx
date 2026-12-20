@@ -15,6 +15,7 @@ function makeSession(executor = 'codex') {
     session_mode: 'managed_runtime', status: 'busy', active_turn_id: activeTurnId,
     created_at: '2026-12-20T08:55:00Z', updated_at: '2026-12-20T09:00:00Z',
     transcript_revision: 'rev-queue-1', input_images: true, steering_images: true,
+    managed_permission: { required_mode: 'workspace_write', adapter_mode: 'workspace_write' },
   };
 }
 
@@ -100,6 +101,12 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
           queued_turn_id: url.includes('/q-1/') ? 'q-1' : 'q-2',
           operation_id: body.operation_id, action: body.action,
           input_revision: Number(body.expected_revision) + 1, status: 'applied' });
+      }
+      if (url.endsWith('/native-turn') && typeof body.message === 'string') {
+        const turnId = 'q-live';
+        queue = [...queue, queueRow(turnId, String(body.message))];
+        return Response.json({ ok: true, session_id: 'second', turn_id: turnId,
+          client_turn_id: 'managed.input.' + String(body.operation_id), status: 'queued', created: true }, { status: 202 });
       }
       if (url.endsWith('/turns')) {
         const turnId = 'q-live';
@@ -229,11 +236,28 @@ test('reloaded managed queue hides queued rows from transcript; edit/cancel use 
     'steered bubbles must not render inside the thinking surface');
 });
 
-test('agy-cli strict FIFO hides immediate insertion even if generic capability advertises steering', async ctx => {
+test('agy-cli strict FIFO hides immediate insertion and its composer cannot open the steer menu', async ctx => {
   const env = await mountConversation(ctx, { executor: 'agy-cli' });
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length, 0);
   assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
   assert.match(env.queueText(), /严格按 FIFO|strict FIFO|FIFO/);
+
+  const textarea = env.ui.root.findByType('textarea');
+  await env.act(async () => {
+    textarea.props.onChange({ target: { value: 'Strict FIFO composer follow-up' } });
+  });
+  assert.equal(env.ui.root.findAllByProps({ 'data-split-send-toggle': 'true' }).length, 0);
+  assert.equal(env.ui.root.findAllByProps({ 'data-split-send-option': 'steer' }).length, 0);
+  assert.equal(env.ui.root.findByProps({ 'data-split-send': 'true' }).props['data-send-mode'], 'queue');
+  await env.act(async () => {
+    env.ui.root.findByType('textarea').props.onKeyDown({ key: 'Enter', metaKey: false, ctrlKey: false,
+      shiftKey: false, altKey: false, nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {} });
+    await env.flush(); await env.flush(); await env.flush();
+  });
+  const turnPost = env.posts.find(post => post.url.endsWith('/native-turn') && typeof post.body.message === 'string');
+  assert.ok(turnPost);
+  assert.equal(turnPost.body.message, 'Strict FIFO composer follow-up');
+  assert.equal(env.posts.filter(post => post.url.includes(`/turns/${activeTurnId}/steer`)).length, 0);
 });
 
 test('a newly queued composer submission enters the tray immediately and never appears as delivered chat', async ctx => {
@@ -248,11 +272,53 @@ test('a newly queued composer submission enters the tray immediately and never a
       altKey: false, nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {} });
     await flush(); await flush(); await flush();
   });
-  const turnPost = env.posts.find(post => post.url.endsWith('/turns'));
+  const turnPost = env.posts.find(post => post.url.endsWith('/native-turn') && typeof post.body.message === 'string');
   assert.ok(turnPost);
-  assert.equal(turnPost.body.delivery, 'queue');
+  assert.equal(turnPost.body.message, 'Live optimistic queue row');
   assert.match(env.queueText(), /Live optimistic queue row/);
   assert.doesNotMatch(env.historyText(), /Live optimistic queue row/);
+});
+
+test('managed split switch to 插入 makes Enter steer and Cmd+Enter queue once without flipping the amber default', async ctx => {
+  const messages = [
+    { message_id: 'msg-active-only', role: 'user', text: 'Active prompt for split mode', turn_id: activeTurnId,
+      created_at: '2026-12-20T08:58:00Z' },
+  ];
+  const env = await mountConversation(ctx, { queue: [], messages });
+  const { ui, act, flush } = env;
+  const type = async (value: string) => {
+    await act(async () => { ui.root.findByType('textarea').props.onChange({ target: { value } }); });
+  };
+  const key = async (metaKey: boolean) => {
+    await act(async () => {
+      ui.root.findByType('textarea').props.onKeyDown({ key: 'Enter', metaKey, ctrlKey: false,
+        shiftKey: false, altKey: false, nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {} });
+      await flush(); await flush(); await flush();
+    });
+  };
+
+  await type('Enter follows the amber insert default');
+  await act(async () => { ui.root.findByProps({ 'data-split-send-toggle': 'true' }).props.onClick(); });
+  await act(async () => { ui.root.findByProps({ 'data-split-send-option': 'steer' }).props.onClick(); });
+  const split = () => ui.root.findByProps({ 'data-split-send': 'true' });
+  assert.equal(split().props['data-send-mode'], 'steer');
+  assert.match(String(split().props.className), /is-steer-default/);
+  await key(false);
+
+  const steerPosts = () => env.posts.filter(post => post.url.endsWith(`/turns/${activeTurnId}/steer`));
+  assert.equal(steerPosts().length, 1);
+  assert.equal(steerPosts()[0]!.body.message, 'Enter follows the amber insert default');
+  assert.equal(ui.root.findAllByProps({ 'data-original-steered': 'true' }).length, 1);
+
+  await type('Cmd+Enter takes the opposite queue action');
+  assert.equal(split().props['data-send-mode'], 'steer');
+  await key(true);
+  const queuePosts = env.posts.filter(post => post.url.endsWith('/native-turn') && typeof post.body.message === 'string');
+  assert.ok(queuePosts.length >= 1);
+  assert.equal(queuePosts.at(-1)!.body.message, 'Cmd+Enter takes the opposite queue action');
+  assert.equal(steerPosts().length, 1, 'the opposite chord must not steer');
+  await type('Default is still insert after the temporary queue');
+  assert.equal(split().props['data-send-mode'], 'steer');
 });
 
 test('persisted active-turn steer renders once as a badged user row and suppresses the optimistic duplicate', async ctx => {

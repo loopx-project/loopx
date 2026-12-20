@@ -15,6 +15,7 @@ import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../i
 import { channelRows, childTaskReportSummary, noteImageKey, noteImageLabel, withNotes, type Note, type NoteSource } from '../timeline';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
+import { SplitSendButton, type SplitSendMode } from './SplitSendButton';
 import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
 import { GoalCard } from './GoalCard';
 import { Lightbox } from './Lightbox';
@@ -319,6 +320,8 @@ interface Props {
   onEditQueued: (id: string) => Promise<{ text: string; images: OutgoingImage[]; videos?: PreparedVideo[] | Promise<PreparedVideo[]>; mentions?: AgentMention[] }>;
   /** Interrupt the running turn and send this waiting message next. */
   onSendQueuedNow: (id: string) => void;
+  /** The active executor accepts non-interrupting live steering; otherwise every send queues. */
+  canSteer?: boolean;
   /** Text to put back in the box, such as messages that were waiting when the user pressed stop. */
   discussion?: { prefix: string; consumed: () => void };
   restore: { text: string; nonce: number; mentions?: AgentMention[] } | null;
@@ -403,6 +406,7 @@ export function Composer({
   onRemoveQueued,
   onEditQueued,
   onSendQueuedNow,
+  canSteer = false,
   restore,
   discussion,
   note,
@@ -1008,6 +1012,11 @@ export function Composer({
   // moment it is touched. Anything in it, waiting in it, or focus keeps the whole box; so does a
   // new thread's strip of agent and directory, which is the choice being made.
   const [focused, setFocused] = useState(false);
+  // Session-local only: never restore the legacy global swap flag, and never carry
+  // an interrupting default into another conversation or the next turn.
+  const [sendMode, setSendMode] = useState<SplitSendMode>('queue');
+  useEffect(() => { setSendMode('queue'); }, [draftKey, draftGeneration]);
+  useEffect(() => { if (!running || !canSteer) setSendMode('queue'); }, [running, canSteer]);
   // Folding moves everything above the box down. A tap elsewhere takes the focus at the press, so
   // the box waits for the finger to lift, and the tap to land where it was aimed, before it folds.
   // `leaving` calls off a fold that is still waiting.
@@ -1085,10 +1094,11 @@ export function Composer({
   const goalControl = text.trim() === '/goal' ? 'show' : text.trim() === '/goal pause' ? 'pause' : text.trim() === '/goal clear' ? 'clear' : null;
   const immediate = !!goalControl && !!goal?.controls.includes(goalControl) && !images.length && !videos.length && !notes.length && !references.length && !mentions.length;
   const runningQueueSteerActive = running && !immediate && !taker && !voiceControls;
-  // Send and plain Enter always queue behind a running turn. Explicit queue
-  // promotion lives in the `.queue` tray; no persisted swap may turn Send into
-  // an interrupting steer.
-  const primaryRunningMode = 'queue' as const;
+  const steerAvailable = runningQueueSteerActive && canSteer;
+  // Plain Enter follows the visible session-local default. Cmd/Ctrl+Enter sends
+  // the opposite mode once, without mutating that default. Unsupported executors
+  // stay strict FIFO for both chords.
+  const primaryRunningMode: 'queue' | 'steer' = steerAvailable ? sendMode : 'queue';
   const queueFull = running && !immediate && queued.length >= MAX_QUEUED;
   const resolvingReference = referencePaste.pending > 0 || pickingReference || attachedReferences(references, notes).some(value => value.pending);
   const canSend = (hasContent || allowEmptySend) && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
@@ -1209,9 +1219,12 @@ export function Composer({
         notifyDraftKeys();
       }
     };
-    const effectiveMode: 'send' | 'queue' | 'steer' = runningQueueSteerActive
+    const selectedMode: 'send' | 'queue' | 'steer' = runningQueueSteerActive
       ? (requestedMode ?? primaryRunningMode)
       : 'send';
+    const effectiveMode: 'send' | 'queue' | 'steer' = selectedMode === 'steer' && !steerAvailable
+      ? 'queue'
+      : selectedMode;
     const slowTimer = setTimeout(() => setSlow(true), SLOW_SEND_MS);
     try {
       if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'), attached);
@@ -1323,6 +1336,15 @@ export function Composer({
     }
   };
 
+  const showSendButton = voiceControls ? hasContent || slow : !running || hasContent || slow;
+  const showSplitSend = Boolean(showSendButton && runningQueueSteerActive && hasContent && !slow);
+  const showStop = running && !slow && !showSendButton;
+  const splitTitle = queueFull
+    ? t('composer.queueMax', MAX_QUEUED)
+    : steerAvailable
+      ? t(sendMode === 'steer' ? 'composer.split.steerTitle' : 'composer.split.queueTitle')
+      : t('composer.split.strictTitle');
+
   const menuKeyDown = (e: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>): boolean => {
     if (menuOpen && !isImeComposing(e)) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -1366,8 +1388,9 @@ export function Composer({
     if (e.shiftKey || e.altKey || isImeComposing(e)) return;
     if (e.metaKey || e.ctrlKey) {
       e.preventDefault();
-      void submit(runningQueueSteerActive ? 'steer' : 'send');
-      return;
+      if (!runningQueueSteerActive) return void submit('send');
+      if (!steerAvailable) return void submit('queue');
+      return void submit(sendMode === 'queue' ? 'steer' : 'queue');
     }
     // Desktop: Enter sends (or queues/steers primary mode while running), Shift+Enter inserts a newline. Touch keyboards get the send button instead.
     const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
@@ -1839,15 +1862,28 @@ export function Composer({
             <div className="spacer" />
             {!collapsed && right}
             {composerActions}
-            {running && !slow && (
+            {showStop && (
               <button className="send-btn stop" onClick={onStop} aria-label={t('composer.stop')} title={t('composer.stopTurn')}>
                 <IconStop size={16} />
               </button>
             )}
-            {/* While a turn runs the send button appears on the right once there is something to queue;
-                the composer's click-capture guard suppresses any ghost click sliding onto stop after send unmounts. */}
-            {(voiceControls ? hasContent || slow : !running || hasContent || slow) && (
-              <button
+            {/* While a turn runs, the same right-hand slot becomes one queue/steer split control.
+                The click-capture guard suppresses ghost taps after the primary action unmounts. */}
+            {showSendButton && (showSplitSend ? <SplitSendButton
+              mode={primaryRunningMode === 'steer' ? 'steer' : 'queue'}
+              canSteer={steerAvailable}
+              disabled={!canSend}
+              label={primaryRunningMode === 'steer' ? t('composer.split.steer') : t('composer.split.queue')}
+              ariaLabel={primaryRunningMode === 'steer' ? t('composer.split.steerAria') : t('composer.queueSend')}
+              title={splitTitle}
+              primaryClassName="send-btn"
+              onPrimary={() => { void submit(); }}
+              onModeChange={setSendMode}
+              onPrimaryPointerDown={sendPointerDown}
+              onPrimaryPointerMove={sendPointerMove}
+              onPrimaryPointerUp={sendPointerUp}
+              onPrimaryPointerCancel={sendPointerCancel}
+            /> : <button
                 className={`send-btn${slow ? ' sending' : ''}`}
                 onPointerDown={sendPointerDown}
                 onPointerMove={sendPointerMove}

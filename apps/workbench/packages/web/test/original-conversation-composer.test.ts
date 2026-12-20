@@ -5,6 +5,13 @@ import { openPopoverTrigger } from './popover-test-utils';
 
 const target = { sessionId: 's', goalId: 'goal', agentId: 'reader', instance: 'one', updatedAt: null };
 
+function textOf(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (!node || typeof node !== 'object') return '';
+  const children = (node as { children?: unknown[] }).children;
+  return Array.isArray(children) ? children.map(textOf).join('') : '';
+}
+
 async function renderComposer(ctx: import('node:test').TestContext) {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
@@ -30,7 +37,7 @@ async function renderComposer(ctx: import('node:test').TestContext) {
       ? Object.defineProperty(globalThis, key, previous)
       : Reflect.deleteProperty(globalThis, key));
   }
-  return { React, act, create, OriginalConversationComposer };
+  return { React, act, create, OriginalConversationComposer, localStore };
 }
 
 test('managed composer stays collapsed and queue-only until focus, draft, or the + menu opens', async ctx => {
@@ -93,10 +100,73 @@ test('managed composer stays collapsed and queue-only until focus, draft, or the
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.addImage')));
   assert.equal(ui.root.findByType('textarea').parent?.props.className, 'original-composer-pill');
 
-  // Typing a draft enables the single circular queue/send action.
+  // Typing a draft enables the clean strict queue action when executor support is unknown.
   await act(async () => {
     ui.root.findByType('textarea').props.onChange({ target: { value: '继续整理已确认的结论' } });
   });
   assert.equal(ui.root.findByProps({ 'data-original-composer-submit': 'true' }).props.disabled, false);
   assert.equal(ui.root.findAllByProps({ 'data-original-composer-swap': 'true' }).length, 0);
+  assert.equal(ui.root.findByProps({ 'data-split-send': 'true' }).props['data-send-mode'], 'queue');
+  assert.equal(ui.root.findAllByProps({ 'data-split-send-toggle': 'true' }).length, 0,
+    'unknown executor keeps strict FIFO and hides the chevron');
+  assert.equal(ui.root.findByProps({ 'data-split-send-label': 'true' }).children.join(''), t('composer.split.queue'));
+});
+
+test('managed Codex split menu exposes two Liquid Glass choices and amber steer-default state', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  let ui!: ReturnType<typeof create>;
+  const activeTurn = { turnId: 'run-codex', status: 'running', eventsPath: '/events', startedAt: null };
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: { ...target, executorId: 'codex' }, activeTurn, steeringSupported: true,
+      imagesEnabled: true, steeringImages: true, onHistory: () => {},
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  await act(async () => {
+    ui.root.findByType('textarea').props.onChange({ target: { value: 'Insert this exact guidance' } });
+  });
+
+  const split = () => ui.root.findByProps({ 'data-split-send': 'true' });
+  const toggle = () => ui.root.findByProps({ 'data-split-send-toggle': 'true' });
+  assert.equal(split().props['data-send-mode'], 'queue');
+  assert.equal(toggle().props['aria-expanded'], false);
+  assert.equal(toggle().props['aria-haspopup'], 'menu');
+  await act(async () => { toggle().props.onClick(); });
+  assert.equal(toggle().props['aria-expanded'], true);
+  const menu = ui.root.findAllByProps({ role: 'menu' })
+    .find(node => node.props['aria-label'] === t('composer.split.menuLabel'))!;
+  assert.match(String(menu.props.className), /pop-panel anchored-pop/);
+  const queue = ui.root.findByProps({ 'data-split-send-option': 'queue' });
+  const steer = ui.root.findByProps({ 'data-split-send-option': 'steer' });
+  assert.equal(queue.props['aria-checked'], true);
+  assert.equal(steer.props['aria-checked'], false);
+  assert.match(textOf(menu), /✓/);
+  await act(async () => { steer.props.onClick(); });
+  assert.equal(split().props['data-send-mode'], 'steer');
+  assert.match(String(split().props.className), /is-steer-default/);
+  assert.equal(ui.root.findByType('form').props['data-original-composer-mode'], 'steer');
+  assert.equal(ui.root.findByProps({ 'data-split-send-label': 'true' }).children.join(''), t('composer.split.steer'));
+  assert.equal(ui.root.findAllByProps({ 'data-composer-swap': 'true' }).length, 0);
+});
+
+test('managed agy-cli composer hides the split chevron and remains queue-only even with a stale swap key', async ctx => {
+  const { React, act, create, OriginalConversationComposer, localStore } = await renderComposer(ctx);
+  localStore.set('loopx.original.swapQueueSteer', '1');
+  let ui!: ReturnType<typeof create>;
+  const activeTurn = { turnId: 'run-agy', status: 'running', eventsPath: '/events', startedAt: null };
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: { ...target, executorId: 'agy-cli' }, activeTurn, steeringSupported: false,
+      onHistory: () => {},
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  await act(async () => {
+    ui.root.findByType('textarea').props.onChange({ target: { value: 'Strict FIFO follow-up' } });
+  });
+  assert.equal(ui.root.findAllByProps({ 'data-split-send-toggle': 'true' }).length, 0);
+  assert.match(String(ui.root.findByProps({ 'data-split-send': 'true' }).props.className), /is-strict/);
+  assert.equal(ui.root.findByProps({ 'data-split-send': 'true' }).props['data-send-mode'], 'queue');
+  assert.equal(ui.root.findAllByProps({ 'data-original-composer-steer': 'true' }).length, 0);
 });

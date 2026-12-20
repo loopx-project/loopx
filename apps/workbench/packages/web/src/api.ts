@@ -1558,6 +1558,8 @@ export interface AgentInfo {
     streamBridge?: StreamBridgeCapability;
     effortLevels: string[];
     images: boolean;
+    /** The adapter can accept guidance into the currently running turn without stopping it. */
+    steering?: boolean;
     deleteSession: boolean;
     /** Can list its past sessions and replay them, so they can be imported. */
     history: boolean;

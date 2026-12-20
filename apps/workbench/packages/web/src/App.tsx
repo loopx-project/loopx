@@ -5357,6 +5357,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           onRemoveQueued={removeQueued}
           onEditQueued={editQueued}
           onSendQueuedNow={sendQueuedNow}
+          canSteer={Boolean(selected && activeCaps?.steering && (!selected.coordination || selected.coordination.rootId === selected.id) && !selectedMainGoalId)}
           restore={restore}
           note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
           onNoteConsumed={consumeNote}

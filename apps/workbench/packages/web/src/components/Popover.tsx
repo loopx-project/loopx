@@ -10,6 +10,7 @@ interface Props {
   triggerTitle?: string;
   triggerLabel?: string;
   triggerTestId?: string;
+  triggerData?: Record<string, string | boolean | undefined>;
   triggerBusy?: boolean;
   panelClassName?: string;
   trigger?: ReactNode;
@@ -43,6 +44,7 @@ export function Popover({
   triggerTitle,
   triggerLabel,
   triggerTestId,
+  triggerData,
   triggerBusy,
   panelClassName,
   trigger,
@@ -205,6 +207,7 @@ export function Popover({
         type="button"
         className={triggerClassName}
         data-testid={triggerTestId}
+        {...triggerData}
         title={triggerTitle}
         aria-label={triggerLabel}
         aria-haspopup="menu"

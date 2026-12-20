@@ -129,6 +129,9 @@ test('mixed paste keeps its text separate and queues images normally on a runnin
   await paste('diagram ');
   assert.equal(editor().props.value, 'diagram details');
   assert.equal(ui.root.findByType('form').props['data-original-composer-mode'], 'queue');
+  assert.equal(ui.root.findAllByProps({ 'data-split-send-toggle': 'true' }).length, 0,
+    'images cannot be steered when the runtime lacks live image steering');
+  assert.equal(ui.root.findByProps({ 'data-split-send': 'true' }).props['data-split-send-strict'], 'true');
   assert.equal(ui.root.findAllByProps({ role: 'status' }).length, 0,
     'queued images need no live steering channel');
   assert.equal(ui.root.findByType('img').props.src, image.data_url);

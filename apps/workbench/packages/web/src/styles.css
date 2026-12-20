@@ -3094,6 +3094,148 @@ html.list-open body {
   animation: spin 0.7s linear infinite;
 }
 
+/* Shared active-turn split send: one primary action plus a default-mode menu. */
+.split-send {
+  display: inline-flex;
+  align-items: stretch;
+  flex: none;
+  height: 36px;
+  margin-left: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-fg);
+  transition: background 0.16s ease, box-shadow 0.16s ease, opacity 0.12s ease;
+}
+.split-send.is-steer-default {
+  background: var(--warn);
+  color: var(--accent-fg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 16%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--warn) 34%, transparent);
+}
+.split-send.is-disabled { opacity: 0.38; }
+.split-send-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  min-width: 58px;
+  height: 100%;
+  margin: 0;
+  padding: 0 11px 0 14px;
+  border: 0;
+  border-radius: var(--radius-pill) 0 0 var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.split-send-primary:hover:not(:disabled),
+.split-send-toggle:hover:not(:disabled) { background: color-mix(in srgb, currentColor 11%, transparent); }
+.split-send-primary:active:not(:disabled),
+.split-send-toggle:active:not(:disabled) { background: color-mix(in srgb, currentColor 17%, transparent); }
+.split-send-primary:disabled { background: transparent; color: inherit; cursor: default; opacity: 1; }
+.split-send-primary.send-btn {
+  width: auto;
+  min-width: 58px;
+  height: 100%;
+  margin: 0;
+  border-radius: var(--radius-pill) 0 0 var(--radius-pill);
+  background: transparent;
+  color: inherit;
+}
+.split-send-primary.send-btn:not(:disabled):active { transform: none; }
+.split-send > .pop { display: inline-flex; width: 28px; height: 100%; flex: none; }
+.split-send-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-inline-start: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 0 var(--radius-pill) var(--radius-pill) 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.82;
+  cursor: pointer;
+}
+.split-send-toggle svg { transition: transform 0.16s ease; }
+.split-send-toggle[aria-expanded='true'] svg { transform: rotate(180deg); }
+.split-send.is-strict .split-send-primary { border-radius: var(--radius-pill); padding-inline: 14px; }
+.split-send-primary:focus-visible,
+.split-send-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.split-send.is-steer-default .split-send-primary:focus-visible,
+.split-send.is-steer-default .split-send-toggle:focus-visible { outline-color: var(--warn); }
+.split-send-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+.pop-panel.split-send-menu {
+  width: min(326px, calc(100vw - 24px));
+  min-width: 0;
+  padding: 6px;
+}
+.split-send-menu-heading {
+  padding: 5px 9px 6px;
+  color: var(--faint);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.split-send-option {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  min-height: 52px;
+  padding: 9px;
+}
+.split-send-check {
+  justify-content: center;
+  width: 16px;
+  color: var(--positive);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.split-send-option .pop-item-text { gap: 2px; }
+.split-send-option .pop-item-label { font-size: 13.5px; font-weight: 620; white-space: nowrap; }
+.split-send-option .pop-item-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.split-send-shortcut {
+  margin-top: 1px;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-bottom-width: 1.5px;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .split-send { height: 34px; }
+  .split-send-primary { min-width: 54px; padding-inline: 10px 12px; }
+  .split-send-primary.send-btn { min-width: 54px; }
+  .split-send-option { min-height: 54px; padding: 10px 8px; gap: 7px; }
+  .split-send-option .pop-item-label { font-size: 14px; }
+  .split-send-option .pop-item-hint { font-size: 12px; }
+}
+
 /* ---------- Popover (menus that replace native selects) ---------- */
 
 .pop {

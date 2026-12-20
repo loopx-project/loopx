@@ -335,7 +335,8 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
       queued={thread.queued} modelQueue={thread.modelQueue ?? null}
       onRemoveQueued={id => void api.removeQueued(thread.id, id).then(refresh).catch(reportError)}
       onEditQueued={async id => { const taken = await api.removeQueued(thread.id, id); return { ...taken, videos: await restoreVideos(api, thread.id, taken.videos) }; }}
-      onSendQueuedNow={id => void api.sendQueuedNow(thread.id, id).then(refresh).catch(reportError)} />}
+      onSendQueuedNow={id => void api.sendQueuedNow(thread.id, id).then(refresh).catch(reportError)}
+      canSteer={caps?.steering === true} />}
     {thread && waiting[0] && <ActionSheet key={waiting[0].item.key} target={waiting[0]} index={1} total={waiting.length}
       roots={[thread.cwd, thread.cwdReal]}
       onAnswer={async (id, answer) => { await api.answerInput(id, answer); await refresh(); }}
