@@ -851,6 +851,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--verify-tree-repo", type=Path,
                         help="Run the full offline release profile from this trusted, clean Git checkout.")
     parser.add_argument("--verify-tree-revision", help="Required with --verify-tree-repo. Supply the reviewed full commit SHA.")
+    parser.add_argument("--verify-tree-diagnostics-dir", type=Path,
+                        help="New private directory outside both checkouts and the receipt directory. "
+                             "Retain only the last 64 KiB of a failed pack's output locally.")
     parser.add_argument("--only-verify-tree", action="store_true",
                         help="Write only the required VerifyTree release receipt, without running pytest shards.")
     parser.add_argument("--resume", action="store_true")
@@ -895,7 +898,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         pytest_receipt.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
     reviewed_revision = args.verify_tree_revision or ""
-    if args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None:
+    if (args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None
+            or args.verify_tree_diagnostics_dir):
         # Even an omitted release pin must invalidate an older success.
         receipt_path.unlink(missing_ok=True)
         if not args.verify_tree_repo or not reviewed_revision:
@@ -936,9 +940,23 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         from scripts.qualify_release_verify_tree import run_release_verify_tree
 
         try:
+            diagnostics = args.verify_tree_diagnostics_dir
+            if diagnostics is not None:
+                diagnostics = diagnostics.expanduser()
+                if diagnostics.is_symlink():
+                    raise ValueError("VerifyTree diagnostics require a new private directory")
+                # A case-insensitive filesystem can resolve two differently spelt
+                # paths to the same directory without normalizing their spelling.
+                try:
+                    diagnostics = diagnostics.parent.resolve(strict=True) / diagnostics.name
+                    protected = (repo_root, args.verify_tree_repo.expanduser(), output_dir)
+                    if any(parent.samefile(root) for parent in diagnostics.parents for root in protected):
+                        raise ValueError("Keep VerifyTree diagnostics outside both checkouts and release receipts")
+                except (OSError, RuntimeError):
+                    raise ValueError("Cannot verify private VerifyTree diagnostics directory") from None
             summary = run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
-                expected_revision=reviewed_revision,
+                expected_revision=reviewed_revision, diagnostics=diagnostics,
             )
             digest = _canonical_sha256(summary)
             issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)

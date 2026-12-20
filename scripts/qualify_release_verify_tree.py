@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import subprocess
@@ -31,6 +32,7 @@ def _pack_environment(home: Path) -> dict[str, str]:
 
 def run_release_verify_tree(
     *, core: Path, source: dict[str, Any], pack_repo: Path, expected_revision: str,
+    diagnostics: Path | None = None,
 ) -> dict[str, Any]:
     """Collect full-pack evidence. No external checkout is discovered or executed during reduction."""
     packs = pack_repo.expanduser().resolve()
@@ -43,20 +45,36 @@ def run_release_verify_tree(
     runner = packs / runner_path
     if not runner.is_file() or runner.resolve() != runner:
         raise ValueError("missing trusted VerifyTree runner")
+    if diagnostics is not None:
+        try:
+            diagnostics.mkdir(mode=0o700)
+        except OSError:
+            raise ValueError("VerifyTree diagnostics require a new private directory") from None
     results = []
     for pack_id in required_release_verify_tree_packs():
         with tempfile.TemporaryDirectory(prefix="release-vt-") as tmp:
             home = Path(tmp).resolve()
             output = home / "evidence.json"
             print(f"Running offline VerifyTree pack {pack_id}", file=sys.stderr, flush=True)
-            result = subprocess.run(
-                [sys.executable, str(runner), "--core-repo", str(core), "--pack", pack_id,
-                 "--release-evidence-out", str(output)],
-                cwd=home, env=_pack_environment(home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            if result.returncode or not output.is_file() or output.is_symlink() or output.stat().st_size > 8192:
-                raise ValueError(f"offline VerifyTree pack {pack_id} failed or produced no full coverage evidence")
+            # Never route private runner output through a public console or receipt.
+            with (tempfile.TemporaryFile() if diagnostics else nullcontext()) as capture:
+                result = subprocess.run(
+                    [sys.executable, str(runner), "--core-repo", str(core), "--pack", pack_id,
+                     "--release-evidence-out", str(output)],
+                    cwd=home, env=_pack_environment(home),
+                    stdout=capture if capture is not None else subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT, check=False,
+                )
+                if result.returncode or not output.is_file() or output.is_symlink() or output.stat().st_size > 8192:
+                    if capture is not None and diagnostics is not None:
+                        capture.seek(max(0, capture.seek(0, os.SEEK_END) - 65536))
+                        try:
+                            fd = os.open(diagnostics / f"{pack_id}.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                            with os.fdopen(fd, "wb") as log:
+                                log.write(capture.read(65536))
+                        except OSError:
+                            raise ValueError(f"offline VerifyTree pack {pack_id} failed, diagnostics unavailable") from None
+                    raise ValueError(f"offline VerifyTree pack {pack_id} failed or produced no full coverage evidence")
             try:
                 report = read_release_json(output)
             except (OSError, ValueError) as exc:
