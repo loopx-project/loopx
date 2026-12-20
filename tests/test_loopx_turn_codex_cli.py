@@ -1234,7 +1234,7 @@ def test_stopped_source_goal_rejects_resume_before_provider_launch(
         "goal_admission": admission,
     }
     run_codex_cli_host(request, **options)
-    binding = next((tmp_path / "runtime").glob("goals/*/turn-sessions/*.json"))
+    binding, = _session_files(tmp_path / "runtime")
     original_binding = binding.read_bytes()
 
     with source_session_registry_transaction(
@@ -1640,9 +1640,8 @@ def test_codex_source_session_rejects_alias_only_descriptor(
     project.mkdir()
     request = _request()
     _run_fixture_codex(request, runtime_root, project, executable)
-    descriptor_path = next(
-        (runtime_root / "goals" / "fixture-goal" / "turn-sessions").glob("*.json")
-    )
+    descriptor_path, = _session_files(runtime_root)
+    assert descriptor_path.parent == runtime_root / "goals" / "fixture-goal" / "turn-sessions"
     descriptor_before = descriptor_path.read_bytes()
     admission = _source_admission(tmp_path)
 
