@@ -22,7 +22,8 @@ registerHooks({
 });
 
 const { BackStrip } = await import('../src/components/BackStrip.js');
-const { StewardStatusDock } = await import('../src/components/StewardInlineCards.js');
+const { StewardBoard } = await import('../src/components/StewardBoard.js');
+const { buildStewardBoardModel } = await import('../src/loopx/steward-board.js');
 const { ThreadPeek } = await import('../src/components/ThreadPeek.js');
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -372,7 +373,7 @@ test('threadProjectName resolves worktree hashes back to the real repository nam
   assert.equal(threadProjectName(regularThread), 'demo-app');
 });
 
-test('StewardStatusDock routes dispatched child tasks to onPeekSession while keeping goal rows on onOpenThread', async () => {
+test('StewardBoard opens child tasks, approvals and linked goals in the thread drawer', async () => {
   const peeked: Array<{ target: unknown; title?: string }> = [];
   const opened: string[] = [];
 
@@ -429,9 +430,13 @@ test('StewardStatusDock routes dispatched child tasks to onPeekSession while kee
   let renderer!: ReactTestRenderer;
   await act(async () => {
     renderer = create(
-      createElement(StewardStatusDock, {
-        waitingGoals: [{ goalId: 'goal-1', title: 'Main Loop Goal', summary: 'Waiting', threadId: 'goal-main-thread' }],
-        surface,
+      createElement(StewardBoard, {
+        model: buildStewardBoardModel({
+          surface,
+          waitingGoals: [{ goalId: 'goal-1', title: 'Main Loop Goal', summary: 'Waiting', threadId: 'goal-main-thread' }],
+        }),
+        mode: 'dock', goals: [], attention: [], token: undefined, failure: null, loading: false,
+        threads: [], defaultAgent: 'codex', onClose() {}, onRefresh() {},
         api: {} as Api,
         onChanged: () => undefined,
         onOpenThread: (id) => opened.push(id),
@@ -441,49 +446,24 @@ test('StewardStatusDock routes dispatched child tasks to onPeekSession while kee
     await tick();
   });
 
-  // In-progress child task opens in ThreadPeek side drawer via onPeekSession.
-  await act(async () => {
-    renderer.root.findByProps({ 'data-dock-pill': 'in_progress' }).props.onClick();
-    await tick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ className: 'steward-tray-row' }).props.onClick();
-    await tick();
-  });
+  const openRow = async (props: Record<string, string>) => {
+    await act(async () => {
+      renderer.root.findByProps(props).findByProps({ className: 'steward-board-row-main' }).props.onClick();
+      await tick();
+    });
+  };
+  await openRow({ 'data-task-id': 't-run' });
   assert.deepEqual(peeked.at(-1), { target: { kind: 'thread', threadId: 'child-running' }, title: 'Run benchmarks' });
-  assert.deepEqual(opened, []);
-
-  // Reviewing child task also opens in ThreadPeek side drawer via onPeekSession.
-  await act(async () => {
-    renderer.root.findByProps({ 'data-dock-pill': 'reviewing' }).props.onClick();
-    await tick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ className: 'steward-tray-row' }).props.onClick();
-    await tick();
-  });
+  await openRow({ 'data-review-row-id': 't-rev' });
   assert.deepEqual(peeked.at(-1), { target: { kind: 'thread', threadId: 'child-reviewing' }, title: 'Review PR diff' });
-
-  // Needs-you tray: Goal row navigates via onOpenThread, while inline child card peeks via onPeekSession.
-  await act(async () => {
-    renderer.root.findByProps({ 'data-dock-pill': 'needs_you' }).props.onClick();
-    await tick();
-  });
   await act(async () => {
     renderer.root.findByProps({ className: 'steward-card-link' }).props.onClick();
     await tick();
   });
   assert.deepEqual(peeked.at(-1), { target: { kind: 'thread', threadId: 'child-approval' }, title: undefined });
-
-  await act(async () => {
-    renderer.root.findByProps({ 'data-dock-pill': 'needs_you' }).props.onClick();
-    await tick();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ className: 'steward-tray-row' }).props.onClick();
-    await tick();
-  });
-  assert.deepEqual(opened, ['goal-main-thread']);
+  await openRow({ 'data-needs-kind': 'waiting_goal' });
+  assert.deepEqual(peeked.at(-1), { target: { kind: 'thread', threadId: 'goal-main-thread' }, title: 'Main Loop Goal' });
+  assert.deepEqual(opened, []);
 
   await act(async () => {
     renderer.unmount();
