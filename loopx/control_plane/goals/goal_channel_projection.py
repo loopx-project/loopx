@@ -32,23 +32,55 @@ _RUN_RENDERED_FIELDS: frozenset[str] = frozenset(
 _MAX_SCALAR_BYTES = 4096
 _MAX_RENDERED_TEXT_CHARS = 512
 _MAX_INLINE_CONTAINER_NODES = 64
+_JSON_ATOM_TYPES = frozenset((str, int, float, bool, type(None)))
+_JSON_NON_STR_SCALARS = frozenset((int, float, bool, type(None)))
 
 
 def _plain_json(value: object) -> object:
+    value_type = type(value)
+    if value_type is str or value_type in _JSON_ATOM_TYPES:
+        return value
+    if value_type is dict:
+        mapping = cast(dict[object, object], value)
+        return {
+            (key if type(key) is str else str(key)): (
+                entry
+                if (type(entry) is str or type(entry) in _JSON_ATOM_TYPES)
+                else _plain_json(entry)
+            )
+            for key, entry in mapping.items()
+        }
+    if value_type is list or value_type is tuple:
+        seq = cast(Sequence[object], value)
+        return [
+            entry
+            if (type(entry) is str or type(entry) in _JSON_ATOM_TYPES)
+            else _plain_json(entry)
+            for entry in seq
+        ]
     if isinstance(value, Mapping):
-        return {str(key): _plain_json(entry) for key, entry in value.items()}
+        return {
+            (key if type(key) is str else str(key)): _plain_json(entry)
+            for key, entry in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_plain_json(entry) for entry in value]
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if isinstance(value, (bool, int, float, str)):
         return value
     return str(value)
 
 
 def _record_raw_summary(value: object, summary_keys: dict[str, object]) -> bool:
-    if isinstance(value, Mapping):
+    value_type = type(value)
+    if value_type is str:
+        return _private_value(value)
+    if value_type in _JSON_NON_STR_SCALARS:
+        return False
+    if value_type is dict or isinstance(value, Mapping):
         has_private = False
-        for key, child in value.items():
-            key_str = str(key)
+        mapping = cast(Mapping[object, object], value)
+        for key, child in mapping.items():
+            key_str = key if type(key) is str else str(key)
             if _record_raw_summary(child, summary_keys):
                 summary_keys[key_str] = "/private/"
                 has_private = True
@@ -57,15 +89,16 @@ def _record_raw_summary(value: object, summary_keys: dict[str, object]) -> bool:
             if _private_value(key_str):
                 has_private = True
         return has_private
-    if isinstance(value, (list, tuple)):
+    if value_type is list or value_type is tuple or isinstance(value, (list, tuple)):
         has_private = False
-        for child in value:
+        seq = cast(Sequence[object], value)
+        for child in seq:
             if _record_raw_summary(child, summary_keys):
                 has_private = True
         return has_private
     if isinstance(value, str):
         return _private_value(value)
-    if value is None or isinstance(value, (bool, int, float)):
+    if isinstance(value, (bool, int, float)):
         return False
     return _private_value(str(value))
 
@@ -74,16 +107,27 @@ def _container_within_inline_budget(value: object, remaining: list[int]) -> bool
     if remaining[0] <= 0:
         return False
     remaining[0] -= 1
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            if len(str(key)) > _MAX_SCALAR_BYTES or not _container_within_inline_budget(child, remaining):
+    value_type = type(value)
+    if value_type is str:
+        return len(cast(str, value)) <= _MAX_SCALAR_BYTES
+    if value_type in _JSON_NON_STR_SCALARS:
+        return True
+    if value_type is dict or isinstance(value, Mapping):
+        mapping = cast(Mapping[object, object], value)
+        for key, child in mapping.items():
+            key_str = key if type(key) is str else str(key)
+            if len(key_str) > _MAX_SCALAR_BYTES or not _container_within_inline_budget(child, remaining):
                 return False
         return True
-    if isinstance(value, (list, tuple)):
-        return all(_container_within_inline_budget(child, remaining) for child in value)
+    if value_type is list or value_type is tuple or isinstance(value, (list, tuple)):
+        seq = cast(Sequence[object], value)
+        for child in seq:
+            if not _container_within_inline_budget(child, remaining):
+                return False
+        return True
     if isinstance(value, str):
         return len(value) <= _MAX_SCALAR_BYTES
-    if value is None or isinstance(value, (bool, int, float)):
+    if isinstance(value, (bool, int, float)):
         return True
     return len(str(value)) <= _MAX_SCALAR_BYTES
 

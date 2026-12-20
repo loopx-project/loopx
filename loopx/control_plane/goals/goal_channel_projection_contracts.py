@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, TypedDict
+from typing import Literal, TypedDict, cast
 
 
 GOAL_CHANNEL_PROJECTION_SCHEMA_VERSION = "goal_channel_projection_v0"
@@ -30,6 +30,7 @@ PRIVATE_VALUE_HINTS: tuple[str, ...] = (
 
 _PRIVATE_DOC_HOST = ".".join(("byte" + "dance", "lark" + "office"))
 _PRIVATE_TEXT_MARKERS: tuple[str, ...] = (_PRIVATE_DOC_HOST, *PRIVATE_VALUE_HINTS)
+_JSON_SCALAR_TYPES = frozenset((bool, int, float, type(None)))
 
 _TodoRole = Literal["user", "agent"]
 _GoalChannelMode = Literal["read_only"]
@@ -77,9 +78,42 @@ def _as_mappings(values: Sequence[Mapping[str, object]] | None) -> list[dict[str
     return [dict(item) for item in values if isinstance(item, Mapping)]
 
 
+def _private_str(text: str) -> bool:
+    if len(text) < 7:
+        return False
+    has_slash = "/" in text
+    has_dash = "-" in text
+    has_dot = "." in text
+    if not (has_slash or has_dash or has_dot):
+        return False
+    lowered = text.lower()
+    if has_slash and ("/private/" in lowered or "/users/" in lowered):
+        return True
+    if has_dash and "-value" in lowered and (
+        "credential-value" in lowered
+        or "secret-value" in lowered
+        or "token-value" in lowered
+    ):
+        return True
+    if has_dot and _PRIVATE_DOC_HOST in lowered:
+        return True
+    return False
+
+
 def _private_value(value: object) -> bool:
-    text = str(value).lower()
-    return any(marker in text for marker in _PRIVATE_TEXT_MARKERS)
+    value_type = type(value)
+    if value_type is str:
+        return _private_str(cast(str, value))
+    if value_type in _JSON_SCALAR_TYPES:
+        return False
+    return _private_str(str(value))
+
+
+def _has_raw_material_key_hint(lowered_key: str) -> bool:
+    for hint in RAW_MATERIAL_KEY_HINTS:
+        if hint in lowered_key:
+            return True
+    return False
 
 
 def compact_goal_channel_text(value: object, *, limit: int = 180) -> str | None:
@@ -113,17 +147,32 @@ def _copy_compact_text_fields(
 def _raw_material_keys(*values: object) -> list[str]:
     keys: set[str] = set()
 
-    def visit(value: object) -> None:
-        if isinstance(value, Mapping):
-            for key, child in value.items():
-                key_str = str(key)
+    def visit(value: object) -> bool:
+        value_type = type(value)
+        if value_type is str:
+            return _private_str(cast(str, value))
+        if value_type in _JSON_SCALAR_TYPES:
+            return False
+        if value_type is dict or isinstance(value, Mapping):
+            has_private = False
+            mapping = cast(Mapping[object, object], value)
+            for key, child in mapping.items():
+                key_str = key if type(key) is str else str(key)
+                child_private = visit(child)
                 lowered = key_str.lower()
-                if any(hint in lowered for hint in RAW_MATERIAL_KEY_HINTS) or _private_value(child):
+                if child_private or _has_raw_material_key_hint(lowered):
                     keys.add(key_str)
-                visit(child)
-        elif isinstance(value, list):
-            for child in value:
-                visit(child)
+                if child_private or _private_str(key_str):
+                    has_private = True
+            return has_private
+        if value_type is list or value_type is tuple:
+            has_private = False
+            seq = cast(Sequence[object], value)
+            for child in seq:
+                if visit(child):
+                    has_private = True
+            return has_private
+        return _private_str(str(value))
 
     for value in values:
         visit(value)
