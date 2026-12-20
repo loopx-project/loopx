@@ -457,6 +457,8 @@ def main() -> None:
     elif args.command == "ensure":
         ensure(args.previous, source_revision=args.source_revision)
     elif args.command == "verify":
+        if args.source and not (ROOT / contract.legacy_dashboard_relpath(ROOT) / "package.json").is_file():
+            raise RuntimeError("verify --source requires dashboard sources in this checkout")
         contract.validate_bundle(args.bundle, source_root=ROOT if args.source else None)
         print("Chat bundle verified")
     elif args.command == "release-build":

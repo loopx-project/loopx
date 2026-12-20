@@ -102,6 +102,19 @@ def test_source_update_and_asset_corruption_are_rejected(source, tmp_path):
         validate_bundle(builder.OUTPUT)
 
 
+def test_explicit_source_verification_requires_dashboard_sources(source, tmp_path, monkeypatch):
+    builder.build(None)
+    monkeypatch.setattr(sys, "argv", ["chat_bundle.py", "verify", "--source"])
+    builder.main()
+    (tmp_path / "apps/presentation/dashboard/package.json").unlink()
+    with pytest.raises(RuntimeError, match="requires dashboard sources"):
+        builder.main()
+
+    # An installed bundle can still be verified without a checkout.
+    monkeypatch.setattr(sys, "argv", ["chat_bundle.py", "verify"])
+    builder.main()
+
+
 def test_ensure_pins_requested_revision_without_changing_ordinary_reuse(source, monkeypatch):
     original_revision = "a" * 40
     next_revision = "b" * 40
