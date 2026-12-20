@@ -38,5 +38,8 @@ same private path and do not restart a running service automatically.
 
 Targets are macOS 14+ arm64/x64 (conservative for Node's 13.5 minimum), Linux
 glibc 2.28+ arm64/x64 and Windows arm64/x64. Node's OS/kernel prerequisites still
-apply. These are build targets, not a completed execution matrix. Core's runtime
-extra, candidate-release production and public publication remain separate work.
+apply. These are build targets, not a completed execution matrix. The split
+candidate workflow builds all six targets and qualifies its native Linux x64
+wheel. Install `loopx-core[runtime]` from the matching candidate wheelhouse to
+select this package; bare Core and Meta omit it. Candidate upload is not public
+publication or proof that cross-built targets execute correctly.

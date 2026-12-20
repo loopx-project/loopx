@@ -62,6 +62,16 @@ jobs:
             python packages/loopx-core/prepare.py --distribution "$distribution" --output "$source_dir"
             uv build --no-create-gitignore --sdist --wheel --out-dir "$release_dir/packages" "$source_dir"
           done < "$meta_source/requires-release.txt"
+          runtime_source="$staging_dir/loopx-node-runtime"
+          python packages/loopx-core/prepare.py --distribution loopx-node-runtime --output "$runtime_source"
+          uv build --no-create-gitignore --sdist --out-dir "$release_dir/packages" "$runtime_source"
+          runtime_version="$(cat "$runtime_source/VERSION")"
+          export LOOPX_DESKTOP_NODE_CACHE_DIR="$RUNNER_TEMP/split-node-archives"
+          python -c 'import runpy; print(*runpy.run_path("scripts/desktop_node_sidecar.py")["NODE_SIDECAR_TARGETS"], sep="\n")' > "$staging_dir/node-targets.txt"
+          while IFS= read -r target; do
+            LOOPX_NODE_RUNTIME_TARGET="$target" uv build --no-create-gitignore --wheel \
+              --out-dir "$release_dir/packages" "$release_dir/packages/loopx_node_runtime-$runtime_version.tar.gz"
+          done < "$staging_dir/node-targets.txt"
           python scripts/release_artifacts.py normalize-sdist --split --dist-dir "$release_dir/packages" \
             --source-date-epoch "$SOURCE_DATE_EPOCH"
           python scripts/release_artifacts.py write-checksums --split --dist-dir "$release_dir/packages" \
@@ -82,7 +92,7 @@ jobs:
           wheelhouse="$RUNNER_TEMP/split-release-wheelhouse"
           release_pins="$RUNNER_TEMP/split-release-sources/loopx/requires-release.txt"
           python -m pip download --disable-pip-version-check --no-index --no-deps --only-binary=:all: \
-            --find-links "$package_dir" --dest "$wheelhouse" "loopx==${RELEASE_TAG#v}" --requirement "$release_pins"
+            --find-links "$package_dir" --dest "$wheelhouse" "loopx==${RELEASE_TAG#v}" "loopx-node-runtime==${RELEASE_TAG#v}" --requirement "$release_pins"
           python -m pip download --disable-pip-version-check --only-binary=:all: \
             --dest "$wheelhouse" "$wheelhouse"/*.whl
       - name: Qualify installed Core and Standard journeys from the split candidate
@@ -141,6 +151,7 @@ jobs:
           python scripts/release_artifacts.py verify-split-install --dist-dir "$release_dir/packages" \
             --checksum-file "$release_dir/SHA256SUMS" --report "$install_report"
           "$install_dir/bin/python" -m pip check
+          "$install_dir/bin/python" -I -c 'import importlib.util; assert importlib.util.find_spec("loopx_node_runtime") is None'
           cd "$RUNNER_TEMP"
           "$install_dir/bin/loopx" --format json doctor --installation-only --deep
           "$install_dir/bin/loopx" --format json preset list > "$RUNNER_TEMP/split-presets.json"
@@ -163,6 +174,46 @@ jobs:
           if payload.get("read_boundary", {}).get("release_mutation_invoked"):
               raise SystemExit("Release qualification refusal mutated the release")
           PY
+          "$install_dir/bin/loopx" --help > /dev/null
+          "$install_dir/bin/loopx" --version > /dev/null
+      - name: Qualify explicit Core runtime selection and removal
+        shell: bash
+        env:
+          LOOPX_USAGE_PING: "0"
+          LOOPX_EFFECT_RUNTIME_TRANSPORT: stdio
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          release_dir="$PWD/dist/split-release-candidate"
+          install_dir="$RUNNER_TEMP/split-core-runtime-install"
+          install_report="$RUNNER_TEMP/split-core-runtime-report.json"
+          python -m venv "$install_dir"
+          printf '#!/bin/sh\nexit 69\n' > "$install_dir/bin/node"
+          chmod +x "$install_dir/bin/node"
+          cp "$install_dir/bin/node" "$RUNNER_TEMP/node-before-install"
+          "$install_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --find-links "$RUNNER_TEMP/split-release-wheelhouse" "loopx-core==${RELEASE_TAG#v}"
+          "$install_dir/bin/python" -I -c 'import importlib.util; assert importlib.util.find_spec("loopx_node_runtime") is None'
+          "$install_dir/bin/python" -m pip uninstall --yes loopx-core
+          "$install_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --find-links "$RUNNER_TEMP/split-release-wheelhouse" --report "$install_report" "loopx-core[runtime]==${RELEASE_TAG#v}"
+          python scripts/release_artifacts.py verify-split-install --core-runtime --dist-dir "$release_dir/packages" \
+            --checksum-file "$release_dir/SHA256SUMS" --report "$install_report"
+          "$install_dir/bin/python" -m pip check
+          cd "$RUNNER_TEMP"
+          export HOME="$RUNNER_TEMP/split-core-runtime-home"
+          mkdir -p "$HOME"
+          unset LOOPX_NODE_BIN
+          PATH="$install_dir/bin:$PATH" "$install_dir/bin/python" -I -c 'import sysconfig; from pathlib import Path; from loopx.control_plane.runtime.node_probe import resolve_node_executable; assert Path(resolve_node_executable()) == Path(sysconfig.get_path("scripts")) / "node"'
+          export LOOPX_NODE_BIN="$("$install_dir/bin/python" -I -m loopx_node_runtime)"
+          "$install_dir/bin/loopx" --format json doctor --installation-only --deep
+          "$install_dir/bin/python" -m pip uninstall --yes loopx-node-runtime
+          cmp "$install_dir/bin/node" "$RUNNER_TEMP/node-before-install"
+          "$install_dir/bin/python" -I -c 'import importlib.util, loopx; assert importlib.util.find_spec("loopx_node_runtime") is None'
+          if "$install_dir/bin/loopx" --format json doctor --installation-only --deep > "$RUNNER_TEMP/removed-runtime.json"; then
+            echo "Doctor must reject the removed explicit Node path." >&2
+            exit 1
+          fi
+          "$install_dir/bin/python" -I -c 'import json, sys; result = json.load(open(sys.argv[1]))["typescript_control_plane"]; assert result["ready"] is False and result["status"] == "missing" and result["semantic_probe"] == "not_run"' "$RUNNER_TEMP/removed-runtime.json"
           "$install_dir/bin/loopx" --help > /dev/null
           "$install_dir/bin/loopx" --version > /dev/null
       - name: Save the verified split candidate for review
