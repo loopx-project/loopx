@@ -14,16 +14,27 @@ export interface ChatImage {
   data_url: string;
 }
 
+export interface ChatUpload {
+  id: string;
+  name: string;
+  mime_type: string;
+  size: number;
+  download_url: string;
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
   images?: ChatImage[];
+  uploads?: ChatUpload[];
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
   createdAt: string | null;
   turnId: string | null;
+  /** Client-generated turn id echoed by Core on the user row, used to reconcile local queue strips. */
+  clientTurnId?: string | null;
 }
 
 // Core supplies the audience-checked replies on the original message. Display
@@ -118,6 +129,17 @@ export interface ManagerSessionSnapshot {
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
   historyPage: ManagerHistoryPage | null;
+  /** False on older Cores and on manager/host-owned sessions without the current-session route. */
+  modelSettingsSupported?: boolean;
+  sessionSelection?: { endpoint: string; model: string; effort: string };
+  /** Values Core actually confirmed on the adapter (`agent_model_id` / `agent_reasoning_effort`). */
+  confirmedSelection?: { endpoint: string; model: string; effort: string };
+}
+
+/** Explicit model/effort attached to a session-open request. */
+export interface OpenSessionModelSettings {
+  model?: string | null;
+  effort?: string | null;
 }
 
 /** Number of recent messages loaded on initial Steward open and refresh. */
@@ -171,6 +193,8 @@ export interface ManagerAdapter {
   environmentVariable?: string | null;
   /** OAR runtimes: installed, but ordinary Chat stays fail-closed; managed Goal sessions only. */
   managedGoalOnly?: boolean;
+  /** Core-advertised live steering support for this adapter. */
+  steering?: boolean;
 }
 
 /** Why this adapter cannot take the steward channel right now, for honest disabled rows. */
@@ -266,12 +290,23 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
   return json as T;
 }
 
+/** Model/effort fields accepted by Core's session-open route (omitted when empty). */
+function openModelFields(modelSettings?: OpenSessionModelSettings): Record<string, string> {
+  const fields: Record<string, string> = {};
+  const model = typeof modelSettings?.model === 'string' ? modelSettings.model.trim() : '';
+  const effort = typeof modelSettings?.effort === 'string' ? modelSettings.effort.trim() : '';
+  if (model) fields.agent_model_id = model;
+  if (effort) fields.agent_reasoning_effort = effort;
+  return fields;
+}
+
 /** Resume (or create) the person's manager session. Idempotent on the core. */
 export async function openManagerSession(
   token: string | undefined,
   signal?: AbortSignal,
   agentId?: string,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
+  modelSettings?: OpenSessionModelSettings,
 ): Promise<ManagerSessionSnapshot & { sessionId: string }> {
   const created = await call<{ session_id: string; session?: unknown; history?: unknown }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST',
@@ -279,7 +314,7 @@ export async function openManagerSession(
       'X-LoopX-Manager-Tail': String(DEFAULT_MANAGER_HISTORY_LIMIT),
       ...(hostContainer && { 'X-LoopX-Host-Container': hostContainer }),
     },
-    body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }),
+    body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}), ...openModelFields(modelSettings) }),
     signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
@@ -321,10 +356,17 @@ function requireGoalCoordinator(raw: unknown, sessionId: string, goalId: string)
 }
 
 /** A Goal steward coordinates registered members. No worker selection, portfolio fallback or host override. */
-export async function openGoalStewardSession(token: string | undefined, goalId: string, signal?: AbortSignal) {
+export async function openGoalStewardSession(
+  token: string | undefined,
+  goalId: string,
+  signal?: AbortSignal,
+  agentId?: string,
+  modelSettings?: OpenSessionModelSettings,
+) {
   if (!goalId.trim()) throw new ManagerError(400, 'missing_goal', 'Select a Goal.');
   const opened = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/sessions', {
-    method: 'POST', body: JSON.stringify({ context_kind: 'goal', goal_id: goalId }), signal,
+    method: 'POST',
+    body: JSON.stringify({ context_kind: 'goal', goal_id: goalId, ...(agentId ? { agent_id: agentId } : {}), ...openModelFields(modelSettings) }), signal,
   });
   const sessionId = opened.session_id;
   if (typeof sessionId !== 'string' || !sessionId || opened.goal_id !== goalId || opened.context_kind !== 'goal') {
@@ -388,6 +430,9 @@ export async function readManagerCapabilities(
         executable: typeof row.executable === 'string' ? row.executable : null,
         environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
         managedGoalOnly: row.source === 'builtin_oar',
+        // Preserve an explicit boolean in either direction: `steering: false` from Core
+        // must override the built-in live-steering whitelist for codex/agy-cli.
+        ...(typeof row.steering === 'boolean' ? { steering: row.steering } : {}),
       });
     }
     const excluded = failedAgentId ?? selectedAgentId;
@@ -410,17 +455,19 @@ export async function applyMachineNamespace(token: string | undefined, namespace
   if (source && preview.current_revision !== source.revision) return null;
   const revision = typeof preview.plan_revision === 'string' ? preview.plan_revision : '';
   if (!revision) return null;
-  const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
+  const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown; status?: unknown; action?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration, expected_plan_revision: revision }),
     signal,
   }, source?.hostId);
   if (typeof applied.transaction_id === 'string' && applied.transaction_id) return applied.transaction_id;
   if (typeof applied.rollback_id === 'string' && applied.rollback_id) return applied.rollback_id;
+  if (applied.status === 'unchanged' || applied.action === 'unchanged') return 'unchanged';
   return null;
 }
 
 async function rollbackMachineTransaction(token: string | undefined, transactionId: string): Promise<void> {
+  if (!transactionId || transactionId === 'unchanged') return;
   try {
     const preview = await call<{ rollback_allowed?: unknown; plan_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/rollback', {
       method: 'POST',
@@ -444,6 +491,31 @@ export async function restoreTrustedOwnerProfile(token: string | undefined, sign
     schema_version: 'manager_runtime_profile_v0',
     runtime_profile: 'trusted_owner',
   }, signal);
+}
+
+/**
+ * Switch the local Steward machine runtime profile between the two verified tiers.
+ * The payload is identical to the one `restoreTrustedOwnerProfile` already uses;
+ * callers own the post-write capabilities read-back and session reopen.
+ */
+export async function setStewardRuntimeProfile(
+  token: string | undefined,
+  profile: 'restricted' | 'trusted_owner',
+  signal?: AbortSignal,
+): Promise<void> {
+  await requireLocalSteward(token, signal);
+  // Never discard a null receipt: applyMachineNamespace returns null on a stale CAS
+  // revision, a missing plan revision or an apply that names neither transaction nor
+  // rollback. Treat that as a failed switch so callers keep the popover open instead of
+  // reporting a tier the Core never durably wrote.
+  const receipt = await applyMachineNamespace(token, 'manager_runtime', {
+    schema_version: 'manager_runtime_profile_v0',
+    runtime_profile: profile,
+  }, signal);
+  if (!receipt) {
+    throw new ManagerError(502, 'manager_runtime_profile_apply_unconfirmed',
+      'the Core did not confirm the manager runtime profile change');
+  }
 }
 
 /** Switch the steward to an available Agent and open its session; roll back runtime profile if opening fails. */
@@ -936,11 +1008,29 @@ function tailMarker(snapshot: Record<string, unknown>): string | undefined {
 
 function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
   const marker = tailMarker(snapshot);
+  const session = objectRow(snapshot.session);
+  const endpoint = typeof session.executor_endpoint_id === 'string' && session.executor_endpoint_id
+    ? session.executor_endpoint_id : typeof session.agent_id === 'string' ? session.agent_id : '';
+  // Requested values describe the next Turn after a hot model change; observed values remain
+  // useful for older sessions that do not persist a separate request.
+  const model = typeof session.requested_agent_model_id === 'string' && session.requested_agent_model_id
+    ? session.requested_agent_model_id : typeof session.agent_model_id === 'string' ? session.agent_model_id : '';
+  const effort = typeof session.requested_agent_reasoning_effort === 'string' && session.requested_agent_reasoning_effort
+    ? session.requested_agent_reasoning_effort : typeof session.agent_reasoning_effort === 'string' ? session.agent_reasoning_effort : '';
+  // The confirmed adapter values are the truth for read-back verification; absent on adapters
+  // that do not report the live model id, in which case callers must not claim a mismatch.
+  const confirmedModel = typeof session.agent_model_id === 'string' ? session.agent_model_id : '';
+  const confirmedEffort = typeof session.agent_reasoning_effort === 'string' ? session.agent_reasoning_effort : '';
   return {
     ...(marker && { managerTail: marker }),
-    messages: parseManagerHistory(snapshot.messages, { goalId }),
+    messages: parseManagerHistory(snapshot.messages, { goalId, includeImages: true }),
     activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
+    ...(typeof session.model_settings_supported === 'boolean'
+      ? { modelSettingsSupported: session.model_settings_supported } : {}),
+    ...(endpoint || model ? { sessionSelection: { endpoint, model, effort } } : {}),
+    ...(endpoint || confirmedModel || confirmedEffort
+      ? { confirmedSelection: { endpoint, model: confirmedModel, effort: confirmedEffort } } : {}),
   };
 }
 
@@ -964,6 +1054,20 @@ function chatImages(raw: unknown): ChatImage[] {
     if (typeof data !== 'string' || data.length > 7_000_000
       || !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/=]+$/.test(data)) return [];
     return [{ data_url: data, name: typeof row.name === 'string' ? row.name.slice(0, 180) : '' }];
+  });
+}
+
+function chatUploads(raw: unknown): ChatUpload[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 10).flatMap(row => {
+    const value = objectRow(row);
+    if (typeof value.id !== 'string' || !/^[a-f0-9]{24,32}$/.test(value.id)
+      || typeof value.name !== 'string' || !value.name || value.name.length > 180
+      || typeof value.mime_type !== 'string' || !/^[\w.+-]+\/[\w.+-]+$/.test(value.mime_type)
+      || typeof value.size !== 'number' || !Number.isSafeInteger(value.size) || value.size <= 0
+      || typeof value.download_url !== 'string' || !STEWARD_UPLOAD_DOWNLOAD_RE.test(value.download_url)) return [];
+    return [{ id: value.id, name: value.name, mime_type: value.mime_type, size: value.size,
+      download_url: value.download_url }];
   });
 }
 
@@ -995,32 +1099,72 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
     const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
+    const uploads = includeImages && role === 'user' ? chatUploads(record.uploads) : [];
     const delivery = objectRow(record.return_delivery);
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
-    if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
+    if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
       ...(delegations.length ? {delegations} : {}),
       ...(images.length ? { images } : {}),
+      ...(uploads.length ? { uploads } : {}),
       ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
+      ...(typeof record.client_turn_id === 'string' && record.client_turn_id
+        ? { clientTurnId: record.client_turn_id } : {}),
     });
   }
   return out;
 }
 
+/** Upload one arbitrary file as raw bytes; the Core never receives a browser path. */
+export async function uploadStewardFile(
+  token: string | undefined,
+  sessionId: string,
+  file: File,
+  signal?: AbortSignal,
+): Promise<ChatUpload> {
+  const result = await call<{ upload?: ChatUpload }>(
+    token,
+    `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/uploads`,
+    {
+      method: 'POST',
+      signal,
+      headers: {
+        'X-Filename': encodeURIComponent(file.name || 'upload.bin'),
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    },
+  );
+  const upload = result.upload;
+  if (!upload || typeof upload.id !== 'string' || !STEWARD_UPLOAD_DOWNLOAD_RE.test(upload.download_url)) {
+    throw new ManagerError(502, 'bad_upload_answer', 'the Core did not return valid upload metadata');
+  }
+  return upload;
+}
+
+const STEWARD_UPLOAD_DOWNLOAD_RE = /^\/api\/chat\/sessions\/[A-Za-z0-9._-]+\/uploads\/[a-f0-9]{24,32}$/;
+
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
 export async function sendManagerTurn(
   token: string | undefined, sessionId: string, text: string, clientTurnId: string,
-  signal?: AbortSignal,
+  signal?: AbortSignal, attachments?: ChatImage[], options?: { delivery?: 'queue'; uploads?: string[] },
+  uploadIds?: string[],
 ): Promise<{ turnId: string; eventsPath: string; status?: string }> {
+  const selectedUploads = uploadIds ?? options?.uploads;
   const accepted = await call<{ turn_id?: string; events_url?: string; status?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
     method: 'POST', signal,
-    body: JSON.stringify({ message: text, client_turn_id: clientTurnId }),
+    body: JSON.stringify({
+      message: text, client_turn_id: clientTurnId,
+      ...(options?.delivery ? { delivery: options.delivery } : {}),
+      ...(attachments?.length ? { attachments: attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
+      ...(selectedUploads?.length ? { uploads: selectedUploads } : {}),
+    }),
   });
   if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
   return {
@@ -1033,6 +1177,45 @@ export async function sendManagerTurn(
 /** Ask the running turn to stop. The stream then carries the interrupted turn's terminal event. */
 export async function interruptManagerTurn(token: string | undefined, sessionId: string, turnId: string): Promise<void> {
   await call(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/interrupt`, { method: 'POST', body: '{}' });
+}
+
+export interface SteerManagerTurnResult {
+  turnId: string;
+  clientIngressId: string;
+  status: string;
+  created: boolean;
+}
+
+/**
+ * Insert a follow-up into the active turn via `POST .../turns/:tid/steer`.
+ * The Core answers `status: 'delivered'`; 409/400/424 and transport failures throw
+ * `ManagerError` (with `body.delivery_state`) so the caller can preserve the draft.
+ */
+export async function steerManagerTurn(
+  token: string | undefined, sessionId: string, turnId: string, text: string,
+  clientIngressId: string, attachments?: ChatImage[], signal?: AbortSignal,
+): Promise<SteerManagerTurnResult> {
+  const accepted = await call<{
+    ok?: boolean; turn_id?: string; client_ingress_id?: string; status?: string; created?: boolean;
+  }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/steer`, {
+    method: 'POST',
+    signal,
+    body: JSON.stringify({
+      message: text,
+      client_ingress_id: clientIngressId,
+      ...(attachments?.length ? { attachments } : {}),
+    }),
+  });
+  if (accepted.ok !== true || accepted.status !== 'delivered'
+    || accepted.turn_id !== turnId || accepted.client_ingress_id !== clientIngressId) {
+    throw new ManagerError(502, 'bad_steer_answer', 'the core did not confirm live steering delivery', accepted as Record<string, unknown>);
+  }
+  return {
+    turnId,
+    clientIngressId,
+    status: accepted.status,
+    created: accepted.created !== false,
+  };
 }
 
 /** The core speaks `/api/...`; the page can only reach it through the workbench proxy's prefix. */

@@ -24,6 +24,8 @@ const {
   selectUnconfiguredStewardAutoRecovery,
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
+const { t } = await import('../src/i18n/index.js');
+const { openStewardPlus } = await import('./popover-test-utils');
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const json = (value: unknown) => new Response(JSON.stringify(value));
 
@@ -117,10 +119,11 @@ test('a pending turn submission holds synchronous ownership and late acceptance 
       renderer = create(createElement(StewardPage, { token: 'token-1', failure: null }), { createNodeMock: () => ({ scrollIntoView() {} }) });
       await tick();
     });
-    // Submit T1 while POST /turns stays unresolved: input must lock immediately and reject duplicate submit.
+    // Submit T1 while POST /turns stays unresolved: the box stays typeable (running-turn parity),
+    // but the synchronous sending owner still rejects a duplicate concurrent submit.
     await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: 'First question' } }); });
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
-    assert.equal(renderer!.root.findByType('textarea').props.disabled, true, 'input stays disabled while POST acceptance is pending');
+    assert.equal(renderer!.root.findByType('textarea').props.disabled, false, 'input stays typeable while POST acceptance is pending');
     await act(async () => { renderer!.root.findByType('textarea').props.onChange({ target: { value: 'Duplicate while pending' } }); });
     await act(async () => { renderer!.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
     assert.equal(sends, 1, 'synchronous sending owner prevents concurrent second submit');
@@ -160,7 +163,9 @@ test('a revoked local steward offers retry without reading Lark diagnostics or s
   let ui!: ReactTestRenderer;
   await act(async () => { ui = create(createElement(StewardPage, { token: 'test', failure: null })); await tick(); });
   ctx.after(async () => { await act(async () => ui.unmount()); });
-  assert.deepEqual(paths, ['/api/loopx/api/chat/sessions']);
+  // The composer warms the read-only runtime profile for its shield; no Lark diagnostic calls run.
+  assert.deepEqual(paths, ['/api/loopx/api/chat/sessions', '/api/loopx/api/chat/app-steward']);
+  assert.ok(!paths.some(path => /lark|feishu|diagnostic/i.test(path)));
   const rendered = JSON.stringify(ui.toJSON());
   assert.ok(rendered.includes(translate('loopx.stewardSessionUnavailable')));
   assert.doesNotMatch(rendered, /Lark|Feishu|飞书/i);
@@ -650,6 +655,10 @@ test('StewardConversation omits duplicate bottom quiet status bar so topbar Matt
 test('narrow steward composer auto-collapses to single-line pill, expands on focus/draft/note/@ trigger, and collapses back when empty', async () => {
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldInnerWidth = Object.getOwnPropertyDescriptor(globalThis, 'innerWidth');
+  const oldInnerHeight = Object.getOwnPropertyDescriptor(globalThis, 'innerHeight');
+  Object.defineProperty(globalThis, 'innerWidth', { configurable: true, value: 390 });
+  Object.defineProperty(globalThis, 'innerHeight', { configurable: true, value: 844 });
   let narrowMatches = true;
   const mqListeners = new Set<() => void>();
   const docListeners = new Map<string, Set<(e: unknown) => void>>();
@@ -711,7 +720,7 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
         failure: null,
         deferSessionOpen: true,
         api: fakeApi,
-      }), { createNodeMock: () => ({ scrollIntoView() {}, focus() {}, blur() {}, querySelector: () => null, style: { setProperty() {}, getPropertyValue: () => '0' }, getBoundingClientRect: () => ({ top: 0, bottom: 0 }) }) });
+      }), { createNodeMock: () => ({ scrollIntoView() {}, focus() {}, blur() {}, querySelector: () => null, closest: () => null, style: { setProperty() {}, getPropertyValue: () => '0' }, getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }) }) });
       await tick();
     });
 
@@ -727,6 +736,21 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-label' }).length, 1, 'expanded composer shows @ label');
     await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
     assert.equal(isCollapsed(), true, 'blurring empty composer collapses it back');
+
+    // 2b. The collapsed + opens the same anchored Liquid Glass menu and keeps the pill expanded.
+    await openStewardPlus(renderer!);
+    assert.equal(isCollapsed(), false, 'opening + keeps the composer expanded');
+    const plusMenu = renderer!.root.findAllByProps({ role: 'menu' })
+      .find(node => node.props['aria-label'] === t('loopx.stewardAdd'))!;
+    assert.match(plusMenu.props.className, /pop-panel anchored-pop/);
+    const plusLabels = plusMenu.findAllByProps({ className: 'pop-item-label' }).map(node => node.children.join(''));
+    assert.deepEqual(plusLabels, [t('loopx.stewardAddImage'), t('loopx.stewardUploadFile'), t('loopx.stewardReferenceSession')]);
+    assert.equal(plusMenu.findAllByProps({ className: 'pop-divider' }).length, 1);
+    const plusTrigger = renderer!.root.findByProps({ 'data-testid': 'steward-plus-btn' });
+    assert.equal(plusTrigger.parent?.props.className, 'pop');
+    await act(async () => { plusTrigger.props.onClick(); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true);
 
     // 3. Clicking @ button from collapsed state expands composer and opens @ popover; toggling off + blur collapses back.
     await act(async () => { findMentionBtn().props.onClick(); await tick(); });
@@ -769,6 +793,8 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
     await act(async () => renderer?.unmount());
     if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
     if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (oldInnerWidth) Object.defineProperty(globalThis, 'innerWidth', oldInnerWidth); else Reflect.deleteProperty(globalThis, 'innerWidth');
+    if (oldInnerHeight) Object.defineProperty(globalThis, 'innerHeight', oldInnerHeight); else Reflect.deleteProperty(globalThis, 'innerHeight');
   }
 });
 

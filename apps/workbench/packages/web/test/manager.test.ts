@@ -5,7 +5,7 @@ import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
   DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, managerCardMessages, mergeManagerMessages,
   openGoalStewardSession, openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
-  parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerSessionSnapshot,
+  parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerCapabilities, readManagerSessionSnapshot,
   reconcileManagerSnapshot, streamManagerEvents, switchManagerAgent,
   type ManagerMessage, type ManagerTurn,
 } from '../src/loopx/manager.js';
@@ -429,6 +429,51 @@ test('the Goal steward resumes only its own coordinator and never falls back to 
   assert.equal(opens, 9);
 });
 
+test('Goal steward open forwards selected model/effort and parses the confirmed read-back', async t => {
+  const coordinator = { session_id: 'g1', goal_id: 'preview', channel_id: 'goal.preview' };
+  let openBody: Record<string, unknown> = {};
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/loopx/api/chat/sessions') {
+      openBody = JSON.parse(String(init?.body));
+      return Response.json({ ...coordinator, context_kind: 'goal', session: coordinator });
+    }
+    if (path === '/api/loopx/api/chat/sessions/g1') {
+      // Core confirmed a different model than requested (adapter pinned its own).
+      return Response.json({
+        session: { ...coordinator, agent_model_id: 'gpt-4o', agent_reasoning_effort: 'medium',
+          requested_agent_model_id: 'gpt-5.4', requested_agent_reasoning_effort: 'high' },
+        messages: [],
+      });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+  const opened = await openGoalStewardSession('tok', 'preview', undefined, 'codex',
+    { model: 'gpt-5.4', effort: 'high' });
+  assert.deepEqual(openBody, {
+    context_kind: 'goal', goal_id: 'preview', agent_id: 'codex',
+    agent_model_id: 'gpt-5.4', agent_reasoning_effort: 'high',
+  });
+  assert.equal(opened.confirmedSelection?.model, 'gpt-4o', 'confirmed model is read separately from requested');
+  assert.equal(opened.confirmedSelection?.effort, 'medium');
+  assert.equal(opened.sessionSelection?.model, 'gpt-5.4', 'requested selection still drives the optimistic label');
+});
+
+test('manager open omits empty model fields so Core keeps its defaults', async t => {
+  let openBody: Record<string, unknown> = {};
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path === '/api/loopx/api/chat/sessions') {
+      openBody = JSON.parse(String(init?.body));
+      return Response.json({ session_id: 'm1' });
+    }
+    if (path === '/api/loopx/api/chat/sessions/m1') return Response.json({ session: { session_id: 'm1' }, messages: [] });
+    throw new Error(`unexpected ${path}`);
+  });
+  await openManagerSession('tok', undefined, 'codex', undefined, { model: '  ', effort: '' });
+  assert.deepEqual(openBody, { context_kind: 'manager', agent_id: 'codex' });
+});
+
 test('each delegation is scoped to a Goal, recipient, original request and current revision', () => {
   const a = { schema_version: 'collaboration_request_readback_v0', request_id: 'a', goal_id: 'preview',
     agent_id: 'writer', request_revision: 2, read_status: 'supplied', decision: 'adopt',
@@ -549,4 +594,32 @@ test('only outstanding receipts in the same Goal and current history page need r
   assert.equal(hasPendingGoalReturns(done, 'preview'), false);
   assert.equal(hasPendingGoalReturns([...queued, ...done], 'preview'), true);
   assert.equal(hasPendingGoalReturns([...queued, ...Array(DEFAULT_MANAGER_HISTORY_LIMIT).fill(done[0])], 'preview'), false);
+});
+
+test('readManagerCapabilities preserves an explicit steering:false boolean for whitelisted executors', async t => {
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) {
+      return new Response(JSON.stringify({ ok: true, binding_id: null, session_id: null }), { status: 200 });
+    }
+    if (path.endsWith('/api/chat/capabilities')) {
+      return new Response(JSON.stringify({
+        manager: { runtime: { runtime_profile: 'restricted' } },
+        adapters: [
+          { agent_id: 'codex', available: true, steering: false },
+          { agent_id: 'agy-cli', available: true, steering: false },
+          { agent_id: 'claude-code', available: true },
+        ],
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  });
+  const caps = await readManagerCapabilities('tok');
+  assert.ok(caps, 'capabilities parse');
+  const codex = caps!.adapters.find(a => a.agentId === 'codex');
+  const agy = caps!.adapters.find(a => a.agentId === 'agy-cli');
+  const claude = caps!.adapters.find(a => a.agentId === 'claude-code');
+  assert.equal(codex?.steering, false, 'codex explicit steering:false survives parsing');
+  assert.equal(agy?.steering, false, 'agy-cli explicit steering:false survives parsing');
+  assert.equal('steering' in (claude ?? {}), false, 'absent steering stays absent (whitelist fallback)');
 });

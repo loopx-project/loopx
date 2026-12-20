@@ -4540,3 +4540,327 @@ button.goal-distance-chip:hover {
   .research-case-series-points li { grid-template-columns: minmax(0, 1fr) auto; }
   .research-case-chart-track { grid-column: 1 / -1; }
 }
+
+/* Steward attachments: one calm pill when idle, a compact attachment card while composing. */
+.steward-composer .composer-box { position: relative; }
+.steward-composer .composer-box.is-drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.steward-composer .steward-add-btn {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+  color: var(--muted);
+}
+.steward-composer .steward-add-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.steward-composer .send-btn:not(.stop):not(.split-send-primary),
+.steward-composer .send-btn.stop {
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  margin-left: 2px;
+  background: var(--text);
+  color: var(--bg);
+}
+/* The shared split-send primary paints its own transparent surface over the capsule;
+   the steward square-send rule must not repaint its left half (specificity conflict). */
+.steward-composer .send-btn:not(.stop):not(.split-send-primary):disabled { background: var(--text); opacity: 0.18; }
+.steward-composer .send-btn.stop:disabled { background: var(--text); opacity: 0.35; }
+.steward-composer .composer-bar { gap: 5px; padding: 4px 8px 8px; }
+.steward-composer .steward-mention-btn { gap: 5px; }
+
+.steward-plus-at { width: 18px; color: var(--muted); font-weight: 650; text-align: center; }
+
+.steward-image-strip { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 10px 2px; }
+.steward-image-thumb {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  flex: none;
+  border-radius: 11px;
+  overflow: visible;
+}
+.steward-image-view {
+  display: block;
+  width: 68px;
+  height: 68px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface-2);
+  cursor: zoom-in;
+}
+.steward-image-view img { width: 100%; height: 100%; object-fit: cover; }
+.steward-image-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 16%);
+  cursor: pointer;
+}
+.steward-image-strip.is-history { justify-content: flex-end; padding: 4px 0 2px; }
+.steward-image-strip.is-history .steward-image-thumb { width: 104px; height: 104px; }
+.steward-image-strip.is-history .steward-image-view { width: 104px; height: 104px; }
+.steward-image-strip.is-history .steward-image-view { cursor: zoom-in; }
+
+.steward-file-chips,
+.steward-history-files { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 10px 2px; }
+.steward-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: min(100%, 330px);
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+.steward-file-chip > svg { flex: none; color: var(--muted); }
+.steward-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.steward-file-size { flex: none; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.steward-file-status { flex: none; color: var(--muted); font-size: 11px; }
+.steward-file-status.is-error,
+.steward-file-chip.has-error { color: var(--danger); }
+.steward-file-retry,
+.steward-file-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.steward-file-retry:hover,
+.steward-file-remove:hover { background: var(--hover); color: var(--text); }
+.steward-history-files { flex-direction: column; align-items: flex-end; padding: 5px 0 2px; }
+.steward-history-files .steward-file-chip { background: var(--user-bg); cursor: pointer; }
+.steward-history-files .steward-file-chip:hover { border-color: var(--border-strong); }
+.steward-attach-error { margin: 6px 12px 0; color: var(--danger); font-size: 12px; line-height: 1.4; }
+
+/* Compact running-turn queue strip: reuses the shared .queue look inside the steward box. */
+.steward-queue { gap: 4px; padding: 8px 12px 0; }
+.steward-queue .queue-entry { min-width: 0; }
+.steward-queue .queue-item { min-height: 32px; }
+.steward-running-notice { margin: 6px 12px 0; color: var(--positive); font-size: 12px; line-height: 1.4; }
+.steward-running-error { margin-top: 6px; }
+@media (max-width: 640px) {
+  .steward-queue { padding: 6px 10px 0; }
+  .steward-queue .queue-text { font-size: 12.5px; }
+}
+
+@media (max-width: 760px) {
+  .steward-composer .composer-box.collapsed {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 2px;
+    height: 50px;
+    min-height: 50px;
+    max-height: 52px;
+    padding: 4px 6px 4px 4px;
+    overflow: hidden;
+  }
+  .steward-composer .composer-box.collapsed .notes,
+  .steward-composer .composer-box.collapsed .steward-image-strip,
+  .steward-composer .composer-box.collapsed .steward-file-chips,
+  .steward-composer .composer-box.collapsed .steward-attach-error { display: none; }
+  .steward-composer .composer-box.collapsed textarea {
+    order: 0;
+    flex: 1 1 auto;
+    width: 0;
+    min-width: 0;
+    height: 40px;
+    min-height: 40px;
+    max-height: 40px;
+    padding: 9px 6px;
+    line-height: 20px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .steward-composer .composer-box.collapsed .composer-bar { display: contents; }
+  .steward-composer .composer-box.collapsed .spacer { display: none; }
+  .steward-composer .composer-box.collapsed .composer-bar > .pop {
+    order: -2;
+    display: inline-flex;
+    flex: none;
+  }
+  .steward-composer .composer-box.collapsed .steward-add-btn {
+    order: -2;
+    width: 38px;
+    height: 38px;
+    min-height: 38px;
+  }
+  .steward-composer .composer-box.collapsed .steward-mention-aux { display: none; }
+  .steward-composer .composer-box.collapsed .send-btn { order: 2; flex: none; margin-left: 0; }
+  .steward-image-strip.is-history .steward-image-thumb { width: 92px; height: 92px; }
+  .steward-image-strip.is-history .steward-image-view { width: 92px; height: 92px; }
+}
+
+/* Steward's inline Calli-style model dashboard. The shared model-control and effort-slider
+   rules provide the glass card, green track, gauge and responsive touch geometry. */
+.composer-bar > .pop:has(> .steward-model-trigger) {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.steward-model-trigger {
+  max-width: 230px;
+  min-height: 34px;
+  gap: 6px;
+  padding: 0 12px;
+  border: 0;
+  background: var(--hover);
+  font-size: 12px;
+}
+.steward-model-trigger .model-trigger-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 550;
+}
+.steward-model-trigger.dial-only {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+}
+.steward-model-trigger[aria-busy='true'] { cursor: progress; opacity: 0.68; }
+.steward-model-readonly,
+.steward-model-readonly:hover { cursor: default; opacity: 0.72; }
+.pop-panel.anchored-pop.steward-model-panel {
+  display: block;
+  width: min(310px, calc(100vw - 24px));
+  padding: 8px;
+}
+.composer-box.collapsed .composer-bar > .pop:has(> .steward-model-trigger) {
+  order: 0;
+  flex: none;
+}
+.steward-effort-card { padding: 8px 6px 10px; }
+.steward-effort-card .effort-card-head { margin-bottom: 12px; }
+.steward-effort-card .effort-value { font-size: 19px; }
+.steward-executor-block {
+  display: grid;
+  justify-content: center;
+  gap: 5px;
+  margin: -2px 0 14px;
+}
+.steward-executor-options {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.steward-executor-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 27px;
+  max-width: 100%;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.steward-executor-chip > span { overflow: hidden; text-overflow: ellipsis; }
+.steward-executor-chip > svg { flex: none; }
+.steward-executor-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--hover);
+  color: var(--text);
+}
+.steward-executor-chip.active {
+  border-color: var(--border-strong);
+  background: var(--active);
+  color: var(--text);
+  font-weight: 600;
+}
+.steward-executor-chip:disabled { cursor: default; opacity: 0.52; }
+.steward-executor-chip.active:disabled { opacity: 1; }
+.steward-effort-control { min-width: 0; }
+.steward-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 224px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.steward-model-row { min-height: 40px; padding: 7px 9px; }
+.steward-model-row .pop-item-label { font-size: 12.5px; }
+.steward-model-row .pop-item-hint { font-size: 10.5px; }
+.steward-model-row.active .pop-item-label { color: var(--text); font-weight: 600; }
+.steward-model-hint,
+.steward-model-status,
+.steward-model-error,
+.steward-model-saving {
+  margin: 7px 4px 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.steward-model-hint { text-align: center; }
+.steward-model-status { color: var(--positive); text-align: center; }
+.steward-model-saving { text-align: center; }
+.steward-model-error { color: var(--danger); }
+@media (max-width: 640px) {
+  .steward-composer .composer-bar { gap: 2px; }
+  .steward-model-trigger { max-width: 156px; min-height: 32px; padding-inline: 9px; font-size: 11px; }
+  .steward-model-trigger.dial-only {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+  }
+  .pop-panel.anchored-pop.steward-model-panel { width: min(330px, calc(100vw - 24px)); padding: 8px; }
+  .steward-effort-card { padding: 8px 4px 8px; }
+  .steward-executor-chip { min-height: 32px; padding-inline: 9px; }
+  .steward-model-row { min-height: 44px; }
+}
+@media (max-width: 380px) {
+  .steward-model-trigger:not(.dial-only) { max-width: 128px; }
+}
