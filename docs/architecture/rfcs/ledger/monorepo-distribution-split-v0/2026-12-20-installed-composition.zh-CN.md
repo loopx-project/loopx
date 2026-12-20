@@ -448,6 +448,36 @@ Python 解释器发现检查通过。两项无关的研究历史测试未纳入�
 2 GiB 下限之上至少保留 2,627,067,904 字节。未改变产品 wheel，未运行真实
 模型，也未合并或发布。
 
+## 安装版浏览器夹具修复
+
+[PR #11671](https://github.com/loopx-project/loopx/pull/11671) 后续版本
+`942d5ed371` 修复了上文记录的四项夹具启动失败。Chat action smoke 显式加载
+现有源码 canary helper，不再改变所选包的搜索路径。四处绝对导入让 helper
+调用安装版产品；备份、prepare-import、apply-import 和 canonical Todo
+读回断言保持不变。Core 仍不包含测试机制，未改变产品 wheel 或依赖。
+
+新增负例复现了原来的搜索路径改写。最终聚焦运行通过 25 项：19 项来源/HTTP
+检查，以及六项 canary 夹具传输/环境检查，包含 File 和 SQLite。原有源码
+Chat action smoke、严格 control-plane TypeScript 类型检查、Ruff 和 quick
+canary premerge 门禁均通过。这不是 standard/deep premerge 通过结果。
+两项无关研究历史测试及其他无关传输测试未纳入本次聚焦运行。
+
+独立安装夹具执行了真实 saved-plan 导入与读回。全部 736 个已加载产品模块
+均来自安装目录；执行审计拒绝 checkout 产品代码，仅允许显式加载的源码
+canary helper。夹具保持调用方包搜索路径不变。浏览器运行后，全部 6,349 个
+已安装 Core/Workspace payload 哈希仍未变化。
+
+同一真实 Chrome 驱动仅重放先前失败的四个场景，原有断言全部通过：运行时
+就绪/重检、可选用户操作与决策建议的区分、离开后的变化、通知去重及打开。
+已在本地检查桌面与窄屏运行时就绪截图。上文首次 Goal/Goal 草稿两项成功仍
+保留各自较早的验收版本；本次后续修改未改变这两个场景或它们的后端。最初
+四项失败保留为历史证据。
+
+渲染重放在 2 GiB 下限之上至少保留 2,310,217,728 字节。模型宿主与对话响应
+仍为合成夹具，安装版后端、CLI、Node 和 Chrome 为真实执行。原生 WebView、
+真实模型连续性、剩余 App/IM 旅程、完整任务成本和 RFC 全部验收仍待完成。
+未合并、发布或扩大默认依赖闭包。
+
 ## 剩余验收
 
 R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript

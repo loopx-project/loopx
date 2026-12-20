@@ -572,6 +572,45 @@ The four journeys' auxiliary CLI changes remain without installed end-to-end
 acceptance. The rendering stage keeps at least 2,627,067,904 bytes free under
 the 2 GiB floor. No product wheel, model execution, merge or release changes.
 
+## Installed browser fixture repair
+
+The follow-up to [PR #11671](https://github.com/loopx-project/loopx/pull/11671),
+`942d5ed371`, repairs the four fixture-startup failures recorded above. The Chat
+action smoke now explicitly loads the existing source canary helper without
+changing the selected package search path. Four absolute imports let that
+helper call the installed product. Its backup, prepare-import, apply-import
+and canonical Todo readback assertions remain unchanged; testing machinery is
+still absent from Core. No product wheel or dependency changes.
+
+A new negative case reproduces the prior search-path mutation. The final
+focused run passes 25 cases: 19 provenance/HTTP cases and six canary fixture
+transport/environment cases, including File and SQLite. The original source
+Chat action smoke, strict control-plane TypeScript typecheck, Ruff and the
+quick canary premerge gate pass. This is not a standard/deep premerge result.
+Two unrelated research-history cases and other unrelated transport cases are
+outside the selected test run.
+
+An independent installed fixture run executes the real saved-plan import and
+readback. All 736 loaded product modules resolve within the installation; an
+execution audit rejects checkout product code except the explicitly loaded
+source canary helper. The fixture preserves the caller's package search path.
+All 6,349 installed Core/Workspace payload hashes remain unchanged after the
+browser runs.
+
+The same real Chrome driver replays only the four previously failed scenarios,
+which now pass their original assertions: runtime readiness/recheck, optional
+user actions versus decision suggestions, since-you-looked changes, and
+notification deduplication/opening. Desktop and narrow runtime-readiness captures
+were inspected locally. The two first-Goal/Goal-draft successes above retain
+their earlier tested revision; this follow-up does not alter those scenarios
+or their backend. The initial four failures remain historical evidence.
+
+The rendering replay keeps at least 2,310,217,728 bytes free under the 2 GiB
+floor. Model hosts and conversation responses remain synthetic; the installed
+backend, CLI, Node and Chrome are real. Native WebView and real-model continuity,
+remaining App/IM journeys, whole-task costs and complete RFC acceptance remain
+open. No merge, release or default closure expansion is claimed.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
