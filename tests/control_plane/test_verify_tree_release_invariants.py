@@ -1582,6 +1582,7 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       import {{ join }} from "node:path";
       import {{ runDomainPackOperator, validateDomainPackTree }} from {json.dumps(module)};
       import {{ qualifyDomainPackExecution, validateDomainPackManifest }} from "./loopx/control_plane/domain_pack/manifest.ts";
+      import {{ validateDomainPackInput }} from "./loopx/control_plane/verify_tree/domain_pack_validate_cli.ts";
       const [id, invariant, scratch] = process.argv.slice(1);
       const tree = {{
         packId: id, packVersion: "1.0.0", zeroEgressRequired: true,
@@ -1624,9 +1625,38 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }};
       assert.deepEqual(validateDomainPackTree(manifest, tree),
         {{ ok: true, violations: [], findings: [] }});
-      const wrongTree = validateDomainPackTree(manifest, {{ ...tree, packId: "other.tree" }});
-      assert.equal(wrongTree.ok, false);
-      assert.equal(wrongTree.violations[0].field, "verify_tree_pack.pack_id");
+      // Exercise the CLI decoder for every declaration in this process. The
+      // subprocess checks below cover stdin, stdout and all three exit codes.
+      const validate = (candidate) => validateDomainPackInput({{ manifest, tree: candidate }});
+      for (const runner of ["paired_abba", "out_of_tree_seal"]) {{
+        const benchmarks = tree.benchmarks.map(bench => ({{
+          ...bench, leafBindings: bench.leafBindings.map(leaf => ({{ ...leaf, runner }})),
+        }}));
+        const response = validate({{ ...tree, benchmarks }});
+        assert.equal(response.exitCode, 0);
+        assert.equal(response.result.ok, true);
+      }}
+      const [primary, other] = tree.domains;
+      const brokenMembership = [
+        ["domain", {{ ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["other"] }} }}],
+      ];
+      for (const [field, node] of [["journeyIds", "journey"], ["benchmarkIds", "bench"]]) {{
+        brokenMembership.push(
+          [node, {{ ...tree, domains: [{{ ...primary, [field]: [] }}, other] }}],
+          ["other", {{ ...tree, domains: [primary, {{ ...other, [field]: [node] }}] }}],
+        );
+      }}
+      for (const [subject, candidate] of brokenMembership) {{
+        const {{ exitCode, result }} = validate(candidate);
+        assert.equal(exitCode, 1);
+        assert.equal(result.ok, false);
+        assert.ok(result.findings.some(f => f.code === "BROKEN_NODE_REF" && f.subject === subject));
+      }}
+      const wrongTree = validate({{ ...tree, packId: "other.pack" }});
+      assert.equal(wrongTree.exitCode, 1);
+      assert.equal(wrongTree.result.ok, false);
+      assert.equal(wrongTree.result.violations[0].field, "verify_tree_pack.pack_id");
+      assert.equal(wrongTree.result.violations[0].code, "domain_verify_tree_pack_id_mismatch");
       const weaker = validateDomainPackTree(manifest, {{ ...tree, zeroEgressRequired: false }});
       assert.equal(weaker.ok, false);
       assert.equal(weaker.violations[0].field, "zeroEgressRequired");
@@ -1644,7 +1674,10 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
             enabled: ledgerEnabled, zero_egress_required: ledgerRequired,
           }},
         }};
-        const declaration = validateDomainPackTree(policy, {{ ...tree, zeroEgressRequired: false }});
+        const {{ exitCode, result: declaration }} = validateDomainPackInput({{
+          manifest: policy, tree: {{ ...tree, zeroEgressRequired: false }},
+        }});
+        assert.equal(exitCode, expectedRequired ? 1 : 0);
         const qualification = qualifyDomainPackExecution({{ manifest: policy, env: {{}} }});
         assert.equal(declaration.ok, !expectedRequired);
         assert.equal(qualification.zero_egress_enforced, expectedRequired);
@@ -1672,6 +1705,12 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }};
       const badManifest = await runDomainPackOperator({{ ...input, manifest: null }}, host);
       assert.equal(badManifest.ok, false);
+      const ledger = {{ englishPath: "proof.md", chinesePath: "proof.zh.md", lifecycle: "active" }};
+      const mixed = [ledger, {{ ...ledger, lifecycle: "pending_pr_reservation" }}];
+      const mixedTree = {{ ...tree, journeys: [{{ ...tree.journeys[0], ledgerRefs: mixed }}] }};
+      const conflict = await runDomainPackOperator({{ ...input, tree: mixedTree }}, host);
+      assert.equal(conflict.ok, false);
+      assert.deepEqual(conflict.findings.map(f => f.code), ["LEDGER_MIRROR_MISMATCH"]);
       const group = {{ kind: "domain", id: "other-domain", title: "Other domain",
                       journeyIds: [], benchmarkIds: [] }};
       const structuralGate = {{
@@ -1820,7 +1859,7 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       assert.equal(wrongTier.violations[0].code, "domain_verify_tree_external_binding_mismatch");
       assert.equal(calls, 1);
       assert.equal(git(repository, "worktree", "list", "--porcelain").split("worktree ").length, 2);
-      console.log(JSON.stringify({{ manifest, tree }}));
+      console.log(JSON.stringify({{ manifest, tree, mixedTree }}));
     """
     proc = subprocess.run(
         ["node", "--no-warnings", "--experimental-strip-types", "--input-type=module",
@@ -1835,15 +1874,8 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
 
     cli = REPO_ROOT / "loopx/control_plane/verify_tree/domain_pack_validate_cli.ts"
     request = json.loads(proc.stdout)
+    mixed_tree = request.pop("mixedTree")
     bad_tree = {**request, "tree": {**request["tree"], "relatedOpenPrWatches": [None]}}
-    wrong_binding = {**request, "tree": {**request["tree"], "packId": "other.pack"}}
-    ledger_only = {
-        "manifest": {
-            **request["manifest"],
-            "byoc_policy": {**request["manifest"]["byoc_policy"], "zero_egress_required": False},
-        },
-        "tree": {**request["tree"], "zeroEgressRequired": False},
-    }
 
     def validate(value: dict[str, Any], exit_code: int) -> dict[str, Any]:
         result = subprocess.run(
@@ -1859,41 +1891,8 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
         assert response["ok"] is (exit_code == 0)
         return response
 
-    for value, exit_code, error_code in (
-        (request, 0, None),
-        (ledger_only, 1, "domain_verify_tree_zero_egress_required"),
-        (wrong_binding, 1, "domain_verify_tree_pack_id_mismatch"),
-        (bad_tree, 2, "invalid_domain_pack_validation_input"),
-    ):
-        response = validate(value, exit_code)
-        if error_code is not None:
-            assert response["violations"][0]["code"] == error_code
-
-    for new_runner in ("paired_abba", "out_of_tree_seal"):
-        swapped_benchmarks = [
-            {
-                **bench,
-                "leafBindings": [
-                    {**leaf, "runner": new_runner} for leaf in bench["leafBindings"]
-                ],
-            }
-            for bench in request["tree"]["benchmarks"]
-        ]
-        validate({**request, "tree": {**request["tree"], "benchmarks": swapped_benchmarks}}, 0)
-
-    tree = request["tree"]
-    primary, other = tree["domains"]
-    broken_membership = [
-        ("domain", tree | {"rootOutcome": tree["rootOutcome"] | {"domainIds": ["other"]}}),
-    ]
-    for field, node_id in (("journeyIds", "journey"), ("benchmarkIds", "bench")):
-        broken_membership.extend([
-            (node_id, tree | {"domains": [primary | {field: []}, other]}),
-            ("other", tree | {"domains": [primary, other | {field: [node_id]}]}),
-        ])
-    for subject, invalid_tree in broken_membership:
-        response = validate(request | {"tree": invalid_tree}, 1)
-        assert any(
-            item["code"] == "BROKEN_NODE_REF" and item["subject"] == subject
-            for item in response["findings"]
-        )
+    validate(request, 0)
+    response = validate(request | {"tree": mixed_tree}, 1)
+    assert [item["code"] for item in response["findings"]] == ["LEDGER_MIRROR_MISMATCH"]
+    invalid = validate(bad_tree, 2)
+    assert invalid["violations"][0]["code"] == "invalid_domain_pack_validation_input"
