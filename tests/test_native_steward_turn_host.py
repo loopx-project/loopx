@@ -390,32 +390,25 @@ def test_native_check_reentry_rejects_changes_but_accepts_progress(steward, tmp_
             assert native["validation"]["status"] == "failed", native
 
 
-@pytest.mark.parametrize("fault", ["checker"])
-def test_native_postcheck_source_fence_rejects_a_successful_old_check(steward, tmp_path, monkeypatch, fault):
-    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+def test_native_postcheck_source_fence_rejects_a_successful_old_check(steward, tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.command_validation import CanonicalTurnTaskValidation
+
     service, session, actor, todo_id, observation, _ = managed_fixture(steward, tmp_path, monkeypatch)
     runtime = steward[1]
-    if fault == "checker":
-        checker, _ = configure_native_goal_check(runtime, actor, todo_id, observation)
-    create = ManagedSessionTurn.validator
+    checker, _ = configure_native_goal_check(runtime, actor, todo_id, observation)
+    build = CanonicalTurnTaskValidation.build_validator
     observed = []
 
-    def interrupted(self, *args, **kwargs):
-        validate = create(self, *args, **kwargs)
+    def interrupted(self, **kwargs):
+        validate = build(self, **kwargs)
 
         def after_model(plan, result):
             checks = self.task_validator
 
             def changed_after_checks(plan, result):
                 receipt = checks(plan, result)
-                assert receipt["status"] == "passed", receipt
-                if fault == "checker":
-                    checker.write_text("raise SystemExit(0)\n")
-                else:
-                    cli(runtime, "todo", "update", "--goal-id", actor["goal_id"], "--todo-id", todo_id,
-                        "--agent-id", actor["agent_id"], "--update-operation-id", "after-check-work",
-                        "--text", "A different task after successful validation")
                 observed.append(receipt["status"])
+                checker.write_text("raise SystemExit(0)\n")
                 return receipt
 
             self.task_validator = changed_after_checks
@@ -423,7 +416,7 @@ def test_native_postcheck_source_fence_rejects_a_successful_old_check(steward, t
 
         return after_model
 
-    monkeypatch.setattr(ManagedSessionTurn, "validator", interrupted)
+    monkeypatch.setattr(CanonicalTurnTaskValidation, "build_validator", interrupted)
     accepted, _ = service.submit(session["session_id"], agent_id=actor["agent_id"],
         operation_id="post-check-fence", todo_id=todo_id)
     native = finish(runtime, accepted)["response"]["native_loopx"]
