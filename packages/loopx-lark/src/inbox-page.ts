@@ -33,3 +33,40 @@ export function selectRoutedInboxPage(
   }
   return selected.sort(chronological);
 }
+
+type RouteUrgency = {
+  pending_count: number;
+  direct_question_count: number;
+  direct_mention_count: number;
+  reply_to_bot_count: number;
+  attention_required_count: number;
+  material_review_count: number;
+  material_attachment_count: number;
+  material_review_due: boolean;
+  material_review_drain_limit: number;
+};
+
+// Joined chats contribute to visibility, never to the configured material
+// queue. Live authorization for an outbound reply stays with the caller.
+export function routedInboxCounts({ configured, joinedPending, deferMaterial }: {
+  configured: readonly RouteUrgency[];
+  joinedPending: number;
+  deferMaterial: boolean;
+}) {
+  const due = configured.filter(route => route.material_review_due === true);
+  const total = (read: (route: RouteUrgency) => number) =>
+    configured.reduce((count, route) => count + read(route), 0);
+  return {
+    pending_count: joinedPending + total(route => route.pending_count),
+    direct_question_count: total(route => route.direct_question_count),
+    direct_mention_count: total(route => route.direct_mention_count),
+    reply_to_bot_count: total(route => route.reply_to_bot_count),
+    attention_required_count: total(route => route.attention_required_count),
+    material_review_count: total(route => route.material_review_count),
+    material_attachment_count: total(route => route.material_attachment_count),
+    material_review_due: !deferMaterial && due.length > 0,
+    material_review_drain_limit: due.length
+      ? Math.min(...due.map(route => route.material_review_drain_limit))
+      : 20,
+  };
+}

@@ -68,17 +68,8 @@ ROUTE_KEY_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
 SENDER_TYPE_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 ADDRESSING_SOURCES = {"provider_mention", "verified_reply", "legacy_text"}
 LARK_OPERATOR_INBOX_SOURCE_CONTRACT = OperatorInboxSourceContract(
-    config_schema_version=CONFIG_SCHEMA_VERSION,
-    event_schema_version=EVENT_SCHEMA_VERSION,
-    processed_schema_version=PROCESSED_SCHEMA_VERSION,
-    message_id_pattern=MESSAGE_ID_PATTERN,
-    event_id_pattern=EVENT_ID_PATTERN,
-    sender_profile_pattern=SAFE_PROFILE_PATTERN,
-    required_sender_identity="bot",
     reply_flag_field="reply_to_bot",
     operator_display_name_field="bot_display_name",
-    destination_field="chat_id",
-    destination_pattern=CHAT_ID_PATTERN,
     attachment_count_field="attachment_count",
     addressed_flag_field="addressed_to_bot",
 )
@@ -584,6 +575,32 @@ def _captured_files(files: CaptureFiles) -> tuple[dict[str, tuple[str, Path]], i
     return events, invalid
 
 
+def _pending_urgency_events(config: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    inbox = config["inbox_path"]
+    processed = _load_processed(inbox / "processed.json", strict=True)
+    files = CaptureFiles(inbox, config["config_file_path"])
+    captures, _ = _captured_files(files)
+    for mid, (created, path) in captures.items():
+        if mid in processed:
+            continue
+        # Only typed, unaddressed captures in whole-chat mode are independent
+        # of prose. A legacy path, direct question or reply needs the real file.
+        indexed = files.entries.get(mid)
+        if (
+            config["capture_scope"] == "configured_chat_all"
+            and indexed is not None and indexed.ambient_attachments is not None
+        ):
+            yield {"create_time": created, "attachment_count": indexed.ambient_attachments}
+            continue
+        event = _event_from_file(path, include_thread_context=False)
+        if event is None or event["message_id"] != mid:
+            continue
+        if _context_only(event):
+            yield {"create_time": event["create_time"], "attachment_count": event["attachment_count"]}
+        else:
+            yield event
+
+
 def project_lark_event_inbox_urgency(
     *,
     project: str | Path,
@@ -592,10 +609,10 @@ def project_lark_event_inbox_urgency(
 ) -> dict[str, Any]:
     """Bind the generic urgency projector to the extension-owned Lark contract."""
 
-    load_lark_event_inbox_config(project=project, config_path=config_path)
+    config = load_lark_event_inbox_config(project=project, config_path=config_path)
     urgency = project_operator_inbox_urgency(
-        project=project,
-        config_path=config_path,
+        config=config,
+        pending=_pending_urgency_events(config),
         source_contract=LARK_OPERATOR_INBOX_SOURCE_CONTRACT,
         now=now,
     )
@@ -604,17 +621,21 @@ def project_lark_event_inbox_urgency(
     return urgency
 
 
+def _context_only(event: Mapping[str, Any]) -> bool:
+    return (
+        event.get("historical_context_only") is True
+        or event.get("worker_co_addressed") is True
+        or event.get("bot_loop_guarded") is True
+    )
+
+
 def _event_attention_kind(
     event: Mapping[str, Any],
     *,
     bot_display_name: str,
     capture_scope: str,
 ) -> str | None:
-    if (
-        event.get("historical_context_only") is True
-        or event.get("worker_co_addressed") is True
-        or event.get("bot_loop_guarded") is True
-    ):
+    if _context_only(event):
         return None
     normalized = dict(event)
     normalized["addressed_to_operator"] = bool(

@@ -12,7 +12,7 @@ import {
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
-  resolveLarkCliExecutable, sanitizeLarkMdText, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
+  resolveLarkCliExecutable, sanitizeLarkMdText, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
@@ -399,4 +399,27 @@ test("routed inbox reserves replies and shares the remaining places by route", (
   assert.deepEqual(selectRoutedInboxPage({ rows: [
     [0, 1, false], [0, 1, false], [0, 2, false], [0, 3, true],
   ], limit: 4 }), [3, 0, 2, 1]);
+});
+
+test("joined activity never schedules material review or changes the configured page limit", () => {
+  const quiet = {
+    pending_count: 2, direct_question_count: 1, direct_mention_count: 0, reply_to_bot_count: 1,
+    attention_required_count: 2, material_review_count: 0, material_attachment_count: 0,
+    material_review_due: false, material_review_drain_limit: 1,
+  };
+  const active = { ...quiet, pending_count: 4, material_review_count: 2, material_attachment_count: 3,
+    material_review_due: true, material_review_drain_limit: 7 };
+  const args = { configured: [quiet, active, { ...active, material_review_drain_limit: 8 }],
+    joinedPending: 50000, deferMaterial: false };
+  assert.deepEqual(routedInboxCounts(args), {
+    pending_count: 50010, direct_question_count: 3, direct_mention_count: 0, reply_to_bot_count: 3,
+    attention_required_count: 6, material_review_count: 4, material_attachment_count: 6,
+    material_review_due: true, material_review_drain_limit: 7,
+  });
+  const deferred = routedInboxCounts({ ...args, deferMaterial: true });
+  assert.equal(deferred.material_review_due, false);
+  assert.equal(deferred.material_review_drain_limit, 7);
+  const onlyQuiet = routedInboxCounts({ ...args, configured: [quiet] });
+  assert.equal(onlyQuiet.material_review_due, false);
+  assert.equal(onlyQuiet.material_review_drain_limit, 20);
 });
