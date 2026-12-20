@@ -304,7 +304,8 @@ export function isTerminalNoFollowup(decision) {
   const terminal = frontier?.terminal_state
   const completeness = frontier?.source_completeness
   return Boolean(
-    decision?.should_run === false &&
+    decision?.ok !== false &&
+      decision?.should_run === false &&
       decision?.effective_action === "terminal_no_followup" &&
       terminal?.schema_version === TERMINAL_STATE_SCHEMA_VERSION &&
       terminal?.kind === "no_followup" &&
@@ -312,7 +313,8 @@ export function isTerminalNoFollowup(decision) {
       terminal?.source === "validated_goal_closure" &&
       completeness?.schema_version === SOURCE_COMPLETENESS_SCHEMA_VERSION &&
       completeness?.user_todos === "valid" &&
-      completeness?.agent_todos === "valid",
+      completeness?.agent_todos === "valid" &&
+      (completeness.goal_acceptance === undefined || completeness.goal_acceptance === "accepted"),
   )
 }
 
@@ -341,27 +343,37 @@ export function waitPlan(decision, binding) {
   const token = hint?.reset_policy?.reset_token || ""
   const sameIdentity = token && token === binding.schedulerToken
   const unchangedPolls = sameIdentity ? Number(binding.unchangedPolls || 0) : 0
-  const hasHintLimits = Number.isInteger(unchanged?.limits?.local_scheduler)
-  if (hasHintLimits) {
-    const limit = Number(unchanged.limits.local_scheduler)
-    const afterLimit = String(unchanged?.after_limits?.local_scheduler || "")
+  const limit = unchanged.limits?.local_scheduler
+  if (Number.isInteger(limit)) {
+    const afterLimit = String(unchanged.after_limits?.local_scheduler || "")
     if (unchangedPolls + 1 >= limit && afterLimit === "stop_tick_loop") {
+      if (
+        limit > 0 && decision?.ok !== false && decision?.should_run === false &&
+        decision.status !== "goal_not_found" && decision.state !== "unknown" &&
+        hint.action !== "stop_until_explicit_resume" && !isTerminalNoFollowup(decision) &&
+        unchanged.final_quota_replan_check_enabled === true &&
+        unchanged.final_quota_replan_check_action === "rerun_quota_should_run_once"
+      ) return { stop: true, finalCheck: true }
       return { stop: true }
     }
-  } else {
-    const limit = Number.isInteger(local.unchanged_poll_limit) ? local.unchanged_poll_limit : null
-    if (limit !== null && unchangedPolls >= limit) return { stop: true }
+  } else if (Number.isInteger(local.unchanged_poll_limit) && unchangedPolls >= local.unchanged_poll_limit) {
+    return { stop: true }
   }
   const progression = Array.isArray(local.example_progression_minutes)
     ? local.example_progression_minutes.filter((value) => Number(value) > 0)
     : []
-  const fallback = Number(local.recommended_interval_minutes || DEFAULT_RETRY_MINUTES)
-  const minutes = progression.length
+  const interval = progression.length
     ? Number(progression[Math.min(unchangedPolls, progression.length - 1)])
-    : fallback
+    : Number(local.recommended_interval_minutes)
+  let minutes = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_RETRY_MINUTES
+  // Only shorten the wait for a Core recheck. Keep the one-minute timer floor.
+  const frontier = hint.cold_path_detail?.frontier_recheck
+  for (const seconds of [local.recheck_after_seconds, frontier?.frontier_recheck_after_seconds]) {
+    if (Number.isSafeInteger(seconds) && seconds > 0) minutes = Math.min(minutes, Math.max(1, seconds / 60))
+  }
   return {
     stop: false,
-    minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_RETRY_MINUTES,
+    minutes,
     schedulerToken: token,
     unchangedPolls: unchangedPolls + 1,
   }
@@ -560,15 +572,29 @@ export function createLoopxGoalPlugin({
       const current = () => !disposed && revision(sessionID) === expectedRevision
       if (!current()) return
       let binding = initialBinding
+      const refreshBinding = async () => {
+        if (!current()) return false
+        const latest = await readBinding(sessionID)
+        if (!current()) return false
+        if (!latest || latest.autoResume === false || latest.goalId !== binding.goalId) {
+          cancelScheduled(sessionID)
+          return false
+        }
+        binding = latest
+        return true
+      }
       let decision
+      let wait
       try {
-        decision = await quotaProbe(binding, { directory: context.directory })
-        if (!current()) return
-        if (Number(binding.probeRetryCount || 0) > 0) {
-          await updateBinding(sessionID, { probeRetryCount: 0 }, expectedRevision)
+        // A final check replaces the limit decision, never authorizes a turn by itself.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          decision = await quotaProbe(binding, { directory: context.directory })
+          if (!await refreshBinding()) return
+          wait = waitPlan(decision, binding)
+          if (!wait.finalCheck) break
         }
       } catch (error) {
-        if (!current()) return
+        if (!await refreshBinding()) return
         const plan = probeRetryPlan(binding)
         await updateBinding(sessionID, { probeRetryCount: plan.probeRetryCount }, expectedRevision)
         await log("warn", "LoopX quota probe failed closed; scheduling a bounded retry", {
@@ -580,24 +606,13 @@ export function createLoopxGoalPlugin({
         if (current()) scheduleEvaluation(sessionID, plan.minutes)
         return
       }
-      if (!current()) return
-
-      const currentBinding = await readBinding(sessionID)
-      if (
-        !current() || !currentBinding ||
-        currentBinding.autoResume === false ||
-        currentBinding.goalId !== binding.goalId
-      ) {
-        cancelScheduled(sessionID)
-        return
-      }
-      binding = currentBinding
 
       const stopped = decision?.scheduler_hint?.action === "stop_until_explicit_resume"
       if (stopped || isTerminalNoFollowup(decision)) {
         cancelScheduled(sessionID)
         await updateBinding(sessionID, {
           autoResume: false,
+          probeRetryCount: 0,
           userMessagePending: false,
           lastPausedReason: stopped ? "stop_until_explicit_resume" : "terminal_no_followup",
         }, expectedRevision)
@@ -642,11 +657,11 @@ export function createLoopxGoalPlugin({
         return
       }
 
-      const wait = waitPlan(decision, binding)
       if (wait.stop) {
         cancelScheduled(sessionID)
         await updateBinding(sessionID, {
           autoResume: false,
+          probeRetryCount: 0,
           lastPausedReason: "unchanged_poll_limit",
         }, expectedRevision)
         if (!current()) return
@@ -673,6 +688,7 @@ export function createLoopxGoalPlugin({
         return
       }
       const committed = await updateBinding(sessionID, {
+        probeRetryCount: 0,
         schedulerToken: wait.schedulerToken,
         unchangedPolls: wait.unchangedPolls,
       }, expectedRevision)
