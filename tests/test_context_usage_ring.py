@@ -555,3 +555,54 @@ def test_run_turn_first_native_thread_binding_preserves_turn_usage(tmp_path: Pat
     assert public["context_usage"]["context_tokens"] == 120_000
     assert public["context_usage"]["cached_input_tokens"] == 100_000
     assert store.load_turn(session_id, turn["turn_id"])["status"] == "completed"
+
+
+def test_transport_retry_binding_ignores_mid_turn_context_usage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Telemetry-only usage writes must not change the bounded-retry hash.
+
+    A Codex turn records ``latest_context_usage`` mid-stream. The retry gate in
+    ``_prepare_transport_retry`` compares the binding captured before the
+    transport failure with a freshly recomputed one; excluding the telemetry
+    key keeps that equality true so the bounded retry is never silently blocked.
+    """
+    from loopx.chat.runtime import ChatRuntimeController
+
+    monkeypatch.setenv("LOOPX_CHAT_CODEX_HOME", str(tmp_path / "codex-home"))
+    store, session_id = _store_with_session(tmp_path)
+    turn, _ = store.create_turn(
+        session_id, client_turn_id="turn-retry-binding", message="Retry the transport.",
+    )
+    reading = context_usage_from_codex_token_usage({
+        "modelContextWindow": 1_000_000,
+        "last": {"totalTokens": 147_000, "inputTokens": 146_000,
+                 "cachedInputTokens": 128_000, "outputTokens": 9_000},
+    })
+    adapter = SimpleNamespace(session=SimpleNamespace(
+        thread_id="thread-one",
+        model="gpt-test",
+        reasoning_effort="medium",
+        sandbox="workspace-write",
+        permissions_profile="default",
+        runtime_profile=None,
+        project_context=None,
+        execution_mode="chat",
+    ))
+
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    try:
+        binding_before = runtime._transport_retry_binding(
+            session_id, turn["turn_id"], adapter,
+        )
+        record_context_usage(store, session_id, reading)
+        # The telemetry write really landed on the session row.
+        assert store.load_session(session_id)["latest_context_usage"] == reading
+        binding_after = runtime._transport_retry_binding(
+            session_id, turn["turn_id"], adapter,
+        )
+        assert binding_after == binding_before
+        # The exact predicate _prepare_transport_retry's current() uses.
+        assert {"sha256": binding_before}["sha256"] == binding_after
+    finally:
+        runtime.close()

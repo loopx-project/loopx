@@ -1491,6 +1491,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         facts = {
             "session": {key: value for key, value in session.items() if key not in {
                 "status", "active_turn_id", "last_activity_at", "last_error_code", "updated_at",
+                "latest_context_usage",
             }},
             "request": {key: turn.get(key) for key in (
                 "turn_id", "client_turn_id", "host_claim_id", "message", "attachments", "origin",
