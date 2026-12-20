@@ -11,9 +11,9 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 from typing import Any, cast
 
+from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.execution_prompt_rules import (
     ADMITTED_TASK_SCOPE_RULE,
     CHECKPOINTED_WRITE_APPROVAL_RULE as CHECKPOINTED_WRITE_APPROVAL_RULE,
@@ -948,7 +948,7 @@ def _bound_evidence_chunks(
     if len(chunks) <= max_items and sum(len(c) for c in chunks[:max_items]) <= max_total_chars:
         return list(chunks)
     candidates = chunks[:max_items]
-    if recovery_sha256 and re.fullmatch(r"[a-f0-9]{64}", recovery_sha256):
+    if recovery_sha256 and BARE_SHA256_PATTERN.fullmatch(recovery_sha256):
         suffix = f"... (sha256:{recovery_sha256})"
         if len(suffix) < min(max_item_chars, max_total_chars):
             text_budget, tail_cap, bounded_d, used = max_total_chars - len(suffix), max_item_chars - len(suffix), [], 0
@@ -1026,7 +1026,7 @@ def normalize_turn_evidence_candidate(
         digest = capture_context_recovery(
             {"turn_key": turn_key, "evidence": overflow_fields}, runtime_root=runtime_root, index_and_select=False,
         ).get("sha256")
-        if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+        if isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest):
             recovery_sha256 = digest
     for field, (_, chunks) in prepared_by_field.items():
         normalized[field] = _bound_evidence_chunks(

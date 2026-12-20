@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tomllib
+from types import SimpleNamespace
 
 import pytest
 
@@ -343,7 +344,7 @@ def test_runtime_update_invokes_new_cli_and_migrates_only_managed_prompts(tmp_pa
             "lifecycle.require_closed_app = lambda: None; "
             "from loopx.cli import main; sys.argv = ['loopx', *sys.argv[1:]]; main()",
             *command[3:]], capture_output=True, text=True, timeout=60)
-    monkeypatch.setattr(lifecycle.subprocess, "run", run)
+    monkeypatch.setattr(lifecycle, "subprocess", SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired))
     result = lifecycle.update_with_prompts(
         {"install_lifecycle": {"execution_driver": driver}}, registry=registry,
         runtime_root=None, timeout_seconds=60,
@@ -375,7 +376,7 @@ def test_failed_install_never_attempts_prompt_writes(tmp_path, monkeypatch):
     original = path.read_bytes()
     def forbidden(*args, **kwargs):
         raise AssertionError("failed installer must not invoke prompt writer")
-    monkeypatch.setattr(lifecycle.subprocess, "run", forbidden)
+    monkeypatch.setattr(lifecycle, "subprocess", SimpleNamespace(run=forbidden, TimeoutExpired=subprocess.TimeoutExpired))
     result = lifecycle.update_with_prompts({}, registry=registry, runtime_root=None,
         timeout_seconds=1,
         runtime_update=lambda payload, **_: {"ok": False, "changes_applied": False, "execution": None})

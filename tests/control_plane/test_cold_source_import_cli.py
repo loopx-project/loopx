@@ -71,17 +71,29 @@ def canonical_todos(runtime, receiver, env, cwd):
     return result
 
 
+def _copy_receiver_package(package: Path, receiver: Path) -> None:
+    # Mirror setup.py's installed layout, even when the editable source has no built wheel.
+    dest = receiver / "loopx"
+    shutil.copytree(package, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    modules = Path("packages/loopx-lark/src")
+    if (dest / "extensions/lark/extension.toml").is_file() and not (dest / modules).exists():
+        (dest / modules).mkdir(parents=True)
+        for module in (package.parent / modules).glob("*.ts"):
+            shutil.copyfile(module, dest / modules / module.name)
+        assert (dest / modules / "cli-runner.ts").is_file()
+
+
 def _receiver_package(tmp_path: Path, package: Path, *, mutable_receiver: bool) -> Path:
     resolved_package = package.resolve()
     cache_root = _READONLY_RECEIVERS_ROOT[0]
     if mutable_receiver or cache_root is None:
         receiver = tmp_path / "receiver"
-        shutil.copytree(resolved_package, receiver / "loopx", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        _copy_receiver_package(resolved_package, receiver)
         return receiver
     cached = _READONLY_RECEIVERS.get(resolved_package)
     if cached is None:
         cached = cache_root / f"receiver-{len(_READONLY_RECEIVERS)}"
-        shutil.copytree(resolved_package, cached / "loopx", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        _copy_receiver_package(resolved_package, cached)
         _READONLY_RECEIVERS[resolved_package] = cached
     return cached
 

@@ -1647,12 +1647,12 @@ print(json.dumps({{"ok": True, "turn_instance_id": "turn-post"}}))
     assert not pending.exists()
 
 
-def _write_lease_releasing_codex(root: Path, *, marker_name: str, marker_prefix: str, registry: Path, runtime: Path, goal: str, todo_id: str, agent: str) -> Path:
+def _write_lease_releasing_codex(root: Path, *, marker_name: str, marker_prefix: str, registry: Path, runtime: Path, goal: str, todo_id: str, agent: str, lease: dict, claim: list[str]) -> Path:
     return write_python_host_fixture(
         root / "release-codex",
         f"""#!{sys.executable}
-import json, os, pathlib, re, sys, threading
-from loopx.control_plane.work_items.task_lease import acquire_task_lease, release_task_lease
+import json, os, pathlib, re, subprocess, sys, threading
+from loopx.control_plane.work_items.task_lease import release_task_lease
 
 args = sys.argv[1:]
 if "--version" in args:
@@ -1754,18 +1754,15 @@ if marker.is_file():
     turn_number = int(match.group(1)) + 1
 marker.write_text({marker_prefix!r} + str(turn_number), encoding="utf-8")
 if turn_number == 1:
-    release_task_lease(
+    released = release_task_lease(
         registry_path=pathlib.Path({str(registry)!r}),
         runtime_root=pathlib.Path({str(runtime)!r}),
-        goal_id={goal!r}, todo_id={todo_id!r}, owner={agent!r}, idempotency_key="lease-frozen-wb",
-        expected_version=1,
+        goal_id={goal!r}, todo_id={todo_id!r}, owner={agent!r}, idempotency_key={lease["idempotency_key"]!r},
+        expected_version={lease["version"]!r},
     )
-    acquire_task_lease(
-        registry_path=pathlib.Path({str(registry)!r}),
-        runtime_root=pathlib.Path({str(runtime)!r}),
-        goal_id={goal!r}, todo_id={todo_id!r}, owner={agent!r},
-        idempotency_key="lease-frozen-wb-epoch2", write_scopes=["docs/**"], ttl_seconds=120,
-    )
+    assert released["ok"] is True, released
+    claimed = subprocess.check_output([*{claim!r}, "second-epoch"])
+    assert json.loads(claimed)["ok"] is True
 result = {{
     "schema_version": "loopx_turn_result_v0", "turn_key": turn_key,
     "result_kind": "validated_progress", "completed_phases": ["host_execute", "typed_result"],
@@ -1798,7 +1795,7 @@ def test_turn_retires_frozen_writeback_failed_pending_turn(tmp_path, monkeypatch
     import runpy
     import subprocess
     from benchmark.runtime.scheduler import worker_command
-    from loopx.control_plane.work_items.task_lease import acquire_task_lease
+    from loopx.control_plane.work_items.task_lease import inspect_task_lease
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
 
     src = Path(__file__).resolve().parents[2]
@@ -1812,14 +1809,20 @@ def test_turn_retires_frozen_writeback_failed_pending_turn(tmp_path, monkeypatch
         runtime, goal, state_path=project / ".codex" / "goals" / goal / "ACTIVE_GOAL_STATE.md",
         provider="sqlite", handoff_mode="hard_lease",
     )
-    acquired = acquire_task_lease(
-        registry_path=registry, runtime_root=runtime, goal_id=goal, todo_id=todo_id,
-        owner=agent, idempotency_key="lease-frozen-wb", write_scopes=["docs/**"], ttl_seconds=120,
-    )
+    # Rotate an ordinary Todo claim during dispatch. An explicit execution
+    # lease would refuse a new Turn before the host could run.
+    claim = [
+        sys.executable, "-m", "loopx.entrypoint", "--format", "json", "--registry", str(registry),
+        "--runtime-root", str(runtime), "todo", "claim", "--goal-id", goal, "--todo-id", todo_id,
+        "--agent-id", agent, "--claimed-by", agent, "--claim-operation-id",
+    ]
+    acquired = json.loads(subprocess.check_output([*claim, "first-epoch"], cwd=src))
     assert acquired["ok"] is True
+    state = inspect_task_lease(registry_path=registry, runtime_root=runtime, goal_id=goal, todo_id=todo_id)
+    assert state["active"] is True and state["lease"]["owner"] == agent
     codex = _write_lease_releasing_codex(
         tmp_path, marker_name=fixture_mod["MARKER_NAME"], marker_prefix=fixture_mod["MARKER_PREFIX"],
-        registry=registry, runtime=runtime, goal=goal, todo_id=todo_id, agent=agent,
+        registry=registry, runtime=runtime, goal=goal, todo_id=todo_id, agent=agent, lease=state["lease"], claim=claim,
     )
     skills = tmp_path / "skills"
     skills.mkdir()
