@@ -740,6 +740,54 @@ success remains its original run, and the initial driver failure is retained.
 No real model, active Goal, native WebView, external channel, merge or release
 is qualified. Other direct launchers and the remaining RFC acceptance stay open.
 
+## Installed configuration recovery and confirmation readback
+
+[PR #11671](https://github.com/loopx-project/loopx/pull/11671) at `25c7f23fd3`
+converges two more launchers on the existing package-origin owner. Configuration
+backup previously treated an explicitly selected bare source-test interpreter as
+an installed package; confirmation fixtures could still borrow the checkout from
+inherited `PYTHONPATH`. Both regressions reproduce before repair. The final
+provenance/HTTP suite passes 34 cases, including eleven actual script callers
+and the inline backup backend; two unrelated research-history cases remain
+excluded. JavaScript syntax and Ruff pass. The cumulative 25-file code diff uses
+ordinary review; no production dependency or scenario assertion changes.
+The final committed code head passes the complete standard premerge in one run:
+seven catalog checks, eight risk checks, direct checks and the public-boundary
+scan, with no manual hold or architectural bloat. It retains at least
+2,430,996,480 bytes free under the unchanged 2 GiB floor.
+
+The unchanged Core + Workspace installation passes the original configuration
+journey separately with File and SQLite backup sources. Real HTTP/typed owners
+compare configuration snapshots, preserve complete digests at 390px, invalidate
+stale restore candidates and recover only to an isolated checkpoint. Corrupt
+configuration/archive input is refused. After original source paths disappear,
+the archive remains readable with one saved Todo, its original provider revision
+and cursor. Reloaded history retains captured measurements and is explicitly
+not a fresh verification. Inspection never registers the recovered Goal or
+changes current configuration. The same disposable settings backend passes
+progressive-context default-on, saved opt-out/reload, refused apply and explicit
+opt-in recovery. Desktop/narrow and English/Chinese paths retain their assertions.
+
+These archive fixtures do not prove safe execution after restore: the UI retains
+its unknown consistency/other-state warnings, and the recovered Goal stays
+inactive. The optional 20,001-transaction archive capacity branch was not run.
+Confirmation readback separately passes canonical-store preparation, delivery,
+confirmation, consumption, unknown-result reconciliation and expiry projections
+in both languages and desktop/mobile layouts. Confirmation or consumption is
+never presented as completed execution; inspection performs zero durable UI
+writes. Channel receipts and provider outcomes are synthetic; no external card
+or executor is contacted.
+
+An execution audit observes 766 installed product Python files with no checkout
+product execution. All 6,349 installed payload hashes remain unchanged. Captures
+are retained per backup provider and inspected locally. The first shared page
+server hit its existing 20-second startup timeout before any journey ran; after
+the concurrent provenance suite finished, an unchanged retry passed all three
+journeys under the same timeout. Keep the initial startup failure; its cause is
+not established. The successful browser stage retained at least 2,318,987,264
+bytes free under the unchanged 2 GiB floor. No real-model, live-channel, native
+WebView, full RFC, merge or release acceptance is claimed.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
