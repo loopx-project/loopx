@@ -4968,6 +4968,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             <StewardPage
               onDelegationsObserved={onDelegationsObserved}
               token={token}
+              hostId={hostId}
               failure={null}
               goalScope={readerGoal}
               unavailable={loopxRead.failure
@@ -5013,10 +5014,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             </VisibleOriginal.Provider>
           </div>
         ) : onSteward ? (
-          <div key="steward" className="scroller">
+          <div key={JSON.stringify([hostId, 'steward'])} className="scroller">
             <StewardPage
               onDelegationsObserved={onDelegationsObserved}
               token={token}
+              hostId={hostId}
               failure={loopxRead.failure}
               deferSessionOpen={deferStewardSession}
               onOpened={stewardOpening.finish}

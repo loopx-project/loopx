@@ -1810,6 +1810,100 @@ test('StewardConversation never silently overrides an explicitly configured miss
   }
 });
 
+test('a deferred Steward send follows its bound model even after a rejected post', async ctx => {
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  const saved = globalThis.fetch;
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const posts: string[] = [];
+  let reject!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { reject = resolve; });
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname.split('/').pop()!;
+    if (init?.method === 'POST') posts.push(path);
+    if (path === 'machine-configuration') return json({ revision: 'a', machine_configuration: { namespaces: {
+      steward_executor: { schema_version: 'steward_executor_machine_defaults_v1',
+        executor_endpoint: 'codex', executor_model: 'default-model', executor_reasoning_effort: 'high' },
+    } } });
+    if (path === 'sessions') return json({ session_id: 'live' });
+    if (path === 'live') return json({ messages: [], session: {
+      session_id: 'live', channel_id: 'manager', agent_id: 'codex',
+      agent_model_id: 'session-model', agent_reasoning_effort: 'medium', model_settings_supported: false,
+    } });
+    if (path === 'turns') return pending;
+    return json({});
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, deferSessionOpen: true, surface: null }));
+    await tick();
+  });
+  const title = () => ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title;
+  assert.equal(title(), 'codex · default-model · high');
+  assert.ok(!posts.includes('sessions'));
+  await act(async () => ui.root.findByType('textarea').props.onChange({ target: { value: 'check' } }));
+  await act(async () => { ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+  assert.equal(title(), 'codex · session-model · medium');
+  await act(async () => { reject(new Response('{}', { status: 400 })); await tick(); });
+  assert.equal(title(), 'codex · session-model · medium');
+  assert.equal(ui.root.findByType('textarea').props.value, 'check');
+  assert.deepEqual(posts.filter(path => path !== 'agent-model-options'), ['sessions', 'turns']);
+});
+
+test('an explicit executor switch opens the verified choice without writing runtime permissions', async ctx => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const opens: unknown[] = [], writes: string[] = [];
+  let config = { schema_version: 'steward_executor_machine_defaults_v1', executor_endpoint: 'codex',
+    executor_model: 'first', executor_reasoning_effort: 'high' };
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname.split('/').pop();
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    if (path === 'app-steward') return json({ ok: true, binding_id: null, session_id: null });
+    if (path === 'machine-configuration') return json({ revision: 'a', machine_configuration: { namespaces: { steward_executor: config } } });
+    if (path === 'capabilities') return json({ adapters: ['codex', 'agy-cli'].map(agent_id => ({ agent_id, available: true })) });
+    if (path === 'agent-model-options') return json({ agent_id: body.agent_id, supported: true, model: {
+      options: [{ value: body.agent_id === 'codex' ? 'first' : 'second', reasoning_efforts: ['high'] }],
+    } });
+    if (path === 'preview') return json({ current_revision: 'a', plan_revision: 'b' });
+    if (path === 'apply') {
+      writes.push(body.namespace);
+      config = body.namespace_configuration;
+      return json({ transaction_id: 'saved' });
+    }
+    if (path === 'sessions') { opens.push(body); return json({ session_id: config.executor_endpoint }); }
+    return json({ messages: [], session: {
+      session_id: path, agent_id: path, agent_model_id: path === 'codex' ? 'first' : 'kept', agent_reasoning_effort: 'high',
+    } });
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, surface: null, initialDraft: 'retain' }));
+    await tick();
+  });
+  for (const key of ['trigger', 'executor-agy-cli']) {
+    await act(async () => { ui.root.findByProps({ 'data-testid': 'steward-model-' + key }).props.onClick(); await tick(); });
+  }
+  assert.deepEqual(writes, ['steward_executor']);
+  assert.deepEqual(opens, [{ context_kind: 'manager' },
+    { context_kind: 'manager', agent_id: 'agy-cli', agent_model_id: 'second', agent_reasoning_effort: 'high' }]);
+  assert.equal(ui.root.findByType('textarea').props.value, 'retain');
+  assert.match(ui.root.findByProps({ role: 'alert' }).children.join(''), /kept/);
+  assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'agy-cli · kept · high');
+});
+
 test('StewardConversation deferred open sends the first prompt once after auto-recovery to Antigravity', async () => {
   const saved = globalThis.fetch;
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
