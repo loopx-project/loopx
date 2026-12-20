@@ -83,6 +83,8 @@ def test_installed_profile_missing_package_cannot_borrow_checkout(bare_python: P
     ("goal-suggestions-live", "goalSuggestionsLiveScenario"),
     ("since-you-looked-live", "sinceYouLookedLiveScenario"),
     ("attention-notifications-live", "attentionNotificationsLiveScenario"),
+    ("goal-workspace-create", "goalWorkspaceCreateScenario"),
+    ("conversation-image-request", "conversationImageRequestScenario"),
 ])
 @pytest.mark.parametrize("installed", [False, True])
 def test_live_scenario_backend_package_origin(
@@ -99,7 +101,8 @@ import {resolve} from 'node:path';
 const backend = ['first-goal-home-live', 'goal-draft-live'].includes(process.argv[1])
   ? 'fresh-install' : process.argv[1] === 'runtime-readiness-live'
     ? 'runtime-readiness' : 'goal-workspace-todo';
-const script = resolve('examples/personal-workspace-browser', `${backend}-backend.py`);
+const script = resolve('examples/personal-workspace-browser', process.argv[1] === 'conversation-image-request'
+  ? 'confirmed-operation-fixtures.py' : `${backend}-backend.py`);
 const probe = process.argv[3];
 const stop = new Error('captured backend');
 let observed;
@@ -110,6 +113,7 @@ cp.spawn = (command, args, options) => {
   observed = cp.spawnSync(command, replaced, {...options, stdio:'pipe', encoding:'utf8', timeout:10000});
   throw stop;
 };
+cp.execFileSync = cp.spawn;
 syncBuiltinESMExports();
 const module = await import(`./examples/personal-workspace-browser/${process.argv[1]}.mjs`);
 try {await module[process.argv[2]].run({});} catch (error) {if (error !== stop) throw error;}
