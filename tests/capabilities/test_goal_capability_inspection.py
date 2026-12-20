@@ -147,6 +147,36 @@ def test_setting_index_and_exact_read_follow_dashboard_without_agent_context(tmp
     assert not (tmp_path / "runtime").exists()
 
 
+@pytest.mark.parametrize("enabled, mode", [(False, "off"), (True, "evidence")])
+def test_explore_detail_advertises_a_read_only_goal_lookup(tmp_path, capsys, enabled, mode):
+    registry = fixture_registry(tmp_path)
+    data = json.loads(registry.read_bytes())
+    data["goals"][0]["explore_graph"] = {"enabled": enabled}
+    registry.write_text(json.dumps(data))
+    before = registry.read_bytes()
+    route = ["--registry", str(registry)]
+    show = ["capability", "show", "explore"]
+    assert main([*route, *show, "--format", "json"]) == 0
+    commands = json.loads(capsys.readouterr().out)["capability"]["commands"]
+    lookup = "loopx capability inspect --goal-id <goal-id> --setting explore_harness --format json"
+    assert lookup in [item["command"] for item in commands]
+    assert main([*route, *show]) == 0
+    assert lookup in capsys.readouterr().out
+
+    args = lookup.replace("<goal-id>", "fixture-goal").split()[1:]
+    assert main([*route, *args]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["read_only"] and not result["execution_authorized"]
+    setting, = result["settings"]
+    assert setting["effective_configuration"]["configuration"]["mode"] == mode
+    assert setting["source"] == "goal_override"
+    args[args.index("--setting") + 1] = "explore"
+    assert main([*route, *args]) == 2
+    assert not json.loads(capsys.readouterr().out)["ok"]
+    assert registry.read_bytes() == before
+    assert not (tmp_path / "runtime").exists()
+
+
 def test_configuration_only_does_not_call_context_owner(tmp_path, monkeypatch):
     from loopx.capabilities import goal_inspection
 
