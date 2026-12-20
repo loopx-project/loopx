@@ -1137,6 +1137,18 @@ diaries in this RFC.
    existing commands. Check the running executable after a switch, since
    probing a new binary does not restart an existing service. D1 stays open.
 
+   Doctor now retains the existing validated runtime's Node/SQLite identity
+   when the caller's next-launch Node probe fails. `ready=false`, the original
+   diagnostic and an unexecuted semantic probe remain explicit; identity is
+   observation, not launch readiness. TCP guidance repairs the selected Node
+   before the existing explicit restart; stdio guidance uses the next invocation.
+   No automatic switch, new service identity or runtime companion is introduced.
+   Real TCP/stdio tests cover missing/unsupported launchers and a valid
+   replacement probe: in both cases the serving identity and PID remain
+   unchanged until explicit stop/restart, with absent-owner readback and
+   recovery. This closes a D1 diagnosis gap without deciding runtime packaging
+   or qualifying more platforms.
+
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep
    only capabilities that the Turn driver, quota or heartbeat prompt require at
