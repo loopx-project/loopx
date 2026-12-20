@@ -4540,3 +4540,175 @@ button.goal-distance-chip:hover {
   .research-case-series-points li { grid-template-columns: minmax(0, 1fr) auto; }
   .research-case-chart-track { grid-column: 1 / -1; }
 }
+
+/* Steward attachments: one calm pill when idle, a compact attachment card while composing. */
+.steward-composer .composer-box { position: relative; }
+.steward-composer .composer-box.is-drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.steward-composer .steward-add-btn {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 50%;
+  color: var(--muted);
+}
+.steward-composer .steward-add-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.steward-composer .send-btn:not(.stop),
+.steward-composer .send-btn.stop {
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  margin-left: 2px;
+  background: var(--text);
+  color: var(--bg);
+}
+.steward-composer .send-btn:not(.stop):disabled { background: var(--text); opacity: 0.18; }
+.steward-composer .send-btn.stop:disabled { background: var(--text); opacity: 0.35; }
+.steward-composer .composer-bar { gap: 5px; padding: 4px 8px 8px; }
+.steward-composer .steward-mention-btn { gap: 5px; }
+
+.steward-plus-at { width: 18px; color: var(--muted); font-weight: 650; text-align: center; }
+
+.steward-image-strip { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 10px 2px; }
+.steward-image-thumb {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  flex: none;
+  border-radius: 11px;
+  overflow: visible;
+}
+.steward-image-view {
+  display: block;
+  width: 68px;
+  height: 68px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface-2);
+  cursor: zoom-in;
+}
+.steward-image-view img { width: 100%; height: 100%; object-fit: cover; }
+.steward-image-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 16%);
+  cursor: pointer;
+}
+.steward-image-strip.is-history { justify-content: flex-end; padding: 4px 0 2px; }
+.steward-image-strip.is-history .steward-image-thumb { width: 104px; height: 104px; }
+.steward-image-strip.is-history .steward-image-view { width: 104px; height: 104px; }
+.steward-image-strip.is-history .steward-image-view { cursor: zoom-in; }
+
+.steward-file-chips,
+.steward-history-files { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 10px 2px; }
+.steward-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: min(100%, 330px);
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+.steward-file-chip > svg { flex: none; color: var(--muted); }
+.steward-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.steward-file-size { flex: none; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.steward-file-status { flex: none; color: var(--muted); font-size: 11px; }
+.steward-file-status.is-error,
+.steward-file-chip.has-error { color: var(--danger); }
+.steward-file-retry,
+.steward-file-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.steward-file-retry:hover,
+.steward-file-remove:hover { background: var(--hover); color: var(--text); }
+.steward-file-chips { max-height: min(24vh, 160px); overflow-y: auto; }
+.steward-history-files { flex-direction: column; align-items: flex-end; padding: 5px 0 2px; }
+.steward-history-files .steward-file-chip { background: var(--user-bg); cursor: pointer; }
+.steward-history-files .steward-file-chip:hover { border-color: var(--border-strong); }
+.steward-attach-error { overflow-wrap: anywhere; margin: 6px 12px 0; color: var(--danger); font-size: 12px; line-height: 1.4; }
+
+@media (max-width: 760px) {
+  .steward-composer .composer-box.collapsed {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 2px;
+    height: 50px;
+    min-height: 50px;
+    max-height: 52px;
+    padding: 4px 6px 4px 4px;
+    overflow: hidden;
+  }
+  .steward-composer .composer-box.collapsed .notes,
+  .steward-composer .composer-box.collapsed .steward-image-strip,
+  .steward-composer .composer-box.collapsed .steward-file-chips,
+  .steward-composer .composer-box.collapsed .steward-attach-error { display: none; }
+  .steward-composer .composer-box.collapsed textarea {
+    order: 0;
+    flex: 1 1 auto;
+    width: 0;
+    min-width: 0;
+    height: 40px;
+    min-height: 40px;
+    max-height: 40px;
+    padding: 9px 6px;
+    line-height: 20px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .steward-composer .composer-box.collapsed .composer-bar { display: contents; }
+  .steward-composer .composer-box.collapsed .spacer { display: none; }
+  .steward-composer .composer-box.collapsed .composer-bar > .pop {
+    order: -2;
+    display: inline-flex;
+    flex: none;
+  }
+  .steward-composer .composer-box.collapsed .steward-add-btn {
+    order: -2;
+    width: 38px;
+    height: 38px;
+    min-height: 38px;
+  }
+  .steward-composer .composer-box.collapsed .steward-mention-aux { display: none; }
+  .steward-composer .composer-box.collapsed .send-btn { order: 2; flex: none; margin-left: 0; }
+  .steward-image-strip.is-history .steward-image-thumb { width: 92px; height: 92px; }
+  .steward-image-strip.is-history .steward-image-view { width: 92px; height: 92px; }
+}
