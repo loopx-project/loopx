@@ -763,6 +763,48 @@ def _host_request_finalizer(
     )
 
 
+def _failed_host_observation(
+    plan: Mapping[str, Any],
+    host_observation: Mapping[str, Any],
+    *,
+    journal: dict[str, Any],
+    persist_journal: JournalPersist,
+    effects: dict[str, bool],
+    outcome_unknown: bool,
+    pinned_session: str | None,
+    rejected_launch: str | None,
+) -> dict[str, Any]:
+    if outcome_unknown:
+        # A lost response is ambiguous after the original input was
+        # captured for a receipt-capable Host. Leave the durable intent
+        # in progress so even an explicit retry cannot dispatch again.
+        pending = {**journal, "reason": "Original Host outcome is unknown; resume the original Turn."}
+        return execution_payload(plan, pending, execute=True, replayed=False, effects=effects)
+    failure = _host_failure(
+        plan,
+        completed_phases=[],
+        failed_phase="host_execute",
+        reason=str(host_observation.get("reason") or "host execution failed"),
+    )
+    record_failed_host_stage_journal(
+        journal, reason=failure["reason"], receipt=failure["receipt"],
+        result_kind=failure["receipt"]["result_kind"],
+        failure_kind=str(host_observation.get("failure_kind") or "unknown"),
+        recovery_kind="resume_session" if pinned_session is not None else host_observation.get("recovery_kind"),
+        native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
+        persist_journal=persist_journal,
+    )
+    terminal = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
+    if rejected_launch is not None:
+        terminal["error_code"] = rejected_launch
+    elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
+        terminal["error_code"] = host_observation["error_code"]
+    reset_seconds = host_observation.get("quota_reset_seconds")
+    if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
+        terminal["quota_reset_seconds"] = reset_seconds
+    return terminal
+
+
 def _host_result_stage(
     plan: Mapping[str, Any],
     request: Mapping[str, Any],
@@ -893,36 +935,11 @@ def _host_result_stage(
         spawn_failed = host_observation.get("process_outcome") == "spawn_failed"
         effects["host_invoked"] = rejected_launch is None and not spawn_failed
         if not host_observation.get("ok"):
-            if dispatch_captured and not spawn_failed:
-                # A lost response is ambiguous after the original input was
-                # captured for a receipt-capable Host. Leave the durable intent
-                # in progress so even an explicit retry cannot dispatch again.
-                pending = {**journal, "reason": "Original Host outcome is unknown; resume the original Turn."}
-                return None, [], execution_payload(plan, pending, execute=True, replayed=False, effects=effects)
-            failure = _host_failure(
-                plan,
-                kind=LoopXTurnResultKind.HOST_FAILURE,
-                completed_phases=[],
-                failed_phase="host_execute",
-                reason=str(host_observation.get("reason") or "host execution failed"),
+            return None, [], _failed_host_observation(
+                plan, host_observation, journal=journal, persist_journal=persist_journal, effects=effects,
+                outcome_unknown=dispatch_captured and not spawn_failed,
+                pinned_session=pinned_session, rejected_launch=rejected_launch,
             )
-            record_failed_host_stage_journal(
-                journal, reason=failure["reason"], receipt=failure["receipt"],
-                result_kind=failure["receipt"]["result_kind"],
-                failure_kind=str(host_observation.get("failure_kind") or "unknown"),
-                recovery_kind="resume_session" if pinned_session is not None else host_observation.get("recovery_kind"),
-                native_session_sha256=pinned_session or host_observation.get("native_session_sha256"),
-                persist_journal=persist_journal,
-            )
-            terminal = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
-            if rejected_launch is not None:
-                terminal["error_code"] = rejected_launch
-            elif host_observation.get("error_code"):  # the adapter's typed code, also in the journal reason
-                terminal["error_code"] = host_observation["error_code"]
-            reset_seconds = host_observation.get("quota_reset_seconds")
-            if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
-                terminal["quota_reset_seconds"] = reset_seconds
-            return None, [], terminal
         value = host_observation["value"]
         if isinstance(value, HostResultWithStoredSession):
             stored_session_digest = value.native_session_sha256
