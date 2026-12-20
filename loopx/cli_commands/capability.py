@@ -139,6 +139,10 @@ def register_capability_commands(
     add_subcommand_format(inspect_parser)
     inspect_parser.add_argument("--goal-id", required=True)
     inspect_parser.add_argument(
+        "--setting", nargs="?", const="", metavar="ID",
+        help="List setting IDs and sources or read one exact setting. Omit --agent-id and --phase.",
+    )
+    inspect_parser.add_argument(
         "--agent-id", help="Registered coordinator; requires --phase."
     )
     inspect_parser.add_argument(
@@ -241,6 +245,7 @@ def handle_capability_command(
         if args.capability_command == "inspect":
             payload = inspect_goal_capabilities(
                 registry_path=registry_path,
+                setting=args.setting,
                 runtime_root=resolve_runtime_root(
                     load_registry(registry_path),
                     runtime_root_arg,

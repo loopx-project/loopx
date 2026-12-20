@@ -22,7 +22,7 @@ packaged runtime fingerprint boundary. No machine-level override is introduced.
 loopx configure-goal --goal-id example --capability-improvement-mode bounded \
   --capability-discovery-budget-minutes 5 --capability-max-trials 1
 # Inspect preview, then explicitly repeat with --execute to apply.
-loopx capability inspect --goal-id example --format json
+loopx capability inspect --goal-id example --setting goal_capability_organization --format json
 loopx configure-goal --goal-id example --clear-capability-improvement-configuration
 # Explicit --execute clears the override and restores default off.
 ```
