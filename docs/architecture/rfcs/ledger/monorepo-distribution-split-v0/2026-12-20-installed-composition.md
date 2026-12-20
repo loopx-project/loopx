@@ -788,6 +788,26 @@ not established. The successful browser stage retained at least 2,318,987,264
 bytes free under the unchanged 2 GiB floor. No real-model, live-channel, native
 WebView, full RFC, merge or release acceptance is claimed.
 
+## Installed history above 20,000 commits
+
+At #11671 revision `36ac9004c4`, the optional browser history check now follows
+installed owner behavior. Real SQLite archives with 20,000 and 20,001 commits
+both pass ordinary backup plus independent isolated CLI verification, retaining
+all commits and the exact cursor. The existing owner codecs seed history in one
+transaction and audit it completely. The 20,000 archive-member limit is separate.
+The previous browser check fails waiting for a capacity error. Its replacement
+passes the real HTTP/browser journey, including 20,001 commits, cursor, inactive
+Goal, no execution authority or registration, prior historical readback and
+390px layout. Existing corruption and settings recovery assertions remain.
+The test inputs are now `LOOPX_RECOVERY_HISTORY_ARCHIVE` / `_MANIFEST`.
+
+The production payload is unchanged: all 6,349 hashes match; the browser audit
+observes 738 installed Python files and no checkout product execution. Initial
+probe rejection of a symlinked destination and a browser stop at the 2 GiB disk
+floor remain recorded. Physical-path retry and task-owned temporary cleanup
+precede the successful runs; no limit was raised. Readable history still leaves
+capture consistency and other saved state unknown, and grants no activation.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
