@@ -1032,3 +1032,62 @@ test('a digest too long for one card goes out as a card Feishu takes, cut to fit
     assert.ok((await records(h)).every(record => record.result === 'sent'), 'sent, and no failure recorded');
   } finally { await h.close(); }
 });
+test('switching push profiles keeps the sender and recipient paired through quiet hours and restart', async () => {
+  let h = await setup({ start: night(23) });
+  try {
+    const quietHours = { enabled: true, start: '22:00', end: '08:00', timeZone: 'UTC' };
+    for (const [i, profile] of ['alpha', 'beta', ''].entries()) {
+      h.push.putSettings({ enabled: true, profile, recipient: 'shared', quietHours });
+      h.manager.notice(h.thread.id, 'notice-' + i);
+      await h.push.settle();
+      h.advance(2 * MINUTE);
+    }
+    assert.equal(h.push.listHeld().count, 3);
+    h.push.putSettings({ profile: 'gamma', recipient: 'new' });
+    const reopen = { dir: h.dir, threadId: h.thread.id };
+    await h.close(true);
+    h = await setup({ start: night(9, 0, 9) }, reopen);
+    await h.push.settle();
+    const calls = h.calls().filter(c => c.args.includes('+messages-send') && c.args.includes('--user-id'));
+    const routes = calls.map(c => [c.args[0] === '--profile' ? c.args[1] : '', c.args[c.args.indexOf('--user-id') + 1]]);
+    assert.deepEqual(routes, [['alpha', 'shared'], ['beta', 'shared'], ['', 'shared']]);
+    calls.forEach((c, i) => assert.deepEqual(c.input.match(/notice-\d/g), ['notice-' + i]));
+  } finally { await h.close(); }
+});
+test('a push accepted under one profile keeps it across a settings change during its identity lookup', async () => {
+  const h = await setup();
+  try {
+    h.push.putSettings({ profile: 'alpha', recipient: 'first' });
+    h.push.test();
+    h.push.putSettings({ profile: 'beta', recipient: 'second' });
+    h.push.test();
+    await h.push.settle();
+    const calls = h.calls().filter(c => c.args.includes('+messages-send') && c.args.includes('--user-id'));
+    assert.deepEqual(calls.map(c => [c.args[1], c.args[c.args.indexOf('--user-id') + 1]]), [['alpha', 'first'], ['beta', 'second']]);
+  } finally { await h.close(); }
+});
+
+test('a legacy held push takes the saved profile once on upgrade, before any settings change', async () => {
+  let h = await setup({ start: night(23) });
+  try {
+    h.push.putSettings({ enabled: true, profile: 'initial', recipient: 'original',
+      quietHours: { enabled: true, start: '22:00', end: '08:00', timeZone: 'UTC' } });
+    h.manager.notice(h.thread.id, 'before-upgrade');
+    await h.push.settle();
+    const pending = h.store.hubSetting<{ held: { delivery: { profile?: string } }[] }>('push.pendingDigests', { held: [] });
+    delete pending.held[0].delivery.profile;
+    h.store.saveHubSetting('push.pendingDigests', pending);
+    const reopen = { dir: h.dir, threadId: h.thread.id };
+    await h.close(true);
+    h = await setup({ start: night(23, 5) }, reopen);
+    h.push.putSettings({ profile: 'other' });
+    await h.push.settle();
+    await h.close(true);
+    h = await setup({ start: night(9, 0, 9) }, reopen);
+    await h.push.settle();
+    const sent = h.calls().filter(c => c.args.includes('+messages-send') && c.args.includes('--user-id'));
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].args.slice(0, 2), ['--profile', 'initial']);
+    assert.equal(sent[0].args[sent[0].args.indexOf('--user-id') + 1], 'original');
+  } finally { await h.close(); }
+});
