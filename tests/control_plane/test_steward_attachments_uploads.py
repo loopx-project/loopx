@@ -372,6 +372,22 @@ def test_codex_image_and_file_prompt_path_never_enters_history(tmp_path: Path) -
         status, held = post(turns, {"message": "wait for steer", "client_turn_id": "held"})
         assert status == 202
         fixture["wait_for_active_turn"](store, session_id=sid, turn_id=held["turn_id"], require_upstream=True)
+
+        def advertised_steering():
+            connection = http.client.HTTPConnection(*server.server_address, timeout=20)
+            try:
+                connection.request("GET", f"/api/chat/sessions/{sid}", headers=grant)
+                response = connection.getresponse()
+                assert response.status == 200
+                return json.loads(response.read())["session"]["steering"]
+            finally:
+                connection.close()
+
+        from unittest.mock import patch
+        assert advertised_steering() is True
+        with patch.object(type(runtime.adapters[sid]), "capabilities", return_value={"steering": False}, create=True):
+            assert advertised_steering() is False
+
         queued = {"delivery": "queue", "client_turn_id": "queued-file", "message": "", "uploads": [uploaded["id"]]}
         status, first = post(turns, queued)
         assert status == 202 and first["created"] is True

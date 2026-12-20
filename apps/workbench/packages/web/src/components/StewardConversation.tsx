@@ -17,6 +17,8 @@ import { editMemberMention, memberMentions, mentionAt } from '../mentions';
 import { IconCheck, IconClose, IconCopy, IconFile, IconImage, IconPlus, IconQuote, IconRead, IconSend, IconStop } from './icons';
 import { AttachmentDraft, HistoryUploadChip, ImageStrip, useStewardAttachments, type ComposerAttachments } from './StewardAttachments';
 import { Popover } from './Popover';
+import { SplitSendButton } from './SplitSendButton';
+import { OriginalSteerRefused, steerOriginalTurn } from '../loopx/original-conversations';
 import { clipboardImageFiles } from './OriginalConversationComposer';
 import { coerceImageFile } from '../images';
 import { randomUuid } from '../random-id';
@@ -169,12 +171,20 @@ function StewardMessageActions({
   );
 }
 
+function messageBody(text: string, notes: DraftNote[]) {
+  return notes.length ? withNotes(notes, text.trim()) : text.trim();
+}
+
+function attachmentIds(images: ComposerAttachments['images'], uploads: ChatUpload[]) {
+  return JSON.stringify([images.map(image => image.id), uploads.map(upload => upload.id)]);
+}
+
 /** Keep unsent text, references and retry identity together when a directory read hides the sender. */
 export function useStewardDraft(token: string | undefined, initialDraft = '') {
   const [draft, setDraft] = useState(initialDraft);
   const [notes, setNotes] = useState<DraftNote[]>([]);
   const noteSeqRef = useRef(0);
-  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string; attachmentKey: string } | null>(null);
+  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string; attachmentKey: string; steerTarget?: string } | null>(null);
   const files = useStewardAttachments(token);
   const owner = useRef(token);
   useLayoutEffect(() => {
@@ -383,17 +393,26 @@ export function StewardConversation({
   const turnBusy = modelSaving || sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
   const settling = useRef<AbortController | null>(null);
   const pendingHead = useRef<string>();
-  const queuePost = useRef<AbortController | null>(null);
-  const [queueSending, setQueueSending] = useState(false);
+  const followUpPost = useRef<AbortController | null>(null);
+  const [followUpSending, setFollowUpSending] = useState(false);
   const [queueRevision, setQueueRevision] = useState(0);
   const [queuePage, setQueuePage] = useState<{
     sessionId: string; active: string; rows: Awaited<ReturnType<typeof readManagerQueue>> | null;
   }>();
-  const busy = profileSaving || turnBusy || queueSending;
+  const busy = profileSaving || turnBusy || followUpSending;
   const canQueue = turn?.state === 'streaming' && !modelSaving && !profileSaving && !sessionOpening;
   const inputDisabled = profileSaving || modelSaving || sessionOpening || turn?.state === 'sending' || messages === null;
   const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
   const activeId = stoppable ? turn?.turnId : undefined;
+  const [steerTurn, setSteerTurn] = useState<string>();
+  const [steered, setSteered] = useState<string>();
+  const pending = unconfirmedPost.current;
+  const retryPost = !followUpSending && pending && pending.sessionId === sessionId && !uploads.length
+    && pending.message === messageBody(draft, notes) && pending.attachmentKey === attachmentIds(images, []) ? pending : null;
+  const retryTarget = retryPost?.steerTarget;
+  const canSteer = Boolean(activeId && canQueue && !retryPost && !uploads.length && modelSettings?.steering
+    && (!images.length || modelSettings.steering.images));
+  const steerPrimary = canSteer && steerTurn === activeId;
   const queue = queuePage && queuePage.sessionId === sessionId && queuePage.active === activeId ? queuePage.rows : undefined;
   useEffect(() => {
     if (!sessionId || !activeId) return;
@@ -571,13 +590,15 @@ export function StewardConversation({
     settling.current?.abort();
     settling.current = null;
     pendingHead.current = undefined;
-    queuePost.current?.abort();
+    followUpPost.current?.abort();
   };
   const clearSession = () => {
     abortFollowUp();
-    queuePost.current = null;
-    setQueueSending(false);
+    followUpPost.current = null;
+    setFollowUpSending(false);
     setQueuePage(undefined);
+    setSteerTurn(undefined);
+    setSteered(undefined);
     attemptRef.current++;
     sendAbort.current?.abort();
     streamAbort.current?.abort();
@@ -1085,10 +1106,11 @@ export function StewardConversation({
   };
   attachActiveTurnRef.current = attachActiveTurn;
 
-  const sendInSession = async (text: string, attachments?: ComposerAttachments, queued?: AbortSignal) => {
-    const trimmed = text.trim();
+  const sendInSession = async (
+    text: string, attachments?: ComposerAttachments, followUp?: AbortSignal, steerTarget?: string,
+  ) => {
     const pendingNotes = notesRef.current;
-    const body = pendingNotes.length > 0 ? withNotes(pendingNotes, trimmed) : trimmed;
+    const body = messageBody(text, pendingNotes);
     const imageInput = attachments?.images.map(image => ({
       name: image.name, data_url: `data:${image.mimeType};base64,${image.data}`,
     })) ?? [];
@@ -1096,14 +1118,14 @@ export function StewardConversation({
     const active = turnRef.current;
     const activeBusy = active !== null && active.state !== 'idle';
     const id = sessionRef.current;
-    if ((!body && !imageInput.length && !fileRows.length) || (activeBusy && !queued) || !id || failure) return;
+    if ((!body && !imageInput.length && !fileRows.length) || (activeBusy && !followUp) || !id || failure) return;
     const sentUploads: ChatUpload[] = [];
     if (fileRows.length) {
       const attempt = attemptRef.current;
       setResolvingUploads(true);
       try {
         const receipts = await Promise.all(fileRows.map(row => files.upload(row, id)));
-        if (queued?.aborted || (!queued && attemptRef.current !== attempt) || sessionRef.current !== id) return;
+        if (followUp?.aborted || (!followUp && attemptRef.current !== attempt) || sessionRef.current !== id) return;
         for (const receipt of receipts) {
           if (!receipt) return;
           sentUploads.push(receipt);
@@ -1118,17 +1140,16 @@ export function StewardConversation({
       if (fileRows.some(row => !current.uploads.some(item => item.key === row.key))
         || attachments.images.some(image => !current.images.includes(image))) return;
     }
-    const attachmentKey = JSON.stringify([
-      attachments?.images.map(image => image.id) ?? [],
-      sentUploads.map(upload => upload.id),
-    ]);
+    const attachmentKey = attachmentIds(attachments?.images ?? [], sentUploads);
     const previous = unconfirmedPost.current;
     const retry = previous?.sessionId === id && previous.message === body && previous.attachmentKey === attachmentKey ? previous : null;
+    // A retry must never cross from one endpoint or target to another.
+    if (retry && retry.steerTarget !== steerTarget) return;
     const clientTurnId = retry?.clientTurnId ?? randomUuid();
     // The directory can disappear before fetch settles. Only an acknowledgement consumes the draft.
-    unconfirmedPost.current = { sessionId: id, message: body, clientTurnId, attachmentKey };
+    unconfirmedPost.current = { sessionId: id, message: body, clientTurnId, attachmentKey, steerTarget };
     const post = (signal: AbortSignal) => sendManagerTurn(token, id, body, clientTurnId, signal, {
-      attachments: imageInput, uploads: sentUploads.map(upload => upload.id), queue: Boolean(queued),
+      attachments: imageInput, uploads: sentUploads.map(upload => upload.id), queue: Boolean(followUp),
     });
     const confirmed = () => {
       unconfirmedPost.current = null;
@@ -1138,12 +1159,20 @@ export function StewardConversation({
       }
       updateNotes(notesRef.current.filter(note => !pendingNotes.includes(note)));
     };
-    // Queued work belongs to the session. The current turn can end and the next one start before the POST resolves.
-    if (queued) {
+    // A follow-up can outlive the active turn. Only a queue receipt can identify the next stream.
+    if (followUp) {
       setError(null);
       try {
-        const accepted = await post(queued);
-        if (queued.aborted || sessionRef.current !== id) return;
+        setSteered(undefined);
+        if (steerTarget) {
+          await steerOriginalTurn({ sessionId: id }, token, steerTarget, body, clientTurnId, followUp, imageInput);
+          if (followUp.aborted || sessionRef.current !== id) return;
+          confirmed();
+          setSteered(steerTarget);
+          return;
+        }
+        const accepted = await post(followUp);
+        if (followUp.aborted || sessionRef.current !== id) return;
         confirmed();
         setQueueRevision(n => n + 1);
         const current = turnRef.current;
@@ -1153,7 +1182,12 @@ export function StewardConversation({
           finishTurn(current, id, attemptRef.current);
         }
       } catch (cause) {
-        if (queued.aborted || sessionRef.current !== id) return;
+        if (followUp.aborted || sessionRef.current !== id) return;
+        if (cause instanceof OriginalSteerRefused) {
+          unconfirmedPost.current = null;
+          setError(t('loopx.original.controlError'));
+          return;
+        }
         if (cause instanceof ManagerError && cause.body.delivery_state === 'not_delivered') unconfirmedPost.current = retry;
         setError(cause instanceof ManagerError && cause.status < 500 ? managerErrorText(cause) : t('loopx.stewardUnconfirmed'));
       }
@@ -1205,7 +1239,7 @@ export function StewardConversation({
         // A turn is already running (this page or the dashboard opened it); show it instead of failing.
         // This message was not sent: it goes back to the draft for after that turn.
         setMessages(current => (current ?? []).filter(m => m.id !== localId));
-        setDraft(trimmed);
+        setDraft(text.trim());
         updateNotes(pendingNotes);
         const turnId = cause.body.active_turn_id;
         const eventsPath = buildManagerTurnEventsPath(id, turnId);
@@ -1217,7 +1251,7 @@ export function StewardConversation({
       const message = managerErrorText(cause);
       setError(message);
       setMessages(current => (current ?? []).filter(m => m.id !== localId));
-      setDraft(trimmed);
+      setDraft(text.trim());
       updateNotes(pendingNotes);
     } finally {
       if (sendAbort.current === postController) sendAbort.current = null;
@@ -1225,22 +1259,27 @@ export function StewardConversation({
   };
 
   /** Goal-reader entry does not create a chat session until the person actually sends. */
-  const send = async (text: string, includeAttachments = false) => {
-    if (queuePost.current || resolvingUploads || (includeAttachments && files.blocked)) return;
+  const send = async (text: string, includeAttachments = false, alternate = false) => {
+    if (followUpPost.current || resolvingUploads || (includeAttachments && files.blocked)) return;
     const preparedAttachments = includeAttachments ? files.snapshot() : undefined;
     const hasAttachments = Boolean(preparedAttachments?.images.length || preparedAttachments?.uploads.length);
     const active = turnRef.current;
     if ((!text.trim() && notesRef.current.length === 0 && !hasAttachments)
       || failure || profileSaving || modelSaving || openingSession.current) return;
-    if (active && active.state !== 'idle') {
-      if (!includeAttachments || active.state !== 'streaming' || !canQueue) return;
+    const retrySteer = includeAttachments ? retryTarget : undefined;
+    if (retrySteer && (inputDisabled || sessionRef.current !== sessionId)) return;
+    if (retrySteer || stoppable || (active && active.state !== 'idle')) {
+      if (!includeAttachments || (!retrySteer && (!canQueue || active?.state !== 'streaming' || active.turnId !== activeId))) return;
+      const steerTarget = retrySteer || (canSteer && steerPrimary !== alternate ? activeId : undefined);
+      if (steerTarget && (preparedAttachments?.uploads.length
+        || (!retrySteer && preparedAttachments?.images.length && !modelSettings?.steering?.images))) return;
       const controller = new AbortController();
-      queuePost.current = controller;
-      setQueueSending(true);
+      followUpPost.current = controller;
+      setFollowUpSending(true);
       try {
-        await sendInSession(text, preparedAttachments, controller.signal);
+        await sendInSession(text, preparedAttachments, controller.signal, steerTarget);
       } finally {
-        if (queuePost.current === controller) { queuePost.current = null; setQueueSending(false); }
+        if (followUpPost.current === controller) { followUpPost.current = null; setFollowUpSending(false); }
       }
       return;
     }
@@ -1545,6 +1584,7 @@ export function StewardConversation({
         </div> : null}
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
+      {steered && steered === activeId && !hasComposerContent ? <div className="row channel-note"><span role="status">{t('loopx.original.steerSent')}</span></div> : null}
       {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
       <StewardInlineCards
         cards={streamCards}
@@ -1817,7 +1857,10 @@ export function StewardConversation({
                       return;
                     }
                   }
-                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft, true); }
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    void send(draft, true, event.metaKey || event.ctrlKey);
+                  }
                 }}
               />
               <div className="composer-bar">
@@ -1873,7 +1916,7 @@ export function StewardConversation({
                 {!goalScope && sessionId && modelSettings?.runtimeProfile && !modelSettings.original &&
                   <StewardPermissionShield token={token} hostId={hostId} sessionId={sessionId}
                     profile={modelSettings.runtimeProfile} executorId={modelSettings.observed.endpoint}
-                    busy={turnBusy || queueSending || resolvingUploads || files.preparing} saving={profileSaving}
+                    busy={turnBusy || followUpSending || resolvingUploads || files.preparing} saving={profileSaving}
                     onSavingChange={setProfileSaving} onReopen={reopenSession} />}
                 {canLookupSessions ? (
                   <button
@@ -1908,12 +1951,19 @@ export function StewardConversation({
                   onSavingChange={setModelSaving} onModelChanged={modelChanged}
                 />}
                 {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
-                {canQueue && hasComposerContent ? <button type="submit" className="send-btn steward-enqueue"
-                  disabled={inputDisabled || queueSending || files.blocked || resolvingUploads}
-                  aria-label={t('composer.queueSend')}>{t('loopx.original.queue')}</button> : null}
-                {!stoppable ? <button type="submit" className="send-btn"
-                  disabled={busy || !hasComposerContent || messages === null || files.blocked || resolvingUploads}
-                  aria-label={t('common.send')}><IconSend size={16} /></button> : null}
+                {retryTarget ? <button type="submit" className="send-btn retry-steer"
+                  disabled={inputDisabled || followUpSending || files.blocked || resolvingUploads}
+                  aria-label={t('common.retry')} title={t('loopx.stewardUnconfirmed')}>{t('common.retry')}</button>
+                  : canQueue && hasComposerContent ? <SplitSendButton
+                    mode={steerPrimary ? 'steer' : 'queue'} canSteer={canSteer}
+                    disabled={inputDisabled || followUpSending || files.blocked || resolvingUploads}
+                    onModeChange={mode => {
+                      setSteerTurn(mode === 'steer' ? activeId : undefined);
+                      textareaRef.current?.focus?.();
+                    }}
+                  /> : !stoppable ? <button type="submit" className="send-btn"
+                    disabled={busy || !hasComposerContent || messages === null || files.blocked || resolvingUploads}
+                    aria-label={t('common.send')}><IconSend size={16} /></button> : null}
               </div>
             </div>
           </div>

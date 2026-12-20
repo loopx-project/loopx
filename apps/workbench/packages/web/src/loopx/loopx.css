@@ -4568,14 +4568,41 @@ button.goal-distance-chip:hover {
 }
 .steward-composer .send-btn:not(.stop):disabled { background: var(--text); opacity: 0.18; }
 .steward-composer .send-btn.stop:disabled { background: var(--text); opacity: 0.35; }
-.steward-composer .send-btn.steward-enqueue {
-  width: auto;
+.split-send {
+  display: inline-flex;
+  flex: none;
   border-radius: 999px;
+  background: var(--text);
+  color: var(--bg);
+}
+.steward-composer .send-btn.retry-steer {
+  width: auto;
+  padding: 0 10px;
+  font-size: 13px;
+}
+.split-send.is-steer { background: var(--warn); }
+.split-send-primary, .split-send-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 38px;
   padding: 0 12px;
+  border: 0;
+  border-radius: inherit;
+  color: inherit;
+  background: transparent;
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
 }
+.split-send-toggle {
+  width: 32px;
+  padding: 0 3px 0 0;
+  border-left: 1px solid color-mix(in srgb, currentColor 32%, transparent);
+  border-radius: 0 999px 999px 0;
+}
+.split-send:has(:disabled) { opacity: 0.45; }
+.split-send-primary:hover, .split-send-toggle:hover { opacity: 0.8; }
 .steward-queue { max-height: 116px; overflow-y: auto; }
 .steward-queue .queue-item { flex-shrink: 0; }
 .steward-composer .composer-bar { gap: 5px; padding: 4px 8px 8px; }
@@ -4858,4 +4885,7 @@ button.goal-distance-chip:hover {
 }
 @media (max-width: 380px) {
   .steward-model-trigger:not(.dial-only) { max-width: 128px; }
+  .steward-composer .composer-bar:has(.split-send) .steward-mention-label { display: none; }
+  .steward-composer .composer-bar:has(.split-send) .steward-mention-btn { padding-inline: 7px; }
+  .split-send-primary { padding-inline: 9px; }
 }

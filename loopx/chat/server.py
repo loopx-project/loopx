@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import parse_qs, urlparse
 
-from . import steward_uploads
+from . import ingress_common, steward_uploads
 
 from ..presentation import configuration_api as config_api
 from ..presentation.codex_accounts_api import CodexAccountService
@@ -42,7 +42,6 @@ from .goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
-from .ingress_common import ChatTurnAcceptanceReadError, ChatTurnPreconditionFailed, local_turn_input, steering_turn_input
 from .result_files_api import ChatResultFilesRequestMixin
 from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from ..capabilities.native_chat.queue_api import ChatQueueRequestMixin
@@ -606,7 +605,8 @@ class ChatRequestHandler(
         session = self._local_attachment_session(session)
         try:
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
-            message, version, attachments = local_turn_input(session, body, local_controller=self._local_image_controller())
+            message, version, attachments = ingress_common.local_turn_input(
+                session, body, local_controller=self._local_image_controller())
             uploads = (steward_uploads.resolve_turn_uploads(self.server.chat_store.root, session_id, body.get("uploads"))
                        if "uploads" in body else [])
             client_turn_id = _compact_text(body.get("client_turn_id"), limit=160) or uuid.uuid4().hex
@@ -680,7 +680,7 @@ class ChatRequestHandler(
                 )
                 return
             response = completed.get("response")
-        except ChatTurnPreconditionFailed as exc:
+        except ingress_common.ChatTurnPreconditionFailed as exc:
             self._send_error(str(exc), status=409, error_code="managed_session_conflict",
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
@@ -689,7 +689,7 @@ class ChatRequestHandler(
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
-        except (ChatTurnAcceptanceUnavailableError, ChatTurnAcceptanceReadError):
+        except (ChatTurnAcceptanceUnavailableError, ingress_common.ChatTurnAcceptanceReadError):
             self._send_error(
                 "Chat turn acceptance is temporarily unavailable.",
                 status=503,
@@ -756,7 +756,10 @@ class ChatRequestHandler(
             project_provider=lambda rows: self._link_history_images(
                 session_id, session, selection, project_private_reply_history(store, session, rows)))
         if "session" in payload:
-            if caps := local_image_capabilities(session, self._local_image_controller()):
+            if (controller := self._local_image_controller()) is not None:
+                caps = local_image_capabilities(session, controller)
+                if session.get("session_mode") == "managed_runtime":
+                    caps["steering"] = ingress_common.session_live_steering_supported(session, controller=controller)
                 payload["session"] = {**payload["session"], **caps}
             if markers:
                 payload["session"] = media.summary(payload["session"], markers)
@@ -960,7 +963,7 @@ class ChatRequestHandler(
         try:
             local = is_loopback_host(str(self.server.server_address[0]))
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES if local else CHAT_JSON_MAX_BYTES)
-            message, ingress_id, attachments = steering_turn_input(body, local=local)
+            message, ingress_id, attachments = ingress_common.steering_turn_input(body, local=local)
             controller = self.server.runtime_controller
             steer = controller.steer_active_turn
             if local:
