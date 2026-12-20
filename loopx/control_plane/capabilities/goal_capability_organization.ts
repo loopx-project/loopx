@@ -126,6 +126,11 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
   return none("missing_applicability_or_trial_basis");
 }
 
+// Shared with read-only replanning even when improvement advice is off.
+export const CAPABILITY_DISCOVERY_GUIDANCE =
+  "try capability list --outcomes then capability show <id>. For Goal settings use " +
+  "capability inspect --goal-id <goal> --setting <setting-id> --format json (use the ID from show or omit it to list IDs).";
+
 function planningGuidance(plan: JsonObject, replan: boolean, scope: JsonObject): string[] {
   if (replan && scope.todo_id != null && plan.reason_code === "no_goal_gap") {
     return [
@@ -135,7 +140,10 @@ function planningGuidance(plan: JsonObject, replan: boolean, scope: JsonObject):
   }
   if (plan.recommendation === "bounded_discovery") {
     return [
-      "Within budget, try capability list --outcomes, capability show <id>, capability inspect --goal-id <goal>. Recheck applicability with the owner. To compare, repeat agent-context with --capability-candidate-json per option. Trials need owner admission and current effect/rollback refs. Advice grants no authority.",
+      `Within budget, ${CAPABILITY_DISCOVERY_GUIDANCE}`,
+      "Verify applicability, enabled state and configuration_ref with the owner. If one setting suffices, use its " +
+        "effective_configuration.effective_revision. Repeat agent-context with --capability-candidate-json per option. " +
+        "Trials need owner admission and current effect/rollback refs. Advice grants no authority.",
     ];
   }
   return [plan.recommendation === "propose_reversible_trial"

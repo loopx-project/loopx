@@ -55,6 +55,17 @@ Goal-wide read. Changing or dropping the ID makes task-specific feedback stale.
 The caller supplies this scope for `before_plan` only. The read neither verifies
 ownership nor claims work. It does not retrieve prior feedback automatically.
 
+Use the setting ID from `capability show <id>` when available. For example,
+`explore` uses `explore_harness`. If needed, list IDs with
+`loopx capability inspect --goal-id example --setting` and append the exact ID.
+When one Goal setting fully describes the relevant configuration, use that
+row's `effective_configuration.effective_revision` as `configuration_ref`.
+An unrelated edit can change `goal_configuration_revision`, while a catalog
+entry can stay unchanged across mode changes. For other candidates, get the
+reference from the configuration owner. Leave unknowns unset and verify the
+specific operation separately. Explore evidence mode allows graph reads
+and leaves branch planning disabled.
+
 The policy recommends inspecting an applicable already-enabled capability first.
 If none exists, a trial proposal requires explicit applicability, disabled state,
 configuration-owner reference, effect-baseline reference and rollback reference.

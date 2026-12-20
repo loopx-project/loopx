@@ -165,6 +165,47 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     assert registry.read_bytes() == off_before
 
 
+def test_discovery_binds_feedback_to_the_relevant_goal_setting(registry):
+    configure = ["configure-goal", "--goal-id", "example", "--execute"]
+    cli(registry, *configure, "--capability-improvement-mode", "bounded", "--explore-mode", "evidence")
+    plan = ["agent-context", "--goal-id", "example", "--agent-id", "coordinator", "--phase", "before_plan",
+            "--todo-id", SCOPE["todo_id"], "--capability-gap-ref", "example/branch"]
+    guidance = " ".join(contribution(cli(registry, *plan))["guidance"])
+    template = "capability inspect --goal-id <goal> --setting <setting-id> --format json"
+    assert template in guidance
+    assert "effective_configuration.effective_revision" in guidance and "configuration_ref" in guidance
+
+    # The product id and its setting id differ. Planning is disabled in both evidence and off.
+    show = cli(registry, "capability", "show", "explore")["capability"]
+    lookup, = [shlex.split(c["command"]) for c in show["commands"] if "--setting" in c["command"]]
+    setting = lookup[lookup.index("--setting") + 1]
+    assert setting == "explore_harness"
+    inspect = shlex.split(template.replace("<goal>", "example").replace("<setting-id>", setting))
+
+    def observe(**extra):
+        before = registry.read_bytes()
+        result = cli(registry, *inspect)
+        assert result["read_only"] and not result["execution_authorized"]
+        row, = result["settings"]
+        effective = row["effective_configuration"]
+        assert effective["configuration"]["mode"] in ("off", "evidence")
+        candidate = dict(capability_id=show["id"], applicable=True, enabled=False,
+                         configuration_ref=effective["effective_revision"], effect_ref="example/branch",
+                         rollback_ref="example/restore", **extra)
+        reply = cli(registry, *plan, "--capability-candidate-json", json.dumps(candidate))
+        assert reply["read_only"] and registry.read_bytes() == before
+        return contribution(reply)["facts"]
+
+    proposal = observe()
+    assert proposal["recommendation"] == "propose_reversible_trial"
+    feedback = dict(status="no_evidence", trial_basis_digest=proposal["trial_basis_digest"],
+                    outcome_ref="example/negative")
+    cli(registry, *configure, "--capability-discovery-budget-minutes", "6")
+    assert observe(trial_feedback=feedback)["reason_code"] == "prior_trial_no_evidence"
+    cli(registry, *configure, "--explore-mode", "off")
+    assert observe(trial_feedback=feedback)["reason_code"] == "trial_feedback_stale"
+
+
 def test_real_cli_trial_feedback_follows_selected_todo(registry):
     command = ["agent-context", "--goal-id", "example", "--agent-id", "coordinator"]
     plan = [*command, "--phase", "before_plan", "--capability-gap-ref", "example/gap"]
