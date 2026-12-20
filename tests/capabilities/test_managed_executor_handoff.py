@@ -152,6 +152,92 @@ def test_handoff_keeps_source_on_unavailable_target_or_a_competing_request(stewa
     assert post()[0] == 409 and len(client.opens) == 2
 
 
+def _transferred_reader(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, provider)
+    proof = store.accept_managed_turn(sid, client_turn_id="read-proof", message="Read the original.").turn["turn_id"]
+    store.update_turn(sid, proof, status="completed")
+    store.update_session(sid, status="ready", active_turn_id=None)
+    store.append_message(sid, role="agent", text="Read the original.", turn_id=proof)
+    assert post()[0] == 200
+    runtime.adapters.pop(sid).close_session()
+    return store, runtime, sid, client, post, proof
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_reconnect_only_the_unchanged_handoff_without_replaying_work(steward, tmp_path, monkeypatch, provider):
+    store, runtime, sid, client, post, proof = _transferred_reader(steward, tmp_path, monkeypatch, provider)
+    moved, transcript = store.load_session(sid), store.messages(sid)
+    retry = {"from_executor": "agy-cli", "reconnect_after_turn_id": proof}
+    status, response = post(**retry)
+    assert status == 200, response
+    assert response["session"]["managed_permission"]["adapter_mode"] == "unrestricted_explicit"
+    assert client.opens[-1]["resume"] == moved["upstream_thread_id"]
+    assert Path(client.opens[-1]["cwd"]) == observed_worktree(store, moved)
+    assert len(client.opens) == 2 and not client.prompts
+    assert store.load_session(sid) == moved and store.messages(sid) == transcript
+
+    # An attached adapter is never evicted or replaced on a retry.
+    assert post(**retry)[0] == 409
+    runtime.adapters.pop(sid).close_session()
+    for fields in [
+        {"if_session_updated_at": "old"}, {"goal_instance_id": "other"}, {"managed_agent_id": "other"},
+        {"if_permission_mode": "workspace_write"}, {"confirm_unrestricted": False}, {"executor": "pi"},
+        {"reconnect_after_turn_id": "0" * 32}, {"agent_model_id": "other"}, {"agent_reasoning_effort": None},
+    ]:
+        assert post(**{**retry, **fields})[0] in (400, 409), fields
+    assert len(client.opens) == 2 and sid not in runtime.adapters
+
+    original = client.open_session
+    for native in ("different-thread", None):
+        with monkeypatch.context() as local:
+            local.setattr(client, "open_session", lambda params: {**original(params), "native_session_id": native})
+            assert post(**retry)[0] in (409, 424)
+        assert not client.live_sessions and sid not in runtime.adapters
+
+    def during_open(params):
+        result = original(params)
+        store.create_queued_turn(sid, client_turn_id="pending", message="Wait for me.")
+        return result
+
+    monkeypatch.setattr(client, "open_session", during_open)
+    assert post(**retry)[0] == 409
+    assert not client.live_sessions and sid not in runtime.adapters
+    assert post(**retry)[0] == 409
+    assert len(client.opens) == 5 and not client.prompts
+    assert store.queued_turns(sid)[0]["message"] == "Wait for me."
+    *earlier, pending = store.messages(sid)
+    assert earlier == transcript and pending["text"] == "Wait for me."
+    assert store.load_session(sid)["upstream_thread_id"] == moved["upstream_thread_id"]
+
+
+@pytest.mark.parametrize("change", ["pause", "prepared"])
+def test_reconnect_respects_even_unpublished_new_input(steward, tmp_path, monkeypatch, change):
+    store, runtime, sid, client, post, proof = _transferred_reader(steward, tmp_path, monkeypatch, "sqlite")
+    before = store.load_session(sid)
+    if change == "pause":
+        store.update_session(sid, continue_goal=False)
+    else:
+        def crash(*args):
+            raise OSError("interrupted after prepare")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(store, "_remember_client_turn_hint", crash)
+            with pytest.raises(OSError, match="interrupted after prepare"):
+                store.accept_managed_turn(sid, client_turn_id="new", message="Keep this input.")
+        assert store.load_session(sid) == before
+        assert store.messages(sid)[-1]["turn_id"] == proof
+        pending = store.turn_for_client(sid, "new")
+        assert pending["_acceptance"]["phase"] == "prepared"
+
+    current = store.load_session(sid)
+    assert post(from_executor="agy-cli", reconnect_after_turn_id=proof)[0] == 409
+    assert store.load_session(sid) == current and sid not in runtime.adapters
+    assert len(client.opens) == 1 and not client.prompts
+    if change == "prepared":
+        assert store.turn_for_client(sid, "new") == pending
+
+
 def test_failed_replan_projection_keeps_the_original_managed_receiver(steward, tmp_path, monkeypatch):
     from loopx.control_plane.work_items import replan_semantics_codec as codec
 

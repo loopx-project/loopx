@@ -527,6 +527,23 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
     const move = requireJsonObject(params.handoff, "managed executor handoff");
     const host = managedSessionHostForSession(source);
     const target = typeof move.executor === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(move.executor);
+    const reconnect = move.reconnect_after_turn_id !== undefined;
+    if (reconnect) {
+      const history = source.upstream_context_history;
+      const prior = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
+      // Only the just-published handoff may replace a missing transport.
+      // Even an explicit pause supersedes that original session version.
+      if (host !== "oar" || !target || move.executor !== source.agent_id || move.permission_only !== undefined
+          || prior?.agent_id !== "codex" || prior.handoff_at !== source.updated_at || source.continue_goal != null
+          || typeof source.upstream_thread_id !== "string" || !source.upstream_thread_id.trim()
+          || typeof prior.thread_id !== "string" || !prior.thread_id.trim() || source.upstream_thread_id === prior.thread_id
+          || source.managed_subscription != null
+          || typeof move.reconnect_after_turn_id !== "string" || !/^[a-f0-9]{32}$/.test(move.reconnect_after_turn_id)
+          || source.agent_model_id !== move.agent_model_id || source.requested_agent_model_id !== move.agent_model_id
+          || (source.requested_agent_reasoning_effort ?? null) !== move.agent_reasoning_effort) {
+        throw new EffectRuntimeRequestError("only the unchanged handoff receiver may reconnect");
+      }
+    }
     const checkout = source.managed_worktree == null
       ? goal.registered_agents.length === 1 && source.managed_worktree_registration == null
       : typeof source.managed_worktree === "string" && hasWorktreeRegistration(source);
@@ -541,7 +558,7 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         || move.from_executor !== source.agent_id
         || (move.permission_only === true
           ? move.executor !== "codex" || source.agent_id !== "codex" || move.subscription_slot !== undefined
-          : move.executor === source.agent_id)
+          : !reconnect && move.executor === source.agent_id)
         || (!target && move.executor !== "codex")
         || move.confirm_unrestricted !== (move.if_permission_mode === "unrestricted_explicit")
         || (target ? move.if_permission_mode !== "unrestricted_explicit" : !codexTaskPermission(move.if_permission_mode))
