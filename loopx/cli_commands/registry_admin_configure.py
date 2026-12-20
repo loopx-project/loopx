@@ -344,10 +344,18 @@ def register_configure_goal_command(subparsers: argparse._SubParsersAction) -> N
         action="append",
         default=None,
         help=(
-            "Validated agent_profile_v1 JSON object for a registered peer. "
-            "Repeatable; writes advisory task routing hints plus the peer lane's "
-            "vision requirement."
+            "Replace a registered peer's whole agent_profile_v1. Repeatable. "
+            "Use --agent-preferences-json to change only action preferences."
         ),
+    )
+    configure_goal_parser.add_argument(
+        "--agent-preferences-json",
+        help="Preview one registered agent_id and preferred_action_kinds or avoid_action_kinds. "
+             "Omitted lists stay unchanged. Use [] to clear a list. Apply separately with registry authority.",
+    )
+    configure_goal_parser.add_argument(
+        "--expected-preference-revision",
+        help="Exact agent_preference_plan.plan_revision required to execute a preference change.",
     )
     configure_goal_parser.add_argument(
         "--clear-agent-profile",
