@@ -690,6 +690,56 @@ failures and source/lifetime projections. No model, live Goal, native WebView or
 external account runs. Other direct launchers and remaining App/IM lifecycle
 journeys still need qualification; neither RFC is complete.
 
+## Installed task editing and managed Session continuity
+
+[PR #11671](https://github.com/loopx-project/loopx/pull/11671) at `f549329a84`
+repairs two further existing launchers. Task editing now uses the shared isolated
+script/CLI commands; the managed Session fixture explicitly loads its canonical
+test helper. The reused Chat runtime smoke adds checkout search paths only for
+its direct, non-isolated source entry, never when loaded as a fixture. Its path
+mutation reproduces in a negative test before the fix. No runtime policy, product
+dependency or scenario assertion changes.
+
+The final provenance/HTTP suite passes 30 cases, including ten actual script
+callers and both Chat fixture search-path checks; two unrelated research-history
+cases remain excluded. The original standalone source Chat runtime smoke passes,
+including durable resume, idempotency and interruption with its synthetic host.
+Ruff and changed JavaScript syntax checks pass. The cumulative code diff spans
+23 files and uses ordinary review. Final-head standard premerge passed its direct
+checks, compilation and two catalog checks before the unchanged 2 GiB floor
+stopped the run. After reclaiming verified task-owned disposable environments,
+only the five outstanding catalog checks, eight risk checks and public-boundary
+scan were rerun. All 14 passed across targeted runs; the boundary ran separately
+after a local remainder-driver argument error. Preserve those failures rather
+than claiming one successful aggregate premerge run.
+
+The unchanged Core + Workspace installation passes two original Chrome journeys:
+
+- Task inspection preserves the complete original request, evidence and notes;
+  stale, failed and late reads remain explicit across desktop/390px navigation
+  and focus return. Editing reaches the real File/HTTP/typed writer: normalized
+  Unicode limits, retained concurrent-conflict drafts, lost successful replies
+  and unavailable journal recovery preserve the original operation. Readback
+  does not issue another apply or start model work. Navigation/status fixtures
+  are synthetic; the write and independent CLI readback are real.
+- Managed Sessions use real SQLite/Core/Chat and a local synthetic protocol
+  peer. Exact Session discovery, original-thread continuation, per-Session drafts,
+  late-snapshot isolation, registration revocation, queue input editing,
+  one active observer, external-Turn recovery and exact interruption pass.
+  Browsing creates no model turn; scripted continuation uses the original native
+  thread. This is synthetic host protocol continuity, not real-model continuity.
+
+An execution audit observes 901 installed product Python files and rejects
+checkout product execution except the explicitly loaded canary test helper.
+All 6,349 Core/Workspace payload hashes remain unchanged. Narrow task and Session
+captures were inspected locally. Browser stages retain at least 2,303,815,680
+bytes free under the unchanged 2 GiB floor. The first task run failed because the
+local audit wrapper lost `execFile`'s promisified result shape; preserving that
+shape and rerunning only the failed task journey passes. The managed Session
+success remains its original run, and the initial driver failure is retained.
+No real model, active Goal, native WebView, external channel, merge or release
+is qualified. Other direct launchers and the remaining RFC acceptance stay open.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
