@@ -87,8 +87,8 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
     reason: "anchored wildcard matcher from a validated quota action pattern, not a digest matcher",
   },
   "control_plane/todos/read_codec.ts": {
-    count: 2,
-    reason: "Todo reference boundaries and legacy task classification, not digest matchers",
+    count: 1,
+    reason: "legacy task classification patterns carried by the contract record, not digest matchers",
   },
   "control_plane/todos/resume_condition.ts": {
     count: 4,
