@@ -4885,6 +4885,7 @@ export const ja: Messages = {
   'loopx.stewardMonitors.triggering': '実行中…',
   'loopx.stewardMonitors.carrierBusy': 'バックグラウンドモニターが実行中です。完了後に再試行してください。',
   'loopx.stewardMonitors.openGoal': 'モニター Goal を開く',
+  'loopx.stewardSessionUnavailable': '元の管家との会話を開けません。再試行するか、この端末の会話履歴とアクセス権をご確認ください。',
   'loopx.stewardHistory.loadEarlier': '以前のメッセージを読み込む',
   'loopx.stewardHistory.loadingEarlier': '以前のメッセージを読み込み中…',
   'loopx.stewardHistory.loadEarlierFailed': '以前のメッセージを読み込めませんでした。',

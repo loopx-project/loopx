@@ -335,6 +335,19 @@ export async function openGoalStewardSession(token: string | undefined, goalId: 
   return {sessionId, ...snapshot, historyPage: snapshot.historyPage ?? null};
 }
 
+function readAppSteward(token: string | undefined, signal?: AbortSignal) {
+  return call<Record<string, unknown>>(token, '/api/loopx/api/chat/app-steward', { signal, cache: 'no-store' });
+}
+
+// Local recovery can edit the machine runtime. An original conversation has its
+// own executor, and a failed source lookup does not establish local ownership.
+async function requireLocalSteward(token: string | undefined, signal?: AbortSignal) {
+  const target = await readAppSteward(token, signal);
+  if (target.ok !== true || target.binding_id !== null || target.session_id !== null) {
+    throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
+  }
+}
+
 /** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
 export async function readManagerCapabilities(
   token: string | undefined,
@@ -343,6 +356,7 @@ export async function readManagerCapabilities(
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
 ): Promise<ManagerCapabilities | null> {
   try {
+    await requireLocalSteward(token, signal);
     const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', {
       headers: hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
       signal,
@@ -425,6 +439,7 @@ async function rollbackMachineTransaction(token: string | undefined, transaction
 
 /** Restore the steward machine runtime profile to trusted_owner. */
 export async function restoreTrustedOwnerProfile(token: string | undefined, signal?: AbortSignal): Promise<void> {
+  await requireLocalSteward(token, signal);
   await applyMachineNamespace(token, 'manager_runtime', {
     schema_version: 'manager_runtime_profile_v0',
     runtime_profile: 'trusted_owner',
@@ -438,6 +453,7 @@ export async function switchManagerAgent(
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
 ): Promise<ManagerSessionSnapshot & { sessionId: string }> {
+  await requireLocalSteward(token, signal);
   const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
 
@@ -874,7 +890,7 @@ export async function readManagerSessionSnapshot(
     // Older paged Core versions lack the private marker. Re-check the selected
     // original through the read-only entry, never by opening another session.
     if (channel !== 'manager' && !tailMarker(snapshot)) {
-      const target = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/app-steward', { signal, cache: 'no-store' });
+      const target = await readAppSteward(token, signal);
       if (snapshot.manager_tail !== undefined || target.ok !== true || target.session_id !== sessionId
           || typeof target.binding_id !== 'string' || !target.binding_id.trim()) {
         throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
@@ -939,11 +955,6 @@ export async function loadOlderManagerHistory(
 ): Promise<{ messages: ManagerMessage[]; historyPage: ManagerHistoryPage | null }> {
   const snapshot = await readManagerSessionSnapshot(token, sessionId, signal, { limit, cursor, goalId });
   return { messages: snapshot.messages, historyPage: snapshot.historyPage };
-}
-
-/** The stored conversation, oldest first, ready to render before any new turn runs. */
-export async function readManagerHistory(token: string | undefined, sessionId: string, signal?: AbortSignal): Promise<ManagerMessage[]> {
-  return (await readManagerSessionSnapshot(token, sessionId, signal)).messages;
 }
 
 function chatImages(raw: unknown): ChatImage[] {

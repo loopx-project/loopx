@@ -132,13 +132,13 @@ import { LinkLoginNotice, useAuthKind } from './components/LinkLoginNotice';
 import { StewardPage } from './components/StewardPage';
 import { StewardBoard } from './components/StewardBoard';
 import { StewardSignalReview } from './components/StewardSignalReview';
-import { StewardOverview } from './components/StewardOverview';
+import { hasStewardBridge, StewardOverview, useStewardBridge } from './components/StewardOverview';
 import { readGoalSurfaceChangedEvent, type GoalSurfaceChangedEvent } from './a2ui/goal-surface';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
 import { useConversationOpening, useGoalCapabilities, useGoalDialogs, useLoopxStatus, useStewardLedger } from './loopx/use-status';
 import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
-import { fetchLarkBridgeSnapshot, resolveBoundStewardGoalId, type LarkBridgeSnapshot } from './loopx/lark-bridge';
+import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
 import { useManagedSidebar } from './loopx/use-managed-sidebar';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
@@ -3909,31 +3909,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     threadCount: threads.length, externalCount: externalSessions.length, externalNonce,
     externalReady: merging || externalState === 'ready' || externalState === 'failed',
   });
-  const [stewardBridge, setStewardBridge] = useState<{ token: string | null; settled: boolean; snap: LarkBridgeSnapshot | null }>({
-    token: null,
-    settled: false,
-    snap: null,
-  });
-  const canReadStewardBridge = Boolean(onSteward && !readingSteward && !api.demo && token && !loopxRead.failure);
-  useEffect(() => {
-    if (!canReadStewardBridge || !token) {
-      setStewardBridge({ token: null, settled: false, snap: null });
-      return;
-    }
-    let active = true;
-    const controller = new AbortController();
-    setStewardBridge((prev) => (prev.token === token ? prev : { token, settled: false, snap: null }));
-    void fetchLarkBridgeSnapshot(token, controller.signal).then(
-      (snap) => { if (active) setStewardBridge({ token, settled: true, snap }); },
-      () => { if (active) setStewardBridge({ token, settled: true, snap: null }); },
-    );
-    return () => { active = false; controller.abort(); };
-  }, [canReadStewardBridge, token, loopxStatus?.goals.length]);
-  const stewardBridgePending = readingSteward || canReadStewardBridge && (stewardBridge.token !== token || !stewardBridge.settled);
-  const boundStewardGoalId = stewardBridgePending ? null : resolveBoundStewardGoalId(stewardBridge.snap);
-  const stewardMonitorGoal = stewardBridgePending
-    ? null
-    : resolveStewardMonitorGoal(loopxStatus?.goals ?? [], boundStewardGoalId);
+  const stewardBridge = useStewardBridge(token, loopxStatus?.goals.length ?? 0,
+    Boolean(onSteward && !readingSteward && !api.demo && token && !loopxRead.failure));
+  const stewardMonitorGoal = resolveStewardMonitorGoal(loopxStatus?.goals ?? [], resolveBoundStewardGoalId(stewardBridge));
   const stewardSurfaceState = useStewardSurface(
     api && !api.demo ? api : null,
     onSteward && !readingSteward,
@@ -3964,12 +3942,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const workerReviewMatters = workerReviewAvailable
     ? todos.filter(todo => (todo.unconfirmedWorkerDeliveries ?? 0) > 0) : [];
   const workerReviewCount = workerReviewMatters.reduce((sum, todo) => sum + (todo.unconfirmedWorkerDeliveries ?? 0), 0);
-  const stewardHasBridge = Boolean(
-    stewardBridge.snap &&
-      (stewardBridge.snap.connections.length > 0 ||
-        stewardBridge.snap.goalConnections.length > 0 ||
-        stewardBridge.snap.stopRecoveries.length > 0),
-  );
+  const stewardHasBridge = hasStewardBridge(stewardBridge);
   const stewardBoardModel = useMemo(
     () =>
       buildStewardBoardModel({
@@ -4291,7 +4264,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       failure={loopxRead.failure} loading={loopxRead.loading} onChanged={goalsChanged} onRetry={reloadGoals}
       threads={threads} defaultAgent={goalCaps.length ? offeredAgent(agents, draftAgent, goalAgent) : ''} pickDirectory={pickGoalDir}
       ledger={stewardLedger}
-      bridgeSnap={stewardBridge.snap}
+      bridgeSnap={stewardBridge}
       stewardMonitorGoal={stewardMonitorGoal}
       activeGoalDetailId={activeGoalPanel?.threadId === null ? activeGoalPanel.goalId : null}
       onOpenGoalDetail={(goal, opts) => {
@@ -5045,22 +5018,15 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               deferSessionOpen={deferStewardSession}
               onOpened={stewardOpening.finish}
               api={api}
-              ledger={stewardLedger}
               ledgerCapture={stewardLedger ? stewardLedger.ledgerCapture : startupSettings?.ledgerCapture !== false}
               surface={stewardSurfaceState.surface}
               onRefreshSurface={stewardSurfaceState.reload}
-              boardModel={stewardBoardModel}
-              boardOpen={stewardBoardShown}
-              onOpenBoard={(lane) => openStewardBoard(lane)}
               onPeekSession={peekStewardSession}
               waitingGoals={stewardWaitingGoals}
-              stewardGoalId={stewardMonitorGoal?.goalId ?? null}
-              stewardMonitorCount={stewardMonitorCount}
               onOpenGoal={(goalId) => openGoal(goalId)}
               onOpenThread={openThreadById}
               entities={activeEntities}
               onOpenEntity={(target) => openEntityDetail(target, false)}
-              onOpenGoalsOverview={() => openStewardBoard('ledger_monitors')}
               noteTargetKey={stewardDraftKey}
               note={noteSignal?.draftKey === stewardDraftKey ? noteSignal.note : null}
               onNoteConsumed={consumeNote}
@@ -5442,7 +5408,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           pickDirectory={pickGoalDir}
           focusedGoal={goalDetailFocus?.api === api && goalDetailFocus.threadId === null ? goalDetailFocus : undefined}
           ledger={stewardLedger}
-          bridgeSnap={stewardBridge.snap}
+          bridgeSnap={stewardBridge}
           stewardMonitorGoal={stewardMonitorGoal}
           onOpenGoalDetail={(goal, opts) => {
             toggleGoalPanel({ threadId: null, goalId: goal.goalId, section: opts?.section ?? null, reportId: opts?.reportId ?? null });

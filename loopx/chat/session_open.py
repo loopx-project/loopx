@@ -31,6 +31,7 @@ from ..attached_session import (
     resume_attached_agent_session,
     select_current_attached_session,
 )
+from ..capabilities.manager_context.chat_history import StewardPageChanged
 from ..capabilities.manager_runtime import manager_runtime_session_fields
 from ..capabilities.native_chat import codex_context, managed_subscription, project_context as project_context_policy
 from ..capabilities.native_chat.conversation_binding_contracts import ProjectStewardPage
@@ -349,8 +350,15 @@ def open_chat_session(
         project_contexts = getattr(controller, "project_contexts", None)
         bindings = project_contexts.conversation_bindings if project_contexts is not None else None
         if bindings is not None:
-            session = (bindings.app_steward_session(project=project_steward)
-                       if project_steward and mode == "resume_latest" else bindings.app_steward_session())
+            try:
+                session = (bindings.app_steward_session(project=project_steward)
+                           if project_steward and mode == "resume_latest" else bindings.app_steward_session())
+            except StewardPageChanged:
+                raise
+            except (ValueError, KeyError, OSError) as exc:
+                # The local selection could not be verified. A different
+                # executor cannot repair the original conversation.
+                raise StewardPageChanged(str(exc)) from exc
             if session is not None:
                 if mode != "resume_latest":
                     raise ValueError("Continue the selected original steward conversation; start a new conversation from its original source.")

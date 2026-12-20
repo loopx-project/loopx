@@ -930,7 +930,7 @@ test('StewardOverview separates standard and custom monitors and runs and pauses
   }
 });
 
-test('resolveBoundStewardGoalId + resolveStewardMonitorGoal pick the bound second Steward Goal consistently across Dock and Overview', async () => {
+test('Steward monitoring never substitutes a peer for the selected App steward', async () => {
   const { resolveBoundStewardGoalId } = await import('../src/loopx/lark-bridge.js');
   const { resolveStewardMonitorGoal } = await import('../src/loopx/status.js');
 
@@ -961,11 +961,27 @@ test('resolveBoundStewardGoalId + resolveStewardMonitorGoal pick the bound secon
   const snap = {
     appStewardBindingId: 'bind-second',
     connections: [
-      { bindingId: 'bind-first', contextKind: 'steward', managedSteward: { goalId: 'steward-agent-first' } },
-      { bindingId: 'bind-second', contextKind: 'steward', managedSteward: { goalId: 'steward-agent-second' } },
+      { bindingId: 'bind-first', contextKind: 'steward', audience: 'owner', contextAvailable: true, managedSteward: { goalActive: true, goalId: 'steward-agent-first' } },
+      { bindingId: 'bind-second', contextKind: 'steward', audience: 'owner', contextAvailable: true, managedSteward: { goalActive: true, goalId: 'steward-agent-second' } },
     ],
   } as unknown as Parameters<typeof resolveBoundStewardGoalId>[0];
 
+  assert.ok(snap);
+  const [other, selected] = snap.connections;
+  for (const connections of [[other], [other, { ...selected, contextKind: 'project' }],
+    [other, { ...selected, audience: 'group' }], [other, { ...selected, contextAvailable: false }],
+    [other, { ...selected, managedSteward: { ...selected.managedSteward!, goalActive: false } }],
+    [other, { ...selected, managedSteward: null }], [selected, selected]]) {
+    const id = resolveBoundStewardGoalId({ ...snap, connections });
+    assert.equal(resolveStewardMonitorGoal(goals, id), null);
+  }
+  assert.equal(resolveStewardMonitorGoal(goals, resolveBoundStewardGoalId(null)), null);
+  assert.equal(resolveStewardMonitorGoal(goals, 'absent'), null);
+  assert.equal(resolveStewardMonitorGoal([goals[0], { ...goals[1], activationState: 'stopped' }], goals[1].goalId), null);
+  const unbound = { ...snap, appStewardBindingId: null };
+  assert.equal(resolveStewardMonitorGoal(goals, resolveBoundStewardGoalId(unbound)), null);
+  assert.equal(resolveStewardMonitorGoal(goals, resolveBoundStewardGoalId({ ...unbound, connections: [] })), null);
+  assert.equal(resolveStewardMonitorGoal([goals[0]], resolveBoundStewardGoalId({ ...unbound, connections: [] })), goals[0]);
   const boundId = resolveBoundStewardGoalId(snap);
   assert.equal(boundId, 'steward-agent-second');
   assert.equal(resolveStewardMonitorGoal(goals, boundId)?.goalId, 'steward-agent-second');
