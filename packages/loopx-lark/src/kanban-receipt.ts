@@ -11,8 +11,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function compactText(value: unknown, limit: number): string {
   const text = String(value ?? "").trim().replace(/\s+/g, " ");
-  if (text.length <= limit) return text;
-  return text.slice(0, Math.max(0, limit - 1)).trimEnd() + "...";
+  const chars = [...text];
+  return chars.length <= limit ? text : chars.slice(0, limit - 1).join("").trimEnd() + "...";
 }
 
 function commandError(commandResult: Record<string, unknown>): string {
@@ -26,9 +26,8 @@ function commandError(commandResult: Record<string, unknown>): string {
     }
   }
   const stderr = String(commandResult.stderr ?? "").trim().replace(/\s+/g, " ");
-  if (stderr) return stderr.slice(0, OUTPUT_LIMIT);
-  const stdout = String(commandResult.stdout ?? "").trim().replace(/\s+/g, " ");
-  return stdout.slice(0, OUTPUT_LIMIT);
+  const output = stderr || String(commandResult.stdout ?? "").trim().replace(/\s+/g, " ");
+  return [...output.slice(0, 2 * OUTPUT_LIMIT)].slice(0, OUTPUT_LIMIT).join("");
 }
 
 function pyStr(value: unknown): string {

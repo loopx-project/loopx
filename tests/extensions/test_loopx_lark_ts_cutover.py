@@ -149,3 +149,11 @@ def test_private_project_page_rejects_invalid_navigation(patch):
     record = {"request_ref": "request-1", "triage": {"action": action}}
     with pytest.raises(ValueError):
         triage._render(None, record, {"context": {"goal_ids": ["demo"]}})
+
+
+def test_plain_reply_parts_survive_utf8_transport_at_the_default_split():
+    first = "字" * 1189 + "🚀"
+    parts = split_lark_outbound_text(first + "b" * 12)
+    assert [part.encode("utf-8") for part in parts] == [
+        ("(1/2) " + first).encode("utf-8"), b"(2/2) bbbbbbbbbbbb",
+    ]

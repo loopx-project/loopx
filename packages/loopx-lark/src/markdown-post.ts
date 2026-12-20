@@ -555,8 +555,11 @@ function splitLargeBlock(
     let high = body.length;
     while (low < high) {
       const mid = Math.floor((low + high + 1) / 2);
-      if (fits((result.length === 0 ? firstPrefix : "") + prefix + body.slice(0, mid) + suffix)) {
-        low = mid;
+      // A lone surrogate expands to a JSON escape. Probe only whole code points
+      // so the measured byte length increases monotonically.
+      const end = (body.codePointAt(mid - 1) ?? 0) > 0xffff ? mid + 1 : mid;
+      if (fits((result.length === 0 ? firstPrefix : "") + prefix + body.slice(0, end) + suffix)) {
+        low = end;
       } else {
         high = mid - 1;
       }

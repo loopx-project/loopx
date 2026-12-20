@@ -107,6 +107,11 @@ export function normalizedLarkLines(value: unknown): string {
   return lines.join("\n");
 }
 
+function exceedsTextLimit(text: string, limit: number): boolean {
+  // A code point takes one or two UTF-16 units. Count only in the ambiguous range.
+  return text.length > limit && (text.length > 2 * limit || [...text].length > limit);
+}
+
 export function normalizeLarkOutboundText(
   value: unknown,
   options: { readonly limit?: number | null; readonly preserveFormat?: boolean } = {},
@@ -130,7 +135,7 @@ export function normalizeLarkOutboundText(
     );
   }
   const normalized = preserveFormat ? text.trim() : normalizedLarkLines(text);
-  if (limit !== null && normalized.length > limit) {
+  if (limit !== null && exceedsTextLimit(normalized, limit)) {
     throw new LarkOutboundTextError(`Lark outbound text exceeds the ${limit}-character delivery limit`);
   }
   return normalized;
@@ -171,28 +176,27 @@ export function splitLarkOutboundText(
   if (maxParts !== null && !(overflowNote ?? "").trim()) raiseValueError("max_parts requires an overflow_note");
 
   const normalized = normalizeLarkOutboundText(value, { limit: null, preserveFormat });
-  if (normalized.length <= limit) return [normalized];
+  if (!exceedsTextLimit(normalized, limit)) return [normalized];
   const budget = limit - LARK_PART_MARKER_BUDGET;
   if (budget <= 0) throw new LarkOutboundTextError(`delivery limit ${limit} cannot hold a part marker`);
 
   let pieces: string[] = [];
   let buffer = "";
-  for (let line of splitLinesKeepEnds(normalized)) {
-    while (line.length > budget) {
-      const head = line.slice(0, budget);
-      line = line.slice(budget);
-      if (buffer) {
-        pieces.push(buffer);
-        buffer = "";
-      }
-      pieces.push(head);
+  let used = 0;
+  for (const line of splitLinesKeepEnds(normalized)) {
+    const chars = [...line];
+    if (buffer && used + chars.length > budget) {
+      pieces.push(buffer);
+      buffer = "";
+      used = 0;
     }
-    if (buffer.length + line.length <= budget) {
-      buffer += line;
-      continue;
+    let offset = 0;
+    while (chars.length - offset > budget) {
+      pieces.push(chars.slice(offset, offset + budget).join(""));
+      offset += budget;
     }
-    if (buffer) pieces.push(buffer);
-    buffer = line;
+    buffer += offset ? chars.slice(offset).join("") : line;
+    used += chars.length - offset;
   }
   if (buffer) pieces.push(buffer);
 

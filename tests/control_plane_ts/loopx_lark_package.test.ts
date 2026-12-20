@@ -10,6 +10,7 @@ import {
   cardActionOf, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp, readVerifiedReplyReceipt,
+  postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   recommendedBotScopeApplyUrl, recordVerifiedReplyReceipt, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
@@ -261,4 +262,31 @@ test("reply titles, bodies and suffixes use Unicode code points without splittin
   const card = buildLarkMarkdownReplyCard({ title: "🚀".repeat(72), markdown: "🚀".repeat(3600) });
   assert.equal(cardByteLength(card), Buffer.byteLength(JSON.stringify(card), "utf8"));
   assert.ok(cardByteLength(card) < FEISHU_CARD_MAX_BYTES);
+});
+
+test("text parts use character budgets and rich posts use the actual request bytes", () => {
+  assert.deepEqual(splitLarkOutboundText("🚀".repeat(1200)), ["🚀".repeat(1200)]);
+  const first = "字".repeat(1189) + "🚀";
+  assert.deepEqual(splitLarkOutboundText(first + "b".repeat(12)), ["(1/2) " + first, "(2/2) " + "b".repeat(12)]);
+  const rows = "🚀\n".repeat(595);
+  assert.deepEqual(splitLarkOutboundText(rows + first), ["(1/2) " + rows, "(2/2) " + first]);
+
+  const post = "🚀".repeat(30);
+  const part = "（1/2）\n\n" + "🚀".repeat(24);
+  const bytes = postRequestBytes(part, {});
+  assert.deepEqual(splitLarkMarkdownPosts(post, {}, bytes), [part, "（2/2）\n\n" + "🚀".repeat(6)]);
+  const smaller = splitLarkMarkdownPosts(post, {}, bytes - 1);
+  assert.deepEqual(smaller, ["（1/2）\n\n" + "🚀".repeat(23), "（2/2）\n\n" + "🚀".repeat(7)]);
+});
+
+test("Kanban receipt and rendered diagnostics keep the last complete code point", () => {
+  const prefix = "a".repeat(1799) + "🚀";
+  for (const field of ["stderr", "stdout"]) {
+    const receipt = compactLarkKanbanSyncReceipt({ records: [{ command: { ok: false, [field]: prefix + "extra" } }] });
+    const [row] = receipt.records as Array<{ error: string }>;
+    assert.equal(row.error, prefix);
+  }
+  const error = "b".repeat(218) + "🚀";
+  const body = renderLarkKanbanMarkdown({ detail_level: "compact", records: [{ error: error + "extra" }] });
+  assert.ok(body.endsWith(error + "..."));
 });
