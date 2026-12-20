@@ -53,21 +53,23 @@ def _oar_chat_error(
     )
 
 
-def grok_chat_model_options(work_dir: Path) -> dict[str, Any]:
-    """Read Grok's creation form choices without opening a Chat session."""
+def oar_chat_model_options(
+    work_dir: Path, *, agent_id: str, runtime_id: str, display_name: str,
+) -> dict[str, Any]:
+    """Read one OAR runtime's creation-form choices without opening a Chat turn."""
     from ..capabilities.native_chat.model_settings import normalize_agent_model_id
     from .acp import _compact_label
 
     try:
-        probe = default_oar_client().probe_runtime("grok", cwd=str(work_dir), include_models=True)
+        probe = default_oar_client().probe_runtime(runtime_id, cwd=str(work_dir), include_models=True)
     except OarHostError as exc:
-        raise _oar_chat_error("Grok", "Could not read the local Grok model catalog.",
+        raise _oar_chat_error(display_name, f"Could not read the local {display_name} model catalog.",
                               error_code="provider_unavailable") from exc
     if probe.get("available") is not True:
-        raise _oar_chat_error("Grok", "The Grok CLI is unavailable.", error_code="provider_unavailable")
+        raise _oar_chat_error(display_name, f"The {display_name} CLI is unavailable.", error_code="provider_unavailable")
     listing = probe.get("models")
     if isinstance(listing, dict) and listing.get("kind") == "unauthenticated":
-        raise _oar_chat_error("Grok", "Sign in to the local Grok CLI and retry.",
+        raise _oar_chat_error(display_name, f"Sign in to the local {display_name} CLI and retry.",
                               error_code="authentication_required")
     options = []
     selected = None
@@ -80,7 +82,7 @@ def grok_chat_model_options(work_dir: Path) -> dict[str, Any]:
                             "reasoning_efforts": [normalize_agent_model_id(level) for level in item.get("effortLevels", [])]})
             if item.get("default") is True:
                 selected = value
-    return {"agent_id": "grok", "oar_runtime_id": "grok", "supported": bool(options),
+    return {"agent_id": agent_id, "oar_runtime_id": runtime_id, "supported": bool(options),
             "model": {"id": "model", "label": "Model", "selected": selected, "options": options}}
 
 

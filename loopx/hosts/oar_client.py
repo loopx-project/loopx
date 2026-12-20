@@ -48,6 +48,7 @@ from ..control_plane.runtime.private_permissions import (
     require_private_path,
 )
 from ..file_lock import exclusive_cross_runtime_file_lock
+from .oar_error_details import RESUME_CWD_ERROR_CODES, resume_cwd_reason_from_error
 
 if TYPE_CHECKING:
     from .oar_deadline import OarTurnDeadline
@@ -88,11 +89,17 @@ class OarHostError(RuntimeError):
 
     def __init__(
         self, code: str, message: str, *, failure_kind: str | None = None, recovery_kind: str | None = None,
+        reason: str | None = None, resume_cwd_reason: str | None = None,
+        details: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.failure_kind = failure_kind
         self.recovery_kind = recovery_kind
+        self.details = dict(details) if details is not None else None
+        resolved = resume_cwd_reason or reason or (
+            resume_cwd_reason_from_error({"details": details}) if details is not None else None)
+        self.reason = self.resume_cwd_reason = resolved
 
 
 def _rpc_timeout(limit: float, deadline: float | None) -> float:
@@ -564,7 +571,10 @@ def _decode_error(decoded: dict[str, object]) -> OarHostError:
         failure_kind = "contract_rejected"
     elif code == "transport_lost":
         failure_kind = "transport_lost"
-    return OarHostError(code, message, failure_kind=failure_kind)
+    details = err.get("details")
+    reason = resume_cwd_reason_from_error(err) if code in RESUME_CWD_ERROR_CODES else None
+    return OarHostError(code, message, failure_kind=failure_kind, reason=reason,
+                        details=details if isinstance(details, Mapping) else None)
 
 
 def _decode_result(decoded: object) -> dict[str, object]:

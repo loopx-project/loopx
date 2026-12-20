@@ -7,6 +7,7 @@ import pytest
 
 from loopx.capabilities.native_chat.managed_worktree import observed_worktree
 from loopx.capabilities.native_chat.model_settings_api import handle_managed_handoff
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.oar_chat_adapter import OarChatAdapter
 from tests.capabilities.test_managed_delivery_worktree import _peer_checkout
 from tests.capabilities.test_managed_turn_operator_inbox import _deliver, _worker_inbox
@@ -581,7 +582,7 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
 ):
     """Unprompted OAR sessions rotate on `oar_resume_cwd_unlisted`; cross-executor `.precommit-retry` failure unlocks 1 `.admission-retry`."""
     from loopx.capabilities.native_chat import managed_retry
-    from loopx.chat.session_open import _should_rotate_oar_resume_thread
+    from loopx.chat.session_open import _can_recover_empty_oar_resume, _oar_resume_cwd_failure
     from loopx.hosts.errors import CodexChatAgentError
     from loopx.hosts.oar_client import OarHostError
 
@@ -596,8 +597,16 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
     unlisted_exc.__cause__ = OarHostError(
         code="oar_resume_cwd_unlisted", message="session not listed yet", failure_kind="session_missing",
     )
-    # Unprompted OAR thread rotates safely on unlisted resume.
-    assert _should_rotate_oar_resume_thread(unlisted_exc, store=store, session=moved, work_dir=worktree) is True
+    # An older executor has a completed Turn, but the new OAR thread is empty.
+    def may_recover():
+        is_cwd_error, reason = _oar_resume_cwd_failure(unlisted_exc)
+        assert is_cwd_error and reason == "not_listed"
+        return _can_recover_empty_oar_resume(
+            runtime, store.load_session(sid), selected_agent=moved["agent_id"],
+            native_resume=moved["upstream_thread_id"], accepted_turn_id=None, reason=reason,
+        )
+
+    assert may_recover() is True
 
     # Once a prompt turn has run on the current upstream_thread_id, unlisted refusal must NOT silently discard history.
     t_ran, _ = store.create_queued_turn(sid, client_turn_id="chat-1", message="hi")
@@ -609,9 +618,7 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
         upstream_turn_id="oar-turn-1",
         response={"message": "hello"},
     )
-    assert _should_rotate_oar_resume_thread(
-        unlisted_exc, store=store, session=store.load_session(sid), work_dir=worktree,
-    ) is False
+    assert may_recover() is False
 
     # Cross-executor `.precommit-retry` zero-write `host_failure` on prior host unlocks one `.admission-retry` slot.
     actor = {
@@ -808,3 +815,79 @@ def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_me
     assert store.load_session(before["session_id"])["managed_permission_mode"] == "workspace_write"
     assert "managed_permission_mode" not in store.create_session(**args, upstream_thread_id="ordinary")
     assert store.create_session(**args, **member, upstream_thread_id="after")["managed_permission_mode"] == "unrestricted_explicit"
+
+
+@pytest.mark.parametrize(("reason", "activity"), [
+    ("not_listed", "empty"),
+    ("not_listed", "unattributed"),
+    ("not_listed", "unknown-turn"),
+    ("not_listed", "current-output"),
+    ("not_listed", "completed"),
+    ("other_cwd", "empty"),
+    ("cwd_unreported", "empty"),
+    ("listing_unavailable", "empty"),
+])
+def test_handoff_resume_replaces_only_the_unprompted_current_thread(
+    steward, tmp_path, monkeypatch, reason, activity,
+):
+    """Retire only attributable history. Never replay it on the new executor."""
+    from loopx.hosts.oar_client import OarHostError
+
+    sid, client, post, *_ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    store, runtime, *_ = steward
+    prior = next(row for row in store.messages(sid) if row.get("role") == "agent" and row.get("turn_id"))
+    prior_id = {"unattributed": None, "unknown-turn": "unknown"}.get(activity, prior["turn_id"])
+    store.append_message(sid, role="agent", text="PRIOR_GENERATION_MARKER_DO_NOT_REPLAY", turn_id=prior_id)
+    assert post()[0] == 200
+    moved = store.load_session(sid)
+    current = moved["upstream_thread_id"]
+    history = moved["upstream_context_history"]
+    assert len(history) == 1 and history[0]["thread_id"] != current and history[0]["handoff_at"]
+    runtime.adapters.pop(sid).close_session()
+
+    if activity == "completed":
+        ran, _ = store.create_queued_turn(sid, client_turn_id="current-gen-turn-1", message="hi")
+        store.update_turn(sid, ran["turn_id"], status="completed", completed_at=ran["created_at"],
+                          upstream_turn_id="current-oar-turn-1", response={"message": "current answer"})
+        store.append_message(sid, role="agent", text="current answer", turn_id=ran["turn_id"])
+        store.release_active_turn(sid, ran["turn_id"])
+
+    accepted, _ = store.create_turn(sid, client_turn_id="after-handoff", message="Inspect readiness")
+    store.update_session(sid, status="busy", active_turn_id=accepted["turn_id"], last_error_code=None)
+    if activity == "current-output":
+        store.append_message(sid, role="agent", text="Partial answer", turn_id=accepted["turn_id"])
+    original_open = client.open_session
+    attempts = []
+
+    def refuse_resume(params, **kwargs):
+        attempts.append(params.get("resume"))
+        if params.get("resume"):
+            raise OarHostError("oar_resume_cwd_mismatch", "resume refused",
+                               failure_kind="session_missing", reason=reason)
+        return original_open(params, **kwargs)
+
+    monkeypatch.setattr(client, "open_session", refuse_resume)
+
+    def resume():
+        return runtime._ensure_adapter_locked(
+            store.load_session(sid), work_dir=observed_worktree(store, moved),
+            objective="Inspect readiness", accepted_turn_id=accepted["turn_id"],
+        )
+
+    if reason != "not_listed" or activity != "empty":
+        with pytest.raises(CodexChatAgentError, match="Handoff") as failed:
+            resume()
+        assert failed.value.error_code == "resume_failed"
+        assert attempts == [current] and not client.prompts
+        assert store.load_session(sid)["upstream_thread_id"] == current
+    else:
+        adapter = resume()
+        assert attempts == [current, None]
+        replacement = adapter.upstream_thread_id
+        assert replacement != current and store.load_session(sid)["upstream_thread_id"] == replacement
+        assert adapter.start_turn("Inspect readiness")["message"] == "Ready."
+        prompt, = client.prompts
+        assert client._native_ids[prompt["sessionKey"]] == replacement
+        assert "PRIOR_GENERATION_MARKER_DO_NOT_REPLAY" not in json.dumps(prompt)
+        assert "Runtime response." not in json.dumps(prompt)
+    assert store.load_session(sid)["upstream_context_history"] == history

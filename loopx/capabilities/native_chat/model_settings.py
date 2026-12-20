@@ -194,8 +194,13 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
     from ...chat import providers
     from .machine_defaults import codex_profile_home, load_codex_chat_defaults
     capability = next((row for row in controller.capabilities() if row["agent_id"] == agent_id), None)
-    if capability is None or not capability.get("available"):
-        raise agent_endpoint_error(agent_id, reason=str((capability or {}).get("unavailable_reason") or ""))
+    if capability is None or capability.get("available") is not True:
+        from ...chat.endpoint_catalog import steward_oar_available
+
+        resolver = getattr(controller, "manager_runtime_profile", None)
+        runtime = resolver() if capability and capability.get("source") == "builtin_oar" and callable(resolver) else None
+        if not capability or not steward_oar_available(capability, runtime):
+            raise agent_endpoint_error(agent_id, reason=str((capability or {}).get("unavailable_reason") or ""))
     if agent_id == "codex":
         defaults = load_codex_chat_defaults(controller.store.root.parent) if goal_id else {}
         home = codex_profile_home(controller.codex_home, defaults)
@@ -245,10 +250,17 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
                 ],
             },
         }
-    if capability.get("adapter_kind") == "oar_runtime" and capability.get("oar_runtime_id") == "grok":
-        from ...chat.oar_chat_adapter import grok_chat_model_options
+    if capability.get("adapter_kind") == "oar_runtime" and (
+        capability.get("oar_runtime_id") == "grok" or agent_id == "agy-cli"
+    ):
+        from ...chat.oar_chat_adapter import oar_chat_model_options
 
-        return grok_chat_model_options(work_dir)
+        return oar_chat_model_options(
+            work_dir,
+            agent_id=agent_id,
+            runtime_id=str(capability["oar_runtime_id"]),
+            display_name=str(capability.get("display_name") or agent_id),
+        )
     if str(capability.get("adapter_kind")) != "acp":
         return {"agent_id": agent_id, "model": None, "supported": False}
     adapter = controller._start_adapter(

@@ -786,6 +786,7 @@ def test_the_steward_executor_namespace_is_editable_and_read_back(
         "executor_reasoning_effort",
     ]
     assert capability["configuration_editor"]["fields"][1]["options"] == [
+        "agy-cli",
         "antigravity",
         "codex",
         "dsh",
