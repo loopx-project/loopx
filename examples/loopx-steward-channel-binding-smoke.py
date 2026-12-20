@@ -15,14 +15,14 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from loopx.chat_agent import CodexChatAgentError  # noqa: E402
+from loopx.chat.agent import CodexChatAgentError  # noqa: E402
 from loopx.capabilities.machine_configuration.builtins import (  # noqa: E402
     build_builtin_machine_configuration_registry,
 )
 from loopx.capabilities.machine_configuration.store import (  # noqa: E402
     configure_machine_configuration,
 )
-from loopx.chat_manager import (  # noqa: E402
+from loopx.chat.manager import (  # noqa: E402
     MANAGER_ENDPOINT_MANAGED,
     MANAGER_ENDPOINT_DEFAULT_REASON_STEWARD_CHANNEL_DEFAULT,
     MANAGER_ENDPOINT_ENV_VAR,
@@ -41,8 +41,8 @@ from loopx.chat_manager import (  # noqa: E402
     open_manager_session,
     steward_machine_defaults,
 )
-from loopx.chat_runtime import ChatRuntimeController  # noqa: E402
-from loopx.chat_store import ChatSessionStore  # noqa: E402
+from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
+from loopx.chat.store import ChatSessionStore  # noqa: E402
 from loopx.control_plane.turn_driver import host_binding  # noqa: E402
 
 

@@ -14,7 +14,7 @@ from time import time_ns
 from typing import TYPE_CHECKING, Any, cast
 
 from ...chat.attachments import CHAT_IMAGE_MAX_COUNT
-from ...chat_store import RESUMABLE_SESSION_STATES, ChatSessionStore, _read_json
+from ...chat.store import RESUMABLE_SESSION_STATES, ChatSessionStore, _read_json
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...capabilities.native_chat import file_discovery as _file_discovery
 from ...capabilities.native_chat.file_discovery import (

@@ -5,12 +5,12 @@ import { ReferenceChips } from './ContextReferences';
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
-import { HistoryMore, ResourceStatus, RUN_FOLD_MIN, WorkRun, useWorkDuration } from './WorkTimeline';
+import { HistoryMore, ResourceStatus, RUN_FOLD_MIN, WorkRun } from './WorkTimeline';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { normalizeUserQuestions } from '../user-questions';
 import { ApiError, type AgentInfo, type Api } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
-import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
+import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { buildEntityLinkIndex, entityLinks, pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type EntityLinkIndex, type EntityLinkItem, type ThreadLinkIndex } from '../markdown-links';
@@ -64,6 +64,7 @@ import {
   stepStatusLabel,
   noteImageKey,
   workHasFollowingOutput,
+  workWaitDuration,
   workSections,
   mergeWorkEntries,
   type ApprovalOption,
@@ -88,7 +89,6 @@ import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
-import { CopyButton } from './CopyButton';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
 const PERSONAL_CONFIRMATION_TEXT = '待你确认';
@@ -247,6 +247,8 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     return client;
   }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
+  // Seed the first render for SSR and before effects; each WorkGroup then owns its live/loaded state.
+  const workActivity = useMemo(() => new TurnWorkActivity(items), [historyThreadId]);
   const [lightbox, setLightbox] = useState<{ url?: string; name?: string; quoteImage?: NoteImage; images?: LightboxImage[]; initialIndex?: number } | null>(null);
   const show = useCallback((url: string, name?: string, quoteImage?: NoteImage) => setLightbox({ url, name, quoteImage }), []);
   const openGallery = useCallback((images: LightboxImage[], initialIndex = 0) => setLightbox({ images, initialIndex }), []);
@@ -485,7 +487,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
-          return <WorkGroup key={item.key} item={item} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} thoughtLive={!item.done && !workHasFollowingOutput(list, idx, item.turnId)} />;
+          return <WorkGroup key={item.key} item={item} activity={workActivity} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} thoughtLive={!item.done && !workHasFollowingOutput(list, idx, item.turnId)} />;
         case 'waiting':
           return <TurnWaiting key={item.key} item={item} />;
         case 'approval':
@@ -882,6 +884,25 @@ function editRequestId(): string {
 }
 
 /** The history the page last read; an edit sent against a stale one is refused by the daemon. */
+function CopyButton({ text, label, size = 15 }: { text: string; label: string; size?: number }) {  const [state, setState] = useState<'idle' | 'done' | 'failed'>('idle');
+  useEffect(() => {
+    if (state === 'idle') return;
+    const timer = setTimeout(() => setState('idle'), 1600);
+    return () => clearTimeout(timer);
+  }, [state]);
+  return (
+    <button
+      type="button"
+      className="quiet-btn"
+      aria-label={label}
+      title={state === 'failed' ? t('view.copyFailed') : state === 'done' ? t('common.copied') : label}
+      onClick={async () => setState((await copyText(text)) ? 'done' : 'failed')}
+    >
+      {state === 'done' ? <IconCheck size={size} /> : <IconCopy size={size} />}
+    </button>
+  );
+}
+
 function plainText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(plainText).join('');
@@ -1619,21 +1640,78 @@ function TurnWaiting({ item }: { item: Extract<Item, { kind: 'waiting' }> }) {
   </div>;
 }
 
+/** Active tools and incomplete history are turn-wide: approval cards split one turn into several work blocks. */
+class TurnWorkActivity {
+  private readonly blocks = new Map<string, Set<string>>();
+  private readonly listeners = new Set<() => void>();
+
+  constructor(items: readonly Item[]) {
+    for (const item of items) {
+      if (item.kind !== 'work' || item.done) continue;
+      const local = liveWorkFromEvents(item);
+      const entries = local?.entries ?? item.entries;
+      const active = entries.some(entry => entry.kind === 'step' && stepActive(entry.step));
+      if (active || item.deferred) this.set(item.turnId, item.key, true);
+    }
+  }
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  isBusy(turnId: string) {
+    return (this.blocks.get(turnId)?.size ?? 0) > 0;
+  }
+
+  set(turnId: string, blockKey: string, busy: boolean) {
+    const before = this.isBusy(turnId);
+    let ids = this.blocks.get(turnId);
+    if (busy) {
+      ids ??= new Set<string>();
+      ids.add(blockKey);
+      this.blocks.set(turnId, ids);
+    } else if (ids) {
+      ids.delete(blockKey);
+      if (!ids.size) this.blocks.delete(turnId);
+    }
+    if (before !== this.isBusy(turnId)) for (const listener of this.listeners) listener();
+  }
+}
+
 /** Only this small label ticks; the Markdown and tool output do not rerender every second. */
-function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
-  const time = useWorkDuration(!item.done, item.timed ? item.startedAt : undefined, item.endedAt);
+function WorkLabel({ item, busy, activity }: { item: Extract<Item, { kind: 'work' }>; busy: boolean; activity: TurnWorkActivity }) {
+  const turnBusy = useSyncExternalStore(activity.subscribe, () => activity.isBusy(item.turnId), () => activity.isBusy(item.turnId));
+  const [now, setNow] = useState(() => new Date(Date.now()).toISOString());
+  useEffect(() => {
+    if (item.done || !item.timed) return;
+    const tick = () => setNow(new Date(Date.now()).toISOString());
+    tick();
+    const timer = setInterval(tick, 1000);
+    const hasDoc = typeof document !== 'undefined' && typeof document.addEventListener === 'function';
+    if (hasDoc) document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      if (hasDoc) document.removeEventListener('visibilitychange', tick);
+    };
+  }, [item.done, item.timed, item.startedAt]);
+  const waiting = !item.done ? workWaitDuration(item, now, busy || turnBusy) : '';
+  if (waiting) return <span className="work-label">{t('view.waitingUpdate')} · {waiting}</span>;
+  const hasDuration = item.timed && (!item.done || (item.endedAt && Date.parse(item.endedAt) > Date.parse(item.startedAt)));
+  const time = hasDuration ? durationLabel(item.startedAt, item.done ? item.endedAt : now) : '';
   const label = !item.done ? time ? `${t('view.working')} · ${time}` : t('view.working') : item.stopped ? stoppedLabel(time) : time ? t('view.workedFor', time) : t('view.processed');
   return <span className="work-label">{label}</span>;
 }
 
 function WorkGroup({
   item,
+  activity,
   roots,
   loadFile,
   onOpenGallery,
   thoughtLive = !item.done,
 }: {
   item: Extract<Item, { kind: 'work' }>;
+  activity: TurnWorkActivity;
   roots: string[];
   loadFile: (path: string) => Promise<Blob>;
   onOpenGallery: (images: LightboxImage[], index: number) => void;
@@ -1683,11 +1761,17 @@ function WorkGroup({
     [entries, roots, item.files, item.images],
   );
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
+  const incomplete = !!item.deferred && (!loaded || resource.value?.nextCursor != null);
+  const busy = activeSteps.length > 0 || incomplete;
+  useEffect(() => {
+    activity.set(item.turnId, item.key, running && busy);
+    return () => { activity.set(item.turnId, item.key, false); };
+  }, [activity, item.turnId, item.key, running, busy]);
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
   return (
     <div className="row work">
       <button className="work-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-        <WorkLabel item={item} />
+        <WorkLabel item={item} busy={busy} activity={activity} />
         {count > 0 && <span className="muted">· {t('view.steps', count)}</span>}
         {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
         <IconChevron size={14} open={open} />

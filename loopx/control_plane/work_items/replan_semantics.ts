@@ -2,11 +2,11 @@ import type { JsonObject } from "../effect_program.ts";
 import { createHash } from "node:crypto";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
+import { jsonObject, optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { AUTONOMOUS_VISION_CHANGE_RULE, visionAuthoringContract } from "../goals/vision_checkpoint.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { TODO_COMPLETION_RECOVERIES } from "../todos/completion_state.ts";
-import { id as todoId, readResume, taskClass } from "../todos/read_codec.ts";
+import { id as todoId, pythonJson, readResume, taskClass } from "../todos/read_codec.ts";
 import { indexInferredSuccessors } from "../todos/succession.ts";
 import { readBlockedReviewRevision, UNCONDITIONED_BLOCKED_BACKLOG } from "../todos/backlog_hygiene.ts";
 import {periodicReviewChoice, isLiveStrideDecisionSchema, normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
@@ -43,9 +43,85 @@ export const GOAL_OUTCOME_UNCOVERED_TRIGGER = "goal_outcome_uncovered";
 // same scalar receipt can retain a mixed review after its work links change.
 const SCALAR_REVIEW_KINDS = new Set([GOAL_OUTCOME_UNCOVERED_TRIGGER, "vision_acceptance_gap", "monitor_no_change_streak"]);
 const RECONSTRUCTIBLE_REVIEW_KINDS = new Set([
-  ...SCALAR_REVIEW_KINDS, "periodic_review_due", UNCONDITIONED_BLOCKED_BACKLOG,
+  ...SCALAR_REVIEW_KINDS, "periodic_review_due", UNCONDITIONED_BLOCKED_BACKLOG, "executor_handoff_replan_required",
 ]);
 const INCOMING_DELEGATION_REVIEW_KIND = "unlinked_incoming_delegation";
+export const EXECUTOR_HANDOFF_REPLAN_KIND = "executor_handoff_replan_required";
+
+export function readHandoffReviewFrontierRevision(kind: unknown, value: unknown): string | null {
+  return kind === EXECUTOR_HANDOFF_REPLAN_KIND && typeof value === "string" && BARE_SHA256_PATTERN.test(value)
+    ? value : null;
+}
+
+// A revision belongs to a particular transfer, including a return to the same
+// executor. All IO (host alias resolution, journals and publication) stays local.
+function projectExecutorHandoff(request: JsonObject): JsonObject {
+  const ledger = requireJsonObject(request.ledger, "executor handoff ledger");
+  const current = jsonObject(ledger.active_executor);
+  const pending = object(ledger.pending_cutover);
+  const acknowledged = Array.isArray(ledger.acknowledged_revisions) ? ledger.acknowledged_revisions : [];
+  const revision = readHandoffReviewFrontierRevision(EXECUTOR_HANDOFF_REPLAN_KIND, pending.frontier_revision);
+  if (request.event === "pending") {
+    return {review: pending.replan_required === true && revision && !acknowledged.includes(revision)
+      ? {agent_id: ledger.agent_id, frontier_revision: revision} : null};
+  }
+
+  const receiver = requireJsonObject(request.receiver, "executor handoff receiver");
+  const target = requireNonEmptyString(receiver.executor_id, "executor_id");
+  const session = receiver.native_session_id;
+  const at = requireNonEmptyString(receiver.bound_at, "bound_at");
+  const changes: JsonObject = {};
+  if (request.event === "observe") {
+    // A late result may neither rebind the receiver nor retire a later review.
+    if (current && current.executor_id !== target) return {changes};
+    if (!current) changes.active_executor = receiver;
+    const committed = request.turn_committed === true;
+    if ((request.work_attempted === true || committed) && ledger.has_prior_work !== true) {
+      changes.has_prior_work = true;
+    }
+    if (!committed || pending.to_executor !== target || !revision) return {changes};
+    if (pending.replan_required === true && !(Array.isArray(request.triggers) && request.triggers.some(item => {
+      const trigger = object(item);
+      return readHandoffReviewFrontierRevision(trigger.kind, trigger.frontier_revision) === revision;
+    }))) return {changes};
+    changes.acknowledged_revisions = (acknowledged.includes(revision)
+      ? acknowledged : [...acknowledged, revision]).slice(-16);
+    changes.pending_cutover = null;
+    return {changes};
+  }
+
+  // A bounded history can establish prior work, never erase a durable positive.
+  const priorWork = ledger.has_prior_work === true || request.prior_work === true;
+  if (request.event === "ensure") {
+    if (!current?.executor_id) return {changes: {active_executor: receiver, has_prior_work: priorWork}};
+    if (current.executor_id === target) {
+      if (session && session !== current.native_session_id) {
+        changes.active_executor = {...current, native_session_id: session};
+        if (pending.to_executor === target) changes.pending_cutover = {...pending, native_session_id: session};
+      }
+      return {changes};
+    }
+  } else if (request.event !== "cutover") {
+    throw new EffectRuntimeRequestError("unknown executor handoff event");
+  }
+
+  const source = (request.event === "cutover" && request.source_executor) || current?.executor_id;
+  const from = source || "attached_handoff";
+  // Preserve the v0 compact ASCII tuple, including non-ASCII native session IDs.
+  const key = [ledger.goal_id, ledger.agent_id, from, target, session || "", at];
+  const history = Array.isArray(ledger.cutover_history) ? [...ledger.cutover_history] : [];
+  if (source && source !== target) history.push({from_executor: source, to_executor: target, cutover_at: at});
+  return {changes: {
+    active_executor: {...receiver, host: receiver.host || target.split(":", 1)[0]},
+    has_prior_work: priorWork, cutover_history: history.slice(-16),
+    pending_cutover: {
+      frontier_revision: createHash("sha256").update(pythonJson(key)).digest("hex"),
+      from_executor: from, to_executor: target, cutover_at: at, native_session_id: session,
+      prior_transcript_path: request.prior_transcript_path ?? pending.prior_transcript_path ?? null,
+      orientation_acknowledged: false, replan_required: request.explicit_replan === true || priorWork,
+    },
+  }};
+}
 
 export function readDelegationReviewFrontierRevision(kind: unknown, value: unknown): string | null {
   if (kind !== INCOMING_DELEGATION_REVIEW_KIND || typeof value !== "string" ||
@@ -78,6 +154,7 @@ const REPLAN_PLANNING_GUIDANCE = [
     "actual work and evidence, even with open Todos. Choose useful eligible work and its full marginal cost; " +
     "Todo order and provisional agent-created candidate rules are revisable. " +
     "A due review can keep the path or reorder or replace unfinished work. It never forces a pivot. " +
+    "If a method is missing, try capability list --outcomes, capability show <id>, capability inspect --goal-id <goal>. " +
     "Do not shrink requested goals or relax frozen acceptance, priorities, authority, budget or stops; " +
     "do not rewrite criteria after failure. Documents, peers and planning grant no authority.",
   "Claim achieved only with current authoritative evidence for every requirement. " +
@@ -87,6 +164,7 @@ const REPLAN_PLANNING_GUIDANCE = [
     "An empty Todo queue is not a scope limit. Otherwise explain why no such step remains; " +
     "do not invent work or consume budget merely to stay active.",
   "Use existing Vision/path_delta for evidence, judgment and justified no-change. " +
+    "If responsibilities may change, check agent-directory --goal-id <goal> --agent-id <self> --routing-for <action-kind>. " +
     "Use goal-acceptance prepare-objective or native prepare_goal_objective for direct user changes to this Goal's purpose or lasting duties. " +
     "Keep commitments. Reconcile its Todos. Explicit new Goals use creation. Distinguish scope conflicts, evidence gaps and stale display. " +
     "Reuse pending proposals and inline facts. Read only missing context. No polls or per-Turn revision receipts. " +
@@ -156,6 +234,9 @@ export function parseDelegationReviewCheckpoints(value: unknown): JsonObject[] |
 export function parseReceiptReviewCheckpoints(kind: unknown, value: unknown): JsonObject[] | null {
   if (kind === INCOMING_DELEGATION_REVIEW_KIND) return parseDelegationReviewCheckpoints(value);
   if (kind === UNCONDITIONED_BLOCKED_BACKLOG && readBlockedReviewRevision(value)) {
+    return [{kind, frontier_revision: value}];
+  }
+  if (readHandoffReviewFrontierRevision(kind, value) !== null) {
     return [{kind, frontier_revision: value}];
   }
   return null;
@@ -515,7 +596,7 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
   const checkpointStop = reviewContractStop ?? (reviewStop && reviewStop.length <= 240 &&
       reviewStop !== AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION ? reviewStop : null);
   if (request.guard_scoped &&
-      checkpoints !== null && (checkpoints.length > 1 || reviewStop !== null) &&
+      checkpoints !== null && (checkpoints.length > 1 || reviewStop !== null || reviewKind === EXECUTOR_HANDOFF_REPLAN_KIND) &&
       checkpointStop !== null && typeof request.agent_id === "string" && request.agent_id.trim()) {
     return {obligation: {schema_version: "autonomous_replan_obligation_v0",
       required: true, obligation_id: selected, agent_id: request.agent_id,
@@ -528,7 +609,7 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
   // A newer request or revision may produce the same kind and stop clause.
   // Its frontier must never be borrowed to close this admitted review.
   if (request.guard_scoped && current !== null && reviewKind !== INCOMING_DELEGATION_REVIEW_KIND &&
-      reviewKind !== UNCONDITIONED_BLOCKED_BACKLOG &&
+      reviewKind !== UNCONDITIONED_BLOCKED_BACKLOG && reviewKind !== EXECUTOR_HANDOFF_REPLAN_KIND &&
       currentReviewKind === reviewKind &&
       currentStop !== null && (currentStop === reviewStop ||
         (BARE_SHA256_PATTERN.test(reviewDigest) &&
@@ -603,6 +684,7 @@ export function requiredSemanticOutcomes(obligation: JsonObject): SemanticOutcom
   // Explicit capability/acceptance outcome restrictions above still apply.
   return requiresStrideDecision(obligation) || kinds.some(kind => kind === "long_todo_chain" ||
     kind === "periodic_review_due" || kind === "workspace_guard_stall" ||
+    kind === EXECUTOR_HANDOFF_REPLAN_KIND ||
     kind === UNCONDITIONED_BLOCKED_BACKLOG || EXTERNAL_REVIEW_TRIGGERS.has(kind))
     ? ["fresh_vision_path_outcome", ...PROGRESS_OUTCOMES] : [...PROGRESS_OUTCOMES];
 }
@@ -776,6 +858,7 @@ export function projectReplanWriteback(value: unknown): JsonObject {
 
 export function projectReplanSemantics(value: unknown): JsonObject {
   const request = requireJsonObject(value, "work_item.replan_semantics params");
+  if (request.operation === "executor_handoff") return projectExecutorHandoff(request);
   if (request.operation === "lifecycle_source") return lifecycleSource(request);
   if (request.operation === "lifecycle_obligation") {
     const obligation = lifecycleObligation(request);
@@ -788,7 +871,8 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   if (request.operation === "receipt_bound_successor_review") {
     const review = object(request.receipt_review);
     if (review.kind !== "vision_acceptance_gap" &&
-        !(review.kind === INCOMING_DELEGATION_REVIEW_KIND && review.trigger_checkpoints !== undefined)) {
+        !(review.kind === INCOMING_DELEGATION_REVIEW_KIND && review.trigger_checkpoints !== undefined) &&
+        !(review.kind === EXECUTOR_HANDOFF_REPLAN_KIND && review.trigger_checkpoints !== undefined)) {
       return {obligation: null};
     }
     return preserveReceiptBoundObligation({selected_obligation_id: request.selected_obligation_id,
@@ -802,8 +886,10 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     const delegationCheckpoints = packDelegationReviewCheckpoints(triggers);
     const kind = delegationCheckpoints === null ? receiptReviewKind(obligation) : INCOMING_DELEGATION_REVIEW_KIND;
     const blockedRevision = kind === UNCONDITIONED_BLOCKED_BACKLOG ? object(triggers[0]).frontier_revision : null;
+    const handoffRevision = kind === EXECUTOR_HANDOFF_REPLAN_KIND ? object(triggers[0]).frontier_revision : null;
     const checkpoints = typeof blockedRevision === "string" && readBlockedReviewRevision(blockedRevision)
-      ? blockedRevision : delegationCheckpoints;
+      ? blockedRevision
+      : readHandoffReviewFrontierRevision(kind, handoffRevision) ?? delegationCheckpoints;
     // A simple review stores only its kind and complete stop contract. Other
     // mixed, restricted, lifecycle and capability obligations must retain
     // source-specific evidence and discharge rules through their own owners.
@@ -811,6 +897,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       obligation.required === true && kind !== null &&
       hasCompleteReceiptTriggers(obligation) &&
       (kind !== INCOMING_DELEGATION_REVIEW_KIND || checkpoints !== null) &&
+      (kind !== EXECUTOR_HANDOFF_REPLAN_KIND || checkpoints !== null) &&
       typeof request.agent_id === "string" && request.agent_id.trim() &&
       obligation.agent_id === request.agent_id &&
       obligation.resolution_mode == null && obligation.capability_guard == null &&

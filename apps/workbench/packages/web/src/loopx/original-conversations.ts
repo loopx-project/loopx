@@ -1,4 +1,4 @@
-import { handoffDestinations, knownPermission, modelValue, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
+import { handoffDestinations, permissionRequest, knownPermission, modelValue, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 export type { HandoffDestination } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import {
   buildManagerTurnEventsPath,
@@ -90,7 +90,6 @@ export interface ManagedTurnControlState {
   reason: string | null;
   continueGoal: boolean;
   canPrepare?: boolean;
-  messageReadOnly?: boolean;
   continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null; loginPending?: boolean; taskReadOnly?: boolean; maxTurns?: number };
   replyRoute: string | null;
   replyRoutes: string[];
@@ -250,7 +249,7 @@ export async function readManagedDirectory(
       if (!parsed.executorId || row.agent_id !== parsed.executorId || row.executor_endpoint_id !== parsed.executorId) {
         throw new OriginalSessionUnavailableError('Unverified permission binding');
       }
-      parsed.unrestricted = { confirmed: permission.adapter_mode === permission.required_mode };
+      if (parsed.executorId !== 'codex') parsed.unrestricted = { confirmed: permission.adapter_mode === permission.required_mode };
     }
     return parsed;
   });
@@ -554,6 +553,29 @@ export function managedHandoffSource(row: OriginalConversation) {
     && !!row.updatedAt && Number.isFinite(Date.parse(row.updatedAt));
 }
 
+export async function changeManagedPermission(
+  row: OriginalConversation, mode: PermissionMode, token: string, signal: AbortSignal,
+) {
+  if (!managedHandoffSource(row) || row.executorId !== 'codex' || !knownPermission(row.requiredMode)
+    || !knownPermission(mode) || mode === row.requiredMode) throw new ManagedDirectoryChanged();
+  signal.throwIfAborted();
+  const response = await fetch(`${base}/${encodeURIComponent(row.sessionId)}/managed-handoff`, {
+    method: 'POST', signal, redirect: 'error',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(permissionRequest(row.goalId, row.instance, row.agentId, row.updatedAt!, mode)),
+  });
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
+  const result: unknown = await response.json();
+  signal.throwIfAborted();
+  if (getLoopxHostId() || !object(result) || result.ok !== true
+    || !matches(result.session, row.goalId, row.agentId, row.instance)
+    || result.session.session_id !== row.sessionId || result.session.agent_id !== 'codex'
+    || result.session.executor_endpoint_id !== 'codex' || observedPermission(result.session) !== mode
+    || typeof result.session.updated_at !== 'string' || !Number.isFinite(Date.parse(result.session.updated_at))
+    || result.session.updated_at === row.updatedAt) throw new ManagedDirectoryChanged();
+  return parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);
+}
+
 export async function handoffManagedSession(
   row: OriginalConversation, target: HandoffDestination, choice: ManagedLaunchOption,
   token: string, signal: AbortSignal, slot?: string,
@@ -564,7 +586,7 @@ export async function handoffManagedSession(
     || !knownPermission(target.permissionMode) || target.unrestricted !== (target.permissionMode === 'unrestricted_explicit')
     || !target.available || !target.supported || !modelValue(target.id)
     || !modelValue(choice.value) || (choice.effort !== undefined && !modelValue(choice.effort))
-    || (slot !== undefined && (!target.subscriptions || target.unrestricted || !validSubscriptionSlot(slot)))) {
+    || (slot !== undefined && (!target.subscriptions || target.reviewed || !validSubscriptionSlot(slot)))) {
     throw new ManagedDirectoryChanged();
   }
   const response = await fetch(`${base}/${encodeURIComponent(row.sessionId)}/managed-handoff`, {
@@ -580,7 +602,7 @@ export async function handoffManagedSession(
   signal.throwIfAborted();
   if (getLoopxHostId() || !object(result) || result.ok !== true
     || !matches(result.session, row.goalId, row.agentId, row.instance)
-    || (result.session.managed_permission != null && observedPermission(result.session) !== target.permissionMode)
+    || ((target.permissions || result.session.managed_permission != null) && observedPermission(result.session) !== target.permissionMode)
     || result.session.session_id !== row.sessionId || result.session.agent_id !== target.id
     || result.session.executor_endpoint_id !== target.id || (result.session.subscription_slot ?? undefined) !== slot
     || result.session.agent_model_id !== choice.value
@@ -855,12 +877,35 @@ export async function inspectManagedTurn(
     available: res.available,
     reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
     continueGoal: res.continue_goal === true,
-    ...(res.message_read_only === true && res.managed_agent_id === target.agentId ? { messageReadOnly: true } : {}),
     ...(res.can_prepare_continuation === true ? { canPrepare: true } : {}),
     ...(continuation ? { continuation } : {}),
     replyRoute: replyRoutes[0] ?? null,
     replyRoutes,
   };
+}
+
+/** Plain input goes to the existing managed worker. Only explicit task actions select a Todo. */
+export async function sendManagedInstruction(
+  target: OriginalConversation, token: string | undefined, message: string, operationId: string,
+  signal: AbortSignal, images: ChatImage[],
+) {
+  if (!target.executorId || !knownPermission(target.requiredMode) || target.requiredMode === 'read_only') throw new ManagedDirectoryChanged();
+  const response = await fetch(loopxApiPath(`${base}/${encodeURIComponent(target.sessionId)}/native-turn`), {
+    method: 'POST', signal,
+    headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent_id: target.agentId, goal_instance_id: target.instance, operation_id: operationId, message,
+      if_executor_id: target.executorId, if_permission_mode: target.requiredMode,
+      ...(images.length ? { attachments: images.map((image, i) => ({ ...image, id: operationId + '-' + i })) } : {}),
+    }),
+  });
+  const result: unknown = await response.json();
+  if (!response.ok || !object(result) || result.ok !== true || result.session_id !== target.sessionId
+      || result.client_turn_id !== 'managed.input.' + operationId || typeof result.turn_id !== 'string'
+      || !result.turn_id || typeof result.status !== 'string') {
+    throw new Error(object(result) && typeof result.error === 'string' ? result.error : t('loopx.original.sendError'));
+  }
+  return { turnId: result.turn_id, status: result.status, eventsPath: buildManagerTurnEventsPath(target.sessionId, result.turn_id) };
 }
 
 function verifyNativeTurn(

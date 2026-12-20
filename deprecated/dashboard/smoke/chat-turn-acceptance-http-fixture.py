@@ -12,9 +12,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
 
 class _HealthyAdapter:

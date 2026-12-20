@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from loopx.chat_action_store import (
+from loopx.control_plane.collaboration.action_store import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     HUMAN_ACTOR_CLASS,
     ActionConflictError,

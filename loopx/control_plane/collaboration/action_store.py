@@ -8,10 +8,10 @@ import os
 from pathlib import Path
 import uuid
 
-from .control_plane.collaboration import action_store_common as _common
-from .control_plane.collaboration import action_store_operations as _operations
-from .control_plane.collaboration import action_store_review_cards as _review_cards
-from .control_plane.collaboration.action_store_common import (
+from . import action_store_common as _common
+from . import action_store_operations as _operations
+from . import action_store_review_cards as _review_cards
+from .action_store_common import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     CHAT_ACTION_PROPOSAL_SCHEMA_VERSION,
     CHAT_ACTION_STORE_SCHEMA_VERSION,
@@ -38,11 +38,11 @@ from .control_plane.collaboration.action_store_common import (
     store_idempotency,
     store_proposals,
 )
-from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
-from .control_plane.runtime.file_paths import open_regular_capture, windows_extended_path
-from .file_lock import exclusive_file_lock
-from .public_safe_text import OPAQUE_ID_PATTERN as _OPAQUE_ID
-from .registry import atomic_write_json
+from ..runtime.file_paths import open_regular_capture, windows_extended_path
+from .operation_delivery_journal import OperationDeliveryJournal
+from ...file_lock import exclusive_file_lock
+from ...public_safe_text import OPAQUE_ID_PATTERN as _OPAQUE_ID
+from ...registry import atomic_write_json
 
 ACTION_KINDS = {
     "goal.acceptance.check",

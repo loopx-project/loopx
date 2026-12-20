@@ -1566,3 +1566,98 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
     {periodic_review: {...periodic_review, review: "false"}}, {periodic_review: {...periodic_review, reason: "extra"}},
   ]) assert.throws(() => run({agent_vision: {...continuing, ...change}}), /periodic_review/);
 });
+
+test("an executor-handoff review retains its admitted frontier revision and uses progress semantic exits", () => {
+  const selected = "replan-0000000000000009";
+  const kind = "executor_handoff_replan_required";
+  const oldRevision = "b".repeat(64);
+  const newRevision = "c".repeat(64);
+  const source = {
+    schema_version: "autonomous_replan_obligation_v0",
+    required: true,
+    obligation_id: selected,
+    agent_id: "reviewer",
+    trigger_count: 1,
+    triggers: [{kind, frontier_revision: oldRevision}],
+    stop_condition: "Stay in scope.",
+  };
+  assert.ok(requiredSemanticOutcomes(source).includes("new_runnable_successor"));
+  assert.ok(requiredSemanticOutcomes(source).includes("coverage_backed_no_followup"));
+  assert.ok(requiredSemanticOutcomes(source).includes("fresh_vision_path_outcome"));
+  assert.equal(requiredSemanticOutcomes(source).includes("capability_evidence_observed"), false);
+
+  const receipt = projectReplanSemantics({operation: "receipt_review_source", agent_id: "reviewer", obligation: source});
+  assert.deepEqual(receipt.review_source, {
+    kind,
+    trigger_checkpoints: oldRevision,
+    stop_condition: source.stop_condition,
+  });
+
+  const live = {
+    ...source,
+    obligation_id: "replan-000000000000000a",
+    triggers: [{kind, frontier_revision: newRevision}],
+  };
+  const request = {
+    operation: "receipt_bound_obligation",
+    guard_scoped: true,
+    selected_obligation_id: selected,
+    agent_id: "reviewer",
+    replay_phase: "open",
+    current_obligation: live,
+    transition_candidates: [],
+  };
+  const restored = projectReplanSemantics({...request, receipt_review: receipt.review_source});
+  assert.equal((restored.obligation as JsonObject).obligation_id, selected);
+  assert.deepEqual((restored.obligation as JsonObject).triggers, source.triggers);
+
+  const successor = {
+    operation: "receipt_bound_successor_review",
+    agent_id: "reviewer",
+    selected_obligation_id: selected,
+  };
+  assert.deepEqual(projectReplanSemantics({...successor, receipt_review: receipt.review_source}), restored);
+
+  for (const invalidRevision of ["not-a-sha256", "B".repeat(64), "b".repeat(64) + ":1"]) {
+    assert.throws(
+      () => projectReplanSemantics({
+        ...request,
+        receipt_review: {
+          kind,
+          stop_condition: source.stop_condition,
+          trigger_checkpoints: invalidRevision,
+        },
+      }),
+      /identity conflicts/,
+    );
+  }
+});
+
+test("handoff preserves v0 identity, explicit review and bounded executor history", () => {
+  const operation = "executor_handoff";
+  const receiver = {executor_id: "codex-cli", host: "codex-cli", runtime_id: null,
+    native_session_id: "初始🌍", bound_at: "2026-01-02T03:04:05Z"};
+  const ledger = {goal_id: "demo", agent_id: "reviewer", has_prior_work: false,
+    active_executor: {executor_id: "oar:pi"}, pending_cutover: {prior_transcript_path: "history.jsonl"},
+    cutover_history: Array.from({length: 16}, (_, index) => ({index})),
+    acknowledged_revisions: Array.from({length: 16}, (_, index) => String(index).padStart(64, "0"))};
+  const transfer = projectReplanSemantics({operation, event: "cutover", ledger, receiver,
+    prior_work: false, explicit_replan: true}).changes as JsonObject;
+  const revision = "9450e837de698b9c2b361b7031c0b1adde4ec5760ea4540e51f9f40fe83efa5e";
+  assert.deepEqual(transfer.pending_cutover, {
+    from_executor: "oar:pi", to_executor: "codex-cli", frontier_revision: revision,
+    cutover_at: receiver.bound_at, native_session_id: receiver.native_session_id,
+    prior_transcript_path: "history.jsonl", replan_required: true, orientation_acknowledged: false,
+  });
+  assert.deepEqual(transfer.cutover_history, [...ledger.cutover_history.slice(1),
+    {from_executor: "oar:pi", to_executor: "codex-cli", cutover_at: receiver.bound_at}]);
+  const active = {...ledger, ...transfer};
+  assert.deepEqual(projectReplanSemantics({operation, event: "pending", ledger: active}).review,
+    {agent_id: "reviewer", frontier_revision: revision});
+  const committed = projectReplanSemantics({operation, event: "observe", receiver, ledger: active,
+    turn_committed: true, triggers: [{kind: "executor_handoff_replan_required", frontier_revision: revision}]}).changes;
+  const acks = [...ledger.acknowledged_revisions.slice(1), revision];
+  assert.deepEqual(committed, {has_prior_work: true, acknowledged_revisions: acks, pending_cutover: null});
+  assert.equal(projectReplanSemantics({operation, event: "pending",
+    ledger: {...active, acknowledged_revisions: acks}}).review, null);
+});

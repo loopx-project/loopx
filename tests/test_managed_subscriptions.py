@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.capabilities.native_chat import codex_auth, managed_subscription as pins
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from test_native_steward_turn_host import managed_fixture, finish, steward  # noqa: F401
 
 
@@ -82,7 +82,7 @@ def _subscription_host(controller, capture, monkeypatch, selection):
 def test_conditional_member_launch_across_controllers(steward, tmp_path, monkeypatch, provider):  # noqa: F811
     from concurrent.futures import ThreadPoolExecutor
 
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from test_native_steward_managed_mode import original, storage
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 

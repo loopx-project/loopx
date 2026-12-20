@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { parseManagerHistory } from '../src/loopx/manager.js';
 import { readOriginalHistory } from '../src/loopx/original-conversations.js';
 
-const target = { sessionId: 's', goalId: 'goal', agentId: 'reader', instance: 'one', updatedAt: null };
+const target = { executorId: 'codex', requiredMode: 'workspace_write' as const, sessionId: 's', goalId: 'goal', agentId: 'reader', instance: 'one', updatedAt: null };
 const session = { session_id: 's', session_mode: 'managed_runtime', goal_id: 'goal', goal_instance_id: 'one',
   channel_id: 'agent.reader', managed_agent_id: 'reader', status: 'active', agent_id: 'codex' };
 const image = { name: 'map.png', data_url: 'data:image/png;base64,AQID' };
@@ -82,7 +82,7 @@ test('mixed paste stays in the draft when inverted to steer-first, while default
   ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     if (init?.method === 'POST') {
       sent.push({ url, body: JSON.parse(String(init.body)) });
-      return Response.json({ turn_id: 'one', events_url: '/api/chat/sessions/s/turns/one/events' });
+      return Response.json({ ok: true, session_id: 's', client_turn_id: 'managed.input.' + sent.at(-1)!.body.operation_id, turn_id: 'one', status: 'running' });
     }
     return Response.json(url.includes('?')
       ? { ...session, ok: true, schema_version: 'loopx_chat_session_list_v1', sessions: [session] }
@@ -141,9 +141,9 @@ test('mixed paste stays in the draft when inverted to steer-first, while default
   assert.equal(ui.root.findByProps({ type: 'submit' }).props.disabled, false);
   await send();
   assert.equal(sent.length, 1, JSON.stringify(ui.root.findAllByProps({ role: 'alert' }).map(i => i.children)));
-  assert.match(sent[0]!.url, /\/sessions\/s\/turns$/);
+  assert.match(sent[0]!.url, /\/sessions\/s\/native-turn$/);
   assert.equal(sent[0]!.body.message, 'diagram details');
-  assert.deepEqual(sent[0]!.body.attachments, [{ ...image, id: sent[0]!.body.client_turn_id + '-0' }]);
+  assert.deepEqual(sent[0]!.body.attachments, [{ ...image, id: sent[0]!.body.operation_id + '-0' }]);
   assert.equal(store.size, 0);
   assert.equal(ui.root.findAllByType('img').length, 0);
   await act(async () => ui.unmount());
@@ -181,7 +181,7 @@ test('image-only steering pins an uncertain retry to the original turn across re
   const steerNow = async () => {
     await act(async () => {
       const steerBtn = ui.root.findAllByProps({ 'data-original-composer-steer': 'true' })[0];
-      if (steerBtn) steerBtn.props.onClick();
+      if (steerBtn) await steerBtn.props.onClick();
       else await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
     });
   };
@@ -226,7 +226,7 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
       ok: true,
       session_id: 's',
       turn_id: 'queued-1',
-      status: body.delivery === 'queue' ? 'queued' : 'running',
+      client_turn_id: 'managed.input.' + body.operation_id, status: 'queued',
       events_url: '/api/chat/sessions/s/turns/queued-1/events',
     });
   });
@@ -263,12 +263,12 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
   await act(async () => editor().props.onChange({ target: { value: 'queued follow-up' } }));
   let prevented = false;
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: true, metaKey: false, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() { prevented = true; },
     });
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: true, keyCode: 229 },
       preventDefault() { prevented = true; },
@@ -277,9 +277,9 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
   assert.equal(prevented, false);
   assert.equal(sent.length, 0);
 
-  // 3. Default Enter queues with delivery='queue' (including pasted image).
+  // 3. Default Enter queues on the managed executor (including pasted image).
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() { prevented = true; },
@@ -287,8 +287,8 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
   });
   assert.equal(prevented, true);
   assert.equal(sent.length, 1);
-  assert.match(sent[0]!.url, /\/sessions\/s\/turns$/);
-  assert.equal(sent[0]!.body.delivery, 'queue');
+  assert.match(sent[0]!.url, /\/sessions\/s\/native-turn$/);
+  assert.equal(sent[0]!.body.if_permission_mode, 'workspace_write');
   assert.equal(sent[0]!.body.message, 'queued follow-up');
   assert.equal((sent[0]!.body.attachments as unknown[]).length, 1);
   assert.equal(queuedInputs.length, 1);
@@ -308,7 +308,7 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
   assert.equal(ui.root.findAllByType('img').length, 1);
   await act(async () => editor().props.onChange({ target: { value: 'steer right now' } }));
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: true, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() {},
@@ -328,7 +328,7 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
 
   await act(async () => editor().props.onChange({ target: { value: 'enter steers when swapped' } }));
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() {},
@@ -339,14 +339,48 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
 
   await act(async () => editor().props.onChange({ target: { value: 'cmd+enter queues when swapped' } }));
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: true, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() {},
     });
   });
   assert.equal(sent.length, 4);
-  assert.match(sent[3]!.url, /\/sessions\/s\/turns$/);
-  assert.equal(sent[3]!.body.delivery, 'queue');
+  assert.match(sent[3]!.url, /\/sessions\/s\/native-turn$/);
+  assert.equal(sent[3]!.body.if_permission_mode, 'workspace_write');
+  await act(async () => ui.unmount());
+});
+
+test('idle instructions use the current Loop permission and cannot promote an old grant', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderImages(ctx);
+  const { loopAccessOptions } = await import('../src/components/HandoffPicker.js');
+  assert.deepEqual(loopAccessOptions(), ['workspace_write', 'unrestricted_explicit']);
+  const sent: string[] = [];
+  const started: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    sent.push(url);
+    assert.deepEqual(body, { agent_id: 'reader', goal_instance_id: 'one', if_executor_id: 'codex',
+      if_permission_mode: 'unrestricted_explicit', operation_id: body.operation_id, message: 'Check the result' });
+    return Response.json({ ok: true, session_id: 's', turn_id: 'original', status: 'running',
+      client_turn_id: 'managed.input.' + body.operation_id });
+  });
+  let ui!: ReturnType<typeof create>;
+  const element = (requiredMode: 'read_only' | 'unrestricted_explicit') =>
+    React.createElement(OriginalConversationComposer, {
+      target: { ...target, requiredMode }, imagesEnabled: false, steeringImages: false, activeTurn: null,
+      onHistory: () => {}, onTurnStarted: turn => started.push(turn.turnId),
+    });
+  await act(async () => { ui = create(element('read_only')); });
+  await act(async () => ui.root.findByType('textarea').props.onChange({ target: { value: 'Check the result' } }));
+  const send = () => act(async () => { await ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); });
+  await send();
+  assert.deepEqual(sent, []);
+  await act(async () => ui.update(element('unrestricted_explicit')));
+  assert.deepEqual(sent, []);
+  await send();
+  assert.deepEqual(started, ['original']);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /\/sessions\/s\/native-turn$/);
   await act(async () => ui.unmount());
 });

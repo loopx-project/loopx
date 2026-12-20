@@ -2043,7 +2043,7 @@ export class ThreadManager {
       autoHandover: this.autoHandover.view(id).enabled };
   }
 
-  /** Keep schedule definitions, their runs, and global defaults. Retire only this source. */
+  /** Retire only this source. Keep unrelated conversations and global defaults. */
   async stopHandoffContinuation(id: string): Promise<void> {
     if (!this.loopx?.handoffLocked?.(id) || !this.handoffIdle(id)) throw new HttpError(409, 'handoff_busy', { code: 'handoff_busy' });
     const session = this.sessions.get(id);
@@ -2059,7 +2059,7 @@ export class ThreadManager {
     }
     const schedules = this.boundSchedules(id);
     this.store.transaction(() => {
-      for (const task of schedules) this.store.updateSchedule(task.id, { enabled: false });
+      for (const task of schedules) this.store.deleteSchedule(task.id);
       this.quotaResume.drop(id);
       if (this.autoHandover.view(id).override !== false) this.autoHandover.setOverride(id, false);
     });
@@ -3392,10 +3392,12 @@ export class ThreadManager {
     forkGroup?: string | null;
     forkKind?: ForkKind | null;
     forkTag?: string | null;
-  }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover']): Promise<ThreadView> {
+  }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover'],
+    // Server-only. A caller preparing files before a durable operation needs the final paths.
+    id = randomUUID(),
+  ): Promise<ThreadView> {
     const adapter = this.adapters.get(input.agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${input.agent}`);
-    const id = randomUUID();
     let cwd: string;
     if (input.scratch === true) {
       if (!this.dirs.scratchRoot) throw new HttpError(400, 'this hub has no scratch area for threads outside a project');
@@ -4911,7 +4913,7 @@ export class ThreadManager {
     const { id } = thread;
     const current = this.store.getThread(id);
     const goal = this.loopx?.binding(id);
-    if (!goal || goal.goalMissing || goal.firstMessage || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
+    if (!goal || goal.goalMissing || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
     if (!current || current.status !== 'idle' || current.archivedAt || current.doneAt || current.workMode === 'plan') return null;
     if (!current.hubTurnAt || current.hubTurnAt !== thread.hubTurnAt || (current.externalAt && current.externalAt > current.hubTurnAt)) return null;
     if (current.agent !== thread.agent || this.adapters.get(thread.agent) !== adapter || current.agentSessionId !== thread.agentSessionId) return null;

@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create } from 'react-test-renderer';
-import { HandoffChoice } from '../src/components/HandoffPicker';
+import { HandoffChoice, LoopPermission } from '../src/components/HandoffPicker';
 import { AgentHandoffDialog } from '../src/components/AgentHandoffDialog';
 import type { Thread } from '../src/api';
 import { Dialog } from '../src/components/Dialog';
-import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview } from '../src/components/ManagedExecutorHandoff';
+import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview, ManagedPermissionButton, PermissionReview } from '../src/components/ManagedExecutorHandoff';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import {
-  handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
+  changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   type OriginalConversation,
 } from '../src/loopx/original-conversations';
 import { ManagedConversation, OriginalConversations, originalPollDelayMs } from '../src/components/OriginalConversations';
@@ -338,7 +338,7 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
       messages: [{ role: 'user', text: 'Stored message', message_id: 'stored' }] });
     if (url.endsWith('/oar-status')) return Response.json({ ok: true, ...row, observation: null });
     if (url.includes('/native-turn')) return Response.json({ ok: true, available: true, session_id: sid,
-      managed_agent_id: 'writer', continue_goal: false, turn: null, message_read_only: !moved });
+      managed_agent_id: 'writer', continue_goal: false, turn: null });
     if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters: [codex, adapter] });
     if (url === '/api/loopx/capabilities') return Response.json({ agents: [
       { agent: 'native', goalAgentId: 'agy-cli', available: true, reviewedLaunch: { executorId: 'agy-cli' } },
@@ -488,5 +488,75 @@ test('contradictory observed permissions require a new read instead of enabling 
   assert.equal(probe.mock.callCount(), 0);
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.permissionChanged')));
   assert.equal(ui.root.findAllByType('button').length, 0);
+  act(() => ui.unmount());
+});
+
+test('Codex task access requires an idle local revision and a matching receipt for each new mode', async ctx => {
+  const modes = ['read_only', 'workspace_write', 'unrestricted_explicit'] as const;
+  let receipt: Record<string, unknown> = {};
+  const mock = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, session: receipt }));
+  for (const mode of modes) {
+    const row = { ...source, requiredMode: mode === 'read_only' ? modes[1] : modes[0] };
+    const save = () => changeManagedPermission(row, mode, 'test', signal);
+    receipt = { ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
+      managed_permission: { required_mode: mode, adapter_mode: null } };
+    assert.equal((await save()).requiredMode, mode);
+    const init = (mock.mock.calls.at(-1)!.arguments as unknown as [string, RequestInit])[1];
+    assert.deepEqual(JSON.parse(String(init.body)), { goal_id: 'site', goal_instance_id: 'first',
+      managed_agent_id: 'writer', if_session_updated_at: row.updatedAt, from_executor: 'codex', executor: 'codex',
+      permission_only: true, if_permission_mode: mode, confirm_unrestricted: mode === 'unrestricted_explicit' });
+    receipt = { ...receipt, updated_at: source.updatedAt };
+    await assert.rejects(save());
+    receipt = { ...receipt, updated_at: session.updated_at, managed_permission: undefined };
+    await assert.rejects(save());
+    const count = mock.mock.callCount();
+    await assert.rejects(changeManagedPermission({ ...row, status: 'busy' }, mode, 'test', signal));
+    setLoopxHostId('remote');
+    try { await assert.rejects(save()); } finally { setLoopxHostId(null); }
+    assert.equal(mock.mock.callCount(), count);
+  }
+});
+
+test('running access opens for the owner and a draft needs confirmation against the first idle revision', async ctx => {
+  const mock = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, session: {
+    ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
+    managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null },
+  } }));
+  const row = { ...source, requiredMode: 'workspace_write' } as const;
+  const active = { ...row, status: 'busy', activeTurnId: 'turn' };
+  let saved = false;
+  const props = { source: active, token: 'test', blocked: false, onPending() {}, onRead() { saved = true; } };
+  const trigger = (value: boolean) => React.createElement(ManagedHandoffOwner.Provider, { value },
+    React.createElement(ManagedPermissionButton, props));
+  const ui = create(trigger(false));
+  assert.equal(ui.toJSON(), null);
+  act(() => ui.update(trigger(true)));
+  assert.ok(!ui.root.findByType('button').props.disabled);
+  const view = (current: OriginalConversation) => React.createElement(PermissionReview,
+    { ...props, source: current, initial: row.requiredMode, close() {} });
+  act(() => ui.update(view(active)));
+  const dialog = () => ui.root.findByType(Dialog).props;
+  const picker = () => ui.root.findByType(LoopPermission).props;
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.waitAccess')));
+  assert.equal(picker().locked, false);
+  act(() => picker().onChange('unrestricted_explicit'));
+  act(() => ui.update(view({ ...active, updatedAt: '2025-03-04T13:21:30Z' })));
+  assert.equal(dialog().confirmDisabled, true);
+  await act(async () => dialog().onConfirm());
+  assert.equal(mock.mock.callCount(), 0);
+  const idle = { ...row, updatedAt: '2025-03-04T13:21:54Z' };
+  act(() => ui.update(view(idle)));
+  assert.equal(picker().value, 'unrestricted_explicit');
+  assert.equal(dialog().confirmDisabled, false);
+  assert.equal(mock.mock.callCount(), 0);
+  await act(async () => dialog().onConfirm());
+  assert.equal(saved, true);
+  const init = (mock.mock.calls[0].arguments as unknown as [string, RequestInit])[1];
+  assert.equal(JSON.parse(String(init.body)).if_session_updated_at, idle.updatedAt);
+  act(() => ui.update(view({ ...idle, updatedAt: session.updated_at })));
+  assert.equal(dialog().confirmDisabled, true);
+  act(() => ui.update(view({ ...idle, executorId: 'agy-cli' })));
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.fixedAccess')));
+  assert.equal(ui.root.findAllByType(LoopPermission).length, 0);
   act(() => ui.unmount());
 });

@@ -181,7 +181,7 @@ def _check_recovered_view(store, runtime, turn, *, independent=False):
     import hashlib
     import threading
     from urllib.parse import urlencode
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     sid, tid = turn["session_id"], turn["turn_id"]
     actor = turn["loopx_request"]["actor"]

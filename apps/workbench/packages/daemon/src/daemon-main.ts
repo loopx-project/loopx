@@ -37,7 +37,6 @@ import { Workdirs } from './workdirs.js';
 import { BorrowingService } from './borrowing.js';
 import { borrowingServer } from './borrowing-server.js';
 import { StewardLedgerService, stewardServer } from './steward-ledger.js';
-import { parseMainWakeEnvEnabled } from './steward-main-wake.js';
 import { VoiceService } from './voice-service.js';
 import { displayForDesktop, PersonalBrowser } from './personal-browser.js';
 import { WorkerReports } from './worker-reports.js';
@@ -188,6 +187,8 @@ async function main(): Promise<void> {
   });
   const collaborationServer = coordinationServer(coordination);
   if (!await listenPrivate(collaborationServer, coordinationPath)) throw new Error('Collaboration socket is already in use');
+  // Own the data directory before cleanup, and finish before accepting new uploads.
+  AttachmentStore.retireAbandonedLaunches(config.dataDir);
   const toolsPath = join(config.dataDir, 'tools', 'calli.sock');
   const borrowing = new BorrowingService(store, manager, adapters, config.dataDir, toolsPath);
   const toolsServer = borrowingServer(borrowing);
@@ -200,7 +201,6 @@ async function main(): Promise<void> {
     loopx,
     coreUrl: loopx.coreEndpoint,
     dataDir: config.dataDir,
-    wakeEnabled: parseMainWakeEnvEnabled(process.env),
     feishuBridge: feishu,
   });
   const stewardSocketServer = stewardServer(stewardLedger);

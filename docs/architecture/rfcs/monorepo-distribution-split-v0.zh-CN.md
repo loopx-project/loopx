@@ -512,6 +512,30 @@ minimal 包含持久 shell、图像读取与 compaction。SDK minimal 还提供�
 
 ## 7. 安全、隐私与兼容
 
+R1 的 Codex 直连恢复默认关闭。首次派发和显式使用 `--resume-turn-key`、
+`--retry-failed-turn` 时须提供相同的可信只读 `--host-recovery-command-json`
+命令前缀和独立的 `--validation-command-json`。发送提示前，Core 保存原生 Session
+和私有派发记录。核验命令的末尾参数是 Turn 键，标准输入为含 `turn_key`、
+`attempt`、`nonce`、`native_session_sha256` 的 JSON。只有独立确认执行已停止且
+没有产生任何副作用（包括外部副作用）时，才可返回
+`{"dispatch_sha256":"<原始标准输入的 SHA-256>","host_stopped":true,"effects_absent":true}`。
+无法确认时应拒绝，Session 存在本身不能证明这两点。重试仍需正常准入与验收。
+新 Turn 省略核验命令即可关闭此路径。
+
+受保护的派发在发送提示前写入 Todo 对应的私有定位记录，指向原 Turn 日志。
+即使新 Turn 省略核验命令，也不能绕过同一 Todo 仍在执行的 Turn 或保留派发记录的失败
+Turn。结果校验失败时，宿主仍可能已经执行了操作，须用原 Turn 键核对。工具此前已写入
+产物或残留子进程在中断后写入时，保留原 Turn 待核对。拒绝重试不会自动验收
+Todo 或扣减额度。此保护仅覆盖已建立定位记录的新派发。
+
+原派发已产生完整结果时，使用 `--resume-turn-key`，无需请求再次执行。
+同一可信核验命令可返回原派发摘要、`host_stopped: true`、`effects_absent: false`
+和 `candidate`。候选结果必须是原 Turn 的 `validated_completion`，包含工作与验收
+证据。原生 Session 必须匹配。Core 先检查结果合同并执行独立验收，通过后按顺序
+写入结果与验收检查点，随后沿原路径完成 Todo 和额度结算，不再调用模型。
+只有部分副作用、证据不足或验收失败时，即使请求重试，原尝试仍保持未决。
+核验命令须覆盖所有相关副作用。
+
 普通 C1 组装和重放沿用 Explore 的共享指引及精确上下文引用。图和规划关闭时，
 空读取在加载图投影前返回既有的关闭状态。有范围的 Explore 读取在图可用且 Goal
 启用评估时加载 Yardstick。设置、证据身份和恢复继续由当前 Goal 与 Explore 负责。
@@ -551,6 +575,28 @@ parsing、global options、输出、错误与 exit code 合格；不兼容版本
 默认值变化须有明确 owner 决策与 release notes；本提案不改变现有默认值。
 
 ## 9. 验证与验收
+
+**M1 Chat 动作。** Workspace 在 `loopx.chat.actions` 承载内部动作服务，Core Inbox 与 Workspace
+通过 `loopx.control_plane.collaboration.action_store` 共享回执。公开入口 `loopx.chat` 不变。
+仓库内调用方同步迁移，旧内部路径不保留转发层。回执存储与操作和评审卡实现同目录，
+Core 打包无需再对 Chat 模块做例外处理。
+
+Workspace 通过 `loopx.chat.server` 提供 Chat 服务。迁移后至少一个次版本内，
+公开入口 `loopx.chat_server.serve_chat` 转发到同一函数，每个进程仅提示一次弃用。
+转发模块在退役前仍计入顶层预算。
+
+Workspace 在 `loopx.chat.runtime` 内编排会话，
+在 `loopx.chat.store` 存储会话。发现命令时仅检查两个文件及其 RECORD 条目，无需加载运行时或存储模块。连同管家与 Agent 会话迁移，
+顶层 Python 模块预算从 110 降到 104。动作生命周期测试通过 HTTP 入口核对确认、拒绝、
+持久化回读和重放。
+
+**M1 Chat Agent。** Workspace 持有 `loopx.chat.agent` 及其会话实现。
+只需 `CodexChatAgentError` 的调用方从 `loopx.hosts.errors` 导入。
+Workspace 检查同时要求 Agent 文件和对应的 RECORD 条目存在。
+
+**M1 管家会话。** Workspace 在 `loopx.chat.manager` 内提供会话和通道实现。
+公开入口 `loopx.chat` 不变，旧内部路径不保留兼容层。wheel 检查验证文件由
+Workspace 独占，管家测试覆盖迁移后的技能和报告模板读取。
 
 **R1 原生中断恢复。** 在 `01051e4013` 独立安装的 Core 2.4.3 上，SQLite 硬租约
 Todo 的内置 Codex 执行超时，尚未写入产物或消耗额度槽。新进程按原 Turn key 重试，

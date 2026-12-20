@@ -144,9 +144,11 @@ def _handle_turn_command_scoped(
         recovery_command = getattr(args, "host_recovery_command_json", None)
         if recovery_command is not None:
             from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
-            if args.host != "generic-cli" or not getattr(args, "validation_command_json", None):
-                raise ValueError("--host-recovery-command-json requires generic-cli and --validation-command-json")
-            host_recovery = GenericHostRecoveryDescriptor.parse(recovery_command)
+            if args.host not in {"generic-cli", "codex-cli"} or not getattr(args, "validation_command_json", None):
+                raise ValueError("--host-recovery-command-json requires generic-cli or codex-cli with --validation-command-json")
+            host_recovery = GenericHostRecoveryDescriptor.parse(
+                recovery_command, validator=args.validation_command_json if args.host == "codex-cli" else None,
+            )
         args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
         if args.host == "oar":
             from ..control_plane.turn_driver.oar_turn_host import normalize_oar_turn_runtime_id
@@ -192,6 +194,7 @@ def _handle_turn_command_scoped(
                 args.host,
                 getattr(args, "host_adapter_request_schema", None),
                 getattr(args, "validation_command_json", None),
+                native_in_process=native_host_runner is not None,
             )
         ):
             from ..control_plane.turn_driver.codex_execution_preparation import (
@@ -488,6 +491,16 @@ def _handle_turn_command_scoped(
                     agent_id=args.agent_id,
                     available=args.available_capabilities,
                 )
+                if native_host_runner is None and args.agent_id and getattr(args, "session_scope", None) == "agent":
+                    from ..control_plane.turn_driver.session_recovery import ensure_turn_executor_continuity
+
+                    ensure_turn_executor_continuity(
+                        runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        host=args.host,
+                        runtime_id=getattr(args, "oar_runtime", None),
+                    )
 
             from ..capabilities.turn_start import observe_agent_turn_context
 

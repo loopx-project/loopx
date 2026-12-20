@@ -30,6 +30,7 @@ become shipped capabilities merely by existing:
 
 ```bash
 loopx capability list --format json
+loopx capability list --outcomes
 loopx capability show issue-fix --format json
 ```
 
@@ -38,7 +39,49 @@ user value, maturity, entry commands, explicit write boundary, implemented
 protocols, and durable validation for one capability. Use that readback before
 enabling an advanced path or optional provider.
 
+When you know the missing result but not the capability name, use
+`list --outcomes [PAGE]`. It shows up to eight public declarations in registry
+order, including unavailable providers. Follow `next_page` until it is null
+or you have a suitable candidate. Keep the same registry, runtime root and
+manifest arguments for each read. Restart at page one if the catalog changes.
+Check `show` and the Goal settings below before use. Browsing never invokes
+the provider, enables it or grants execution permission.
+
+知道缺什么结果、还不知道能力名称时，用 `list --outcomes [PAGE]` 按用途浏览。
+每页按注册顺序展示最多八项公开声明，保留不可用状态。沿用相同的注册表、运行目录
+和清单参数，按 `next_page` 翻页，目录变化后从第一页重读。选定候选后通过 `show`
+和下方的 Goal 配置核对。浏览不会调用或启用提供方，也不会授予执行权限。
+
 ## Inspect This Goal / 检查本 Goal
+
+Product and setting IDs can differ. For Explore, `capability show` gives
+the exact read-only lookup. It returns the effective value, source and
+revision for this Goal.
+
+产品能力 ID 与配置 ID 可能不同。例如，`capability show explore` 给出只读查询命令，
+可以直接核对本 Goal 的生效值、来源和版本。
+
+```bash
+loopx capability show explore
+loopx capability inspect --goal-id <goal> --setting explore_harness --format json
+```
+
+If the setting ID is missing or unknown, list the IDs and query the exact
+one. The index omits values. An unknown ID is an error and says nothing
+about provider readiness. Keep the same registry and runtime root. Recheck
+if the Goal configuration revision changes between reads.
+
+未提供配置 ID 或 ID 未知时，先读不含配置值的索引，再用准确 ID 查询。
+查不到 ID 时会报错，不能据此判断提供方是否可用。沿用同一注册表和运行目录，
+Goal 配置版本变化后重新核对。
+
+```bash
+loopx capability inspect --goal-id <goal> --setting
+loopx capability inspect --goal-id <goal> --setting goal_capability_organization --format json
+```
+
+For the full catalog or coordinator context, omit `--setting`.
+需要完整目录或协调者上下文时，省略 `--setting`。
 
 ```bash
 loopx capability inspect --goal-id <goal> --format json

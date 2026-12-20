@@ -36,6 +36,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
+        "integration-branch",
         "new-project-prompt",
         "resolve-agent-thread",
         "resolve-peer-route",
@@ -1271,6 +1272,7 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
         # Keep the explicit full CLI's handler and protected operations unchanged.
         result = handle_capability_command(
             args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+            registry_was_configured=registry_was_configured,
             output_format=output_format, print_payload=print_payload,
         )
     elif args.command in _CORE_UPDATE_COMMANDS:
@@ -1466,11 +1468,9 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         WORKSPACE_DISTRIBUTION,
         (
             "loopx.chat",
-            "loopx.chat_manager",
-            "loopx.chat_runtime",
             "loopx.chat_server",
-            "loopx.chat_store",
             "loopx.dashboard_launcher",
+            "loopx.cli_commands.support_control",
             "loopx.cli_commands.support_control_chat",
             "loopx.cli_commands.support_control_chat_endpoint",
             "loopx.attached_session",
@@ -1489,9 +1489,16 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         ),
         builtin_cli_present=builtin_cli_present,
         resources=(
+            "loopx/chat/actions.py",
+            "loopx/chat/agent.py",
             "loopx/chat/endpoints.py",
             "loopx/chat/lark_api.py",
             "loopx/chat/loopx_mode.py",
+            "loopx/chat/manager.py",
+            "loopx/chat/runtime.py",
+            "loopx/chat/server.py",
+            "loopx/chat/session_open.py",
+            "loopx/chat/store.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
         ),
     )

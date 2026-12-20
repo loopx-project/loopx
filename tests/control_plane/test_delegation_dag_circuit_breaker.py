@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from loopx.capabilities.manager_context import deliver
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.cli import main as cli_main
 from loopx.control_plane.collaboration.peers import read_inbox, request
 

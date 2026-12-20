@@ -9,8 +9,8 @@ import pytest
 
 from loopx.chat.acp import ACP_INITIALIZE_TIMEOUT_DEFAULT_SEC, ACPStdioAdapter
 from loopx.chat.endpoints import AgentEndpointRegistry
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 
 
 SLOW_SESSION_ACP = r"""

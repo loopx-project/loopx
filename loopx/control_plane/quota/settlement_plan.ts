@@ -61,6 +61,24 @@ export function composedCliSettlementChannel(cli: JsonObject): JsonObject {
     .map(command => command === writebackCommand ? newWriteback.command_template : command)};
 }
 
+// A periodic review pairs its specialized semantic writeback with the original
+// spend. Keep both steps when the ordinary command pair cannot be composed.
+function matchesPeriodicWriteback(payload: JsonObject, cli: JsonObject, todoId: string,
+  spend: string, steps: unknown[]): boolean {
+  const review = jsonObject(cli.replan_settlement_contract);
+  const binding = jsonObject(review?.settlement_binding);
+  const obligation = jsonObject(review?.semantic_obligation);
+  const source = jsonObject(payload.autonomous_replan_obligation);
+  const triggers = source?.triggers;
+  const spends = steps.map(jsonObject).filter(step => step?.kind === "quota_spend");
+  return binding?.kind === "todo" && binding.id === todoId && obligation?.discharge === "todo_bound_writeback"
+    && typeof obligation.id === "string" && obligation.id === source?.obligation_id
+    && obligation.id === jsonObject(payload.heartbeat_receipt)?.semantic_replan_obligation_id
+    && obligation.id === jsonObject(payload.replan_action_packet)?.obligation_id
+    && Array.isArray(triggers) && triggers.length === 1 && jsonObject(triggers[0])?.kind === "periodic_review_due"
+    && spends.length === 1 && spends[0]?.owner === "agent" && spend === spends[0].command_template;
+}
+
 /** Compose the existing CLI plan for the exact admitted Turn. A soft claim
  * has no preparation record. A present preparation must prove readiness. */
 export function completeCliSettlementChannel(payload: JsonObject, workLane: JsonObject | null = null): JsonObject {
@@ -89,25 +107,35 @@ export function completeCliSettlementChannel(payload: JsonObject, workLane: Json
       || typeof todoId !== "string" || !todoId || todoId !== identity.todo_id
       || typeof identity.turn_instance_id !== "string" || receipt.turn_instance_id !== identity.turn_instance_id
       || !isDeepStrictEqual(identity, receipt.settlement_identity)) return cli;
-  if (cli.spend_after_validation === true) return composedCliSettlementChannel(cli);
+  if (cli.spend_after_validation === true) {
+    const composed = composedCliSettlementChannel(cli);
+    if (composed !== cli) return composed;
+  }
 
-  if (cli.spend_after_validation !== false || preparation?.handoff_mode !== "hard_lease"
-      || todo?.task_class !== "continuous_monitor" || workLane?.obligation !== "attempt_due_monitor"
-      || workLane.must_attempt_work !== true || workLane.selected_todo_id !== todoId
-      || plan.schema_version !== SETTLEMENT_PLAN_SCHEMA_VERSION || !Array.isArray(plan.ordered_steps)) return cli;
+  if (preparation?.handoff_mode !== "hard_lease" || plan.schema_version !== SETTLEMENT_PLAN_SCHEMA_VERSION
+      || !Array.isArray(plan.ordered_steps)) return cli;
+  const monitor = cli.spend_after_validation === false && todo?.task_class === "continuous_monitor"
+    && workLane?.obligation === "attempt_due_monitor" && workLane.must_attempt_work === true
+    && workLane.selected_todo_id === todoId;
+  const actions = cli.next_cli_actions;
+  const periodic = cli.spend_after_validation === true && todo?.task_class === "advancement_task"
+    && Array.isArray(actions) && actions.length === 2 && typeof actions[0] === "string"
+    && typeof actions[1] === "string" && actions[0] !== actions[1]
+    && matchesPeriodicWriteback(payload, cli, todoId, actions[1], plan.ordered_steps);
+  if (!monitor && !periodic) return cli;
   const writebacks = plan.ordered_steps.map(jsonObject).filter(step => step?.kind === "durable_writeback");
   const [writeback] = writebacks;
   if (writebacks.length !== 1 || writeback?.owner !== "agent" || typeof writeback.command_template !== "string") return cli;
 
-  // A failed observation uses the existing writeback, under the admitted lease.
-  // The normal Monitor poll still owns successful observations and no quota is due.
+  // Both the manual plan and its executable projection need the same proof.
   const fence = preparedLeaseArgs(preparation);
   const fenced = (command: string) => command.endsWith(fence) ? command : command + fence;
-  const monitorWriteback = {...writeback, command_template: fenced(writeback.command_template),
+  const fencedWriteback = {...writeback, command_template: fenced(writeback.command_template),
     ...(typeof writeback.semantic_closeout_command_template === "string"
       ? {semantic_closeout_command_template: fenced(writeback.semantic_closeout_command_template)} : {})};
-  return {...cli, settlement_plan: {...plan,
-    ordered_steps: plan.ordered_steps.map(step => step === writeback ? monitorWriteback : step)}};
+  return {...cli, ...(periodic ? {next_cli_actions: [fenced(actions[0]), actions[1]]} : {}),
+    settlement_plan: {...plan,
+      ordered_steps: plan.ordered_steps.map(step => step === writeback ? fencedWriteback : step)}};
 }
 
 /** Current continuation commands share the complete source's composition.

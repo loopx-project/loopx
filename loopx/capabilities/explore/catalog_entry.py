@@ -25,6 +25,11 @@ EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
     "entry_command": "loopx explore summary --goal-id <goal-id> --format json",
     "commands": [
         {
+            "command": "loopx capability inspect --goal-id <goal-id> --setting explore_harness --format json",
+            "purpose": "Check the Goal's effective Explore mode, source and revision before choosing a route.",
+            "write_boundary": "read-only, no execution authority",
+        },
+        {
             "command": "loopx configure-goal --goal-id <goal-id> --explore-mode planning",
             "purpose": "Preview evidence-and-planning mode; use evidence for graph only or off to disable.",
             "write_boundary": "preview only; --execute applies configuration without granting spawn authority",

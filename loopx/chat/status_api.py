@@ -188,6 +188,21 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
     def _send_json(self, payload: dict[str, Any], *, status: int = 200) -> None:
         raise NotImplementedError
 
+    def _steward_unavailable(self) -> None:
+        self._send_error("The original steward conversation is unavailable. Check local access and retry.",
+                         status=409, error_code="wrong_manager_session")
+
+    def _app_steward(self) -> None:
+        """Read the local conversation selection without consulting a transport."""
+        bindings = self.server.runtime_controller.project_contexts.conversation_bindings
+        if bindings is None:
+            return self._steward_unavailable()
+        try:
+            target = bindings.app_steward_target()
+        except (ValueError, KeyError, OSError, RuntimeError):
+            return self._steward_unavailable()
+        self._send_json({"ok": True, **target})
+
     def _chat_status(self) -> None:
         try:
             registry = load_registry(self.server.registry_path)
@@ -521,7 +536,7 @@ def build_chat_status_projection(
     selected_goal_id: str | None,
 ) -> dict[str, Any]:
     """Project queue-backed Goal status for the Chat status response."""
-    from ..chat_server import _goal_public_context
+    from .server import _goal_public_context
 
     queue = status_payload.get("attention_queue")
     queue_items = queue.get("items") if isinstance(queue, dict) else []

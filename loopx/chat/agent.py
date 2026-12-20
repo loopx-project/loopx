@@ -16,17 +16,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from .capabilities.native_chat import managed_subscription
-from .chat.attachments import native_user_inputs
-from .control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
-from .control_plane.turn_driver.native_context_profile import (
+from ..capabilities.native_chat import managed_subscription
+from .attachments import native_user_inputs
+from ..control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
+from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
     private_capture_supported,
 )
-from .hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE, UNSUPPORTED_MODEL_NEXT_ACTION, UNSUPPORTED_MODEL_SUMMARY
-from .hosts.errors import CodexChatAgentError as CodexChatAgentError
-from .presentation.codex_activity import CodexActivitySteps
-from .chat import (
+from ..hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE, UNSUPPORTED_MODEL_NEXT_ACTION, UNSUPPORTED_MODEL_SUMMARY
+from ..hosts.errors import CodexChatAgentError as CodexChatAgentError
+from ..presentation.codex_activity import CodexActivitySteps
+from . import (
     CHAT_REVIEW_CLOSE_TAG,
     CHAT_REVIEW_OPEN_TAG,
     VisibleResponseStreamFilter,
@@ -544,7 +544,7 @@ class CodexChatAgentSession:
         if self._oar_backend is not None:
             return self._oar_backend
         if self._oar_session_key is not None or self._oar_client is not None:
-            from .chat.oar_codex_chat import OarCodexChatBackend
+            from .oar_codex_chat import OarCodexChatBackend
 
             self._oar_backend = OarCodexChatBackend(self)
             return self._oar_backend
@@ -613,7 +613,7 @@ class CodexChatAgentSession:
         ):
             raise ValueError("Codex history fork requires an authorized ordinary native thread")
         existing_thread_id = resume_thread_id or fork_thread_id
-        from .capabilities.native_chat import codex_context
+        from ..capabilities.native_chat import codex_context
         policy, selected_sandbox = codex_context.native_conversation_policy(
             root=root, metadata_review_context=metadata_review_context, answer_review_context=answer_review_context,
             answer_review_host_read=answer_review_host_read, read_only_review=read_only_review,
@@ -641,7 +641,7 @@ class CodexChatAgentSession:
             # under the user's home must not require opening that directory.
             resolved = str(Path(resolved).resolve())
         if managed_context_reader:
-            from .control_plane.turn_driver import native_context_profile
+            from ..control_plane.turn_driver import native_context_profile
             host_config = native_context_profile.native_context_stdio_config(host_config)
         owner_git_write = (project_context is not None and not permissions_profile
             and selected_sandbox == "workspace-write"
@@ -663,13 +663,13 @@ class CodexChatAgentSession:
         # or replace a resumed thread to change its upstream transport.
         provider_override = "" if execution_mode else runtime_env.get("LOOPX_CHAT_CODEX_MODEL_PROVIDER", "").strip()
         account_base_config = host_config
-        from .capabilities.native_chat import codex_auth
+        from ..capabilities.native_chat import codex_auth
         host_config, provider_override, api_transport, retain_transport = codex_auth.prepare_conversation_transport(
             account_runtime_root, base_home, runtime_home, existing_thread_id, current=host_config or {},
             provider=provider_override, eligible=not execution_mode, consumer=account_consumer,
             model=model, environment=runtime_env, subscription=subscription,
             managed=requires_native_turn_options and not (permissions_profile or worker_identity or read_only_review or project_context))
-        from .chat.oar_codex_chat import (
+        from .oar_codex_chat import (
             CodexChatSecurityShellRequirements,
             OarCodexChatBackend,
             select_codex_chat_backend,
@@ -1084,7 +1084,7 @@ class CodexChatAgentSession:
         self, frame: str, write_guard: Callable[[], AbstractContextManager[None]], *,
         deadline: float | None, turn_start: bool,
     ) -> None:
-        from .extensions.process_runtime import force_terminate_process, write_process_stdin_before_deadline
+        from ..extensions.process_runtime import force_terminate_process, write_process_stdin_before_deadline
 
         # Serialization, delivery and response share the original RPC/Turn
         # deadline. No shorter send budget may reject an otherwise valid frame.
@@ -1379,7 +1379,7 @@ class CodexChatAgentSession:
         self._primed_turn_prompt_mode = None
         if (backend := self.oar_backend) is not None:
             return backend.compact(check=check)
-        from .capabilities.native_chat.codex_adapter import compact_native_history
+        from ..capabilities.native_chat.codex_adapter import compact_native_history
         return compact_native_history(self, check=check)
 
     def steer(self, user_message: str, *, expected_turn_id: str,
@@ -1674,7 +1674,7 @@ class CodexChatAgentSession:
                 timeout_error_cls=CodexChatTimeoutError,
                 gate_fn=_host_tool_gate,
             )
-        from .capabilities.native_chat.codex_adapter import native_turn_response, prepare_native_turn_text
+        from ..capabilities.native_chat.codex_adapter import native_turn_response, prepare_native_turn_text
         text, output_schema = prepare_native_turn_text(self, user_message, output_schema=output_schema,
             project_collaboration=project_collaboration, native_task=_native_task,
             sandbox_policy=sandbox_policy, turn_start_guard=turn_start_guard)
@@ -1684,7 +1684,7 @@ class CodexChatAgentSession:
             first_rollout = self._first_rollout
         image_dir = None
         if reply_image_turn_id is not None:
-            from .capabilities.native_chat.file_discovery import reply_image_directory
+            from ..capabilities.native_chat.file_discovery import reply_image_directory
 
             image_dir = self.work_dir.resolve() / reply_image_directory(reply_image_turn_id)
         effective_execution = self.execution_mode or _native_task
@@ -1712,7 +1712,7 @@ class CodexChatAgentSession:
                 session_primed=is_primed,
             )
         turn_input = native_user_inputs(text, attachments)
-        from .control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage
+        from ..control_plane.turn_driver.codex_resume_usage import CodexAppAttemptUsage
         usage = CodexAppAttemptUsage.open(self.work_dir, self.thread_id, self._native_home,
             on_usage_observed, text_only=len(turn_input) == 1, model=self.model,
             first_rollout=first_rollout)
@@ -1979,7 +1979,7 @@ class CodexChatAgentSession:
     @staticmethod
     def _close_process(process: subprocess.Popen[str], *, process_tree_owned: bool) -> None:
         if process_tree_owned:
-            from .extensions.process_runtime import terminate_process_tree
+            from ..extensions.process_runtime import terminate_process_tree
 
             terminate_process_tree(process, grace_seconds=0.1)
             return

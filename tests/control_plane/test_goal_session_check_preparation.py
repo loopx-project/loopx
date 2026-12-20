@@ -16,11 +16,11 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat.coordination import prepare_turn_context, check_preparation_tool
-from loopx.chat_agent import CodexChatAgentSession
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_store import ChatSessionStore
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.chat.agent import CodexChatAgentSession
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.collaboration import conversation_scope
 from loopx.control_plane.goals.acceptance import refine_goal_outcome
 from loopx.control_plane.goals.acceptance_actions import prepare_acceptance_check
@@ -236,7 +236,7 @@ def test_preparation_rechecks_original_session_turn_and_registration(
         if change in {"agent", "workspace", "channel"}:
             # These fields are immutable through the public API. Corrupt only
             # this disposable input to qualify defensive source readback.
-            from loopx.chat_store import _atomic_write_json
+            from loopx.chat.store import _atomic_write_json
 
             path = fixture.store._session_path(sid)
             _atomic_write_json(
@@ -246,7 +246,7 @@ def test_preparation_rechecks_original_session_turn_and_registration(
             fixture.store.update_session(sid, **fields[change])
     elif change in {"terminal", "external", "native"}:
         if change == "external":
-            from loopx.chat_store import _atomic_write_json
+            from loopx.chat.store import _atomic_write_json
 
             _atomic_write_json(
                 fixture.store._turn_path(sid, tid),
@@ -1084,3 +1084,24 @@ def test_unbound_legacy_session_direct_send_preserves_default_native_payload(
     assert (
         fixture.native.execution_mode is False and fixture.native.sandbox == "read-only"
     )
+
+
+def test_managed_full_access_needs_current_grant_and_resets_on_chat(original_check, monkeypatch):
+    from loopx.capabilities.native_chat import codex_adapter
+    session, adapter = original_check.native, original_check.adapter
+    host = {"config": {}}
+    monkeypatch.setattr(codex_adapter, "host_network_sandbox_disabled", lambda: False)
+    captured = _capture_native_dispatch(original_check, monkeypatch, host_config=host)
+    policy = {"type": "dangerFullAccess"}
+    session._launch_guard = codex_adapter.CodexNetworkTaskGuard(nullcontext, session)
+    with pytest.raises(ValueError):
+        adapter.start_native_task_turn("No permission.", None, policy)
+    session._launch_guard = codex_adapter.CodexNetworkTaskGuard(nullcontext, session, full_access=True)
+    adapter.start_native_task_turn("Approved.", None, policy)
+    assert captured[-1]["params"]["sandboxPolicy"] == policy
+    host["config"]["default_permissions"] = "restricted"
+    with pytest.raises(ValueError):
+        adapter.start_native_task_turn("Changed.", None, policy)
+    session._launch_guard = None
+    adapter.start_turn("Read only.", None)
+    assert captured[-1]["params"]["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}

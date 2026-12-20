@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
@@ -25,8 +25,8 @@ def _module_sqlite_runtime(tmp_path_factory):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_http_open_wait_preserves_scoped_monitor_and_successor(tmp_path, provider):
     from http.client import HTTPConnection
-    from loopx.chat_actions import ChatActionService
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.chat.actions import ChatActionService
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     from tests.control_plane.test_todo_external_wait import (
         AGENT_ID, GOAL_ID, WAITING_ID, MONITOR_ID, FALLBACK_ID, _write_fixture,
     )
@@ -322,8 +322,8 @@ def test_explicit_task_read_with_conflicting_defaults(tmp_path, monkeypatch, cap
 def test_source_bound_requirements_use_real_canonical_writer(tmp_path, monkeypatch, provider):
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
     from canonical_authority_fixture import promoted_create_fixture
-    from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
+    from loopx.chat.actions import ChatActionService
     from loopx.todos import add_goal_todo
     registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider, goal_id="reading-goal")
     tail = " FINAL_ACCEPTANCE: preserve every original requirement."

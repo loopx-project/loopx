@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,8 @@ import { Store } from '../src/store.js';
 import { Workdirs } from '../src/workdirs.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore, imagePathNote } from '../src/attachments.js';
+import { Readable } from 'node:stream';
+import { randomUUID } from 'node:crypto';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
 import { HttpError } from '../src/errors.js';
@@ -23,7 +25,27 @@ const granted = join(root, 'a'), other = join(root, 'b');
 mkdirSync(granted); mkdirSync(other);
 const proposals = new Map<string, any>();
 let applies = 0;
-let receiver: { earlyPause: boolean; opens: number; enables: number; enabled: boolean; wrongInstance: boolean; lost: boolean; truncated?: number };
+const defaultReceiver = () => ({
+  earlyPause: false,
+  opens: 0,
+  enables: 0,
+  enabled: false,
+  wrongInstance: false,
+  lost: false,
+  truncated: 0,
+});
+let receiver: {
+  earlyPause: boolean;
+  opens: number;
+  enables: number;
+  enabled: boolean;
+  wrongInstance: boolean;
+  permissionDrift?: 'handoff' | 'readback';
+  codexPermission?: string;
+  lost: boolean;
+  truncated?: number;
+} = defaultReceiver();
+let lastSessionCreateBody: any = null;
 const sessionId = '5'.repeat(32);
 let server: Server;
 let core: URL;
@@ -35,6 +57,7 @@ const oarEndpoint = (agent_id: string) => ({
 const agy = oarEndpoint('agy-cli');
 let endpoint = agy;
 let mode = 'confirmed';
+let fullCodex = true;
 
 before(async () => {
   server = createServer(async (req, res) => {
@@ -43,18 +66,23 @@ before(async () => {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
     const send = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     const url = req.url ?? '';
-    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint, oarEndpoint('pi'), oarEndpoint('opencode'),
-      { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
+    if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint, oarEndpoint('claude-code'), oarEndpoint('pi'), oarEndpoint('opencode'),
+      { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only',
+        ...(fullCodex && { source: 'builtin', managed_handoff_supported: true, managed_session_supported: true,
+          managed_handoff_permission: 'read_only', supports_turn_precondition: true,
+          managed_handoff_permissions: ['read_only', 'workspace_write', 'unrestricted_explicit'] }) }] });
     if (url.startsWith('/api/chat/sessions')) {
       const latestParams = [...proposals.values()].at(-1).normalized_parameters;
       const goal_id = latestParams.goal_id;
-      const oarExecutor = ['agy-cli', 'pi', 'opencode'].includes(latestParams.agent_id) ? latestParams.agent_id : null;
+      const oarExecutor = ['agy-cli', 'claude-code', 'pi', 'opencode'].includes(latestParams.agent_id) ? latestParams.agent_id : null;
       if (oarExecutor) {
         const member = latestParams.managed_agent_id ?? oarExecutor;
+        const modelId = lastSessionCreateBody?.agent_model_id ?? 'gemini';
+        const effortId = lastSessionCreateBody?.agent_reasoning_effort ?? null;
         const address = { session_id: sessionId, managed_agent_id: member, goal_id, goal_instance_id: 'v1' };
         const session = { ...address, updated_at: 'initial', channel_id: 'agent.' + member, agent_id: oarExecutor,
           executor_endpoint_id: mode === 'replacement' ? 'codex' : oarExecutor, session_mode: 'managed_runtime',
-          agent_model_id: 'gemini', agent_reasoning_effort: null, continue_goal: receiver.enabled, status: 'ready', active_turn_id: null };
+          agent_model_id: modelId, agent_reasoning_effort: effortId, continue_goal: receiver.enabled, status: 'ready', active_turn_id: null };
         const ok = { ...address, ok: true };
         if (url.startsWith('/api/chat/sessions?') && mode === 'offline') return send(503, { ok: false });
         if (url.startsWith('/api/chat/sessions?')) return send(200, { ...ok, schema_version: 'loopx_chat_session_list_v1',
@@ -68,10 +96,15 @@ before(async () => {
             required_mode: 'unrestricted_explicit', adapter_mode: mode === 'unverified' ? null : 'unrestricted_explicit' } }] : [] });
         if (url === '/api/chat/sessions') {
           receiver.opens++;
-          assert.deepEqual(body, { mode: 'new', goal_id, agent_id: oarExecutor, managed_agent_id: member,
-            if_no_managed_session: { goal_instance_id: 'v1', subscription_slot: null }, agent_model_id: 'gemini' });
-          return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', session,
-            agent_id: oarExecutor, agent_model_id: 'gemini' });
+          lastSessionCreateBody = body;
+          assert.equal(body.mode, 'new');
+          assert.equal(body.goal_id, goal_id);
+          assert.equal(body.agent_id, oarExecutor);
+          assert.equal(body.managed_agent_id, member);
+          assert.deepEqual(body.if_no_managed_session, { goal_instance_id: 'v1', subscription_slot: null });
+          const openedSession = { ...session, agent_model_id: body.agent_model_id ?? 'gemini', agent_reasoning_effort: body.agent_reasoning_effort ?? null };
+          return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', session: openedSession,
+            agent_id: oarExecutor, agent_model_id: openedSession.agent_model_id });
         }
         if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200,
           { ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session });
@@ -83,34 +116,53 @@ before(async () => {
         receiver.enabled = true;
         return send(200, { ...ok, continue_goal: true });
       }
-      const address = { session_id: sessionId, managed_agent_id: 'codex' };
+      const member = latestParams.managed_agent_id ?? 'codex';
+      const address = { session_id: sessionId, managed_agent_id: member };
       const ok = { ok: true, ...address };
-      if (url.startsWith('/api/chat/sessions?')) return send(200, { ...ok, goal_id, goal_instance_id: 'v1',
-        schema_version: 'loopx_chat_session_list_v1', sessions: [] });
-      if (url === '/api/chat/sessions') {
+      const creating = url === '/api/chat/sessions';
+      const changing = url === `/api/chat/sessions/${sessionId}/managed-handoff`;
+      if (creating) {
         receiver.opens++;
-        assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'codex', managed_agent_id: 'codex',
-          if_no_managed_session: { goal_instance_id: 'v1', subscription_slot: null }, agent_model_id: 'large', agent_reasoning_effort: 'high' });
-        return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', goal_id, agent_id: 'codex',
-          agent_model_id: 'large', session: { ...address, updated_at: 'created', goal_id, goal_instance_id: 'v1',
-            channel_id: 'agent.codex', agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime',
-            agent_model_id: 'large', agent_reasoning_effort: 'high', status: 'ready', active_turn_id: null } });
+        lastSessionCreateBody = body;
+        assert.equal(body.mode, 'new');
+        assert.equal(body.goal_id, goal_id);
+        assert.equal(body.agent_id, 'codex');
+        assert.equal(body.managed_agent_id, member);
+        assert.equal(body.permission_mode, undefined);
+      } else if (changing) {
+        assert.equal(body.permission_only, true);
+        assert.equal(body.if_session_updated_at, 'created');
+        assert.equal(body.confirm_unrestricted, body.if_permission_mode === 'unrestricted_explicit');
+        receiver.codexPermission = body.if_permission_mode;
       }
-      if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200, {
-        ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session: { ...address, goal_id, status: 'ready',
-          channel_id: 'agent.codex', agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime',
-          updated_at: receiver.earlyPause ? 'paused' : 'created', continue_goal: receiver.enabled,
-          goal_instance_id: receiver.wrongInstance ? 'v2' : 'v1', agent_model_id: 'large', agent_reasoning_effort: 'high' } });
+      const drift = !creating && receiver.permissionDrift === (changing ? 'handoff' : 'readback');
+      const session = {
+        ...address, goal_id, goal_instance_id: receiver.wrongInstance ? 'v2' : 'v1',
+        channel_id: 'agent.' + member, agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime',
+        agent_model_id: lastSessionCreateBody?.agent_model_id ?? 'large',
+        agent_reasoning_effort: lastSessionCreateBody?.agent_reasoning_effort ?? null,
+        subscription_slot: lastSessionCreateBody?.subscription_slot,
+        status: 'ready', active_turn_id: null, continue_goal: receiver.enabled,
+        updated_at: !creating && receiver.earlyPause ? 'paused' : receiver.codexPermission ? 'changed' : 'created',
+        managed_permission: { required_mode: drift ? 'unrestricted_explicit' : receiver.codexPermission ?? 'workspace_write', adapter_mode: null },
+      };
+      if (url.startsWith('/api/chat/sessions?')) return send(200, {
+        ...ok, goal_id, goal_instance_id: 'v1', schema_version: 'loopx_chat_session_list_v1',
+        sessions: url.includes('session_id=') ? [session] : [],
+      });
+      if (creating) return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', goal_id,
+        agent_id: 'codex', agent_model_id: session.agent_model_id, session });
+      if (changing) return send(200, { ...ok, session });
+      if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200,
+        { ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session });
       if (url.startsWith(`/api/chat/sessions/${sessionId}/native-turn?`)) return send(200,
         { ...ok, available: true, continue_goal: receiver.enabled, can_prepare_continuation: true });
       if (url === `/api/chat/sessions/${sessionId}/native-turn`) {
-        if (body.prepare_continuation) return send(200, { ...ok, continuation: { state: 'waiting' } });
-        assert.deepEqual(body, { agent_id: 'codex', continue_goal: true });
+        if (body.prepare_continuation) return send(200, { ...ok, can_guard_launch: true, continuation: { state: 'waiting' } });
+        assert.deepEqual(body, { agent_id: member, continue_goal: true, if_session_updated_at: session.updated_at });
         receiver.enables++;
         receiver.enabled = true;
         if (receiver.truncated) {
-          // The headers reached the caller, then the connection broke. On a
-          // conflict only a different caller may have enabled the session.
           res.writeHead(receiver.truncated, { 'Content-Type': 'application/json', 'Content-Length': 64 });
           res.write('{"ok":');
           setTimeout(() => res.destroy(), 50);
@@ -165,7 +217,14 @@ function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Man
   const api = {
     validateThreadModel: async () => {},
     // Slow enough that two confirmations of one proposal overlap here.
-    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent }; m.threads.push(t); return t; },
+    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string; beforePersist?: () => void },
+      _tree?: unknown, _handover?: unknown, id = randomUUID()) => {
+      await new Promise((r) => setTimeout(r, 20));
+      o.beforePersist?.();
+      const thread = { id, cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent };
+      m.threads.push(thread);
+      return thread;
+    },
     startTurn: async (id: string) => {
       if (m.fail === 'before') { m.fail = 'none'; throw new Error('agent offline'); }
       m.turns.push(id);
@@ -204,6 +263,7 @@ function harness(fail: Manager['fail'] = 'none', opts: { dirs?: Workdirs; regist
     cli,
   });
   const manager = opts.manager ?? fakeManager(fail);
+  Object.assign(manager.api as object, { attachments: new AttachmentStore(dataDir) });
   service.attach(manager.api as never);
   return { service, threads: manager.threads, turns: manager.turns, manager, dataDir, cli };
 }
@@ -242,72 +302,299 @@ test('a directory inside LOOPX_WORKBENCH_WORKDIRS works with or without pre-gran
   await rejects(service.preview({ ...launch, cwd: join(root, 'does-not-exist'), permission: 'read_only' }), 400);
 });
 
-test('a confirmation cannot raise the permission it was previewed with', async () => {
-  const { service, threads } = harness();
+test('a confirmation cannot raise the permission it was previewed with, and read_only runs on Core managed_runtime', async () => {
+  receiver = defaultReceiver();
+  const { service, threads, turns } = harness();
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'read_only' });
+  assert.equal(preview.executionOwner, 'core_turn');
   const before = applies;
   await rejects(service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' }), 409, 'permission_mismatch');
   assert.equal(applies, before, 'nothing applied');
   assert.equal(threads.length, 0);
   const done = await service.apply({ proposalId: preview.proposalId, agent: 'codex' });
   assert.equal(service.binding(done.threadId)!.permission, 'read_only');
+  assert.equal(service.binding(done.threadId)!.managedLaunch?.confirmed, true);
+  assert.equal(receiver.codexPermission, 'read_only');
+  assert.deepEqual(turns, [], 'zero Attached local turns');
 });
 
-test('full access is a Workbench choice confirmed against the reviewed Core write grant', async () => {
-  const { service, dataDir } = harness();
-  const preview = await service.preview({ ...launch, cwd: granted, permission: 'full_access' });
+test('oversized UTF-8 or escaped launch text cannot leave an applied Goal without its request', async () => {
+  const { service, threads } = harness();
+  const draft = { ...launch, cwd: granted, permission: 'workspace_auto' };
+  const before = applies;
+  await rejects(service.preview({ ...draft, objective: '图'.repeat(22_000) }), 400);
+  const { proposalId } = await service.preview(draft);
+  await rejects(service.apply({ proposalId, text: 'x\n'.repeat(22_000) }), 400);
+  assert.equal(applies, before);
+  assert.deepEqual(threads, []);
+});
+
+test('a withdrawn workspace blocks both Goal apply and receiver creation on recovery', async () => {
+  receiver = defaultReceiver();
+  const dirs = new Workdirs([]);
+  dirs.add(granted);
+  const { service, manager, threads } = harness('none', { dirs });
+  const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+  const before = applies;
+  const remove = async () => dirs.remove(granted);
+  Object.assign(manager.api as object, { validateThreadModel: remove });
+  await rejects(service.apply({ proposalId }), 400, 'workspace_not_granted');
+  assert.equal(applies, before);
+
+  // Core committed the Goal, then local thread creation lost its workspace.
+  dirs.add(granted);
+  const { createThread } = manager.api as { createThread: unknown };
+  Object.assign(manager.api as object, {
+    validateThreadModel: async () => {},
+    createThread: async () => { dirs.remove(granted); throw new Error('workspace disconnected'); },
+  });
+  await rejects(service.apply({ proposalId }), 409, 'managed_launch_unconfirmed');
+  Object.assign(manager.api as object, { createThread });
+  await rejects(service.apply({ proposalId }), 400, 'workspace_not_granted');
+  assert.equal(threads.length, 0);
+  assert.equal(receiver.opens, 0);
+  dirs.add(granted);
+  const recovered = await service.apply({ proposalId });
+  assert.equal(recovered.delivery, undefined);
+  assert.equal(applies - before, 1);
+  assert.equal(receiver.opens, 1);
+  receiver = defaultReceiver();
+});
+
+test('a changed Codex permission never wakes a receiver or creates another Goal on retry', async () => {
+  for (const permissionDrift of ['handoff', 'readback'] as const) {
+    receiver = { ...defaultReceiver(), permissionDrift };
+    const { service } = harness();
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'read_only' });
+    const before = applies;
+    const first = await service.apply({ proposalId, agent: 'codex' });
+    const again = await service.apply({ proposalId, agent: 'codex' });
+    assert.equal(first.delivery, 'uncertain');
+    assert.equal(again.delivery, 'uncertain');
+    assert.equal(first.threadId, again.threadId);
+    assert.equal(applies - before, 1);
+    assert.equal(receiver.opens, 1);
+    assert.equal(receiver.enables, 0);
+  }
+  receiver = defaultReceiver();
+});
+
+test('full access is a Workbench choice confirmed against the reviewed Core write grant on Core managed_runtime', async () => {
+  receiver = defaultReceiver();
+  const { service, dataDir, turns } = harness();
+  const request = { ...launch, cwd: granted, permission: 'full_access' };
+  await rejects(service.preview(request), 400);
+  fullCodex = false;
+  try { await rejects(service.preview(request, 'en', true), 400); } finally { fullCodex = true; }
+  const preview = await service.preview(request, 'en', true);
+  await rejects(service.apply({ proposalId: preview.proposalId }, true), 409);
+  await rejects(service.apply({ proposalId: preview.proposalId, permission: 'full_access' }), 403);
+  assert.equal(preview.executionOwner, 'core_turn');
   const proposal = proposals.get(preview.proposalId);
   assert.equal(proposal.normalized_parameters.permission, 'workspace_write_on_confirmation');
   proposal.normalized_parameters.permission = 'read_only';
-  await rejects(service.apply({ proposalId: preview.proposalId, permission: 'full_access' }), 409);
+  await rejects(service.apply({ proposalId: preview.proposalId, permission: 'full_access' }, true), 409);
   proposal.normalized_parameters.permission = 'workspace_write_on_confirmation';
-  const result = await service.apply({ proposalId: preview.proposalId, permission: 'full_access' });
-  assert.equal(new LoopxBindings(join(dataDir, 'loopx-threads.json')).get(result.threadId)?.permission, 'full_access');
+  const result = await service.apply({ proposalId: preview.proposalId, permission: 'full_access' }, true);
+  const savedBinding = new LoopxBindings(join(dataDir, 'loopx-threads.json')).get(result.threadId);
+  assert.equal(savedBinding?.permission, 'full_access');
+  assert.equal(savedBinding?.managedLaunch?.confirmed, true);
+  assert.equal(receiver.codexPermission, 'unrestricted_explicit');
+  const retry = { proposalId: preview.proposalId, permission: 'full_access' };
+  assert.equal((await service.apply(retry, true)).delivery, undefined);
+  receiver.codexPermission = 'read_only';
+  assert.equal((await service.apply(retry, true)).delivery, 'uncertain');
+  assert.equal(receiver.opens, 1);
+  assert.equal(receiver.enables, 1);
+  assert.deepEqual(turns, []);
 });
 
-test('a launch whose first message failed sends it on retry instead of reporting success', async () => {
-  const { service, threads, turns } = harness('before');
-  const preview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
-  const before = applies;
-  await assert.rejects(service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' }));
-  const retried = await service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' });
-  assert.equal(applies, before + 1, 'the Goal is created once');
-  assert.equal(threads.length, 1);
-  assert.deepEqual(turns, [retried.threadId]);
-  assert.equal(retried.turnId, 'turn-1');
-  const again = await service.apply({ proposalId: preview.proposalId });
-  assert.equal(again.reused, true);
-  assert.equal(turns.length, 1, 'not sent twice');
-});
+const tinyPicture = { data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', name: '图.png' };
 
-test('pictures a launch carries go with its first message for an agent that reads them; for one that cannot they are stored with the conversation and named in the text, and the Goal is created all the same', async () => {
-  const pictures = [{ data: 'AAAA', mimeType: 'image/png' }];
-  const launchWithPictures = (reads: boolean) => {
-    const manager = fakeManager();
-    const stored = { images: [{ data: 'AAAA', mimeType: 'image/png', path: `/data/attachments/img-${reads ? 1 : 2}.png` }] };
-    const sent: Array<{ text: string; images: unknown }> = [];
-    Object.assign(manager.api, {
-      getThread: () => ({ agent: 'codex', model: 'm' }),
-      checkImages: async () => { if (!reads) throw new HttpError(400, 'this agent does not read images'); },
-      attachments: { save: (_id: string, images: unknown) => { assert.deepEqual(images, pictures); return stored; } },
-      startTurn: async (_id: string, input: { text: string; images: unknown }) => { sent.push(input); return { turnId: 'turn-1' }; },
-    });
-    return { ...harness('none', { manager }), sent, stored };
+async function uploadFile(service: LoopxService, stagingId = randomUUID(), name = 'sample.txt') {
+  const path = `/api/loopx/launch/uploads/${stagingId}/files`;
+  const req = Object.assign(Readable.from([Buffer.from(name)]), {
+    method: 'POST', headers: { 'x-file-name': encodeURIComponent(name) },
+  });
+  let id = '';
+  const res = {
+    setHeader: () => {}, writeHead: (s: number) => { assert.equal(s, 201); return res; },
+    end: (b: string) => { id = JSON.parse(b).id; },
   };
-  const seeing = launchWithPictures(true);
-  let preview = await seeing.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
-  const done = await seeing.service.apply({ proposalId: preview.proposalId, agent: 'codex', images: pictures });
-  assert.equal(done.threadId, 't1');
-  assert.equal(seeing.sent.length, 1);
-  assert.equal(seeing.sent[0]!.images, pictures, 'sent as pictures');
-  assert.equal(seeing.sent[0]!.text, `开始推进 Goal「${preview.title}」。先核对目标边界和现有待办，再汇报你的计划；遇到权限边界时停下来说明。`);
-  // An agent that cannot read pictures still gets its Goal: the pictures are stored with the conversation and named in the text.
-  const blind = launchWithPictures(false);
-  preview = await blind.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
-  await blind.service.apply({ proposalId: preview.proposalId, agent: 'codex', images: pictures });
-  assert.equal(blind.sent.length, 1, 'the first message goes out');
-  assert.equal(blind.sent[0]!.images.length, 0);
-  assert.ok(blind.sent[0]!.text.endsWith(imagePathNote(blind.stored.images)), 'with where the pictures are kept');
+  await service.handle(req as never, res as never, path, new URL(path, 'http://127.0.0.1'));
+  assert.ok(id);
+  return { stagingId, videos: [id] };
+}
+
+test('file notes and native image metadata count toward the limit before applying a staged launch', async () => {
+  receiver = defaultReceiver();
+  const { service, manager, store } = joinHarness();
+  try {
+    const before = applies;
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+    const stagedUploads = await uploadFile(service);
+    const text = '图'.repeat(21_300);
+    await rejects(service.apply({ proposalId, text, stagedUploads }), 400);
+    assert.equal(applies, before);
+    assert.equal(store.listThreads().length, 0);
+    manager.checkImages = async () => {};
+    await rejects(service.apply({ proposalId, text, images: [tinyPicture] }), 400);
+    assert.equal(applies, before);
+    assert.equal(store.listThreads().length, 0);
+    const done = await service.apply({ proposalId, text: 'Read this', stagedUploads });
+    assert.equal(done.delivery, undefined);
+    const file = manager.attachments.find(done.threadId, stagedUploads.videos[0]!);
+    assert.equal(readFileSync(file!.path, 'utf8'), 'sample.txt');
+    assert.ok(lastSessionCreateBody.initial_input.text.includes(file!.path));
+    assert.equal(applies - before, 1);
+    assert.equal(receiver.opens, 1);
+  } finally { store.close(); }
+});
+
+test('restarting retires abandoned staging without touching adopted files or linked directories', async () => {
+  const { service, dataDir } = harness();
+  const { stagingId, videos: [id] } = await uploadFile(service);
+  const root = join(dataDir, 'loopx-launch', 'attachments');
+  const staged = join(root, stagingId, id!, 'sample.txt');
+  const adopted = join(dataDir, 'attachments', stagingId);
+  mkdirSync(adopted, { recursive: true });
+  writeFileSync(join(adopted, 'keep.txt'), 'keep');
+  const linked = join(root, randomUUID());
+  symlinkSync(adopted, linked, 'dir');
+  mkdirSync(join(root, 'unknown'));
+  assert.ok(existsSync(staged));
+  AttachmentStore.retireAbandonedLaunches(dataDir);
+  assert.ok(!existsSync(join(root, stagingId)));
+  assert.ok(existsSync(join(root, 'unknown')));
+  assert.equal(readFileSync(join(linked, 'keep.txt'), 'utf8'), 'keep');
+  renameSync(root, root + '-old');
+  symlinkSync(join(dataDir, 'attachments'), root, 'dir');
+  AttachmentStore.retireAbandonedLaunches(dataDir);
+  assert.equal(readFileSync(join(adopted, 'keep.txt'), 'utf8'), 'keep');
+});
+
+test('an interrupted image capability check keeps the staged file and retry creates one thread', async () => {
+  receiver = defaultReceiver();
+  const { service, manager, store, dataDir } = joinHarness();
+  try {
+    const before = applies;
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+    const stagedUploads = await uploadFile(service);
+    const sibling = await uploadFile(service, stagedUploads.stagingId, 'other.txt');
+    const input = { proposalId, images: [tinyPicture], stagedUploads };
+    manager.checkImages = async () => { throw new Error('catalog offline'); };
+    await assert.rejects(service.apply(input), /catalog offline/);
+    assert.equal(store.listThreads().length, 0);
+    assert.equal(applies, before);
+    assert.deepEqual(readdirSync(join(dataDir, 'attachments')), [], 'no abandoned copies');
+    manager.checkImages = async () => {};
+    const done = await service.apply(input);
+    assert.equal((await service.apply(input)).threadId, done.threadId);
+    assert.equal(applies - before, 1);
+    assert.equal(receiver.opens, 1);
+    assert.equal(manager.attachments.find(done.threadId, sibling.videos[0]!), null);
+    assert.ok(existsSync(join(dataDir, 'loopx-launch', 'attachments', sibling.stagingId, sibling.videos[0]!, 'other.txt')));
+    assert.deepEqual(store.listThreads().map(t => t.id), [done.threadId]);
+    assert.equal(lastSessionCreateBody.initial_input.attachments[0].name, tinyPicture.name);
+    assert.match(lastSessionCreateBody.initial_input.text, /sample\.txt/);
+  } finally { store.close(); }
+});
+
+test('lost storage acknowledgement cannot create another launch thread or wake a receiver', async () => {
+  receiver = defaultReceiver();
+  const { service, store } = joinHarness();
+  try {
+    const before = applies;
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+    const create = store.createThread.bind(store);
+    store.createThread = record => { create(record); throw new Error('store acknowledgement lost'); };
+    for (let i = 0; i < 2; i++) await rejects(service.apply({ proposalId }), 409, 'managed_launch_unconfirmed');
+    assert.equal(store.listThreads().length, 1);
+    assert.equal(applies - before, 1);
+    assert.equal(receiver.opens, 0);
+  } finally { store.close(); }
+});
+
+test('staging cannot consume an existing conversation on retry, even with a different UUID case', async () => {
+  receiver = defaultReceiver();
+  const { service, manager, store } = joinHarness();
+  try {
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+    const done = await service.apply({ proposalId });
+    const file = await manager.attachments.saveFile(done.threadId, Readable.from([Buffer.from('keep')]), 'keep.txt');
+    const stagedUploads = { stagingId: done.threadId.toUpperCase(), videos: [file.id] };
+    await service.apply({ proposalId, stagedUploads });
+    assert.ok(manager.attachments.find(done.threadId, file.id));
+  } finally { store.close(); }
+});
+
+test('launch delivers images natively as initial_input.attachments for vision models, falls back to disk for non-vision/overflow, and adopts staged videos/files', async () => {
+  // 1x1 valid PNG
+  const pngBase64 = tinyPicture.data;
+  const fivePictures = Array.from({ length: 5 }, (_, i) => ({ data: pngBase64, mimeType: 'image/png', name: `mock-${i + 1}.png` }));
+
+  // 1. Vision model: first 4 images travel natively in initial_input.attachments; 5th image overflows to disk + imagePathNote.
+  receiver = defaultReceiver();
+  const seeingManager = fakeManager();
+  Object.assign(seeingManager.api, { checkImages: async () => {} });
+  const seeing = harness('none', { manager: seeingManager });
+  const p1 = await seeing.service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+  const d1 = await seeing.service.apply({ proposalId: p1.proposalId, agent: 'codex', images: fivePictures });
+  assert.equal(lastSessionCreateBody?.initial_input?.attachments?.length, 4);
+  assert.equal(lastSessionCreateBody.initial_input.attachments[0].data_url, `data:image/png;base64,${pngBase64}`);
+  assert.match(lastSessionCreateBody.initial_input.text, /Ship it/);
+  assert.match(lastSessionCreateBody.initial_input.text, /\.png/, '5th overflow image path noted in initial_input.text');
+  assert.deepEqual(seeing.turns, []);
+  assert.equal(seeing.service.binding(d1.threadId)?.managedLaunch?.confirmed, true);
+
+  // 2. Non-vision model: images are saved to AttachmentStore and noted in initial_input.text without native attachments.
+  receiver = defaultReceiver();
+  const blindManager = fakeManager();
+  Object.assign(blindManager.api, { checkImages: async () => { throw new HttpError(400, 'no vision'); } });
+  const blind = harness('none', { manager: blindManager });
+  const p2 = await blind.service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+  await blind.service.apply({ proposalId: p2.proposalId, agent: 'codex', images: [fivePictures[0]!] });
+  assert.equal(lastSessionCreateBody?.initial_input?.attachments, undefined);
+  assert.match(lastSessionCreateBody.initial_input.text, /\.png/);
+
+  // 3. Staged video upload via POST /api/loopx/launch/uploads/:stagingId/videos adopts files into threadId and cleans staging.
+  receiver = defaultReceiver();
+  const stagingId = randomUUID();
+  let uploadStatus = 0;
+  let uploadPayload: any = null;
+  const mp4Header = Buffer.from([
+    0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
+  ]);
+  const req = Object.assign(Readable.from([mp4Header]), {
+    method: 'POST',
+    headers: { 'content-type': 'video/mp4', 'x-file-name': encodeURIComponent('walkthrough.mp4') },
+  });
+  const res = {
+    writeHead: (s: number) => { uploadStatus = s; return res; },
+    setHeader: () => {},
+    end: (b: string) => { uploadPayload = JSON.parse(b); },
+  };
+  const handled = await seeing.service.handle(
+    req as never,
+    res as never,
+    `/api/loopx/launch/uploads/${stagingId}/videos`,
+    new URL(`http://127.0.0.1/api/loopx/launch/uploads/${stagingId}/videos`),
+  );
+  assert.equal(handled, true);
+  assert.equal(uploadStatus, 201);
+  assert.ok(typeof uploadPayload?.id === 'string' && uploadPayload.id.length > 0);
+  const stagingDir = join(seeing.dataDir, 'loopx-launch', 'attachments', stagingId);
+  assert.equal(existsSync(stagingDir), true);
+
+  const p3 = await seeing.service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+  const d3 = await seeing.service.apply({
+    proposalId: p3.proposalId,
+    agent: 'codex',
+    stagedUploads: { stagingId, videos: [uploadPayload.id] },
+  });
+  assert.equal(existsSync(stagingDir), false, 'staging directory removed after adoption');
+  assert.equal(existsSync(join(seeing.dataDir, 'attachments', d3.threadId)), true, 'adopted into managed thread directory');
+  assert.match(lastSessionCreateBody?.initial_input?.text ?? '', /walkthrough\.mp4/);
 });
 
 test('one join intent survives overlapping attempts, lost responses and restart', async () => {
@@ -470,7 +757,7 @@ function joinHarness(dirs = new Workdirs([root])) {
   const manager = new ThreadManager(store, new Map([['codex', adapter]]), dirs, new AttachmentStore(dataDir));
   manager.loopx = service;
   service.attach(manager);
-  return { service, cli, adapter, manager, store };
+  return { service, cli, adapter, manager, store, dataDir };
 }
 
 test('a newer registry stop blocks both a new join and replay of its receipt', async () => {
@@ -782,7 +1069,8 @@ test('Controller profile checks use the bound Goal without granting execution or
   assert.deepEqual(automatic.turns, []);
 });
 
-test('two confirmations of one proposal at once open one thread and send one first message', async () => {
+test('two confirmations of one proposal at once open one thread and one Core managed_runtime session', async () => {
+  receiver = defaultReceiver();
   const { service, threads, turns } = harness();
   const preview = await service.preview({ ...launch, cwd: granted, permission: 'read_only' });
   const before = applies;
@@ -792,76 +1080,35 @@ test('two confirmations of one proposal at once open one thread and send one fir
   ]);
   assert.equal(a.threadId, b.threadId);
   assert.equal(threads.length, 1);
-  assert.equal(turns.length, 1);
+  assert.equal(receiver.opens, 1);
+  assert.equal(turns.length, 0);
   assert.equal(applies, before + 1);
 });
 
-test('after a restart, a first message that already went out is not sent again', async () => {
-  const first = harness('after');
-  const preview = await first.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
-  await assert.rejects(first.service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'read_only' }));
-  const [thread] = first.threads;
-  first.manager.events.get(thread!.id)!.push(...phases('turn-1', 'session_start', 'session_ready', 'prompt_sent'), { type: 'message.delta', turnId: 'turn-1' }, interrupted('turn-1'));
-  const again = harness('none', { dataDir: first.dataDir, manager: first.manager });
-  const done = await again.service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'read_only' });
-  assert.equal(done.turnId, 'turn-1');
-  assert.equal(first.turns.length, 1);
-  assert.equal(again.service.binding(done.threadId)!.firstMessage, undefined);
-});
+test('a paused Loop stays paused and only the owner can select a Codex subscription slot', async () => {
+  receiver = defaultReceiver();
+  const { service, turns } = harness();
+  const pausedPreview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', continueGoal: false });
+  assert.equal(pausedPreview.continueGoal, false);
+  await rejects(service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto' }), 409, 'launch_owner_mismatch');
+  const paused = await service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto', continueGoal: false });
+  const retry = await service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto' });
+  assert.equal(retry.threadId, paused.threadId);
+  assert.equal(retry.reused, true);
+  assert.ok('delivery' in retry && retry.delivery === 'uncertain');
+  assert.equal(receiver.opens, 1);
+  assert.equal(receiver.enables, 0, 'a paused Loop does not enable automatic continuation');
+  assert.deepEqual(turns, []);
 
-test('a restart while the agent session was still starting leaves the first message unsent, and confirming again sends it', async () => {
-  const first = harness();
-  const preview = await first.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
-  const done = await first.service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'read_only' });
-  // What runTurn leaves when the daemon stops inside ensureSession, once the restart has ended the turn.
-  first.manager.events.get(done.threadId)!.push(...phases(done.turnId!, 'session_start'), interrupted(done.turnId!));
-  const again = harness('none', { dataDir: first.dataDir, manager: first.manager });
-  const retried = await again.service.apply({ proposalId: preview.proposalId });
-  assert.equal(retried.turnId, 'turn-2');
-  assert.deepEqual(first.turns, [done.threadId, done.threadId]);
-  assert.notEqual(again.service.binding(done.threadId)!.firstMessage, undefined, 'kept until the new turn is seen to be delivered');
-  // The new turn is still starting: confirming again neither resends nor forgets it.
-  first.manager.events.get(done.threadId)!.push(...phases('turn-2', 'session_start', 'session_ready'));
-  assert.equal((await again.service.apply({ proposalId: preview.proposalId })).turnId, 'turn-2');
-  assert.equal(first.turns.length, 2);
-  assert.notEqual(again.service.binding(done.threadId)!.firstMessage, undefined);
-  // Handed over but not answered yet: still in flight, still kept.
-  first.manager.events.get(done.threadId)!.push(...phases('turn-2', 'prompt_sent'));
-  assert.equal((await again.service.apply({ proposalId: preview.proposalId })).turnId, 'turn-2');
-  assert.notEqual(again.service.binding(done.threadId)!.firstMessage, undefined);
-  first.manager.events.get(done.threadId)!.push({ type: 'turn.done', turnId: 'turn-2', data: { stopReason: 'end_turn' } });
-  assert.equal((await again.service.apply({ proposalId: preview.proposalId })).turnId, 'turn-2');
-  assert.equal(first.turns.length, 2, 'not sent a third time');
-  assert.equal(again.service.binding(done.threadId)!.firstMessage, undefined);
-});
-
-test('a first turn the agent had begun answering, or that ended normally, is not sent again after a restart', async () => {
-  for (const reached of [[{ type: 'message.delta', turnId: 'turn-1' }, interrupted('turn-1')],
-    [...phases('turn-1', 'prompt_sent'), { type: 'turn.done', turnId: 'turn-1', data: { stopReason: 'end_turn' } }]]) {
-    const first = harness();
-    const preview = await first.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
-    const done = await first.service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'read_only' });
-    first.manager.events.get(done.threadId)!.push(...reached);
-    const again = harness('none', { dataDir: first.dataDir, manager: first.manager });
-    const retried = await again.service.apply({ proposalId: preview.proposalId });
-    assert.equal(retried.turnId, 'turn-1');
-    assert.equal(first.turns.length, 1);
-    assert.equal(again.service.binding(done.threadId)!.firstMessage, undefined);
-  }
-});
-
-test('a restart between prompt_sent and any answer leaves the first message uncertain: kept, not resent, and said so', async () => {
-  const first = harness();
-  const preview = await first.service.preview({ ...launch, cwd: granted, permission: 'read_only' });
-  const done = await first.service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'read_only' });
-  // runTurn wrote prompt_sent, then the daemon stopped before session.prompt said anything.
-  first.manager.events.get(done.threadId)!.push(...phases(done.turnId!, 'session_start', 'session_ready', 'prompt_sent'), interrupted(done.turnId!));
-  const again = harness('none', { dataDir: first.dataDir, manager: first.manager });
-  const retried = await again.service.apply({ proposalId: preview.proposalId });
-  assert.equal(retried.turnId, 'turn-1');
-  assert.equal(retried.delivery, 'uncertain');
-  assert.equal(first.turns.length, 1, 'not sent a second time');
-  assert.notEqual(again.service.binding(done.threadId)!.firstMessage, undefined, 'the text is kept');
+  // Codex subscriptionSlot requires owner=true and forwards subscription_slot to Core POST /api/chat/sessions.
+  receiver = defaultReceiver();
+  await rejects(service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', subscriptionSlot: 'team-pro' }, undefined, false), 403);
+  const slotPreview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', subscriptionSlot: 'team-pro' }, undefined, true);
+  assert.equal(slotPreview.subscriptionSlot, 'team-pro');
+  await rejects(service.apply({ proposalId: slotPreview.proposalId, subscriptionSlot: 'team-pro' }, false), 403);
+  await service.apply({ proposalId: slotPreview.proposalId, subscriptionSlot: 'team-pro' }, true);
+  assert.equal(lastSessionCreateBody?.subscription_slot, 'team-pro');
+  assert.deepEqual(lastSessionCreateBody?.if_no_managed_session, { goal_instance_id: 'v1' });
 });
 
 test('the granted directories and allowed workdirs carry where they are here, so a Goal can be pointed at one', async () => {
@@ -887,18 +1134,15 @@ test('capabilities say whose writing a sandbox holds to the workspace, and writi
   assert.deepEqual([write('claude').sandboxed, write('claude').isDefault], [false, true], 'claude writes on instruction alone, and says so');
 });
 
-test('a long multiline prompt passes Core bounded-text validation while keeping the full verbatim prompt in the first turn', async () => {
-  const manager = fakeManager();
-  const sent: Array<{ text: string; images: unknown }> = [];
-  Object.assign(manager.api, {
-    startTurn: async (_id: string, input: { text: string; images: unknown }) => { sent.push(input); return { turnId: 'turn-1' }; },
-  });
-  const { service } = harness('none', { manager });
+test('a long multiline prompt passes Core bounded-text validation while persisting the full verbatim prompt in initial_input.text', async () => {
+  receiver = defaultReceiver();
+  const { service, turns } = harness();
   const tailMarker = '【末尾关键验收条款：所有 1500 字必须完整送达主对话，绝不截断】';
   const longPrompt = `${'第一段：梳理移动端新建 loop 表单与核心校验对齐🚀\r\n\t第二段：核对控制字符\u0007清洗与错误提示。\n'.repeat(30)}${tailMarker}`;
   assert.ok(longPrompt.length > 1500);
 
   const preview = await service.preview({ agent: 'codex', cwd: granted, permission: 'workspace_auto', objective: longPrompt }, 'zh-CN');
+  assert.equal(preview.executionOwner, 'core_turn');
   assert.ok(preview.title.length <= 80);
   const storedProposal = proposals.get(preview.proposalId);
   assert.ok(storedProposal.normalized_parameters.initial_todos[0].length <= 400);
@@ -906,22 +1150,21 @@ test('a long multiline prompt passes Core bounded-text validation while keeping 
   assert.ok(storedProposal.normalized_parameters.title.length <= 200);
 
   await service.apply({ proposalId: preview.proposalId, agent: 'codex', permission: 'workspace_auto' });
-  assert.equal(sent.length, 1);
-  assert.ok(sent[0]!.text.startsWith(`开始推进 Goal「${preview.title}」。`), 'keeps Goal framing');
-  assert.ok(sent[0]!.text.includes(longPrompt.trim()), 'full multiline prompt must arrive verbatim in the first turn');
-  assert.ok(sent[0]!.text.endsWith(tailMarker), 'tail of long prompt must not be lost');
+  assert.equal(lastSessionCreateBody?.initial_input?.text, longPrompt.trim(), 'full multiline prompt must arrive verbatim in initial_input.text');
+  assert.ok(lastSessionCreateBody.initial_input.text.endsWith(tailMarker), 'tail of long prompt must not be lost');
+  assert.deepEqual(turns, []);
 
-  // Explicit apply text also stays completely intact without truncation.
+  // Explicit apply text also arrives verbatim in initial_input.text without truncation.
+  receiver = defaultReceiver();
   const previewExplicit = await service.preview({ agent: 'codex', cwd: granted, permission: 'workspace_auto', objective: longPrompt }, 'zh-CN');
   const explicitText = `自定义首轮长指令：\n${longPrompt}`;
   await service.apply({ proposalId: previewExplicit.proposalId, agent: 'codex', permission: 'workspace_auto', text: explicitText });
-  assert.equal(sent.length, 2);
-  assert.equal(sent[1]!.text, explicitText.trim());
+  assert.equal(lastSessionCreateBody?.initial_input?.text, explicitText.trim());
 
   await rejects(service.preview({ agent: 'codex', cwd: granted, permission: 'read_only', objective: '\u0007\u0000\r\n\t' }), 400);
 });
 
-test('pi and opencode adapters support workspace_auto Goal launch while rejecting read_only fail-closed', async () => {
+test('pi and opencode adapters support workspace_auto Goal launch on Core managed_runtime while rejecting read_only fail-closed', async () => {
   const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-pi-')), 'registry.json');
   writeFileSync(registry, JSON.stringify({ goals: [{ id: 'g-pi', repo: granted }] }));
   const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
@@ -936,24 +1179,30 @@ test('pi and opencode adapters support workspace_auto Goal launch while rejectin
     cli: { command: [process.execPath, fake], registry },
   });
   const manager = fakeManager('none', 'pi');
+  Object.assign(manager.api as object, { attachments: new AttachmentStore(dataDir) });
   service.attach(manager.api as never);
 
-  const caps = service.capabilities();
+  const caps = service.capabilities(true);
   for (const agentId of ['pi', 'opencode']) {
+    mode = 'confirmed';
+    receiver = defaultReceiver();
     const row = caps.find((entry) => entry.agent === agentId);
     assert.ok(row, `expected ${agentId} in Goal capabilities`);
+    assert.equal(row.reviewedLaunch?.executorId, agentId);
     assert.equal(row.permissions.find((p) => p.id === 'workspace_auto')?.available, true);
     assert.equal(row.permissions.find((p) => p.id === 'read_only')?.available, false);
-    await rejects(service.preview({ agent: agentId, cwd: granted, permission: 'read_only', objective: 'Check read-only rejection' }), 400);
-    const preview = await service.preview({ agent: agentId, cwd: granted, permission: 'workspace_auto', objective: `Run public benchmark on ${agentId}` });
+    await rejects(service.preview({ agent: agentId, cwd: granted, permission: 'read_only', objective: 'Check read-only rejection', unrestrictedExecutor: agentId }, undefined, true), 400);
+    const preview = await service.preview({ agent: agentId, cwd: granted, permission: 'workspace_auto', objective: `Run public benchmark on ${agentId}`, unrestrictedExecutor: agentId }, undefined, true);
     assert.equal(preview.workspace, granted);
+    assert.equal(preview.executionOwner, 'core_turn');
     assert.equal(proposals.get(preview.proposalId)?.normalized_parameters?.agent_id, agentId);
-    const applied = await service.apply({ proposalId: preview.proposalId, agent: agentId, permission: 'workspace_auto' });
-    assert.equal(applied.adapter, agentId);
+    const applied = await service.apply({ proposalId: preview.proposalId, agent: agentId, permission: 'workspace_auto', unrestrictedExecutor: agentId }, true);
+    assert.equal(service.binding(applied.threadId)?.goalAgentId, agentId);
+    assert.equal(service.binding(applied.threadId)?.managedLaunch?.confirmed, true);
   }
 });
 
-test('the reviewed Core launcher opens one receiver and never runs a competing local Turn, including after a pause', async () => {
+test('the Core launcher opens one receiver and never runs a competing local Turn, including after a pause', async () => {
   for (const scenario of ['normal', 'lost', 'wrongInstance', 'earlyPause', 'partialSuccess', 'partialConflict']) {
     receiver = { earlyPause: scenario === 'earlyPause', opens: 0, enables: 0, enabled: false, lost: scenario === 'lost', wrongInstance: scenario === 'wrongInstance',
       truncated: scenario === 'partialSuccess' ? 200 : scenario === 'partialConflict' ? 409 : 0 };
@@ -961,10 +1210,8 @@ test('the reviewed Core launcher opens one receiver and never runs a competing l
     const request = { ...launch, cwd: granted, permission: 'workspace_auto', executionOwner: 'core_turn' };
     const { proposalId } = await service.preview(request);
     const input = { proposalId, executionOwner: 'core_turn', model: 'large', effort: 'high' };
-    await rejects(service.apply({ proposalId }), 409);
-    for (const change of [{ continueGoal: false }, { images: [{}] }, { text: 'other' }]) {
-      await rejects(service.apply({ ...input, ...change }), 400);
-    }
+    await rejects(service.apply({ proposalId, executionOwner: 'local' as never }), 400);
+    await rejects(service.apply({ ...input, continueGoal: false }), 409);
     const [opened, replay] = await Promise.all([service.apply(input), service.apply(input)]);
     assert.equal(threads.length, 1);
     assert.equal(opened.threadId, replay.threadId);
@@ -982,7 +1229,7 @@ test('the reviewed Core launcher opens one receiver and never runs a competing l
     const restart = harness('none', { manager, dataDir });
     const afterRestart = await restart.service.apply(input);
     assert.equal(afterRestart.threadId, opened.threadId);
-    assert.equal('delivery' in afterRestart && afterRestart.delivery === 'uncertain', uncertain, scenario);
+    assert.equal('delivery' in afterRestart && afterRestart.delivery === 'uncertain', true, scenario);
     assert.equal(restart.service.handoffLocked(opened.threadId), true);
     assert.equal(receiver.enabled, false);
     assert.equal(receiver.opens, 1);
@@ -991,10 +1238,14 @@ test('the reviewed Core launcher opens one receiver and never runs a competing l
   }
 });
 
-test('Core launch cannot replace a different account, permission, or longer initial message', async () => {
+test('Core launch rejects named accounts, non-core_turn executionOwner, and prompts over 64KB while allowing all 3 Codex permissions and >1000-char prompts', async () => {
   const { service } = harness();
-  for (const change of [{ agent: 'codex-custom' }, { permission: 'read_only' }, { permission: 'full_access' }, { objective: 'a'.repeat(1001) }]) {
+  for (const change of [{ agent: 'codex-custom' }, { executionOwner: 'workbench' }, { objective: 'a'.repeat(64001) }]) {
     await rejects(service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', executionOwner: 'core_turn', ...change }), 400);
+  }
+  for (const permission of ['read_only', 'workspace_auto', 'full_access'] as const) {
+    const p = await service.preview({ ...launch, cwd: granted, permission, objective: 'a'.repeat(1500) }, undefined, true);
+    assert.equal(p.executionOwner, 'core_turn');
   }
 });
 
@@ -1035,7 +1286,7 @@ test('only the owner can confirm a reviewed initial managed executor, without a 
   assert.ok(!service.capabilities(false).some(a => a.reviewedLaunch));
   await rejects(service.preview(request), 403);
   for (const patch of [{ unrestrictedExecutor: undefined }, { agent: 'agy-other' }, { permission: 'read_only' },
-    { unrestrictedExecutor: 'codex' }, { executionOwner: undefined }]) {
+    { unrestrictedExecutor: 'codex' }, { executionOwner: 'local' }]) {
     await rejects(service.preview({ ...request, ...patch }, undefined, true), 400);
   }
   const before = applies;
@@ -1182,12 +1433,13 @@ test('pi and opencode default accounts support reviewed managed launch while nam
   }
 });
 
-test('reviewed OAR executors allow full_access auto-continue while codex, read_only, non-owner and consent mismatches stay rejected', async () => {
-  for (const [agent, goalAgentId] of [['agy', 'agy-cli'], ['pi', 'pi'], ['opencode', 'opencode']] as const) {
+test('reviewed OAR executors (agy, claude, pi, opencode) allow full_access auto-continue while forged consent, read_only, and non-owner stay rejected', async () => {
+  for (const [agent, goalAgentId] of [['agy', 'agy-cli'], ['claude', 'claude-code'], ['pi', 'pi'], ['opencode', 'opencode']] as const) {
     mode = 'confirmed';
-    receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false };
+    receiver = defaultReceiver();
     const dataDir = mkdtempSync(join(tmpdir(), `loopx-full-access-${agent}-`));
     const manager = fakeManager();
+    Object.assign(manager.api as object, { attachments: new AttachmentStore(dataDir) });
     const registry = join(mkdtempSync(join(tmpdir(), 'loopx-reg-')), 'registry.json');
     writeFileSync(registry, JSON.stringify({ goals: [] }));
     const makeService = () => {
@@ -1210,24 +1462,19 @@ test('reviewed OAR executors allow full_access auto-continue while codex, read_o
       agent, cwd: granted, permission: 'full_access', objective: `Run ${agent} with full access`,
       executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId, model: 'gemini',
     };
-    // Security guards still fail closed for non-owner, missing consent, named account, read_only, and oversized objective.
+    // Security guards still fail closed for non-owner, missing consent, named account, read_only, and >64KB objective.
     await rejects(service.preview(request), 403);
     for (const patch of [
       { unrestrictedExecutor: undefined },
       { unrestrictedExecutor: 'codex' },
       { agent: `${agent}-other` },
       { permission: 'read_only' },
-      { objective: 'a'.repeat(1001) },
+      { objective: 'a'.repeat(64001) },
     ]) {
       await rejects(service.preview({ ...request, ...patch }, undefined, true), 400);
     }
-    // Critical invariant: codex and unsupported agents must NEVER allow full_access managed launch,
-    // even for owner or with a forged unrestrictedExecutor ID.
+    // Forged unrestrictedExecutor on sandboxed Codex must still be rejected for both owner and non-owner.
     for (const isOwner of [false, true]) {
-      await rejects(service.preview({
-        agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex task',
-        executionOwner: 'core_turn',
-      }, undefined, isOwner), 400);
       await rejects(service.preview({
         agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex forged',
         executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId,
@@ -1235,14 +1482,6 @@ test('reviewed OAR executors allow full_access auto-continue while codex, read_o
       await rejects(service.preview({
         agent: 'codex', cwd: granted, permission: 'full_access', objective: 'Codex same-id forged',
         executionOwner: 'core_turn', unrestrictedExecutor: 'codex',
-      }, undefined, isOwner), 400);
-      await rejects(service.preview({
-        agent: 'claude', cwd: granted, permission: 'full_access', objective: 'Claude forged',
-        executionOwner: 'core_turn', unrestrictedExecutor: goalAgentId,
-      }, undefined, isOwner), 400);
-      await rejects(service.preview({
-        agent: 'claude', cwd: granted, permission: 'full_access', objective: 'Claude same-id forged',
-        executionOwner: 'core_turn', unrestrictedExecutor: 'claude-code',
       }, undefined, isOwner), 400);
     }
     // Wrong OAR executor/agent pairing is rejected with launch_owner_mismatch.

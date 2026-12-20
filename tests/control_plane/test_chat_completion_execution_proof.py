@@ -9,8 +9,8 @@ import sys
 import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 from loopx.control_plane.todos import provider_terminal_lifecycle
 from loopx.control_plane.work_items.task_lease import acquire_task_lease, inspect_task_lease, release_task_lease
@@ -140,7 +140,7 @@ def test_expired_explicit_proof_does_not_acquire_a_new_execution(tmp_path, monke
 def test_real_chat_http_transports_original_proof(tmp_path, monkeypatch, provider, lose_response):
     from http.client import HTTPConnection
     from threading import Thread
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     registry, _runtime, _state, _todo_id, service, request = fixture(
         tmp_path, monkeypatch, provider, validation=True,

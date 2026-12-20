@@ -1,7 +1,7 @@
-"""Codex-provider preferences for new ordinary Goal conversations.
+"""Separate Codex defaults for new ordinary Goal conversations and new managed Loops.
 
 The existing machine configuration transaction owns persistence and rollback.
-These preferences neither select a worker's loop nor change an attached Session.
+Neither namespace changes existing sessions.
 Profile aliases resolve existing native homes; credentials are never copied.
 """
 from __future__ import annotations
@@ -83,3 +83,36 @@ def codex_chat_machine_configuration_namespace() -> MachineConfigurationNamespac
         documentation={"path": "docs/integrations/session-runtime-control-plane-adapter.md#projection-boundary"},
         default_configuration={"schema_version": CODEX_CHAT_DEFAULTS_SCHEMA_VERSION, **dict.fromkeys(_FIELDS)},
     )
+
+
+MANAGED_CODEX_MODES = ("read_only", "workspace_write", "unrestricted_explicit")
+_LOOP_SCHEMA = "managed_loop_defaults_v1"
+
+
+def _loop_defaults(raw: Mapping[str, Any]) -> dict[str, Any]:
+    if (set(raw) - {"all_supported_executors"} != {"schema_version", "permission_mode", "confirm_unrestricted"}
+            or type(raw.get("all_supported_executors", False)) is not bool
+            or raw["schema_version"] != _LOOP_SCHEMA or raw["permission_mode"] not in MANAGED_CODEX_MODES
+            or raw["confirm_unrestricted"] is not (raw["permission_mode"] == "unrestricted_explicit")):
+        raise ValueError("Select a supported Loop permission and confirm full access explicitly.")
+    return dict(raw)
+
+
+def managed_loop_defaults_namespace() -> MachineConfigurationNamespace:
+    return MachineConfigurationNamespace(
+        namespace="managed_loop", schema_versions=frozenset({_LOOP_SCHEMA}),
+        normalize=_loop_defaults, project_public=dict, apply_public_update=lambda _current, update: dict(update),
+        title="New Loop permissions",
+        description="New local Codex Loops, or all supported Loop executors if chosen. Full access permits network and host files. "
+                    "Existing sessions, ordinary Chat and Goal approvals remain unchanged.",
+        documentation={"path": "apps/workbench/docs/install-agent.md"},
+        default_configuration={"schema_version": _LOOP_SCHEMA, "permission_mode": "workspace_write",
+                               "confirm_unrestricted": False},
+    )
+
+
+def new_loop_permission(runtime_root: Path) -> str:
+    from ..machine_configuration.store import read_stored_machine_configuration
+    stored = read_stored_machine_configuration(runtime_root) or {}
+    value = stored.get("namespaces", {}).get("managed_loop")
+    return "workspace_write" if value is None else _loop_defaults(value)["permission_mode"]

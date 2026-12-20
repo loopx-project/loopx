@@ -868,8 +868,11 @@ test('stop only the source wakes after reading, persist the stops and refuse rea
   t.after(() => scheduler.dispose());
   const id = thread.id;
   const task = { mode: 'same', agent: 'agy', threadId: id, cron: '0 12 * * *', prompt: 'Review again' };
-  const original = await scheduler.create(task);
+  await assert.rejects(scheduler.create(task), /普通对话/);
   const other = await scheduler.create({ ...task, mode: 'new', threadId: null, cwd: thread.cwd });
+  // Simulate an older daemon's binding. It cannot be created through the current API.
+  const original = { ...store.getSchedule(other.id)!, id: 'old-loop-schedule', mode: 'same' as const, threadId: id };
+  store.createSchedule(original);
   const watch = { origin: 'user', agent: 'agy', nextCheckAt: '2099-01-01T00:00:00Z' };
   store.saveHubSetting('handover.resumes', { [id]: watch, sibling: watch });
   manager.autoHandover.setOverride(id, true);
@@ -882,16 +885,15 @@ test('stop only the source wakes after reading, persist the stops and refuse rea
   assert.equal(manager.autoHandover.view(id).enabled, true);
   facts.read = true;
   assert.equal((await call(input)).handoff.phase, 'completed');
-  assert.equal(store.getSchedule(original.id)?.enabled, false);
-  assert.equal(store.getSchedule(original.id)?.threadId, id);
+  assert.ok(!store.getSchedule(original.id));
   assert.equal(store.getSchedule(other.id)?.enabled, true);
   assert.equal(manager.quotaResume.view(id), null);
   assert.ok(manager.quotaResume.view('sibling'));
   assert.equal(manager.autoHandover.view(id).override, false);
   assert.throws(() => manager.autoHandover.setOverride(id, null), /handoff/);
   await assert.rejects(scheduler.create(task), /handoff/);
-  await assert.rejects(scheduler.update(original.id, { enabled: true }), /handoff/);
-  assert.equal((await scheduler.update(original.id, { mode: 'new', enabled: true })).threadId, null);
+  await assert.rejects(scheduler.update(other.id, { mode: 'same', threadId: id, enabled: true }), /handoff/);
+  assert.equal(store.getSchedule(other.id)?.threadId, null);
 });
 
 test('a nominally successful unbind with surviving wake-ups stays fenced and retries on the same reader', async t => {

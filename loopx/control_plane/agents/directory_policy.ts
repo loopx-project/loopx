@@ -5,6 +5,7 @@
 
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {isProfileAction, nativeProfilePreference} from "../todos/profile_ranking.ts";
 
 export const PEER_AGENT_DIRECTORY_SCHEMA_VERSION = "peer_agent_directory_v0";
 export const PEER_AGENT_DIRECTORY_SCOPE = "goal_registered_agents";
@@ -311,9 +312,54 @@ export function buildPeerAgentDirectoryPacket(params: JsonObject): JsonObject {
   return packet;
 }
 
+/** A registry-only explanation of hypothetical work. No live Todo, lease,
+ * actor authentication or configuration grant is inferred from a name. */
+function explainRouting(params: JsonObject): JsonObject {
+  const agent = nonEmptyStr(params.caller);
+  const goal = nonEmptyStr(params.resolved_goal);
+  const action = nonEmptyStr(params.action_kind);
+  if (!agent || !goal || params.registered !== true || !action || !isProfileAction(action)) {
+    throw new EffectRuntimeRequestError("routing requires a registered peer and one action kind");
+  }
+  const profile = params.profile === null ? null : asRecord(params.profile);
+  if (profile && profile.agent_id !== agent) {
+    throw new EffectRuntimeRequestError("routing profile does not match registered peer");
+  }
+  const classOnly = profile ? {default_task_classes: profile.default_task_classes ?? []} : null;
+  function rank(task_class: string) {
+    const item = {action_kind: action, task_class};
+    return {...nativeProfilePreference(item, profile),
+      rank_without_action_preferences: nativeProfilePreference(item, classOnly).rank};
+  }
+  return {
+    ok: true, schema_version: "agent_routing_guidance_v0", goal_id: goal, agent_id: agent,
+    action_kind: action, profile_considered: profile !== null, within_claim_bucket_only: true,
+    ranking: {advancement_task: rank("advancement_task"), continuous_monitor: rank("continuous_monitor")},
+    authority: {authenticates_caller: false, writes: false, scheduler: false, grants: []},
+    guidance: {
+      selection: "Within the same claim bucket, 0 prefers, 1 is neutral and 2 deprioritizes. " +
+        "The comparison keeps class defaults. Eligibility and obligations still apply.",
+      method: "Change your method in Vision/path_delta within existing commitments. Keep the bound Turn and its settlement.",
+      preferences: "Propose a preferred_action_kinds or avoid_action_kinds diff to the registry owner. " +
+        "Check configure-goal --help before previewing. --agent-profile-json replaces the whole profile. " +
+        "A registered ID or task lease grants no configuration write.",
+      transfer: params.has_peers === true
+        ? "Start with handoff inspect. Confirm receiver acceptance, artifact, checks and return path before handoff prepare. " +
+          "For leased work stop the old executor and verify authorized task-lease transfer --transfer-claim. " +
+          "The receiver inspects and runs handoff adopt with current proof. Verify ownership before resuming."
+        : "No other registered peer in this Goal. Retain the work until a receiver accepts and ownership is verified.",
+      acceptance: "For a user correction to acceptance, preserve cumulative requirements with authorized goal-acceptance refine.",
+      objective: "Only direct user changes to shared purpose or lasting duties call for goal-acceptance prepare-objective. " +
+        "Only the owner may apply it. Each peer reviews its own work before adopt-objective.",
+    },
+  };
+}
+
 export function evaluateAgentDirectoryPolicy(params: JsonObject): JsonObject {
   const operation = typeof params.operation === "string" ? params.operation : "";
   switch (operation) {
+    case "routing":
+      return {result: explainRouting(params)};
     case "projected_execution_facts":
       return {result: projectedExecutionFacts(params.projection)};
     case "build_packet":

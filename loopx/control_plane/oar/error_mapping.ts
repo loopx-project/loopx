@@ -9,7 +9,7 @@
  * `ModelConfirmationError`).
  */
 import { failureAdvice, type FailureAdvice } from "@botiverse/oar/observe";
-import type { FailureClass, TurnOutcome } from "@botiverse/oar";
+import { ResumeCwdError, type FailureClass, type TurnOutcome } from "@botiverse/oar";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 
@@ -148,10 +148,20 @@ export function normalizeOarError(error: unknown): EffectRuntimeRequestError {
           : "oar_session_unavailable",
     );
   }
-  if (name === "ResumeCwdError") {
+  if (
+    error instanceof ResumeCwdError
+    || name === "ResumeCwdError"
+    || (name === "UnsupportedOptionError" && record.option === "cwd" && typeof record.reason === "string")
+  ) {
+    const reason = typeof record.reason === "string" ? record.reason : "other_cwd";
+    const code = reason === "not_listed"
+      ? "oar_resume_cwd_unlisted"
+      : reason === "listing_unavailable" || reason === "cwd_unreported"
+        ? "oar_resume_cwd_unverified"
+        : "oar_resume_cwd_mismatch";
     return new EffectRuntimeRequestError(
       err.message || "OAR resume cwd does not match saved session",
-      "oar_resume_cwd_mismatch",
+      code,
     );
   }
   if (name === "UnsupportedOptionError") {

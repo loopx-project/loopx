@@ -407,6 +407,7 @@ def resolve_turn_execution_wiring(
             or uses_effect_bound_start_identity(
                 args.host, getattr(args, "host_adapter_request_schema", None),
                 getattr(args, "validation_command_json", None),
+                native_in_process=native_host_runner is not None,
             )
         ) else {}),
     )

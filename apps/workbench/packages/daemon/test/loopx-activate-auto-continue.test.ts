@@ -29,6 +29,7 @@ interface CoreState {
   listGoalInstanceId: string | null;
   registeredAgents: string[];
   existingSessions: boolean;
+  codexMode?: string;
   codexAvailable: boolean;
   oarAvailable: boolean;
   oarGuardLaunch: boolean;
@@ -47,7 +48,7 @@ const defaultCoreState = (): CoreState => ({
   activationState: 'active',
   goalInstanceId: 'inst-1',
   listGoalInstanceId: 'inst-1',
-  registeredAgents: ['codex', 'agy-cli', 'pi', 'opencode', 'writer'],
+  registeredAgents: ['codex', 'agy-cli', 'claude-code', 'pi', 'opencode', 'writer'],
   existingSessions: false,
   codexAvailable: true,
   oarAvailable: true,
@@ -108,10 +109,14 @@ before(async () => {
             agent_id: 'codex',
             adapter_kind: 'codex_app_server',
             available: coreState.codexAvailable,
+            source: 'builtin', managed_handoff_supported: true, managed_session_supported: true,
+            managed_handoff_permission: 'read_only', supports_turn_precondition: true,
+            managed_handoff_permissions: ['read_only', 'workspace_write', 'unrestricted_explicit'],
             tool_calls: true,
             trust_scope: 'read_only',
           },
           oarAdapter('agy-cli', coreState.oarAvailable),
+          oarAdapter('claude-code', coreState.oarAvailable),
           oarAdapter('pi', coreState.oarAvailable),
           oarAdapter('opencode', coreState.oarAvailable),
         ],
@@ -126,7 +131,7 @@ before(async () => {
       const executor = String(coreState.lastCreateBody?.agent_id ?? (managed_agent_id === 'codex' ? 'codex' : managed_agent_id));
       const model = (coreState.lastCreateBody?.agent_model_id as string | undefined) ?? 'default-model';
       const effort = (coreState.lastCreateBody?.agent_reasoning_effort as string | undefined) ?? null;
-      const isOar = ['agy-cli', 'pi', 'opencode'].includes(executor);
+      const isOar = ['agy-cli', 'claude-code', 'pi', 'opencode'].includes(executor);
       const makeSession = () => ({
         session_id: SESSION_ID,
         goal_id,
@@ -142,7 +147,8 @@ before(async () => {
         active_turn_id: null,
         continue_goal: isOar && coreState.oarPausedAfter ? false : coreState.enabled,
         updated_at: 'stamp-1',
-        ...(isOar ? { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' } } : {}),
+        managed_permission: isOar ? { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' }
+          : { required_mode: coreState.codexMode ?? 'workspace_write', adapter_mode: null },
       });
       const sessions = sid
         ? [makeSession()]
@@ -176,6 +182,7 @@ before(async () => {
         channel_id: 'agent.' + managed_agent_id,
         session_mode: 'managed_runtime',
         agent_id,
+        managed_permission: { required_mode: coreState.codexMode ?? 'workspace_write', adapter_mode: null },
         executor_endpoint_id: agent_id,
         agent_model_id: model,
         agent_reasoning_effort: effort,
@@ -214,6 +221,7 @@ before(async () => {
           channel_id: 'agent.' + managed_agent_id,
           session_mode: 'managed_runtime',
           agent_id,
+          managed_permission: { required_mode: coreState.codexMode ?? 'workspace_write', adapter_mode: null },
           executor_endpoint_id: agent_id,
           agent_model_id: model,
           agent_reasoning_effort: effort,
@@ -346,7 +354,6 @@ const workbenchBinding = (overrides: Partial<LoopxBinding> = {}): LoopxBinding =
   goalInstanceId: 'inst-1',
   workspace,
   permission: 'workspace_auto',
-  firstMessage: 'initial fallback prompt',
   goalTitle: 'Goal 1',
   basis: 'workbench',
   source: 'launch',
@@ -380,7 +387,6 @@ test('activateManagedLaunch upgrades a codex workbench Goal conversation and def
   assert.equal(updated?.managedAgentId, 'codex');
   assert.equal(updated?.goalInstanceId, 'inst-1');
   assert.deepEqual(updated?.managedLaunch, { sessionId: SESSION_ID, confirmed: true });
-  assert.equal(updated?.firstMessage, undefined);
   assert.equal(service.handoffLocked('t1'), true);
   assert.deepEqual(handoverOverrides, [['t1', false]]);
   assert.ok(announced.length >= 2);
@@ -416,9 +422,24 @@ test('activateManagedLaunch resolves null binding.goalInstanceId from Core direc
   assert.equal(service.bindings.get('t-null-inst')?.goalInstanceId, 'inst-live');
 });
 
-test('activateManagedLaunch supports reviewed OAR executors (workspace_auto and full_access) only with matching consent', async () => {
+test('activateManagedLaunch supports codex full_access and reviewed OAR executors (including claude) with matching consent', async () => {
+  coreState = { ...defaultCoreState(), codexMode: 'unrestricted_explicit' };
+  const codexFull = makeHarness({
+    threads: [{ id: 't-codex-fa', agent: 'codex', cwd: workspace, model: 'gpt-5', effort: 'high', status: 'idle' }],
+  });
+  codexFull.service.bindings.set('t-codex-fa', workbenchBinding({ permission: 'full_access' }));
+  const faRes = await codexFull.service.activateManagedLaunch('t-codex-fa', {}, true);
+  assert.deepEqual(faRes, { threadId: 't-codex-fa', goalId: 'goal-1', managedAgentId: 'codex', sessionId: SESSION_ID });
+  assert.equal(coreState.lastCreateBody?.permission_mode, undefined);
+  coreState.enabled = false;
+  const paused = await codexFull.service.activateManagedLaunch('t-codex-fa', {}, true);
+  assert.equal(paused.delivery, 'uncertain');
+  assert.equal(coreState.opens, 1);
+  assert.equal(coreState.enabled, false);
+
   for (const [agent, goalAgentId, permission] of [
     ['agy', 'agy-cli', 'workspace_auto'],
+    ['claude', 'claude-code', 'full_access'],
     ['pi', 'pi', 'full_access'],
     ['opencode', 'opencode', 'workspace_auto'],
   ] as const) {
@@ -482,10 +503,10 @@ test('activateManagedLaunch enforces auth, localCore, binding, permission, execu
   // Permission & executor boundaries
   await rejectsHttp(service.activateManagedLaunch('t-ok', { unrestrictedExecutor: 'codex' }, true), 400, 'launch_owner_mismatch');
   await rejectsHttp(service.activateManagedLaunch('t-ro', {}, true), 400, 'managed_launch_unavailable');
-  await rejectsHttp(service.activateManagedLaunch('t-fa', {}, true), 400, 'managed_launch_unavailable');
+  await rejectsHttp(service.activateManagedLaunch('t-fa', { unrestrictedExecutor: 'codex' }, true), 400, 'launch_owner_mismatch');
   await rejectsHttp(service.activateManagedLaunch('t-agy-ro', { unrestrictedExecutor: 'agy-cli' }, true), 400, 'managed_launch_unavailable');
   await rejectsHttp(service.activateManagedLaunch('t-named', {}, true), 400, 'managed_launch_unavailable');
-  await rejectsHttp(service.activateManagedLaunch('t-claude', {}, true), 400, 'managed_launch_unavailable');
+  await rejectsHttp(service.activateManagedLaunch('t-claude', {}, true), 400, 'launch_owner_mismatch');
 
   // Busy thread
   await rejectsHttp(service.activateManagedLaunch('t-busy', {}, true), 409, 'handoff_busy');
@@ -581,7 +602,7 @@ test('activateManagedLaunch preserves binding on failure AFTER opened (uncertain
   assert.equal(coreState.opens, 1);
 });
 
-test('activateManagedLaunch retry checks activeUnrestrictedLaunch for confirmed reviewed OAR sessions', async () => {
+test('activateManagedLaunch retry verifies the current reviewed OAR session', async () => {
   coreState = defaultCoreState();
   const { service } = makeHarness({
     threads: [{ id: 't-oar', agent: 'agy', cwd: workspace, model: 'gemini', effort: null, status: 'idle' }],

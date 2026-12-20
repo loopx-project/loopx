@@ -7,9 +7,9 @@ import json
 from pathlib import Path
 from unittest import mock
 
-import loopx.chat_store as chat_store_mod
+import loopx.chat.store as chat_store_mod
 from loopx.chat.event_cache import peek_turn_status as _peek_turn_status
-from loopx.chat_store import (
+from loopx.chat.store import (
     CHAT_TURN_SCHEMA_VERSION,
     ChatSessionStore,
     _atomic_write_json,

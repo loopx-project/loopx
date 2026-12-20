@@ -438,6 +438,45 @@ What it emits, and what it refuses to imply:
 It writes nothing. Reading it grants no claim, no lease, no priority and no work
 edit.
 
+### Check routing before changing responsibilities
+
+When a peer keeps getting a different kind of work than expected, check a
+concrete Todo action against its registered profile.
+
+```sh
+loopx --format json agent-directory --goal-id demo --agent-id author --routing-for check_docs
+```
+
+This registry-only view returns `agent_routing_guidance_v0`. It requires
+one registered ID and one action kind, and rejects `--cursor`. It skips
+live status, peer rows and task selection. The ordinary directory is unchanged.
+
+Compare `ranking.advancement_task` and `ranking.continuous_monitor` separately.
+Within the same claim bucket, rank 0 means preferred, 1 neutral and 2
+deprioritized. `matched_field` identifies the rule that won. Avoidance wins
+over a matching preference or default task class. `rank_without_action_preferences`
+uses the same rule with both action lists omitted and the class defaults intact.
+For example, if monitoring is already a default, preferring `check_*` may
+improve the advancement rank and leave the monitor rank unchanged. With
+`profile_considered=false`, quota has no usable profile for this lookup.
+No rank establishes eligibility, availability, ownership or an actual assignment.
+
+Choose the change that addresses the issue.
+
+- **Method** — Update your Vision and path within existing commitments.
+- **Future selection** — Propose a change to the preferred or avoided actions.
+  Only an authorized registry writer can apply it. A CLI ID selects a registered
+  profile. It cannot prove the caller's identity, and a Todo lease grants no
+  configuration authority. Preserve the [other profile fields](../../product/foundations/agent-profile-contract.md).
+- **Current ownership** — Agree on the result, evidence, return path and
+  independent checks. Follow [handoff inspection, transfer and adoption](../../architecture/rfcs/cross-session-memory-substrate-v0.md#leased-execution-continuation)
+  with current proof. Retain responsibility until the receiver accepts and
+  ownership is verified.
+- **Acceptance or shared purpose** — Preserve cumulative requirements when
+  refining a correction. For a direct user change to shared purpose or lasting
+  duties, use `goal-acceptance prepare-objective`. Only the owner can apply
+  that proposal. Each peer reviews its own work and adopts the new revision.
+
 ## Reference Implementation: Herdr
 
 [Herdr](https://github.com/herdrdev/herdr) is a terminal-space provider whose

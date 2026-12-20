@@ -11,7 +11,7 @@ import pytest
 
 from loopx.chat import acp as chat_acp
 from loopx.chat import dsh as chat_dsh
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.control_plane.turn_driver import host_failure
 from loopx.doctor import render_doctor_markdown
 from loopx.hosts.dsh import turn_host_adapter
@@ -643,8 +643,8 @@ process.stdin.on("end", () => {{
 def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answer(
     tmp_path: Path, turn_behavior: str, acknowledge_cancel: bool,
 ) -> None:
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     binary = _write_fake_oar_dsh_binary(
         tmp_path / "dsh", turn_behavior=turn_behavior, acknowledge_cancel=acknowledge_cancel,

@@ -162,7 +162,7 @@ def session_owner(controller: Any, sid: str) -> Iterator[None]:
         return
     with gate.session(controller.store.root, sid) as acquired:
         if not acquired:
-            from ...chat_runtime import ChatTurnAcceptanceUnavailableError
+            from ...chat.runtime import ChatTurnAcceptanceUnavailableError
             raise ChatTurnAcceptanceUnavailableError("Another Chat worker owns this Session.")
         yield
 
@@ -199,7 +199,7 @@ def guard_submission(submit: Callable[_P, _T]) -> Callable[_P, _T]:
             return submit(*args, **kwargs)
         with gate.claim() as allowed:
             if not allowed:
-                from ...chat_runtime import ChatTurnAcceptanceUnavailableError
+                from ...chat.runtime import ChatTurnAcceptanceUnavailableError
                 raise ChatTurnAcceptanceUnavailableError("Chat worker retired before admission.")
             return submit(*args, **kwargs)
     return guarded

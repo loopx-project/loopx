@@ -200,7 +200,7 @@ export class Scheduler {
       this.store.updateScheduleRun(run.id, { status: 'error', finishedAt: now.toISOString(), message: 'daemon 重启时被打断' });
     }
     const toCatchUp: string[] = [];
-    for (const s of this.store.listSchedules()) {
+    for (const s of this.conversationSchedules()) {
       if (this.expired(s, now) || !s.enabled || !s.lastFiredAt) continue;
       let fields: CronFields;
       try {
@@ -250,7 +250,7 @@ export class Scheduler {
   }
 
   private async runTick(now: Date): Promise<void> {
-    for (const s of this.store.listSchedules()) {
+    for (const s of this.conversationSchedules()) {
       if (this.expired(s, now) || !s.enabled) continue;
       let fields: CronFields;
       try {
@@ -417,6 +417,10 @@ export class Scheduler {
 
   private async fireReady(s: ScheduleRecord, at: Date, manual: boolean): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
     s = this.schedule(s.id);
+    if (this.targetsLoop(s)) {
+      this.store.deleteSchedule(s.id);
+      return { status: 'skipped', message: '定时消息只能发给普通对话，请选择其他对话' };
+    }
     if (this.expired(s, at)) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
     if (!manual && (this.stopped || !s.enabled)) return { status: 'skipped' };
     const now = at.toISOString();
@@ -457,6 +461,7 @@ export class Scheduler {
         // startTurn invokes this inside the same transaction as turn.started. A failed commit
         // rolls back both the reservation and run row; errors after a committed start still count.
         const current = this.schedule(s.id);
+        this.checkTarget(current);
         if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) throw new HttpError(409, 'schedule expired');
         if (!manual && (this.stopped || !current.enabled)) throw new HttpError(409, 'schedule disabled');
         if (this.store.runningScheduleRun(s.id)) throw new HttpError(409, 'schedule already running');
@@ -498,7 +503,7 @@ export class Scheduler {
 
   list(): ScheduleView[] {
     const latest = this.store.latestScheduleRuns();
-    return this.store.listSchedules().map((s) => {
+    return this.store.listSchedules().filter(s => !this.targetsLoop(s)).map((s) => {
       let { fields, problem } = scheduleConfig(s, this.adapters);
       if (s.mode === 'same' && s.threadId) {
         const bound = this.store.getThread(s.threadId);
@@ -538,8 +543,24 @@ export class Scheduler {
     return { description: describeCron(fields), fires };
   }
 
-  private checkTarget({ mode, threadId, enabled }: ScheduleRecord): void {
+  private targetsLoop({ mode, threadId }: ScheduleRecord): boolean {
+    return mode === 'same' && !!threadId && !!this.manager.loopx?.binding(threadId);
+  }
+
+  // A conversation can become a Loop after a schedule was saved. Retire those
+  // definitions before catch-up and each clock pass, including disabled ones.
+  private conversationSchedules(): ScheduleRecord[] {
+    return this.store.listSchedules().filter(schedule => {
+      if (!this.targetsLoop(schedule)) return true;
+      this.store.deleteSchedule(schedule.id);
+      return false;
+    });
+  }
+
+  private checkTarget(schedule: ScheduleRecord): void {
+    const { enabled, mode, threadId } = schedule;
     if (enabled && mode === 'same' && threadId) this.manager.requireSourceAvailable(threadId);
+    if (this.targetsLoop(schedule)) throw new HttpError(409, '定时消息只能发给普通对话，请选择其他对话');
   }
 
   async create(input: Record<string, unknown>): Promise<ScheduleView> {
