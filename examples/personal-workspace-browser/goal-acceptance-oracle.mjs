@@ -5,13 +5,14 @@ import {createInterface} from "node:readline";
 import {mkdtemp, mkdir, readFile, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {resolve} from "node:path";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonCommand, testPythonScript} from "../../scripts/test-python.mjs";
 import {launchBrowser, loadPlaywright, waitForHttp} from "../dashboard-browser-smoke-support.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
 import {outputDir, packaged, port, repoRoot, startServer} from "./fixture.mjs";
 
 const root = await mkdtemp(resolve(tmpdir(), "loopx-oracle-browser-"));
-const child = spawn(resolveTestPython(), ["-u", "examples/personal-workspace-browser/goal-acceptance-oracle-backend.py", root], {cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"]});
+const plan = testPythonScript("examples/personal-workspace-browser/goal-acceptance-oracle-backend.py", [root]);
+const child = spawn(plan.command, plan.args, {cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"]});
 let diagnostic = "";
 child.stderr.on("data", chunk => diagnostic = (diagnostic + chunk).slice(-4000));
 const lines = createInterface({input: child.stdout});
@@ -34,7 +35,8 @@ try {
     await page.route("**/api/chat/delivery-review**", async route => route.fulfill({response: await fetchWorkspaceBackend(route, backend)}));
   }});
   const {page} = context;
-  const cli = (...args) => JSON.parse(execFileSync(resolveTestPython(), ["-m", "loopx.cli", "--format", "json", "--registry", authority.registry, "--runtime-root", authority.runtime,
+  const cliPlan = testPythonCommand("from loopx.entrypoint import main; main()");
+  const cli = (...args) => JSON.parse(execFileSync(cliPlan.command, [...cliPlan.args, "--format", "json", "--registry", authority.registry, "--runtime-root", authority.runtime,
     "goal-acceptance", ...args, "--goal-id", "multi-agent-projection"], {cwd: repoRoot, encoding: "utf8"}));
   const read = () => cli("inspect");
   assert.equal(read().goal_acceptance_contract.criteria, undefined);

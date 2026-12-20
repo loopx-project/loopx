@@ -86,6 +86,7 @@ def test_installed_profile_missing_package_cannot_borrow_checkout(bare_python: P
     ("goal-workspace-create", "goalWorkspaceCreateScenario"),
     ("conversation-image-request", "conversationImageRequestScenario"),
     ("goal-outcome-recovery", None),
+    ("goal-acceptance-oracle", None),
     ("managed-agent-sessions", "managedAgentSessionsScenario"),
     ("confirmed-operations", "confirmedOperationsScenario"),
 ])
@@ -106,13 +107,14 @@ const backend = ['first-goal-home-live', 'goal-draft-live'].includes(process.arg
     ? 'runtime-readiness' : 'goal-workspace-todo';
 const script = resolve('examples/personal-workspace-browser', ['conversation-image-request', 'confirmed-operations'].includes(process.argv[1])
   ? 'confirmed-operation-fixtures.py' : process.argv[1] === 'goal-outcome-recovery'
-    ? 'goal-outcome-backend.py' : process.argv[1] === 'managed-agent-sessions'
+    ? 'goal-outcome-backend.py' : process.argv[1] === 'goal-acceptance-oracle'
+      ? 'goal-acceptance-oracle-backend.py' : process.argv[1] === 'managed-agent-sessions'
       ? 'managed_agent_fixture.py' : `${backend}-backend.py`);
 const probe = process.argv[3];
 const stop = new Error('captured backend');
 let observed;
 cp.spawn = (command, args, options) => {
-  const replaced = args.map(arg => arg === script ? probe
+  const replaced = args.map(arg => arg === script || arg === script.slice(process.cwd().length + 1) ? probe
     : arg.replace(JSON.stringify(script), JSON.stringify(probe)));
   if (JSON.stringify(args) === JSON.stringify(replaced)) throw new Error('Backend script not found');
   observed = cp.spawnSync(command, replaced, {...options, stdio:'pipe', encoding:'utf8', timeout:10000});
