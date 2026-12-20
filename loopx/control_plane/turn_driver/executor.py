@@ -770,6 +770,64 @@ def _host_request_finalizer(
     )
 
 
+def _correct_host_result(
+    validation_plan: Mapping[str, Any],
+    request: Mapping[str, Any],
+    result: Mapping[str, Any],
+    validation: dict[str, Any],
+    host_runner: LocalChatHostRunner,
+    *,
+    completion_lifecycle_configured: bool,
+) -> dict[str, Any]:
+    unsupported_result_kind = (
+        result.get("result_kind") == "wait"
+        and result.get("classification") == "unsupported_host_result_kind"
+    )
+    if (
+        (validation.get("ok") and not unsupported_result_kind)
+        or host_runner.remediate_contract is None
+        or result.get("turn_key") != request.get("turn_key")
+    ):
+        return validation
+    # Keep the original failure (or normalized wait) until a correction passes.
+    rejected = result
+    reason = RESULT_KIND_GUIDANCE if unsupported_result_kind else "; ".join(
+        validation.get("errors") or ["host result validation failed"]
+    )
+    for attempt in range(1, MAX_HOST_RESULT_CORRECTIONS + 1):
+        guidance = host_result_contract_retry_remediation({
+            "plan": validation_plan,
+            "validation_stage": "host_result_contract",
+            "reason": reason,
+        })
+        if not guidance:
+            break
+        prompt = f"Correction {attempt}/{MAX_HOST_RESULT_CORRECTIONS}. {guidance}"
+        try:
+            corrected = host_runner.remediate_contract(request, rejected, prompt)
+        except InvalidCorrectionFormat as error:
+            reason = str(error)
+            continue
+        except Exception:  # noqa: BLE001 - transport and admission failures are terminal
+            break
+        if not isinstance(corrected, Mapping) or corrected.get("turn_key") != result.get("turn_key"):
+            break
+        rejected = corrected
+        if corrected.get("classification") in ("unsupported_host_result_kind", "no_typed_host_result"):
+            reason = f"Return a complete JSON object. {RESULT_KIND_GUIDANCE}"
+            continue
+        revalidated = validate_loopx_turn_host_result(
+            validation_plan,
+            corrected,
+            completion_lifecycle_configured=completion_lifecycle_configured,
+            from_journal=False,
+        )
+        if revalidated.get("ok"):
+            return revalidated
+        reason = "; ".join(revalidated.get("errors") or ["host result validation failed"])
+    return validation
+
+
 def _host_result_stage(
     plan: Mapping[str, Any],
     request: Mapping[str, Any],
@@ -948,57 +1006,11 @@ def _host_result_stage(
             completion_lifecycle_configured=completion_lifecycle_configured,
             from_journal=from_journal,
         )
-    unsupported_result_kind = (
-        isinstance(result, Mapping)
-        and result.get("result_kind") == "wait"
-        and result.get("classification") == "unsupported_host_result_kind"
-    )
-    if (
-        (not validation.get("ok") or unsupported_result_kind)
-        and not from_journal
-        and isinstance(host_runner, LocalChatHostRunner)
-        and host_runner.remediate_contract is not None
-        and isinstance(result, Mapping)
-        and result.get("turn_key") == request.get("turn_key")
-    ):
-        # Keep the original failure (or normalized wait) until a correction passes.
-        rejected = result
-        reason = RESULT_KIND_GUIDANCE if unsupported_result_kind else "; ".join(
-            validation.get("errors") or ["host result validation failed"]
+    if not from_journal and isinstance(host_runner, LocalChatHostRunner) and isinstance(result, Mapping):
+        validation = _correct_host_result(
+            validation_plan, request, result, validation, host_runner,
+            completion_lifecycle_configured=completion_lifecycle_configured,
         )
-        for attempt in range(1, MAX_HOST_RESULT_CORRECTIONS + 1):
-            guidance = host_result_contract_retry_remediation({
-                "plan": validation_plan,
-                "validation_stage": "host_result_contract",
-                "reason": reason,
-            })
-            if not guidance:
-                break
-            prompt = f"Correction {attempt}/{MAX_HOST_RESULT_CORRECTIONS}. {guidance}"
-            try:
-                corrected = host_runner.remediate_contract(request, rejected, prompt)
-            except InvalidCorrectionFormat as error:
-                reason = str(error)
-                continue
-            except Exception:  # noqa: BLE001 - transport and admission failures are terminal
-                break
-            if not isinstance(corrected, Mapping) or corrected.get("turn_key") != result.get("turn_key"):
-                break
-            rejected = corrected
-            if corrected.get("classification") in ("unsupported_host_result_kind", "no_typed_host_result"):
-                reason = f"Return a complete JSON object. {RESULT_KIND_GUIDANCE}"
-                continue
-            revalidated = validate_loopx_turn_host_result(
-                validation_plan,
-                corrected,
-                completion_lifecycle_configured=completion_lifecycle_configured,
-                from_journal=False,
-            )
-            if revalidated.get("ok"):
-                result = dict(corrected)
-                validation = revalidated
-                break
-            reason = "; ".join(revalidated.get("errors") or ["host result validation failed"])
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
