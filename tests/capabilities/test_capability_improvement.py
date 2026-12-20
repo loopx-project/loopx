@@ -13,7 +13,9 @@ from loopx.chat.goal_configuration_api import (
 )
 from loopx.configure_goal import configure_goal
 from loopx.control_plane.agent_context import project_goal_agent_context
+from loopx.control_plane.quota.cli_projection import compact_quota_should_run_cli_payload
 from loopx.control_plane.quota.live_decision import build_live_quota_should_run_decision
+from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload
 from loopx.control_plane.work_items.autonomous_replan_obligation import build_autonomous_replan_obligation_payload
 
@@ -192,14 +194,15 @@ def test_dashboard_original_owner_cas_and_shared_cli_readback(registry):
     assert cli(registry, "configure-goal", "--goal-id", "example")["after"]["goal_capability_organization"] == POLICY
 
 
-@pytest.mark.parametrize("replan", [False, True])
+@pytest.mark.parametrize("replan", [None, "typed_progress_repeat", "periodic_review_due"])
 def test_live_quota_context_uses_original_goal_intent_not_parallel_configuration(registry, replan):
     configure_goal(registry_path=registry, goal_id="example", execute=True,
                    capability_improvement_configuration=POLICY)
     obligation = build_autonomous_replan_obligation_payload(
         schema_version="autonomous_replan_obligation_v0", stall_threshold=2, trigger_count=1,
-        triggers=[{"kind": "typed_progress_repeat", "progress_fingerprint": "repeat-example",
-                   "latest_generated_at": "2026-08-13T01:02:00Z"}],
+        triggers=[{"kind": replan, "latest_generated_at": "2026-08-13T01:02:00Z",
+                   **({"run_count": 6} if replan == "periodic_review_due"
+                      else {"progress_fingerprint": "repeat-example"})}],
         guidance_actions=["create_successor"], todo_actions=[],
         stop_condition="stop on owner-only authority", recommended_action="bounded replan",
         agent_id="coordinator", include_agent_id=True,
@@ -217,8 +220,11 @@ def test_live_quota_context_uses_original_goal_intent_not_parallel_configuration
         registry_path=registry, runtime_root=registry.parent / "runtime", scheduler_execution_context={
             "host_surface": "generic_cli", "scheduler_owner": "agent_cli_loop", "execution_mode": "interactive",
         })
-    assert contribution(result)["facts"]["reason_code"] == "no_goal_gap"
-    assert contribution(result)["facts"]["planning_trigger"] == ("replan" if replan else "before_plan")
+    for packet in (result, compact_quota_should_run_cli_payload(result), build_turn_envelope(result)):
+        facts = contribution(packet)["facts"]
+        assert facts["reason_code"] == "no_goal_gap"
+        assert facts["recommendation"] == "continue_current_work"
+        assert facts["planning_trigger"] == ("replan" if replan else "before_plan")
     if replan:
         assert result["replan_action_packet"]["obligation_id"] == obligation["obligation_id"]
     assert registry.read_bytes() == before

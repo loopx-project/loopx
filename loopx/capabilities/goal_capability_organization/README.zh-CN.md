@@ -19,7 +19,7 @@ Python 只做 IO 适配；归一化、边界和建议决策唯一归属
 loopx configure-goal --goal-id example --capability-improvement-mode bounded \
   --capability-discovery-budget-minutes 5 --capability-max-trials 1
 # 先检查 preview，再明确追加 --execute 应用。
-loopx capability inspect --goal-id example --format json
+loopx capability inspect --goal-id example --setting goal_capability_organization --format json
 loopx configure-goal --goal-id example --clear-capability-improvement-configuration
 # 明确追加 --execute 清除 override，恢复默认关闭。
 ```

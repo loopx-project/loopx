@@ -111,6 +111,42 @@ def test_real_cli_matches_dashboard_and_does_not_write(
     )
 
 
+def test_setting_index_and_exact_read_follow_dashboard_without_agent_context(tmp_path, capsys):
+    registry = fixture_registry(tmp_path)
+    before = registry.read_bytes()
+    route = ["--registry", str(registry), "capability", "inspect", "--goal-id", "fixture-goal"]
+    command = [*route, "--format", "json", "--setting"]
+    assert main(command) == 0
+    index = json.loads(capsys.readouterr().out)
+    settings = SettingsHandler(registry, tmp_path / "runtime")._read_public_goal_configuration("fixture-goal")
+    expected = settings["capability_catalog"]["capabilities"]
+    assert index["read_only"] and not index["execution_authorized"]
+    assert index["goal_configuration_revision"] == settings["revision"]
+    assert index["settings"] == [
+        {"capability_id": entry["capability_id"], "display_name": entry["display_name"],
+         "source": entry["effective_configuration"]["source"]} for entry in expected
+    ]
+    assert "agent_context" not in index
+    item, = [entry for entry in expected if entry["capability_id"] == "goal_capability_organization"]
+    key = item["capability_id"]
+    assert main([*command, key]) == 0
+    detail = json.loads(capsys.readouterr().out)
+    assert detail["read_only"] and not detail["execution_authorized"]
+    assert detail["goal_configuration_revision"] == settings["revision"]
+    row, = detail["settings"]
+    assert row["effective_configuration"] == item["effective_configuration"]
+    assert row["effective_configuration"]["configuration"]["mode"] == "off"
+    assert "configuration_editor" not in row
+    assert main([*route, "--setting", key]) == 0
+    assert row["effective_configuration"]["effective_revision"] in capsys.readouterr().out
+    for invalid in (["goal-capability-organization"], [key, "--agent-id", "coordinator", "--phase", "before_plan"]):
+        assert main([*command, *invalid]) == 2
+        error = json.loads(capsys.readouterr().out)
+        assert error["read_only"] and not error["ok"] and "settings" not in error
+    assert registry.read_bytes() == before
+    assert not (tmp_path / "runtime").exists()
+
+
 def test_configuration_only_does_not_call_context_owner(tmp_path, monkeypatch):
     from loopx.capabilities import goal_inspection
 

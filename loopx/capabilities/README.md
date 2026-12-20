@@ -54,6 +54,25 @@ the provider, enables it or grants execution permission.
 
 ## Inspect This Goal / 检查本 Goal
 
+To check one setting, read the ID index and then request its exact ID. The
+index omits values. The second read includes the effective value, source and
+revision from Goal settings. Product IDs and setting IDs can differ. An
+unknown ID is an error and says nothing about provider readiness. Keep the
+same registry and runtime root. Recheck if the Goal configuration revision
+changes between reads.
+
+只查一项配置时，先读不含配置值的索引，再用索引中的准确 ID 查询生效值、来源和
+版本。产品能力 ID 与配置 ID 可能不同。查不到 ID 时会报错，不能据此判断提供方
+是否可用。两次读取沿用同一注册表和运行目录，Goal 配置版本变化后重新核对。
+
+```bash
+loopx capability inspect --goal-id <goal> --setting
+loopx capability inspect --goal-id <goal> --setting goal_capability_organization --format json
+```
+
+For the full catalog or coordinator context, omit `--setting`.
+需要完整目录或协调者上下文时，省略 `--setting`。
+
 ```bash
 loopx capability inspect --goal-id <goal> --format json
 loopx capability inspect --goal-id <goal> --agent-id <registered-agent> \
