@@ -121,6 +121,10 @@ def register_capability_commands(
         help="List implemented product capability paths.",
     )
     add_subcommand_format(list_parser)
+    list_parser.add_argument(
+        "--outcomes", type=int, nargs="?", const=1, metavar="PAGE",
+        help="Browse public capabilities by user value, eight per page starting at 1. Read-only.",
+    )
     _add_extension_manifest_argument(list_parser)
     show_parser = capability_sub.add_parser(
         "show",
@@ -204,6 +208,7 @@ def handle_capability_command(
     args: argparse.Namespace,
     *,
     registry_path: Path,
+    registry_was_configured: bool,
     runtime_root_arg: str | None,
     output_format: FormatSelector,
     print_payload: PrintPayload,
@@ -223,9 +228,10 @@ def handle_capability_command(
         uses_durable_goal = args.capability_command == "bind" or bool(
             getattr(args, "goal_id", None)
         )
+        scoped_catalog = registry_was_configured and args.capability_command in {"list", "show"}
         if (
             explicit_state_file is None
-            and uses_durable_goal
+            and (uses_durable_goal or scoped_catalog)
             and registry_path.is_file()
         ):
             capability_runtime_root = str(
@@ -256,6 +262,7 @@ def handle_capability_command(
             payload = build_capability_catalog_packet(
                 manifest_paths,
                 extension_state_file=state_file,
+                outcomes_page=args.outcomes,
             )
             renderer = render_capability_catalog_markdown
         elif args.capability_command == "show":

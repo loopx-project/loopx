@@ -30,6 +30,7 @@ become shipped capabilities merely by existing:
 
 ```bash
 loopx capability list --format json
+loopx capability list --outcomes
 loopx capability show issue-fix --format json
 ```
 
@@ -37,6 +38,19 @@ loopx capability show issue-fix --format json
 user value, maturity, entry commands, explicit write boundary, implemented
 protocols, and durable validation for one capability. Use that readback before
 enabling an advanced path or optional provider.
+
+When you know the missing result but not the capability name, use
+`list --outcomes [PAGE]`. It shows up to eight public declarations in registry
+order, including unavailable providers. Follow `next_page` until it is null
+or you have a suitable candidate. Keep the same registry, runtime root and
+manifest arguments for each read. Restart at page one if the catalog changes.
+Check `show` and the Goal settings below before use. Browsing never invokes
+the provider, enables it or grants execution permission.
+
+知道缺什么结果、还不知道能力名称时，用 `list --outcomes [PAGE]` 按用途浏览。
+每页按注册顺序展示最多八项公开声明，保留不可用状态。沿用相同的注册表、运行目录
+和清单参数，按 `next_page` 翻页，目录变化后从第一页重读。选定候选后通过 `show`
+和下方的 Goal 配置核对。浏览不会调用或启用提供方，也不会授予执行权限。
 
 ## Inspect This Goal / 检查本 Goal
 

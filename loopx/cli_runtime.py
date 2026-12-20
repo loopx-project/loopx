@@ -1271,6 +1271,7 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
         # Keep the explicit full CLI's handler and protected operations unchanged.
         result = handle_capability_command(
             args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+            registry_was_configured=registry_was_configured,
             output_format=output_format, print_payload=print_payload,
         )
     elif args.command in _CORE_UPDATE_COMMANDS:
