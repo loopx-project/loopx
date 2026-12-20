@@ -342,11 +342,11 @@ test('fenced, promoted, invalid task state and unavailable thread are skipped wi
   const h = await harness();
   try {
     const ids: string[] = [];
-    for (const patch of ["supervision_fenced = 1", "promoted_goal_id = 'goal-synthetic'", "readonly = 1", "done_when_json = '[]'",
+    // Finish creating writers before seeding a running task that holds the directory lock.
+    const invalidStates = ["supervision_fenced = 1", "promoted_goal_id = 'goal-synthetic'", "readonly = 1", "done_when_json = '[]'",
       "status = 'running'", "status = 'awaiting_approval'", "status = 'queued_workspace'", "status = 'completed'",
-      "status = 'cancelled'", "status = 'failed'", "status = 'user_intervened'", 'thread_id = NULL']) {
-      const item = await h.task(); ids.push(item.id); h.store.db.prepare(`UPDATE steward_tasks SET ${patch} WHERE id = ?`).run(item.id);
-    }
+      "status = 'cancelled'", "status = 'failed'", "status = 'user_intervened'", 'thread_id = NULL'];
+    for (const _ of invalidStates) ids.push((await h.task()).id);
     for (const patch of ['running', 'archived', 'done', 'missing']) {
       const item = await h.task(); ids.push(item.id);
       if (patch === 'running') h.store.updateThread(item.threadId!, { status: 'running' });
@@ -356,6 +356,9 @@ test('fenced, promoted, invalid task state and unavailable thread are skipped wi
     }
     const inherited = await h.task(); ids.push(inherited.id);
     const fence = await h.task();
+    invalidStates.forEach((patch, index) => {
+      h.store.db.prepare(`UPDATE steward_tasks SET ${patch} WHERE id = ?`).run(ids[index]);
+    });
     h.store.db.prepare('UPDATE steward_tasks SET thread_id = ?, supervision_fenced = 1 WHERE id = ?').run(inherited.threadId!, fence.id);
     for (const action of ['accept', 'dismiss'] as const) {
       const response = await h.post({ taskIds: ids, action }); assert.equal(response.status, 200);
