@@ -908,6 +908,22 @@ def append_bounded_ellipsis(text: str, limit: int) -> str:
     return (text[: max(1, limit - 3)].rstrip() or text[: max(1, limit - 3)]) + "..."
 
 
+def redact_turn_detail(raw: object) -> str:
+    """Remove private fragments before the caller applies its own size budget."""
+    import re
+
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, find_public_safe_local_path
+
+    text = str(raw or "").strip()
+    # A path detector or an earlier Chat display mask may match only a
+    # prefix. Omit that item before splitting, preserving adjacent checks.
+    if find_public_safe_local_path(text) or "[local-path]" in text or re.search(r"\bfile:/(?!/)", text, re.I):
+        return "<local-path-redacted>"
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
+    return text
+
+
 def _prepare_public_safe_evidence_chunks(
     raw: object, *, field: str, max_items: int, max_item_chars: int,
 ) -> tuple[list[str], list[str]] | None:
@@ -918,6 +934,10 @@ def _prepare_public_safe_evidence_chunks(
     normalized_items: list[str] = []
     for idx, item in enumerate(raw):
         cleaned = " ".join(cast(str, item).split()).strip()
+        if field == "validation_evidence":
+            # Redact before splitting so a private fragment cannot straddle
+            # chunks or cause the rest of the checks to lose their capture.
+            cleaned = redact_turn_detail(cleaned)
         try:
             validate_public_safe_text(f"host_result.{field}[{idx}]", cleaned)
         except ValueError:
