@@ -6,7 +6,7 @@
  */
 
 import {
-  LARK_POST_REQUEST_MAX_BYTES, LarkOutboundTextError, larkReadbackMatchesOutbound, replyPlacementMatches,
+  LARK_POST_REQUEST_MAX_BYTES, LarkOutboundTextError, larkReadbackMatchesOutbound, replyParentsMatch, replyPlacementMatches,
   normalizeLarkOutboundText, presentLarkConversationText,
 } from "./outbound-readback.ts";
 
@@ -439,23 +439,44 @@ export function larkMarkdownReadbackMatches(params: {
   return larkMarkdownReadbackAttachmentKeys(params) !== null;
 }
 
-/** Recheck the live post before downloading bytes or repairing a prior reply. */
+/** Require fresh route and content evidence on the post that supplies download keys. */
+export function postResourceKeys(params: {
+  message: Record<string, unknown>; chatId: string; text: string; keys: string[];
+} & (
+  | { kind: "file"; names: string[]; sourceId: string; parents: string[] | null }
+  | { kind: "image"; botIds?: [string, string] | null }
+)): string[] | null {
+  const { message, chatId, text, keys } = params;
+  if (!chatId || message.chat_id !== chatId || (message.deleted !== undefined && message.deleted !== false)) return null;
+  const sender = message.sender;
+  // Formatted file replies may omit the sender. Image recovery always requires an App.
+  if (params.kind === "image" || sender !== undefined) {
+    if (!isPlainRecord(sender) || sender.sender_type !== "app") return null;
+    if (params.kind === "image" && params.botIds &&
+        (typeof sender.id !== "string" || !sender.id || !params.botIds.includes(sender.id))) return null;
+  }
+  if (params.kind === "file" && (!params.sourceId || message.message_id === params.sourceId ||
+      replyParentsMatch(params.parents, params.sourceId) !== true)) return null;
+  try {
+    const normalized = normalizeLarkOutboundText(text, { limit: null, preserveFormat: true });
+    if (params.kind === "file") {
+      return larkMarkdownReadbackAttachmentKeys({
+        text: normalized, message, attachmentKeys: keys, attachmentNames: params.names,
+      });
+    }
+    const post = readbackPost(message, [], [], keys, true);
+    return post && postTextMatches(post[0], normalized) ? keys : null;
+  } catch (error) {
+    if (error instanceof LarkOutboundTextError) return null;
+    throw error;
+  }
+}
+
 export function imagePostMatches({ message, chatId, text, imageKeys, botIds }: {
   message: Record<string, unknown>; chatId: string; text: string; imageKeys: string[];
   botIds: [string, string] | null;
 }): boolean {
-  if (!chatId || message.chat_id !== chatId || (message.deleted !== undefined && message.deleted !== false)) return false;
-  const sender = message.sender;
-  if (!isPlainRecord(sender) || sender.sender_type !== "app") return false;
-  if (botIds !== null && (typeof sender.id !== "string" || !sender.id || !botIds.includes(sender.id))) return false;
-  const post = readbackPost(message, [], [], imageKeys, true);
-  if (!post) return false;
-  try {
-    return postTextMatches(post[0], normalizeLarkOutboundText(text, { limit: null, preserveFormat: true }));
-  } catch (error) {
-    if (error instanceof LarkOutboundTextError) return false;
-    throw error;
-  }
+  return postResourceKeys({ kind: "image", message, chatId, text, keys: imageKeys, botIds }) !== null;
 }
 
 /** Verify one live observation, including both possible bodies during edit recovery. */
@@ -742,14 +763,6 @@ export function markdownPostRpcDispatch(payload: Record<string, unknown>): unkno
         text: String(payload.text ?? ""),
         payload: isPlainRecord(payload.payload) ? payload.payload : {},
         attachmentKeys: Array.isArray(payload.attachmentKeys) ? payload.attachmentKeys.map(String) : [],
-        imageKeys: Array.isArray(payload.imageKeys) ? payload.imageKeys.map(String) : [],
-      });
-    case "readback_attachment_keys":
-      return larkMarkdownReadbackAttachmentKeys({
-        text: String(payload.text ?? ""),
-        message: isPlainRecord(payload.message) ? payload.message : {},
-        attachmentKeys: Array.isArray(payload.attachmentKeys) ? payload.attachmentKeys.map(String) : [],
-        attachmentNames: Array.isArray(payload.attachmentNames) ? payload.attachmentNames.map(String) : [],
         imageKeys: Array.isArray(payload.imageKeys) ? payload.imageKeys.map(String) : [],
       });
     case "readback_matches":

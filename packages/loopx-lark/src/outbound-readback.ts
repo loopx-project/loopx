@@ -427,6 +427,10 @@ type ReplyRoute = {
   } | null;
 };
 
+export function replyParentsMatch(parents: string[] | null, sourceId: string): boolean | null {
+  return parents === null ? null : parents.every(id => id === sourceId);
+}
+
 export function replyPlacementMatches(route: ReplyRoute, message: Record<string, unknown>, editing: boolean): boolean | null {
   const { mode, chatId, sourceId, source, observed } = route;
   if (message.deleted === true || observed?.deleted === true ||
@@ -439,7 +443,7 @@ export function replyPlacementMatches(route: ReplyRoute, message: Record<string,
     if (!sender || typeof sender !== "object" || !("sender_type" in sender) || sender.sender_type !== "app") return false;
   }
   const { messageId, rootId, threadId, position, parents } = observed;
-  if (mode === null) return parents === null ? null : parents.every(id => id === sourceId);
+  if (mode === null) return replyParentsMatch(parents, sourceId);
   if (mode === "chat_root") {
     if (!messageId) return null;
     if ([sourceId, source.root_id, source.parent_id].includes(messageId) || parents?.length ||
