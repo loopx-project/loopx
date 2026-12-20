@@ -15,7 +15,6 @@ from urllib.parse import quote
 
 import pytest
 
-from loopx.chat.attachments import _local_owner_steward
 from loopx.chat.ingress_common import local_turn_input
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
@@ -23,6 +22,7 @@ from loopx.chat.steward_uploads import (
     STEWARD_UPLOAD_MAX_BYTES,
     UploadNotFoundError,
     clean_upload_filename,
+    local_owner_steward,
     store_upload,
     uploads_dir,
     upload_prompt_block,
@@ -117,12 +117,12 @@ def json_body(payload: object) -> bytes:
 
 
 def test_local_owner_predicate_is_strict() -> None:
-    assert _local_owner_steward({"steward_context": {"audience": "local_owner"}})
-    assert not _local_owner_steward({"steward_context": {"audience": "read_only_link"}})
-    assert not _local_owner_steward({"steward_context": {"audience": "local_owner"},
+    assert local_owner_steward({"steward_context": {"audience": "local_owner"}})
+    assert not local_owner_steward({"steward_context": {"audience": "read_only_link"}})
+    assert not local_owner_steward({"steward_context": {"audience": "local_owner"},
                                      "project_context": {"audience": "bound_group"}})
     for context in (None, {}, "local", {"audience": "bound_owner"}, {"audience": "bound_group"}):
-        assert not _local_owner_steward({"steward_context": context})
+        assert not local_owner_steward({"steward_context": context})
 
 
 def test_filename_sanitization_keeps_a_safe_extension() -> None:

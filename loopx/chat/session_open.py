@@ -1225,8 +1225,8 @@ class ChatSessionLifecycleMixin:
         session_id = str(session["session_id"])
         session = self._load_open_session(session_id)
         require_managed_agent_session(self, session, work_dir)
-        from .attachments import _local_owner_steward
-        local_steward = _local_owner_steward(session)
+        from .steward_uploads import local_owner_steward
+        local_steward = local_owner_steward(session)
         if session.get("managed_agent_id") and session.get("managed_worktree"):
             from ..capabilities.native_chat.managed_worktree import missing_checkout, observed_worktree
 
