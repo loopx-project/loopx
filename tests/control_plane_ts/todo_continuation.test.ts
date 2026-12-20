@@ -49,6 +49,41 @@ async function change(store: FileAuthorityStore, patch: Record<string, unknown>)
     mutations: [{kind: "todo_upsert", todo: {...todo, ...patch}}]}));
 }
 
+test("an owner preview counts all open claims but never picks among them or writes", async t => {
+  const {store, base, inspect, prepare} = await fixture(t);
+  const {todo_id, ...lane} = base;
+  const query = {...lane, action: "inspect", inspect_claims: true};
+  assert.equal((await executeTodoContinuation(store, {...prepare, context: {
+    work_summary: "Check the partial result", approaches_tried: [
+      {approach: "Private draft", outcome: "failed", reason: "Missing"},
+      {approach: "Next attempt", outcome: "partial", reason: "Pending"}]}})).ok, true);
+  const exact = await inspect();
+  const head = await store.loadAuthority();
+  if (head.status !== "loaded") throw new Error("missing fixture");
+  const empty = await executeTodoContinuation(store, {...query, agent_id: "agent-b"});
+  assert.equal(empty.claimed_count, 0);
+  assert.equal(empty.preview, null);
+  const single = await executeTodoContinuation(store, query);
+  assert.deepEqual(single.preview, exact.preview);
+  assert.equal((single.preview as Record<string, unknown>).failed_attempt_count, 1);
+  assert.equal((single.preview as Record<string, unknown>).source_session_matches, true);
+  assert.ok(!JSON.stringify(single).includes("Private draft"));
+  assert.equal(single.claimed_count, 1);
+  assert.deepEqual(Object.keys(single).sort(), ["agent_id", "claimed_count", "goal_id", "ok", "preview", "provider_revision"]);
+  for (const patch of [{action: "prepare"}, {action: "adopt"}, {todo_id}, {lease_proof: {}}, {target_agent_id: "agent-b"}]) {
+    assert.equal((await executeTodoContinuation(store, {...query, ...patch})).ok, false);
+  }
+  assert.deepEqual(await store.loadAuthority(), head);
+  const first = indexCoordinationProjection(head.head, base.goal_id).todos.get(todo_id)!;
+  await store.commitAuthority(prepareCoordinationProjectionCommit({goal_id: base.goal_id, operation_id: "second",
+    expected_provider_revision: head.provider_revision, projection: head.head,
+    mutations: [{kind: "todo_upsert", todo: {...first, todo_id: "todo_b", text: "Independent", note: null}}]}));
+  const many = await executeTodoContinuation(store, query);
+  assert.equal(many.claimed_count, 2);
+  assert.equal(many.preview, null);
+  assert.notEqual(many.provider_revision, single.provider_revision);
+});
+
 test("prepare survives restart; target uses current stable Todo and replayed claim readback", async t => {
   const f = await fixture(t);
   assert.equal((await f.inspect()).note_state, "missing");

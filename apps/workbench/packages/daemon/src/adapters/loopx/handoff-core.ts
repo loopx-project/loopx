@@ -54,6 +54,16 @@ export class HandoffCore extends ManagedSessions {
     return super.request<T>(path, body, timeoutMs);
   }
 
+  async claimedTasks(source: SessionOrigin) {
+    const query = new URLSearchParams({ goal_id: source.goalId, agent_id: source.agentId,
+      goal_instance_id: source.goalInstanceId ?? '', host_surface: source.host, session_id: source.pi?.sessionKey ?? source.sessionId });
+    const result = await this.request<{ goal_id: string; agent_id: string; goal_instance_id: string | null;
+      provider_revision: string; claimed_count: number; preview: unknown }>('/api/chat/todo/handoff?' + query, undefined, 15_000);
+    requireHandoff(result.goal_id === source.goalId && result.agent_id === source.agentId
+      && result.goal_instance_id === source.goalInstanceId, 'changed');
+    return result;
+  }
+
   async subscriptions(): Promise<string[]> {
     try {
       const result = await this.request<{ slots: string[] }>('/api/chat/managed-subscriptions', undefined, 12_000);

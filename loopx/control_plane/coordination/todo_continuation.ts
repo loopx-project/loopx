@@ -122,7 +122,14 @@ function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
 export async function executeTodoContinuation(store: AuthorityStore, value: unknown): Promise<JsonObject> {
   const input = canonicalAuthorityObject(value, "continuation request");
   const goalId = requireAuthorityStoreId(input.goal_id, "goal id");
-  const todoId = requireAuthorityStoreId(input.todo_id, "Todo id");
+  // A session switch never selects work. Count the owner's open claims at
+  // the exact revision we inspect; status pages can be stale or truncated.
+  const claims = input.inspect_claims === true;
+  if (input.inspect_claims !== undefined && (!claims || input.action !== "inspect"
+      || input.todo_id !== undefined || input.lease_proof !== undefined || input.target_agent_id !== undefined)) {
+    return reject("invalid_continuation_request", "Claim summaries are read-only and take no Task or execution proof");
+  }
+  const selected = claims ? null : requireAuthorityStoreId(input.todo_id, "Todo id");
   const agentId = requireAuthorityStoreId(input.agent_id, "agent id");
   const sessionId = bounded(input.session_id, "session id", 160);
   if (!["prepare", "inspect", "adopt"].includes(String(input.action))) throw new Error("invalid continuation action");
@@ -140,6 +147,17 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   if (head.status !== "loaded") return {ok: false, ...head};
   validateCoordinationTodoReadModel(head.head, goalId);
   const projection = indexCoordinationProjection(head.head, goalId);
+  let todoId = selected;
+  if (todoId === null) {
+    let count = 0;
+    for (const [id, row] of projection.todos) {
+      if (row.role !== "agent" || row.archive_state !== "active" || row.status !== "open" || row.claimed_by !== agentId) continue;
+      count++;
+      todoId = id;
+    }
+    if (count !== 1 || todoId === null) return {ok: true, goal_id: goalId, agent_id: agentId,
+      provider_revision: head.provider_revision, claimed_count: count, preview: null};
+  }
   const todo = projection.todos.get(todoId);
   if (!todo) return reject("todo_not_found", "The stable Todo ID no longer exists; do not recreate it from text");
   if (todo.status !== "open" || todo.archive_state !== "active") return reject("todo_not_open", "Todo is no longer open and active");
@@ -237,7 +255,8 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       missing_artifact_count: environment.artifacts.filter(row => !row.available).length,
       failed_attempt_count: digest?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null,
       next_action: nextAction};
-    return {...packet, preview};
+    return claims ? {ok: true, goal_id: goalId, agent_id: agentId,
+      provider_revision: head.provider_revision, claimed_count: 1, preview} : {...packet, preview};
   }
   if (leased && (!owner || otherTarget)) {
     return {...packet, ...reject("continuation_transfer_required",
