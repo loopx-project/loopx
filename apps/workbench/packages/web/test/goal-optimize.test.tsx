@@ -4,8 +4,11 @@ import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import {
   GoalOptimizeButton,
+  GoalOptimizeFillUndo,
   GoalOptimizeNotice,
   GoalOptimizeStrip,
+  OPTIMIZE_MAX_CHARS,
+  goalOptimizeAvailable,
   formatOptimizedGoal,
   useGoalOptimize,
   type GoalOptimizeApi,
@@ -39,6 +42,8 @@ interface HarnessProps {
   api: GoalOptimizeApi;
   initial?: string;
   scope?: string;
+  cwd?: string | null;
+  acceptEnabled?: boolean;
   onLaunch?: (text: string) => void;
   focusSpy?: () => void;
 }
@@ -47,9 +52,10 @@ function Harness(props: HarnessProps) {
   const [text, setText] = React.useState(props.initial ?? '');
   const ctrl = useGoalOptimize({
     api: props.api,
-    cwd: null,
+    cwd: props.cwd ?? null,
     text,
     scope: props.scope ?? 's1',
+    acceptEnabled: props.acceptEnabled ?? true,
     replaceText: setText,
     focusTextarea: props.focusSpy,
     launch: (value) => { props.onLaunch?.(value); setText(''); },
@@ -59,10 +65,19 @@ function Harness(props: HarnessProps) {
       <textarea aria-label="box" value={text} onChange={(e) => setText(e.target.value)} />
       <GoalOptimizeButton controller={ctrl} />
       {ctrl.phase === 'ready' && ctrl.result && (
-        <GoalOptimizeStrip result={ctrl.result} onAccept={ctrl.accept} onFill={ctrl.fill} onUndo={ctrl.undo} />
+        <GoalOptimizeStrip
+          result={ctrl.result}
+          acceptDisabled={!ctrl.canAccept}
+          onAccept={ctrl.accept}
+          onFill={ctrl.fill}
+          onDismiss={ctrl.dismiss}
+        />
       )}
       {ctrl.phase === 'error' && ctrl.error && (
-        <GoalOptimizeNotice error={ctrl.error} onRetry={ctrl.retry} onClose={ctrl.dismiss} />
+        <GoalOptimizeNotice error={ctrl.error} retryable={ctrl.errorRetryable} onRetry={ctrl.retry} onClose={ctrl.dismiss} />
+      )}
+      {ctrl.fillUndo && (
+        <GoalOptimizeFillUndo onUndo={ctrl.undoFill} onDismiss={ctrl.dismissFillUndo} />
       )}
       <span className="phase">{ctrl.phase}</span>
     </div>
@@ -181,7 +196,7 @@ test('optimize flow: success shows the structured strip and accept launches form
   } finally { await act(async () => h.renderer.unmount()); }
 });
 
-test('optimize flow: fill writes structured text, focuses and dismisses; undo restores verbatim', async () => {
+test('optimize flow: fill writes structured text, closes the strip and shows an undo-fill chip that restores verbatim', async () => {
   const api: GoalOptimizeApi = { goalDraft: async () => result };
   let focused = 0;
   const h = mount({ api, initial: request, focusSpy: () => { focused += 1; } });
@@ -192,17 +207,109 @@ test('optimize flow: fill writes structured text, focuses and dismisses; undo re
     assert.ok(filled.includes(result.objective));
     assert.ok(filled.includes(result.completion));
     assert.ok(filled.includes(result.boundary));
-    assert.equal(h.root().findAll(n => n.props.className === 'goal-optimize-strip').length, 0);
+    assert.equal(h.root().findAll(n => n.props.className === 'goal-optimize-strip').length, 0, 'strip closes after fill');
     assert.ok(focused >= 1, 'textarea is focused after fill');
     assert.equal(h.box().props.value, filled);
+    const chip = h.root().findByProps({ className: 'goal-fill-undo' });
+    assert.ok(chip, 'a compact undo-fill chip appears above the composer');
+    assert.ok(nodeText(chip).includes(t('goalOptimize.undoFill')));
 
-    // Re-run and undo restores the exact pre-optimization text.
+    // Clicking the chip undo restores the exact text that was in the box before fill.
+    await h.click(h.buttonByText(t('goalOptimize.undoFill')));
+    assert.equal(h.box().props.value, request, 'undo fill restores the exact original verbatim');
+    assert.ok(focused >= 2);
+    assert.equal(h.root().findAll(n => n.props.className === 'goal-fill-undo').length, 0, 'chip clears after undo');
+  } finally { await act(async () => h.renderer.unmount()); }
+});
+
+test('optimize flow: the strip dismiss action is pure and never erases edits typed while open', async () => {
+  const api: GoalOptimizeApi = { goalDraft: async () => result };
+  const h = mount({ api, initial: request });
+  try {
+    await h.click(h.optimizeButton());
+    assert.equal(h.phase(), 'ready');
+    // The user edits the box while the preview is open.
+    await h.type(`${request}\n补充了一行新的手动修改`);
+    const edited = h.box().props.value as string;
+    const dismiss = h.buttonByText(t('goalOptimize.dismiss'));
+    assert.ok(dismiss, 'the strip exposes the localized dismiss action');
+    await h.click(dismiss);
+    assert.equal(h.root().findAll(n => n.props.className === 'goal-optimize-strip').length, 0);
+    assert.equal(h.box().props.value, edited, 'dismiss must not replace or erase user edits');
+  } finally { await act(async () => h.renderer.unmount()); }
+});
+
+test('optimize flow: accept is a no-op while the host launch gate is closed (no close, no overwrite)', async () => {
+  const api: GoalOptimizeApi = { goalDraft: async () => result };
+  const launches: string[] = [];
+  const h = mount({ api, initial: request, acceptEnabled: false, onLaunch: (text) => launches.push(text) });
+  try {
+    await h.click(h.optimizeButton());
+    assert.equal(h.phase(), 'ready');
+    const accept = h.buttonByText(t('goalOptimize.accept'));
+    assert.ok(accept, 'accept button renders');
+    assert.equal(accept.props.disabled, true, 'accept button is disabled when launch is unavailable');
+    // Invoke the handler directly too: the hook guard must still no-op a stale callback.
+    await h.click(accept);
+    assert.equal(launches.length, 0, 'nothing launches');
+    assert.equal(h.phase(), 'ready', 'strip stays open');
+    assert.equal(h.box().props.value, request, 'draft is not overwritten');
+    assert.ok(h.root().findByProps({ className: 'goal-optimize-strip' }), 'strip remains mounted');
+  } finally { await act(async () => h.renderer.unmount()); }
+});
+
+test('optimize flow: over-long request shows a non-retryable tooLong notice and never calls the API', async () => {
+  let calls = 0;
+  const api: GoalOptimizeApi = { goalDraft: async () => { calls += 1; return result; } };
+  const h = mount({ api, initial: '字'.repeat(OPTIMIZE_MAX_CHARS + 1) });
+  try {
+    await h.click(h.optimizeButton());
+    assert.equal(calls, 0, 'the API is not called for an over-long request');
+    assert.equal(h.phase(), 'error');
+    const notice = h.root().findByProps({ className: 'goal-optimize-notice' });
+    assert.ok(nodeText(notice).includes(t('goalOptimize.tooLong')));
+    assert.equal(h.root().findAll(n => n.type === 'button' && nodeText(n).includes(t('goalOptimize.retry'))).length, 0, 'retry hidden for too-long');
+    assert.equal(h.box().props.value.length, OPTIMIZE_MAX_CHARS + 1, 'the draft is untouched');
+  } finally { await act(async () => h.renderer.unmount()); }
+});
+
+test('optimize flow: a deterministic 4xx response is non-retryable; 5xx stays retryable', async () => {
+  const api400: GoalOptimizeApi = { goalDraft: async () => { const e = new Error('too long') as Error & { status: number }; e.status = 400; throw e; } };
+  const h400 = mount({ api: api400, initial: request });
+  try {
+    await h400.click(h400.optimizeButton());
+    assert.equal(h400.phase(), 'error');
+    const notice = h400.root().findByProps({ className: 'goal-optimize-notice' });
+    assert.ok(nodeText(notice).includes(t('goalOptimize.rejected')));
+    assert.equal(h400.root().findAll(n => n.type === 'button' && nodeText(n).includes(t('goalOptimize.retry'))).length, 0, 'no retry on 4xx');
+  } finally { await act(async () => h400.renderer.unmount()); }
+
+  const api502: GoalOptimizeApi = { goalDraft: async () => { const e = new Error('bad gateway') as Error & { status: number }; e.status = 502; throw e; } };
+  const h502 = mount({ api: api502, initial: request });
+  try {
+    await h502.click(h502.optimizeButton());
+    const retry = h502.buttonByText(t('goalOptimize.retry'));
+    assert.ok(retry, '5xx keeps retry');
+  } finally { await act(async () => h502.renderer.unmount()); }
+});
+
+test('optimize flow: the fill-undo chip clears on dismiss and on scope/cwd switch', async () => {
+  const api: GoalOptimizeApi = { goalDraft: async () => result };
+  const h = mount({ api, initial: request, scope: 's1', cwd: '/a' });
+  try {
+    await h.click(h.optimizeButton());
+    await h.click(h.buttonByText(t('goalOptimize.fill')));
+    assert.ok(h.root().findByProps({ className: 'goal-fill-undo' }));
+    await h.click(h.root().findByProps({ className: 'goal-fill-undo-close' }));
+    assert.equal(h.root().findAll(n => n.props.className === 'goal-fill-undo').length, 0, 'chip dismiss clears it');
+
+    // Re-fill then switch cwd: the snapshot must not survive into the new workspace.
     await h.type(request);
     await h.click(h.optimizeButton());
-    await h.click(h.buttonByText(t('goalOptimize.undo')));
-    assert.equal(h.box().props.value, request, 'undo restores the exact original verbatim');
-    assert.ok(focused >= 2);
-    assert.equal(h.root().findAll(n => n.props.className === 'goal-optimize-strip').length, 0);
+    await h.click(h.buttonByText(t('goalOptimize.fill')));
+    assert.ok(h.root().findByProps({ className: 'goal-fill-undo' }));
+    await act(async () => { h.renderer.update(<Harness api={api} initial={request} scope="s1" cwd="/b" />); });
+    assert.equal(h.root().findAll(n => n.props.className === 'goal-fill-undo').length, 0, 'cwd switch clears fill-undo');
   } finally { await act(async () => h.renderer.unmount()); }
 });
 
@@ -241,7 +348,7 @@ test('GoalOptimizeStrip: rules result carries the rules meta tag; formatter keep
   const rules: GoalDraftResult = { ...result, generatedBy: 'rules' };
   let renderer: ReactTestRenderer | undefined;
   try {
-    act(() => { renderer = create(<GoalOptimizeStrip result={rules} onAccept={() => {}} onFill={() => {}} onUndo={() => {}} />); });
+    act(() => { renderer = create(<GoalOptimizeStrip result={rules} onAccept={() => {}} onFill={() => {}} onDismiss={() => {}} />); });
     const strip = renderer!.root.findByProps({ className: 'goal-optimize-strip' });
     assert.equal(strip.props['data-generated-by'], 'rules');
     assert.ok(nodeText(strip).includes(t('goalOptimize.rulesTag')));
@@ -270,4 +377,15 @@ test('GoalOptimizeNotice: close and retry wire through', async () => {
   } finally {
     act(() => renderer?.unmount());
   }
+});
+
+test('P1#4: goalOptimizeAvailable exposes the trigger only on the writable fresh main draft', () => {
+  const base = { selected: null, draftMain: true, draftTeam: false, demo: false, readOnlySession: false, voiceActive: false };
+  assert.equal(goalOptimizeAvailable(base), true, 'the fresh main canvas is enabled');
+  assert.equal(goalOptimizeAvailable({ ...base, selected: { id: 't1' } }), false, 'a selected thread hides it');
+  assert.equal(goalOptimizeAvailable({ ...base, draftMain: false }), false, 'not the main draft hides it');
+  assert.equal(goalOptimizeAvailable({ ...base, draftTeam: true }), false, 'team draft hides it');
+  assert.equal(goalOptimizeAvailable({ ...base, demo: true }), false, 'demo session hides it');
+  assert.equal(goalOptimizeAvailable({ ...base, readOnlySession: true }), false, 'read-only/link session hides it');
+  assert.equal(goalOptimizeAvailable({ ...base, voiceActive: true }), false, 'active voice hides it');
 });

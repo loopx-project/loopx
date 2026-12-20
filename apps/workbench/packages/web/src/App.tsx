@@ -80,6 +80,7 @@ import { AppearancePanel } from './components/AppearancePanel';
 import { ActionSheet, type SheetTarget } from './components/ActionSheet';
 import { ArchivePanel } from './components/ArchivePanel';
 import { Composer, prefillComposerDraft, replaceAutomaticComposerReference, useDraftKeys, type DraftNote } from './components/Composer';
+import { goalOptimizeAvailable } from './components/GoalOptimizeStrip';
 import type { DraftSendIdentity } from './drafts';
 import { quoteMarkdown } from './clipboard';
 import { HandToAssistant, type MessageSnapshot } from './components/MessageActions';
@@ -5482,7 +5483,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           draftGeneration={draftGeneration}
           discussion={discussion?.api === api && discussion.threadId === selectedId ? discussion : undefined}
           surfaceClean={Boolean(selected || draftMain)}
-          goalOptimize={!selected && draftMain && !draftTeam ? { api, cwd: draftCwd } : undefined}
+          goalOptimize={goalOptimizeAvailable({ selected, draftMain, draftTeam, demo, readOnlySession, voiceActive: voice.state.active }) ? { api, cwd: draftCwd } : undefined}
           referenceOnMention={!loopComposer}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
           running={voice.state.active || controller.turn ? false : running}

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AttachmentStore } from '../src/attachments.js';
-import { LoopGoalDraft } from '../src/loop-goal-draft.js';
+import { LoopGoalDraft, extractJsonObject, freeformRules, freeformTitle } from '../src/loop-goal-draft.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 
@@ -147,5 +147,75 @@ test('freeform: an external abort cancels the in-flight ask and rejects; a pre-a
     const pre = new AbortController();
     pre.abort();
     await assert.rejects(draft.draft(freeformBody(), pre.signal));
+  } finally { await f.close(); }
+});
+
+test('P2#1: an external abort rejects immediately even when ask ignores the signal and hangs', async () => {
+  const f = fixture();
+  f.store.saveHubSetting('loopDiscovery', { agent: 'writer' });
+  const draft = f.drafts({ ask: () => new Promise<string>(() => {}), modelTimeoutMs: 60_000 });
+  const controller = new AbortController();
+  const started = Date.now();
+  const pending = draft.draft(freeformBody(), controller.signal);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  controller.abort(new Error('client gone'));
+  await assert.rejects(pending, /client gone/);
+  assert.ok(Date.now() - started < 2000, 'rejects on client abort instead of waiting for modelTimeoutMs');
+  await f.close();
+});
+
+test('P2#2: extractJsonObject handles fences, case, leading newlines and prose preamble', () => {
+  const obj = { objective: 'o', completion: 'c', boundary: 'b' };
+  assert.deepEqual(extractJsonObject(JSON.stringify(obj)), obj, 'plain JSON');
+  assert.deepEqual(extractJsonObject('\n```json\n' + JSON.stringify(obj) + '\n```\n'), obj, 'lowercase fence + leading newline');
+  assert.deepEqual(extractJsonObject('```JSON\n' + JSON.stringify(obj) + '\n```'), obj, 'uppercase JSON fence');
+  assert.deepEqual(extractJsonObject('好的，结果如下：\n\n```json\n' + JSON.stringify(obj) + '\n```\n希望有帮助'), obj, 'prose preamble around fence');
+  assert.deepEqual(extractJsonObject(`Here you go: ${JSON.stringify(obj)} trailing note`), obj, 'bare JSON amid prose');
+  const tricky = { objective: 'a } b { c', completion: 'x', boundary: 'y' };
+  assert.deepEqual(extractJsonObject('```json\n' + JSON.stringify(tricky) + '\n```'), tricky, 'braces inside strings stay balanced');
+  assert.throws(() => extractJsonObject('not json at all'));
+  assert.throws(() => extractJsonObject('```json\nnot json\n```'), 'an invalid fenced body still throws');
+});
+
+test('P2#2: a prose/fenced model reply is parsed as model output instead of degrading to rules', async () => {
+  const f = fixture();
+  f.store.saveHubSetting('loopDiscovery', { agent: 'writer' });
+  const reply = '以下是整理结果：\n```json\n' + JSON.stringify({ title: '结构化标题', objective: '结构化目标', completion: '完成', boundary: '边界' }) + '\n```';
+  const draft = f.drafts({ ask: f.onAsk(reply) });
+  try {
+    const result = await draft.draft(freeformBody());
+    assert.equal(result.generatedBy, 'model');
+    assert.equal(result.objective, '结构化目标');
+    assert.equal(result.title, '结构化标题');
+  } finally { await f.close(); }
+});
+
+test('P2#3: freeformTitle truncates by Unicode codepoints without lone surrogates', () => {
+  const title = freeformTitle('😀'.repeat(70));
+  assert.equal(Array.from(title).length, 60, '59 codepoints + ellipsis');
+  assert.ok(title.isWellFormed(), 'no lone surrogate when the cut follows emoji-only text');
+  assert.ok(title.endsWith('…'));
+
+  const boundary = freeformTitle('a'.repeat(58) + '😀' + 'x'.repeat(20));
+  assert.ok(boundary.isWellFormed(), 'an emoji at the cut boundary stays a whole codepoint');
+  assert.ok(boundary.includes('😀'), 'the boundary emoji is preserved whole');
+  assert.equal(Array.from(boundary).length, 60);
+
+  const plain = freeformTitle('短标题');
+  assert.equal(plain, '短标题');
+});
+
+test('P2#3: language detection separates Japanese kana from strict Han Chinese', async () => {
+  assert.match(freeformRules('毎週リンクを確認して修正リストを作る').completion, /確認可能な結果/, 'kana+kanji uses Japanese');
+  assert.match(freeformRules('これはテストのリクエストです').completion, /確認可能/, 'kana-only uses Japanese');
+  assert.match(freeformRules('Check links　「example」').completion, /verifiable results/i, 'U+3000/CJK quotes without Han/kana stay English');
+  assert.match(freeformRules('帮我每周检查仓库链接').completion, /可核对/, 'strict Han uses Chinese');
+
+  const f = fixture();
+  try {
+    const ja = await f.drafts().draft(freeformBody('毎週壊れたリンクを確認して修正リストを作る'));
+    assert.equal(ja.generatedBy, 'rules');
+    assert.match(ja.completion, /確認可能/);
+    assert.match(ja.boundary, /不可逆操作/);
   } finally { await f.close(); }
 });

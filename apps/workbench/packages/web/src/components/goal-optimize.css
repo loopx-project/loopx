@@ -113,7 +113,7 @@
   color: var(--text);
 }
 .goal-optimize-secondary:hover { background: var(--surface-2); }
-.goal-optimize-undo {
+.goal-optimize-dismiss {
   margin-left: auto;
   border: 0;
   background: none;
@@ -123,7 +123,46 @@
   font-size: 12px;
   cursor: pointer;
 }
-.goal-optimize-undo:hover { color: var(--text); background: var(--surface-2); }
+.goal-optimize-dismiss:hover { color: var(--text); background: var(--surface-2); }
+
+/* Compact single-line undo chip after fill-to-edit; quiet until hovered. */
+.goal-fill-undo {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 2px 10px 6px;
+  padding: 2px 4px 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  font-size: 12px;
+  line-height: 1.4;
+  animation: goal-optimize-in 0.18s ease-out;
+}
+.goal-fill-undo-action {
+  border: 0;
+  background: none;
+  padding: 3px 4px;
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.goal-fill-undo-action:hover { background: var(--surface-2); }
+.goal-fill-undo-close {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.goal-fill-undo-close:hover { background: var(--surface-2); color: var(--text); }
 
 .goal-optimize-notice {
   display: flex;
@@ -165,7 +204,8 @@
 .goal-optimize-close:hover { background: var(--surface-2); color: var(--text); }
 
 @media (max-width: 640px) {
-  .goal-optimize-btn { width: 30px; height: 30px; padding: 0; border-radius: 50%; }
+  /* Match the adjacent 36×36 .send-btn exactly so the bar has zero height mismatch. */
+  .goal-optimize-btn { width: 36px; height: 36px; padding: 0; border-radius: 50%; }
   .goal-optimize-label { display: none; }
   .goal-optimize-strip {
     margin: 0 6px 6px;
@@ -178,6 +218,7 @@
   .goal-optimize-actions { gap: 6px; }
   .goal-optimize-primary,
   .goal-optimize-secondary { height: 30px; padding: 0 11px; font-size: 12px; }
-  .goal-optimize-undo { margin-left: auto; }
+  .goal-optimize-dismiss { margin-left: auto; }
   .goal-optimize-notice { margin: 0 6px 6px; }
+  .goal-fill-undo { margin: 0 6px 6px; }
 }

@@ -173,3 +173,42 @@ test('goal draft: the manager is asked through askOnce without recording the pro
     assert.equal(f.store.db.prepare('SELECT COUNT(*) AS n FROM threads').get()!.n, 0);
   } finally { await new Promise<void>(resolve => server.close(() => resolve())); await f.close(); }
 });
+
+test('P2#1: an aborted HTTP client cancels a hanging goal-draft ask without waiting for the timeout', async () => {
+  const f = fixture();
+  let askSignal: AbortSignal | undefined;
+  f.manager.askOnce = async (_agent, _prompt, opts) => {
+    askSignal = opts.signal;
+    return new Promise<string>(() => {});
+  };
+  f.store.saveHubSetting('loopDiscovery', { agent: 'codex', model: null });
+  const server = createHttpServer({ manager: f.manager, coreUrl: new URL('http://127.0.0.1:1'), token: 'synthetic-token', webDir: null, version: 'test' });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const controller = new AbortController();
+  const started = Date.now();
+  const response = fetch(base + '/api/loopx/goal-draft', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer synthetic-token', 'Content-Type': 'application/json' },
+    body: JSON.stringify(starter),
+    signal: controller.signal,
+  });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.ok(!askSignal?.aborted, 'the model ask is running before client abort');
+    controller.abort();
+    await assert.rejects(response);
+    // The server observes the socket close and propagates the abort through the draft race a tick later.
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 2000;
+      const tick = () => { if (askSignal?.aborted) resolve(); else if (Date.now() > deadline) reject(new Error('server did not abort the ask')); else setTimeout(tick, 10); };
+      tick();
+    });
+    assert.ok(askSignal?.aborted, 'the server aborts the model call on client disconnect');
+    assert.ok(Date.now() - started < 3000, 'abort is prompt, not a model-timeout wait');
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await f.close();
+  }
+});

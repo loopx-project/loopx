@@ -648,6 +648,11 @@ export function createHttpServer(deps: HttpDeps): Server {
       // A browser cancel / dropped connection aborts the in-flight model call; a finished response does not.
       const abort = new AbortController();
       res.on('close', () => { if (!res.writableFinished) abort.abort(); });
+      // The connection can already be gone between readJson resolving and attaching the listener.
+      // Note: `req.destroyed` is NOT usable here — Node auto-destroys the IncomingMessage once the
+      // body stream is fully consumed, even while the keep-alive socket and `res` stay healthy.
+      // Check the response and the underlying socket for the real client-gone condition.
+      if (res.destroyed || req.socket?.destroyed) abort.abort();
       try {
         return sendJson(res, 200, await goalDraft.draft(body, abort.signal));
       } catch (error) {
