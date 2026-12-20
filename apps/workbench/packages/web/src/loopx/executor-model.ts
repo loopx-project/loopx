@@ -125,6 +125,7 @@ export async function saveStewardModel(
   source: Awaited<ReturnType<typeof readStewardModel>>,
   choice: ModelChoice,
   policy?: { selection_policy?: string; eligible_endpoints?: string[] },
+  signal?: AbortSignal,
 ) {
   const { config, hostId } = source;
   const { endpoint, model, effort } = choice;
@@ -142,9 +143,10 @@ export async function saveStewardModel(
       next.eligible_endpoints = [...requestedPolicy.eligible_endpoints];
     }
   }
-  const transaction = await applyMachineNamespace(token, 'steward_executor', next, undefined, source);
+  const transaction = await applyMachineNamespace(token, 'steward_executor', next, signal, source);
   if (!transaction) throw new Error(t('loopx.bridge.modelStale'));
-  const after = await readStewardModel(token, hostId);
+  signal?.throwIfAborted();
+  const after = await readStewardModel(token, hostId, signal);
   if (!after.stored || after.config.executor_endpoint !== endpoint || after.config.executor_model !== model
       || after.config.executor_reasoning_effort !== effort) throw new Error(t('loopx.bridge.modelStale'));
   // Verify the policy and pool too: a write that landed between apply and this
