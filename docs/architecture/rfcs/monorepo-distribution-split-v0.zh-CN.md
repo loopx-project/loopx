@@ -678,7 +678,8 @@ Turn key 恢复。Todo 回读为 done，宿主调用和额度结算各一次，�
 Split Release Candidate 工作流从已校验 wheelhouse 安装干净的 `loopx-core` 环境，
 使用合成 generic-cli 宿主与独立校验器运行现有首次受检任务与进程丢失恢复测试。
 首次任务检查 Todo 回读、一次宿主调用与一次结算、按原 Turn 重放不重复副作用，
-以及拒绝无关续接。同一步骤还运行已安装 Core 的上下文连续性套件：经由 Core 入口的
+以及拒绝无关续接。同一步骤还运行独立校验与单次重放旅程，覆盖 checkpoint vision
+结果与 journal 检查，并运行已安装 Core 的上下文连续性套件：经由 Core 入口的
 组合结算、迟到依赖后继恢复、operation inbox 读取与部分投递修订压缩。恢复用例在
 确认的宿主结果落盘后且校验进行中强杀所属 CLI；
 缺少校验器时在写入前拒绝并保留 journal，携带校验器的原 Turn 恢复无需再次调用

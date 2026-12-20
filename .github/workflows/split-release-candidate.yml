@@ -103,6 +103,7 @@ jobs:
             python -m pytest \
               tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text \
               tests/test_core_distribution.py::test_installed_core_recovers_confirmed_result_after_process_loss \
+              tests/test_core_distribution.py::test_installed_core_executes_checks_and_replays_once \
               tests/test_core_distribution.py::test_installed_core_reads_empty_status_without_node \
               tests/test_core_distribution.py::test_installed_core_connect_reports_missing_node_before_writes \
               tests/test_core_distribution.py::test_installed_core_identity_help_and_unavailable_workspace \
