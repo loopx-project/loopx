@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import threading
 from typing import Any, Callable
 from urllib import request
@@ -172,6 +173,7 @@ class ClaudeCodeAdapter:
     oar_client: OarSessionClient | None = None
     oar_runtime_id: str = "claude"
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
+    _accepts_images: bool = field(default=False, init=False, repr=False)
     _oar_unhealthy: bool = field(default=False, init=False, repr=False)
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
@@ -180,6 +182,10 @@ class ClaudeCodeAdapter:
     @property
     def upstream_thread_id(self) -> str:
         return self.session_id
+
+    @property
+    def accepts_images(self) -> bool:
+        return self._accepts_images
 
     @classmethod
     def start(
@@ -259,6 +265,8 @@ class ClaudeCodeAdapter:
                     f"Claude Code OAR session failed to open ({exc.code}); retry this session.",
                 ) from exc
             self._oar_session_key = str(opened["session_key"])
+            capabilities = opened.get("capabilities")
+            self._accepts_images = isinstance(capabilities, dict) and capabilities.get("images") is True
             self._oar_unhealthy = False
             native_id = str(opened.get("native_session_id") or "")
             if native_id:
@@ -269,7 +277,20 @@ class ClaudeCodeAdapter:
         with self._turns.start() as turn:
             return self._start_turn_oar(message, event_sink, turn)
 
-    def _start_turn_oar(self, message: str, event_sink: EventSink, turn: OarChatTurn) -> dict[str, Any]:
+    def start_turn_with_attachments(
+        self, message: str, event_sink: EventSink, attachments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        from .attachments import materialize_oar_attachments
+
+        with tempfile.TemporaryDirectory(prefix="loopx-claude-attach-") as folder:
+            _, images = materialize_oar_attachments(attachments, Path(folder), images_only=True)
+            with self._turns.start() as turn:
+                return self._start_turn_oar(message, event_sink, turn, images=images)
+
+    def _start_turn_oar(
+        self, message: str, event_sink: EventSink, turn: OarChatTurn,
+        *, images: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
         client, session_key = self._ensure_oar_session()
         event_sink("turn.started", {"upstream_turn_id": turn.id})
         event_sink("agent.phase", {"label": "正在连接 Claude Code"})
@@ -301,9 +322,12 @@ class ClaudeCodeAdapter:
         # an exited process may have already run tools without producing any text.
         missing_session = {"session_not_found", "oar_session_not_found", "session_released", "disposed", "oar_session_archived"}
         for attempt in range(2):
+            if images and not self._accepts_images:
+                raise ValueError("This Claude runtime did not advertise image input. No message was sent.")
             try:
                 prompt_result = turn.prompt(
-                    client, session_key, lambda: {"sessionKey": session_key, "input": prompt_text},
+                    client, session_key, lambda: {"sessionKey": session_key, "input": prompt_text,
+                                                  **({"images": images} if images else {})},
                     on_event=on_stream_event,
                     timeout=600.0,
                 )

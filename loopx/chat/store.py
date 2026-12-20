@@ -46,6 +46,8 @@ from .ingress_common import (
     session_live_steering_supported as session_live_steering_supported,
 )
 from .ingress_discovery import admission_turn_rows
+from .ingress_queue import settle_expired_queued_turns
+from .steward_uploads import normalize_turn_uploads
 from ..control_plane.chat_turn_acceptance import (
     CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA,
     AcceptedManagedTurn,
@@ -903,6 +905,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         text: str,
         turn_id: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        uploads: list[dict[str, Any]] | None = None,
         origin: str | None = None,
         message_id: str | None = None,
         goal_draft: dict[str, Any] | None = None,
@@ -927,6 +930,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             "text": str(text),
             **({"origin": _opaque_id(origin, field="origin")} if origin else {}),
             **({"attachments": attachments} if attachments else {}),
+            **({"uploads": normalize_turn_uploads(uploads, session_id)} if uploads else {}),
             **({"goal_draft": goal_draft} if goal_draft and role == "agent" else {}),
             # Provenance of the first insertion. An explicit-ID replay returns
             # the original row, including the absence of this field on upgrade.
@@ -1137,6 +1141,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         client_turn_id: str,
         message: str,
         attachments: list[dict[str, Any]] | None = None,
+        uploads: list[dict[str, Any]] | None = None,
         origin: str = "web",
         display_message: str | None = None,
         loopx_execution: bool = False,
@@ -1148,6 +1153,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         session_token = _opaque_id(session_id, field="session_id")
         client_id = _opaque_id(client_turn_id, field="client_turn_id")
         normalized_origin = _opaque_id(origin, field="origin")
+        normalized_uploads = normalize_turn_uploads(uploads, session_token)
         execution_message = str(message)
         visible_message = execution_message if display_message is None else str(display_message)
         normalized_attachments = attachments or None
@@ -1188,6 +1194,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 message=execution_message,
                 display_message=visible_message,
                 attachments=normalized_attachments,
+                uploads=normalized_uploads,
                 origin=normalized_origin,
                 loopx_execution=loopx_execution,
                 loopx_request=loopx_request,
@@ -1224,6 +1231,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     "status": "queued",
                     "message": execution_message,
                     "origin": normalized_origin,
+                    **({"uploads": normalized_uploads} if normalized_uploads else {}),
                     "upstream_turn_id": None,
                     "response": None,
                     "error_code": None,
@@ -1273,7 +1281,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             if plan.writes.append_message:
                 self.append_message(
                     session_token, role="user", text=visible_message, turn_id=plan.turn_id,
-                    attachments=normalized_attachments, origin=normalized_origin, message_id=plan.message_id,
+                    attachments=normalized_attachments, uploads=normalized_uploads,
+                    origin=normalized_origin, message_id=plan.message_id,
                 )
             if plan.writes.append_queued_event:
                 self.append_event(session_token, plan.turn_id, kind="turn.queued", payload={})
@@ -1304,35 +1313,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         *,
         now: datetime,
     ) -> list[dict[str, Any]]:
-        """Persist queue expiry and return the queued Turns still eligible to run."""
-
-        live_turns: list[dict[str, Any]] = []
-        for turn in self.queued_turns(session_id):
-            turn_id = str(turn["turn_id"])
-            with self._locked_turn_path(session_id, turn_id, "expire_queued_chat_turn") as path:
-                # Queue enumeration is only a candidate; a stop or claim may
-                # already own the Turn by the time its write lock is acquired.
-                current = self.load_turn(session_id, turn_id)
-                if current is None or current.get("status") != "queued":
-                    continue
-                expires_at = _instant(current.get("expires_at"))
-                if expires_at is None or expires_at > now:
-                    live_turns.append(current)
-                    continue
-                completed = utc_now()
-                current.update({
-                    "status": "timed_out",
-                    "error_code": "session_queue_expired",
-                    "error": "Queued Agent ingress expired before dispatch.",
-                    "completed_at": completed,
-                    "last_activity_at": completed,
-                })
-                _atomic_write_json(path, current, preserve_mode=True)
-                self.append_event(
-                    session_id, turn_id, kind="turn.failed",
-                    payload={"error_code": "session_queue_expired"},
-                )
-        return live_turns
+        return settle_expired_queued_turns(self, session_id, now=now)
 
     def claim_next_queued_turn(
         self,

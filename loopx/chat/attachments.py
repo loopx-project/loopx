@@ -13,6 +13,8 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from .steward_uploads import local_owner_steward as _local_owner_steward, unbound_steward_channel
+
 if TYPE_CHECKING:
     from .runtime import ChatRuntimeController
 
@@ -53,6 +55,29 @@ def _local_managed(session: Mapping[str, object]) -> bool:
     project = session.get("project_context")
     return (session.get("session_mode") == "managed_runtime" and session.get("steward_context") is None
             and (project is None or isinstance(project, Mapping) and project.get("audience") == "local_owner"))
+
+
+def steward_image_runtime(session: Mapping[str, object]) -> str | None:
+    """Resolve an OAR route for a local-owner Steward without broadening Goal membership."""
+    from .endpoint_catalog import OAR_CHAT_ADAPTER_KIND, OAR_CHAT_RUNTIME_BY_AGENT_ID
+
+    if session.get("adapter_kind") != OAR_CHAT_ADAPTER_KIND:
+        return None
+    if not (_local_owner_steward(session) or unbound_steward_channel(session)):
+        return None
+    agent = session.get("agent_id")
+    if not isinstance(agent, str):
+        return None
+    if agent in OAR_CHAT_RUNTIME_BY_AGENT_ID:
+        return OAR_CHAT_RUNTIME_BY_AGENT_ID[agent]["runtime_id"]
+    return {"codex": "codex", "claude": "claude", "claude-code": "claude"}.get(agent)
+
+
+def _steward_native_image_adapter(session: Mapping[str, object]) -> bool:
+    return _local_owner_steward(session) and (
+        session.get("agent_id") == "codex" and session.get("adapter_kind") == "codex_app_server"
+        or session.get("agent_id") == "claude-code" and session.get("adapter_kind") == "claude_code_cli"
+    )
 
 
 def supports_steering_images(
@@ -105,11 +130,20 @@ def local_image_capabilities(
         return {}
     if supports_steering_images(session, controller):
         return {"steering_images": True, "input_images": True}
-    runtime = managed_image_runtime(session)
-    if not runtime:
+    runtime = managed_image_runtime(session) or steward_image_runtime(session)
+    native_steward = _steward_native_image_adapter(session)
+    if not runtime and not native_steward:
         return {}
     with controller.lock:
         adapter = controller.adapters.get(str(session.get("session_id")))
+    if native_steward and session.get("agent_id") == "claude-code":
+        # A cold Claude session is rechecked during launch; a live one must
+        # already have advertised OAR image input.
+        if adapter is not None and not getattr(adapter, "accepts_images", False):
+            return {}
+        return {"input_images": True}
+    if native_steward:
+        return {"input_images": True}
     # A cold session can resume on demand. Dispatch rechecks the new handshake.
     if adapter is not None and not (
         isinstance(adapter, OarChatAdapter) and adapter.runtime_id == runtime and adapter.accepts_images
@@ -290,6 +324,13 @@ def normalize_local_chat_attachments(
 ) -> list[dict[str, Any]]:
     from .endpoint_catalog import OAR_CHAT_ADAPTER_KIND
 
+    if _local_owner_steward(session):
+        # Local Steward turns admit images only. Text documents retain their
+        # narrower direct managed-Goal route and never inherit this grant.
+        images = normalize_chat_image_attachments(value)
+        if images and not local_image_capabilities(session, local_controller).get("input_images"):
+            raise ValueError("Images require an available local Steward image runtime")
+        return images
     if value and session.get("adapter_kind") == OAR_CHAT_ADAPTER_KIND:
         if not local_image_capabilities(session, local_controller).get("input_images"):
             raise ValueError("Images require a local managed conversation with image input support")
