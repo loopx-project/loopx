@@ -35,6 +35,7 @@ const POLICY_OPERATIONS = [
   "goal_ids_for_packet",
   "registered_goal_ids",
   "is_synthetic_contract_item",
+  "synthetic_contract_mask",
   "attention_packet_key",
   "scoped_contract_failed_goal_ids",
   "unregistered_goal_ids",
@@ -687,6 +688,8 @@ export function evaluateDiagnoseProjectionPolicy(
       };
     case "is_synthetic_contract_item":
       return { ...base, synthetic: isSyntheticContractItem(request.item) };
+    case "synthetic_contract_mask":
+      return { ...base, synthetic: asItems(request.items).map(isSyntheticContractItem) };
     case "attention_packet_key":
       return { ...base, key: attentionPacketKey(request.item) };
     case "scoped_contract_failed_goal_ids":
