@@ -368,6 +368,17 @@ Paired diffs do not certify translation accuracy.
     orphan resolution and product acceptance remain held. A codec or partial
     owner inventory grants no activation, and R6 and D1–D3 retain their own gates.
 
+- [LoopX Anti-Entropy Governance Architecture and Three-Tier Closed-Loop Contract v0](anti-entropy-governance-v0.md)
+  ([中文版](anti-entropy-governance-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; M0 offline evidence is complete, with no
+    runtime gate or governance loop shipped.
+  - **Current boundary:** Defines a zero-new-species anti-entropy governance
+    architecture across deterministic gates, `pr-review slow_lane`, and a native
+    Governance `Loop`, locking 88 hotspot-module watermarks and a retirement
+    ledger without adding a new authority or weakening `Never Cut` safety cores.
+    M1–M3 require separate admission; the TS lexer must be upgraded to the TS
+    Compiler API before TS blocking.
+
 ## Planning, Research, And Adaptive Intelligence
 
 - [Mechanism Convergence and the Experience Reuse Loop v0](mechanism-convergence-and-learning-loop-v0.md)
