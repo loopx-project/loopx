@@ -478,6 +478,35 @@ canary helper。夹具保持调用方包搜索路径不变。浏览器运行后�
 真实模型连续性、剩余 App/IM 旅程、完整任务成本和 RFC 全部验收仍待完成。
 未合并、发布或扩大默认依赖闭包。
 
+## 其他安装版入口与可选 Research
+
+[PR #11671](https://github.com/loopx-project/loopx/pull/11671) 版本
+`554d11c8fa` 移除了另外六个现有入口强制借用 checkout 的路径，覆盖内联
+Python 与辅助 CLI。任务创建负例在修复前失败；最终来源/HTTP 运行通过
+23 项。standard 本地 premerge 的七项目录检查、八项风险检查、直接检查和
+公共边界全部通过。16 文件修改超过建议的快速审阅范围，按普通审阅处理；
+未新增产品 owner 或模块。其他直接 Python 启动入口不在本次资格范围内。
+
+在未改变的 Core + Workspace 安装上，五个原有 Chrome 场景通过：任务创建
+在 apply 被拒后保留草稿、重用原预览，并通过安装版 CLI 读到恰好一个默认
+优先级任务；绑定用户操作拒绝错误 actor 并支持完成/取消恢复；Agent 缺失或
+远程工作区未映射时不能创建 Goal；PR-review 设置保留 revision/继承语义；
+图片发送在桌面/窄屏保留字节、旧操作卡顺序及被拒草稿。原场景断言未改变，
+已检查截图留在本地。
+
+可选 Research 缺失时，外部证据读回明确失败。独立 Core + Workspace +
+Research 安装随后通过原有桌面/窄屏/重载断言。Core 仍来自 `bb6824afc384`，
+Research 与 Workspace 来自 `ba4c68489d89`，companion payload/构建输入
+在最终组合中未变。全部 6,382 个 payload 哈希一致。仅移除 Research 后其
+runtime 再次不可用；依赖/深度 doctor、Workspace 导入和剩余 6,349 个
+payload 哈希均通过。原 Core + Workspace 环境未被补入 Research。
+
+成功渲染阶段至少保留 2,445,414,400 字节，Research 移除阶段至少保留
+2,412,056,576 字节，继续遵守 2 GiB 下限。本次增加安装组合及指定产品旅程
+证据；宿主、对话响应与外部来源 receipt 为合成夹具，后端、CLI、Node、文件
+系统和 Chrome 为真实执行。既有场景保留各自验收版本，不声明真实模型、原生
+WebView、完整 App/IM 生命周期、RFC 全部验收、合并或发布完成。
+
 ## 剩余验收
 
 R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript

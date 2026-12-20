@@ -611,6 +611,43 @@ backend, CLI, Node and Chrome are real. Native WebView and real-model continuity
 remaining App/IM journeys, whole-task costs and complete RFC acceptance remain
 open. No merge, release or default closure expansion is claimed.
 
+## Additional installed callers and optional Research
+
+[PR #11671](https://github.com/loopx-project/loopx/pull/11671) at `554d11c8fa`
+removes forced checkout imports from six more existing callers, including
+inline Python and auxiliary CLI calls. The task-creation negative case fails
+before the fix; the final provenance/HTTP run passes 23 cases. The standard
+local premerge gate passes seven selected catalog checks, eight risk-profile
+checks, direct checks and the public boundary. The 16-file diff exceeds the
+suggested fast-lane size and uses ordinary review; no new product owner or
+module is added. Other direct Python launchers remain outside this qualification.
+
+On the unchanged Core + Workspace installation, five original Chrome scenarios
+pass: task creation preserves the draft after refused apply, reuses its preview
+and reads exactly one default-priority task through the installed CLI; bound
+user actions reject the wrong actor and recover completion/cancellation; missing
+Agents and unmapped remote workspaces cannot create a Goal; PR-review settings
+retain revision/inheritance semantics; image sends preserve bytes, prior-card
+ordering and rejected drafts on desktop and narrow layouts. Scenario assertions
+remain unchanged, and the inspected captures stay local.
+
+External-evidence readback fails explicitly when optional Research is absent.
+A separate Core + Workspace + Research installation then passes its original
+desktop/narrow/reload assertions. Core remains from `bb6824afc384`; Research and
+Workspace come from `ba4c68489d89`, with unchanged companion payload/build inputs
+through the final composition. All 6,382 payload hashes match. Removing only
+Research makes its runtime unavailable again; dependency/deep-doctor checks,
+Workspace imports and all 6,349 remaining payload hashes still pass. The original
+Core + Workspace environment is not modified to supply Research.
+
+Successful rendering stages retain at least 2,445,414,400 bytes free; Research
+removal retains at least 2,412,056,576 bytes, under the same 2 GiB floor. This
+adds installed composition and selected product-journey evidence. Hosts,
+conversation responses and external-source receipts remain synthetic; the
+backend, CLI, Node, filesystem and Chrome are real. Prior scenarios retain their
+own tested revisions. No real model, native WebView, full App/IM lifecycle,
+complete RFC acceptance, merge or release is claimed.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
