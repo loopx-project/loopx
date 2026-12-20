@@ -678,6 +678,10 @@ out four independent qualification lanes in parallel:
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
 
+   Prepare the Chat bundle before parallel lanes start. A full run checks
+   packaged Chat assets against the candidate source before any tests, even
+   with `--resume`. See [the retry instructions](#release-chat-assets).
+
    On hosts with spare capacity, run the same pinned pack command with
    `--only-verify-tree` in a separate output directory alongside pytest. Omit
    both VerifyTree options from the pytest command, leave capacity for the
@@ -1477,6 +1481,19 @@ loopx canary release-qualification \
   --manifest-json release-qualification.json \
   --repo-root .
 ```
+
+<a id="release-chat-assets"></a>
+
+**Chat assets.** When the candidate packages `web/chat/`, the full command
+runs `scripts/chat_bundle.py verify --source` before offline packs, preflight
+or shard reuse. A missing or stale bundle stops the run without installing
+dependencies. To prepare a fresh checkout before parallel lanes start, run
+`uv run --extra test python scripts/chat_bundle.py build --install`. For a
+retry in an exclusive checkout, add `--ensure-chat-bundle` to the qualification
+command to allow installation, rebuild and a second verification on failure.
+The tracked checkout must stay clean and on the same commit. Standalone
+`--only-preflight` and `--only-verify-tree` skip this check unless explicitly
+requested with `--ensure-chat-bundle`.
 
 For each named release, set `LOOPX_PRIVATE_VERIFY_TREES_DIR` to a trusted,
 clean private VerifyTree checkout and `VERIFY_TREE_REVISION` to its reviewed
