@@ -2666,10 +2666,12 @@ def private_lobby_tail(steward):  # noqa: F811
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
-    def read(known=None, status=200, *, opening=None, message=None):
+    def read(known=None, status=200, *, opening=None, message=None, target=False):
         headers = {"X-LoopX-If-Manager-Tail": known} if known else {}
         with closing(http.client.HTTPConnection(*server.server_address, timeout=15)) as connection:
-            if message is not None:
+            if target:
+                connection.request("GET", "/api/chat/app-steward")
+            elif message is not None:
                 connection.request("POST", f"/api/chat/sessions/{sid}/turns", json.dumps({
                     "message": message, "client_turn_id": "local-steward-turn",
                 }), headers)
@@ -2690,6 +2692,34 @@ def private_lobby_tail(steward):  # noqa: F811
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_private_lobby_without_transport_follows_local_grant(private_lobby_tail, steward, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from loopx.capabilities.native_chat.transports import install_conversation_transports
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    _, runtime, *_ = steward
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    unavailable = Mock(side_effect=ValueError("no transport installed"))
+    server = SimpleNamespace(chat_store=store, runtime_controller=runtime)
+    install_conversation_transports(server, observe_default=unavailable, factories=())
+    local = runtime.project_contexts.conversation_bindings
+    monkeypatch.setattr(runtime, "manager_scope_resolver", local.steward_scope)
+    assert read(target=True) == {"ok": True, "binding_id": binding_id, "session_id": sid}
+    assert read(opening=True)["session_id"] == sid
+    submitted = read(status=202, message="Continue the chapter")
+    turn = runtime.wait_for_turn(session_id=sid, turn_id=submitted["turn_id"], timeout_sec=15)
+    assert turn["status"] == "completed"
+    assert read(opening=True)["history"]["messages"][-1]["text"] == turn["response"]["message"]
+
+    local.disconnect(binding_id, expected_revision=local.read()["revision"])
+    for rejected in (read(target=True, status=409), read(opening=True, status=409)):
+        assert rejected["error_code"] == "wrong_manager_session"
+        assert "session_id" not in rejected and "history" not in rejected
+    assert len(store.list_sessions()) == 1
+    unavailable.assert_not_called()
 
 
 def test_offline_selected_steward_continues_and_syncs_once(private_lobby_tail, steward, monkeypatch):  # noqa: F811

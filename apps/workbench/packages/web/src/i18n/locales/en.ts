@@ -4917,6 +4917,7 @@ export const en: Messages = {
   'loopx.stewardMonitors.triggering': 'Triggering…',
   'loopx.stewardMonitors.carrierBusy': 'A background monitor run is already in progress. Wait for it to finish, then retry.',
   'loopx.stewardMonitors.openGoal': 'Open monitor Goal',
+  'loopx.stewardSessionUnavailable': 'Could not open the original steward conversation. Retry or check the local history and access permissions.',
   'loopx.stewardHistory.loadEarlier': 'Load earlier messages',
   'loopx.stewardHistory.loadingEarlier': 'Loading earlier messages…',
   'loopx.stewardHistory.loadEarlierFailed': 'Could not load earlier messages.',

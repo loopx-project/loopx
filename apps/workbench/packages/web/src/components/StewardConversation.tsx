@@ -444,6 +444,7 @@ export function StewardConversation({
     }
     setCapabilities(null);
     setError(managerErrorText(cause, null));
+    if (cause instanceof ManagerError && cause.code === 'wrong_manager_session') return null;
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
       ? parseUnavailableEndpoint(cause)?.agentId ?? null
       : null;
@@ -1608,6 +1609,7 @@ function defaultAgentLabel(agentId: string): string {
 function managerErrorText(cause: unknown, capabilities: ManagerCapabilities | null = null): string {
   if (cause instanceof ManagerError) {
     if (cause.status === 502 || cause.body.error === 'loopx_core_unavailable') return t('loopx.coreDown');
+    if (cause.code === 'wrong_manager_session') return t('loopx.stewardSessionUnavailable');
     if (cause.code === 'session_queue_full') return t('loopx.queueFull');
     if (cause.code === 'agent_endpoint_unavailable') {
       const parsed = parseUnavailableEndpoint(cause);

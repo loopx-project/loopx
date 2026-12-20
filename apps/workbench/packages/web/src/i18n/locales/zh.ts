@@ -4915,6 +4915,7 @@ export const zh = {
   'loopx.stewardMonitors.triggering': '触发中…',
   'loopx.stewardMonitors.carrierBusy': '后台巡检正在运行中，请等待当前巡检完成后再重试。',
   'loopx.stewardMonitors.openGoal': '查看巡检 Goal',
+  'loopx.stewardSessionUnavailable': '暂时无法打开原管家会话。请重试，或检查本机的会话记录和访问权限。',
   'loopx.stewardHistory.loadEarlier': '加载更早消息',
   'loopx.stewardHistory.loadingEarlier': '正在加载更早消息…',
   'loopx.stewardHistory.loadEarlierFailed': '未能加载更早消息。',

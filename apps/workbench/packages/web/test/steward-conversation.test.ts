@@ -11,6 +11,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 registerHooks({ load(url, context, next) {
   return url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context);
 } });
+const { t: translate } = await import('../src/i18n/index.js');
 const { StewardPage } = await import('../src/components/StewardPage.js');
 const {
   ManagerError,
@@ -147,6 +148,23 @@ test('a pending turn submission holds synchronous ownership and late acceptance 
     globalThis.fetch = originalFetch;
     if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
   }
+});
+
+test('a revoked local steward offers retry without reading Lark diagnostics or suggesting reconnection', async ctx => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const paths: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    paths.push(new URL(url, 'http://localhost').pathname);
+    return Response.json({ ok: false, error_code: 'wrong_manager_session', error: 'Check Lark and retry.' }, { status: 409 });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(StewardPage, { token: 'test', failure: null })); await tick(); });
+  ctx.after(async () => { await act(async () => ui.unmount()); });
+  assert.deepEqual(paths, ['/api/loopx/api/chat/sessions']);
+  const rendered = JSON.stringify(ui.toJSON());
+  assert.ok(rendered.includes(translate('loopx.stewardSessionUnavailable')));
+  assert.doesNotMatch(rendered, /Lark|Feishu|飞书/i);
+  assert.equal(ui.root.findByProps({ className: 'steward-chat-failure-actions' }).findAllByType('button').length, 1);
 });
 
 test('a selected or unverified original steward cannot enter local Agent recovery or change the machine profile', async t => {

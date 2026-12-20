@@ -530,7 +530,7 @@ class ChatRequestHandler(
                 host_container=host_container if context_kind == "manager" else None,
             )
         except StewardPageChanged:
-            return self._send_error("Manager conversation changed.", status=409)
+            return self._steward_unavailable()
         except ManagedSessionConflict as exc:
             self._send_error(str(exc), status=409, error_code="managed_session_conflict")
             return
