@@ -390,6 +390,39 @@ def test_todo_reuse_is_bounded_and_unscoped_calls_keep_original_behavior(monkeyp
     assert len(calls) == 4
 
 
+def test_pure_projection_methods_share_exact_inputs_without_cross_method_collisions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def request(method: str, params: dict[str, object], **kwargs: object) -> dict[str, object]:
+        calls.append((method, dict(params)))
+        return {"result": {"method": method, "echo": dict(params), "call": len(calls)}}
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", request)
+    pure_methods = (
+        "agent.capability_gate.evaluate",
+        "agents.scope.evaluate",
+        "quota.delivery_workspace_causality.evaluate",
+        "work_item.interaction_execution.project",
+        "work_item.interaction_cli_channel.project",
+    )
+    with effect_runtime.effect_runtime_request_scope():
+        for method in pure_methods:
+            first = effect_runtime.effect_runtime_result(method, {"goal_id": "g1"})
+            first["echo"]["goal_id"] = "mutated"
+            second = effect_runtime.effect_runtime_result(method, {"goal_id": "g1"})
+            assert second["method"] == method
+            assert second["echo"] == {"goal_id": "g1"}
+            assert second["call"] == first["call"]
+        # Disk-backed capability memory must never be memoized as a pure projection.
+        mem_first = effect_runtime.effect_runtime_result("agent.capability_memory", {"goal_id": "g1"})
+        mem_second = effect_runtime.effect_runtime_result("agent.capability_memory", {"goal_id": "g1"})
+        assert mem_first["call"] != mem_second["call"]
+
+    assert len(calls) == len(pure_methods) + 2
+
+
 def test_scan_runtime_source_snapshot_matches_walk_and_skips_pycache(tmp_path: Path) -> None:
     import os
     import stat

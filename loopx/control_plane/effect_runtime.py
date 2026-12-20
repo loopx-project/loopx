@@ -241,6 +241,14 @@ class _RequestRuntimeRevision:
 _REQUEST_RUNTIME_REVISION: ContextVar[_RequestRuntimeRevision | None] = ContextVar(
     "loopx_effect_runtime_request_revision", default=None,
 )
+_REQUEST_SCOPED_PURE_PROJECTION_METHODS = frozenset({
+    "todo.context.page",
+    "agent.capability_gate.evaluate",
+    "agents.scope.evaluate",
+    "quota.delivery_workspace_causality.evaluate",
+    "work_item.interaction_execution.project",
+    "work_item.interaction_cli_channel.project",
+})
 
 
 def todo_projection_request_identity() -> object | None:
@@ -1862,11 +1870,15 @@ def effect_runtime_result(
     retry_safe: bool = True,
     large_local_snapshot: bool = False,
 ) -> Any:
-    state = _REQUEST_RUNTIME_REVISION.get() if method == "todo.context.page" else None
+    state = (
+        _REQUEST_RUNTIME_REVISION.get()
+        if method in _REQUEST_SCOPED_PURE_PROJECTION_METHODS
+        else None
+    )
 
     def validate_result(result: object) -> object:
         # A caller must explicitly request a bundle.
-        if set(params) == {"summary_display_views"}:
+        if method == "todo.context.page" and set(params) == {"summary_display_views"}:
             views = params["summary_display_views"]
             if not isinstance(views, Mapping):
                 raise AttributeError("summary_display_views must be a mapping")
@@ -1889,7 +1901,7 @@ def effect_runtime_result(
         # and exact integers. Do not infer equality from a digest or Todo id.
         try:
             key = json.dumps(
-                [params, timeout, retry_safe, large_local_snapshot],
+                [method, params, timeout, retry_safe, large_local_snapshot],
                 ensure_ascii=False, allow_nan=False, separators=(",", ":"),
             ).encode("utf-8")
         except (TypeError, ValueError, OverflowError, UnicodeError, RecursionError):
