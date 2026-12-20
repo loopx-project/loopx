@@ -1463,7 +1463,7 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
 def test_verify_tree_shared_ledger_preserves_each_active_mirror(tmp_path: Path) -> None:
     script = """
       import assert from "node:assert/strict";
-      import { writeFileSync } from "node:fs";
+      import { mkdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
       import { join } from "node:path";
       import { evaluateVerifyTreeDrift, LOOPX_VERIFY_TREE_PACK } from "./loopx/control_plane/verify_tree/index.ts";
 
@@ -1474,6 +1474,7 @@ def test_verify_tree_shared_ledger_preserves_each_active_mirror(tmp_path: Path) 
       const rfcPair = ["spec.md", "spec.zh.md"];
       for (const file of rfcPair) writeFileSync(join(root, file), "A B C");
       writeFileSync(join(root, "suite.py"), "");
+      const leaf = { ...base.systemInvariants[0].leafBindings[0], path: "suite.py" };
       const check = (...bindings) => evaluateVerifyTreeDrift({
         repoRoot: root, checkRepoFilesystem: true,
         pack: {
@@ -1481,7 +1482,7 @@ def test_verify_tree_shared_ledger_preserves_each_active_mirror(tmp_path: Path) 
           domains: [], journeys: [], benchmarks: [], subsystemBranches: [], externalPackBindings: [],
           systemInvariants: bindings.map((ledger, i) => ({
             ...base.systemInvariants[0], id: "ABC"[i], ledgerRefs: [ledger],
-            leafBindings: [{ ...base.systemInvariants[0].leafBindings[0], path: "suite.py" }],
+            leafBindings: [{ ...leaf, id: `suite-${i}` }],
           })),
         },
       });
@@ -1502,6 +1503,34 @@ def test_verify_tree_shared_ledger_preserves_each_active_mirror(tmp_path: Path) 
       for (const order of [[missing, active], [active, missing]]) {
         assert.deepEqual(codes(check(...order)), ["LEDGER_MIRROR_MISMATCH", "MISSING_ACTIVE_FILE"]);
       }
+
+      // Replace real files between passes. A directory cannot satisfy a file
+      // obligation, trigger promotion or make the RFC reader throw.
+      const replaceWithDirectory = (name) => {
+        const file = join(root, name);
+        unlinkSync(file);
+        mkdirSync(file);
+        return () => { rmdirSync(file); writeFileSync(file, "A B C"); };
+      };
+      const restoreMirror = replaceWithDirectory(active.chinesePath);
+      assert.deepEqual(codes(check(active)), ["LEDGER_MIRROR_MISMATCH", "MISSING_ACTIVE_FILE"]);
+      assert.deepEqual(check(pending).autoPromotedReservationPaths, []);
+      restoreMirror();
+      assert.ok(check(active).ok);
+
+      const restoreLeaf = replaceWithDirectory(leaf.path);
+      const missingLeaves = check(active, active);
+      assert.equal(missingLeaves.activeLeafCount, 2);
+      assert.deepEqual(codes(missingLeaves), ["MISSING_ACTIVE_FILE", "MISSING_ACTIVE_FILE"]);
+      leaf.lifecycle = "pending_pr_reservation";
+      assert.deepEqual(check(active).autoPromotedReservationPaths, []);
+      restoreLeaf();
+      assert.deepEqual(check(active).autoPromotedReservationPaths, [leaf.path]);
+
+      const restoreSpec = replaceWithDirectory(rfcPair[0]);
+      assert.deepEqual(codes(check(active)), ["MISSING_ACTIVE_FILE"]);
+      restoreSpec();
+      assert.ok(check(active).ok);
     """
     subprocess.run(
         ["node", "--no-warnings", "--input-type=module", "-e", script, str(tmp_path)],

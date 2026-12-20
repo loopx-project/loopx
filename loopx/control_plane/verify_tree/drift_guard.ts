@@ -1289,25 +1289,39 @@ export function evaluateVerifyTreeDrift(
   const boundLeafPaths = new Set<string>();
   const boundLedgerPaths = new Set<string>();
 
+  // Observe shared paths once per evaluation. Keep each binding's obligations
+  // independent and recheck the filesystem on the next invocation.
+  const files = new Map<string, boolean>();
+  const hasEvidenceFile = (rel: string): boolean => {
+    const known = files.get(rel);
+    if (known !== undefined) return known;
+    let present = false;
+    try {
+      present = statSync(path.join(repoRoot, rel), { throwIfNoEntry: false })?.isFile() ?? false;
+    } catch (err) {
+      // Keep inaccessible paths and symlink loops on the missing-evidence path.
+      if (!["EACCES", "EPERM", "ELOOP", "ENOTDIR"].includes(getErrnoCode(err) ?? "")) throw err;
+    }
+    files.set(rel, present);
+    return present;
+  };
+
   for (const leaf of allLeafBindings.values()) {
     const norm = normalizeRelPath(leaf.path);
     boundLeafPaths.add(norm);
-    const exists = checkRepoFilesystem
-      ? existsSync(path.join(repoRoot, norm))
-      : true;
     if (leaf.lifecycle === "active") {
       activeLeafCount += 1;
-      if (checkRepoFilesystem && !exists) {
+      if (checkRepoFilesystem && !hasEvidenceFile(norm)) {
         findings.push({
           code: "MISSING_ACTIVE_FILE",
           severity: "error",
           subject: norm,
-          message: `Active VerifyTree leaf '${leaf.id}' points to missing path '${norm}'.`,
+          message: `Active VerifyTree leaf '${leaf.id}' requires a regular file at '${norm}'.`,
         });
       }
     } else {
       pendingReservationCount += 1;
-      if (checkRepoFilesystem && exists) {
+      if (checkRepoFilesystem && hasEvidenceFile(norm)) {
         autoPromotedSet.add(norm);
       }
     }
@@ -1325,8 +1339,8 @@ export function evaluateVerifyTreeDrift(
     boundLedgerPaths.add(en);
     boundLedgerPaths.add(zh);
     if (checkRepoFilesystem) {
-      const enExists = existsSync(path.join(repoRoot, en));
-      const zhExists = existsSync(path.join(repoRoot, zh));
+      const enExists = hasEvidenceFile(en);
+      const zhExists = hasEvidenceFile(zh);
       if (enExists !== zhExists) {
         findings.push({
           code: "LEDGER_MIRROR_MISMATCH",
@@ -1342,7 +1356,7 @@ export function evaluateVerifyTreeDrift(
           code: "MISSING_ACTIVE_FILE",
           severity: "error",
           subject: en,
-          message: `Active VerifyTree ledger checkpoint missing on disk: '${en}' or '${zh}'.`,
+          message: `Active VerifyTree ledger checkpoint requires regular files at both paths: '${en}' and '${zh}'.`,
         });
       }
       if (!active && lifecycles.has("pending_pr_reservation") && enExists && zhExists) {
@@ -1442,12 +1456,12 @@ export function evaluateVerifyTreeDrift(
     ];
     for (const rfcRel of pack.rfcPair) {
       const rfcAbs = path.join(repoRoot, rfcRel);
-      if (!existsSync(rfcAbs)) {
+      if (!hasEvidenceFile(rfcRel)) {
         findings.push({
           code: "MISSING_ACTIVE_FILE",
           severity: "error",
           subject: rfcRel,
-          message: `Canonical VerifyTree RFC '${rfcRel}' is missing on disk.`,
+          message: `Canonical VerifyTree RFC '${rfcRel}' must be a regular file.`,
         });
         continue;
       }
