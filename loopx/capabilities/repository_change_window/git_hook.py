@@ -16,11 +16,13 @@ from ...registry import atomic_write_json
 from .policy import ChangeWindowPolicy, evaluate_policy
 from .repository import (
     RepositoryChangeWindowError,
+    effective_config_scopes,
     git,
     git_text,
     repository_root,
     repository_common_dir,
     repository_identity,
+    repository_paths,
     resolve_repository_context,
 )
 
@@ -257,25 +259,6 @@ def _effective_hooks_path(repo: Path) -> Path:
     return (raw if raw.is_absolute() else repo / raw).resolve()
 
 
-def _effective_config_scope(repo: Path, key: str) -> str | None:
-    output = git_text(
-        repo,
-        "config",
-        "--show-scope",
-        "--get",
-        key,
-        check=False,
-    )
-    if not output:
-        return None
-    scope = output.split(None, 1)[0].strip().lower()
-    return (
-        scope
-        if scope in {"system", "global", "local", "worktree", "command"}
-        else "unknown"
-    )
-
-
 def _bounded_regular_text(path: Path) -> str | None:
     if path.is_symlink():
         return None
@@ -316,10 +299,12 @@ def _recognized_legacy_global_guard(
     return None
 
 
-def _external_guard_diagnostic(*, repo: Path) -> dict[str, Any]:
-    hooks_scope = _effective_config_scope(repo, "core.hooksPath")
-    ssh_scope = _effective_config_scope(repo, "core.sshCommand")
-    hooks_root = _effective_hooks_path(repo)
+def _external_guard_diagnostic(*, repo: Path, hooks_root: Path | None = None) -> dict[str, Any]:
+    scopes = effective_config_scopes(repo, ("core.hooksPath", "core.sshCommand"))
+    hooks_scope = scopes["core.hooksPath"]
+    ssh_scope = scopes["core.sshCommand"]
+    if hooks_root is None:
+        hooks_root = _effective_hooks_path(repo)
     hooks_configured = hooks_scope is not None
     ssh_configured = ssh_scope is not None
     surfaces = [
@@ -823,12 +808,13 @@ def git_hook_provider_status(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     # Status is repository-scoped and needs a valid HEAD without checkout identity.
-    root = repository_root(repo_path)
-    common_dir = repository_common_dir(root, require_commit=True)
+    root, common_dir, hooks_root, _head_oid = repository_paths(
+        repo_path, require_commit=True, include_hooks_path=True
+    )
     identity = repository_identity(root, common_dir)
     state_path = _state_path(common_dir)
     if not state_path.exists():
-        external_guard = _external_guard_diagnostic(repo=root)
+        external_guard = _external_guard_diagnostic(repo=root, hooks_root=hooks_root)
         return {
             "ok": True,
             "schema_version": PROVIDER_STATUS_SCHEMA_VERSION,

@@ -196,7 +196,7 @@ def _git_path_line(repo: Path, *args: str) -> str:
     )
 
 
-def repository_root(repo_path: str | Path) -> Path:
+def _validated_repo_dir(repo_path: str | Path) -> Path:
     expanded = expand_user_path(repo_path, field="repo_path")
     try:
         lstat_result = os.lstat(expanded)
@@ -222,8 +222,91 @@ def repository_root(repo_path: str | Path) -> Path:
     if not stat.S_ISDIR(target_stat.st_mode):
         raise RepositoryChangeWindowError("repo_path must be a directory")
 
-    requested = expanded.resolve()
+    return expanded.resolve()
+
+
+def repository_root(repo_path: str | Path) -> Path:
+    requested = _validated_repo_dir(repo_path)
     return Path(_git_path_line(requested, "rev-parse", "--show-toplevel")).resolve()
+
+
+def repository_paths(
+    repo_path: str | Path,
+    *,
+    require_commit: bool = False,
+    include_hooks_path: bool = False,
+) -> tuple[Path, Path, Path | None, str | None]:
+    """Resolve root, common_dir, optional hooks_path, and optional HEAD commit in one git call."""
+    requested = _validated_repo_dir(repo_path)
+    rev_args = ["rev-parse", "--show-toplevel", "--git-common-dir"]
+    if include_hooks_path:
+        rev_args.extend(["--git-path", "hooks"])
+    if require_commit:
+        rev_args.extend(["--verify", "HEAD^{commit}"])
+    expected_lines = 2 + int(include_hooks_path) + int(require_commit)
+    output = _git_path_line(requested, *rev_args)
+    lines = output.splitlines()
+    if len(lines) != expected_lines or any(not line for line in lines):
+        root = Path(_git_path_line(requested, "rev-parse", "--show-toplevel")).resolve()
+        common_dir = repository_common_dir(root, require_commit=require_commit)
+        hooks_path: Path | None = None
+        if include_hooks_path:
+            raw_hooks = Path(git_text(root, "rev-parse", "--git-path", "hooks"))
+            hooks_path = (raw_hooks if raw_hooks.is_absolute() else root / raw_hooks).resolve()
+        head_oid = (
+            git_text(root, "rev-parse", "--verify", "HEAD^{commit}")
+            if require_commit
+            else None
+        )
+        return root, common_dir, hooks_path, head_oid
+    root = Path(lines[0]).resolve()
+    raw_common = Path(lines[1])
+    common_dir = (raw_common if raw_common.is_absolute() else requested / raw_common).resolve()
+    cursor = 2
+    hooks_path = None
+    if include_hooks_path:
+        raw_hooks = Path(lines[cursor])
+        hooks_path = (raw_hooks if raw_hooks.is_absolute() else requested / raw_hooks).resolve()
+        cursor += 1
+    head_oid = lines[cursor].strip() if require_commit else None
+    return root, common_dir, hooks_path, head_oid
+
+
+def effective_config_scopes(
+    repo: Path,
+    keys: tuple[str, ...],
+) -> dict[str, str | None]:
+    """Resolve effective git config scopes for multiple keys in one git call."""
+    scopes: dict[str, str | None] = {key: None for key in keys}
+    if not keys:
+        return scopes
+    key_by_lower = {key.lower(): key for key in keys}
+    pattern = "^(" + "|".join(re.escape(key.lower()) for key in keys) + ")$"
+    result = git(
+        repo,
+        "config",
+        "--show-scope",
+        "--null",
+        "--get-regexp",
+        pattern,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout:
+        return scopes
+    valid_scopes = {"system", "global", "local", "worktree", "command"}
+    tokens = result.stdout.split(b"\0")
+    for index in range(0, len(tokens) - 1, 2):
+        raw_scope = tokens[index]
+        raw_entry = tokens[index + 1]
+        if not raw_scope or not raw_entry:
+            continue
+        key_name = raw_entry.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip().lower()
+        canonical_key = key_by_lower.get(key_name)
+        if canonical_key is None:
+            continue
+        scope_name = raw_scope.decode("utf-8", errors="replace").strip().lower()
+        scopes[canonical_key] = scope_name if scope_name in valid_scopes else "unknown"
+    return scopes
 
 
 def repository_common_dir(repo: Path, *, require_commit: bool = False) -> Path:
@@ -273,8 +356,10 @@ def repository_identity(repo: Path, common_dir: Path) -> str:
 
 
 def resolve_repository_context(repo_path: str | Path) -> RepositoryContext:
-    root = repository_root(repo_path)
-    common_dir = repository_common_dir(root)
+    root, common_dir, _hooks_path, head_oid = repository_paths(
+        repo_path, require_commit=True
+    )
+    assert head_oid is not None
     branch = (
         git_text(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
         or None
@@ -284,7 +369,6 @@ def resolve_repository_context(repo_path: str | Path) -> RepositoryContext:
         "worktree_"
         + hashlib.sha256(str(repository_git_dir(root)).encode("utf-8")).hexdigest()[:20]
     )
-    head_oid = git_text(root, "rev-parse", "--verify", "HEAD^{commit}")
     return RepositoryContext(
         root=root,
         common_dir=common_dir,
