@@ -141,7 +141,9 @@ test('what a worktree would take with it is counted, and removing it takes the b
   assert.deepEqual(await worktreeLeftovers(dir, tree), { changes: 0, commits: 0 });
 
   writeFileSync(join(tree.root, 'draft.md'), 'changed again\n');
-  await removeWorktree(dir, tree);
+  await assert.rejects(removeWorktree(dir, tree));
+  assert.equal(readFileSync(join(tree.root, 'draft.md'), 'utf8'), 'changed again\n');
+  await removeWorktree(dir, tree, true);
   assert.equal(existsSync(tree.root), false);
   assert.equal(git(dir, 'branch', '--list', 'loopx-workbench/*'), '');
   assert.equal(git(dir, 'worktree', 'list').split('\n').length, 1);
@@ -158,4 +160,68 @@ test('a rename is one change', async () => {
   const dir = repo();
   git(dir, 'mv', 'README.md', 'READ.md');
   assert.equal(await countChanges(dir), 1);
+});
+
+test('removing a missing worktree leaves sibling registrations and branches alone', async () => {
+  const dir = repo();
+  const checkout = (await findCheckout(dir))!;
+  const a = await addWorktree(checkout, 'aaaabbbb');
+  const b = await addWorktree(checkout, 'aaaacccc');
+  for (const t of [a, b]) rmSync(t.root, { recursive: true });
+  await removeWorktree(dir, a);
+  const remaining = git(dir, 'worktree', 'list', '--porcelain');
+  assert.ok(remaining.includes(b.root));
+  assert.ok(!remaining.includes(a.root));
+  assert.equal(git(dir, 'branch', '--format=%(refname:short)', '--list', 'loopx-workbench/*'), b.branch);
+});
+
+test('automatic removal keeps ignored files and edits hidden from Git status', async () => {
+  const dir = repo();
+  const tree = await addWorktree((await findCheckout(dir))!, 'drafts');
+  writeFileSync(join(tree.root, '.env'), 'private draft');
+  assert.equal(await countChanges(tree.root), 0);
+  assert.equal((await worktreeLeftovers(dir, tree)).changes, 1);
+  await assert.rejects(removeWorktree(dir, tree));
+  assert.equal(readFileSync(join(tree.root, '.env'), 'utf8'), 'private draft');
+  rmSync(join(tree.root, '.env'));
+  for (const flag of ['assume-unchanged', 'skip-worktree']) {
+    git(tree.root, 'update-index', '--' + flag, 'README.md');
+    writeFileSync(join(tree.root, 'README.md'), 'draft');
+    assert.equal(await countChanges(tree.root), 0);
+    await assert.rejects(removeWorktree(dir, tree));
+    assert.equal(readFileSync(join(tree.root, 'README.md'), 'utf8'), 'draft');
+    writeFileSync(join(tree.root, 'README.md'), 'hello\n');
+    git(tree.root, 'update-index', '--no-' + flag, 'README.md');
+  }
+  await removeWorktree(dir, tree);
+});
+
+test('an unreadable index cannot be counted as a clean worktree', async () => {
+  const dir = repo();
+  const tree = await addWorktree((await findCheckout(dir))!, 'aaaadddd');
+  writeFileSync(join(git(tree.root, 'rev-parse', '--absolute-git-dir'), 'index'), 'invalid');
+  await assert.rejects(worktreeLeftovers(dir, tree));
+});
+
+test('a linked worktree container cannot redirect creation outside the repository', async () => {
+  const dir = repo();
+  const other = repo();
+  symlinkSync(other, join(dir, WORKTREES_DIR), 'dir');
+  await assert.rejects(addWorktree((await findCheckout(dir))!, 'aaaaeeee'));
+  assert.equal(existsSync(join(other, 'aaaaeeee')), false);
+  assert.equal(git(dir, 'branch', '--list', 'loopx-workbench/*'), '');
+});
+
+test('cleanup rejects a locked tree, a replaced checkout and a different branch even when forced', async () => {
+  const dir = repo();
+  const tree = await addWorktree((await findCheckout(dir))!, 'aaaa1111');
+  git(dir, 'worktree', 'lock', '--reason', 'in use', tree.root);
+  await assert.rejects(worktreeLeftovers(dir, tree));
+  git(dir, 'worktree', 'unlock', tree.root);
+  await assert.rejects(removeWorktree(dir, { ...tree, branch: 'main' }, true));
+  rmSync(join(tree.root, '.git'));
+  writeFileSync(join(tree.root, 'keep.txt'), 'replacement');
+  await assert.rejects(removeWorktree(dir, tree, true));
+  assert.equal(readFileSync(join(tree.root, 'keep.txt'), 'utf8'), 'replacement');
+  assert.equal(git(dir, 'rev-parse', tree.branch), git(dir, 'rev-parse', 'HEAD'));
 });

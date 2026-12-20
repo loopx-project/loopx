@@ -94,7 +94,7 @@ import { buildTrace, type TurnTrace } from './trace.js';
 import { aggregateThreadStats, statsOfTrace, type ThreadStats, type TurnStatsRow } from './turn-stats.js';
 import { askedText } from './util.js';
 import { MessageEdits } from './message-edits.js';
-import { addWorktree, countChanges, findCheckout, initRepository, removeWorktree, samePath, worktreeLeftovers, type Checkout, type Worktree } from './worktrees.js';
+import { addWorktree, countChanges, findCheckout, initRepository, removeWorktree, rollbackWorktree, samePath, worktreeLeftovers, type Checkout, type Worktree } from './worktrees.js';
 import { isProbeSession, offeredSessionDir } from './local-sessions.js';
 
 /** Why a copy cannot get a worktree of its own, said to whoever asked for one anyway. */
@@ -470,6 +470,7 @@ export class ThreadManager {
   private readonly admittingHandoffs = new Map<HandoffAdmission, string>();
   private readonly startingTurns = new Map<string, Promise<unknown>>();
   private readonly changingModes = new Set<string>();
+  private readonly removingWorktrees = new Set<string>();
   /** Turns that asked the agent for a `[进度]` line, read back when they end. */
   private readonly reportTurns = new Set<string>();
   /** Archived threads asking an agent one question (askOnce): they may run, and get nothing added. */
@@ -996,9 +997,9 @@ export class ThreadManager {
     // Where the copy runs. In place, it shares whatever worktree its source stands in.
     let cwd = thread.cwd;
     let worktree = thread.worktree;
-    let added: { main: string; tree: Worktree } | null = null;
+    let added: { from: Checkout; tree: Worktree } | null = null;
     const undoWorktree = async () => {
-      if (added) await removeWorktree(added.main, added.tree).catch(() => undefined);
+      if (added) await rollbackWorktree(added.from, added.tree);
     };
 
     let forkedSessionId: string | null = null;
@@ -1010,7 +1011,7 @@ export class ThreadManager {
         const tree = await addWorktree(plan.checkout, copyId.slice(0, 8)).catch((err) => {
           throw new HttpError(500, `could not add a git worktree: ${err instanceof Error ? err.message : err}`);
         });
-        added = { main: plan.checkout.main, tree };
+        added = { from: plan.checkout, tree };
         cwd = plan.checkout.prefix ? join(tree.root, plan.checkout.prefix) : tree.root;
         // `.worktrees` could be a link to somewhere else; where it really is still has to be allowed.
         if (!isWithinWorkdirs(cwd, this.workdirs)) throw new HttpError(400, WORKTREE_REFUSALS.outside_workdirs);
@@ -1025,7 +1026,6 @@ export class ThreadManager {
       throw new HttpError(502, `could not fork the ${thread.agent} session: ${err instanceof Error ? err.message : err}`);
     }
 
-    if (!lightweight) this.attachments.copyThread(thread.id, copyId);
     const forkTag = grouped && rawTag ? rawTag : null;
     const forkGroup = grouped ? this.forkGroupRoot(thread) : null;
     const forkKind: ForkKind | null = grouped
@@ -1066,6 +1066,7 @@ export class ThreadManager {
       ? 'execute'
       : sourceWorkMode;
     try {
+      if (!lightweight) this.attachments.copyThread(thread.id, copyId);
       this.store.transaction(() => {
         this.store.createThread({
           id: copyId,
@@ -2969,6 +2970,19 @@ export class ThreadManager {
    * `force` says the user has seen the count and means it.
    */
   async deleteThread(id: string, opts: { agentSession?: boolean; worktree?: boolean; force?: boolean; ifEmpty?: boolean } = {}): Promise<void> {
+    if (this.removingWorktrees.has(id)) throw new HttpError(409, 'Worktree removal in progress');
+    if (!opts.worktree) return this.deleteThreadReady(id, opts);
+    // Reserve the thread before the first Git probe. Cleanup must not race a new or pending turn.
+    if (this.startingTurns.has(id) || this.sessionStarts.has(id)) throw new HttpError(409, 'Thread is starting');
+    this.removingWorktrees.add(id);
+    try {
+      await this.deleteThreadReady(id, opts);
+    } finally {
+      this.removingWorktrees.delete(id);
+    }
+  }
+
+  private async deleteThreadReady(id: string, opts: NonNullable<Parameters<ThreadManager['deleteThread']>[1]>): Promise<void> {
     const thread = this.getThread(id);
     if (this.loopx?.handoffLocked?.(id)) throw new HttpError(409, 'Keep the original session for its managed Agent', { code: 'handoff_locked' });
     if (this.running.has(id)) throw new HttpError(409, 'cancel the running turn before deleting this thread');
@@ -2993,7 +3007,9 @@ export class ThreadManager {
       }
       // `<repository>/.worktrees/<name>`: the repository is two levels up.
       const main = dirname(dirname(tree.root));
-      const left = await worktreeLeftovers(main, tree);
+      const left = await worktreeLeftovers(main, tree).catch(() => {
+        throw new HttpError(409, 'Cannot verify the worktree and branch. Check the repository before deleting.');
+      });
       if ((left.changes > 0 || left.commits > 0) && !opts.force) {
         throw new HttpError(409, 'the worktree holds work that exists nowhere else', { code: 'worktree_dirty', ...left });
       }
@@ -3001,6 +3017,11 @@ export class ThreadManager {
     }
     await this.dropSession(id);
     if (opts.ifEmpty) {
+      // Keep the recovery record available if Git refuses cleanup.
+      if (doomed) {
+        assertEmpty();
+        await removeWorktree(doomed.main, doomed.tree, opts.force);
+      }
       // Atomically verify the thread still has zero accepted/queued work and delete it in one transaction
       // so a racing or previously completed turn can never be wiped.
       this.store.transaction(() => {
@@ -3012,9 +3033,6 @@ export class ThreadManager {
         this.goals.delete(id);
         this.store.deleteThread(id);
       });
-      if (doomed) {
-        await removeWorktree(doomed.main, doomed.tree).catch(() => undefined);
-      }
       this.attachments.removeThread(id);
       return;
     }
@@ -3033,7 +3051,7 @@ export class ThreadManager {
     }
     if (doomed) {
       try {
-        await removeWorktree(doomed.main, doomed.tree);
+        await removeWorktree(doomed.main, doomed.tree, opts.force);
       } catch (err) {
         throw new HttpError(502, `could not remove the worktree: ${err instanceof Error ? err.message : err}`);
       }
@@ -3422,17 +3440,17 @@ export class ThreadManager {
     const speed = input.speed == null ? null : await this.validateSpeed(input.agent, model, input.speed);
     const title = (input.title ?? '').trim() || 'New thread';
     // A new thread has no conversation to move, so any agent can start in a worktree.
-    let added: { main: string; tree: Worktree; cwd: string } | null = null;
+    let added: { from: Checkout; tree: Worktree; cwd: string } | null = null;
     if (input.worktree === true) {
       const plan = await this.checkoutFor(cwd);
       if (!plan.checkout) throw new HttpError(400, WORKTREE_REFUSALS[plan.reason]);
       const tree = await addWorktree(plan.checkout, id.slice(0, 8)).catch((err) => {
         throw new HttpError(500, `could not add a git worktree: ${err instanceof Error ? err.message : err}`);
       });
-      added = { main: plan.checkout.main, tree, cwd: plan.checkout.prefix ? join(tree.root, plan.checkout.prefix) : tree.root };
+      added = { from: plan.checkout, tree, cwd: plan.checkout.prefix ? join(tree.root, plan.checkout.prefix) : tree.root };
       // `.worktrees` could be a link to somewhere else; where it really is still has to be allowed.
       if (!isWithinWorkdirs(added.cwd, this.workdirs)) {
-        await removeWorktree(added.main, tree).catch(() => undefined);
+        await rollbackWorktree(added.from, tree);
         throw new HttpError(400, WORKTREE_REFUSALS.outside_workdirs);
       }
     }
@@ -3467,7 +3485,7 @@ export class ThreadManager {
         ...(added ? { worktree: { root: added.tree.root, branch: added.tree.branch, of: cwd } } : inheritedWorktree ? { worktree: inheritedWorktree } : {}),
       });
     } catch (err) {
-      if (added) await removeWorktree(added.main, added.tree).catch(() => undefined);
+      if (added) await rollbackWorktree(added.from, added.tree);
       throw err;
     }
     this.emitThreadEvent(thread.id, null, 'thread.created', { agent: thread.agent, cwd: thread.cwd });
@@ -3708,6 +3726,7 @@ export class ThreadManager {
     admission?: Parameters<ThreadManager['startTurnReady']>[5],
     personalControl?: { assistantSay: string; authorize?: () => void },
   ): Promise<{ turnId: string } | { queued: true; id: string }> {
+    if (this.removingWorktrees.has(threadId)) return Promise.reject(new HttpError(409, 'Worktree removal in progress'));
     // Setup may await discovery or an idle runtime refresh. Keep competing sends in order.
     if (typeof admission === 'object') this.admittingHandoffs.set(admission, threadId);
     const previous = this.startingTurns.get(threadId) ?? Promise.resolve();
