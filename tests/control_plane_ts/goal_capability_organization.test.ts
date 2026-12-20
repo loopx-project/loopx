@@ -46,6 +46,27 @@ test("direct-first: already-enabled applicable capability wins over a proposed t
   assert.equal(plan.execution_authorized, false);
 });
 
+test("distinct direct options give the same advice in either order without opening a trial", () => {
+  const source = { ...trial, enabled: true };
+  const plan = (...candidates: object[]) =>
+    planCapabilityImprovement(policy, { gap_ref: "example/gap", candidates }, scope);
+  for (const other of [{ ...source, capability_id: "compare" }, { ...source, configuration_ref: "owner/v2" }]) {
+    const options = [source, other, { ...trial, capability_id: "alternative" }];
+    const before = structuredClone(options);
+    const result = plan(...options);
+    assert.deepEqual(options, before);
+    assert.deepEqual(result, plan(...[...options].reverse()));
+    assert.equal(result.recommendation, "continue_current_work");
+    assert.equal(result.reason_code, "multiple_direct_capabilities");
+    assert.equal(result.execution_authorized, false);
+    assert.equal(result.capability_id, undefined);
+    assert.equal(result.configuration_ref, undefined);
+    assert.equal(result.trial_basis_digest, undefined);
+  }
+  assert.deepEqual(plan(source, { ...source }), plan(source));
+  assert.deepEqual(plan(source, { ...source, configuration_ref: null }), plan(source));
+});
+
 test("trial needs applicability, explicit off state, owner, effect and rollback refs", () => {
   const plan = (candidate: object) => planCapabilityImprovement(policy, { gap_ref: "example/gap", candidates: [candidate] });
   assert.equal(plan(trial).recommendation, "propose_reversible_trial");
