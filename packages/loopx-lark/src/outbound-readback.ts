@@ -409,6 +409,60 @@ export function larkReadbackMatchesOutbound(options: {
   return normalizedLarkLines(actualText) === expectedText;
 }
 
+type ReplyRoute = {
+  mode: "source_thread" | "chat_root" | null;
+  chatId: string;
+  sourceId: string;
+  source: Record<string, unknown>;
+  // The transport projects the original message for threaded replies. A null
+  // parents observation means malformed evidence, an empty list means absent.
+  observed: {
+    chatId: string | null;
+    messageId: string | null;
+    threadId: unknown;
+    rootId: unknown;
+    position: string;
+    parents: string[] | null;
+    deleted?: unknown;
+  } | null;
+};
+
+export function replyPlacementMatches(route: ReplyRoute, message: Record<string, unknown>, editing: boolean): boolean | null {
+  const { mode, chatId, sourceId, source, observed } = route;
+  if (message.deleted === true || observed?.deleted === true ||
+      (message.chat_id && message.chat_id !== chatId) || (editing && message.chat_id !== chatId)) return false;
+  if (!observed?.chatId) return null;
+  if (observed.chatId !== chatId) return false;
+  if ([message.deleted, observed.deleted].some(value => value !== undefined && value !== false)) return null;
+  if (editing) {
+    const sender = message.sender;
+    if (!sender || typeof sender !== "object" || !("sender_type" in sender) || sender.sender_type !== "app") return false;
+  }
+  const { messageId, rootId, threadId, position, parents } = observed;
+  if (mode === null) return parents === null ? null : parents.every(id => id === sourceId);
+  if (mode === "chat_root") {
+    if (!messageId) return null;
+    if ([sourceId, source.root_id, source.parent_id].includes(messageId) || parents?.length ||
+        (rootId != null && rootId !== "" && rootId !== messageId)) return false;
+    if (!parents) return null;
+    if (position === "-1") return true;
+    if (/^[0-9]+$/.test(position)) return false;
+    return position || (threadId != null && threadId !== "") ? null : true;
+  }
+  if (mode !== "source_thread" || !sourceId) return false;
+  if (!messageId) return null;
+  // A reply can promote a top-level message into a thread. Thread membership
+  // alone cannot establish the direct parent.
+  const thread = source.thread_id;
+  const root = source.root_id || (!thread && !source.parent_id ? sourceId : null);
+  if (messageId === sourceId || messageId === root ||
+      (root && rootId != null && rootId !== "" && rootId !== root) ||
+      (thread && threadId != null && threadId !== "" && threadId !== thread) ||
+      position === "-1" || parents?.some(id => id !== sourceId)) return false;
+  if (!parents?.length || (position && !/^[0-9]{1,12}$/.test(position))) return null;
+  return !root && (!thread || threadId !== thread) ? null : true;
+}
+
 function defaultReplyPlacement(
   policy: unknown,
   source: Record<string, unknown> | null,

@@ -5,7 +5,9 @@
  * and `markdown_parts.py` as the single cross-stack source of truth.
  */
 
-import { LARK_POST_REQUEST_MAX_BYTES, LarkOutboundTextError } from "./outbound-readback.ts";
+import {
+  LARK_POST_REQUEST_MAX_BYTES, LarkOutboundTextError, larkReadbackMatchesOutbound, replyPlacementMatches,
+} from "./outbound-readback.ts";
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
 const FENCE_OPEN_LINE_RE = /^ {0,3}(`{3,}|~{3,})[^\n]*\n/;
@@ -368,6 +370,10 @@ function readbackPost(
   return [actual, resolvedKeys];
 }
 
+function postTextMatches(actual: string, text: string): boolean {
+  return actual.replace(/\r\n/g, "\n").trim() === normalizeLarkMarkdownEmphasis(text);
+}
+
 export function larkMarkdownReadbackAttachmentKeys(params: {
   text: string;
   message: Record<string, unknown>;
@@ -379,7 +385,7 @@ export function larkMarkdownReadbackAttachmentKeys(params: {
   const parsed = readbackPost(message, attachmentKeys, attachmentNames, imageKeys);
   if (!parsed) return null;
   const [actual, keys] = parsed;
-  return actual.replace(/\r\n/g, "\n").trim() === normalizeLarkMarkdownEmphasis(text) ? keys : null;
+  return postTextMatches(actual, text) ? keys : null;
 }
 
 export function larkMarkdownReadbackMatches(params: {
@@ -390,6 +396,33 @@ export function larkMarkdownReadbackMatches(params: {
   imageKeys?: readonly string[];
 }): boolean {
   return larkMarkdownReadbackAttachmentKeys(params) !== null;
+}
+
+/** Verify one live observation, including both possible bodies during edit recovery. */
+export function verifyLarkReplyReadback(params: {
+  route: Parameters<typeof replyPlacementMatches>[0];
+  message: Record<string, unknown>;
+  text: string;
+  markdown: boolean;
+  previousText?: string | null;
+  editing: boolean;
+  attachmentKeys: string[];
+  attachmentNames: string[];
+  imageKeys: string[];
+  verifiedBotAliases: Record<string, string> | null;
+}): { placement: boolean | null; matches: boolean; previous: boolean } {
+  const { route, message, text, previousText } = params;
+  const placement = replyPlacementMatches(route, message, params.editing);
+  if (!params.markdown) {
+    const matches = larkReadbackMatchesOutbound({
+      outboundText: text, message, verifiedBotAliases: params.verifiedBotAliases,
+    });
+    return { placement, matches, previous: false };
+  }
+  const post = readbackPost(message, params.attachmentKeys, params.attachmentNames, params.imageKeys);
+  const matches = post !== null && postTextMatches(post[0], text);
+  const previous = !matches && previousText != null && post !== null && postTextMatches(post[0], previousText);
+  return { placement, matches, previous };
 }
 
 /** Measure exact provider post request JSON size in UTF-8 bytes. */
