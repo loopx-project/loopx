@@ -28,7 +28,7 @@ def write_executable(path: Path, body: str) -> None:
 
 def run_script(fake_bin: Path, home: Path, args: list[str], *, schema_version: int, write_enabled: bool = False, extra_env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
     env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if k not in ("LOOPX_CHAT_SCAN_PATHS_JSON", "LOOPX_GLOBAL_REGISTRY")},
         "HOME": str(home),
         "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
         "FAKE_STATUS_CONTRACT_SCHEMA_VERSION": str(schema_version),
