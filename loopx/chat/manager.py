@@ -543,18 +543,15 @@ def _controller_endpoint_availability(
             return {}
     if not isinstance(rows, list):
         return {}
-    runtime_resolver = getattr(controller, "manager_runtime_profile", None)
-    if callable(runtime_resolver):
-        try:
-            runtime = runtime_resolver()
-        except Exception:  # noqa: BLE001 - availability readback remains advisory.
-            runtime = None
-        if isinstance(runtime, Mapping):
-            from .endpoint_catalog import project_steward_endpoint_capabilities
+    from .endpoint_catalog import steward_oar_available
 
-            rows = project_steward_endpoint_capabilities(rows, runtime.get("runtime_profile"))
+    resolver = getattr(controller, "manager_runtime_profile", None)
+    try:
+        runtime = resolver() if callable(resolver) else None
+    except Exception:  # noqa: BLE001 - availability readback remains advisory.
+        runtime = None
     return {
-        str(row.get("agent_id")): bool(row.get("available") or row.get("steward_available"))
+        str(row.get("agent_id")): row.get("available") is True or steward_oar_available(row, runtime)
         for row in rows
         if isinstance(row, Mapping) and str(row.get("agent_id") or "")
     }

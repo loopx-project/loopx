@@ -12,6 +12,7 @@ render as *needs configuration* rather than as a session-open failure.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import shutil
 from pathlib import Path
@@ -72,24 +73,28 @@ OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS: frozenset[str] = frozenset(
 OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS: frozenset[str] = frozenset({"agy-cli"})
 
 
+def trusted_owner_oar(agent_id: str, runtime: Mapping[str, Any] | None) -> bool:
+    return (agent_id in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+            and isinstance(runtime, Mapping) and runtime.get("runtime_profile") == "trusted_owner")
+
+
+def steward_oar_available(row: Mapping[str, Any], runtime: Mapping[str, Any] | None) -> bool:
+    """Read the underlying endpoint facts, never a previously projected permission."""
+    return (trusted_owner_oar(str(row.get("agent_id")), runtime)
+            and row.get("source") == "builtin_oar" and row.get("adapter_kind") == "oar_runtime"
+            and row.get("executable_installed") is True
+            and row.get("unavailable_reason") == "oar_read_only_unavailable")
+
+
 def project_steward_endpoint_capabilities(
     rows: list[dict[str, Any]], runtime_profile: object,
 ) -> list[dict[str, Any]]:
-    """Publish manager-scoped readiness without changing ordinary Chat access."""
-
-    if runtime_profile != "trusted_owner":
-        return rows
-    projected: list[dict[str, Any]] = []
-    for row in rows:
-        if (
-            row.get("agent_id") in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
-            and row.get("source") == "builtin_oar"
-            and row.get("executable_installed") is True
-            and row.get("unavailable_reason") == "oar_read_only_unavailable"
-        ):
-            row = {**row, "steward_available": True}
-        projected.append(row)
-    return projected
+    runtime = {"runtime_profile": runtime_profile}
+    return [
+        {**row, "steward_available": steward_oar_available(row, runtime)}
+        if row.get("source") == "builtin_oar" else row
+        for row in rows
+    ]
 
 
 def _handoff_access(minimum: str, *additional: str) -> dict[str, Any]:

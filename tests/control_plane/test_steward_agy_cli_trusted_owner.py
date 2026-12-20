@@ -167,3 +167,13 @@ def test_trusted_owner_requires_installed_agy_and_rejects_ordinary_goal(
             goal_id="ordinary-goal", agent_id="agy-cli", work_dir=tmp_path,
             objective="Ordinary Goal Chat", mode="new")
     assert not runtime.store.list_sessions()
+
+
+def test_stale_steward_availability_cannot_grant_access_after_profile_change() -> None:
+    raw = {"agent_id": "agy-cli", "source": "builtin_oar", "adapter_kind": "oar_runtime",
+           "executable_installed": True, "available": False, "unavailable_reason": "oar_read_only_unavailable"}
+    trusted, = project_steward_endpoint_capabilities([raw], "trusted_owner")
+    assert trusted["steward_available"] is True and trusted["available"] is False
+    restricted, = project_steward_endpoint_capabilities([trusted], "restricted")
+    assert restricted["steward_available"] is False and restricted["available"] is False
+    assert "steward_available" not in raw

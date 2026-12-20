@@ -194,20 +194,13 @@ def inspect_agent_model_options(controller: ChatRuntimeController, agent_id: str
     from ...chat import providers
     from .machine_defaults import codex_profile_home, load_codex_chat_defaults
     capability = next((row for row in controller.capabilities() if row["agent_id"] == agent_id), None)
-    trusted_steward_available = False
-    if capability is not None and capability.get("available") is not True:
-        from ...chat.endpoint_catalog import OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+    if capability is None or capability.get("available") is not True:
+        from ...chat.endpoint_catalog import steward_oar_available
 
         resolver = getattr(controller, "manager_runtime_profile", None)
-        if agent_id in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS and callable(resolver):
-            runtime = resolver()
-            trusted_steward_available = bool(
-                runtime.get("runtime_profile") == "trusted_owner"
-                and capability.get("executable_installed") is True
-                and capability.get("unavailable_reason") == "oar_read_only_unavailable"
-            )
-    if capability is None or (not capability.get("available") and not trusted_steward_available):
-        raise agent_endpoint_error(agent_id, reason=str((capability or {}).get("unavailable_reason") or ""))
+        runtime = resolver() if capability and capability.get("source") == "builtin_oar" and callable(resolver) else None
+        if not capability or not steward_oar_available(capability, runtime):
+            raise agent_endpoint_error(agent_id, reason=str((capability or {}).get("unavailable_reason") or ""))
     if agent_id == "codex":
         defaults = load_codex_chat_defaults(controller.store.root.parent) if goal_id else {}
         home = codex_profile_home(controller.codex_home, defaults)
