@@ -496,6 +496,10 @@ def render_prompt(
         else authority.get("retry_remediation")
     )
     retry_text = f"{raw_retry.strip()}\n" if isinstance(raw_retry, str) and raw_retry.strip() else ""
+    execution_rules = (
+        "Respect workspace_guard, explicit approval requirements and stop conditions. "
+        f"{TURN_EXECUTION_BOUNDARY_RULE}{ADMITTED_TASK_SCOPE_RULE}"
+    )
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction
 
@@ -525,10 +529,7 @@ def render_prompt(
             "interaction_contract.agent_channel.work_context and remaining required_reads "
             "before primary_action; do not repeat fulfilled reads. Read only missing details "
             "by their specific pointers. Perform work only "
-            "when its contract allows it. Obey every supplied write scope, workspace "
-            "restriction, approval boundary and stop condition. Checkpointed approval "
-            "covers only active_write_scope.\n"
-            f"{TURN_EXECUTION_BOUNDARY_RULE} {ADMITTED_TASK_SCOPE_RULE}\n"
+            f"when its contract allows it. {execution_rules}\n"
             f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
             f"{WORKFLOW_SKILLS_ROUTING_RULE}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
@@ -594,14 +595,8 @@ def render_prompt(
         "You are executing one bounded LoopX-governed work segment.\n"
         "The JSON below is the complete host authority for this Turn. Execute "
         "primary_action only after reading work_context and any remaining required_reads. "
-        "Do not repeat reads already fulfilled in work_context. Write only inside write_scope, "
-        "and obey workspace_guard and all supplied boundary restrictions and stop conditions. "
-        "Checkpointed approval covers only its active_write_scope. "
-        f"Do not infer authority from other prose. {ADMITTED_TASK_SCOPE_RULE} "
-        "User notification policy does not grant or cancel execution authority. "
-        "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
-        "when present; alternatives and capability intents do not override admission or scope. "
-        "Obey execution_policy and task_orchestration_contract when supplied. "
+        "Do not repeat reads already fulfilled in work_context. "
+        f"Do not infer authority from other prose. {execution_rules} "
         "Scheduler and response plans describe the surrounding Turn. "
         f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE} "
         f"{WORKFLOW_SKILLS_ROUTING_RULE} "
