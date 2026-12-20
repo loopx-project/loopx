@@ -1884,9 +1884,54 @@ button.goal-task-session { padding-inline: 7px; }
 }
 .original-live-answer { min-width: 0; margin-top: 8px; overflow-wrap: anywhere; }
 .original-live-answer > .markdown:first-child { margin-top: 0; }
-.original-live-steered {
-  margin: 6px 0 4px; padding-left: 8px; border-left: 2px solid var(--border-strong);
-  font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere;
+
+/* Persisted FIFO queue above the composer, visually identical to single Session. */
+.original-queue-tray { gap: 3px; padding: 0 2px; margin-top: 10px; }
+.original-queue-tray + .original-composer { margin-top: 7px; }
+.original-queue-tray .queue-item { gap: 6px; }
+.original-queue-tray .queue-actions {
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 1px;
+  flex: 0 0 auto; min-width: 0;
+}
+.original-queue-tray .queue-attachments {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: 999px;
+  background: var(--surface); color: var(--muted); font-size: 10.5px; white-space: nowrap;
+}
+.original-queue-tray .queue-now { white-space: nowrap; font-size: 12px; }
+.original-queue-tray .queue-remove:disabled,
+.original-queue-tray .queue-now:disabled { opacity: .42; cursor: default; }
+.original-queue-tray .queue-now:disabled:hover { background: transparent; color: var(--muted); }
+.original-queue-tray .queue-entry.editing .queue-item { flex-wrap: wrap; padding-block: 6px; }
+.original-queue-tray .queue-edit-input {
+  flex: 1 1 180px; min-width: 0; height: 30px; padding: 5px 8px;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit; font-size: 13px;
+  resize: vertical;
+}
+.original-queue-tray .queue-edit-input:focus { outline: 2px solid var(--focus, var(--border-strong)); outline-offset: 1px; }
+.original-queue-tray .queue-save { font-weight: 600; }
+.original-queue-tray .queue-strict-note {
+  padding: 1px 6px 0; color: var(--faint); font-size: 10.5px; line-height: 1.45;
+}
+.original-queue-tray .original-queue-error { margin: 2px 4px 0; }
+
+/* Steered input is its own right-aligned user turn, never nested in thinking steps. */
+.original-steered-list { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 14px; }
+.original-steered-badge {
+  align-self: flex-end; margin: 0 2px 3px 0; color: var(--muted);
+  font-size: 10.5px; font-weight: 500; line-height: 1.35; letter-spacing: .01em;
+}
+.original-steered-message .bubble { max-width: min(85%, 600px); }
+.original-steered-live { margin-top: 4px; }
+@media (max-width: 640px) {
+  .original-queue-tray { padding-inline: 0; }
+  .original-queue-tray .queue-item { gap: 4px; padding-left: 7px; }
+  .original-queue-tray .queue-badge { padding-inline: 6px; font-size: 10.5px; }
+  .original-queue-tray .queue-text { font-size: 12px; }
+  .original-queue-tray .queue-attachments { padding-inline: 4px; font-size: 9.5px; }
+  .original-queue-tray .queue-now,
+  .original-queue-tray .queue-remove { min-height: 32px; }
+  .original-steered-badge { font-size: 10px; }
 }
 @media (max-width: 640px) {
   .original-live-surface { padding: 2px 0 4px; border-radius: 0; }

@@ -21,7 +21,6 @@ import { Lightbox } from './Lightbox';
 import { NoteImageThumb, type NoteImageLoaders } from './NoteImageThumb';
 import { VideoPreview } from './VideoPreview';
 import { isPlayable, isSupportedVideo, MAX_UPLOADS, MAX_VIDEOS, prepareFile, prepareVideo, type PreparedVideo } from '../videos';
-import { SWAP_QUEUE_STEER_EVENT, SWAP_QUEUE_STEER_KEY, readSwapQueueSteer, writeSwapQueueSteer } from './OriginalConversationComposer';
 import {
   IconArchive,
   IconAgents,
@@ -469,26 +468,6 @@ export function Composer({
   const [notePreview, setNotePreview] = useState<{ noteId: string; url: string; name: string } | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingComment, setEditingComment] = useState('');
-  const [swapQueueSteer, setSwapQueueSteer] = useState<boolean>(readSwapQueueSteer);
-  useEffect(() => {
-    setSwapQueueSteer(readSwapQueueSteer());
-    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
-    const sync = () => setSwapQueueSteer(readSwapQueueSteer());
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === SWAP_QUEUE_STEER_KEY) sync();
-    };
-    window.addEventListener('storage', onStorage);
-    window.addEventListener(SWAP_QUEUE_STEER_EVENT, sync);
-    return () => {
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener(SWAP_QUEUE_STEER_EVENT, sync);
-    };
-  }, []);
-  const toggleSwapQueueSteer = () => {
-    const next = !swapQueueSteer;
-    setSwapQueueSteer(next);
-    writeSwapQueueSteer(next);
-  };
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -1106,8 +1085,10 @@ export function Composer({
   const goalControl = text.trim() === '/goal' ? 'show' : text.trim() === '/goal pause' ? 'pause' : text.trim() === '/goal clear' ? 'clear' : null;
   const immediate = !!goalControl && !!goal?.controls.includes(goalControl) && !images.length && !videos.length && !notes.length && !references.length && !mentions.length;
   const runningQueueSteerActive = running && !immediate && !taker && !voiceControls;
-  const primaryRunningMode: 'queue' | 'steer' = swapQueueSteer ? 'steer' : 'queue';
-  const secondaryRunningMode: 'queue' | 'steer' = swapQueueSteer ? 'queue' : 'steer';
+  // Send and plain Enter always queue behind a running turn. Explicit queue
+  // promotion lives in the `.queue` tray; no persisted swap may turn Send into
+  // an interrupting steer.
+  const primaryRunningMode = 'queue' as const;
   const queueFull = running && !immediate && queued.length >= MAX_QUEUED;
   const resolvingReference = referencePaste.pending > 0 || pickingReference || attachedReferences(references, notes).some(value => value.pending);
   const canSend = (hasContent || allowEmptySend) && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
@@ -1385,7 +1366,7 @@ export function Composer({
     if (e.shiftKey || e.altKey || isImeComposing(e)) return;
     if (e.metaKey || e.ctrlKey) {
       e.preventDefault();
-      void submit(runningQueueSteerActive ? secondaryRunningMode : 'send');
+      void submit(runningQueueSteerActive ? 'steer' : 'send');
       return;
     }
     // Desktop: Enter sends (or queues/steers primary mode while running), Shift+Enter inserts a newline. Touch keyboards get the send button instead.
@@ -1863,32 +1844,6 @@ export function Composer({
                 <IconStop size={16} />
               </button>
             )}
-            {runningQueueSteerActive && hasContent && !slow && (
-              <>
-                <button
-                  type="button"
-                  className="tool-btn icon-only composer-swap"
-                  data-composer-swap="true"
-                  aria-pressed={swapQueueSteer}
-                  aria-label={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
-                  title={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
-                  disabled={disabled || busy}
-                  onClick={toggleSwapQueueSteer}
-                >
-                  ⇄
-                </button>
-                <button
-                  type="button"
-                  className="tool-btn composer-secondary-send"
-                  data-composer-secondary={secondaryRunningMode}
-                  disabled={!canSend}
-                  title={secondaryRunningMode === 'steer' ? t('loopx.original.steerShortcutHint', false) : t('loopx.original.queueShortcutHint', false)}
-                  onClick={() => void submit(secondaryRunningMode)}
-                >
-                  {secondaryRunningMode === 'steer' ? t('loopx.original.steerShort') : t('loopx.original.queue')}
-                </button>
-              </>
-            )}
             {/* While a turn runs the send button appears on the right once there is something to queue;
                 the composer's click-capture guard suppresses any ghost click sliding onto stop after send unmounts. */}
             {(voiceControls ? hasContent || slow : !running || hasContent || slow) && (
@@ -1900,8 +1855,8 @@ export function Composer({
                 onPointerCancel={sendPointerCancel}
                 onClick={() => { void submit(); }}
                 disabled={!canSend}
-                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : runningQueueSteerActive && !queueFull ? (primaryRunningMode === 'steer' ? t('loopx.original.steer') : t('composer.queueSend')) : running && !immediate ? t('composer.queueSend') : sendLabel ? sendLabel(hasContent) : t('common.send')}
-                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : runningQueueSteerActive ? (primaryRunningMode === 'steer' ? t('loopx.original.steerShortcutHint', true) : t('loopx.original.queueShortcutHint', true)) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : sendLabel?.(hasContent)}
+                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : runningQueueSteerActive && !queueFull ? t('composer.queueSend') : running && !immediate ? t('composer.queueSend') : sendLabel ? sendLabel(hasContent) : t('common.send')}
+                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : runningQueueSteerActive ? t('loopx.original.queueShortcutHint', true) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : sendLabel?.(hasContent)}
               >
                 {slow ? <span className="send-spinner" aria-hidden="true" /> : <IconSend size={16} />}
               </button>

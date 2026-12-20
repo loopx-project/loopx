@@ -24,6 +24,10 @@ export interface ManagerMessage {
   text: string;
   createdAt: string | null;
   turnId: string | null;
+  /** Present when Core records ingress provenance on a steered user row. */
+  clientIngressId?: string;
+  /** Cancelled queued input remains in Core's journal but is not delivered chat. */
+  queueInputCancelled?: boolean;
 }
 
 // Core supplies the audience-checked replies on the original message. Display
@@ -1008,6 +1012,9 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
+      ...(typeof record.client_ingress_id === 'string' && record.client_ingress_id
+        ? { clientIngressId: record.client_ingress_id } : {}),
+      ...(record.queue_input_cancelled === true ? { queueInputCancelled: true as const } : {}),
     });
   }
   return out;

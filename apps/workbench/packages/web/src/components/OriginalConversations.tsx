@@ -1,4 +1,4 @@
-import { randomUuid } from '../random-id';
+import { randomId } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -21,16 +21,21 @@ import {
   readManagedDirectory,
   ManagedDirectoryChanged,
   readOriginalHistory,
+  readOriginalQueue,
+  mutateOriginalQueuedTurn,
+  steerOriginalQueuedTurn,
   registerGoalAgent,
   runManagedTurn,
   selectPreferredManagedExecutor,
   startManagedSession,
+  supportsManagedQueueSteering,
   verifyManagedLaunch,
   enableManagedLaunch,
   type ManagedExecutorOption,
   type ManagedLaunchOption,
   type ManagedTurnControlState,
   type OriginalConversation,
+  type OriginalQueuedTurn,
 } from '../loopx/original-conversations';
 import {
   applyManagerEvent,
@@ -48,6 +53,7 @@ import { getLoopxHostId } from '../loopx/host-url';
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
+import { OriginalQueueTray } from './OriginalQueueTray';
 import { Popover } from './Popover';
 import { permissionLabel } from './HandoffPicker';
 import { ManagedPermissionButton, useManagedExecutorHandoff } from './ManagedExecutorHandoff';
@@ -110,6 +116,28 @@ export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
   }
 
   return groups.reverse().flat();
+}
+
+function normalizeSteerText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** SSE and the POST acknowledgement can describe the same steering ingress. */
+function mergeSteeringUpdates(...groups: readonly SteeringUpdate[][]): SteeringUpdate[] {
+  const merged: SteeringUpdate[] = [];
+  for (const update of groups.flat()) {
+    const index = merged.findIndex(existing =>
+      Boolean(update.id && (existing.id === update.id || existing.clientIngressId === update.id))
+      || Boolean(update.clientIngressId && (existing.id === update.clientIngressId
+        || existing.clientIngressId === update.clientIngressId))
+      || Boolean(update.messageId && existing.messageId === update.messageId));
+    if (index < 0) {
+      merged.push(update);
+    } else if (update.message.length > merged[index]!.message.length) {
+      merged[index] = { ...merged[index]!, ...update };
+    }
+  }
+  return merged;
 }
 
 type View =
@@ -405,7 +433,7 @@ async function launchEmployee(
     }
   }
   try {
-    const ack = await runManagedTurn(session, token, signal, randomUuid(), stamp);
+    const ack = await runManagedTurn(session, token, signal, randomId(), stamp);
     // A recovered receipt may already be terminal. Let history render it without opening a live stream.
     result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
   } catch {
@@ -486,6 +514,17 @@ function AgentConversations({
   const [view, setView] = useState<View>({ kind: 'loading' });
   useEffect(() => setTechOpen(false), [selected?.sessionId]);
   useEffect(() => {
+    setQueueTurns([]);
+    setOptimisticQueueTurns([]);
+    setQueueError(null);
+    setQueueBusyTurnId(null);
+    setCancelledQueueIds(new Set());
+    setPromotedQueue({});
+    setSteeredExtras([]);
+    setExecutorCapabilities(null);
+    setQueueNonce(0);
+  }, [selected?.sessionId]);
+  useEffect(() => {
     if (active && (view.kind === 'history' || view.kind === 'error')) onOpened?.();
   }, [active, view.kind, onOpened]);
   const visible = useContext(VisibleOriginal)?.visible;
@@ -504,6 +543,37 @@ function AgentConversations({
   const [attempt, retry] = useState(0);
   const [activeTurn, setActiveTurn] = useState<ManagerActiveTurn | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveTurnView | null>(null);
+  const [queueTurns, setQueueTurns] = useState<OriginalQueuedTurn[]>([]);
+  const [optimisticQueueTurns, setOptimisticQueueTurns] = useState<OriginalQueuedTurn[]>([]);
+  const [queueNonce, setQueueNonce] = useState(0);
+  const [queueBusyTurnId, setQueueBusyTurnId] = useState<string | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [cancelledQueueIds, setCancelledQueueIds] = useState<ReadonlySet<string>>(new Set());
+  const [promotedQueue, setPromotedQueue] = useState<Readonly<Record<string, {
+    targetTurnId: string; clientIngressId: string; messageId?: string;
+  }>>>({});
+  const [steeredExtras, setSteeredExtras] = useState<SteeringUpdate[]>([]);
+  const [executorCapabilities, setExecutorCapabilities] = useState<ManagedExecutorOption[] | null>(null);
+  useEffect(() => {
+    setSteeredExtras([]);
+  }, [activeTurn?.turnId]);
+  const viewMessagesRef = useRef<ManagerMessage[]>([]);
+  viewMessagesRef.current = view.kind === 'history' ? view.messages : [];
+  const queueTurnsRef = useRef<OriginalQueuedTurn[]>([]);
+  const refreshQueue = () => setQueueNonce(value => value + 1);
+  const queuedTurns = [
+    ...queueTurns,
+    ...optimisticQueueTurns.filter(local => !queueTurns.some(row => row.turnId === local.turnId)),
+  ].filter(row => !cancelledQueueIds.has(row.turnId) && !promotedQueue[row.turnId]);
+  queueTurnsRef.current = queuedTurns;
+  const activeExecutorId = observed && observed.sessionId === selected?.sessionId
+    ? observed.executorId ?? selected?.executorId
+    : selected?.executorId;
+  const activeExecutorCapability = executorCapabilities?.find(row => row.id === activeExecutorId) ?? null;
+  const steeringSupported = supportsManagedQueueSteering(activeExecutorId, activeExecutorCapability);
+  const activeTurnAllowsSteer = Boolean(activeTurn && ['starting', 'running'].includes(activeTurn.status.toLowerCase()));
+  const canSteerQueue = activeTurnAllowsSteer && steeringSupported;
+  const steeringImages = view.kind === 'history' ? view.steeringImages : false;
   const [control, setControl] = useState<ManagedTurnControlState | null>(null);
   const [controlBusyOp, setControlBusyOp] = useState<{ sessionId: string; gen: number } | null>(null);
   const [controlError, setControlError] = useState<SessionScopedError | null>(() => matchedLaunch?.controlError ?? null);
@@ -763,6 +833,7 @@ function AgentConversations({
       if (controller.signal.aborted || stopped) return;
       clearTimeout(timer);
       consecutiveFailures = 0;
+      refreshQueue();
       void read(true);
     };
     pausePollingRef.current = () => {
@@ -784,6 +855,44 @@ function AgentConversations({
     };
   }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey, handoffPending]);
 
+  // The durable queue is separate from the transcript. Read it whenever an
+  // active turn exists, after explicit queue writes, and on manual refresh.
+  useEffect(() => {
+    if (!selected || (!activeTurn?.turnId && queueNonce === 0)) return;
+    const controller = new AbortController();
+    void readOriginalQueue(selected, token, controller.signal)
+      .then(snapshot => {
+        if (controller.signal.aborted) return;
+        setQueueTurns(snapshot.turns);
+        // The first successful GET owns optimistic rows. If one has already
+        // started, its turn id is absent and history reveals it in FIFO order.
+        setOptimisticQueueTurns([]);
+        setQueueError(null);
+      })
+      .catch(error => {
+        if (controller.signal.aborted) return;
+        const olderCore = error instanceof OriginalConversationReadError
+          ? [400, 404, 405, 501].includes(error.status)
+          : error instanceof Error && /invalid queued turn/i.test(error.message);
+        if (olderCore) {
+          setQueueTurns([]);
+          setOptimisticQueueTurns([]);
+        }
+        // Transient 5xx/network failures preserve the last durable rows.
+      });
+    return () => controller.abort();
+  }, [selected, token, activeTurn?.turnId, queueNonce]);
+
+  // Executor capability metadata refines the conservative Codex/FIFO default.
+  useEffect(() => {
+    if (!selected || !activeTurn?.turnId) return;
+    const controller = new AbortController();
+    void fetchManagedExecutors(token, controller.signal)
+      .then(rows => { if (!controller.signal.aborted) setExecutorCapabilities(rows); })
+      .catch(() => { if (!controller.signal.aborted) setExecutorCapabilities(null); });
+    return () => controller.abort();
+  }, [selected, token, activeTurn?.turnId]);
+
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
     if (!selected || !activeTurn || !active) return;
@@ -801,14 +910,30 @@ function AgentConversations({
             const payload = event.kind === 'turn.steered' ? event.payload : null;
             const id = typeof payload?.client_ingress_id === 'string' ? payload.client_ingress_id : '';
             const messageId = typeof payload?.message_id === 'string' ? payload.message_id : undefined;
+            const queuedTurnId = typeof payload?.queued_turn_id === 'string' ? payload.queued_turn_id : undefined;
+            const queued = queuedTurnId ? queueTurnsRef.current.find(row => row.turnId === queuedTurnId) : undefined;
+            const queuedMessage = queuedTurnId
+              ? viewMessagesRef.current.find(row => row.role === 'user' && row.turnId === queuedTurnId) : undefined;
             const message = typeof payload?.message === 'string' && payload.message.trim()
-              ? payload.message.trim() : t('loopx.original.steerSent');
+              ? payload.message.trim()
+              : queuedMessage?.text || queued?.preview || t('loopx.original.steerSent');
+            if (queuedTurnId) {
+              setPromotedQueue(prev => prev[queuedTurnId] ? prev : {
+                ...prev,
+                [queuedTurnId]: { targetTurnId: activeTurn.turnId, clientIngressId: id,
+                  ...(messageId ? { messageId } : {}) },
+              });
+              setQueueTurns(prev => prev.filter(row => row.turnId !== queuedTurnId));
+              setOptimisticQueueTurns(prev => prev.filter(row => row.turnId !== queuedTurnId));
+              refreshQueue();
+            }
             fold = applyManagerEvent(fold, event);
             const { answer, steps, workSteps, earlierSteps, startedAt, error } = fold;
             setLiveTurn(prev => {
               if (prev?.turnId !== activeTurn.turnId) return prev;
               const steered = payload && (!id || !prev.steered.some(update => update.id === id))
-                ? [...prev.steered, { id, message, messageId }] : prev.steered;
+                ? [...prev.steered, { id, message, messageId,
+                    ...(queuedTurnId ? { queuedTurnId } : {}) }] : prev.steered;
               return { ...prev, answer, steps, workSteps, earlierSteps, startedAt, error, steered };
             });
           },
@@ -817,6 +942,7 @@ function AgentConversations({
         activeTurnRef.current = null;
         setActiveTurn(null);
         setLiveTurn(null);
+        refreshQueue();
         manualRefreshRef.current?.();
       } catch {
         if (streamController.signal.aborted) return;
@@ -824,6 +950,7 @@ function AgentConversations({
         setActiveTurn(null);
         setLiveTurn(null);
         setRefreshError(true);
+        refreshQueue();
         resumePollingRef.current?.();
       }
     })();
@@ -920,6 +1047,130 @@ function AgentConversations({
     setActiveTurn(turn);
   }
 
+  function queuedMessage(turnId: string): ManagerMessage | undefined {
+    return viewMessagesRef.current.find(message => message.role === 'user' && message.turnId === turnId);
+  }
+
+  function publishSteered(turnId: string, update: SteeringUpdate) {
+    const next = { ...update, turnId };
+    setSteeredExtras(prev => mergeSteeringUpdates(prev, [next]));
+    setLiveTurn(prev => prev?.turnId === turnId
+      ? { ...prev, steered: mergeSteeringUpdates(prev.steered, [next]) }
+      : prev);
+  }
+
+  function queueActionError(error: unknown): string {
+    return error instanceof Error && error.message.trim()
+      ? error.message.trim() : t('loopx.original.queueActionFailed');
+  }
+
+  async function handleQueueEdit(turn: OriginalQueuedTurn, text: string): Promise<boolean> {
+    if (!selected || !activeTurn || queueBusyTurnId) return false;
+    const sessionId = selected.sessionId;
+    const { signal, gen } = nextActionSignal();
+    setQueueBusyTurnId(turn.turnId);
+    setQueueError(null);
+    try {
+      const result = await mutateOriginalQueuedTurn(selected, token, turn.turnId, {
+        operationId: randomId(),
+        expectedRevision: turn.inputRevision,
+        action: 'edit',
+        message: text,
+      }, signal);
+      if (signal.aborted || actionGenRef.current !== gen) return false;
+      const patch = (row: OriginalQueuedTurn): OriginalQueuedTurn => row.turnId === turn.turnId
+        ? { ...row, preview: text.slice(0, 240), characterCount: text.length,
+            inputRevision: result.inputRevision, mutation: null }
+        : row;
+      setQueueTurns(prev => prev.map(patch));
+      setOptimisticQueueTurns(prev => prev.map(patch));
+      setView(prev => prev.kind !== 'history' ? prev : {
+        ...prev,
+        messages: prev.messages.map(message => message.role === 'user' && message.turnId === turn.turnId
+          ? { ...message, text } : message),
+      });
+      refreshQueue();
+      return true;
+    } catch (error) {
+      if (!signal.aborted && actionGenRef.current === gen) {
+        setQueueError(queueActionError(error));
+        refreshQueue();
+      }
+      return false;
+    } finally {
+      if (actionGenRef.current === gen) setQueueBusyTurnId(null);
+      if (actionControllerRef.current && actionGenRef.current === gen) actionControllerRef.current = null;
+    }
+  }
+
+  async function handleQueueCancel(turn: OriginalQueuedTurn) {
+    if (!selected || queueBusyTurnId) return;
+    const { signal, gen } = nextActionSignal();
+    setQueueBusyTurnId(turn.turnId);
+    setQueueError(null);
+    try {
+      await mutateOriginalQueuedTurn(selected, token, turn.turnId, {
+        operationId: randomId(),
+        expectedRevision: turn.inputRevision,
+        action: 'cancel',
+      }, signal);
+      if (signal.aborted || actionGenRef.current !== gen) return;
+      setCancelledQueueIds(prev => new Set(prev).add(turn.turnId));
+      setQueueTurns(prev => prev.filter(row => row.turnId !== turn.turnId));
+      setOptimisticQueueTurns(prev => prev.filter(row => row.turnId !== turn.turnId));
+      refreshQueue();
+    } catch (error) {
+      if (!signal.aborted && actionGenRef.current === gen) {
+        setQueueError(queueActionError(error));
+        refreshQueue();
+      }
+    } finally {
+      if (actionGenRef.current === gen) setQueueBusyTurnId(null);
+      if (actionControllerRef.current && actionGenRef.current === gen) actionControllerRef.current = null;
+    }
+  }
+
+  async function handleQueueSteer(turn: OriginalQueuedTurn) {
+    if (!selected || !activeTurn || !canSteerQueue || queueBusyTurnId) return;
+    if (turn.attachmentCount > 0 && !steeringImages) return;
+    const targetTurnId = activeTurn.turnId;
+    const operationId = randomId();
+    const stored = queuedMessage(turn.turnId);
+    const message = stored?.text || turn.preview;
+    const { signal, gen } = nextActionSignal();
+    setQueueBusyTurnId(turn.turnId);
+    setQueueError(null);
+    try {
+      const receipt = await steerOriginalQueuedTurn(selected, token, turn.turnId, {
+        targetTurnId, clientIngressId: operationId,
+      }, signal);
+      if (signal.aborted || actionGenRef.current !== gen) return;
+      setPromotedQueue(prev => ({ ...prev, [turn.turnId]: {
+        targetTurnId, clientIngressId: receipt.clientIngressId,
+        ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
+      } }));
+      setQueueTurns(prev => prev.filter(row => row.turnId !== turn.turnId));
+      setOptimisticQueueTurns(prev => prev.filter(row => row.turnId !== turn.turnId));
+      publishSteered(targetTurnId, {
+        id: receipt.clientIngressId,
+        clientIngressId: receipt.clientIngressId,
+        ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
+        message,
+        ...(stored?.images?.length ? { images: stored.images } : {}),
+        queuedTurnId: turn.turnId,
+      });
+      refreshQueue();
+    } catch (error) {
+      if (!signal.aborted && actionGenRef.current === gen) {
+        setQueueError(queueActionError(error));
+        refreshQueue();
+      }
+    } finally {
+      if (actionGenRef.current === gen) setQueueBusyTurnId(null);
+      if (actionControllerRef.current && actionGenRef.current === gen) actionControllerRef.current = null;
+    }
+  }
+
   function nextActionSignal(): { signal: AbortSignal; gen: number } {
     const gen = ++actionGenRef.current;
     actionControllerRef.current?.abort();
@@ -981,7 +1232,7 @@ function AgentConversations({
     setControlError(null);
     // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
-      const ack = await runManagedTurn(selected, token, signal, randomUuid());
+      const ack = await runManagedTurn(selected, token, signal, randomId());
       if (signal.aborted || actionGenRef.current !== gen) return;
       attachTurn({
         turnId: ack.turnId,
@@ -1060,6 +1311,70 @@ function AgentConversations({
     }
   }
 
+  const allHistoryMessages = view.kind === 'history' ? view.messages : [];
+  const firstUserMessageByTurn = new Map<string, string>();
+  for (const message of allHistoryMessages) {
+    if (message.role === 'user' && message.turnId && !firstUserMessageByTurn.has(message.turnId)) {
+      firstUserMessageByTurn.set(message.turnId, message.id);
+    }
+  }
+  // Core stores each live steer as another user row on the same active Turn,
+  // after that Turn's original prompt. Later rows therefore carry the quiet
+  // "steered" provenance without changing the history resume contract.
+  const isPersistedSteerMessage = (message: ManagerMessage): boolean => {
+    if (message.role !== 'user') return false;
+    if (message.clientIngressId || message.id.startsWith('steer-')) return true;
+    return Boolean(message.turnId && firstUserMessageByTurn.get(message.turnId) !== message.id);
+  };
+  const promotedDuplicateTurnIds = new Set<string>();
+  for (const [queuedTurnId, promotion] of Object.entries(promotedQueue)) {
+    const source = allHistoryMessages.find(message => message.role === 'user' && message.turnId === queuedTurnId);
+    if (!source?.text.trim()) continue;
+    const sourceText = normalizeSteerText(source.text);
+    const originalId = firstUserMessageByTurn.get(promotion.targetTurnId);
+    if (allHistoryMessages.some(message => message.role === 'user'
+      && message.turnId === promotion.targetTurnId && message.id !== originalId
+      && normalizeSteerText(message.text) === sourceText)) {
+      promotedDuplicateTurnIds.add(queuedTurnId);
+    }
+  }
+  const queuedTurnIds = new Set(queuedTurns.map(row => row.turnId));
+  const visibleMessages = allHistoryMessages.filter(message => {
+    if (message.role === 'user' && message.turnId) {
+      if (queuedTurnIds.has(message.turnId) || cancelledQueueIds.has(message.turnId)) return false;
+      const promotion = promotedQueue[message.turnId];
+      if (promotion && (activeTurn?.turnId === promotion.targetTurnId
+        || promotedDuplicateTurnIds.has(message.turnId))) return false;
+    }
+    return message.queueInputCancelled !== true;
+  });
+  const activeSteerTurnId = activeTurn?.turnId ?? liveTurn?.turnId ?? null;
+  const liveSteered = mergeSteeringUpdates(liveTurn?.steered ?? [], steeredExtras).filter(update => {
+    if (update.turnId && update.turnId !== activeSteerTurnId) return false;
+    return !allHistoryMessages.some(message => {
+      if (message.role !== 'user') return false;
+      if (update.messageId && message.id === update.messageId) return true;
+      if (update.clientIngressId && message.clientIngressId === update.clientIngressId) return true;
+      if (update.id && message.clientIngressId === update.id) return true;
+      if (!activeSteerTurnId || message.turnId !== activeSteerTurnId) return false;
+      return normalizeSteerText(message.text) === normalizeSteerText(update.message);
+    });
+  });
+  const steeredBubbles = liveSteered.length ? <div className="original-steered-list" data-steered-list="true">
+    {liveSteered.map((item, index) => <div
+      key={item.messageId || item.clientIngressId || item.id || index}
+      className="row user original-steered-message original-steered-live"
+      data-original-steered="true" data-steer-id={item.clientIngressId || item.id || undefined}>
+      <span className="original-steered-badge" data-original-steered-badge="true">
+        {t('loopx.original.steeredBadge')}
+      </span>
+      <div className="bubble">
+        <ConversationImages images={item.images} />
+        <ChatMessagePreview text={item.message}>{item.message}</ChatMessagePreview>
+      </div>
+    </div>)}
+  </div> : null;
+
   const liveBubble = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? (
     <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId}>
       <div className="original-live-surface">
@@ -1074,12 +1389,6 @@ function AgentConversations({
           earlierSteps={liveTurn.earlierSteps}
           expandCompletedRuns
         />
-        {liveTurn.steered.filter(item => !item.messageId || view.kind !== 'history'
-          || !view.messages.some(message => message.id === item.messageId)).map((item, idx) => (
-          <div key={item.id || idx} className="original-live-steered">
-            <ConversationImages images={item.images} />{item.message}
-          </div>
-        ))}
         {liveTurn.answer && <div className="original-live-answer">
           <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} /></TurnResultMessage>
         </div>}
@@ -1089,7 +1398,7 @@ function AgentConversations({
   ) : null;
 
   const earlier = initial && view.kind === 'history' ? view.historyPage?.prevCursor : null;
-  const history = view.kind === 'history' ? view.messages : undefined;
+  const history = allHistoryMessages;
   const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId);
   const notice = !activeTurn && control?.continueGoal
     ? continuationNotice(control.continuation, Date.now(), history) : null;
@@ -1312,6 +1621,21 @@ function AgentConversations({
       <span>{t('loopx.handoff.linkReadOnly')}</span>
       {access.onOpenAccess && <button type="button" className="ghost" onClick={access.onOpenAccess}>{t('loopx.handoff.replyAccess')}</button>}
     </div>}
+    {view.kind === 'history' && selected && (queuedTurns.length > 0 || queueError) &&
+      <OriginalQueueTray
+        turns={queuedTurns}
+        activeTurnId={activeTurn?.turnId ?? null}
+        steeringSupported={steeringSupported}
+        canSteer={canSteerQueue}
+        steeringImages={steeringImages}
+        busyTurnId={queueBusyTurnId}
+        error={queueError}
+        readOnly={!canReply}
+        messageForTurn={queuedMessage}
+        onSteer={turn => { void handleQueueSteer(turn); }}
+        onEdit={handleQueueEdit}
+        onCancel={turn => { void handleQueueCancel(turn); }}
+      />}
     {view.kind === 'history' && selected && canReply &&
       <OriginalConversationComposer
         key={JSON.stringify([selected.sessionId, access?.operatorLinkId])}
@@ -1343,12 +1667,24 @@ function AgentConversations({
           setControlError(null);
           setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turnId || item.id === input.id)
             ? prev : { ...prev, messages: [...prev.messages, input] });
+          setOptimisticQueueTurns(prev => [
+            ...prev.filter(row => row.turnId !== turnId),
+            {
+              turnId,
+              createdAt: input.createdAt,
+              origin: 'web',
+              preview: input.text.slice(0, 240),
+              characterCount: input.text.length,
+              attachmentCount: input.images?.length ?? 0,
+              steering: null,
+              inputRevision: 0,
+              inputMutationAllowed: true,
+              mutation: null,
+            },
+          ]);
+          refreshQueue();
         }}
-        onSteered={(turnId, update) => {
-          setLiveTurn(prev => prev?.turnId === turnId ? {
-            ...prev, steered: [...prev.steered.filter(item => item.id !== update.id), update],
-          } : prev);
-        }}
+        onSteered={(turnId, update) => publishSteered(turnId, update)}
       />
     }
   </>;
@@ -1430,12 +1766,18 @@ function AgentConversations({
       </button>
       {earlierError && <p className="steward-history-more-error" role="alert">{t('loopx.stewardHistory.loadEarlierFailed')}</p>}
     </div>}
-    {directReader && !initial && liveBubble}
-    {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(view.messages) : view.messages).map((message, index) =>
-      <li key={message.id} data-message-key={message.id}
+    {directReader && !initial && <>{liveBubble}{steeredBubbles}</>}
+    {view.kind === 'history' && (visibleMessages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(visibleMessages) : visibleMessages).map(message => {
+      const steered = message.role === 'user' && message.origin !== 'native_loopx'
+        && (isPersistedSteerMessage(message) || Boolean(message.turnId && promotedQueue[message.turnId]));
+      return <li key={message.id} data-message-key={message.id}
         data-original-system-turn={message.role === 'user' && message.origin === 'native_loopx' ? 'native_loopx' : undefined}
-        className={`${message.role === 'user' ? 'row user' : 'row assistant'}${message.role === 'user' && message.origin === 'native_loopx' ? ' original-loopx-system-turn' : ''}`}>
+        data-original-steered-message={steered ? 'true' : undefined}
+        className={`${message.role === 'user' ? 'row user' : 'row assistant'}${message.role === 'user' && message.origin === 'native_loopx' ? ' original-loopx-system-turn' : ''}${steered ? ' original-steered-message' : ''}`}>
         {active && message.turnId && !preparationIds.has(message.turnId) && processFor(message)}
+        {steered && <span className="original-steered-badge" data-original-steered-badge="true">
+          {t('loopx.original.steeredBadge')}
+        </span>}
         {message.role === 'user' ? (message.origin === 'native_loopx' ? (
           <div className="original-loopx-system">
             <span className="term-chip original-loopx-system-badge">
@@ -1463,9 +1805,10 @@ function AgentConversations({
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
         {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
           <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
-      </li>)}</ol>
-      : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
-    {(!directReader || initial) && liveBubble}
+      </li>;
+    })}</ol>
+      : !liveBubble && !steeredBubbles && !queuedTurns.length && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
+    {(!directReader || initial) && <>{liveBubble}{steeredBubbles}</>}
     {access?.replySlot ? createPortal(reply, access.replySlot) : reply}
   </div>;
 }

@@ -21,9 +21,6 @@ import {
 } from '../loopx/manager';
 import { loopxApiPath } from '../loopx/host-url';
 
-export const SWAP_QUEUE_STEER_KEY = 'loopx.original.swapQueueSteer';
-export const SWAP_QUEUE_STEER_EVENT = 'loopx:original-swap-queue-steer';
-
 export type ComposerSubmitMode = 'send' | 'queue' | 'steer';
 type Attempt = {
   message: string;
@@ -33,7 +30,15 @@ type Attempt = {
   queued?: boolean;
   imageKey?: string;
 };
-export type SteeringUpdate = { id: string; messageId?: string; message: string; images?: ChatImage[] };
+export type SteeringUpdate = {
+  id: string;
+  clientIngressId?: string;
+  messageId?: string;
+  message: string;
+  images?: ChatImage[];
+  turnId?: string;
+  queuedTurnId?: string;
+};
 
 const HTML_DATA_IMAGE_RE = /<img\b[^>]*\bsrc=["'](data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+))["']/i;
 const MAX_CLIPBOARD_BASE64_LEN = Math.ceil((5 * 1024 * 1024) / 3) * 4 + 4;
@@ -73,28 +78,6 @@ export function clipboardImageFiles(
     return [new File([bytes], `pasted-image.${ext}`, { type: mime })];
   } catch {
     return [];
-  }
-}
-
-export function readSwapQueueSteer(): boolean {
-  try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(SWAP_QUEUE_STEER_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function writeSwapQueueSteer(swapped: boolean): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      if (swapped) localStorage.setItem(SWAP_QUEUE_STEER_KEY, '1');
-      else localStorage.removeItem(SWAP_QUEUE_STEER_KEY);
-    }
-    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-      window.dispatchEvent(new CustomEvent(SWAP_QUEUE_STEER_EVENT));
-    }
-  } catch {
-    // Ephemeral in-memory toggle still applies when browser storage is restricted.
   }
 }
 
@@ -173,7 +156,6 @@ export function OriginalConversationComposer({
   const [dragOver, setDragOver] = useState(false);
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [swapQueueSteer, setSwapQueueSteer] = useState<boolean>(readSwapQueueSteer);
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
   const [images, setImages] = useState<ChatImage[]>([]);
@@ -183,21 +165,6 @@ export function OriginalConversationComposer({
   const picker = useRef<HTMLInputElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [storageFailed, setStorageFailed] = useState(false);
-
-  useEffect(() => {
-    setSwapQueueSteer(readSwapQueueSteer());
-    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
-    const sync = () => setSwapQueueSteer(readSwapQueueSteer());
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === SWAP_QUEUE_STEER_KEY) sync();
-    };
-    window.addEventListener('storage', onStorage);
-    window.addEventListener(SWAP_QUEUE_STEER_EVENT, sync);
-    return () => {
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener(SWAP_QUEUE_STEER_EVENT, sync);
-    };
-  }, []);
 
   useEffect(() => {
     try {
@@ -323,11 +290,13 @@ export function OriginalConversationComposer({
         };
         setRetry(attempt);
         sessionStorage.setItem(storageKey, JSON.stringify(attempt));
-        await steerOriginalTurn(target, token, steerTarget, message, attempt.id, action.signal, images);
+        const receipt = await steerOriginalTurn(target, token, steerTarget, message, attempt.id, action.signal, images);
         if (action.signal.aborted) return;
         forgetAttempt();
         setSteeredNotice(steerTarget);
-        onSteered?.(steerTarget, { id: attempt.id, message, images });
+        onSteered?.(steerTarget, { id: attempt.id, clientIngressId: receipt.clientIngressId,
+          ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
+          message, images, turnId: steerTarget });
         return;
       }
 
@@ -432,7 +401,6 @@ export function OriginalConversationComposer({
   const showStop = Boolean(activeTurn && !draft && images.length === 0 && !retry && stopSlot);
 
   return <form className="original-composer" data-original-composer-mode={composerModeAttr}
-    data-original-composer-swapped={swapQueueSteer ? 'true' : 'false'}
     onSubmit={e => { e.preventDefault(); return submit(); }}>
     <ConversationImages images={images} remove={index => {
       if (canEditImages) {

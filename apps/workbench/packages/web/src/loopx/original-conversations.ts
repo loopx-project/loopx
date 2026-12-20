@@ -79,6 +79,27 @@ export function canLaunchManagedExecutor(item: ManagedExecutorOption): boolean {
   return item.available || item.managedUnrestrictedAvailable;
 }
 
+/**
+ * OAR/Antigravity managed runtimes keep strict FIFO for queued input even when
+ * their generic capability row advertises next-turn steering. Codex's app
+ * server is the confirmed mid-turn delivery channel in this UI.
+ */
+const STRICT_FIFO_EXECUTORS = new Set([
+  'agy', 'agy-cli', 'antigravity', 'claude', 'claude-code', 'oar', 'opencode', 'pi',
+]);
+
+export function supportsManagedQueueSteering(
+  executorId: string | null | undefined,
+  capability?: ManagedExecutorOption | null,
+): boolean {
+  const id = executorId?.trim().toLowerCase() ?? '';
+  if (!id || STRICT_FIFO_EXECUTORS.has(id)) return false;
+  if (capability) return capability.steering === true;
+  // Capability discovery is best-effort. Keep the confirmed Codex path usable
+  // while avoiding an interrupt affordance for unknown executors.
+  return id === 'codex';
+}
+
 export function selectPreferredManagedExecutor(options: readonly ManagedExecutorOption[], selectedId?: string): ManagedExecutorOption | undefined {
   if (selectedId) return options.find(item => item.id === selectedId && canLaunchManagedExecutor(item));
   return options.find(item => item.available)
@@ -1064,6 +1085,205 @@ export async function configureManagedContinuation(
   };
 }
 
+export interface OriginalQueuedTurnMutationReceipt {
+  action: string | null;
+  operationId: string | null;
+  inputRevision: number | null;
+  status: string | null;
+}
+
+export interface OriginalQueuedTurn {
+  turnId: string;
+  createdAt: string | null;
+  origin: string | null;
+  preview: string;
+  characterCount: number;
+  attachmentCount: number;
+  steering: unknown;
+  inputRevision: number;
+  inputMutationAllowed: boolean;
+  mutation: OriginalQueuedTurnMutationReceipt | null;
+}
+
+export type OriginalQueueSnapshot = OriginalQueuedTurn[] & {
+  activeTurnId: string | null;
+  /** Same rows as the array itself, for callers that prefer the response field name. */
+  turns: OriginalQueuedTurn[];
+};
+
+function nonNegativeInteger(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
+function parseQueuedMutation(value: unknown): OriginalQueuedTurnMutationReceipt | null {
+  if (!object(value)) return null;
+  return {
+    action: typeof value.action === 'string' ? value.action : null,
+    operationId: typeof value.operation_id === 'string' ? value.operation_id : null,
+    inputRevision: typeof value.input_revision === 'number'
+      ? nonNegativeInteger(value.input_revision) : null,
+    status: typeof value.status === 'string' ? value.status : null,
+  };
+}
+
+/** Parse one row from Core's persisted `GET .../queue` projection. */
+export function parseOriginalQueuedTurn(value: unknown): OriginalQueuedTurn {
+  if (!object(value) || typeof value.turn_id !== 'string' || !value.turn_id.trim()) {
+    throw new Error('Invalid queued turn');
+  }
+  return {
+    turnId: value.turn_id.trim(),
+    createdAt: typeof value.created_at === 'string' ? value.created_at : null,
+    origin: typeof value.origin === 'string' ? value.origin : null,
+    preview: typeof value.preview === 'string' ? value.preview : '',
+    characterCount: nonNegativeInteger(value.character_count),
+    attachmentCount: nonNegativeInteger(value.attachment_count),
+    steering: value.steering ?? null,
+    inputRevision: nonNegativeInteger(value.input_revision),
+    inputMutationAllowed: value.input_mutation_allowed === true,
+    mutation: parseQueuedMutation(value.mutation),
+  };
+}
+
+/** Read the durable FIFO queue. Older Cores without this endpoint answer 404. */
+export async function readOriginalQueue(
+  target: OriginalConversation,
+  token: string | undefined,
+  signal: AbortSignal,
+): Promise<OriginalQueueSnapshot> {
+  const result = await get(`${base}/${encodeURIComponent(target.sessionId)}/queue`, token, signal);
+  if (result.session_id !== undefined && result.session_id !== target.sessionId) {
+    throw new Error('Queued turn session identity mismatch');
+  }
+  if (!Array.isArray(result.turns)) throw new Error('Invalid queued turn list');
+  const turns = result.turns.map(parseOriginalQueuedTurn);
+  const activeTurnId = typeof result.active_turn_id === 'string' && result.active_turn_id.trim()
+    ? result.active_turn_id.trim() : null;
+  // Keep the helper convenient as a row array while also exposing the Core
+  // snapshot's `turns` and `active_turn_id` fields.
+  return Object.defineProperties(turns, {
+    activeTurnId: { value: activeTurnId, enumerable: false },
+    turns: { value: turns, enumerable: false },
+  }) as OriginalQueueSnapshot;
+}
+
+export class OriginalQueueMutationError extends Error {
+  constructor(message: string, readonly status: number, readonly errorCode: string | null = null) {
+    super(message);
+    this.name = 'OriginalQueueMutationError';
+  }
+}
+
+async function postQueueAction(
+  target: OriginalConversation,
+  token: string | undefined,
+  path: string,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<Row> {
+  const res = await fetch(loopxApiPath(path), {
+    method: 'POST',
+    signal,
+    headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const payload: unknown = await res.json().catch(() => null);
+  if (!res.ok || !object(payload) || payload.ok !== true) {
+    const code = object(payload) && typeof payload.error_code === 'string' && payload.error_code.trim()
+      ? payload.error_code.trim() : null;
+    const message = object(payload) && typeof payload.error === 'string' && payload.error.trim()
+      ? payload.error.trim() : 'Could not update queued message';
+    throw new OriginalQueueMutationError(message, res.status, code);
+  }
+  if (payload.session_id !== undefined && payload.session_id !== target.sessionId) {
+    throw new Error('Queued turn session identity mismatch');
+  }
+  return payload;
+}
+
+export interface OriginalQueuedInputMutation {
+  operationId: string;
+  expectedRevision: number;
+  action: 'edit' | 'cancel';
+  /** Required for edit. Never sent for cancel. */
+  message?: string;
+}
+
+export interface OriginalQueuedInputMutationResult {
+  operationId: string;
+  action: 'edit' | 'cancel';
+  inputRevision: number;
+  status: string | null;
+}
+
+/** Edit or cancel one persisted queued input under its optimistic concurrency revision. */
+export async function mutateOriginalQueuedTurn(
+  target: OriginalConversation,
+  token: string | undefined,
+  turnId: string,
+  mutation: OriginalQueuedInputMutation,
+  signal: AbortSignal,
+): Promise<OriginalQueuedInputMutationResult> {
+  if (!mutation.operationId.trim() || !Number.isSafeInteger(mutation.expectedRevision)
+    || mutation.expectedRevision < 0
+    || (mutation.action === 'edit' && !(mutation.message ?? '').trim())
+    || (mutation.action === 'cancel' && mutation.message !== undefined)) {
+    throw new Error('Invalid queued input mutation');
+  }
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/queue/${encodeURIComponent(turnId)}/input`;
+  const body: Record<string, unknown> = {
+    operation_id: mutation.operationId,
+    expected_revision: mutation.expectedRevision,
+    action: mutation.action,
+  };
+  // Core rejects a cancel request that contains a `message` key, even when empty.
+  if (mutation.action === 'edit') body.message = mutation.message;
+  const payload = await postQueueAction(target, token, path, body, signal);
+  if (payload.queued_turn_id !== undefined && payload.queued_turn_id !== turnId) {
+    throw new Error('Queued turn identity mismatch');
+  }
+  return {
+    operationId: typeof payload.operation_id === 'string' ? payload.operation_id : mutation.operationId,
+    action: payload.action === 'edit' ? 'edit' : 'cancel',
+    inputRevision: nonNegativeInteger(payload.input_revision, mutation.expectedRevision + 1),
+    status: typeof payload.status === 'string' ? payload.status : null,
+  };
+}
+
+export interface OriginalQueuedSteerResult {
+  queuedTurnId: string;
+  targetTurnId: string;
+  clientIngressId: string;
+  status: string;
+  messageId?: string;
+}
+
+/** Promote a queued row into the exact active turn without removing it from Core's durable FIFO first. */
+export async function steerOriginalQueuedTurn(
+  target: OriginalConversation,
+  token: string | undefined,
+  queuedTurnId: string,
+  request: { targetTurnId: string; clientIngressId: string },
+  signal: AbortSignal,
+): Promise<OriginalQueuedSteerResult> {
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/queue/${encodeURIComponent(queuedTurnId)}/steer`;
+  const payload = await postQueueAction(target, token, path, {
+    target_turn_id: request.targetTurnId,
+    client_ingress_id: request.clientIngressId,
+  }, signal);
+  if (payload.turn_id !== request.targetTurnId
+    || payload.client_ingress_id !== request.clientIngressId || payload.status !== 'delivered') {
+    throw new Error('Unconfirmed queue steering receipt');
+  }
+  return {
+    queuedTurnId,
+    targetTurnId: request.targetTurnId,
+    clientIngressId: request.clientIngressId,
+    status: payload.status,
+    ...(typeof payload.message_id === 'string' && payload.message_id ? { messageId: payload.message_id } : {}),
+  };
+}
+
 export class OriginalSteerRefused extends Error {}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
@@ -1075,7 +1295,7 @@ export async function steerOriginalTurn(
   clientIngressId: string,
   signal: AbortSignal,
   attachments?: ChatImage[],
-): Promise<{ turnId: string; status: string; created: boolean }> {
+): Promise<{ turnId: string; status: string; created: boolean; clientIngressId: string; messageId?: string }> {
   const path = `${base}/${encodeURIComponent(target.sessionId)}/turns/${encodeURIComponent(turnId)}/steer`;
   const res = await fetch(loopxApiPath(path), {
     method: 'POST',
@@ -1098,7 +1318,13 @@ export async function steerOriginalTurn(
       payload.client_ingress_id !== clientIngressId || payload.status !== 'delivered') {
     throw new Error('Unconfirmed steering receipt');
   }
-  return { turnId, status: payload.status, created: payload.created !== false };
+  return {
+    turnId,
+    status: payload.status,
+    created: payload.created !== false,
+    clientIngressId,
+    ...(typeof payload.message_id === 'string' && payload.message_id ? { messageId: payload.message_id } : {}),
+  };
 }
 
 export interface OriginalOarStatus {

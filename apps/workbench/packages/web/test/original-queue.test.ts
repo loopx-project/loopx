@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  mutateOriginalQueuedTurn,
+  readOriginalQueue,
+  steerOriginalQueuedTurn,
+  steerOriginalTurn,
+  supportsManagedQueueSteering,
+  type OriginalConversation,
+} from '../src/loopx/original-conversations.js';
+
+const target: OriginalConversation = {
+  sessionId: 'session-synthetic', goalId: 'goal', agentId: 'writer',
+  instance: 'lifetime', updatedAt: null, executorId: 'codex',
+};
+const signal = new AbortController().signal;
+const queuePath = '/api/loopx/api/chat/sessions/session-synthetic/queue';
+
+test('readOriginalQueue parses durable rows and their mutation revision', async ctx => {
+  const urls: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+    urls.push(String(input));
+    return Response.json({
+      ok: true, session_id: target.sessionId, active_turn_id: 'turn-active',
+      turns: [{
+        turn_id: 'turn-queued', created_at: '2026-12-20T10:00:00Z', origin: 'web',
+        preview: 'Queued text', character_count: 42, attachment_count: 2,
+        steering: null, input_revision: 3, input_mutation_allowed: true,
+        mutation: { action: 'edit', operation_id: 'prior-op', input_revision: 3 },
+      }],
+    });
+  });
+  const snapshot = await readOriginalQueue(target, 'tok', signal);
+  assert.deepEqual(urls, [queuePath]);
+  assert.equal(snapshot.activeTurnId, 'turn-active');
+  assert.equal(snapshot.turns.length, 1);
+  assert.deepEqual(snapshot.turns[0], {
+    turnId: 'turn-queued', createdAt: '2026-12-20T10:00:00Z', origin: 'web',
+    preview: 'Queued text', characterCount: 42, attachmentCount: 2, steering: null,
+    inputRevision: 3, inputMutationAllowed: true,
+    mutation: { action: 'edit', operationId: 'prior-op', inputRevision: 3, status: null },
+  });
+});
+
+test('queued cancel omits message, while edit sends exact revision and text', async ctx => {
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    posts.push({ url, body });
+    return Response.json({
+      ok: true, session_id: target.sessionId, queued_turn_id: url.includes('/q-cancel/') ? 'q-cancel' : 'q-edit',
+      operation_id: body.operation_id, action: body.action,
+      input_revision: Number(body.expected_revision) + 1, status: 'applied',
+    });
+  });
+
+  await mutateOriginalQueuedTurn(target, 'tok', 'q-cancel', {
+    operationId: 'op-cancel', expectedRevision: 7, action: 'cancel',
+  }, signal);
+  await mutateOriginalQueuedTurn(target, 'tok', 'q-edit', {
+    operationId: 'op-edit', expectedRevision: 2, action: 'edit', message: 'Edited queue text',
+  }, signal);
+
+  assert.deepEqual(posts[0], {
+    url: `${queuePath}/q-cancel/input`,
+    body: { operation_id: 'op-cancel', expected_revision: 7, action: 'cancel' },
+  });
+  assert.equal(Object.hasOwn(posts[0]!.body, 'message'), false);
+  assert.deepEqual(posts[1], {
+    url: `${queuePath}/q-edit/input`,
+    body: { operation_id: 'op-edit', expected_revision: 2, action: 'edit', message: 'Edited queue text' },
+  });
+});
+
+test('queued and active steer helpers preserve ingress and optional message_id', async ctx => {
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    posts.push({ url, body });
+    if (url.includes('/queue/')) {
+      return Response.json({ ok: true, session_id: target.sessionId, queued_turn_id: 'q-1',
+        turn_id: 'turn-active', client_ingress_id: body.client_ingress_id,
+        status: 'delivered', message_id: 'persisted-steer-q' });
+    }
+    return Response.json({ ok: true, session_id: target.sessionId, turn_id: 'turn-active',
+      client_ingress_id: body.client_ingress_id, status: 'delivered', created: true,
+      message_id: 'persisted-steer-live' });
+  });
+
+  const queued = await steerOriginalQueuedTurn(target, 'tok', 'q-1', {
+    targetTurnId: 'turn-active', clientIngressId: 'ingress-q',
+  }, signal);
+  const live = await steerOriginalTurn(target, 'tok', 'turn-active', 'Steer now', 'ingress-live', signal);
+
+  assert.equal(queued.messageId, 'persisted-steer-q');
+  assert.equal(queued.clientIngressId, 'ingress-q');
+  assert.deepEqual(posts[0], {
+    url: `${queuePath}/q-1/steer`,
+    body: { target_turn_id: 'turn-active', client_ingress_id: 'ingress-q' },
+  });
+  assert.equal(live.messageId, 'persisted-steer-live');
+  assert.equal(live.clientIngressId, 'ingress-live');
+  assert.equal(posts[1]!.url, '/api/loopx/api/chat/sessions/session-synthetic/turns/turn-active/steer');
+});
+
+test('Codex gets immediate insertion; agy-cli/OAR remain strict FIFO', () => {
+  assert.equal(supportsManagedQueueSteering('codex', {
+    id: 'codex', label: 'Codex', available: true, steering: true,
+    managedUnrestrictedAvailable: false, reason: null,
+  }), true);
+  assert.equal(supportsManagedQueueSteering('codex'), true);
+  assert.equal(supportsManagedQueueSteering('agy-cli', {
+    id: 'agy-cli', label: 'Antigravity', available: true, steering: true,
+    managedUnrestrictedAvailable: true, reason: null,
+  }), false);
+  assert.equal(supportsManagedQueueSteering('oar'), false);
+  assert.equal(supportsManagedQueueSteering('unknown-executor'), false);
+});
