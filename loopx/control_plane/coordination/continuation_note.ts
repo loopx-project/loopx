@@ -116,7 +116,7 @@ function isApproachTried(value: unknown): value is ContinuationNoteApproachTried
   const v = value as Record<string, unknown>;
   if (!hasOnlyKeys(v, APPROACH_KEYS)) return false;
   return boundedString(v.approach, "approach", FIELD_MAX.approach) &&
-    ["success", "partial", "failed"].includes(String(v.outcome)) &&
+    typeof v.outcome === "string" && ["success", "partial", "failed"].includes(v.outcome) &&
     boundedString(v.reason, "reason", FIELD_MAX.reason);
 }
 
