@@ -20,8 +20,6 @@ export interface EffectRuntimeErrorPayload {
   details?: string[];
   /** Structured cause for typed host errors (for example ResumeCwdError.reason). */
   reason?: string;
-  /** Explicit alias used by OAR resume-cwd failures so Python never guesses from message text. */
-  resume_cwd_reason?: string;
 }
 
 abstract class EffectRuntimeBoundaryError extends Error {
@@ -128,11 +126,6 @@ export function effectRuntimeErrorPayload(
     }
     if (error instanceof EffectRuntimeRequestError && error.reason) {
       payload.reason = boundedMessage(error.reason, "Host error reason unavailable");
-      if (error.code === "oar_resume_cwd_mismatch"
-          || error.code === "oar_resume_cwd_unlisted"
-          || error.code === "oar_resume_cwd_unverified") {
-        payload.resume_cwd_reason = payload.reason;
-      }
     }
     return payload;
   }

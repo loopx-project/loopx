@@ -581,7 +581,7 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
 ):
     """Unprompted OAR sessions rotate on `oar_resume_cwd_unlisted`; cross-executor `.precommit-retry` failure unlocks 1 `.admission-retry`."""
     from loopx.capabilities.native_chat import managed_retry
-    from loopx.chat.session_open import _should_rotate_oar_resume_thread
+    from loopx.chat.session_open import _can_recover_empty_oar_resume, _oar_resume_cwd_failure
     from loopx.hosts.errors import CodexChatAgentError
     from loopx.hosts.oar_client import OarHostError
 
@@ -596,8 +596,16 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
     unlisted_exc.__cause__ = OarHostError(
         code="oar_resume_cwd_unlisted", message="session not listed yet", failure_kind="session_missing",
     )
-    # Unprompted OAR thread rotates safely on unlisted resume.
-    assert _should_rotate_oar_resume_thread(unlisted_exc, store=store, session=moved, work_dir=worktree) is True
+    # An older executor has a completed Turn, but the new OAR thread is empty.
+    def may_recover():
+        is_cwd_error, reason = _oar_resume_cwd_failure(unlisted_exc)
+        assert is_cwd_error and reason == "not_listed"
+        return _can_recover_empty_oar_resume(
+            runtime, store.load_session(sid), selected_agent=moved["agent_id"],
+            native_resume=moved["upstream_thread_id"], accepted_turn_id=None, reason=reason,
+        )
+
+    assert may_recover() is True
 
     # Once a prompt turn has run on the current upstream_thread_id, unlisted refusal must NOT silently discard history.
     t_ran, _ = store.create_queued_turn(sid, client_turn_id="chat-1", message="hi")
@@ -609,9 +617,7 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
         upstream_turn_id="oar-turn-1",
         response={"message": "hello"},
     )
-    assert _should_rotate_oar_resume_thread(
-        unlisted_exc, store=store, session=store.load_session(sid), work_dir=worktree,
-    ) is False
+    assert may_recover() is False
 
     # Cross-executor `.precommit-retry` zero-write `host_failure` on prior host unlocks one `.admission-retry` slot.
     actor = {

@@ -18,17 +18,11 @@ def resume_cwd_reason_from_error(error: Mapping[str, Any]) -> str | None:
     details = error.get("details")
     if isinstance(details, Mapping):
         candidates.extend([details.get("resume_cwd_reason"), details.get("reason")])
-    elif isinstance(details, list):
-        # Compatibility with hosts that expose validation-style string details.
-        for detail in details:
-            if not isinstance(detail, str):
-                continue
-            text = detail.strip()
-            for prefix in ("resume_cwd_reason=", "resume_cwd_reason:", "reason=", "reason:"):
-                if text.startswith(prefix):
-                    candidates.append(text[len(prefix):].strip())
-                    break
-    for candidate in candidates:
-        if isinstance(candidate, str) and candidate in RESUME_CWD_REASONS:
-            return candidate
-    return None
+    # Support the previous structured alias, without classifying free text.
+    values = [candidate for candidate in candidates if candidate is not None]
+    if not values:
+        return None
+    reason = values[0]
+    if isinstance(reason, str) and reason in RESUME_CWD_REASONS and all(v == reason for v in values):
+        return reason
+    return "listing_unavailable"

@@ -42,8 +42,6 @@ def _oar_chat_error(
     *,
     error_code: str = "provider_error",
     action: str | None = None,
-    oar_code: str | None = None,
-    resume_cwd_reason: str | None = None,
 ) -> CodexChatAgentError:
     return CodexChatAgentError(
         summary,
@@ -52,8 +50,6 @@ def _oar_chat_error(
             summary,
             action or f"Check the local {label} installation and authentication, then retry.",
         ),
-        oar_code=oar_code,
-        resume_cwd_reason=resume_cwd_reason,
     )
 
 
@@ -239,8 +235,6 @@ class OarChatAdapter:
                     self.display_name,
                     f"{self.display_name} OAR session could not start: {exc}",
                     error_code=exc.failure_kind or exc.code,
-                    oar_code=exc.code,
-                    resume_cwd_reason=exc.resume_cwd_reason,
                 ) from exc
             self._oar_session_key = str(opened["session_key"])
             capabilities = opened.get("capabilities")

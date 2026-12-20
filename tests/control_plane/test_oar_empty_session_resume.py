@@ -353,6 +353,40 @@ def test_not_listed_with_prior_upstream_activity_fails_closed(
     assert sid not in runtime.adapters
 
 
+@pytest.mark.parametrize("during_handshake", [False, True])
+def test_manual_resume_preserves_reply_without_turn_id(
+    empty_resume_runtime, monkeypatch: pytest.MonkeyPatch, during_handshake: bool,
+) -> None:
+    store, runtime, work_dir = empty_resume_runtime
+    session = _create_session(store, work_dir)
+    sid = session["session_id"]
+    client = _ResumeCwdClient()
+    open_session = client.open_session
+
+    def add_reply() -> None:
+        store.append_message(sid, role="agent", text="Earlier answer")
+
+    def handshake(params, **kwargs):
+        opened = open_session(params, **kwargs)
+        if not params.get("resume") and during_handshake:
+            add_reply()
+        return opened
+
+    if not during_handshake:
+        add_reply()
+    monkeypatch.setattr(client, "open_session", handshake)
+    monkeypatch.setattr(oar_adapter, "default_oar_client", lambda: client)
+    with pytest.raises(CodexChatAgentError, match="Handoff") as caught:
+        runtime._ensure_adapter_locked(session, work_dir=work_dir, objective="Resume")
+
+    assert caught.value.error_code == "resume_failed"
+    assert len(client.opens) == (2 if during_handshake else 1)
+    assert store.load_session(sid)["upstream_thread_id"] == "old-empty-thread"
+    assert store.messages(sid)[-1]["text"] == "Earlier answer"
+    assert sid not in runtime.adapters
+    assert not client.prompts
+
+
 @pytest.mark.parametrize("legacy_rotation_would_allow", [False, True])
 def test_other_cwd_never_resets_even_for_empty_session(
     empty_resume_runtime, monkeypatch: pytest.MonkeyPatch, legacy_rotation_would_allow: bool,
@@ -423,3 +457,12 @@ def test_oar_client_decodes_typed_resume_cwd_reason(shape: str) -> None:
 
     expected = {"top_level": "not_listed", "alias": "other_cwd", "details": "cwd_unreported"}
     assert decoded.resume_cwd_reason == decoded.reason == expected[shape]
+
+
+def test_conflicting_or_unrelated_reason_cannot_replace_a_thread() -> None:
+    error = _decode_error({"error": {
+        "code": "oar_resume_cwd_unlisted", "reason": "not_listed", "details": {"reason": "other_cwd"},
+    }})
+    assert session_open._oar_resume_cwd_failure(error) == (True, "listing_unavailable")
+    unrelated = OarHostError("oar_session_not_found", "not_listed", reason="not_listed")
+    assert session_open._oar_resume_cwd_failure(unrelated) == (False, None)

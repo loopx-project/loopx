@@ -310,12 +310,18 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
     assert.equal(normalized.code, expectedCode);
     assert.equal(normalized.reason, reason);
     assert.equal(effectRuntimeErrorPayload(normalized).reason, reason);
-    assert.equal(effectRuntimeErrorPayload(normalized).resume_cwd_reason, reason);
   }
   const nestedReason = normalizeOarError(Object.assign(new Error("cwd"), {
     name: "UnsupportedOptionError", option: "cwd", details: { reason: "not_listed" },
   }));
   assert.equal(nestedReason.reason, "not_listed");
+  const conflicting = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", reason: "not_listed", details: { reason: "other_cwd" },
+  }));
+  assert.equal(conflicting.code, "oar_resume_cwd_unverified");
+  assert.notEqual(normalizeOarError(Object.assign(new Error("cwd"), {
+    option: "cwd", reason: "not_listed",
+  })).code, "oar_resume_cwd_unlisted");
   const genericCwdOption = Object.assign(new Error("cwd"), {
     name: "UnsupportedOptionError", option: "cwd",
   });

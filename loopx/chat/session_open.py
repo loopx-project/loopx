@@ -83,7 +83,7 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
-from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES, RESUME_CWD_REASONS
+from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -110,27 +110,19 @@ OAR_RESUME_CWD_HANDOFF_ACTION = (
 
 def _oar_resume_cwd_failure(error: BaseException) -> tuple[bool, str | None]:
     """Return ``(is_resume_cwd_failure, typed_reason)`` from the exception chain."""
-    seen: set[int] = set()
-    current: BaseException | None = error
-    cwd_failure = False
-    fallback_reason: str | None = None
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        reason = getattr(current, "resume_cwd_reason", None)
-        if not isinstance(reason, str) or not reason:
-            candidate = getattr(current, "reason", None)
-            reason = candidate if isinstance(candidate, str) and candidate else None
-        # A typed reason may live on the host error below an outer wrapper that
-        # only copied the code, so keep walking until it is found.
-        if reason in RESUME_CWD_REASONS:
-            return True, reason
-        oar_code = getattr(current, "oar_code", None) or getattr(current, "code", None)
-        if isinstance(oar_code, str) and oar_code in RESUME_CWD_ERROR_CODES:
-            cwd_failure = True
-            if oar_code == "oar_resume_cwd_unlisted":
-                fallback_reason = OAR_EMPTY_RESUME_RECOVERABLE_REASON
-        current = current.__cause__ or current.__context__
-    return cwd_failure, fallback_reason
+    from ..hosts.oar_client import OarHostError
+
+    # OarChatAdapter preserves the host exception with "raise ... from".
+    # Other providers and unrelated exceptions cannot opt into thread reset.
+    host = error if isinstance(error, OarHostError) else error.__cause__
+    if not isinstance(host, OarHostError) or host.code not in RESUME_CWD_ERROR_CODES:
+        return False, None
+    reason = host.resume_cwd_reason
+    if host.code == "oar_resume_cwd_unverified":
+        return True, "listing_unavailable"
+    if host.code == "oar_resume_cwd_unlisted" and reason is None:
+        return True, OAR_EMPTY_RESUME_RECOVERABLE_REASON
+    return True, reason
 
 
 def _can_recover_empty_oar_resume(
@@ -151,17 +143,31 @@ def _can_recover_empty_oar_resume(
 
     if selected_agent not in OAR_CHAT_RUNTIME_BY_AGENT_ID:
         return False
-    # Provenance/checkpoint state proves an earlier native generation even if
-    # the visible message journal was compacted or has not yet been read.
-    if (session.get("upstream_context_history")
-            or session.get("parked_native_working")
-            or session.get("native_working_checkpoint")):
-        return False
     try:
         from .oar_resume_recovery import has_prior_upstream_activity
 
+        # Re-read on both sides of the handshake. A changed binding or
+        # working checkpoint must survive even if the ledger is empty.
+        saved = controller.store.load_session(str(session["session_id"]))
+        if (not saved or saved.get("upstream_thread_id") != native_resume
+                or saved.get("agent_id") != selected_agent or saved.get("status") == "closed"
+                or saved.get("parked_native_working") or saved.get("native_working_checkpoint")
+                or saved.get("upstream_context_history") != session.get("upstream_context_history")):
+            return False
+        handoff_at = None
+        history = saved.get("upstream_context_history")
+        if history:
+            # A managed handoff creates a new executor generation. Old
+            # rotations without a handoff marker cannot prove that boundary.
+            from ..control_plane.runtime.time import parse_timestamp
+
+            last = history[-1]
+            handoff_at = parse_timestamp(last.get("handoff_at"))
+            if (not saved.get("managed_agent_id") or not last.get("agent_id")
+                    or last["agent_id"] == selected_agent or handoff_at is None):
+                return False
         return has_prior_upstream_activity(
-            controller.store, str(session["session_id"]), excluded_turn_id=accepted_turn_id,
+            controller.store, str(session["session_id"]), excluded_turn_id=accepted_turn_id, handoff_at=handoff_at,
         ) is False
     except Exception:  # noqa: BLE001 - unreadable history cannot authorize a reset.
         return False
@@ -328,42 +334,20 @@ def rotated_thread_history_changes(session: Mapping[str, Any], new_thread: str) 
 
 
 def _should_rotate_oar_resume_thread(
-    exc: BaseException, *, store: ChatSessionStore, session: Mapping[str, Any], work_dir: Path,
+    exc: BaseException, *, session: Mapping[str, Any], work_dir: Path,
 ) -> bool:
-    """Return true when typed OAR resume refusal requires rotating to a fresh directory-bound thread."""
+    """Legacy worktree relocation only. Typed resume refusals have their own proof."""
     from ..hosts.oar_client import OarHostError
 
-    if not isinstance(cause := exc.__cause__, OarHostError):
+    cause = exc.__cause__
+    if not isinstance(cause, OarHostError) or cause.code != "oar_resume_cwd_mismatch":
         return False
-    if cause.code == "oar_resume_cwd_mismatch":
-        reg = session.get("managed_workspace_path")
-        try:
-            return bool(session.get("managed_worktree") and isinstance(reg, str) and reg and Path(reg).resolve() != work_dir.resolve())
-        except OSError:
-            return False
-    if cause.code != "oar_resume_cwd_unlisted":
-        return False
-    sid, current_thread = session.get("session_id"), session.get("upstream_thread_id")
-    if not (isinstance(sid, str) and sid and isinstance(current_thread, str) and current_thread):
-        return False
-    history = session.get("upstream_context_history") or []
-    cutover_at = history[-1].get("handoff_at") if isinstance(history, list) and history and isinstance(history[-1], Mapping) else None
-    turns_dir = store._session_dir(sid) / "turns"
+    registered = session.get("managed_workspace_path")
     try:
-        turn_files = list(turns_dir.glob("*.json")) if turns_dir.is_dir() else []
+        return bool(session.get("managed_worktree") and isinstance(registered, str) and registered
+                    and Path(registered).resolve() != work_dir.resolve())
     except OSError:
         return False
-    for tf in turn_files:
-        turn = store.load_turn(sid, tf.stem)
-        if not isinstance(turn, Mapping):
-            continue
-        created_at = turn.get("created_at")
-        if isinstance(cutover_at, str) and cutover_at and isinstance(created_at, str) and created_at < cutover_at:
-            continue
-        native = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
-        if int(turn.get("delta_count") or 0) > 0 or (turn.get("origin") != "native_loopx" and turn.get("status") == "completed") or (isinstance(native, Mapping) and native.get("status") == "committed"):
-            return False
-    return True
 
 
 def _unreadable_receiver(_path: Path, error: Exception) -> None:
@@ -514,7 +498,7 @@ def admitted_executor(
     """Validate one local launch and return whether native tools need explicit access."""
     from .endpoint_catalog import (
         MANAGED_UNRESTRICTED_OAR_AGENT_IDS,
-        OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS,
+        steward_oar_available,
     )
 
     if not capability:
@@ -529,21 +513,7 @@ def admitted_executor(
             or (agent_id == "claude-code" and capability.get("available") is True)
         )
     )
-    trusted_owner_steward = bool(
-        manager_runtime is not None
-        and manager_runtime.get("runtime_profile") == "trusted_owner"
-        and agent_id in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
-        and oar_runtime
-        and (
-            capability.get("executable_installed") is True
-            or capability.get("managed_unrestricted_available") is True
-        )
-        and (
-            capability.get("available") is True
-            or capability.get("unavailable_reason") == "oar_read_only_unavailable"
-        )
-    )
-    unrestricted = unrestricted or trusted_owner_steward
+    unrestricted = unrestricted or (agent_id == capability.get("agent_id") and steward_oar_available(capability, manager_runtime))
     if (
         not unrestricted
         and capability.get("source") == "builtin_oar"
@@ -733,11 +703,11 @@ class ChatSessionLifecycleMixin:
 
             if agent_id not in {"codex", "antigravity", *OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS}:
                 raise CodexChatAgentError(
-                    "The trusted owner manager profile requires the Codex or Antigravity endpoint.",
+                    "The trusted owner manager profile requires Codex, Antigravity or Antigravity CLI.",
                     error_code="manager_runtime_endpoint_unsupported",
                     gate={"kind": "host_tool_gate",
                           "summary": "The selected manager Agent cannot enforce the trusted owner runtime profile.",
-                          "next_action": "Select the Codex or Antigravity Agent or change Manager runtime to restricted."})
+                          "next_action": "Select Codex, Antigravity or Antigravity CLI, or change Manager runtime to restricted."})
         if agent_id in {"codex", "antigravity"}:
             from ..capabilities.native_chat.model_settings import native_adapter_configuration
             manager_profile, objective, model_config = native_adapter_configuration(
@@ -836,17 +806,13 @@ class ChatSessionLifecycleMixin:
         from .endpoint_catalog import (
             OAR_CHAT_RUNTIME_BY_AGENT_ID,
             OAR_MANAGED_UNRESTRICTED_AGENT_IDS,
-            OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS,
+            trusted_owner_oar,
         )
         oar_spec = OAR_CHAT_RUNTIME_BY_AGENT_ID.get(agent_id)
         if oar_spec is not None:
             from .oar_chat_adapter import OarChatAdapter
 
-            trusted_steward = bool(
-                manager_runtime is not None
-                and manager_runtime.get("runtime_profile") == "trusted_owner"
-                and agent_id in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
-            )
+            trusted_steward = trusted_owner_oar(agent_id, manager_runtime)
             if oar_permission_mode == "read_only":
                 raise agent_endpoint_error(agent_id, reason="oar_read_only_unavailable")
             if not (
@@ -1382,7 +1348,7 @@ class ChatSessionLifecycleMixin:
         )
         from .endpoint_catalog import (
             MANAGED_UNRESTRICTED_OAR_AGENT_IDS,
-            OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS,
+            trusted_owner_oar,
         )
 
         resume_unrestricted_oar = bool(
@@ -1393,10 +1359,8 @@ class ChatSessionLifecycleMixin:
             and conversation_scope(session)["kind"] == "owner_goal"
         )
         resume_trusted_steward_oar = bool(
-            manager_runtime is not None
-            and manager_runtime.get("runtime_profile") == "trusted_owner"
-            and session.get("adapter_kind") == "oar_runtime"
-            and selected_agent in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+            session.get("adapter_kind") == "oar_runtime"
+            and trusted_owner_oar(selected_agent, manager_runtime)
         )
         last_model = session.get("agent_model_id")
         requested_model = last_model
@@ -1651,20 +1615,9 @@ class ChatSessionLifecycleMixin:
                     )
                 )
                 rotate_oar_worktree = bool(
-                    resume_unrestricted_oar
-                    and native_resume is not None
-                    and _should_rotate_oar_resume_thread(
-                        exc, store=self.store, session=session, work_dir=work_dir,
-                    )
+                    resume_unrestricted_oar and native_resume and resume_cwd_reason is None
+                    and _should_rotate_oar_resume_thread(exc, session=session, work_dir=work_dir)
                 )
-                if resume_cwd_reason == OAR_EMPTY_RESUME_RECOVERABLE_REASON:
-                    # not_listed replacement is governed exclusively by the
-                    # strict zero-history proof above, not the older turn scan.
-                    rotate_oar_worktree = False
-                elif resume_cwd_reason == "other_cwd":
-                    # An explicitly reported directory mismatch never authorizes
-                    # a fresh upstream thread, even for an empty Core ledger.
-                    rotate_oar_worktree = False
                 if not (recover_empty_oar or rotate_oar_worktree):
                     raise
                 adapter = start_adapter(None)
@@ -1754,6 +1707,7 @@ class ChatSessionLifecycleMixin:
                     # Publish the replacement identity in the same commit block
                     # as normal adapter recovery, clearing the durable resume error.
                     recovery_changes = {
+                        "expected_upstream_thread_id": native_resume,
                         "upstream_thread_id": adapter.upstream_thread_id,
                         "last_error_code": None,
                     }
@@ -1813,6 +1767,8 @@ class ChatSessionLifecycleMixin:
                         if rotated:
                             goal_changes.update(rotated, last_error_code=None)
                     goal_changes.update(recovery_changes)
+                    if recovered_empty_oar_resume:
+                        goal_changes["expected_statuses"] = {session["status"], "resuming"}
                     self.store.update_session(session_id, **goal_changes)
                 self.store.restore_managed_session_if_idle(
                     session_id, upstream_thread_id=adapter.upstream_thread_id,

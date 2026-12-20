@@ -6,10 +6,12 @@ is an OAR policy consumer of the durable Chat ledger, not a store primitive.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
 import json
 from pathlib import Path
 from typing import Any
 
+from ..control_plane.runtime.time import parse_timestamp
 from ..control_plane.collaboration.source_chat_observation import (
     CHAT_TURN_SCHEMA_VERSION,
     _opaque_id,
@@ -36,6 +38,8 @@ def _events_prove_pre_delivery(path: Path, *, required: bool) -> bool:
     non-delivery. When not required, an absent journal preserves the legacy
     pre-start proof, but any present journal must still be valid and whitelisted.
     """
+    if path.is_symlink():
+        return False
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -45,8 +49,7 @@ def _events_prove_pre_delivery(path: Path, *, required: bool) -> bool:
     if not raw.strip():
         return False
     try:
-        lines = raw.splitlines()
-        for line in lines:
+        for line in raw.splitlines():
             event = json.loads(line)
             if not isinstance(event, dict):
                 return False
@@ -99,15 +102,13 @@ def _turn_has_prior_activity(turn: Mapping[str, Any], events_path: Path, *, curr
     if delta_count is not None and (type(delta_count) is not int or delta_count != 0):
         return True
 
-    if status == "failed" or current:
-        required_events = bool(first_event_at) or (status == "failed" and bool(started_at))
-        if not _events_prove_pre_delivery(events_path, required=required_events):
-            return True
-    return False
+    required_events = bool(first_event_at) or (status == "failed" and bool(started_at))
+    return not _events_prove_pre_delivery(events_path, required=required_events)
 
 
 def has_prior_upstream_activity(
     store: Any, session_id: str, *, excluded_turn_id: str | None = None,
+    handoff_at: datetime | None = None,
 ) -> bool:
     """Return True for any prior delivery/output or unclassifiable evidence.
 
@@ -121,10 +122,15 @@ def has_prior_upstream_activity(
     )
     session_dir = store._session_dir(token)
 
-    for message in store.messages(token, strict=True):
-        if (message.get("role") in _UPSTREAM_OUTPUT_MESSAGE_ROLES
-                and message.get("turn_id") != excluded):
-            return True
+    # Only an identified Turn predating the last executor handoff can
+    # account for output on a different native thread. A missing id never can.
+    previous: set[str] = set()
+
+    def has_output(message: Mapping[str, Any]) -> bool:
+        if message.get("role") not in _UPSTREAM_OUTPUT_MESSAGE_ROLES:
+            return False
+        created = parse_timestamp(message.get("created_at"))
+        return not (handoff_at and created and created < handoff_at and message.get("turn_id") in previous)
 
     def inspect_turn(path: Path, turn_id: str, *, current: bool) -> bool:
         if path.is_symlink():
@@ -133,21 +139,26 @@ def has_prior_upstream_activity(
         if (turn.get("schema_version") != CHAT_TURN_SCHEMA_VERSION
                 or turn.get("session_id") != token or turn.get("turn_id") != turn_id):
             raise ValueError("chat Turn identity is invalid")
+        if handoff_at and not current:
+            created = parse_timestamp(turn.get("created_at"))
+            if not created:
+                return True
+            if created < handoff_at:
+                previous.add(turn_id)
+                return False
         return _turn_has_prior_activity(
             turn, path.with_suffix(".events.jsonl"), current=current,
         )
 
     turns_dir = session_dir / "turns"
-    for path in sorted(turns_dir.glob("*.json")):
+    if turns_dir.is_symlink():
+        return True
+    for path in turns_dir.iterdir() if turns_dir.exists() else ():
+        if path.suffix != ".json":
+            continue
         turn_id = path.stem
         if inspect_turn(path, turn_id, current=turn_id == excluded):
             return True
-
-    native_results = session_dir / "native-results"
-    if native_results.is_dir():
-        for path in sorted(native_results.glob("*.json")):
-            if path.stem != excluded:
-                return True
 
     # Archiving moves terminal Turns and message prefixes out of the live
     # journals. They remain authoritative evidence that must block reset.
@@ -162,8 +173,7 @@ def has_prior_upstream_activity(
             raise ValueError("archived Turn inventory is unavailable")
         archived_turns = directory / "turns"
         for turn_id in archived_ids:
-            if not isinstance(turn_id, str):
-                raise ValueError("archived Turn id is invalid")
+            turn_id = _opaque_id(turn_id, field="turn_id")
             if inspect_turn(archived_turns / f"{turn_id}.json", turn_id, current=False):
                 return True
         journal = directory / "messages.archived.jsonl"
@@ -172,6 +182,14 @@ def has_prior_upstream_activity(
             from .store import _read_jsonl
 
             for message in _read_jsonl(journal, raise_on_error=True, strict=True):
-                if message.get("role") in _UPSTREAM_OUTPUT_MESSAGE_ROLES:
+                if has_output(message):
                     return True
-    return False
+
+    if (session_dir / "messages.jsonl").is_symlink() or any(
+        has_output(message) for message in store.messages(token, strict=True)
+    ):
+        return True
+    results = session_dir / "native-results"
+    return results.is_symlink() or (results.exists() and any(
+        path.suffix == ".json" and path.stem not in previous for path in results.iterdir()
+    ))

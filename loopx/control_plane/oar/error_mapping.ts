@@ -81,8 +81,12 @@ function resumeCwdReason(record: Record<string, unknown>): string | undefined {
   const nested = details && typeof details === "object"
     ? (details as Record<string, unknown>)
     : undefined;
-  const reason = record.reason ?? nested?.resume_cwd_reason ?? nested?.reason;
-  return typeof reason === "string" && RESUME_CWD_REASONS.has(reason) ? reason : undefined;
+  const reasons = [record.reason, record.resume_cwd_reason, nested?.reason, nested?.resume_cwd_reason]
+    .filter(value => value !== undefined);
+  if (!reasons.length) return undefined;
+  const [reason] = reasons;
+  return typeof reason === "string" && RESUME_CWD_REASONS.has(reason) && reasons.every(value => value === reason)
+    ? reason : "listing_unavailable";
 }
 
 const INVALIDATING_FAILURE_CLASSES = new Set<FailureClass>([
@@ -171,15 +175,12 @@ export function normalizeOarError(error: unknown): EffectRuntimeRequestError {
   if (
     error instanceof ResumeCwdError
     || name === "ResumeCwdError"
-    || (name === "UnsupportedOptionError" && record.option === "cwd"
-      && (resumeReason !== undefined || typeof record.reason === "string"))
-    || (record.option === "cwd" && resumeReason !== undefined)
+    || (name === "UnsupportedOptionError" && record.option === "cwd" && resumeReason !== undefined)
   ) {
     // In @botiverse/oar >= 0.145 ResumeCwdError intentionally retains the
     // UnsupportedOptionError name. Its cwd option plus typed reason is the
     // stable discriminator; never classify a generic cwd option error here.
-    const reason = resumeReason
-      ?? (typeof record.reason === "string" ? record.reason : "other_cwd");
+    const reason = resumeReason ?? "other_cwd";
     const code = reason === "not_listed"
       ? "oar_resume_cwd_unlisted"
       : reason === "listing_unavailable" || reason === "cwd_unreported"
