@@ -1149,6 +1149,89 @@ test('the Goal lead confirms bindings, retries a lost launch and reads a member 
   assert.equal(fakeCore.state.stewardTurns.length, prior);
 });
 
+test('the steward compares checked deliveries, scopes follow-ups and quotes only selected differences', async t => {
+  const page = await browser.newPage({viewport: {width: 1280, height: 844}});
+  t.after(() => page.close());
+  const scope = await launch('两端结算一致性验收');
+  const goal = fakeCore.state.goals.get(scope.goalId);
+  goal.members = ['lead', 'desktop', 'mobile', 'review'];
+  const session = 'coord-' + scope.goalId;
+  const rows = ['desktop', 'mobile', 'review', 'review'].map((agent_id, i) => ({
+    agent_id, operation_id: agent_id + '-' + (i + 1), status: i === 2 ? 'rejected' : 'accepted',
+  }));
+  const snapshot = {
+    ok: true, session_id: session, enabled: true, paused: false, conversation_busy: false,
+    recovery_required: false, registered_agents: goal.members, native: {status: 'complete', tokensUsed: 16400},
+    settings: {execution_config: 'bindings.json', agent_id: 'lead', token_budget: 80000},
+    members: goal.members.slice(1).map(id => ({id, agent_id: id})), deliveries: rows,
+  };
+  const prior = fakeCore.state.stewardTurns.length;
+  const reads = [];
+  let mismatched = false;
+  await page.route('**/api/chat/sessions/' + session + '/loopx', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({json: snapshot});
+    const body = route.request().postDataJSON();
+    assert.equal(body.operation, 'read');
+    reads.push(body.operation_id);
+    const row = rows.find(r => r.operation_id === body.operation_id);
+    assert.equal(row.status, 'accepted');
+    const mobile = row.agent_id === 'mobile';
+    const text = JSON.stringify({items: [
+      {id:'SAMPLE', coupon:mobile ? 'B' : 'A', total:mobile ? 14500 : 13200},
+      {id:'EXTRA', coupon:mobile ? 'A' : 'B', total:mobile ? 13200 : 14500},
+    ]});
+    const artifacts = [{ref: 'report.json', text, sha256: createHash('sha256').update(text).digest('hex')}];
+    if (mobile) artifacts.push({ref: 'summary.txt', text: 'example'});
+    return route.fulfill({json: {ok: true, ...row, agent_id: mismatched ? 'unrelated' : row.agent_id, artifacts}});
+  });
+  await openUi(page, daemon);
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  const button = name => page.getByRole('button', {name, exact: true});
+  const composer = page.locator('.steward-composer textarea');
+  await composer.fill('请重点核对金额');
+  await page.getByRole('button', {name: /团队协作/}).click();
+  await button('管家带队').click();
+  const group = page.locator('.gc-member');
+  await group.locator('summary').click();
+  assert.ok(!(await group.locator('.gt-delivery').first().isVisible()));
+  await button('需跟进 · 1').click();
+  assert.equal(await page.locator('.gt-delivery').count(), 1);
+  await button('需跟进 · 1').click();
+  assert.deepEqual(reads, []);
+  mismatched = true;
+  await button('对比交付').click();
+  await page.locator('.gc-review [role=alert]').waitFor();
+  assert.equal(await page.locator('.gc-table').count(), 0);
+  mismatched = false;
+  await page.locator('.gc-review [role=alert] button').click();
+  const table = page.locator('.gc-table');
+  await table.waitFor();
+  assert.equal(await table.locator('label').count(), 4);
+  const field = table.locator('label').filter({hasText:'SAMPLE'}).filter({hasText:'total'});
+  await field.locator('input').check();
+  const draft = button('引用到复盘草稿');
+  assert.match(await field.innerText(), /\+1300/);
+  await page.locator('.gt-run .gt-title button').click();
+  await page.locator('.gc-review .gt-primary:disabled').waitFor();
+  await field.locator('input').check();
+  await page.getByLabel('选择 B 的交付物').selectOption('1');
+  assert.ok(await draft.isDisabled());
+  await page.getByLabel('选择 B 的交付物').selectOption('0');
+  await field.locator('input').check();
+  await page.setViewportSize({width:390, height:844});
+  assert.ok(await page.locator('.gt-board').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await draft.click();
+  const quote = await page.locator('.steward-composer .note-quote').innerText();
+  assert.match(quote, /desktop-1.*report.json/);
+  assert.match(quote, /mobile-2.*report.json/);
+  assert.match(quote, /SAMPLE.*total.*13200.*14500/);
+  assert.doesNotMatch(quote, /EXTRA|coupon/);
+  assert.equal(await composer.inputValue(), '请重点核对金额');
+  assert.equal(fakeCore.state.stewardTurns.length, prior);
+  await page.locator('.steward-composer .quote-remove').click();
+  assert.equal(await composer.inputValue(), '请重点核对金额');
+});
+
 test('the original Goal conversation keeps refreshing after a partial delivery', async () => {
   const scope = await launch('发布前核对预览');
   const goal = fakeCore.state.goals.get(scope.goalId);

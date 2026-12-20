@@ -1,3 +1,4 @@
+import { isArtifact, relationships } from '../../../../../../loopx/control_plane/collaboration/artifact_flow.ts';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { STEWARD_NOISE_STATUS_LABELS, stripStewardStatusActorPrefix } from '../i18n/steward-status-noise';
 import { loopxApiPath } from './host-url';
@@ -1341,6 +1342,7 @@ export async function readLeadResult(token: string | undefined, session: string,
   }
   const artifacts = result.status === 'accepted' && Array.isArray(result.artifacts)
     ? result.artifacts.flatMap(item => typeof item?.ref === 'string' && typeof item.text === 'string'
-      ? [{ref:item.ref as string,text:item.text as string}] : []) : [];
-  return {artifacts,status:result.status,error:typeof result.error === 'string' ? result.error : null};
+      ? [{ref:item.ref as string, text:item.text as string,
+          sha256: isArtifact(item) ? item.sha256 : undefined}] : []) : [];
+  return {artifacts,...relationships(result),status:result.status,error:typeof result.error === 'string' ? result.error : null};
 }

@@ -104,7 +104,7 @@ function TeamPlan({members, onDraft, disabled, hidden}: {
 }
 
 export function GoalTeam({hidden, lead, goal, rows, members, messages, partialHistory, onDraft, disabled, onLoad, loading, loadError}: {
-  lead?: {token?: string; session: string; sync: () => void};
+  lead?: {token?: string; session: string; sync: () => void; onQuote: (quote: string) => void};
   hidden: boolean; goal: string; rows: Receipt[]; members: string[]; messages: ManagerMessage[];
   partialHistory: boolean; disabled: boolean; onDraft: (request: TeamRequest) => void;
   onLoad: () => void; loading: boolean; loadError: string | null;
@@ -155,7 +155,7 @@ export function GoalTeam({hidden, lead, goal, rows, members, messages, partialHi
           </button>}
         </div>
       </header>
-      {lead && auto && !hidden && <GoalLead key={lead.session} {...lead}/>}
+      {lead && auto && !hidden && <GoalLead key={lead.session} disabled={disabled} {...lead}/>}
       {members.length > 1 && <TeamPlan hidden={auto || !planning} members={members} disabled={disabled} onDraft={onDraft}/>}
       {!auto && !planning && <>
         <div className="gt-filters">
