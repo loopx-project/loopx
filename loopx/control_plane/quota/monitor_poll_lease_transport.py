@@ -10,7 +10,7 @@ writeback transport, and read-only lease-proof transport.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
+from ..runtime.json_clone import clone_json_mapping
 import hashlib
 import json
 from pathlib import Path
@@ -460,7 +460,7 @@ def _status_with_monitor_poll(
     goal_id: str,
     index_record: Payload,
 ) -> Payload:
-    after_status = deepcopy(_mapping(status_payload))
+    after_status = clone_json_mapping(_mapping(status_payload))
     run_history = _mapping(after_status.get("run_history"))
     for goal in _list_items(run_history.get("goals")):
         if isinstance(goal, dict) and str(goal.get("id") or "") == goal_id:
@@ -477,13 +477,13 @@ def _reload_status_after_monitor_writeback(
     status_reloader: Callable[[], PayloadView] | None,
 ) -> tuple[Payload, Payload | None]:
     if status_reloader is None:
-        return deepcopy(_mapping(status_payload)), None
+        return clone_json_mapping(_mapping(status_payload)), None
     try:
         reloaded = status_reloader()
         if not isinstance(reloaded, dict):
             raise TypeError("status reloader must return a dictionary")
     except Exception as exc:  # noqa: BLE001
-        return deepcopy(_mapping(status_payload)), {
+        return clone_json_mapping(_mapping(status_payload)), {
             "schema_version": "monitor_poll_status_reload_warning_v0",
             "reason": (
                 "monitor todo writeback persisted, but a fresh status "
