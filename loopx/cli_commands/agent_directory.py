@@ -8,13 +8,6 @@ they get names its own limits instead of implying presence it cannot see.
 
 from __future__ import annotations
 
-from ..agent_registry import load_goal_from_registry
-from ..control_plane.agents.directory import build_peer_agent_directory, explain_agent_routing
-from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError
-from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
-
-
 def register_agent_directory(subparsers, add_format):
     parser = subparsers.add_parser(
         "agent-directory",
@@ -48,6 +41,11 @@ def register_agent_directory(subparsers, add_format):
 
 
 def handle_agent_directory(args, registry_path, runtime_root, print_payload, output_format):
+    from ..agent_registry import load_goal_from_registry
+    from ..control_plane.agents.directory import build_peer_agent_directory, explain_agent_routing
+    from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+    from ..control_plane.effect_runtime import EffectRuntimeRemoteError
+
     goal = load_goal_from_registry(registry_path, args.goal_id)
     if not goal:
         payload = {
@@ -69,6 +67,8 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
             payload = explain_agent_routing(goal, agent_id=args.agent_id, action_kind=args.routing_for)
             print_payload(payload, output_format(args), render_agent_directory)
             return 0
+        from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
+
         status_payload = collect_status(
             registry_path=registry_path,
             runtime_root_override=str(runtime_root) if runtime_root else args.runtime_root,

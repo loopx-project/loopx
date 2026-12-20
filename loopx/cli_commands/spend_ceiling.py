@@ -7,21 +7,22 @@ import math
 from pathlib import Path
 from typing import Any
 
-from ..control_plane.effect_runtime import effect_runtime_result
-from ..control_plane.quota.ledger_readback import (
-    QUOTA_SLOT_SPENT_CLASSIFICATION,
-    QUOTA_SLOT_VOIDED_CLASSIFICATION,
-)
-from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
-from ..control_plane.quota.usage_summary import build_usage_summary
-from ..control_plane.runtime.time import now_utc, parse_timestamp
-from ..history import load_index_snapshot, load_registry
-from ..paths import resolve_runtime_root, validate_goal_id_path_segment
-from ..registry import validated_registry_goals
+def __getattr__(name: str) -> Any:
+    if name == "load_index_snapshot":
+        from ..history import load_index_snapshot
 
-_LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
-    {QUOTA_SLOT_SPENT_CLASSIFICATION, QUOTA_SLOT_VOIDED_CLASSIFICATION}
-)
+        globals()["load_index_snapshot"] = load_index_snapshot
+        return load_index_snapshot
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _ledger_receipt_classifications() -> frozenset[str]:
+    from ..control_plane.quota.ledger_readback import (
+        QUOTA_SLOT_SPENT_CLASSIFICATION,
+        QUOTA_SLOT_VOIDED_CLASSIFICATION,
+    )
+
+    return frozenset({QUOTA_SLOT_SPENT_CLASSIFICATION, QUOTA_SLOT_VOIDED_CLASSIFICATION})
 
 
 def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bool:
@@ -31,10 +32,13 @@ def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bo
     has no usage row, and a partial aggregate is not a measured upper bound.
     """
     from datetime import timedelta
+    from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
+    from ..control_plane.runtime.time import now_utc, parse_timestamp
 
+    receipt_classifications = _ledger_receipt_classifications()
     cutoff = now_utc() - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
     for record in records:
-        if str(record.get("classification") or "") in _LEDGER_RECEIPT_CLASSIFICATIONS:
+        if str(record.get("classification") or "") in receipt_classifications:
             # Slot spend and void receipts adjust the ledger; they are not
             # measurement subjects and never carry usage. An unclassified run
             # is still a subject: if it carries no usage row the metric is
@@ -72,7 +76,8 @@ def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
     if not index_path.is_file():
         return None
     try:
-        return load_index_snapshot(
+        loader = globals().get("load_index_snapshot") or __getattr__("load_index_snapshot")
+        return loader(
             index_path,
             tolerate_undecodable=True,
             runs_dir=index_path.parent,
@@ -102,6 +107,10 @@ def _observe_scope(
         return {"unit": unit, "observed": 0, "coverage": "unreadable"}
     if snapshot is None:
         return None
+    from ..control_plane.quota.usage_collector import UsageRowError
+    from ..control_plane.quota.usage_summary import build_usage_summary
+    from ..control_plane.runtime.time import parse_timestamp
+
     records = [
         # The index is already scoped by its directory; pin the Goal id so a
         # row that omits it cannot fall into the aggregate "unknown-goal" bucket.
@@ -206,6 +215,8 @@ def _observe_admission(
     totals used, so a run cannot be "inside" one view and "outside" another.
     """
     snapshot = _spend_snapshot(runtime_root, goal_id)
+    from ..control_plane.runtime.time import now_utc
+
     current = now_utc()
     windows = {
         str(rule.get("window")) for rule in rules if rule.get("window")
@@ -232,6 +243,8 @@ def _visible_from_snapshot(
     if not tracked or snapshot is None or snapshot is _UNREADABLE_SNAPSHOT:
         return {}
     from datetime import timedelta
+    from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
+    from ..control_plane.runtime.time import now_utc, parse_timestamp
 
     current = now if now is not None else now_utc()
     cutoffs = {
@@ -446,6 +459,10 @@ def _resolve_spend_ceiling_target(
         raise ValueError("goal id is required")
     if goal_id_arg != goal_id_arg.strip():
         raise ValueError("goal id must not include leading or trailing whitespace")
+    from ..history import load_registry
+    from ..paths import resolve_runtime_root, validate_goal_id_path_segment
+    from ..registry import validated_registry_goals
+
     goal_id = validate_goal_id_path_segment(goal_id_arg)
     if runtime_root_arg is not None and (
         not isinstance(runtime_root_arg, str) or not runtime_root_arg.strip()
@@ -581,6 +598,8 @@ def handle_spend_ceiling_command(
 ) -> int | None:
     if args.command != "spend-ceiling":
         return None
+    from ..control_plane.effect_runtime import effect_runtime_result
+
     try:
         for flag, value in (
             ("--amount", args.amount),

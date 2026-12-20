@@ -9,41 +9,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from ...extensions.runtime import (
-    execute_extension_runtime_binding,
-)
-from ...history import load_registry
-from ...rollout_event_log import iter_rollout_events
-from .blocker_digest import (
-    BLOCKER_DIGEST_SCHEMA,
-    build_goal_blocker_digest,
-    render_blocker_digest_markdown,
-)
-from .core import TRIGGER_DECISION_SCHEMA, build_periodic_report_run
-from .machine_defaults import (
-    SUBSCRIPTION_ERROR_SCHEMA,
-    PeriodicReportSubscriptionConfigurationError,
-    build_goal_periodic_report_delivery_plan,
-)
-from .machine_store import (
-    configure_periodic_report_machine_defaults,
-    inspect_periodic_report_machine_defaults,
-    read_periodic_report_machine_defaults,
-    rollback_periodic_report_machine_defaults,
-)
-from .extension_envelope import build_openviking_archive_execution_envelope
-from .presets import (
-    PERIODIC_REPORT_PROFILE_PRESET_ALIASES,
-    build_periodic_report_preset_activation,
-)
-from .profile import build_periodic_report_activation
-from .runtime_producer import build_periodic_report_runtime_trigger_decision
-from .triggers import build_periodic_report_trigger_decision
-from .pending_intent import consume_pending_periodic_report_intent
-from .request_action import (
-    discover_periodic_report_request_ports,
-    record_periodic_report_request,
-)
+from .presets import PERIODIC_REPORT_PROFILE_PRESET_ALIASES
 from ...paths import resolve_runtime_root
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
@@ -356,10 +322,12 @@ def _archive_openviking(
     request: dict[str, Any],
     args: argparse.Namespace,
 ) -> dict[str, Any]:
+    from ...extensions.runtime import execute_extension_runtime_binding
     from ...extensions.openviking_periodic_report.activation import (
         resolve_openviking_periodic_report_activation,
     )
     from ...extensions.openviking_periodic_report.provider import REQUEST_SCHEMA
+    from .extension_envelope import build_openviking_archive_execution_envelope
 
     if request.get("schema_version") != REQUEST_SCHEMA:
         raise ValueError(f"request must use {REQUEST_SCHEMA}")
@@ -421,6 +389,10 @@ def _archive_openviking(
 
 
 def render_periodic_report_markdown(payload: dict[str, object]) -> str:
+    from .blocker_digest import BLOCKER_DIGEST_SCHEMA, render_blocker_digest_markdown
+    from .core import TRIGGER_DECISION_SCHEMA
+    from .machine_defaults import SUBSCRIPTION_ERROR_SCHEMA
+
     if not payload.get("ok"):
         if payload.get("schema_version") == SUBSCRIPTION_ERROR_SCHEMA:
             invalid_fields = payload.get("invalid_fields")
@@ -560,6 +532,30 @@ def handle_periodic_report_command(
 ) -> int | None:
     if args.command != "periodic-report":
         return None
+    from ...history import load_registry
+    from ...rollout_event_log import iter_rollout_events
+    from .blocker_digest import build_goal_blocker_digest
+    from .core import build_periodic_report_run
+    from .machine_defaults import (
+        PeriodicReportSubscriptionConfigurationError,
+        SUBSCRIPTION_ERROR_SCHEMA,
+        build_goal_periodic_report_delivery_plan,
+    )
+    from .machine_store import (
+        configure_periodic_report_machine_defaults,
+        inspect_periodic_report_machine_defaults,
+        read_periodic_report_machine_defaults,
+        rollback_periodic_report_machine_defaults,
+    )
+    from .pending_intent import consume_pending_periodic_report_intent
+    from .presets import build_periodic_report_preset_activation
+    from .profile import build_periodic_report_activation
+    from .request_action import (
+        discover_periodic_report_request_ports,
+        record_periodic_report_request,
+    )
+    from .runtime_producer import build_periodic_report_runtime_trigger_decision
+    from .triggers import build_periodic_report_trigger_decision
     for handle_provider_command in provider_command_handlers:
         result = handle_provider_command(
             args,
