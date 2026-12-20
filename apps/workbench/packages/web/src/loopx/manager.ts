@@ -135,6 +135,7 @@ export interface ManagerSessionSnapshot {
     supported: boolean;
     original: boolean;
     runtimeProfile?: StewardRuntimeProfile;
+    steering?: { images: boolean };
   };
   managerTail?: string;
   messages: ManagerMessage[];
@@ -1020,6 +1021,7 @@ function managerModelSettings(session: Record<string, unknown>) {
   return {
     selection: { endpoint, model, effort }, observed,
     ...(runtimeProfile && { runtimeProfile }),
+    ...(session.steering === true && { steering: { images: session.steering_images === true } }),
     supported: session.model_settings_supported === true,
     original: session.goal_id === 'loopx-manager' && session.channel_id !== 'manager',
   };

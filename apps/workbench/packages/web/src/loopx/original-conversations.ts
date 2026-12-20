@@ -1061,7 +1061,7 @@ export class OriginalSteerRefused extends Error {}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
 export async function steerOriginalTurn(
-  target: OriginalConversation,
+  target: Pick<OriginalConversation, 'sessionId'>,
   token: string | undefined,
   turnId: string,
   message: string,

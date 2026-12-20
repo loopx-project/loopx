@@ -2509,12 +2509,13 @@ test('an opted-in private open adopts one verified page, cursor and stream witho
 });
 
 // A queued prompt is already stored before its turn starts. Queue membership and promotion come from Core.
-async function runningSteward(ctx: import('node:test').TestContext, goal = false) {
+async function runningSteward(ctx: import('node:test').TestContext, goal = false, steering?: unknown) {
   const old = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
-  const posts: { delivery: string; message: string; client_turn_id: string }[] = [];
+  const paths: string[] = [];
+  const posts: { client_ingress_id?: string; delivery: string; message: string; client_turn_id: string }[] = [];
   const pending: Array<(value: Response) => void> = [];
   const signals: AbortSignal[] = [];
   const session = goal ? { session_id: 's1', goal_id: 'g1', channel_id: 'goal.g1' } : { session_id: 's1', channel_id: 'manager' };
@@ -2524,7 +2525,7 @@ async function runningSteward(ctx: import('node:test').TestContext, goal = false
     waiting: [] as { turn_id: string; preview: string }[],
     hold: false, read: undefined as ((value: Response) => void) | undefined, queueOwner: 's1',
     snapshot: () => json({
-      ok: true, session: { ...session, active_turn_id: core.active },
+      ok: true, session: { ...session, steering, active_turn_id: core.active },
       active_turn: core.active ? { turn_id: core.active, status: 'running' } : null, messages: history,
     }),
   };
@@ -2538,7 +2539,8 @@ async function runningSteward(ctx: import('node:test').TestContext, goal = false
     if (path.endsWith('/sessions/s1/queue')) {
       return json({ ok: true, session_id: core.queueOwner, active_turn_id: core.active, turns: core.waiting });
     }
-    if (path.endsWith('/sessions/s1/turns') && init?.method === 'POST') {
+    if ((path.endsWith('/sessions/s1/turns') || path.endsWith('/steer')) && init?.method === 'POST') {
+      paths.push(path);
       posts.push(JSON.parse(String(init.body)));
       signals.push(init.signal!);
       return new Promise<Response>(resolve => pending.push(resolve));
@@ -2553,18 +2555,19 @@ async function runningSteward(ctx: import('node:test').TestContext, goal = false
     if (old) Object.defineProperty(globalThis, 'location', old);
     else Reflect.deleteProperty(globalThis, 'location');
   });
-  const mount = (token = 'test-token') => createElement(StewardPage, {
+  const mount = (token = 'test-token', note?: { id: string; quote: string; comment: string; nonce: number }) => createElement(StewardPage, {
+    note,
     token, failure: null, goalScope: goal ? { goalId: 'g1', registeredAgents: ['review'] } : undefined,
   });
   await act(async () => {
-    ui = create(mount(), { createNodeMock: () => ({ scrollIntoView() {} }) });
+    ui = create(mount());
     await tick();
   });
   assert.ok(streams.has('t1'));
   const input = () => ui.root.findByType('textarea').props;
   const type = (value: string) => act(async () => { input().onChange({ target: { value } }); });
-  const submit = () => act(async () => {
-    input().onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} });
+  const submit = (modifier: 'metaKey' | 'ctrlKey' | 'none' = 'none') => act(async () => {
+    input().onKeyDown({ key: 'Enter', [modifier]: true, nativeEvent: {}, preventDefault() {} });
     ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
     await tick();
   });
@@ -2583,7 +2586,17 @@ async function runningSteward(ctx: import('node:test').TestContext, goal = false
   });
   const view = () => JSON.stringify(ui.toJSON());
   const strip = () => ui.root.findAllByProps({ className: 'queue-text' }).map(n => n.children.join(''));
-  return { ui, mount, streams, core, posts, signals, type, input, submit, accept, reply, finish, view, strip };
+  const toggle = () => ui.root.findAllByProps({ className: 'split-send-toggle' });
+  const chooseSteer = async () => {
+    await act(async () => toggle()[0]!.props.onClick());
+    const options = ui.root.findAllByProps({ role: 'menuitemradio' });
+    assert.deepEqual(options.map(option => option.props['aria-checked']), [true, false]);
+    await act(async () => options[1]!.props.onClick());
+  };
+  const delivered = (turn_id = 't1') => json({
+    ok: true, session_id: 's1', turn_id, client_ingress_id: posts.at(-1)!.client_ingress_id, status: 'delivered',
+  });
+  return { ui, mount, streams, core, posts, paths, chooseSteer, toggle, delivered, signals, type, input, submit, accept, reply, finish, view, strip };
 }
 
 for (const goal of [false, true]) test('Steward queues once while streaming, retains edits and follows Core promotion in order, goal=' + goal, async ctx => {
@@ -2687,4 +2700,100 @@ test('a terminal event before promotion watches the queue head without claiming 
   });
   assert.ok(h.streams.has('t3'), 'the snapshot alone can name a different active turn');
   assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 1);
+});
+
+for (const steering of [false, undefined, 'true']) test('Steward requires explicit live steering support: ' + typeof steering, async ctx => {
+  const h = await runningSteward(ctx, false, steering);
+  await h.type('Follow up');
+  assert.equal(h.toggle().length, 0);
+  await h.submit('metaKey');
+  assert.equal(h.posts[0]!.delivery, 'queue');
+  await h.reply(h.accept('t2', 'Follow up'));
+});
+
+test('Steward selects steering without sending, preserves edits and resets Enter on promotion', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  await h.type('Adjust the plan');
+  await h.chooseSteer();
+  assert.equal(h.posts.length, 0);
+  assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 1);
+  await h.submit();
+  assert.equal(h.posts.length, 1);
+  assert.ok(h.paths[0]!.endsWith('/sessions/s1/turns/t1/steer'));
+  assert.ok(h.posts[0]!.client_ingress_id);
+  assert.deepEqual(h.posts[0], { client_ingress_id: h.posts[0]!.client_ingress_id, message: 'Adjust the plan' });
+  await h.type('My next question');
+  await h.reply(h.delivered());
+  assert.equal(h.input().value, 'My next question');
+  await h.finish('t1', 't2');
+  await h.submit();
+  assert.equal(h.posts[1]!.delivery, 'queue');
+  await h.reply(h.accept('t3', 'My next question'));
+});
+
+test('Steward retries ambiguous steering only on the original turn and ingress after promotion', async ctx => {
+  const h = await runningSteward(ctx, true, true);
+  await h.type('One more constraint');
+  await h.submit('ctrlKey');
+  assert.ok(h.paths[0]!.endsWith('/turns/t1/steer'));
+  await h.finish('t1', 't2');
+  await h.reply(h.delivered('t2'));
+  assert.equal(h.input().value, 'One more constraint');
+  assert.match(h.view(), /未确认消息是否送达/);
+  assert.equal(h.toggle().length, 0);
+  await h.submit();
+  assert.equal(h.paths[1], h.paths[0]);
+  assert.deepEqual(h.posts[1], h.posts[0]);
+  await h.reply(h.delivered());
+  assert.equal(h.input().value, '');
+  assert.doesNotMatch(h.view(), /已送达当前回合/);
+  assert.deepEqual([...h.streams.keys()], ['t1', 't2']);
+});
+
+test('Steward only clears the draft on delivery and never auto-queues a refused steer', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  await h.type('Amend');
+  await h.submit('metaKey');
+  await h.reply(new Response(JSON.stringify({ delivery_state: 'not_delivered' }), { status: 409 }));
+  assert.match(h.view(), /操作未完成/);
+  assert.equal(h.input().value, 'Amend');
+  assert.equal(h.posts.length, 1);
+  await h.submit('ctrlKey');
+  assert.notEqual(h.posts[1]!.client_ingress_id, h.posts[0]!.client_ingress_id);
+  await h.reply(h.delivered());
+  assert.equal(h.input().value, '');
+  assert.match(h.view(), /已送达当前回合/);
+  assert.deepEqual(h.strip(), []);
+});
+
+test('Steward keeps references added during delivery and ignores IME and Shift+Enter', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  const quote = (nonce: number) => act(async () => {
+    h.ui.update(h.mount(undefined, { id: 'note-' + nonce, quote: 'Reference ' + nonce, comment: '', nonce }));
+  });
+  await quote(1);
+  for (const composing of [false, true]) {
+    h.input().onKeyDown({ key: 'Enter', shiftKey: !composing, nativeEvent: { isComposing: composing },
+      preventDefault() { assert.fail('the editor owns this key'); } });
+  }
+  assert.equal(h.posts.length, 0);
+  await h.submit('metaKey');
+  assert.match(h.posts[0]!.message, /Reference 1/);
+  await quote(2);
+  await h.reply(h.delivered());
+  await h.submit();
+  assert.match(h.posts[1]!.message, /Reference 2/);
+  assert.doesNotMatch(h.posts[1]!.message, /Reference 1/);
+  assert.equal(h.posts[1]!.delivery, 'queue');
+});
+
+test('Steward keeps a queue retry on its endpoint even with the alternate shortcut', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  await h.type('Next');
+  await h.submit();
+  await h.reply(json({ ok: true }));
+  await h.submit('metaKey');
+  assert.equal(h.paths[1], h.paths[0]);
+  assert.deepEqual(h.posts[1], h.posts[0]);
+  await h.reply(h.accept('t2', 'Next'));
 });
