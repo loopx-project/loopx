@@ -294,3 +294,36 @@ test("only open advancement projects hints; blocked cause is bounded and public 
     assert.equal(display({text: "Work", status: "open", [field]: label + "=v"}).continuation_hint, undefined);
   }
 });
+
+test("explicit handoff notes route to inspection without embedding private history", () => {
+  for (const size of [1, 280, 1024]) {
+    const detail = "private" + "x".repeat(size);
+    for (const content of [{rationale: detail}, {work_summary: detail,
+      approaches_tried: [{approach: "discarded", outcome: "failed", reason: "not for display"}]}]) {
+      const note = JSON.stringify({source_session: "original-session", ...content, todo_facts: "old",
+        kind: "loopx-explicit-continuation"});
+      const item = {todo_id: "todo_original", text: "Review the source", status: "open", task_class: "advancement_task",
+        successor_todo_ids: ["todo_next"], note};
+      const result = handoff(item);
+      const hint = result.continuation_hint as string;
+      assert.ok(hint.length <= 140); // planning horizon limit
+      for (const part of ["loopx handoff inspect", "--goal-id", "--todo-id", "--agent-id", "--session-id",
+        "note_state=current", "digest.approaches_tried"]) assert.ok(hint.includes(part), part);
+      assert.doesNotMatch(JSON.stringify(result), /private|original-session|discarded|not for display|todo_facts|loopx-explicit/);
+      assert.equal(display(item).continuation_hint, hint);
+      assert.equal(handoff({handoff: {note}}).continuation_hint, hint);
+      assert.equal(handoff({...item, suggested_next_action: "Check the result"}).continuation_hint, "Check the result");
+      assert.equal(handoff({...item, continuation_hint: "Explicit priority"}).continuation_hint, "Explicit priority");
+      assert.equal((page([item], {todo_id: item.todo_id}).todos as JsonObject[])[0]!.continuation, note);
+    }
+  }
+});
+
+test("a marker mentioned in ordinary text or nested data is not a prepared note", () => {
+  const filtered = JSON.stringify({kind: "loopx-explicit-continuation", work_summary: "x".repeat(300) + " token=v"});
+  assert.equal(handoff({note: filtered}).continuation_hint, null);
+  for (const note of ["History mentions loopx-explicit-continuation", '{"kind":"loopx-explicit-continuation"',
+    '{"kind":"other","note":{"kind":"loopx-explicit-continuation"}}', '["loopx-explicit-continuation"]']) {
+    assert.equal(handoff({note}).continuation_hint, note);
+  }
+});
