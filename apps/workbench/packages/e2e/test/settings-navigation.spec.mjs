@@ -128,6 +128,7 @@ test('settings pages preserve navigation, guard drafts and load details on entry
         await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();
         assert.equal(await page.locator('.drawer-open').count(), 1, 'settings opened from the list go back to the list');
       }
+      await page.locator('.sidebar').getByRole('button', { name: '对话', exact: true }).click();
       await page.locator('.sidebar .thread-item', { hasText: 'Navigation return' }).click();
       await page.locator('.composer textarea').fill('Draft survives settings');
       await page.waitForFunction(() => document.querySelector('.scroller')?.scrollHeight > innerHeight);
@@ -165,6 +166,7 @@ test('the back swipe and the back control share one trail, and no old page is le
       const openList = () => page.getByRole('button', { name: '打开对话列表', exact: true }).click();
       const openThread = async () => {
         if (mobile) await openList();
+        await page.locator('.sidebar').getByRole('button', { name: '对话', exact: true }).click();
         await page.locator('.sidebar .thread-item', { hasText: 'Swipe return' }).click();
         await page.locator('.composer textarea').waitFor();
       };
@@ -267,12 +269,8 @@ test('the back swipe and the back control share one trail, and no old page is le
 
       // Leaving the schedules page through the sidebar leaves no trail either.
       if (mobile) await openList();
-      if (await page.getByRole('button', { name: '定时任务', exact: true }).count()) {
-        await page.getByRole('button', { name: '定时任务', exact: true }).click();
-      } else {
-        await page.locator('.side-more').click();
-        await page.getByRole('menuitem', { name: '定时任务', exact: true }).click();
-      }
+      await page.locator('.sidebar').getByRole('button', { name: '更多页面', exact: true }).click();
+      await page.getByRole('menuitem', { name: '定时任务', exact: true }).click();
       await page.locator('.sched-page').waitFor();
       await page.waitForFunction(() => window.location.hash === '#/schedules');
       if (mobile) await openList();
