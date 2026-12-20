@@ -12,7 +12,7 @@ import {
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
-  resolveLarkCliExecutable, sanitizeLarkMdText, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
+  resolveLarkCliExecutable, sanitizeLarkMdText, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
@@ -385,4 +385,18 @@ test("Kanban receipt and rendered diagnostics keep the last complete code point"
   const error = "b".repeat(218) + "🚀";
   const body = renderLarkKanbanMarkdown({ detail_level: "compact", records: [{ error: error + "extra" }] });
   assert.ok(body.endsWith(error + "..."));
+});
+
+test("routed inbox reserves replies and shares the remaining places by route", () => {
+  // Chronological rank, joined route (null for configured), existing reply grant.
+  const rows = [
+    [8, null, false], [0, 1, false], [1, 1, false], [2, 1, false],
+    [3, 1, true], [6, 2, false], [7, 3, false],
+  ] as const;
+  assert.deepEqual(selectRoutedInboxPage({ rows, limit: 1 }), [4]);
+  assert.deepEqual(selectRoutedInboxPage({ rows, limit: 4 }), [1, 4, 5, 0]);
+  assert.deepEqual(selectRoutedInboxPage({ rows, limit: 6 }), [1, 2, 4, 5, 6, 0]);
+  assert.deepEqual(selectRoutedInboxPage({ rows: [
+    [0, 1, false], [0, 1, false], [0, 2, false], [0, 3, true],
+  ], limit: 4 }), [3, 0, 2, 1]);
 });

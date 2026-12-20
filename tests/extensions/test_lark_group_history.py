@@ -1956,9 +1956,9 @@ def test_ordinary_ingest_retains_only_ids_without_full_bodies_in_memory(
         nonlocal live_bodies
         live_bodies -= 1
 
-    def observe_retention(path: Path):
+    def observe_retention(path: Path, *, include_thread_context: bool = True):
         nonlocal live_bodies, peak_bodies, scanned
-        event = read_capture(path)
+        event = read_capture(path, include_thread_context=include_thread_context)
         if event is None:
             return None
         capture = ObservedCapture(event)
