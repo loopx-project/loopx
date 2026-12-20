@@ -125,6 +125,7 @@
 .goal-confirm-body { display: contents; }
 .goal-confirm-fields { display: flex; flex-direction: column; flex: 1; min-height: 0; min-inline-size: 0; overflow-y: auto; gap: 12px; margin: 0 0 18px; padding: 2px; text-align: left; }
 .goal-confirm .dialog-actions { flex: none; }
+.goal-confirm-body > .goal-confirm-error { max-height: 25dvh; margin-bottom: 12px; overflow-y: auto; overflow-wrap: anywhere; text-align: left; }
 .goal-confirm-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12.5px; color: var(--muted); }
 .goal-confirm-field input, .goal-confirm-field textarea { width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; font-size: 13.5px; }
 .goal-confirm-field textarea { resize: vertical; }

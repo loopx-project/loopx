@@ -254,6 +254,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
 
   useEffect(() => {
     const controller = new AbortController();
+    setFailure(null);
     if (blocked || !capabilitiesReady) { setReview(null); return; }
     const runPreview = () => {
       const request = JSON.parse(inputKey);
@@ -421,14 +422,14 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
           {invalidMember ? t('loopx.original.registerAgentInvalid') : t('loopx.goal.noManagedLaunch')}
         </p>}
         {!blocked && !currentReview && <p className="goal-confirm-note" role="status">{t('loopx.goal.reviewing')}</p>}
-        {currentReview?.preview && <p className="goal-confirm-note ok" role="status">{t('loopx.goal.reviewed')}{currentReview.preview.title}
+        {!failure && currentReview?.preview && <p className="goal-confirm-note ok" role="status">{t('loopx.goal.reviewed')}{currentReview.preview.title}
           {currentReview.preview.managedAgentId && <> · {currentReview.preview.managedAgentId}</>}</p>}
         {error && <div className="goal-confirm-error" role="alert"><p>{error.message}</p>
           {error instanceof LoopxError && error.code === 'workspace_not_granted' && error.candidates?.length ? <><p>{t('loopx.goal.notGranted')}</p><ul>{error.candidates.map(c => <li key={c.title}>{c.title}</li>)}</ul></> : null}
           {error instanceof LoopxError && error.code === 'loopx_core_unavailable' && <p>{t('loopx.goal.coreDown')}</p>}
         </div>}
-        {failure && <div className="goal-confirm-error" role="alert">{failure}</div>}
       </div>
+      {failure && <div className="goal-confirm-error" role="alert">{failure}</div>}
     </fieldset>
   </Dialog>;
 }

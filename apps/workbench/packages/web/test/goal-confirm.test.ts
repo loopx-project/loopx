@@ -331,6 +331,7 @@ test('initial member defaults auto-continue on, allows >1000-char prompts, and k
   assert.equal(applies[0].managedAgentId, 'cart-reviewer');
   assert.equal(uncertain, false);
   assert.ok(ui.root.findByProps({ role: 'alert' }).children.includes(t('loopx.goal.checkManagedLaunch')));
+  assert.equal(ui.root.findByProps({ role: 'alert' }).parent?.type, 'fieldset', 'the result stays outside the scrollable form fields');
   const previewCount = calls.length;
   await act(async () => toggle().props.onClick());
   await settle();
