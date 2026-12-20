@@ -234,6 +234,7 @@ CONSUMER_MODULES = (
     "loopx.control_plane.turn_driver.codex_sessions",
     "loopx.control_plane.turn_driver.decision_capture",
     "loopx.control_plane.turn_driver.epoch_prefetch",
+    "loopx.control_plane.turn_driver.host_candidate",
     "loopx.control_plane.turn_driver.host_recovery",
     "loopx.control_plane.turn_driver.oar_turn_host",
     "loopx.control_plane.turn_driver.operation_requests",
