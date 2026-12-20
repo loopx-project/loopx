@@ -542,12 +542,22 @@ print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core"
 
     for command in published:
         launcher = Path(core_python).with_name(f"{command}.exe" if os.name == "nt" else command)
-        arguments = ["--doctor"] if command == "loopx-lark-provider" else ["--help"]
-        result = subprocess.run([launcher, *arguments], cwd=tmp_path, env=environment,
+        if command == "loopx-lark-provider":
+            # The provider doctor runs the existing TypeScript self-check. Without
+            # Node it must fail with the typed runtime error; with Node it passes.
+            refused = subprocess.run([launcher, "--doctor"], cwd=tmp_path, env=environment,
+                                     capture_output=True, text=True, timeout=30)
+            assert refused.returncode == 2, (command, refused.stdout, refused.stderr)
+            assert "TsExtensionRuntimeUnavailableError" in refused.stderr, (command, refused.stderr)
+            available = subprocess.run([launcher, "--doctor"], cwd=tmp_path,
+                                       env=_environment(core_python),
+                                       capture_output=True, text=True, timeout=30)
+            assert available.returncode == 0, (command, available.stdout, available.stderr)
+            continue
+        result = subprocess.run([launcher, "--help"], cwd=tmp_path, env=environment,
                                 capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, (command, result.stdout, result.stderr)
-        if arguments == ["--help"]:
-            assert "usage:" in result.stdout.lower(), (command, result.stdout)
+        assert "usage:" in result.stdout.lower(), (command, result.stdout)
 
 
 def test_installed_core_leased_delegation_launcher_uses_packaged_cli(core_python, tmp_path, without_node):
