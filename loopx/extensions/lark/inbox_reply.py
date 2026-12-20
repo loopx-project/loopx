@@ -17,7 +17,7 @@ from ...file_lock import exclusive_file_lock
 from ..external_connector_runtime import external_event_ref
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
-    _event_from_file,
+    _captured_events_for_ids,
     _inspect_state_path,
     _load_processed,
     load_lark_event_inbox_config,
@@ -45,6 +45,7 @@ from .outbound import (
     lark_provider_preview_matches_outbound,
     lark_readback_matches_outbound,
     normalize_lark_outbound_text,
+    prepare_lark_reply,
     validate_lark_text_request_size,
 )
 
@@ -570,19 +571,10 @@ def _private_root_readback_matches(message: Mapping[str, Any], chat_id: str) -> 
 
 
 def _captured_source_event(config: Mapping[str, Any], source_message_id: str) -> Mapping[str, Any] | None:
-    if not source_message_id:
+    inbox = config.get("inbox_path")
+    if not source_message_id or not isinstance(inbox, Path):
         return None
-    inbox = config["inbox_path"]
-    return next(
-        (
-            event
-            for path in (inbox.glob("*.json") if isinstance(inbox, Path) and inbox.is_dir() else [])
-            if path.name != "processed.json"
-            if (event := _event_from_file(path)) is not None
-            if event.get("message_id") == source_message_id
-        ),
-        None,
-    )
+    return next(_captured_events_for_ids(inbox, {source_message_id}), None)
 
 
 def _read_placement_message(
@@ -692,40 +684,6 @@ def _explicit_placement_readback_matches(
     )
 
 
-def _default_reply_placement(
-    policy: object,
-    source_event: Mapping[str, Any] | None,
-    topic_root_message_id: str = "",
-) -> str:
-    if source_event is None:
-        return "chat_root"
-    chat_type = str(source_event.get("chat_type") or "").strip().lower()
-    chat_mode = str(source_event.get("chat_mode") or "").strip().lower()
-    thread_id = str(source_event.get("thread_id") or "").strip()
-    if chat_type == "group":
-        # Ordinary Feishu groups default to flat main-group replies; only an
-        # explicit thread_id, native topic-group mode, or pinned Goal Topic
-        # thread enters reply-in-thread.
-        source_is_threaded = bool(
-            chat_mode == "topic"
-            or thread_id
-            or (
-                topic_root_message_id
-                and str(source_event.get("root_id") or "").strip()
-                == topic_root_message_id
-            )
-        )
-    else:
-        source_is_threaded = bool(
-            source_event.get("parent_id")
-            or source_event.get("root_id")
-            or source_event.get("thread_id")
-        )
-    if policy == "source_context" and not source_is_threaded:
-        return "chat_root"
-    return "source_thread"
-
-
 def _deliver_lark_inbox_outbound(
     *,
     project: str | Path,
@@ -787,19 +745,14 @@ def _deliver_lark_inbox_outbound(
     if image_keys and (not markdown or len(image_keys) > 4
                        or any(not re.fullmatch(r"img_[A-Za-z0-9_-]{1,240}", key) for key in image_keys)):
         raise ValueError("App images require bounded post image keys")
-    reply_text = normalize_lark_outbound_text(
-        text,
-        limit=None if source_event is not None else short_message_limit,
-        preserve_format=markdown,
+    reply_config = config["reply"]
+    reply_text, default_placement = prepare_lark_reply(
+        text, source=source_event, policy=reply_config["placement_policy"],
+        topic_root=config.get("topic_root_message_id"), limit=short_message_limit, markdown=markdown,
     )
-    # Reject an oversized content lower bound before building a CLI argument.
-    # The full rendered request body is checked again after provider preview.
-    if not markdown:
-        validate_lark_text_request_size({"content": json.dumps({"text": reply_text}, ensure_ascii=False, separators=(",", ":"))})
     if not reply_text:
         raise ValueError("lark inbox reply requires non-empty text")
 
-    reply_config = config["reply"]
     if reply_config.get("enabled") is not True:
         return _result(
             status="gate_required",
@@ -821,11 +774,7 @@ def _deliver_lark_inbox_outbound(
             receipt=None,
             blocker="lark_inbox_reply_speak_grant_required",
         )
-    placement = reply_placement or _default_reply_placement(
-        reply_config["placement_policy"],
-        source_event,
-        str(config.get("topic_root_message_id") or "").strip(),
-    )
+    placement = reply_placement or default_placement
     if delivery_id is not None and (not isinstance(delivery_id, str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", delivery_id)):
         raise ValueError("invalid native delivery identity")

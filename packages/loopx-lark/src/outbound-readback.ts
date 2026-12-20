@@ -409,6 +409,22 @@ export function larkReadbackMatchesOutbound(options: {
   return normalizedLarkLines(actualText) === expectedText;
 }
 
+function defaultReplyPlacement(
+  policy: unknown,
+  source: Record<string, unknown> | null,
+  topicRoot: string,
+): "chat_root" | "source_thread" {
+  if (!source) return "chat_root";
+  if (policy !== "source_context") return "source_thread";
+  // Ordinary group replies can refer to a message without belonging to a thread.
+  const group = String(source.chat_type ?? "").trim().toLowerCase() === "group";
+  const threaded = group
+    ? String(source.thread_id ?? "").trim() || String(source.chat_mode ?? "").trim().toLowerCase() === "topic"
+      || (topicRoot && String(source.root_id ?? "").trim() === topicRoot)
+    : source.parent_id || source.root_id || source.thread_id;
+  return threaded ? "source_thread" : "chat_root";
+}
+
 export function outboundRpcDispatch(payload: unknown): unknown {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) raiseValueError("outboundRpcDispatch payload must be an object");
   const req = payload as Record<string, unknown>;
@@ -433,6 +449,18 @@ export function outboundRpcDispatch(payload: unknown): unknown {
       return collectLarkMemberIdentities(req.value);
     case "normalized_lines":
       return normalizedLarkLines(req.value);
+    case "prepare_reply": {
+      const source = req.source == null ? null : asObj(req.source);
+      const preserveFormat = Boolean(req.preserveFormat);
+      const text = normalizeLarkOutboundText(req.value, {
+        limit: source || req.limit === null ? null : typeof req.limit === "number" ? req.limit : undefined,
+        preserveFormat,
+      });
+      // Check the encoded text before building CLI arguments. The sender also
+      // checks the complete request returned by the provider preview.
+      if (!preserveFormat) validateLarkTextRequestSize({ content: JSON.stringify({ text }) });
+      return { text, placement: defaultReplyPlacement(req.policy, source, String(req.topicRoot ?? "").trim()) };
+    }
     case "normalize_text":
       return normalizeLarkOutboundText(req.value, {
         limit: req.limit === null ? null : typeof req.limit === "number" ? req.limit : undefined,

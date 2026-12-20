@@ -11,11 +11,30 @@ import {
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
-  recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
+  outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
+
+test("reply preparation keeps group roots flat except pinned topics and explicit threads", () => {
+  const group = { chat_type: "group", root_id: "om_parent", parent_id: "om_parent" };
+  const prepare = (source: unknown, options = {}) => outboundRpcDispatch({
+    op: "prepare_reply", value: "  done 🚀  ", policy: "source_context", source, limit: 1, ...options,
+  });
+  const root = { text: "done 🚀", placement: "chat_root" };
+  const thread = { ...root, placement: "source_thread" };
+  assert.deepEqual(prepare(group), root);
+  assert.deepEqual(prepare(group, { topicRoot: "om_other" }), root);
+  assert.deepEqual(prepare(group, { topicRoot: "om_parent" }), thread);
+  assert.deepEqual(prepare({ ...group, chat_mode: " topic " }), thread);
+  assert.deepEqual(prepare({ ...group, thread_id: "omt_1" }), thread);
+  assert.deepEqual(prepare({ chat_type: "p2p", parent_id: "om_parent" }), thread);
+  assert.deepEqual(prepare({}, { policy: "source_thread" }), thread);
+  assert.deepEqual(prepare(null, { policy: "source_thread", limit: null }), root);
+  assert.throws(() => prepare(null), /delivery limit/);
+  assert.throws(() => prepare(group, { value: "文".repeat(50000) }), /150 KB/);
+});
 
 test("@loopx/lark cli-runner blocks all 11 inline credential flags and binds explicit --profile", () => {
   assert.equal(LARK_FORBIDDEN_CREDENTIAL_FLAGS.length, 11);
@@ -292,7 +311,7 @@ test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, c
   assert.equal(parseCallbackTimestamp("1700000000000", "op"), "2023-11-14T22:13:20Z");
   assert.equal(parseCallbackTimestamp("1700000000123", "op"), "2023-11-14T22:13:20.123000Z");
   assert.equal(parseCallbackTimestamp("1700000000123001", "op"), "2023-11-14T22:13:20.123001Z");
-  const route = validateGoalChannelBindingRoute("goal-1", {
+  const binding = {
     goal_id: "goal-1",
     provider: "lark",
     enabled: true,
@@ -304,8 +323,17 @@ test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, c
       bot_app_id: "cli_123",
       bot_display_name: "Alpha",
     },
-  });
-  assert.equal(route.chat_id, "oc_123");
+  };
+  assert.equal(validateGoalChannelBindingRoute("goal-1", binding).chat_id, "oc_123");
+  for (const bot_app_id of ["cli_", "prefix_cli_123", "cli_123/path"]) {
+    assert.throws(() => recommendedBotScopeApplyUrl(bot_app_id), /app id/);
+    assert.throws(() => validateGoalChannelBindingRoute("goal-1", {
+      ...binding, identity: { ...binding.identity, bot_app_id },
+    }), /identity/);
+  }
+  assert.throws(() => validateGoalChannelBindingRoute("goal-1", {
+    ...binding, channel: { chat_id: "prefix_oc_123" },
+  }), /identity/);
   assert.equal(exploreBoardStyle("semantic_lane_columns").input_format, "svg");
   assert.equal(
     sourceProjectionCoverageGuard({ local: {}, projection: { nodes: [], edges: [], findings: [] }, goalId: "g1" }).status,

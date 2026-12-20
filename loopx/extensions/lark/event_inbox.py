@@ -539,6 +539,34 @@ def _event_from_file(path: Path) -> dict[str, Any] | None:
     return event
 
 
+def _captured_events_for_ids(inbox: Path, message_ids: set[str]) -> Iterator[dict[str, Any]]:
+    """Prefer each matching canonical capture. Scan legacy filenames once for misses."""
+    remaining = {mid for mid in message_ids if MESSAGE_ID_PATTERN.fullmatch(mid)}
+    if not remaining or not inbox.is_dir():
+        return
+    checked = set()
+    for mid in tuple(remaining):
+        path = inbox / f"{mid}.json"
+        if not path.is_file():
+            continue
+        checked.add(path.name)
+        event = _event_from_file(path)
+        if event is not None and event["message_id"] == mid:
+            remaining.remove(mid)
+            yield event
+    if not remaining:
+        return
+    for path in inbox.glob("*.json"):
+        if path.name == "processed.json" or path.name in checked:
+            continue
+        event = _event_from_file(path)
+        if event is not None and event["message_id"] in remaining:
+            remaining.remove(event["message_id"])
+            yield event
+            if not remaining:
+                return
+
+
 def _pending_events(config: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int, int]:
     inbox = config["inbox_path"]
     processed = _load_processed(inbox / "processed.json")
