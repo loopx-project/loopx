@@ -134,6 +134,7 @@ export interface ManagerSessionSnapshot {
     observed: ModelChoice;
     supported: boolean;
     original: boolean;
+    runtimeProfile?: StewardRuntimeProfile;
   };
   managerTail?: string;
   messages: ManagerMessage[];
@@ -192,6 +193,7 @@ export interface ManagerAdapter {
   environmentVariable?: string | null;
   /** Missing on older Cores. Absence never justifies a machine profile change. */
   trustedOwnerStewardSupported?: boolean;
+  restrictedStewardSupported?: boolean;
   managedGoalOnly?: boolean;
 }
 
@@ -205,9 +207,11 @@ export function managerAdapterBlock(adapter: ManagerAdapter):
   return { kind: 'unavailable' };
 }
 
+export type StewardRuntimeProfile = 'trusted_owner' | 'restricted';
+
 export interface ManagerCapabilities {
   selectedAgentId: string | null;
-  runtimeProfile: 'trusted_owner' | 'restricted' | null;
+  runtimeProfile: StewardRuntimeProfile | null;
   selectionPolicy: 'preferred' | 'pinned' | 'flexible' | null;
   endpointSource?: string | null;
   configuredEndpoint?: string | null;
@@ -222,7 +226,9 @@ export function requiresRestrictedProfile(profile: ManagerCapabilities['runtimeP
 }
 
 export function managerRuntimeProfile(manager: unknown): ManagerCapabilities['runtimeProfile'] {
-  const profile = objectRow(objectRow(manager).runtime).runtime_profile;
+  const runtime = objectRow(objectRow(manager).runtime);
+  if (runtime.status !== undefined && runtime.status !== 'ready') return null;
+  const profile = runtime.runtime_profile;
   return profile === 'trusted_owner' || profile === 'restricted' ? profile : null;
 }
 
@@ -241,6 +247,7 @@ export function parseChatAdapters(rows: unknown, profile: ManagerCapabilities['r
       agentId,
       displayName: typeof row.display_name === 'string' && row.display_name ? row.display_name : agentId,
       available: row.available === true || stewardReady,
+      restrictedStewardSupported: row.available === true && row.read_only_enforced !== false,
       trustedOwnerStewardSupported: typeof supported === 'boolean' ? supported : undefined,
       unavailableReason: typeof row.unavailable_reason === 'string' ? row.unavailable_reason : null,
       executable: typeof row.executable === 'string' ? row.executable : null,
@@ -410,19 +417,21 @@ export async function requireLocalSteward(token: string | undefined, signal?: Ab
   }
 }
 
-/** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
+/** Read local Steward policy and adapter readiness for recovery and permission changes. */
 export async function readManagerCapabilities(
   token: string | undefined,
   failedAgentId?: string | null,
   signal?: AbortSignal,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
+  hostId?: string | null,
 ): Promise<ManagerCapabilities | null> {
   try {
-    await requireLocalSteward(token, signal);
+    await requireLocalSteward(token, signal, hostId);
     const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', {
       headers: hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
-      signal,
-    });
+      signal, cache: 'no-store',
+    }, hostId);
+    if (raw.ok === false) return null;
     const manager = objectRow(raw.manager);
     const binding = objectRow(manager.channel_binding);
     const runtimeProfile = managerRuntimeProfile(manager);
@@ -446,16 +455,26 @@ export async function readManagerCapabilities(
   }
 }
 
+// Capture the whole document revision before checking eligibility. The runtime's own
+// configuration_revision omits concurrent changes to the executor namespace.
+export async function readStewardPermissionSource(token: string | undefined, hostId: string | null, signal: AbortSignal) {
+  const { revision, status, ok } = await call<{ revision?: unknown; status?: string; ok?: boolean }>(
+    token, '/api/loopx/api/chat/machine-configuration', { signal, cache: 'no-store' }, hostId);
+  if (ok === false || typeof revision !== 'string' || !revision.trim() || status === 'invalid') return null;
+  const caps = await readManagerCapabilities(token, null, signal, undefined, hostId);
+  return caps?.runtimeProfile ? { revision, hostId, caps } : null;
+}
+
 export async function applyMachineNamespace(token: string | undefined, namespace: string, namespaceConfiguration: Record<string, unknown>, signal?: AbortSignal,
   source?: { revision: string; hostId: string | null }): Promise<{ transactionId: string | null } | null> {
-  const preview = await call<{ plan_revision?: unknown; current_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/preview', {
+  const preview = await call<{ ok?: boolean; plan_revision?: unknown; current_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/preview', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration }),
     signal,
   }, source?.hostId);
-  if (source && preview.current_revision !== source.revision) return null;
+  if (preview.ok === false || (source && preview.current_revision !== source.revision)) return null;
   const revision = typeof preview.plan_revision === 'string' ? preview.plan_revision : '';
-  if (!revision) return null;
+  if (!revision.trim()) return null;
   signal?.throwIfAborted();
   const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown; ok?: boolean; status?: string; action?: string }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
     method: 'POST',
@@ -464,7 +483,7 @@ export async function applyMachineNamespace(token: string | undefined, namespace
   }, source?.hostId);
   if (applied.ok === false) return null;
   for (const transactionId of [applied.transaction_id, applied.rollback_id]) {
-    if (typeof transactionId === 'string' && transactionId) return { transactionId };
+    if (typeof transactionId === 'string' && transactionId.trim()) return { transactionId };
   }
   // An idempotent save still needs the caller's verified readback. It has no rollback id.
   return source && namespace === 'steward_executor' && applied.ok === true
@@ -488,13 +507,19 @@ async function rollbackMachineTransaction(token: string | undefined, transaction
   }
 }
 
-/** Restore the steward machine runtime profile to trusted_owner. */
-export async function restoreTrustedOwnerProfile(token: string | undefined, signal?: AbortSignal): Promise<void> {
-  await requireLocalSteward(token, signal);
-  await applyMachineNamespace(token, 'manager_runtime', {
-    schema_version: 'manager_runtime_profile_v0',
-    runtime_profile: 'trusted_owner',
-  }, signal);
+export async function setStewardRuntimeProfile(token: string | undefined, profile: StewardRuntimeProfile, signal?: AbortSignal,
+  source?: { revision: string; hostId: string | null }): Promise<string> {
+  await requireLocalSteward(token, signal, source?.hostId);
+  signal?.throwIfAborted();
+  const result = await applyMachineNamespace(token, 'manager_runtime', {
+    schema_version: 'manager_runtime_profile_v0', runtime_profile: profile,
+  }, signal, source);
+  if (!result?.transactionId) throw new ManagerError(409, 'manager_runtime_unconfirmed', 'Unconfirmed Steward profile change.');
+  return result.transactionId;
+}
+
+export async function restoreTrustedOwnerProfile(token: string | undefined, signal?: AbortSignal) {
+  await setStewardRuntimeProfile(token, 'trusted_owner', signal);
 }
 
 /** Switch the steward to an available Agent and open its session; roll back runtime profile if opening fails. */
@@ -504,16 +529,12 @@ export async function switchManagerAgent(
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
 ): Promise<ManagerSessionSnapshot & { sessionId: string }> {
-  await requireLocalSteward(token, signal);
   let runtimeTransactionId: string | null = null;
-
   const selected = capabilities?.availableAlternatives.find(row => row.agentId === agentId);
   if (requiresRestrictedProfile(capabilities?.runtimeProfile ?? null, selected)) {
-    const result = await applyMachineNamespace(token, 'manager_runtime', {
-      schema_version: 'manager_runtime_profile_v0',
-      runtime_profile: 'restricted',
-    }, signal);
-    runtimeTransactionId = result?.transactionId ?? null;
+    runtimeTransactionId = await setStewardRuntimeProfile(token, 'restricted', signal);
+  } else {
+    await requireLocalSteward(token, signal);
   }
 
   try {
@@ -990,10 +1011,14 @@ function managerModelSettings(session: Record<string, unknown>) {
   const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
   const endpoint = text(session.executor_endpoint_id) || text(session.agent_id);
   const observed = { endpoint, model: text(session.agent_model_id), effort: text(session.agent_reasoning_effort) };
+  const runtime = objectRow(session.manager_runtime);
+  const runtimeProfile = session.goal_id === 'loopx-manager' && session.channel_id === 'manager' && runtime.status === 'ready'
+    ? managerRuntimeProfile({ runtime }) : null;
   const model = text(session.requested_agent_model_id) || observed.model;
   const effort = text(session.requested_agent_reasoning_effort) || (model === observed.model ? observed.effort : '');
   return {
     selection: { endpoint, model, effort }, observed,
+    ...(runtimeProfile && { runtimeProfile }),
     supported: session.model_settings_supported === true,
     original: session.goal_id === 'loopx-manager' && session.channel_id !== 'manager',
   };
