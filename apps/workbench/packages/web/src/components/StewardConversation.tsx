@@ -10,7 +10,7 @@ import { LoopCycleIcon } from './LoopCycleIcon';
 import type { DraftNote } from './Composer';
 import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
-import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
+import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { editMemberMention, memberMentions, mentionAt } from '../mentions';
 import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconStop } from './icons';
 import {
@@ -20,7 +20,7 @@ import {
   StewardInlineCards,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import { useStewardSurface, type StewardBoardLaneId, type StewardBoardModel } from '../loopx/steward-board';
+import { useStewardSurface } from '../loopx/steward-board';
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/scope-paths';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
@@ -190,7 +190,6 @@ export function StewardConversation({
   deferSessionOpen = false,
   onOpened,
   api,
-  ledger,
   ledgerCapture = true,
   surface: controlledSurface,
   onRefreshSurface,
@@ -213,22 +212,15 @@ export function StewardConversation({
   deferSessionOpen?: boolean;
   onOpened?: () => void;
   api?: Api;
-  ledger?: StewardLedgerSnapshot | null;
   ledgerCapture?: boolean;
   surface?: StewardSurfaceSnapshot | null;
   onRefreshSurface?: () => void;
-  boardModel?: StewardBoardModel | null;
-  onOpenBoard?: (lane?: StewardBoardLaneId) => void;
-  boardOpen?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
   entities?: readonly EntityLinkItem[];
   onOpenEntity?: (target: EntityTarget) => void;
-  stewardGoalId?: string | null;
-  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
-  onOpenGoalsOverview?: () => void;
   noteTargetKey?: string;
   note?: (DraftNote & { nonce: number }) | null;
   onNoteConsumed?: (id: string) => void;

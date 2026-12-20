@@ -957,11 +957,6 @@ export async function loadOlderManagerHistory(
   return { messages: snapshot.messages, historyPage: snapshot.historyPage };
 }
 
-/** The stored conversation, oldest first, ready to render before any new turn runs. */
-export async function readManagerHistory(token: string | undefined, sessionId: string, signal?: AbortSignal): Promise<ManagerMessage[]> {
-  return (await readManagerSessionSnapshot(token, sessionId, signal)).messages;
-}
-
 function chatImages(raw: unknown): ChatImage[] {
   if (!Array.isArray(raw)) return [];
   return raw.slice(0, 4).flatMap(row => {
