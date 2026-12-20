@@ -314,7 +314,9 @@ def _handoff_update(
     @contextmanager
     def commit(snapshot: dict[str, Any], changes: dict[str, Any]) -> Iterator[dict[str, Any] | None]:
         # A concurrent writer invalidates the entire projection, even an apparent no-op.
-        retries = 7
+        # Explicit transfer is bound to the preflight, and can hold a session lock.
+        # Return the conflict to that caller instead of projecting again under it.
+        retries = 0 if event == "cutover" else 7
         for attempt in range(retries + 1):
             with exclusive_file_lock(path.with_suffix(".lock"), operation=f"executor_handoff_{event}"):
                 current = _load_handoff_ledger(path, goal_id=goal_id, agent_id=agent)

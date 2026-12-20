@@ -172,6 +172,31 @@ def test_failed_replan_projection_keeps_the_original_managed_receiver(steward, t
     assert store.load_session(sid)["upstream_thread_id"] != before["upstream_thread_id"]
 
 
+def test_managed_cutover_rejects_a_changed_ledger_before_publication(steward, tmp_path, monkeypatch):
+    from loopx.capabilities.native_chat.steward_commands import native_goal_source
+    from loopx.control_plane.turn_driver.session_recovery import observe_turn_executor_activity
+    from loopx.control_plane.work_items import replan_semantics_codec as codec
+
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    before = store.load_session(sid)
+    _, root = native_goal_source(runtime, before["goal_id"])
+    original = codec.project_replan_semantics
+
+    def competing_turn(request):
+        planned = original(request)
+        if request.get("event") == "cutover":
+            observe_turn_executor_activity(root, goal_id=before["goal_id"], agent_id=before["managed_agent_id"],
+                                           host="codex-app-server", turn_committed=True)
+        return planned
+
+    with monkeypatch.context() as local:
+        local.setattr(codec, "project_replan_semantics", competing_turn)
+        assert post()[0] == 409
+    assert not client.live_sessions and store.load_session(sid) == before
+    assert post()[0] == 200
+
+
 def test_ledger_io_failure_after_publication_keeps_the_new_adapter(steward, tmp_path, monkeypatch):
     from loopx.control_plane.turn_driver import session_recovery
 

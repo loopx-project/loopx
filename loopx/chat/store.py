@@ -1777,7 +1777,9 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             queue_error="attached_session_queue_pending",
         )
 
-    def handoff_managed_session(self, expected: dict[str, Any], receiver: dict[str, Any]) -> dict[str, Any]:
+    def handoff_managed_session(
+        self, expected: dict[str, Any], receiver: dict[str, Any], *, before_publish: Callable[[], object],
+    ) -> dict[str, Any]:
         """Publish only the idle snapshot checked before opening the receiver."""
         from ..capabilities.native_chat.managed_handoff import replacement_session
 
@@ -1788,6 +1790,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     or self._settle_expired_queued_turns(sid, now=datetime.now(timezone.utc))):
                 raise RuntimeError("managed_session_changed")
             updated = replacement_session(self, row, receiver)
+            before_publish()
             _atomic_write_json(path, updated, preserve_mode=True)
             return updated
 

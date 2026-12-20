@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager, ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -126,9 +126,13 @@ def handoff_managed_executor(
             with commit():
                 if checkout != _admit(controller, source, selection):
                     raise ManagedHandoffConflict("The managed checkout changed.")
-                with cutover:
+                # Wait for the session lock and recheck the checkout before
+                # fencing the ledger. Do not retire a cutover on a failed publish.
+                with ExitStack() as publication:
                     try:
-                        published = store.handoff_managed_session(source, binding)
+                        published = store.handoff_managed_session(
+                            source, binding, before_publish=lambda: publication.enter_context(cutover),
+                        )
                     except (ValueError, RuntimeError) as exc:
                         raise ManagedHandoffConflict("The member changed during handoff. Refresh its status.") from exc
         finally:
