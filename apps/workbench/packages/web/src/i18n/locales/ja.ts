@@ -4589,6 +4589,8 @@ export const ja: Messages = {
   'loopx.switch.done': '引き継ぎ先',
   'loopx.switch.target': '引き継ぎ先',
   'loopx.switch.fullNote': 'フルアクセスではネットワーク、コマンド実行、作業領域外のファイルの読み書きが可能です。',
+  'loopx.switch.waitAccess': '権限を選択できます。現在のターンが終了してから確定してください。',
+  'loopx.switch.fixedAccess': 'この実行環境の権限は固定です。変更するにはターン終了後に権限を選べる実行環境へ引き継いでください。',
   'loopx.switch.taskOnly': '次のタスクから適用します。読み取り専用の質問とゴールの承認条件は変わりません。',
   'loopx.switch.allowFull': 'フルアクセスを許可',
   'loopx.switch.saveAccess': '権限を保存',

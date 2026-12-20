@@ -59,33 +59,50 @@ export function ManagedExecutorHandoff(props: Props) {
   </>;
 }
 
-export function ManagedPermissionButton(props: Props) {
+type AccessProps = Props & { running?: boolean };
+
+export function ManagedPermissionButton(props: AccessProps) {
   const owner = useContext(ManagedHandoffOwner);
-  const { source, blocked } = props;
-  const [editing, setEditing] = useState<OriginalConversation>();
+  const { source } = props;
+  const [editing, setEditing] = useState(false);
   if (!owner || !source.requiredMode) return null;
-  const editable = source.executorId === 'codex' && managedHandoffSource(source) && !blocked;
   return <>
     <button type="button" className="original-loop-permission" data-permission={source.requiredMode}
-      disabled={!editable} aria-haspopup="dialog" aria-label={t('statusPanel.permission') + ' · ' + permissionLabel(source.requiredMode)}
-      onClick={() => setEditing(source)}>
+      aria-haspopup="dialog" aria-expanded={editing} aria-label={t('statusPanel.permission') + ' · ' + permissionLabel(source.requiredMode)}
+      onClick={() => setEditing(true)}>
       {permissionLabel(source.requiredMode)}
     </button>
-    {editing?.requiredMode && editing.sessionId === source.sessionId && createPortal(
-      <PermissionReview {...props} source={editing} blocked={!editable || editing.updatedAt !== source.updatedAt}
-        initial={editing.requiredMode} close={() => setEditing(undefined)} />, document.body)}
+    {editing && createPortal(<PermissionReview {...props} initial={source.requiredMode}
+      close={() => setEditing(false)} />, document.body)}
   </>;
 }
 
-function PermissionReview({ source, token, initial, blocked, onPending, onRead, close }: Props & {
+export function PermissionReview({ source, token, initial, blocked, running, onPending, onRead, close }: AccessProps & {
   initial: HandoffDestination['permissionMode']; close: () => void;
 }) {
+  const [opened] = useState(source);
   const [mode, setMode] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const full = mode === 'unrestricted_explicit';
+  const active = running || source.status === 'busy' || !!source.activeTurnId;
+  const ready = !blocked && !active && managedHandoffSource(source);
+  // A running turn updates its timestamp. Pin the first idle revision, never rebase a confirmed choice.
+  const [revision, setRevision] = useState(ready ? source.updatedAt : null);
+  const changed = source.goalId !== opened.goalId || source.instance !== opened.instance
+    || source.sessionId !== opened.sessionId || source.agentId !== opened.agentId
+    || source.executorId !== opened.executorId || source.subscriptionSlot !== opened.subscriptionSlot
+    || source.requiredMode !== opened.requiredMode || (revision !== null && revision !== source.updatedAt);
+  useLayoutEffect(() => {
+    if (!changed && ready && revision === null) setRevision(source.updatedAt);
+  }, [changed, ready, revision, source.updatedAt]);
+
+  const label = source.agentId + ' · ' + t('statusPanel.permission');
+  if (source.executorId !== 'codex') return <Dialog title={label} hideCancel confirmLabel={t('common.close')}
+    onConfirm={close} onCancel={close} message={t('loopx.switch.fixedAccess')} />;
+  const locked = busy || failed || changed;
+  const disabled = locked || !ready || !revision || mode === initial;
   const save = async () => {
-    if (blocked || failed || busy || mode === initial) return;
+    if (disabled) return;
     setBusy(true);
     onPending(true);
     try {
@@ -94,12 +111,14 @@ function PermissionReview({ source, token, initial, blocked, onPending, onRead, 
     } catch { setFailed(true); }
     finally { setBusy(false); onPending(false); }
   };
-  return <Dialog className="agent-handoff" title={source.agentId + ' · ' + t('statusPanel.permission')}
-    confirmDisabled={blocked || busy || failed || mode === initial} cancelDisabled={busy} danger={full}
+  const full = mode === 'unrestricted_explicit';
+  return <Dialog className="agent-handoff" title={label}
+    confirmDisabled={disabled} cancelDisabled={busy} danger={full}
     confirmLabel={t(full ? 'loopx.switch.allowFull' : 'loopx.switch.saveAccess')} onCancel={close} onConfirm={save}>
     <div className="agent-handoff-content">
-      <LoopPermission value={mode} locked={busy || blocked || failed} onChange={setMode} />
-      {(blocked || failed) && <p role="alert">{t('loopx.switch.changed')}</p>}
+      {active && !locked && <p role="status">{t('loopx.switch.waitAccess')}</p>}
+      <LoopPermission value={mode} locked={locked} onChange={setMode} />
+      {!busy && (changed || failed || (!active && !ready)) && <p role="alert">{t('loopx.switch.changed')}</p>}
     </div>
   </Dialog>;
 }

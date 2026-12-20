@@ -4593,6 +4593,8 @@ export const en: Messages = {
   'loopx.switch.done': 'Handed off to',
   'loopx.switch.target': 'Hand off to',
   'loopx.switch.fullNote': 'Full access permits network access, commands and file changes outside the workspace.',
+  'loopx.switch.waitAccess': 'Choose access now, then confirm after this turn ends.',
+  'loopx.switch.fixedAccess': 'This executor has fixed access. After this turn ends, hand off to an executor with adjustable access to change it.',
   'loopx.switch.taskOnly': 'Applies to the next task. Read-only questions and Goal approvals stay unchanged.',
   'loopx.switch.allowFull': 'Allow full access',
   'loopx.switch.saveAccess': 'Save permissions',

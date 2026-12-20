@@ -1164,7 +1164,7 @@ function AgentConversations({
         steeringImages={view.steeringImages}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionButton key={currentRoute.sessionId} token={token} source={currentRoute}
-            onPending={setHandoffPending} blocked={controlBusy || !!activeTurn || refreshError}
+            onPending={setHandoffPending} running={!!activeTurn} blocked={controlBusy || refreshError}
             onRead={row => { setObserved(row); select(row); setControl(null); }} />}
         messageReadOnly={control?.messageReadOnly}
         onHistory={messages => {
