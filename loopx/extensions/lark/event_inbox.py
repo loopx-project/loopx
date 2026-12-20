@@ -32,7 +32,6 @@ from .goal_channel_transport import (
     OPEN_ID_PATTERN,
     lark_provider_mention_identities,
 )
-from .inbox_index import scan_inbox_summaries
 from .group_history_cursor import (  # noqa: F401
     _CREATE_TIME_TZ_PATTERN,
     _compact_reconcile_view,
@@ -53,6 +52,7 @@ from .identity_shapes import (  # noqa: F401
     LARK_CHAT_ID_PATTERN as CHAT_ID_PATTERN,
     LARK_MESSAGE_ID_PATTERN as MESSAGE_ID_PATTERN,
 )
+from .inbox_index import CaptureFiles
 from .private_json import write_private_json_atomic
 
 EVENT_SCHEMA_VERSION = "lark_event_inbox_event_v0"
@@ -534,7 +534,7 @@ def _event_from_payload(
 def _event_from_file(path: Path, *, include_thread_context: bool = True) -> dict[str, Any] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     event = _event_from_payload(payload, include_thread_context=include_thread_context)
     if event and type(stamp := payload.get("live_mention_received_at_ms")) is int and stamp > 0:
@@ -570,45 +570,18 @@ def _captured_events_for_ids(inbox: Path, message_ids: set[str]) -> Iterator[dic
                 return
 
 
-def _ignored_inbox_json_names(config: Mapping[str, Any]) -> set[str]:
-    ignored = {"processed.json"}
-    inbox = config.get("inbox_path")
-    config_file = config.get("config_file_path")
-    if isinstance(inbox, Path) and isinstance(config_file, Path):
-        try:
-            if config_file.resolve().parent == inbox.resolve():
-                ignored.add(config_file.name)
-        except OSError:
-            pass
-    return ignored
-
-
-def _pending_event_summaries(
-    config: Mapping[str, Any],
-    *,
-    processed: set[str] | None = None,
-) -> tuple[list[tuple[dict[str, Any], Path]], int, int]:
-    inbox = config["inbox_path"]
-    seen_processed = _load_processed(inbox / "processed.json") if processed is None else processed
-    events, invalid_count = scan_inbox_summaries(
-        inbox,
-        ignored_names=_ignored_inbox_json_names(config),
-        event_loader=lambda path: _event_from_file(path, include_thread_context=False),
-        write_sidecar=False,
-    )
-    pending = [pair for key, pair in events.items() if key not in seen_processed]
-    pending.sort(key=lambda pair: (pair[0]["create_time"], pair[0]["message_id"]))
-    return pending, len(events), invalid_count
-
-
-def _pending_events(config: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int, int]:
-    pending_entries, captured_count, invalid_count = _pending_event_summaries(config)
-    hydrated: list[dict[str, Any]] = []
-    for _summary, path in pending_entries:
-        event = _event_from_file(path, include_thread_context=True)
-        if event is not None:
-            hydrated.append(event)
-    return hydrated, captured_count, invalid_count
+def _captured_files(files: CaptureFiles) -> tuple[dict[str, tuple[str, Path]], int]:
+    events: dict[str, tuple[str, Path]] = {}
+    invalid = 0
+    for row in files.scan(lambda path: _event_from_file(path, include_thread_context=False)):
+        if row is None:
+            invalid += 1
+            continue
+        path, mid, created = row
+        # Keep legacy-only order but agree with direct reply about the source.
+        if mid not in events or path.name == f"{mid}.json":
+            events[mid] = (created, path)
+    return events, invalid
 
 
 def project_lark_event_inbox_urgency(
@@ -906,16 +879,9 @@ def ingest_lark_event_inbox(
     mutable_content_ids = frozenset(provider_mutable_content_ids or ())
     batch_observations: dict[str, dict[str, Any]] = {}
 
+    files = CaptureFiles(inbox, config["config_file_path"])
+    existing_files, _ = _captured_files(files) if events else ({}, 0)
     if not recover_history_parent:
-        # Ordinary ingest only needs existing message IDs in memory so large
-        # inboxes never retain historical bodies across thousands of files.
-        existing_summaries, _existing_invalid = scan_inbox_summaries(
-            inbox,
-            ignored_names=_ignored_inbox_json_names(config),
-            event_loader=lambda path: _event_from_file(path, include_thread_context=False),
-            write_sidecar=False,
-        )
-        existing_message_ids = set(existing_summaries.keys())
         for payload in events:
             event = _event_from_payload(
                 payload,
@@ -949,7 +915,12 @@ def ingest_lark_event_inbox(
             ):
                 event["live_mention_received_at_ms"] = live_received_at_ms
             message_id = event["message_id"]
-            if message_id in existing_message_ids or message_id in accepted:
+            if message_id in accepted:
+                duplicate_count += 1
+                continue
+            existing = existing_files.get(message_id)
+            captured = _event_from_file(existing[1], include_thread_context=False) if existing else None
+            if captured and captured["message_id"] == message_id:
                 duplicate_count += 1
                 continue
             accepted[message_id] = event
@@ -968,22 +939,11 @@ def ingest_lark_event_inbox(
             event["message_id"] for event in parsed_events if event is not None
         }
         existing_events: dict[str, dict[str, Any]] = {}
-        if inbox.is_dir() and incoming_ids:
-            existing_summaries, _existing_invalid = scan_inbox_summaries(
-                inbox,
-                ignored_names=_ignored_inbox_json_names(config),
-                event_loader=lambda path: _event_from_file(path, include_thread_context=False),
-                write_sidecar=False,
-            )
-            for message_id in sorted(incoming_ids):
-                matched = existing_summaries.get(message_id)
-                if matched is None:
-                    continue
-                existing = _event_from_file(matched[1], include_thread_context=True)
-                if existing is not None and existing["message_id"] == message_id:
-                    existing_events.setdefault(
-                        message_id, _compact_reconcile_view(existing)
-                    )
+        for message_id in incoming_ids:
+            matched = existing_files.get(message_id)
+            existing = _event_from_file(matched[1]) if matched else None
+            if existing is not None and existing["message_id"] == message_id:
+                existing_events[message_id] = _compact_reconcile_view(existing)
         raw_disk_events = dict(existing_events)
         for mid, existing in list(existing_events.items()):
             seeded = _reconcile_disk_view_with_prior(
@@ -1115,6 +1075,7 @@ def ingest_lark_event_inbox(
                         duplicate_count += 1
                         continue
                     write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+                    files.record_write(path, event)
         else:
             # Reconcile with the actual capture under the same lock used by
             # realtime delivery and settlement. Release it between messages.
@@ -1125,6 +1086,7 @@ def ingest_lark_event_inbox(
                     on_disk = _event_from_file(path)
                     if event is not None and on_disk is None:
                         write_private_json_atomic(path, {"schema_version": EVENT_SCHEMA_VERSION, **event})
+                        files.record_write(path, event)
                         continue
                     if event is not None:
                         del accepted[message_id]
@@ -1163,12 +1125,7 @@ def ingest_lark_event_inbox(
                             prior_verified_time=prior_verified.get(message_id),
                         )
         if accepted or recovered:
-            scan_inbox_summaries(
-                inbox,
-                ignored_names=_ignored_inbox_json_names(config),
-                event_loader=lambda path: _event_from_file(path, include_thread_context=False),
-                write_sidecar=True,
-            )
+            files.save()
 
     if recover_history_parent:
         for mid, item in seen_in_batch.items():
@@ -1454,39 +1411,25 @@ def inspect_lark_event_inbox(
         }
     inbox = config["inbox_path"]
     processed = _load_processed(inbox / "processed.json")
-    pending_entries, captured_count, invalid_count = _pending_event_summaries(config, processed=processed)
-    pending_count = len(pending_entries)
-    if material_only:
-        bot_display_name = str(config["reply"].get("bot_display_name") or "")
-        filtered_entries: list[tuple[dict[str, Any], Path]] = []
-        if config["material_review"]["enabled"]:
-            for summary, path in pending_entries:
-                attention_event: Mapping[str, Any] = summary
-                if summary.get("needs_content_mention_check"):
-                    loaded = _event_from_file(path, include_thread_context=False)
-                    if loaded is None:
-                        continue
-                    attention_event = loaded
-                if _event_attention_kind(
-                    attention_event,
-                    bot_display_name=bot_display_name,
-                    capture_scope=config["capture_scope"],
-                ) is None:
-                    filtered_entries.append((summary, path))
-        pending_entries = filtered_entries
-    requested_limit = int(limit)
-    # Internal retention/retry callers use zero to read the complete pending
-    # projection. Public callers retain the historical 1..100 bound.
-    bounded_entries = (
-        pending_entries
-        if requested_limit <= 0
-        else pending_entries[: max(1, min(requested_limit, 100))]
-    )
+    captures, invalid_count = _captured_files(CaptureFiles(inbox, config["config_file_path"]))
+    pending = sorted((created, mid, path) for mid, (created, path) in captures.items() if mid not in processed)
+    requested = int(limit)
+    # Internal retention/retry callers request the entire pending set with zero.
+    bound = min(requested, 100) if requested > 0 else len(pending)
     bounded: list[dict[str, Any]] = []
-    for _summary, path in bounded_entries:
-        hydrated_event = _event_from_file(path, include_thread_context=True)
-        if hydrated_event is not None:
-            bounded.append(hydrated_event)
+    for _, mid, path in pending:
+        if material_only and not config["material_review"]["enabled"]:
+            break
+        event = _event_from_file(path)
+        if event is None or event["message_id"] != mid:
+            continue
+        if material_only and _event_attention_kind(
+            event, bot_display_name=config["reply"]["bot_display_name"], capture_scope=config["capture_scope"],
+        ) is not None:
+            continue
+        bounded.append(event)
+        if len(bounded) == bound:
+            break
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_projection_v0",
@@ -1503,8 +1446,8 @@ def inspect_lark_event_inbox(
             if config["thread_complete"]
             else "addressed_only capture does not include unaddressed thread replies"
         ),
-        "pending_count": pending_count,
-        "captured_count": captured_count,
+        "pending_count": len(pending),
+        "captured_count": len(captures),
         "returned_count": len(bounded),
         "processed_count": len(processed),
         "invalid_count": invalid_count,

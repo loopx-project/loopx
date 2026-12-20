@@ -7,10 +7,7 @@ from pathlib import Path
 import pytest
 
 from loopx.extensions.lark import event_inbox
-from loopx.extensions.lark.inbox_index import (
-    INBOX_INDEX_FILENAME,
-    clear_inbox_index_memory_cache,
-)
+from loopx.extensions.lark.inbox_index import INBOX_INDEX_FILENAME
 
 
 def _write_config(project: Path, *, inbox_dir: str, config_rel: str) -> Path:
@@ -71,7 +68,6 @@ def test_inspect_uses_validated_sidecar_and_hydrates_only_returned_slice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clear_inbox_index_memory_cache()
     config_path = _write_config(
         tmp_path,
         inbox_dir=".loopx/inbox/demo",
@@ -92,9 +88,11 @@ def test_inspect_uses_validated_sidecar_and_hydrates_only_returned_slice(
     # Content-free invariant: raw private message/thread bodies must never enter the index.
     assert "ordinary update" not in sidecar_text
     assert "thread body 0" not in sidecar_text
+    assert "ou_sender_1" not in sidecar_text
+    assert "addressed_to_bot" not in sidecar_text
+    assert sidecar_file.stat().st_mode & 0o077 == 0
 
-    # Simulate a cold CLI process: clear memory cache, count actual event file reads.
-    clear_inbox_index_memory_cache()
+    # Each scan starts cold. Count actual event file reads.
     read_paths: list[str] = []
     original_loader = event_inbox._event_from_file
 
@@ -121,7 +119,6 @@ def test_inspect_uses_validated_sidecar_and_hydrates_only_returned_slice(
 def test_inspect_stays_read_only_and_revalidates_modified_or_added_files(
     tmp_path: Path,
 ) -> None:
-    clear_inbox_index_memory_cache()
     config_path = _write_config(
         tmp_path,
         inbox_dir=".loopx/inbox/ro",
@@ -150,7 +147,6 @@ def test_inspect_stays_read_only_and_revalidates_modified_or_added_files(
 def test_material_only_honors_legacy_text_mention_without_mentions_field(
     tmp_path: Path,
 ) -> None:
-    clear_inbox_index_memory_cache()
     config_path = _write_config(
         tmp_path,
         inbox_dir=".loopx/inbox/legacy",
@@ -185,7 +181,6 @@ def test_recover_history_parent_ingest_reads_only_matching_ids_and_updates_sidec
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clear_inbox_index_memory_cache()
     config_path = _write_config(
         tmp_path,
         inbox_dir=".loopx/inbox/history",
@@ -204,7 +199,6 @@ def test_recover_history_parent_ingest_reads_only_matching_ids_and_updates_sidec
     assert sidecar_file.is_file()
 
     # Simulate a cold CLI turn_start_sync with 1 duplicate + 1 new event.
-    clear_inbox_index_memory_cache()
     read_paths: list[str] = []
     original_loader = event_inbox._event_from_file
 
@@ -224,3 +218,71 @@ def test_recover_history_parent_ingest_reads_only_matching_ids_and_updates_sidec
     assert second["accepted_count"] == 1
     # Only the matching duplicate + newly written event are read from disk, not all 80 historical files.
     assert len(read_paths) <= 4
+
+
+def test_preserved_mtime_cannot_revive_an_acknowledged_message(tmp_path):
+    import os
+
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox", config_rel=".loopx/inbox/inbox.json")
+    inbox = config.parent
+    args = dict(project=tmp_path, config_path=config)
+    event_inbox.ingest_lark_event_inbox(**args, events=[_event_payload(1), _event_payload(2)], execute=True)
+    event_inbox.acknowledge_lark_event_inbox(**args, message_ids=["om_000002"], execute=True)
+    original = inbox / "om_000001.json"
+    stamp = original.stat()
+    replacement = original.with_suffix(".new")
+    replacement.write_bytes(original.read_bytes().replace(b"om_000001", b"om_000002"))
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(original)
+    assert original.stat().st_size == stamp.st_size and original.stat().st_mtime_ns == stamp.st_mtime_ns
+
+    seen = event_inbox.inspect_lark_event_inbox(**args)
+    assert (seen["captured_count"], seen["pending_count"], seen["items"]) == (1, 0, [])
+    preview = event_inbox.ingest_lark_event_inbox(**args, events=[_event_payload(1)], execute=False)
+    assert preview["accepted_count"] == 1 and preview["duplicate_count"] == 0
+
+
+def test_legacy_copy_cannot_override_the_topic_selected_by_reply(tmp_path):
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox", config_rel=".loopx/inbox/inbox.json")
+    entry = _event_payload(1)
+    (config.parent / "00-legacy.json").write_text(json.dumps(entry))
+    canonical = {**entry, "thread_id": "omt_canonical"}
+    (config.parent / "om_000001.json").write_text(json.dumps(canonical))
+    result = event_inbox.inspect_lark_event_inbox(project=tmp_path, config_path=config)
+    assert result["captured_count"] == result["pending_count"] == 1
+    assert result["items"][0].get("thread_id") == "omt_canonical"
+
+
+def test_unreadable_event_can_be_retried_without_a_metadata_change(tmp_path, monkeypatch):
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox", config_rel=".loopx/inbox/inbox.json")
+    args = dict(project=tmp_path, config_path=config)
+    path = config.parent / "om_000001.json"
+    path.write_text(json.dumps(_event_payload(1)))
+    original = Path.read_text
+
+    def temporarily_unavailable(self, *a, **kw):
+        if self.name == path.name:
+            raise OSError("temporary read failure")
+        return original(self, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", temporarily_unavailable)
+        first = event_inbox.inspect_lark_event_inbox(**args)
+        assert first["pending_count"] == 0 and first["invalid_count"] == 1
+    retry = event_inbox.inspect_lark_event_inbox(**args)
+    assert retry["pending_count"] == 1 and retry["invalid_count"] == 0
+
+
+def test_disposable_index_rebuilds_on_ingest_and_never_on_read(tmp_path):
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox", config_rel=".loopx/inbox/inbox.json")
+    args = dict(project=tmp_path, config_path=config)
+    event_inbox.ingest_lark_event_inbox(**args, events=[_event_payload(1)], execute=True)
+    cache = config.parent / ".state" / INBOX_INDEX_FILENAME
+    cache.write_bytes(b"{")
+    assert event_inbox.inspect_lark_event_inbox(**args)["returned_count"] == 1
+    assert cache.read_bytes() == b"{"
+    event_inbox.ingest_lark_event_inbox(**args, events=[_event_payload(2)], execute=True)
+    assert set(json.loads(cache.read_text())) == {"om_000001", "om_000002"}
+    (config.parent / "om_000001.json").unlink()
+    remaining = event_inbox.inspect_lark_event_inbox(**args, limit=0)
+    assert [item["message_id"] for item in remaining["items"]] == ["om_000002"]
