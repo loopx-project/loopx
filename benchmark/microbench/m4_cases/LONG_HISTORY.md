@@ -1,15 +1,19 @@
-# Long histories for M4 · proposed dataset design
+# Long histories for M4 · LoopX-SessionBench
+
+[Explore the dataset](https://huggingface.co/datasets/loopx-long-horizon-research/LoopX-SessionBench) · [Contribute a history or challenge a case](https://huggingface.co/datasets/loopx-long-horizon-research/LoopX-SessionBench/blob/main/CONTRIBUTING.md) · [Discuss an idea](https://huggingface.co/datasets/loopx-long-horizon-research/LoopX-SessionBench/discussions)
+
+The [first public revision](https://huggingface.co/datasets/loopx-long-horizon-research/LoopX-SessionBench/tree/62745e5733aaf3178b8ad170e27256fcffb4e09f) contains two fictional histories with nine sessions each. Follow the dataset card to reproduce the literal search baseline. Submit long-history data on the Hub and M4 runner changes on GitHub. The offline M4 command runs its own short fixtures and does not download Hub data.
 
 **Start from the history available at a decision.** A short question can sit on top of months of work. A long file can put the only useful fact on the last line. Report the distance to evidence alongside history size.
 
-**中文摘要**　题面、可检索历史、判分依据分开存。先在贡献者本机还原决策前的真实历史，再看关键证据离交接点有多远，近期是否重复了答案。公开开发集可用 Hugging Face 分发经审核的合成长轨迹。原始记录、真实盲题和私有答案留在本机。当前短题用于回归检查。
+**中文摘要**　题面、可检索历史、判分依据分开存。先在贡献者本机还原决策前的真实历史，再看关键证据离交接点有多远，近期是否重复了答案。在 Hugging Face [贡献合成长轨迹或复核已有题目](https://huggingface.co/datasets/loopx-long-horizon-research/LoopX-SessionBench/blob/main/CONTRIBUTING.md)。原始记录、真实盲题和私有答案留在本机。当前短题用于回归检查。
 
 ## What counts as a long-history case?
 
 | Panel | Material | Question |
 | --- | --- | --- |
 | Current public M4 pairs | A few invented observations, with a single fact removed in the control | Does a fixed query return the expected span? |
-| Proposed public development set | Entirely rewritten work episodes with intermediate attempts, reversals and changes of scope | Can independent implementations reproduce the same retrieval and action checks? |
+| LoopX-SessionBench development set | Entirely rewritten work episodes with intermediate attempts, reversals and changes of scope | Can independent implementations reproduce the same retrieval and action checks? |
 | Private local study | Authorized, frozen histories with separately reviewed decision points and verifiers | Does retrieval improve the outcome at matched cost? |
 
 For each case count source sessions, tool observations, visible text characters, evidence position, subsequent observations and characters, later competing matches, and the most recent equivalent evidence. Report native turns separately from reconstructed turns. State the tokenizer when reporting tokens. Count disjoint task families separately from windows.
@@ -25,7 +29,7 @@ As a pilot screen, try at least 100 real observations with at least 50 after the
 
 ## A Hugging Face dataset layout
 
-Use the Hub for versioned **public development data**. Git owns the protocol, runner and tests. The local study uses the same logical tables offline. This is a design and local loading recipe. No Hub repository, credentials, network access or Datasets dependency is required by M4 CI.
+Use the Hub for versioned **public development data**. Git owns the protocol, runner and tests. The local study uses the same logical tables offline. M4 CI requires no Hub access or Datasets dependency.
 
 [OpenHands trajectories](https://huggingface.co/datasets/nebius/SWE-rebench-openhands-trajectories) illustrate retaining episode structure. [LongMemEval on MTEB](https://huggingface.co/datasets/mteb/LongMemEval/tree/main) separates corpus, queries and relevance judgments. Here a decision owns a frozen prefix so a later checkpoint cannot expose a future event through a shared search index.
 
@@ -33,7 +37,7 @@ Use the Hub for versioned **public development data**. Git owns the protocol, ru
 | --- | --- | --- |
 | `events` | Visible observation | `case_id, seq, session, kind, text`. Sequence starts at 1 and is contiguous across sessions within a case. Session aliases are local to the case. |
 | `decisions` | Decision | `case_id, family_id, cutoff, handoff, query`. Unique opaque case ID. The inclusive cutoff equals the final sequence. Query is for fixed-query diagnostics only. |
-| `judgments` | Accepted evidence span | `case_id, seq, span, accept, reject`. Each span occurs in the referenced event. The rubric describes justified actions and a plausible error. Start with one sufficient span per case. Cases requiring evidence groups need an explicit scoring extension. |
+| `judgments` | Accepted evidence span | `case_id, seq, span, accept, reject`. Each span occurs in the referenced event. The rubric describes justified actions and a plausible error. Public rows also include a replacement event body in `control_text` and the corresponding `control_accept` rubric. Preserve the sequence number and all other events when constructing that view. Start with one sufficient span per case. Cases requiring evidence groups need an explicit scoring extension. |
 
 Reject unknown case references, duplicate keys, gaps, cross-cutoff evidence and span mismatches before indexing. Build a fresh per-case index. Give the solver the handoff and permitted tools only. Withhold IDs, labels, preselected queries, other cases and the dataset filesystem. Never score a known public case as blind. Configurations are **not access controls**. [Gated datasets](https://huggingface.co/docs/hub/en/datasets-gated) can still be downloaded by approved users. Keep real holdouts and keys off the Hub, including revision history.
 

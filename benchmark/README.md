@@ -4,6 +4,12 @@ This is LoopX's workspace for active benchmark practice, narrow runner
 examples, and explicitly identified immutable experiment archives. Its authority is the
 [Long-Horizon Harness Benchmark and Research Program v0](../docs/architecture/rfcs/long-horizon-harness-benchmark-research-program-v0.md).
 
+## Contribute to [LoopX-SessionBench](https://huggingface.co/datasets/loopx-long-horizon-research/LoopX-SessionBench)
+
+Start with one decision that depends on an earlier session. [Submit a synthetic history or challenge a case](https://huggingface.co/datasets/loopx-long-horizon-research/LoopX-SessionBench/blob/main/CONTRIBUTING.md) on Hugging Face. Keep raw sessions and private evaluations local. The [long-history guide](microbench/m4_cases/LONG_HISTORY.md) explains the split. Submit changes to the runner and [short M4 regression pairs](microbench/m4_cases/README.md) here on GitHub.
+
+## Workspace rules
+
 The workspace follows three rules:
 
 1. benchmark-native task, runner, verifier, and score semantics remain
