@@ -833,6 +833,13 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    Meta 不装 helper，显式 Core extra 安装 helper 及传递数据包，卸载后 Core
    与已有命令保留。这只验收制品清单与选择，不代表真实 Node 包、各平台执行、
    candidate workflow 的可选制品生产或公开解析。
+   candidate workflow 的 pip 报告现在也复用同一发布校验器。必装项来自已验证
+   Meta wheel，不再把摘要中的所有 wheel 或报告自述的依赖当成必装清单。
+   实际安装的每个 LoopX 包必须匹配已验证 wheel hash 和发行版本；缺少必装项、
+   重复项、未知 LoopX 包或额外请求根均拒绝，未选的可选制品可以不安装。
+   workflow 保留 `pip check` 验证依赖，校验器不另建 marker 解析器。
+   synthetic 包生成的真实离线 pip 报告复现了旧版对可选缺席的误拒绝，并在
+   Python 3.11 无 site packages 下通过新入口。这不代表公开包验收或未来运行时伴包生产。
 
    对于选项 (c)，建议评审同版平台伴包方案。通过 `LOOPX_NODE_BIN` 显式选择
    私有可执行文件，区分 Node 版本与发行包版本。将可选制品与 Meta 必装清单

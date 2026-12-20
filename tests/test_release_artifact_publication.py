@@ -158,6 +158,79 @@ def test_split_artifacts_normalize_and_verify_the_declared_inventory(split_artif
     assert changed.returncode == 2 and "does not match release distributions" in changed.stderr
 
 
+@pytest.fixture
+def split_install_report(split_artifacts):
+    packages, checksums, command = split_artifacts
+    optional = "loopx-optional-helper"
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(f'{optional}=={SPLIT_VERSION}; extra == "runtime"',))
+    for suffix in ("-py3-none-any.whl", ".tar.gz"):
+        _write_split_artifact(packages / f"loopx_optional_helper-{SPLIT_VERSION}{suffix}", optional)
+    assert command("write-checksums", "--output", checksums).returncode == 0
+    entries = []
+    for wheel in sorted(packages.glob("*.whl")):
+        name = wheel.name.split("-", 1)[0].replace("_", "-")
+        entries.append({"metadata": {"name": name, "version": SPLIT_VERSION},
+                        "requested": name == "loopx",
+                        "download_info": {"archive_info": {"hashes": {"sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}}}})
+    report = {"version": "1", "install": entries}
+    report_path = packages.parent / "install.json"
+
+    def check():
+        report_path.write_text(json.dumps(report))
+        return command("verify-split-install", "--checksum-file", checksums, "--report", report_path, split=False)
+
+    return packages, report, check
+
+
+@pytest.mark.parametrize("selected_optional", [False, True])
+def test_split_install_requires_meta_dependencies_not_every_artifact(split_install_report, selected_optional):
+    _, report, check = split_install_report
+    if not selected_optional:
+        report["install"] = [e for e in report["install"] if e["metadata"]["name"] != "loopx-optional-helper"]
+    report["install"].append({"metadata": {"name": "packaging", "version": "26.0"}, "requested": False})
+    result = check()
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("corruption", ["missing_required", "wrong_hash", "wrong_version", "unverified_loopx",
+                                           "duplicate", "extra_requested", "no_root_request", "old_report",
+                                           "bad_entry", "damaged_artifact", "forged_meta_dependencies"])
+def test_split_install_report_refuses_invalid_origin_or_missing_required(split_install_report, corruption):
+    packages, report, check = split_install_report
+    target = next(e for e in report["install"] if e["metadata"]["name"] == "loopx-core")
+    if corruption == "missing_required":
+        report["install"].remove(target)
+    elif corruption == "wrong_hash":
+        target["download_info"]["archive_info"]["hashes"]["sha256"] = "0" * 64
+    elif corruption == "wrong_version":
+        target["metadata"]["version"] = "1.2.2"
+    elif corruption == "unverified_loopx":
+        report["install"].append({"metadata": {"name": "LoopX_Unverified", "version": SPLIT_VERSION}, "requested": False})
+    elif corruption == "duplicate":
+        report["install"].append(target)
+    elif corruption == "extra_requested":
+        target["requested"] = True
+    elif corruption == "no_root_request":
+        for entry in report["install"]:
+            entry["requested"] = False
+    elif corruption == "old_report":
+        report["version"] = "0"
+    elif corruption == "bad_entry":
+        report["install"].append(None)
+    elif corruption == "damaged_artifact":
+        with ZipFile(packages / f"loopx_core-{SPLIT_VERSION}-py3-none-any.whl", "a") as archive:
+            archive.writestr("changed.txt", "changed")
+    elif corruption == "forged_meta_dependencies":
+        report["install"].remove(target)
+        next(e for e in report["install"] if e["metadata"]["name"] == "loopx")["metadata"]["requires_dist"] = []
+    before = {p.name: p.read_bytes() for p in packages.iterdir()}
+    result = check()
+    assert result.returncode == 2, result.stderr
+    assert "release artifact error:" in result.stderr and "Traceback" not in result.stderr
+    assert {p.name: p.read_bytes() for p in packages.iterdir()} == before
+
+
 @pytest.mark.parametrize("extension", ["*.whl", "*.tar.gz"])
 @pytest.mark.parametrize("requirement", ["loopx-core==1.2.2", 'loopx_core==1.2.2; extra == "standard"'])
 def test_split_artifacts_refuse_conflicting_companion_pins(split_artifacts, extension, requirement):

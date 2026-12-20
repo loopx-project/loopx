@@ -376,7 +376,7 @@ def write_manifest(
 
 def verify_manifest(
     dist_dir: Path, checksum_file: Path, identity: ReleaseIdentity, *, split: bool = False,
-) -> None:
+) -> str:
     files = distribution_files(dist_dir, identity, split=split)
     expected = render_manifest(files)
     try:
@@ -388,6 +388,49 @@ def verify_manifest(
             f"checksum manifest does not match release distributions: {checksum_file}"
         )
     print(f"verified {checksum_file} for {len(files)} distributions")
+    return expected
+
+
+def verify_split_install(dist_dir: Path, checksum_file: Path, report_path: Path, identity: ReleaseIdentity) -> None:
+    """Bind a clean Meta installation report to verified release artifacts."""
+    manifest = verify_manifest(dist_dir, checksum_file, identity, split=True)
+    meta_wheel, _ = _distribution_artifacts(dist_dir, identity)
+    required = _split_dependency_names(_read_split_metadata(meta_wheel, identity), meta_wheel, identity) | {"loopx"}
+    verified_wheels: dict[str, set[str]] = {}
+    for line in manifest.splitlines():
+        digest, filename = line.split("  ", 1)
+        if filename.endswith(".whl"):
+            name = _canonical_distribution_name(filename.split("-", 1)[0])
+            verified_wheels.setdefault(name, set()).add(digest)
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        if report["version"] != "1" or not isinstance(report["install"], list):
+            raise ReleaseArtifactError("unsupported pip installation report")
+        installed: set[str] = set()
+        requested = []
+        for entry in report["install"]:
+            metadata = entry["metadata"]
+            name = _canonical_distribution_name(metadata["name"])
+            if not isinstance(entry["requested"], bool) or not isinstance(metadata["version"], str):
+                raise ReleaseArtifactError("invalid pip installation report entry")
+            if entry["requested"]:
+                requested.append((name, metadata["version"]))
+            if name not in verified_wheels:
+                if name == "loopx" or name.startswith("loopx-"):
+                    raise ReleaseArtifactError(f"unverified LoopX distribution in installation report: {name}")
+                continue
+            digest = entry["download_info"].get("archive_info", {}).get("hashes", {}).get("sha256")
+            if metadata["version"] != identity.version or digest not in verified_wheels[name] or name in installed:
+                raise ReleaseArtifactError(f"offline install did not use a verified wheel for {name}")
+            installed.add(name)
+        if requested != [("loopx", identity.version)]:
+            raise ReleaseArtifactError("expected the verified loopx metapackage as the only requested distribution")
+        missing = sorted(required - installed)
+        if missing:
+            raise ReleaseArtifactError("offline install omitted required distributions: " + ", ".join(missing))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ReleaseArtifactError(f"invalid split installation report: {exc}") from exc
+    print(f"verified split installation with {len(installed)} release distributions")
 
 
 def gh(*args: str) -> bytes:
@@ -597,6 +640,11 @@ def build_parser() -> argparse.ArgumentParser:
             help="require the split loopx metapackage and all of its exact same-version dependencies",
         )
 
+    install = subparsers.add_parser("verify-split-install", help="verify a clean Meta install against split artifacts")
+    install.add_argument("--dist-dir", type=Path, required=True)
+    install.add_argument("--checksum-file", type=Path, required=True)
+    install.add_argument("--report", type=Path, required=True)
+
     recovery = subparsers.add_parser("verify-publication-run", help="verify a tagged build for publication recovery")
     recovery.add_argument("--repo", required=True)
     recovery.add_argument("--run-id", required=True)
@@ -641,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
             write_manifest(args.dist_dir, args.output, identity, split=args.split)
         elif args.command == "verify-checksums":
             verify_manifest(args.dist_dir, args.checksum_file, identity, split=args.split)
+        elif args.command == "verify-split-install":
+            verify_split_install(args.dist_dir, args.checksum_file, args.report, identity)
         elif args.command == "verify-publication-run":
             verify_publication_run(args.repo, args.run_id, identity.tag, args.commit)
         elif args.command == "check-stable-runtime":

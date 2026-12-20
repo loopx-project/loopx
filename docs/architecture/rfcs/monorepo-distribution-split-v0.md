@@ -1152,6 +1152,17 @@ diaries in this RFC.
    removal preserves Core and a pre-existing command. This qualifies artifact
    inventory and selection, not an actual Node package, platform execution,
    optional-artifact production in the candidate workflow or public resolution.
+   The candidate workflow now uses the same release verifier for its pip report.
+   Mandatory installs come from the verified Meta wheel, not every wheel in the
+   artifact manifest or untrusted dependency fields in the report. Each installed
+   LoopX distribution must match a verified wheel hash and release version;
+   missing required packages, duplicates, unknown LoopX packages and extra
+   requested roots fail. Unselected optional artifacts may remain absent. The
+   workflow retains `pip check` for dependency resolution; the verifier does not
+   implement an independent marker resolver. A real offline pip report over
+   synthetic packages reproduces the old optional-absence refusal and passes the
+   shared verifier under Python 3.11 without site packages. This does not qualify
+   public packages or produce a future runtime companion.
 
    For option (c), consider a same-release platform companion with a private
    executable selected explicitly through `LOOPX_NODE_BIN`. Keep the Node
