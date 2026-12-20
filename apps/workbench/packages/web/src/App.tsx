@@ -3830,7 +3830,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     </Popover>);
 
   const currentGoal = goalOf(selected);
-  const composerPermission = (_text: string, _hasMedia: boolean, sending: boolean) => (<>
+  const composerPermission = (text: string, hasMedia: boolean, sending: boolean) => (<>
     {currentGoal && selected ? (
       <GoalPermissionPicker capability={goalCaps.find(cap => cap.agent === selected.agent)} value={currentGoal.permission}
         openSignal={permissionSignal} disabled={running || changingGoalPermission} onChange={next => {
