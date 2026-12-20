@@ -726,6 +726,7 @@ M0 已由 [#5191](https://github.com/loopx-project/loopx/pull/5191) 交付。M3 
 R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 PR 记录应用或推迟的相邻重构。
 
 - 检查点已移至执行台账：[Core 发现入口检查点（2026-11-19）](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.zh-CN.md)。
+- [Core Goal 来源安装检查点（2026-12-20）](ledger/monorepo-distribution-split-v0/2026-12-20-core-goal-source-pages.zh-CN.md).
 
 <a id="subtraction-gate"></a>
 

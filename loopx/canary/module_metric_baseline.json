@@ -72,7 +72,8 @@
     },
     "loopx/chat/server.py": {
       "any_count": 16,
-      "dict_any_count": 12
+      "dict_any_count": 12,
+      "lines": 2001
     },
     "loopx/collaboration_mcp.py": {
       "any_count": 0,

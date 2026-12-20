@@ -105,7 +105,8 @@ from ..extensions.runtime import (
     default_extension_state_file,
     resolve_extension_activation,
 )
-from .completed_todos import CompletedTodoPages, CompletedTodoRequestMixin
+from ..control_plane.status.history_pages import CompletedTodoPages
+from .completed_todos import CompletedTodoRequestMixin
 from .goal_agent_api import CHAT_GOAL_AGENTS_PATH, handle_list_goal_agent_sessions, handle_register_goal_agent, managed_history_query
 from ..presentation.explore_results_api import ExploreResultsRequestMixin
 from ..presentation.research_analysis_api import RESEARCH_ANALYSIS_PATH, ResearchAnalysisRequestMixin
