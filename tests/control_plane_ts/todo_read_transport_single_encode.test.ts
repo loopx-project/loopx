@@ -70,3 +70,30 @@ test("exchangeEffectRuntimeFrame emits byte-identical frames for pre-encoded tod
   assert.ok(out1.frame && out2.frame);
   assert.equal(out1.frame.equals(out2.frame), true);
 });
+
+test("exchangeEffectRuntimeFrame handles null and primitive handler results safely", async () => {
+  const token = "test-token-null";
+  const handlers = new Map<string, () => Promise<unknown>>([
+    ["returns.null", async () => null],
+    ["returns.bool", async () => true],
+    ["returns.string", async () => "ok"],
+  ]);
+  for (const [method, expected] of [
+    ["returns.null", null],
+    ["returns.bool", true],
+    ["returns.string", "ok"],
+  ] as const) {
+    const wire = JSON.stringify({
+      schema_version: "loopx_effect_runtime_request_v0",
+      request_id: `req-${method}`,
+      token,
+      method,
+      params: {},
+    });
+    const out = await exchangeEffectRuntimeFrame(wire, token, handlers as never);
+    assert.ok(out.frame);
+    const parsed = JSON.parse(out.frame.toString("utf8"));
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.result, expected);
+  }
+});

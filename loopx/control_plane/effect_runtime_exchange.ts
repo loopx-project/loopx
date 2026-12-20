@@ -38,8 +38,11 @@ function encode(value: JsonObject): Buffer {
   return Buffer.from(`${JSON.stringify(value)}\n`);
 }
 
-function encodeSuccess(requestId: string, result: JsonObject): Buffer {
-  const preEncoded = (result as Record<symbol, unknown>)[PRE_ENCODED_RESULT_JSON];
+function encodeSuccess(requestId: string, result: unknown): Buffer {
+  const preEncoded =
+    result !== null && typeof result === "object"
+      ? (result as Record<symbol, unknown>)[PRE_ENCODED_RESULT_JSON]
+      : undefined;
   if (typeof preEncoded === "string") {
     return Buffer.from(
       `{"schema_version":${JSON.stringify(RESPONSE_SCHEMA)},"request_id":${JSON.stringify(requestId)},"ok":true,"result":${preEncoded}}\n`,
