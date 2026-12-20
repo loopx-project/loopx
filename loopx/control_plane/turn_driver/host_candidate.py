@@ -915,12 +915,15 @@ def append_bounded_ellipsis(text: str, limit: int) -> str:
 
 def redact_turn_detail(raw: object) -> str:
     """Remove private fragments before the caller applies its own size budget."""
-    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
-    from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS
+    import re
+
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, find_public_safe_local_path
 
     text = str(raw or "").strip()
-    for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
-        text = pattern.sub("<local-path-redacted>", text)
+    # A path detector or an earlier Chat display mask may match only a
+    # prefix. Omit that item before splitting, preserving adjacent checks.
+    if find_public_safe_local_path(text) or "[local-path]" in text or re.search(r"\bfile:/(?!/)", text, re.I):
+        return "<local-path-redacted>"
     if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
         return "private diagnostic omitted"
     return text

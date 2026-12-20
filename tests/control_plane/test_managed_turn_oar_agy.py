@@ -1736,6 +1736,14 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     checks = overlong_validation.copy()
     expected = [" ".join(s.split()) for s in checks]
     if redact_validation:
+        # Detectors may match only a prefix. Neither output may retain a suffix.
+        sample = "/".join(("", "Users", "fixture-owner", "private-marker", "result.txt"))
+        checks[:0] = [
+            "Public check passed. " * 15 + f"file:{sample}",
+            "file:" + sample.replace("Users", "home"),
+            f'Logged "{sample.replace("fixture-owner", "Example Name")}"',
+        ]
+        expected[:0] = ["<local-path-redacted>"] * 3
         checks.extend([f"Diagnostic {private_tail}", "Final check passed"])
         expected.extend(["private diagnostic omitted", "Final check passed"])
 
@@ -1799,6 +1807,8 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     assert recovered["turn_key"] == result["receipt"]["turn_key"]
     assert recovered["evidence"]["validation_evidence"] == expected
     assert private_tail not in json.dumps(host_ev)
+    assert "private-marker" not in json.dumps(host_ev)
+    assert "private-marker" not in json.dumps(recovered)
 
 
 def test_oar_adapter_emits_structured_work_steps_and_supports_live_image_steering(tmp_path: Path) -> None:
